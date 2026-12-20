@@ -1564,6 +1564,7 @@ fn kept_handles_update_the_recorders_series() {
             Metrics::record_http_request("POST", "/v1/chat/completions");
         }
         Metrics::record_http_request("GET", "/v1/models");
+        Metrics::record_http_response("/v1/chat/completions", 200, "stream_error");
         for _ in 0..2 {
             Metrics::record_http_response("/v1/chat/completions", 200, "");
         }
@@ -1579,6 +1580,7 @@ fn kept_handles_update_the_recorders_series() {
         "smg_http_requests_total{method=\"POST\",path=\"/v1/chat/completions\"} 3",
         "smg_http_requests_total{method=\"GET\",path=\"/v1/models\"} 1",
         "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\",error_code=\"\"} 2",
+        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\",error_code=\"stream_error\"} 1",
         "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"429\",error_code=\"rate_limited\"} 1",
         "smg_http_rate_limit_total{result=\"allowed\"} 2",
         "smg_http_connections_active 7",

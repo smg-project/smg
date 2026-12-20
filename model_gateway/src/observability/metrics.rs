@@ -66,10 +66,32 @@ mod handles {
 
     pub(super) type ByPath<H> = FxHashMap<String, H>;
     pub(super) type ByMethodAndPath<H> = FxHashMap<&'static str, ByPath<H>>;
-    /// Key by matched path, status, then error code. Keep the standard hasher for error codes
-    /// because response middleware can pass through a worker's code.
-    pub(super) type ByPathStatusAndError =
-        FxHashMap<String, FxHashMap<u16, HashMap<String, Counter>>>;
+    /// Key by matched path, status, then error code.
+    pub(super) type ByPathStatusAndError = FxHashMap<String, FxHashMap<u16, ByErrorCode>>;
+
+    /// Keep the empty code's counter in a slot of its own, so its lookup hashes no code. Keep the
+    /// standard hasher for named codes because response middleware can pass through a worker's
+    /// code.
+    #[derive(Default)]
+    pub(super) struct ByErrorCode {
+        empty: Option<Counter>,
+        named: HashMap<String, Counter>,
+    }
+
+    impl ByErrorCode {
+        pub(super) fn with_counter(
+            &mut self,
+            error_code: &str,
+            build: impl FnOnce() -> Counter,
+            use_counter: impl FnOnce(&Counter),
+        ) {
+            if error_code.is_empty() {
+                use_counter(self.empty.get_or_insert_with(build));
+            } else {
+                with_handle(&mut self.named, error_code, build, use_counter);
+            }
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct StreamLabels {
@@ -1470,14 +1492,10 @@ impl Metrics {
             return;
         }
         handles::HTTP_RESPONSES.with_borrow_mut(|by_path| {
-            handles::with_handle(
-                handles::nested(by_path, path)
-                    .entry(status_code)
-                    .or_default(),
-                error_code,
-                build,
-                |counter| counter.increment(1),
-            );
+            handles::nested(by_path, path)
+                .entry(status_code)
+                .or_default()
+                .with_counter(error_code, build, |counter| counter.increment(1));
         });
     }
 
