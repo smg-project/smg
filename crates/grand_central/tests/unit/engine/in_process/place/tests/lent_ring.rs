@@ -342,7 +342,7 @@ impl Scorer for ReadsHashes {
 
 type Change<'a> = &'a dyn Fn(&mut PolicySpec);
 
-/// Keep block hashes whenever a shadow is named, since it may need its own ring.
+/// Naming any shadow keeps block hashes, whatever the shadow reads.
 #[test]
 fn a_document_with_another_reader_hashes_a_request_a_lent_ring_places() {
     use crate::document::spec::{PrefixAffinityParams, ScoreSpec, WarmupSliceParams};

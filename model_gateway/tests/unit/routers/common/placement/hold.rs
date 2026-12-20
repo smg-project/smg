@@ -173,6 +173,12 @@ pub(crate) async fn until(what: &str, mut reached: impl FnMut() -> bool) {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
+/// Sleeps until the paused clock stands `age` past the system clock's present, which stamps a
+/// ticket's issue: a case's set-up leaves the paused clock behind that clock by the time it took.
+async fn until_aged(age: Duration) {
+    tokio::time::sleep_until((Instant::now() + age).into()).await;
+}
+
 /// The policies of a gateway over `registry` whose engine holds
 /// ([`holding_engine`]).
 fn holding(registry: &Arc<WorkerRegistry>, wait_ms: u32, pair: bool) -> PolicyRegistry {
@@ -847,9 +853,7 @@ async fn a_starved_ticket_of_a_band_is_tried_first_past_its_threshold() {
     let next = RequestHold::default();
     assert!(ask_in_band_zero(&registry, &policies, &next).is_err());
     let mut next = turn(next, &policies).expect("the band zero waits again");
-    // A second past the threshold: under a paused clock a ticket's age
-    // reads a moment short of the time slept.
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    until_aged(Duration::from_secs(11)).await;
     drop(placed);
     let hold = low.await.expect("the starved ticket's turn comes");
     let waits = futures::poll!(&mut next).is_pending();
@@ -951,7 +955,7 @@ async fn under_first_fit_a_small_request_passes_a_large_one_that_cannot_fit() {
 async fn past_its_threshold_no_request_passes_a_large_one_under_first_fit() {
     let (registry, policies) = ordered("first-fit");
     let ([_stays, leaves], [large, mut small]) = small_behind_large(&registry, &policies);
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    until_aged(Duration::from_secs(11)).await;
     drop(leaves);
     let hold = large.await.expect("the starved request's turn comes");
     let placed = ask_sized(&registry, &policies, 8, Some(&hold));

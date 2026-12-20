@@ -10,7 +10,7 @@
 //! For single requests, a picker that takes turns or a scorer that orders by rows normally
 //! checks the list before deciding among admitted workers. `place_ruled` also checks the
 //! pick. With `place_but_first` the turn-taking picker reads each admitted worker once.
-//! A plain request without a budget can use a two-worker draw on at least 16 workers. The
+//! A plain request without a time budget can use a two-worker draw on at least 16 workers. The
 //! rule then checks drawn workers and the call can fall back to the list if draws fail.
 //!
 //! Pair and encode rules apply only to prefills and decodes. Both lists are checked before

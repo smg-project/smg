@@ -62,7 +62,8 @@ fn a_release_through_a_later_instant_starts_the_ended_sends_anew_and_once() {
     assert_eq!(row.ended_so_far(), (1, 10));
 }
 
-/// A send issued before the sample can still end here if it dispatched after the sample.
+/// A sample older than every held send releases nothing, so the end of a send issued before it
+/// still counts.
 #[test]
 fn a_read_through_an_instant_ahead_of_the_rows_sends_keeps_their_ends() {
     let row = RankCredit::default();
@@ -446,6 +447,7 @@ fn a_tally_keeps_the_notes_of_its_newest_workers() {
     tally.membership(&Membership::Removed(WorkerId(2)));
     assert_eq!(behind(&tally, WorkerId(2)), 5_000);
     assert_eq!(tally.dropped.lock().notes.len(), DROPPED_KEPT);
+    // A worker no change named stands behind the note that went too.
     assert_eq!(behind(&tally, WorkerId(workers + 7)), 1_001);
     let row = tally.entry((WorkerId(1), 0)).expect("the rank's entry");
     row.record(6_000, SendSize::stated(10));

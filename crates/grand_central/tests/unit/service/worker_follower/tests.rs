@@ -29,8 +29,8 @@ use tonic::{
 
 use super::{
     named_leader, next_delay, opens_at_once, replaced, with_sources, ClientIdentity, DialError,
-    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollower, WorkerFollowerSettings,
-    FIRST_RETRY, REDIRECTS,
+    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollowerSettings, FIRST_RETRY,
+    REDIRECTS,
 };
 use crate::{
     document::{
@@ -774,31 +774,6 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
         .await
         .unwrap();
     assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
-}
-
-#[tokio::test]
-async fn a_follower_is_a_keeper_under_its_older_name() {
-    let mut controller = Serving::start().await;
-    let first = time::timeout(WAIT, register(&mut controller.control, 31013))
-        .await
-        .unwrap();
-    let store = Arc::new(MemoryStore::new());
-    let (objects, call, calls) = owner(&store);
-    let follower = WorkerFollower::start(
-        settings(controller.address),
-        Arc::clone(&store),
-        objects,
-        call,
-    );
-    until("the first snapshot", || follower.has_first_snapshot()).await;
-    assert!(calls.settled.load(Relaxed) > 0);
-    assert!(store.holds(WorkerId(first.id)));
-
-    time::timeout(WAIT, follower.stop())
-        .await
-        .expect("the stop returns");
-    assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
-    controller.stop().await;
 }
 
 /// With breaker reporting enabled, the return to Ready puts the open breaker on trial.

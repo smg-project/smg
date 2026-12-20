@@ -144,7 +144,7 @@ A fraction's range includes its ends unless its line says otherwise.
 | `least-load` | Load reports, requests in flight, and the sends that no report shows yet. | The shortest estimated wait. |
 | `least-requests` | Requests in flight. | The lowest count. |
 | `fewest-sessions` | Each worker's count of active sessions. | The fewest keys with requests in flight. |
-| `session-affinity` | The request's pin from the host. | The pinned worker: it scores 1 and the others 0. |
+| `session-affinity` | The session table's pins for a single-plan request's key, or a host-set session hit. | The preferred pin, or the failover pin when no preferred survivor remains: it scores 1 and the others 0. |
 | `prefix-affinity` | The matched prefix depth and the request's size, with requests in flight, optionally active KV usage or backend backlog. Under a temperature, the request's seed. | The deepest holders that meet its spill and pressure rules. Under a temperature, the holders of a match drawn by depth. |
 | `kv-pressure` | Nothing of its own: its score is flat. | No worker. It sets the gate that `prefix-affinity` and `warmup-slice` read. |
 | `warmup-slice` | A worker's admission age, its cache's growth and size, the prefix depth and requests in flight. | Young or thin workers, for a share of the misses. Some single requests warm nobody: see [below](#warmup-slice). |
@@ -159,10 +159,12 @@ A fraction's range includes its ends unless its line says otherwise.
 ### A request that states a route's rule
 
 A host can state a rule with a request: which workers the request may be sent to.
-Six scorers compare a worker with the others they are handed.
+Seven scorers compare a worker with the others they are handed.
 `prefix-affinity` and `consistent-hash` (under `bounded_load`) read the mean requests in flight, and `warmup-slice` reads the fewest requests in flight.
+
 `least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
 `least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
+`session-affinity` scores the failover pin only when no preferred survivor remains among the workers handed.
 
 Under a profile that holds one of them, a single request that states a rule is decided among the workers the rule takes.
 So the mean, and the least cost, count no worker the request cannot be sent to.

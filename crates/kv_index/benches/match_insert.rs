@@ -678,15 +678,12 @@ fn bench_chain_index_lookup(c: &mut Criterion) {
     group.finish();
 }
 
-/// One lookup as the gateway makes it: every holder scored into a map, which is dropped here.
-/// Out of line, as the listed one is.
+/// Gateway lookup (`find_matches` and map drop), out of line so a count reads it by name.
 #[inline(never)]
 fn lookup_matches(index: &ShardedChainIndex, request: &[ContentHash]) -> usize {
     index.find_matches(request, false).scores.len()
 }
 
-/// The holders one lookup of `request` finds, once they equal the reference indexer's, which
-/// received the index's events.
 fn holders_checked(
     index: &ShardedChainIndex,
     reference: &ReferenceIndexer,
@@ -703,29 +700,17 @@ fn holders_checked(
     found.len()
 }
 
-/// Requests of the churn generator that fill the fleet. Caches full to the last block take
-/// over two million; a count runs the fill under callgrind, a quarter of a minute for these
-/// on a free core, so it stops here.
+/// Stopped at 25,000 so callgrind fills the fleet quickly; full caches take >2M requests.
 const FLEET_REQUESTS: usize = 25_000;
-/// Blocks the workers hold after the fill, of the 1,048,576 their caches take. The generator
-/// is seeded, so another figure is another fleet. A change to what `kv_index::churn` draws can
-/// move it, and so can an arena cap that refuses a store; none does in this fill. No test runs
-/// the fill: such a change passes the tests and is first seen here, by the set-up's assert.
+/// Seeded post-fill block count (of 1,048,576); churn-draw or arena-cap changes move it.
 const FLEET_BLOCKS_HELD: usize = 372_534;
-/// Requests the fleet row looks up in turn. A power of two: the harness doubles its warm-up
-/// batches, which a count reads, so every batch of `FLEET_LIST` or more runs whole rounds.
-/// A default run sizes its timed batches from the warm-up's time instead: each holds whole
-/// rounds and fewer than `FLEET_LIST` lookups more.
+/// Power of two so the harness's doubling warm-up batches (>= 64) run whole rounds.
 const FLEET_LIST: usize = 64;
 /// The churn bench's seed.
 const FLEET_SEED: u64 = 20_261_006;
 
-/// A one-shard index of 1,024 worker slots after the churn generator ran `FLEET_REQUESTS`
-/// requests over 128 workers that keep 8,192 blocks each (the churn bench's chain pool, decode
-/// tails and seed), and `FLEET_LIST` requests drawn as the generator draws them: a prefix of a
-/// chain of its pool. The generator sends a chain to the worker that holds it, so each request
-/// has one holder. Checked here: the blocks held, and each listed lookup against the reference
-/// indexer, which received the same events.
+/// Fills the 128-worker fleet via `Churn` (which routes to the best holder) and draws
+/// `FLEET_LIST` pool-prefix queries checked against `ReferenceIndexer`.
 fn churned_fleet() -> (ShardedChainIndex, Vec<Vec<ContentHash>>) {
     let index = ShardedChainIndex::new(1, 1024);
     let mut reference = ReferenceIndexer::new();
@@ -770,11 +755,8 @@ fn churned_fleet() -> (ShardedChainIndex, Vec<Vec<ContentHash>>) {
     (index, requests)
 }
 
-/// The lookup the gateway makes for a request whose model's index holds a block: `find_matches`
-/// on a one-shard index of 1,024 worker slots. Two shapes: the 88-block chain twenty workers
-/// hold whole of `chain_index_lookup`, and a fleet of 128 workers after churn, where one worker
-/// holds a request's head. The fleet is built on its row's first call, so a run that leaves the
-/// row out does not pay for it.
+/// Gateway lookup (`find_matches` on 1 shard, 1,024 slots): 20-holder chain and 128-worker
+/// churned fleet (built lazily so runs filtering out the fleet row skip the fill).
 fn bench_find_matches(c: &mut Criterion) {
     let mut group = c.benchmark_group("find_matches");
     group.throughput(Throughput::Elements(1));

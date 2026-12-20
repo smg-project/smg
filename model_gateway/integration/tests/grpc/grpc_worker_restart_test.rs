@@ -240,7 +240,7 @@ async fn a_restarted_worker_is_routable_when_its_probes_pass_again() {
             WorkerStatus::Ready,
             "twenty requests to a dead engine left the worker ready and its breaker closed"
         );
-        // Simulate the missed request failure so the engine returns with an open breaker.
+        // Record the missed request failure so the worker's breaker is open at the restart.
         worker.record_circuit_breaker_outcome(false);
     }
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);

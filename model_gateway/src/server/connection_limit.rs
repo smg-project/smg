@@ -1,21 +1,21 @@
 //! A bound on the client connections an HTTP listener holds open at once.
 //!
 //! Without it the listener accepts without bound, limited only by file descriptors and memory.
-//! The request-level bounds (admission, the request timeout) see a connection once it carries a
-//! request, and `connection_timeouts` ends connections that carry none. This module adds a
+//! The request-level bounds (admission, the request timeout) see a connection once it carries
+//! a request, and `connection_timeouts` ends connections that carry none. This module adds a
 //! `maxconn`: at most `max_connections` client connections open at once, counted from accept to
 //! close, including idle keep-alive, TLS-handshake and upgraded (WebSocket) connections.
 //!
 //! - A connection beyond the bound is closed at once in the acceptor, before any TLS handshake,
 //!   with nothing read or written: the cheapest refusal, which is the point under a flood. The
-//!   client sees its connection end without a response (end of stream, or a reset if its request
-//!   was already sent), as when a listener's backlog overflows, and should retry with backoff.
+//!   client sees its connection end without a response (end of stream, or a reset if its
+//!   request was already sent) and should retry with backoff.
 //! - Each refusal is counted in `smg_http_connections_rejected_total`; the log carries one WARN
 //!   per minute while refusals happen, with the running count.
 //! - Readiness is unaffected: the bound protects the process, which is not the orchestrator's
 //!   cue to restart it.
-//! - Probes that reach the gateway through the bounded listener are subject to the bound; the
-//!   dedicated probe listener (`--health-check-port`) serves them outside it.
+//! - Probes through the bounded listener are subject to the bound; the dedicated probe listener
+//!   (`--health-check-port`) serves them outside it.
 //! - The data listener's bound (`--max-connections`) and the admin listener's
 //!   (`--admin-max-connections`) are two acceptors over their own permits; the counter is one
 //!   for both by design, and the WARN and the refusal name the listener.
@@ -60,8 +60,8 @@ pub enum BoundedListener {
 }
 
 impl BoundedListener {
-    /// The words of a refusal, the listener and its flag: shared by the
-    /// WARN, the DEBUG line and the closed connection's error.
+    /// The words of a refusal, the listener and its flag: shared by the WARN, the DEBUG line
+    /// and the closed connection's error.
     pub(crate) fn limit_reached(self) -> &'static str {
         match self {
             Self::Data => "the data listener's connection limit (--max-connections) is reached",
@@ -73,7 +73,6 @@ impl BoundedListener {
         }
     }
 
-    /// The listener's name, the `listener` field of the log lines.
     fn name(self) -> &'static str {
         match self {
             Self::Data => "data",
@@ -84,7 +83,6 @@ impl BoundedListener {
     }
 }
 
-/// The bound, as a semaphore with one permit per connection.
 #[derive(Debug)]
 struct Bound {
     listener: BoundedListener,
@@ -92,12 +90,10 @@ struct Bound {
     permits: Arc<Semaphore>,
 }
 
-/// How often refusals reach the log at WARN while they go on: the first at
-/// once, then at most one per interval, with the running count.
+/// How often refusals reach the log at WARN: the first at once, then at most one per interval.
 const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The bound and what became of the connections it saw, readable in process: how many are open
-/// under it now, how many it refused.
+/// The bound and what it saw, readable in process: connections open under it, refusals.
 pub struct ConnectionLimitStats {
     bound: Option<Bound>,
     rejected: AtomicU64,
@@ -128,8 +124,8 @@ impl ConnectionLimitStats {
                 listener,
                 max_connections,
                 // The runtime refuses more permits than this at construction
-                // (`ConfigValidator` names the bound; a library caller's
-                // larger value is clamped rather than panicked on).
+                // (`ConfigValidator` names the bound); a library caller's larger value is
+                // clamped rather than panicked on.
                 permits: Arc::new(Semaphore::new(max_connections.min(Semaphore::MAX_PERMITS))),
             }),
             rejected: AtomicU64::new(0),
@@ -137,13 +133,11 @@ impl ConnectionLimitStats {
         }
     }
 
-    /// The bound; `None` without one.
     pub fn max_connections(&self) -> Option<usize> {
         self.bound.as_ref().map(|bound| bound.max_connections)
     }
 
-    /// Connections open under the bound right now; `None` without a bound
-    /// (nothing is counted then).
+    /// Connections open under the bound now; `None` without a bound (nothing is counted).
     pub fn open(&self) -> Option<usize> {
         self.bound.as_ref().map(|bound| {
             bound
@@ -152,13 +146,12 @@ impl ConnectionLimitStats {
         })
     }
 
-    /// Connections closed at accept for arriving beyond the bound.
     pub fn rejected(&self) -> u64 {
         self.rejected.load(Ordering::Relaxed)
     }
 
-    /// A permit for one more connection: `Ok(None)` without a bound, the
-    /// refusing listener at the bound, with the refusal counted and logged.
+    /// A permit for one more connection: `Ok(None)` without a bound, the refusing listener
+    /// at the bound, with the refusal counted and logged.
     fn admit(&self) -> Result<Option<OwnedSemaphorePermit>, BoundedListener> {
         let Some(bound) = &self.bound else {
             return Ok(None);
@@ -207,9 +200,8 @@ pub struct ConnectionLimitAcceptor<A> {
 }
 
 impl<A> ConnectionLimitAcceptor<A> {
-    /// Bounds `inner`, the `listener`'s acceptor, to `max_connections` open
-    /// connections; `0` is no bound (every connection passes straight
-    /// through, uncounted).
+    /// Bounds `inner`, the `listener`'s acceptor, to `max_connections` open connections; `0`
+    /// is no bound (every connection passes straight through, uncounted).
     pub fn new(inner: A, listener: BoundedListener, max_connections: usize) -> Self {
         Self {
             inner,
@@ -217,7 +209,6 @@ impl<A> ConnectionLimitAcceptor<A> {
         }
     }
 
-    /// The bound's counters.
     pub fn stats(&self) -> Arc<ConnectionLimitStats> {
         Arc::clone(&self.stats)
     }
@@ -237,8 +228,8 @@ where
     fn accept(&self, stream: I, service: S) -> Self::Future {
         let permit = match self.stats.admit() {
             Ok(permit) => permit,
-            // `stream` goes out of scope here, unread and unwritten: that is
-            // the close. The server drops a connection its acceptor refused.
+            // `stream` drops here, unread and unwritten: that is the close. The server drops a
+            // connection its acceptor refused.
             Err(listener) => {
                 return Box::pin(std::future::ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
@@ -260,7 +251,6 @@ where
     }
 }
 
-/// A connection within the bound; its stream holds the permit until the close.
 #[derive(Debug)]
 pub struct LimitedConnection<I> {
     inner: I,
@@ -268,7 +258,6 @@ pub struct LimitedConnection<I> {
 }
 
 impl<I> LimitedConnection<I> {
-    /// The wrapped stream.
     pub fn get_ref(&self) -> &I {
         &self.inner
     }
