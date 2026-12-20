@@ -751,3 +751,296 @@ fn covered_timed_write_commits_unlocked_model_when_other_model_blocks_queue() {
     );
     assert_eq!(bed_b.affinity.left_out(), 0);
 }
+
+#[test]
+fn full_queue_timed_extension_evicts_shorter_prefix_instead_of_unrelated_write() {
+    let bed = accounting_pair_bed(Some(200), 3);
+    let prompts: Vec<PromptHashes> = (1..=7_u32).map(|n| prompt(n * 10_000, 4)).collect();
+    let p2 = prompt(100_000, 2);
+    let p4 = prompt(100_000, 4);
+
+    let write_at = |asked: &PromptHashes, at: u64, slot: usize| {
+        let facts = request(asked, 7, at);
+        let (filled, read) = bed.column(&facts, Phase::Prefill);
+        record_by_column(
+            &bed.pool,
+            Phase::Prefill,
+            &facts,
+            read.expect("record speaks"),
+            &filled,
+            bed.ids[slot],
+        );
+    };
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _ = bed.column(&request(&prompts[0], 7, NOW), Phase::Prefill);
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                {
+                    let _reader = record.predictor.read();
+                    for asked in &prompts {
+                        write_at(asked, NOW + 100 * MS, 1);
+                    }
+                    write_at(&p2, NOW + 110 * MS, 1);
+                    write_at(&p4, NOW + 120 * MS, 1);
+                }
+                assert_eq!(
+                    bed.affinity.left_out(),
+                    0,
+                    "extending a queued shorter prefix on a full queue must not evict P1"
+                );
+                let trigger = prompt(800_000, 4);
+                write_at(&trigger, NOW + 130 * MS, 2);
+            })
+            .join()
+            .expect("worker thread");
+    });
+
+    let side = |asked: &PromptHashes, now: u64| {
+        held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
+    };
+    let nobody = [(0, 0); 3];
+    assert_eq!(
+        side(&prompts[0], NOW + 150 * MS),
+        [(0, 0), (0, 4), (0, 0)],
+        "unrelated P1 must survive and commit"
+    );
+    assert_eq!(side(&p4, NOW + 320 * MS), [(0, 0), (0, 4), (0, 0)]);
+    assert_eq!(side(&p4, NOW + 321 * MS), nobody);
+    assert_eq!(bed.affinity.left_out(), 0);
+}
+
+#[test]
+fn blocked_shorter_timed_prefix_does_not_strand_other_models_queued_write() {
+    let bed_a = accounting_pair_bed(Some(200), 3);
+    let bed_b = accounting_pair_bed(Some(200), 3);
+    let a2 = prompt(10_000, 2);
+    let a3 = prompt(10_000, 3);
+    let b1 = prompt(20_000, 4);
+    let b2 = prompt(30_000, 4);
+
+    let _ = bed_a.column(&request(&a2, 7, NOW), Phase::Prefill);
+    let _ = bed_b.column(&request(&b1, 7, NOW), Phase::Prefill);
+    let rec_a = {
+        let records = bed_a.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("model A record"))
+    };
+    let rec_b = {
+        let records = bed_b.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("model B record"))
+    };
+
+    let write_on_bed = |bed: &Bed, asked: &PromptHashes, at: u64| {
+        let facts = request(asked, 7, at);
+        let (filled, read) = bed.column(&facts, Phase::Prefill);
+        record_by_column(
+            &bed.pool,
+            Phase::Prefill,
+            &facts,
+            read.expect("record speaks"),
+            &filled,
+            bed.ids[1],
+        );
+    };
+
+    let observed_b1 = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let guard_a = rec_a.predictor.read();
+                {
+                    let _guard_b = rec_b.predictor.read();
+                    write_on_bed(&bed_a, &a2, NOW + 100 * MS);
+                    write_on_bed(&bed_b, &b1, NOW + 100 * MS);
+                    write_on_bed(&bed_a, &a3, NOW + 110 * MS);
+                }
+                write_on_bed(&bed_b, &b2, NOW + 120 * MS);
+                let seen = thread::scope(|inner| {
+                    inner
+                        .spawn(|| {
+                            held(
+                                &bed_b
+                                    .column(&request(&b1, 7, NOW + 250 * MS), Phase::Prefill)
+                                    .0,
+                            )
+                        })
+                        .join()
+                        .expect("reader")
+                });
+                drop(guard_a);
+                seen
+            })
+            .join()
+            .expect("worker thread")
+    });
+
+    assert_eq!(
+        observed_b1,
+        [(0, 0), (0, 4), (0, 0)],
+        "unlocked model B entry must commit even when model A's shorter prefix blocks queue head"
+    );
+    assert_eq!(bed_b.affinity.left_out(), 0);
+}
+
+#[test]
+fn partial_timed_extension_reclaims_refreshed_prefix_before_enqueueing_remainder() {
+    use std::sync::Barrier;
+
+    let prompts: Vec<PromptHashes> = (1..=6_u32).map(|n| prompt(n * 10_000, 4)).collect();
+    let p7 = prompt(70_000, 4);
+    let p16 = prompt(100_000, 16);
+    let p_long = prompt(100_000, 256);
+
+    let mut caught_once = false;
+    for _ in 0..100 {
+        let bed = accounting_pair_bed(Some(200), 3);
+        let _ = bed.column(&request(&prompts[0], 7, NOW), Phase::Prefill);
+        let record = {
+            let records = bed.affinity.records.lock();
+            Arc::clone(records.get(MODEL).expect("the model's record"))
+        };
+        let barrier = Barrier::new(2);
+        let writer_done = AtomicBool::new(false);
+        let caught = AtomicBool::new(false);
+
+        let left_out_after_p7 = thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                barrier.wait();
+                while !writer_done.load(Ordering::Acquire) {
+                    let guard = match record.predictor.try_read() {
+                        Some(guard) => guard,
+                        None => record.predictor.read(),
+                    };
+                    if (16..256).contains(&guard.len()) {
+                        caught.store(true, Ordering::Release);
+                        while !writer_done.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                        drop(guard);
+                        break;
+                    }
+                }
+            });
+            let writer = scope.spawn(|| {
+                let write_at = |asked: &PromptHashes, at: u64, slot: usize| {
+                    let facts = request(asked, 7, at);
+                    let (filled, read) = bed.column(&facts, Phase::Prefill);
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &facts,
+                        read.expect("record speaks"),
+                        &filled,
+                        bed.ids[slot],
+                    );
+                };
+                {
+                    let _reader = record.predictor.read();
+                    for asked in &prompts {
+                        write_at(asked, NOW + 100 * MS, 1);
+                    }
+                    write_at(&p16, NOW + 110 * MS, 1);
+                }
+                let f_long = request(&p_long, 7, NOW + 120 * MS);
+                let (c_long, r_long) = bed.column(&f_long, Phase::Prefill);
+                let r_long = r_long.expect("record speaks");
+                barrier.wait();
+                record_by_column(
+                    &bed.pool,
+                    Phase::Prefill,
+                    &f_long,
+                    r_long,
+                    &c_long,
+                    bed.ids[1],
+                );
+                writer_done.store(true, Ordering::Release);
+                if !caught.load(Ordering::Acquire) {
+                    return None;
+                }
+                {
+                    let _reader = record.predictor.read();
+                    write_at(&p7, NOW + 130 * MS, 1);
+                }
+                let after = bed.affinity.left_out();
+                let trigger = prompt(800_000, 4);
+                write_at(&trigger, NOW + 140 * MS, 2);
+                Some(after)
+            });
+            reader.join().expect("reader");
+            writer.join().expect("writer")
+        });
+
+        let Some(after) = left_out_after_p7 else {
+            continue;
+        };
+        caught_once = true;
+        assert_eq!(
+            after, 0,
+            "completed first slice must reclaim refreshed 16-block prefix before queueing remainder"
+        );
+        let side = |asked: &PromptHashes, now: u64| {
+            held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
+        };
+        assert_eq!(
+            side(&prompts[0], NOW + 150 * MS),
+            [(0, 0), (0, 4), (0, 0)],
+            "oldest unrelated prompt must survive after partial extension"
+        );
+        assert_eq!(side(&p7, NOW + 150 * MS), [(0, 0), (0, 4), (0, 0)]);
+        assert_eq!(side(&p16, NOW + 320 * MS), [(0, 0), (0, 16), (0, 0)]);
+        assert_eq!(side(&p16, NOW + 321 * MS), [(0, 0); 3]);
+        assert_eq!(side(&p_long, NOW + 320 * MS), [(0, 0), (0, 256), (0, 0)]);
+        assert_eq!(bed.affinity.left_out(), 0);
+        break;
+    }
+    assert!(
+        caught_once,
+        "reader must intercept between slices at least once"
+    );
+
+    let bed = accounting_pair_bed(Some(200), 3);
+    let p2 = prompt(100_000, 2);
+    let p3 = prompt(100_000, 3);
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let write_at = |asked: &PromptHashes, at: u64| {
+                    let facts = request(asked, 7, at);
+                    let (filled, read) = bed.column(&facts, Phase::Prefill);
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &facts,
+                        read.expect("record speaks"),
+                        &filled,
+                        bed.ids[1],
+                    );
+                };
+                write_at(&p3, NOW);
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                {
+                    let _reader = record.predictor.read();
+                    write_at(&p2, NOW + 450 * MS);
+                }
+                write_at(&p_long, NOW + 460 * MS);
+            })
+            .join()
+            .expect("worker thread");
+    });
+    let side = |asked: &PromptHashes, now: u64| {
+        held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
+    };
+    assert_eq!(
+        side(&p2, NOW + 650 * MS),
+        [(0, 0), (0, 2), (0, 0)],
+        "shorter prefix below already-held depth must not be reclaimed by slice"
+    );
+    assert_eq!(side(&p2, NOW + 651 * MS), [(0, 0); 3]);
+    assert_eq!(bed.affinity.left_out(), 0);
+}

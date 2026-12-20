@@ -292,8 +292,7 @@ impl FlushEpochs {
     fn flushed_after(&self, worker: WorkerId, since: u64) -> bool {
         let map = self.by_worker.load();
         map.as_deref()
-            .and_then(|m| m.get(&worker))
-            .is_some_and(|&at| at > since)
+            .is_some_and(|m| m.get(&worker).is_some_and(|&at| at > since))
     }
 
     /// The caller holds `updating` through the whole pass, so `forget`/`keep`/`forget_prefixes`
@@ -301,12 +300,8 @@ impl FlushEpochs {
     /// stored ahead of the epoch, which a reader checks first.
     fn advance(&self, workers: &[WorkerId]) -> u64 {
         let next = self.epoch.load(Ordering::Relaxed) + 1;
-        let mut map = self
-            .by_worker
-            .load()
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
+        let prev = self.by_worker.load();
+        let mut map = prev.as_deref().cloned().unwrap_or_default();
         map.extend(workers.iter().map(|&w| (w, next)));
         self.by_worker.store(Some(Arc::new(map)));
         self.epoch.store(next, Ordering::Release);
@@ -704,12 +699,11 @@ impl PrefixRecord {
     /// under the guard that reads or clears the places, so no read pairs the new epoch with an old
     /// place.
     fn forget_many(&self, workers: &[WorkerId], flush: Option<u64>) {
-        let mark = || match flush {
-            None => {
-                self.left.fetch_add(1, Ordering::Release);
-            }
-            Some(epoch) => {
+        let mark = || {
+            if let Some(epoch) = flush {
                 self.flushed_at.fetch_max(epoch, Ordering::Release);
+            } else {
+                self.left.fetch_add(1, Ordering::Release);
             }
         };
         let held = self.predictor.read();
@@ -763,10 +757,10 @@ impl PrefixRecord {
         &self,
         keys: &[u64],
         done: usize,
-        target: WorkerId,
-        tick: u16,
+        (target, tick): (WorkerId, u16),
         epochs: (u64, u64),
         stamp: S,
+        mut on_stamped: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Option<usize> {
         if keys.is_empty() {
             return None;
@@ -783,19 +777,32 @@ impl PrefixRecord {
             if !self.stands(target, epochs) {
                 return None;
             }
+            let mut stamped = None;
             match stamp.stated() {
                 Some(at) => {
                     let kept = stamp.kept();
+                    let depth = |p: &PrefixPredictor| {
+                        p.deepest_among(&keys[..end], &|id| id == target).blocks() as usize
+                    };
+                    let had = on_stamped.is_some().then(|| depth(&predictor));
                     predictor.record_stamped(&keys[..end], done, target, tick, at, kept);
+                    stamped = had.map(|h| (h.max(1), depth(&predictor)));
                 }
                 None => predictor.record_behind(&keys[..end], done, target, tick),
             }
             if end == keys.len() {
                 self.sweep(&mut predictor);
+                drop(predictor);
+                if let (Some(notify), Some((from, to))) = (on_stamped.as_deref_mut(), stamped) {
+                    notify(from, to);
+                }
                 return None;
             }
             done = end;
             RwLockWriteGuard::unlock_fair(predictor);
+            if let (Some(notify), Some((from, to))) = (on_stamped.as_deref_mut(), stamped) {
+                notify(from, to);
+            }
         }
     }
 }
@@ -2143,6 +2150,17 @@ impl WaitingWrite {
             .is_some_and(|stamp| now.wrapping_sub(stamp) <= within)
     }
 
+    fn stands(&self) -> bool {
+        self.record.stands(self.target, (self.left, self.flush))
+    }
+
+    fn leads(&self, record: &PrefixRecord, keys: &[u64], target: WorkerId) -> bool {
+        let end = self.keys.len().checked_sub(1);
+        self.target == target
+            && std::ptr::eq(&*self.record, record)
+            && end.is_some_and(|i| keys.get(i) == self.keys.get(i))
+    }
+
     fn newer_than(&self, stamp: Option<u32>) -> bool {
         let (Some(kept), Some(incoming)) = (self.stamp, stamp) else {
             return false;
@@ -2152,7 +2170,7 @@ impl WaitingWrite {
     }
 
     fn leave_out(&self) {
-        if self.record.stands(self.target, (self.left, self.flush)) {
+        if self.stands() {
             self.record.left_out.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2160,12 +2178,8 @@ impl WaitingWrite {
 
 enum Leading {
     None,
-    /// Resume from `done`; when `older` is true a newer kept write leads it, so write as `Kept`
-    /// and move no newer stamp back.
-    Use {
-        done: usize,
-        older: bool,
-    },
+    /// `(done, older, led)`: `older` requires `Kept`; `led` flags a kept shorter timed prefix.
+    Use(usize, bool, bool),
     /// A live newer kept write of the same keys at slot `at` writes them in its place.
     Covered(usize),
 }
@@ -2194,11 +2208,20 @@ impl Waiting {
         record: &'w PrefixRecord,
         left: u64,
     ) -> impl Iterator<Item = &'w WaitingWrite> {
-        self.writes.iter().filter(move |write| {
-            std::ptr::eq(&*write.record, record)
-                && write.left == left
-                && record.stands(write.target, (left, write.flush))
-        })
+        self.writes
+            .iter()
+            .filter(move |w| std::ptr::eq(&*w.record, record) && w.left == left && w.stands())
+    }
+
+    fn drop_where(&mut self, mut pred: impl FnMut(&WaitingWrite) -> bool) {
+        let mut i = 0;
+        while i < self.writes.len() {
+            if pred(&self.writes[i]) {
+                self.spare.push(self.writes.remove(i).keys);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     #[inline(always)]
@@ -2210,31 +2233,15 @@ impl Waiting {
         epochs: (u64, u64),
         stamp: Option<u32>,
     ) -> Leading {
-        let matches = |write: &WaitingWrite| {
-            let last = write.keys.last();
-            let leads = last.is_some_and(|key| keys.get(write.keys.len() - 1) == Some(key));
-            leads && write.target == target && std::ptr::eq(&*write.record, record)
-        };
-        let mut idx = 0;
-        while idx < self.writes.len() {
-            let write = &self.writes[idx];
-            if matches(write) && !record.stands(write.target, (write.left, write.flush)) {
-                let stale = self.writes.remove(idx);
-                self.spare.push(stale.keys);
-            } else {
-                idx += 1;
-            }
-        }
-        let mut consume: Option<(usize, usize)> = None;
-        let mut max_done = 0usize;
-        let mut any_live = false;
-        let mut older = false;
+        self.drop_where(|w| w.leads(record, keys, target) && !w.stands());
+        let (mut consume, mut done, mut any_live, mut older, mut led) =
+            (None, 0, false, false, false);
         for (at, write) in self.writes.iter().enumerate() {
-            if !matches(write) {
+            if !write.leads(record, keys, target) {
                 continue;
             }
             any_live = true;
-            max_done = max_done.max(write.done);
+            done = done.max(write.done);
             let is_newer = write.newer_than(stamp);
             older |= is_newer;
             let exact = write.keys.len() == keys.len();
@@ -2242,6 +2249,7 @@ impl Waiting {
                 return Leading::Covered(at);
             }
             let consumable = write.stamp.is_none() || (exact && !is_newer);
+            led |= !consumable && !is_newer && stamp.is_some();
             if consumable && consume.is_none_or(|(_, len)| write.keys.len() > len) {
                 consume = Some((at, write.keys.len()));
             }
@@ -2250,13 +2258,9 @@ impl Waiting {
             return Leading::None;
         }
         if let Some((at, _)) = consume {
-            let write = self.writes.remove(at);
-            self.spare.push(write.keys);
+            self.spare.push(self.writes.remove(at).keys);
         }
-        Leading::Use {
-            done: max_done,
-            older,
-        }
+        Leading::Use(done, older, led)
     }
 
     fn keep(
@@ -2269,13 +2273,16 @@ impl Waiting {
         stamp: Option<u32>,
     ) {
         if self.writes.len() >= Self::MOST {
-            let evict = self
-                .writes
-                .iter()
-                .position(|w| !w.record.stands(w.target, (w.left, w.flush)))
-                .unwrap_or(0);
+            let led = self.writes.iter().rposition(|w| {
+                w.leads(record, keys, target)
+                    && (w.stamp.is_none() || (stamp.is_some() && !w.newer_than(stamp)))
+            });
+            let stale = self.writes.iter().position(|w| !w.stands());
+            let evict = stale.or(led).unwrap_or(0);
             let oldest = self.writes.remove(evict);
-            oldest.leave_out();
+            if Some(evict) != led {
+                oldest.leave_out();
+            }
             self.spare.push(oldest.keys);
         }
         let mut kept = self.spare.pop().unwrap_or_default();
@@ -2292,26 +2299,30 @@ impl Waiting {
     }
 
     fn write_at(&mut self, at: usize, tick: u16) -> bool {
-        let Some(write) = self.writes.get_mut(at) else {
-            return false;
-        };
+        let write = &mut self.writes[at];
         let (record, keys) = (&write.record, &write.keys);
-        let (from, target, epochs) = (write.done, write.target, (write.left, write.flush));
+        let (from, who, epochs) = (write.done, (write.target, tick), (write.left, write.flush));
         let done = match write.stamp {
-            Some(stamp) => record.write(keys, from, target, tick, epochs, Kept(stamp)),
-            None => record.write(keys, from, target, tick, epochs, ()),
+            Some(stamp) => record.write(keys, from, who, epochs, Kept(stamp), None),
+            None => record.write(keys, from, who, epochs, (), None),
         };
         if let Some(done) = done {
             write.done = done;
             return false;
         }
-        let write = self.writes.remove(at);
-        self.spare.push(write.keys);
+        self.spare.push(self.writes.remove(at).keys);
         true
     }
 
     fn write_on(&mut self, tick: u16) {
-        while !self.writes.is_empty() && self.write_at(0, tick) {}
+        let mut at = 0;
+        while at < self.writes.len() {
+            let (prev, rest) = self.writes.split_at(at);
+            let blocked = prev.iter().any(|w| Arc::ptr_eq(&w.record, &rest[0].record));
+            if blocked || !self.write_at(at, tick) {
+                at += 1;
+            }
+        }
     }
 }
 
@@ -2364,18 +2375,28 @@ fn write_behind<S: Stamp>(
     } else {
         0
     };
-    let (known, older) = match waiting.take_leading(record, keys, target, epochs, stamp.stated()) {
-        Leading::None => (named, false),
-        Leading::Use { done, older } => (named.max(done), older),
+    let lead = waiting.take_leading(record, keys, target, epochs, stamp.stated());
+    let (known, older, led) = match lead {
+        Leading::None => (named, false, false),
+        Leading::Use(done, older, led) => (named.max(done), older, led),
         Leading::Covered(at) => {
             waiting.write_at(at, read.tick);
             waiting.write_on(read.tick);
             return;
         }
     };
+    let mut reclaim = |from, to| {
+        waiting.drop_where(|w| {
+            (from..=to).contains(&w.keys.len())
+                && w.leads(record, keys, target)
+                && !w.newer_than(stamp.stated())
+        });
+    };
+    let on_stamped = led.then_some(&mut reclaim as &mut dyn FnMut(usize, usize));
+    let who = (target, read.tick);
     let done = match (older, stamp.stated()) {
-        (true, Some(at)) => record.write(keys, known, target, read.tick, epochs, Kept(at)),
-        _ => record.write(keys, known, target, read.tick, epochs, stamp),
+        (true, Some(at)) => record.write(keys, known, who, epochs, Kept(at), on_stamped),
+        _ => record.write(keys, known, who, epochs, stamp, on_stamped),
     };
     if let Some(done) = done.filter(|&done| done < keys.len()) {
         waiting.keep(record, keys, done, target, *read, stamp.stated());
@@ -2710,14 +2731,13 @@ pub(super) fn decide_behind<'p, 'h>(
         text_key,
         |target| {
             // Re-read leaves after flush_stands; see PrefixRecord::stands.
-            !refused.get()
-                && affinity.leaves_match(leaves.0)
-                && sends_to(target)
-                && ((affinity.flush_stands(target.id, leaves.1) && affinity.leaves_match(leaves.0))
-                    || {
-                        refused.set(true);
-                        false
-                    })
+            if refused.get() || !affinity.leaves_match(leaves.0) || !sends_to(target) {
+                return false;
+            }
+            let stands =
+                affinity.flush_stands(target.id, leaves.1) && affinity.leaves_match(leaves.0);
+            refused.set(!stands);
+            stands
         },
         hashed,
         &|_, _, _| None,
