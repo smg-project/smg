@@ -741,8 +741,6 @@ The lists below take the rows in that order.
 - It stands no further than the first load poll that finds the sample 30 seconds old.
   Past that poll the worker has no report.
 
-- Use `view.max_report_age_ms` to age out reports for the affected scorers and KV gates.
-
 - Overload is a separate latched verdict.
 
 **Requests in flight.**

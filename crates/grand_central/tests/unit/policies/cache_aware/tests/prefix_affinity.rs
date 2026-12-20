@@ -839,8 +839,6 @@ bindings:
 
     let decay_yaml = "
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   p:
     score:

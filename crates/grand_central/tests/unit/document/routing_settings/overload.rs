@@ -148,7 +148,6 @@ fn disabled_protection_and_each_missing_threshold_are_printed_exactly() {
             limits_of(&document, "single"),
             json!({ "load_limits": { "single": [alone] } })
         );
-        assert_eq!(document.view.max_report_age_ms, None);
     }
 }
 
