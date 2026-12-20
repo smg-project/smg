@@ -1277,6 +1277,47 @@ python3 scripts/multiturn_trace.py --out trace.jsonl --duration-s 480 --sessions
 replay --trace trace.jsonl --words-per-block 64 --max-output 200 --speedup 1 --limit 0 ...
 ```
 
+### Comparing two runs (`fidelity`)
+
+The `fidelity` binary (`cargo run --release -p mock-worker --bin fidelity`)
+compares two `replay` output folders (`--reference <dir>` against
+`--candidate <dir>`) by joining their `requests.csv` files on `row` and
+printing one `RESULT metric=<name> value=<number> unit=<unit> noise=<number|na>`
+line per measure on stdout (row counts, dropped rows, comparability warnings
+and gate failures go to stderr):
+
+```bash
+fidelity --reference ref-out/ --candidate cand-out/ \
+  --reference-repeat ref2-out/ \
+  --max ttft_p50_rel_err=15 --max cached_tokens_mae_share=0.05
+```
+
+- **Timing** (unit `pct`, over joined rows with `status=ok` on both sides and
+  non-empty cells): `ttft_p50_rel_err`, `ttft_p90_rel_err`, `ttft_p99_rel_err`,
+  `ttft_mape`, `itl_mean_p50_rel_err`, `itl_mean_p90_rel_err`,
+  `itl_mean_p99_rel_err`, `itl_mean_mape`, `latency_p50_rel_err`,
+  `latency_p90_rel_err`, `latency_p99_rel_err`, `latency_mape`. Percentile
+  relative errors keep their sign, `(cand - ref) / ref * 100` (positive:
+  candidate is slower than reference; negative: faster); MAPE is the mean of
+  absolute per-row percentage errors.
+- **Cache** (unit `ratio`, over both-ok joined rows): `cached_tokens_mae_share`
+  (mean `|cand - ref| / ref_prompt_tokens`) and `prefix_reuse_diff`
+  (`|cand_reuse - ref_reuse|` over aggregate `sum(cached) / sum(prompt)`).
+- **Agreement** (unit `ratio`): `prompt_tokens_match` and
+  `completion_tokens_match` (share of both-ok joined rows with equal counts;
+  any prompt-size mismatch warns on stderr because timing comparisons are then
+  unsound), and `status_match` (share of all joined rows agreeing on
+  `status == "ok"` vs failure).
+- **Noise floor**: `--reference-repeat <dir>` runs the same measures between
+  the reference and its repeat and prints their absolute values as `noise=`
+  (`noise=na` without it). A candidate with `|value| <= noise` is within
+  run-to-run variance and not a real fidelity gap; investigate measures clearly
+  above `noise`.
+- **Exit codes**: `--max <metric>=<value>` (repeatable) bounds `|value|` and
+  exits `1` after printing every `RESULT` line if any named measure exceeds its
+  bound or is `na`. An unknown metric name, unreadable/malformed CSV or empty
+  join exits `2`.
+
 ### Long runs
 
 For a run of hours, keep one gateway and one fleet up and start the replayer
