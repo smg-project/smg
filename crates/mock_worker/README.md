@@ -1315,8 +1315,9 @@ fidelity --reference ref-out/ --candidate cand-out/ \
   because timing comparisons are then unsound), and `status_mismatch` (share of
   all joined rows disagreeing on `status == "ok"` vs failure).
 - **Noise floor**: `--reference-repeat <dir>` runs the same measures between
-  the reference and its repeat over the exact rows matched by `--candidate`
-  (printing `noise=na` if the repeat does not cover them all, or when omitted)
+  the reference and its repeat, scoping each measure to the exact rows that
+  measure used on `--candidate` (printing `noise=na` for a measure if the
+  repeat is missing, failed, or left empty any of those rows, or when omitted)
   and prints their absolute values as `noise=`. Every measure is zero at
   perfection, so a candidate with `|value| <= noise` is within run-to-run
   variance and not a real fidelity gap; investigate measures clearly above

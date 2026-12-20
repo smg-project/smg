@@ -687,7 +687,17 @@ mod tests {
             "sr.csv",
         )
         .expect("sr");
-        assert!(compare(&leg_ref, &new_cand, Some(&shifted_rep)).is_err());
+        let leg_cand = parse_requests_csv(
+            &format!("{th}\n10,512,0,ok,100,10,0,10.0,50.0,2.0\n"),
+            "lc.csv",
+        )
+        .expect("lc");
+        assert!(compare(&leg_ref, &leg_cand, Some(&shifted_rep))
+            .expect_err("full ref vs repeat scan")
+            .contains("row 1: trace_ts_ms 10 vs 20 (reference vs reference-repeat)"));
+        assert!(compare(&leg_ref, &new_cand, Some(&shifted_rep))
+            .expect_err("shifted repeat")
+            .contains("row 1: trace_ts_ms 10 vs 20 (reference vs reference-repeat)"));
         let shifted_rep_same_ts = parse_requests_csv(
             &format!("{trh}\n10,512,0,ok,100,10,0,30.0,50.0,2.0,1\n"),
             "sr2.csv",

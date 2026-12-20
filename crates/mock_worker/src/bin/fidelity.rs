@@ -83,8 +83,20 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         log_counts("reference-repeat", "matched", rc);
         if rc.joined_rows < rc.reference_rows {
             eprintln!(
-                "warning (reference-repeat): covered only {} of {} candidate-matched rows; noise reported as na",
+                "warning (reference-repeat): covered only {} of {} candidate-matched rows",
                 rc.joined_rows, rc.reference_rows
+            );
+        }
+        let no_noise: Vec<_> = report
+            .measures
+            .iter()
+            .filter(|m| m.value.is_some() && m.noise.is_none())
+            .map(|m| m.metric)
+            .collect();
+        if !no_noise.is_empty() {
+            eprintln!(
+                "warning (reference-repeat): noise is na for {}; see the reference-repeat lines above for missing, failed or zero-reference rows",
+                no_noise.join(", ")
             );
         }
     }
