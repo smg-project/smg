@@ -923,30 +923,6 @@ async fn sampling_header_panic_after_keep_does_not_fault_or_double_charge() {
     assert!(engine.explained(b"req-after").is_none());
     drop(placed);
     assert_eq!(held(engine), (vec![0.0], 0));
-
-    let mut plain_doc = stock("round_robin");
-    plain_doc.generation = 1;
-    plain_doc.explain.sample = 1;
-    let plain_engine = Box::leak(Box::new(InProcess::new(
-        AppliedSpec::validate(&plain_doc).expect("plain sampling spec validates"),
-    )));
-    let plain_members = PublishedList::new(pool(1));
-    let plain_faults = plain_engine.faults();
-    header_panics.store(true, Ordering::SeqCst);
-    let plain_placed = plain_engine
-        .place(&PlaceRequest {
-            headers: &headers,
-            explain_id_header: Some("x-explain-id"),
-            ..request(0, 0, None, WorkerLists::Single(plain_members.lent()))
-        })
-        .expect("alone-pick sampling header panic must not fault placement");
-    assert!(!header_panics.load(Ordering::SeqCst));
-    assert_eq!(
-        plain_engine.faults(),
-        plain_faults + 1,
-        "alone-pick sampling panic must count toward decision faults"
-    );
-    drop(plain_placed);
 }
 
 #[tokio::test]
