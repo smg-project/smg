@@ -140,9 +140,9 @@ pub enum ThinkingToggle {
 /// and what its default value is, from the template's text. A `thinking`
 /// variable counts where the template's code reads it
 /// (`mentions_thinking_variable`), not where its prose prints the word. A
-/// state built from the template settles the key and the default by the
-/// template's own renders where they say
-/// (`ChatTemplateState::rendered_thinking_key`,
+/// state built from the template drops a boolean key the template never
+/// reads from its context (`ContextNames`), and settles the rest by its
+/// renders where they say (`ChatTemplateState::rendered_thinking_key`,
 /// `ChatTemplateState::rendered_thinking_default`): this is the answer
 /// where they do not.
 pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
