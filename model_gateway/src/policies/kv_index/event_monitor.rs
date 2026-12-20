@@ -12,7 +12,7 @@
 //! - `stop` — signals shutdown to all tasks, clears state
 //!
 //! A subscription's work is split by stage:
-//! - the collector: one task a worker (slots, connecting, reconnecting, the stream read
+//! - the collector: one task a slot (slots, connecting, reconnecting, the stream read
 //!   loop, the pushed load records, the worker's departure);
 //! - `admission.rs`: one stream's state (per-rank cursors, gap recovery, relay snapshots,
 //!   the metrics around an applied batch);
@@ -79,7 +79,7 @@ pub struct KvEventMonitor {
     /// Per-model block sizes from KV events or `WorkerSpec`, read by `CacheAwarePolicy` to
     /// chunk request tokens. `Arc` so subscription tasks update it from events.
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
-    /// The subscriptions' lifecycle: one task a worker, started and ended under the slot
+    /// The subscriptions' lifecycle: one task a slot, started and ended under the slot
     /// lock. Its host is the index side, which shares the two maps above.
     collector: KvEventCollector<IndexHost>,
     /// Periodic index-shape publication; dropping the monitor aborts it. Set once by

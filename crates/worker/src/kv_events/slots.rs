@@ -16,6 +16,10 @@ struct Member {
     kind: SubscriptionKind,
 }
 
+/// Whether a stream may reach a worker object: the registry holds it.
+pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
+type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
+
 /// One slot: its members by worker URL, and its task.
 struct EngineSlot<T> {
     members: HashMap<String, Member>,
@@ -34,11 +38,11 @@ impl<T> Default for EngineSlot<T> {
 impl<T> EngineSlot<T> {
     /// The stream the members ask for, its carrier and the carrier's model:
     /// events where a member asks for them, carried by the lowest rank that
-    /// asks for that kind. A member whose object is gone asks for nothing.
-    fn wants(&self) -> Option<(SubscriptionKind, Arc<dyn Worker>, String)> {
+    /// asks for that kind. Only a member whose object `held` passes asks.
+    fn wants(&self, held: Held<'_>) -> Option<Wanted> {
         self.members
             .iter()
-            .filter_map(|(url, member)| Some((url, member, member.worker.upgrade()?)))
+            .filter_map(|(url, member)| Some((url, member, member.worker.upgrade().filter(held)?)))
             .min_by_key(|(url, member, worker)| {
                 let loads = member.kind != SubscriptionKind::Events;
                 (loads, worker.dp_rank(), *url)
@@ -133,10 +137,10 @@ impl<T> Slots<T> {
         self.keys.get(worker_url).map(String::as_str)
     }
 
-    pub(super) fn workers(&self, key: &str) -> Vec<Arc<dyn Worker>> {
+    pub(super) fn workers(&self, key: &str, held: Held<'_>) -> Vec<Arc<dyn Worker>> {
         let slot = self.engines.get(key);
         let members = slot.into_iter().flat_map(|slot| slot.members.values());
-        let live = members.filter_map(|member| member.worker.upgrade());
+        let live = members.filter_map(|member| member.worker.upgrade().filter(held));
         live.collect()
     }
 
@@ -150,8 +154,8 @@ impl<T> Slots<T> {
     }
 
     /// [`EngineSlot::wants`] of the slot under `key`.
-    pub(super) fn wants(&self, key: &str) -> Option<(SubscriptionKind, Arc<dyn Worker>, String)> {
-        self.engines.get(key)?.wants()
+    pub(super) fn wants(&self, key: &str, held: Held<'_>) -> Option<Wanted> {
+        self.engines.get(key)?.wants(held)
     }
 
     fn prune(&mut self, key: &str) {
@@ -166,7 +170,7 @@ impl<T> Slots<T> {
 mod tests {
     use std::sync::Arc;
 
-    use super::Slots;
+    use super::{Held, Slots};
     use crate::{
         identity::basic::{ConnectionMode, Worker},
         kv_events::SubscriptionKind::{self, Events, Loads},
@@ -188,7 +192,7 @@ mod tests {
 
     /// What the slot under [`ENGINE`] wants: the kind, the carrier's rank and the model.
     fn wanted(slots: &Slots<u8>) -> Option<(SubscriptionKind, Option<usize>, String)> {
-        let (kind, carrier, model) = slots.wants(ENGINE)?;
+        let (kind, carrier, model) = slots.wants(ENGINE, &|_| true)?;
         Some((kind, carrier.dp_rank(), model))
     }
 
@@ -248,11 +252,12 @@ mod tests {
         assert_eq!(slots.key_of(url), None, "a drain forgets the URLs too");
     }
 
-    /// The workers of a slot are its members whose objects are alive.
+    /// The workers of a slot are its members whose objects are alive and
+    /// held: no other is reached by a stream, and no other carries one.
     #[test]
-    fn a_slots_workers_are_its_live_members() {
+    fn a_slots_workers_are_its_live_members_that_are_held() {
         let mut slots = Slots::<u8>::default();
-        assert!(slots.workers(ENGINE).is_empty(), "no slot");
+        assert!(slots.workers(ENGINE, &|_| true).is_empty(), "no slot");
 
         let mut workers: Vec<_> = (0..3).map(rank_worker).collect();
         for worker in &workers {
@@ -260,17 +265,25 @@ mod tests {
         }
         let elsewhere = rank_worker(3);
         slots.join("grpc://elsewhere:9000", &elsewhere, "m".to_string(), Loads);
-        let ranks = |slots: &Slots<u8>| {
-            let workers = slots.workers(ENGINE);
+        let ranks = |slots: &Slots<u8>, held: Held<'_>| {
+            let workers = slots.workers(ENGINE, held);
             let mut ranks: Vec<_> = workers.iter().map(|worker| worker.dp_rank()).collect();
             ranks.sort_unstable();
             ranks
         };
-        assert_eq!(ranks(&slots), [Some(0), Some(1), Some(2)]);
+        assert_eq!(ranks(&slots, &|_| true), [Some(0), Some(1), Some(2)]);
+        let not_rank_two: Held<'_> = &|worker| worker.dp_rank() != Some(2);
+        assert_eq!(ranks(&slots, not_rank_two), [Some(0), Some(1)]);
+        let carrier = slots.wants(ENGINE, &|worker| worker.dp_rank() != Some(0));
+        assert_eq!(
+            carrier.and_then(|(_, carrier, _)| carrier.dp_rank()),
+            Some(1),
+            "a member that is not held carries nothing"
+        );
 
         workers.remove(1);
         assert_eq!(
-            ranks(&slots),
+            ranks(&slots, &|_| true),
             [Some(0), Some(2)],
             "a member whose object is gone is no worker of the slot"
         );

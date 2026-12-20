@@ -18,20 +18,19 @@ use crate::{
     worker::{ProfileOptions, WorkerLoadResponse},
 };
 
-/// An engine whose streams of load records a case feeds. Every open stream
-/// takes each record sent, as each stream of an engine carries every rank's.
+/// An engine whose streams of load records a case feeds. An open stream
+/// takes each record sent, or those of the one rank its call named.
 #[derive(Clone, Debug, Default)]
 struct FedEngine(Arc<Fed>);
 
 #[derive(Debug, Default)]
 struct Fed {
-    streams: parking_lot::Mutex<Vec<mpsc::UnboundedSender<KvEventBatch>>>,
+    streams: parking_lot::Mutex<Vec<(Option<usize>, mpsc::UnboundedSender<KvEventBatch>)>>,
     calls: AtomicUsize,
 }
 
 impl FedEngine {
-    /// The worker of `rank` among the four of the engine at `base`,
-    /// connected to this engine.
+    /// The worker of `rank` of the four of this engine, at `base`.
     fn rank(&self, base: &str, rank: usize) -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(base)
@@ -44,7 +43,6 @@ impl FedEngine {
         )
     }
 
-    /// The subscribe calls the engine got so far.
     fn calls(&self) -> usize {
         self.0.calls.load(Ordering::Relaxed)
     }
@@ -52,15 +50,18 @@ impl FedEngine {
     /// The streams still open: one whose reader is gone is closed.
     fn open(&self) -> usize {
         let mut streams = self.0.streams.lock();
-        streams.retain(|stream| !stream.is_closed());
+        streams.retain(|(_, stream)| !stream.is_closed());
         streams.len()
     }
 
-    /// The load record of `rank`, `running` requests, on every open stream.
+    /// `rank`'s load record on every open stream that carries the rank.
     fn send(&self, rank: i32, running: u32) {
         let batch = load_of(rank, running);
-        let mut streams = self.0.streams.lock();
-        streams.retain(|stream| stream.send(batch.clone()).is_ok());
+        for (only, stream) in self.0.streams.lock().iter() {
+            if only.is_none_or(|only| i32::try_from(only) == Ok(rank)) {
+                let _ = stream.send(batch.clone());
+            }
+        }
     }
 }
 
@@ -126,8 +127,15 @@ impl EngineConnection for FedEngine {
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records_for(None).await
+    }
+
+    async fn subscribe_load_records_for(
+        &self,
+        only: Option<usize>,
+    ) -> Result<LoadRecordStream, Status> {
         let (stream, records) = mpsc::unbounded_channel();
-        self.0.streams.lock().push(stream);
+        self.0.streams.lock().push((only, stream));
         self.0.calls.fetch_add(1, Ordering::Relaxed);
         Ok(Box::pin(futures::stream::unfold(
             records,
@@ -160,8 +168,8 @@ fn object(worker: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(worker).addr()
 }
 
-/// A load sink that notes each record that reaches it: the worker object,
-/// the rank and the running requests.
+/// A load sink that notes each record: the worker object it reaches, the
+/// rank and the running requests.
 #[derive(Default)]
 struct Reached(parking_lot::Mutex<Vec<(usize, i32, u32)>>);
 
@@ -214,8 +222,8 @@ fn objects<'a>(workers: impl IntoIterator<Item = &'a Arc<dyn Worker>>) -> Vec<us
     objects
 }
 
-/// A collector whose load sink notes what reaches it, the engine its
-/// workers connect to, and the workers added for the engine's load records.
+/// A collector, the engine its workers connect to, the workers added for
+/// the engine's load records, and a load sink that notes what reaches them.
 struct Bed {
     collector: KvEventCollector<RecordingHost>,
     engine: FedEngine,
@@ -248,18 +256,15 @@ impl Bed {
         }
     }
 
-    /// The record of `rank` as it reaches `worker`.
     fn at(worker: &Arc<dyn Worker>, rank: i32, running: u32) -> (usize, i32, u32) {
         (object(worker), rank, running)
     }
 
-    /// Wait for `count` records to have reached the sink, and return them.
     async fn reached(&self, count: usize) -> Vec<(usize, i32, u32)> {
         records(&self.reached, count).await
     }
 
-    /// Whether `worker` carries a stream: a stream's counters are its
-    /// carrier's.
+    /// Whether `worker` carries a stream: a stream's counters are its own.
     fn carries(worker: &Arc<dyn Worker>) -> bool {
         let state = worker.runtime_state();
         state.is_some_and(|state| state.kv_event_totals().is_some())
@@ -298,12 +303,12 @@ async fn the_rank_workers_of_an_engine_share_one_stream_of_load_records() {
 }
 
 /// A rank that registers while its engine's stream runs is reached by it
-/// with no second stream. One that leaves is reached no more, and the
-/// stream goes on for the others.
+/// with no second stream, though the stream began with one rank: its call
+/// named no rank.
 #[tokio::test]
-async fn a_rank_joins_and_leaves_a_running_stream_with_no_restart() {
+async fn a_rank_joins_a_running_stream_with_no_second_stream() {
     let base = "grpc://shared-joins:9000";
-    let bed = Bed::of(base, 2).await;
+    let bed = Bed::of(base, 1).await;
     // Rank 2 is not registered: its record reaches nobody. Rank 0's record
     // behind it says that the stream has passed it.
     bed.engine.send(2, 20);
@@ -331,13 +336,42 @@ async fn a_rank_joins_and_leaves_a_running_stream_with_no_restart() {
         bed.collector.slot_ids(late.url()).await,
     );
     assert_eq!(carried, joined, "one slot for the engine's ranks");
+    bed.collector.stop().await;
+}
 
-    bed.collector.on_worker_removed(late.url()).await;
-    bed.engine.send(2, 22);
-    bed.engine.send(1, 6);
-    assert_eq!(bed.reached(3).await[2], Bed::at(&bed.ranks[1], 1, 6));
-    assert_eq!(bed.engine.calls(), 1, "the stream goes on for the others");
-    assert_eq!(bed.collector.slot_ids(late.url()).await, (None, None));
+/// A rank's removal returns only once the stream that reaches the rank has
+/// ended, whoever told it to stop: here the carrier's removal, still
+/// waiting. No record reaches the rank after that.
+#[tokio::test]
+async fn a_ranks_removal_returns_after_the_end_of_the_stream_that_reaches_it() {
+    let bed = Bed::of("grpc://shared-waits:9000", 3).await;
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    // One poll: the carrier leaves and its stream is told to stop. The task
+    // has not run since, and a record of rank 1 stands ready on its stream.
+    let mut carrier = std::pin::pin!(bed.collector.on_worker_removed(bed.ranks[0].url()));
+    assert!(std::future::Future::poll(carrier.as_mut(), &mut cx).is_pending());
+    bed.engine.send(1, 7);
+    let mut sibling = std::pin::pin!(bed.collector.on_worker_removed(bed.ranks[1].url()));
+    assert!(
+        std::future::Future::poll(sibling.as_mut(), &mut cx).is_pending(),
+        "the rank's removal waits for the end of the stream that reaches it"
+    );
+    sibling.await;
+    let reached = bed.reached.records();
+    carrier.await;
+
+    wait_until("a stream opens for the rank left", || {
+        bed.engine.calls() == 2 && bed.engine.open() == 1
+    })
+    .await;
+    bed.engine.send(1, 8);
+    bed.engine.send(2, 9);
+    let after: Vec<_> = bed.reached(reached.len() + 1).await;
+    assert_eq!(
+        after[reached.len()..],
+        [Bed::at(&bed.ranks[2], 2, 9)],
+        "no record reaches the rank once its removal is back"
+    );
     bed.collector.stop().await;
 }
 
@@ -395,27 +429,36 @@ async fn the_end_of_a_stream_starts_the_next_with_no_caller_left() {
     let url = bed.ranks[0].url().to_string();
     {
         // One poll: the carrier leaves, its stream is told to stop, and the
-        // removal waits for the task's end. Then the removal is dropped.
+        // removal waits for the task's end. An add of the worker behind it
+        // waits too. Then both are dropped.
         let mut removal = std::pin::pin!(bed.collector.on_worker_removed(&url));
         let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
         assert!(
             std::future::Future::poll(removal.as_mut(), &mut cx).is_pending(),
             "the removal waits for the old task to end"
         );
+        let add = bed
+            .collector
+            .on_worker_added(&bed.ranks[0], SubscriptionKind::Loads);
+        assert!(std::future::Future::poll(std::pin::pin!(add).as_mut(), &mut cx).is_pending());
     }
     wait_until("the old task's exit starts the next stream", || {
         bed.engine.calls() == 2 && bed.engine.open() == 1
     })
     .await;
+    assert_eq!(
+        reach(&bed.collector, bed.ranks[1].url()).await,
+        objects(&bed.ranks[1..]),
+        "the add dropped behind the ending stream filed nothing"
+    );
     bed.engine.send(1, 41);
     assert_eq!(bed.reached(1).await, [Bed::at(&bed.ranks[1], 1, 41)]);
     bed.collector.stop().await;
 }
 
-/// An add dropped while it waits for the stream it replaces to end files
-/// nothing (a host may run the add under a timeout): the old task's exit
-/// starts the stream of the ranks that are left, and the object given is
-/// reached by no stream until it is added again.
+/// An add dropped while it waits for the stream it replaces to end (a host
+/// may run it under a timeout) files nothing: the old task's exit starts
+/// the stream of the ranks left, which the object joins at its next add.
 #[tokio::test]
 async fn an_add_dropped_in_its_wait_files_nothing() {
     let base = "grpc://shared-dropped:9000";
@@ -445,7 +488,6 @@ async fn an_add_dropped_in_its_wait_files_nothing() {
     );
     assert_eq!(bed.collector.slot_ids(carrier.url()).await, (None, None));
 
-    // The next add of the object joins the stream that runs.
     bed.collector
         .on_worker_added(&carrier, SubscriptionKind::Loads)
         .await;
@@ -459,26 +501,17 @@ async fn an_add_dropped_in_its_wait_files_nothing() {
     bed.collector.stop().await;
 }
 
-/// A rank registered again takes its place among the workers the stream
-/// reaches, with no restart. Where it carries the stream, the stream
-/// restarts, and reaches the new object.
+/// A rank registered again ends the stream that reaches the object it
+/// replaces. The add returns once that task has ended, and the next stream
+/// reaches the new object.
 #[traced_test]
 #[tokio::test]
-async fn a_re_registered_rank_restarts_the_stream_only_where_it_carries_it() {
+async fn a_re_registered_rank_restarts_the_stream_for_its_new_object() {
     let base = "grpc://shared-again:9000";
     let bed = Bed::of(base, 4).await;
     let again = bed.engine.rank(base, 2);
     bed.collector
         .on_worker_added(&again, SubscriptionKind::Loads)
-        .await;
-    bed.engine.send(2, 50);
-    assert_eq!(bed.reached(1).await, [Bed::at(&again, 2, 50)]);
-    assert_eq!(bed.engine.calls(), 1);
-    assert!(!logs_contain("Restarting KV event subscription"));
-
-    let carrier = bed.engine.rank(base, 0);
-    bed.collector
-        .on_worker_added(&carrier, SubscriptionKind::Loads)
         .await;
     assert!(logs_contain(
         "Restarting KV event subscription for a re-registered worker"
@@ -487,51 +520,51 @@ async fn a_re_registered_rank_restarts_the_stream_only_where_it_carries_it() {
         bed.engine.calls() == 2 && bed.engine.open() == 1
     })
     .await;
-    bed.engine.send(0, 51);
-    bed.engine.send(2, 52);
     assert_eq!(
-        bed.reached(3).await[1..],
-        [Bed::at(&carrier, 0, 51), Bed::at(&again, 2, 52)]
+        reach(&bed.collector, again.url()).await,
+        objects([&bed.ranks[0], &bed.ranks[1], &again, &bed.ranks[3]]),
+        "the new object in place of the one it replaced"
     );
+    bed.engine.send(2, 50);
+    assert_eq!(bed.reached(1).await, [Bed::at(&again, 2, 50)]);
+
+    bed.collector
+        .on_worker_added(&again, SubscriptionKind::Loads)
+        .await;
+    assert_eq!(bed.engine.calls(), 2, "the same object again");
     bed.collector.stop().await;
 }
 
-/// A replacement that streams nothing takes its rank out of the workers
-/// the stream reaches. The stream goes on unless the rank carried it.
+/// A replacement that streams nothing takes its rank out of the engine's
+/// stream as a removal does: the stream ends, and one opens for the others.
 #[traced_test]
 #[tokio::test]
-async fn a_replacement_that_streams_nothing_leaves_the_engines_stream_to_the_others() {
+async fn a_replacement_that_streams_nothing_ends_the_stream_that_reached_its_rank() {
     let base = "grpc://shared-nothing:9000";
     let bed = Bed::of(base, 3).await;
     bed.collector
         .on_worker_added_without_stream(&bed.engine.rank(base, 2))
         .await;
-    bed.engine.send(2, 60);
-    bed.engine.send(1, 61);
-    assert_eq!(bed.reached(1).await, [Bed::at(&bed.ranks[1], 1, 61)]);
-    assert_eq!(bed.engine.calls(), 1, "the stream goes on");
-    assert!(!logs_contain("Ending the KV event subscription"));
-
-    bed.collector
-        .on_worker_added_without_stream(&bed.engine.rank(base, 0))
-        .await;
     assert!(logs_contain(
         "Ending the KV event subscription of a replaced worker"
     ));
-    wait_until("the stream opens again under rank 1", || {
+    wait_until("a stream opens for the ranks left", || {
         bed.engine.calls() == 2 && bed.engine.open() == 1
     })
     .await;
-    bed.engine.send(0, 62);
-    bed.engine.send(1, 63);
-    assert_eq!(bed.reached(2).await[1], Bed::at(&bed.ranks[1], 1, 63));
+    assert_eq!(
+        reach(&bed.collector, bed.ranks[0].url()).await,
+        objects(&bed.ranks[..2])
+    );
+    bed.engine.send(2, 60);
+    bed.engine.send(1, 61);
+    assert_eq!(bed.reached(1).await, [Bed::at(&bed.ranks[1], 1, 61)]);
     bed.collector.stop().await;
 }
 
-/// A worker that asks for its engine's events keeps a stream of its own,
-/// beside the one its engine's other ranks share for their load records:
-/// rank 0 of the engine, or a worker at the engine's own address, which
-/// stands for the whole engine. Each stream's records reach its own workers.
+/// A worker that asks for its engine's events keeps a stream of its own
+/// beside the one that the other ranks share: rank 0, or a worker at the
+/// engine's address, which stands for the whole engine.
 #[tokio::test]
 async fn an_events_subscription_stays_its_workers_own() {
     for (base, whole) in [
@@ -596,11 +629,8 @@ async fn an_events_subscription_stays_its_workers_own() {
 }
 
 /// A rank registered again for the other kind of stream moves to that
-/// kind's slot. The slot it leaves follows as at a removal: its own events
-/// stream ends, and the engine's stream of load records goes on for the
-/// others, under another rank where it carried it. The end of the shared
-/// stream that it carried clears no flag of its own stream, which runs by
-/// then.
+/// kind's slot once the stream of the slot it leaves has ended. The end of
+/// a shared stream clears no flag of its carrier, whose own may run by then.
 #[tokio::test]
 async fn a_rank_registered_again_for_another_kind_moves_to_that_kinds_slot() {
     let base = "grpc://shared-moves:9000";
@@ -617,43 +647,50 @@ async fn a_rank_registered_again_for_another_kind_moves_to_that_kinds_slot() {
     let stays = ranks[2].url();
     let (loads, _) = collector.slot_ids(stays).await;
     let calls = |count| tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(count));
+    calls(1).await.expect("the engine's stream subscribes");
 
-    // Rank 1, for its events now: a stream of its own, and the others' goes on.
+    // Rank 1, for its events: its own stream, and a new one for the others.
     let events = engine.rank_worker(base, 1, 4);
     collector
         .on_worker_added(&events, SubscriptionKind::Events)
         .await;
-    calls(2).await.expect("the rank's own stream subscribes");
+    calls(3).await.expect("both streams subscribe");
     let (own, _) = collector.slot_ids(events.url()).await;
-    assert!(own.is_some() && own != loads, "a stream of its own");
-    assert_eq!(collector.slot_ids(stays).await, (loads, None));
+    let (shared, _) = collector.slot_ids(stays).await;
+    assert!(own.is_some() && shared.is_some() && own != shared);
+    assert_ne!(shared, loads, "the stream that reached the rank has ended");
     assert_eq!(
         reach(&collector, stays).await,
-        objects([&ranks[0], &ranks[2], &ranks[3]]),
-        "the shared stream reaches the rank no more"
+        objects([&ranks[0], &ranks[2], &ranks[3]])
     );
 
-    // And for its load records again: back among the engine's ranks, on the
-    // turn that ends its own stream.
+    // And for its load records again: it joins the stream that runs.
     let back = engine.rank_worker(base, 1, 4);
     collector
         .on_worker_added(&back, SubscriptionKind::Loads)
         .await;
-    assert_eq!(collector.slot_ids(back.url()).await, (loads, None));
+    assert_eq!(collector.slot_ids(back.url()).await, (shared, None));
     assert_eq!(
         reach(&collector, stays).await,
-        objects([&ranks[0], &back, &ranks[2], &ranks[3]]),
-        "the shared stream reaches the object that came back"
+        objects([&ranks[0], &back, &ranks[2], &ranks[3]])
     );
 
-    // Rank 0 carries the shared stream: it moves out, and the stream starts
-    // again under the lowest rank left, beside rank 0's own. The new object
-    // has the runtime of the one it replaces, as in a registry.
+    // Rank 0 carries the shared stream. Its removal is dropped on its first
+    // turn, and its next object, with the same runtime as in a registry,
+    // asks for events before that stream's task has ended.
+    {
+        let mut removal = std::pin::pin!(collector.on_worker_removed(ranks[0].url()));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(std::future::Future::poll(removal.as_mut(), &mut cx).is_pending());
+    }
     let carrier = engine.rank_worker(base, 0, 4);
     assert!(carrier.inherit_shared_state_from(ranks[0].as_ref()));
     collector
         .on_worker_added(&carrier, SubscriptionKind::Events)
         .await;
+    calls(5)
+        .await
+        .expect("its own stream, and the others' again");
     let totals = carrier
         .runtime_state()
         .and_then(|state| state.kv_event_totals());
@@ -661,18 +698,156 @@ async fn a_rank_registered_again_for_another_kind_moves_to_that_kinds_slot() {
         totals.is_some_and(|totals| totals.events_subscribed),
         "the end of the shared stream left the flag of the rank's own stream"
     );
-    calls(4).await.expect("both streams subscribe");
-    let (shared, _) = collector.slot_ids(stays).await;
-    let (own, _) = collector.slot_ids(carrier.url()).await;
-    assert!(shared.is_some() && shared != loads, "a new shared stream");
-    assert!(own.is_some() && own != shared, "beside the rank's own");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let asked: Vec<bool> = engine
-        .calls()
-        .iter()
-        .map(|(request, _)| request.loads_only)
+    let asked = engine.calls();
+    let loads_only = asked.iter().filter(|(request, _)| request.loads_only);
+    assert_eq!((loads_only.count(), asked.len()), (3, 5));
+    collector.stop().await;
+}
+
+/// A stream reaches, and is carried by, only workers that the registry
+/// holds: at a join, and at its start behind a carrier that left. A host
+/// keeps the handle of a worker that it removes alive through the removal.
+#[tokio::test]
+async fn a_stream_reaches_no_rank_that_the_registry_let_go() {
+    let base = "grpc://shared-held:9000";
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+    let ranks: Vec<_> = (0..4).map(|rank| engine.rank(base, rank)).collect();
+    let mut ids = Vec::new();
+    for worker in &ranks[..3] {
+        ids.push(registry.register(Arc::clone(worker)).expect("its address"));
+        collector
+            .on_worker_added(worker, SubscriptionKind::Loads)
+            .await;
+    }
+    wait_until("the engine's stream opens", || engine.open() == 1).await;
+
+    // Rank 1 leaves the registry, and its removal is still to come.
+    assert!(registry.remove(&ids[1]).is_some());
+    registry
+        .register(Arc::clone(&ranks[3]))
+        .expect("its address");
+    collector
+        .on_worker_added(&ranks[3], SubscriptionKind::Loads)
+        .await;
+    assert_eq!(
+        reach(&collector, ranks[3].url()).await,
+        objects([&ranks[0], &ranks[2], &ranks[3]]),
+        "the join leaves out the rank that the registry let go"
+    );
+
+    assert!(registry.remove(&ids[0]).is_some());
+    collector.on_worker_removed(ranks[0].url()).await;
+    assert_eq!(
+        reach(&collector, ranks[3].url()).await,
+        objects(&ranks[2..]),
+        "and so does the stream that starts behind the carrier"
+    );
+    assert!(Bed::carries(&ranks[2]) && !Bed::carries(&ranks[1]));
+    collector.stop().await;
+}
+
+/// A stream that ended by itself, refused by its engine as unimplemented,
+/// starts again when a rank joins its slot, and then alone: neither a
+/// rank's removal nor a second add of a member subscribes again.
+#[tokio::test]
+async fn a_rank_that_joins_starts_an_ended_stream_again() {
+    let base = "grpc://shared-ended:9000";
+    let refused = || Script::Refuse(Status::unimplemented("no stream of load records"));
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        refused(),
+        refused(),
+        Script::StreamOpen(vec![Ok(load_of(2, 9))]),
+    ]));
+    let collector = new_collector();
+    let reached = Arc::new(Reached::default());
+    collector.set_load_sink(&reached);
+    let ranks: Vec<_> = (0..3)
+        .map(|rank| engine.rank_worker(base, rank, 4))
         .collect();
-    assert_eq!(asked.iter().filter(|loads_only| **loads_only).count(), 2);
-    assert_eq!(asked.len(), 4, "no stream more: {asked:?}");
+    let calls = |count| tokio::time::timeout(Duration::from_secs(2), engine.wait_calls(count));
+    let ended = || async {
+        while !collector.task_ended(ranks[0].url()).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    collector
+        .on_worker_added(&ranks[0], SubscriptionKind::Loads)
+        .await;
+    ended().await;
+
+    collector
+        .on_worker_added(&ranks[1], SubscriptionKind::Loads)
+        .await;
+    calls(2)
+        .await
+        .expect("the rank that joins gets a subscribe call");
+    ended().await;
+    collector.on_worker_removed(ranks[1].url()).await;
+    collector
+        .on_worker_added(&ranks[0], SubscriptionKind::Loads)
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(engine.calls().len(), 2, "a removal, and a second add");
+
+    collector
+        .on_worker_added(&ranks[2], SubscriptionKind::Loads)
+        .await;
+    assert_eq!(records(&reached, 1).await, [Bed::at(&ranks[2], 2, 9)]);
+    assert_eq!(engine.calls().len(), 3);
+    collector.stop().await;
+}
+
+/// A rank that moves from its own events stream to its engine's stream of
+/// load records joins that one once its own has ended. An add dropped in
+/// that wait, while the sink's cleanup waits for a permit, files nothing.
+#[tokio::test]
+async fn an_add_dropped_between_two_slots_files_nothing() {
+    let base = "grpc://shared-between:9000";
+    let engine = ScriptedEngine::new(Script::Open);
+    let collector = new_collector();
+    let ranks: Vec<_> = (0..3)
+        .map(|rank| engine.rank_worker(base, rank, 4))
+        .collect();
+    collector
+        .on_worker_added(&ranks[0], SubscriptionKind::Events)
+        .await;
+    for worker in &ranks[1..] {
+        collector
+            .on_worker_added(worker, SubscriptionKind::Loads)
+            .await;
+    }
+    let calls = |count| tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(count));
+    calls(2).await.expect("both streams subscribe");
+
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("the removal semaphore is open");
+    let moved = engine.rank_worker(base, 0, 4);
+    let add = collector.on_worker_added(&moved, SubscriptionKind::Loads);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), add)
+            .await
+            .is_err(),
+        "the add waits for the end of the rank's own stream"
+    );
+    assert_eq!(
+        reach(&collector, ranks[1].url()).await,
+        objects(&ranks[1..]),
+        "the dropped add filed nothing"
+    );
+    drop(permits);
+
+    collector
+        .on_worker_added(&moved, SubscriptionKind::Loads)
+        .await;
+    assert_eq!(
+        reach(&collector, ranks[1].url()).await,
+        objects([&moved, &ranks[1], &ranks[2]])
+    );
+    assert_eq!(engine.calls().len(), 2, "it joined the stream that runs");
     collector.stop().await;
 }

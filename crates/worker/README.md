@@ -320,12 +320,14 @@ for a host that needs them: one with gRPC or ZMQ workers, one that removes
 failed workers, one whose routing books requests, one that keeps an index of
 the engines' KV caches, one that runs the worker workflows.
 
-The KV event collector keeps one task a worker (`KvEventCollector`). A host
+The KV event collector keeps one task a stream (`KvEventCollector`). A host
 adds a worker with the `SubscriptionKind` it wants and removes it. The
-collector starts the task, restarts it when the worker is registered again
-under its address, and ends it. The rank workers of a data-parallel engine
-that ask for its load records alone (`SubscriptionKind::Loads`) share one
-task and one stream: the engine's stream carries every rank's record.
+collector starts the worker's stream, restarts it when the worker is
+registered again under its address, and ends it. The rank workers of a
+data-parallel engine that ask for its load records alone
+(`SubscriptionKind::Loads`) share one stream, which carries every rank's
+record. A rank joins that stream while it runs. A rank that leaves, or is
+registered again, ends it, and a stream starts for the ranks that are left.
 
 The collector is built over a `KvEventHost`, which says what an events
 subscription feeds: `enroll` when the subscription is added, `open` when its
@@ -409,7 +411,7 @@ is always there.
 |---|---|---|
 | `health` | | The overload thresholds. With `runtime`: the health manager, liveness, the circuit breaker, the resilience settings and the probe of a bootstrap port. |
 | `identity` | | A worker's address, parsed once and keyed, and the sampling defaults a worker reports. With `runtime`: the `Worker` trait, `BasicWorker`, its builder, its metadata, the worker errors and the door a worker's address passes. |
-| `kv_events` | | The port between the collector of the KV cache events an engine pushes and a host's sink. With `runtime`, the collector keeps one task a worker, the host supplies the sink, and `apply` puts events into an index. |
+| `kv_events` | | The port between the collector of the KV cache events an engine pushes and a host's sink. With `runtime`, the collector keeps one task a stream, the host supplies the sink, and `apply` puts events into an index. |
 | `labels` | | The labels of a worker's spec that the worker's own code and its hosts read, and `flat_labels`, which turns an engine's answer into a flat map of labels. With `runtime`: the rule for the media a worker processes by reference, `accepts_media_refs` and `runs_gateway_pipeline`. |
 | `metrics_labels` | | The metric label values the worker's writers share with a host's. |
 | `model_card` | | The model card a worker serves. |
