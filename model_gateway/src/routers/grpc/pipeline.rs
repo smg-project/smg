@@ -207,7 +207,12 @@ enum RunOutcome {
     Final(Box<DispatchContext>, Instant),
 }
 
-type IngressOutput = (BuildOutput, u32, Vec<String>, AttemptLedger);
+struct IngressOutput {
+    build: BuildOutput,
+    attempt: u32,
+    tried: Vec<String>,
+    ledger: AttemptLedger,
+}
 
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<RunOutcome, Response>> + Send + 'a>>;
 
@@ -439,29 +444,25 @@ impl RequestPipeline {
                 )
                 .await
             };
-            match step!(
-                "ClientAcquisition",
-                acquired.map_err(|failed| {
-                    if let Some(engine) = failed.1.as_deref() {
-                        placement::note_tried(&mut tried, engine);
-                    }
-                    failed.0
-                })
-            ) {
+            match step!("ClientAcquisition", acquired) {
                 Ok(clients) => {
                     ctx.state.clients = Some(clients);
                     break;
                 }
                 Err(failure) => {
                     ctx.state.pd_prefill_guard = None;
-                    ctx.state.workers = None;
                     let retryable = retry_config.filter(|_| is_retryable_response(&failure));
                     let Some(config) = retryable.filter(|_| attempt + 1 < max_attempts) else {
+                        ctx.state.workers = None;
                         if let (Some(_), Some(endpoint)) = (retryable, metrics_endpoint) {
                             self.record_retries_exhausted(endpoint);
                         }
                         return Err(failure);
                     };
+                    for engine in ctx.state.workers.iter().flat_map(WorkerSelection::engines) {
+                        placement::note_tried(&mut tried, engine);
+                    }
+                    ctx.state.workers = None;
                     let next_attempt = attempt + 1;
                     let delay = BackoffCalculator::calculate_delay(config, attempt);
                     if let Some(endpoint) = metrics_endpoint {
@@ -486,7 +487,12 @@ impl RequestPipeline {
             &mut build.plan,
             cache_partition::request_partition(&ctx.input.request_type),
         );
-        Ok((build, attempt, tried, ledger))
+        Ok(IngressOutput {
+            build,
+            attempt,
+            tried,
+            ledger,
+        })
     }
 
     async fn run_attempt(
@@ -509,8 +515,8 @@ impl RequestPipeline {
                 .worker_selection
                 .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)
                 .await?;
-            let acquired = {
-                let workers = stage_output(dctx.workers.as_ref(), "run_attempt")?;
+            let workers = stage_output(dctx.workers.as_ref(), "run_attempt")?;
+            dctx.clients = Some(
                 acquire_clients(
                     workers,
                     &dctx.model_id,
@@ -518,20 +524,8 @@ impl RequestPipeline {
                     &dctx.ledger,
                     &mut dctx.pd_prefill_guard,
                 )
-                .await
-            };
-            dctx.clients = Some(match acquired {
-                Ok(clients) => clients,
-                Err(failed) => {
-                    dctx.pd_prefill_guard = None;
-                    if let Some(engine) = failed.1.as_deref() {
-                        placement::note_tried(&mut dctx.tried, engine);
-                    }
-                    dctx.workers = None;
-                    return Err(failed.0);
-                }
-            });
-            let workers = stage_output(dctx.workers.as_ref(), "run_attempt")?;
+                .await?,
+            );
             let retained = plan.as_mut().ok_or_else(consumed)?;
             helpers::restamp_plan_for_attempt(retained, stamp, workers)?;
             if let Some(ResponseSpec::Messages(messages)) = spec.as_mut() {
@@ -637,7 +631,12 @@ impl RequestPipeline {
                 self.record_request(endpoint, &ctx.input.model_id, ctx.is_streaming());
             }
 
-            let (build, mut attempt, tried, ledger) = match self
+            let IngressOutput {
+                build,
+                mut attempt,
+                tried,
+                ledger,
+            } = match self
                 .run_ingress(&mut ctx, metrics_endpoint, retry_config)
                 .await
             {

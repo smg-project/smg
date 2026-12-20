@@ -1,5 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::AtomicUsize,
+};
 
+use async_trait::async_trait;
 use smg_grand_central::{
     document::{AppliedSpec, DecodePick, PolicySpec},
     engine::{Candidate, RequestFacts, Scorer, TieBand},
@@ -7,22 +11,32 @@ use smg_grand_central::{
     tracking::{EventSet, Lease, Outcome, ReleaseReason},
 };
 use smg_worker::{
-    connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+    connection::{
+        backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        engine::{EngineConnection, EngineConnector, ZmqLink},
+        http_client::STALE_POOL_TLS_POLICY,
+    },
+    identity::basic::BasicWorker,
     inference_pool::InferencePoolKey,
-    test_support::RefusedAddress,
+    test_support::{NoEngine, RefusedAddress},
+    worker::{EngineDial, GrpcSendPolicy},
 };
 use vllm_proto::vllm_engine_server::VllmEngineServer;
 
 use super::{outcome::complete, *};
 use crate::{
     config::types::RouterConfig,
+    observability::metrics::metrics_labels,
     rate_limit::RateLimitManager,
     routers::{
         common::{
             placement::tests::{engine_on, hearing_engine_on, Heard},
             retry::is_retryable_response,
         },
-        grpc::backend_client::get_backend_client,
+        grpc::{
+            backend_client::{get_backend_client, tests::without_connector, Fronting},
+            utils::error_reason_for_response,
+        },
     },
 };
 
@@ -154,6 +168,16 @@ fn heard_words(heard: &Heard) -> Vec<String> {
     heard.lock().expect("heard lock").clone()
 }
 
+fn breaker_failures(worker: &Arc<dyn Worker>) -> u64 {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .expect("basic worker")
+        .circuit_breaker
+        .load()
+        .total_failures()
+}
+
 fn ends_from(heard: &Heard) -> Vec<String> {
     heard
         .lock()
@@ -199,6 +223,16 @@ async fn regular_dead_lazy_worker_returns_503_opens_breaker_and_reports_lease_en
             is_retryable_response(&response),
             "request {i} dial failure must be retryable"
         );
+        if i == 1 {
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("drain 503 body");
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                !body.contains("127.0.0.1") && !body.contains(&dead.addr().port().to_string()),
+                "503 body must not expose the worker's address: {body}"
+            );
+        }
         assert_eq!(worker.load(), 0, "request {i} leaked worker load");
     }
 
@@ -517,7 +551,7 @@ async fn pd_pair_dead_lazy_decode_retries_healthy_decode_and_charges_only_decode
             WorkerType::Prefill,
             runtime,
             None,
-            2,
+            1,
         );
         let d1 = register_worker_with_config(
             &registry,
@@ -565,9 +599,19 @@ async fn pd_pair_dead_lazy_decode_retries_healthy_decode_and_charges_only_decode
             "{label}: healthy prefill must not be charged for decode dial failure"
         );
         assert_eq!(
+            breaker_failures(&p1),
+            0,
+            "{label}: healthy prefill must record zero breaker failures"
+        );
+        assert_eq!(
             d1.circuit_breaker_state(),
             CircuitState::Closed,
             "{label}: healthy decode breaker must remain closed"
+        );
+        assert_eq!(
+            breaker_failures(&d1),
+            0,
+            "{label}: healthy decode must record zero breaker failures"
         );
         assert_eq!(decode1_sched.started.load(Ordering::SeqCst), 6, "{label}");
         assert_eq!((p1.load(), d1.load(), d2.load()), (0, 0, 0), "{label}");
@@ -628,7 +672,7 @@ async fn pd_pair_dead_lazy_prefill_retries_healthy_prefill_and_charges_only_pref
             WorkerType::Decode,
             runtime,
             None,
-            2,
+            1,
         );
 
         let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
@@ -660,9 +704,19 @@ async fn pd_pair_dead_lazy_prefill_retries_healthy_prefill_and_charges_only_pref
             "{label}: healthy decode must not be charged for prefill dial failure"
         );
         assert_eq!(
+            breaker_failures(&d1),
+            0,
+            "{label}: healthy decode must record zero breaker failures"
+        );
+        assert_eq!(
             p1.circuit_breaker_state(),
             CircuitState::Closed,
             "{label}: healthy prefill breaker must remain closed"
+        );
+        assert_eq!(
+            breaker_failures(&p1),
+            0,
+            "{label}: healthy prefill must record zero breaker failures"
         );
         assert_eq!(prefill1_sched.started.load(Ordering::SeqCst), 6, "{label}");
         assert_eq!((p1.load(), p2.load(), d1.load()), (0, 0, 0), "{label}");
@@ -758,10 +812,16 @@ async fn stale_tls_policy_and_overload_shed_do_not_charge_circuit_breaker() {
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert!(is_retryable_response(&response));
     assert_eq!(
+        error_reason_for_response(&response),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE,
+        "stale local TLS policy refusal must not be tagged as transport_disconnect"
+    );
+    assert_eq!(
         worker.circuit_breaker_state(),
         CircuitState::Closed,
         "stale local TLS policy refusal must not open the worker's circuit breaker"
     );
+    assert_eq!(breaker_failures(&worker), 0);
     assert_eq!(worker.load(), 0);
 
     let overloaded = register_worker_with_config(
@@ -782,9 +842,8 @@ async fn stale_tls_policy_and_overload_shed_do_not_charge_circuit_breaker() {
         .await
         .err()
         .expect("overloaded worker must shed when shedding is enabled");
-    assert_eq!(shed.0.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!is_retryable_response(&shed.0));
-    assert!(shed.1.is_none());
+    assert_eq!(shed.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!is_retryable_response(&shed));
     assert_eq!(overloaded.circuit_breaker_state(), CircuitState::Closed);
 }
 
@@ -974,4 +1033,445 @@ bindings:
     drop(app);
     let _ = stop_tx.send(());
     let _ = tokio::task::spawn_blocking(move || serving.join()).await;
+}
+
+#[derive(Debug)]
+struct StubHostConnector;
+
+#[async_trait]
+impl EngineConnector for StubHostConnector {
+    async fn connect_grpc(
+        &self,
+        _: &str,
+        _: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        Ok(Arc::new(NoEngine))
+    }
+
+    async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        std::future::pending().await
+    }
+
+    async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct FrontedWithDial(EngineDial);
+
+struct RevokeAfterPreCheck(AtomicUsize);
+
+impl GrpcSendPolicy for RevokeAfterPreCheck {
+    fn check(&self) -> Result<(), &'static str> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(STALE_POOL_TLS_POLICY)
+        }
+    }
+}
+
+#[async_trait]
+impl EngineConnector for FrontedWithDial {
+    async fn connect_grpc(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        Fronting::around(Arc::new(StubHostConnector))
+            .connect_grpc_with(base_url, runtime, &self.0)
+            .await
+    }
+
+    async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        StubHostConnector.connect_zmq(link).await
+    }
+
+    async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
+        StubHostConnector.dial_grpc(base_url, timeout).await
+    }
+}
+
+fn register_paired_worker(
+    registry: &WorkerRegistry,
+    url: String,
+    worker_type: WorkerType,
+    runtime: RuntimeType,
+    pairing: &str,
+    failure_threshold: u32,
+) -> Arc<dyn Worker> {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(worker_type)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(runtime)
+            .model(ModelCard::new(MODEL))
+            .label("pairing_protocol", pairing)
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            })
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    registry
+        .register(Arc::clone(&worker))
+        .expect("register paired worker");
+    worker
+}
+
+#[tokio::test]
+async fn pd_pair_disjoint_dead_lazy_decode_retries_healthy_pair_without_charging_prefill() {
+    for (label, runtime, after_prefill) in [
+        ("parallel_tokenspeed", RuntimeType::TokenSpeed, false),
+        ("sequential_vllm_after_prefill", RuntimeType::Vllm, true),
+    ] {
+        let p1_sched = GatedScheduler::default();
+        let p2_sched = GatedScheduler::default();
+        let d2_sched = GatedScheduler::default();
+        let (p1_port, p2_port, d2_port) = if runtime == RuntimeType::Vllm {
+            (
+                spawn_vllm_stub(p1_sched.clone()).await,
+                spawn_vllm_stub(p2_sched.clone()).await,
+                spawn_vllm_stub(d2_sched.clone()).await,
+            )
+        } else {
+            (
+                spawn_stub(p1_sched.clone()).await,
+                spawn_stub(p2_sched.clone()).await,
+                spawn_stub(d2_sched.clone()).await,
+            )
+        };
+        let dead_d1 = RefusedAddress::reserve();
+
+        let registry = Arc::new(WorkerRegistry::new());
+        // Register pair-b before pair-a so HearScorer deterministically picks P1 first.
+        let p2 = register_paired_worker(
+            &registry,
+            format!("grpc://127.0.0.1:{p2_port}"),
+            WorkerType::Prefill,
+            runtime,
+            "pair-b",
+            1,
+        );
+        let d2 = register_paired_worker(
+            &registry,
+            format!("grpc://127.0.0.1:{d2_port}"),
+            WorkerType::Decode,
+            runtime,
+            "pair-b",
+            1,
+        );
+        let p1 = register_paired_worker(
+            &registry,
+            format!("grpc://127.0.0.1:{p1_port}"),
+            WorkerType::Prefill,
+            runtime,
+            "pair-a",
+            1,
+        );
+        let d1 = register_paired_worker(
+            &registry,
+            format!("grpc://{}", dead_d1.addr()),
+            WorkerType::Decode,
+            runtime,
+            "pair-a",
+            3,
+        );
+
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let heard = hearing_deterministic_pairs_on(&policies, "prefill", after_prefill);
+        let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+        let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+            .expect("pd pipeline");
+        let comps = components(registry).await;
+        let retry = fast_retry_config(3);
+
+        for i in 1..=3 {
+            let response =
+                complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+            assert_eq!(
+                response.status(),
+                http::StatusCode::OK,
+                "{label} request {i} must fail over from disjoint P1/D1 to healthy P2/D2"
+            );
+        }
+
+        assert_eq!(d1.circuit_breaker_state(), CircuitState::Open, "{label}");
+        assert_eq!(p1.circuit_breaker_state(), CircuitState::Closed, "{label}");
+        assert_eq!(breaker_failures(&p1), 0, "{label}");
+        assert_eq!(breaker_failures(&p2), 0, "{label}");
+        assert_eq!(breaker_failures(&d2), 0, "{label}");
+        assert_eq!(p1_sched.started.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(p2_sched.started.load(Ordering::SeqCst), 3, "{label}");
+        assert_eq!(d2_sched.started.load(Ordering::SeqCst), 3, "{label}");
+        assert_eq!(
+            (p1.load(), d1.load(), p2.load(), d2.load()),
+            (0, 0, 0, 0),
+            "{label}"
+        );
+        let ends = ends_from(&heard);
+        assert!(
+            ends.iter()
+                .any(|w| w == "completed Decode ConnectFailed 503"),
+            "{label}: expected Decode ConnectFailed 503 in {ends:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fronted_stale_tls_policy_during_lazy_back_make_does_not_charge_breaker() {
+    let healthy_port = spawn_stub(GatedScheduler::default()).await;
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "fronted").expect("pool key");
+    tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool.clone()]));
+    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&tls_registry), pool);
+    let dial = EngineDial::default().with_policy_guard(Some(guard));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{healthy_port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .engine_connector(Arc::new(FrontedWithDial(dial)))
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            })
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    assert!(worker.engine_connection().await.is_ok());
+    tls_registry.replace(HashMap::new());
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let heard = hearing_engine_on(&policies);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline =
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps).expect("pipeline");
+    let comps = components(registry).await;
+
+    let response = complete(&pipeline, &comps, completion_request(false), None).await;
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(is_retryable_response(&response));
+    assert_eq!(
+        error_reason_for_response(&response),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "fronted stale TLS policy refusal must not open the circuit breaker"
+    );
+    assert_eq!(breaker_failures(&worker), 0);
+    assert!(
+        !ends_from(&heard)
+            .iter()
+            .any(|w| w.contains("ConnectFailed")),
+        "fronted stale TLS policy refusal must not report ConnectFailed: {:?}",
+        ends_from(&heard)
+    );
+
+    // Also prove a refusal raised inside Channel::call during asked(health_check) stays typed.
+    let mid_dial =
+        EngineDial::default().with_policy_guard(Some(RevokeAfterPreCheck(AtomicUsize::new(0))));
+    let mid_registry = Arc::new(WorkerRegistry::new());
+    let mid_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{healthy_port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .engine_connector(Arc::new(FrontedWithDial(mid_dial)))
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            })
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    assert!(mid_worker.engine_connection().await.is_ok());
+    mid_registry
+        .register(Arc::clone(&mid_worker))
+        .expect("register");
+    let mid_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let mid_heard = hearing_engine_on(&mid_policies);
+    let mid_deps = PipelineDeps::new(mid_registry.clone(), mid_policies, None, None, NO_DEADLINE);
+    let mid_pipeline =
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &mid_deps).expect("pipeline");
+    let mid_comps = components(mid_registry).await;
+    let mid_response = complete(&mid_pipeline, &mid_comps, completion_request(false), None).await;
+    assert_eq!(mid_response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(is_retryable_response(&mid_response));
+    assert_eq!(
+        error_reason_for_response(&mid_response),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+    assert_eq!(mid_worker.circuit_breaker_state(), CircuitState::Closed);
+    assert_eq!(breaker_failures(&mid_worker), 0);
+    assert!(
+        !ends_from(&mid_heard)
+            .iter()
+            .any(|w| w.contains("ConnectFailed")),
+        "mid-make policy refusal must not report ConnectFailed: {:?}",
+        ends_from(&mid_heard)
+    );
+}
+
+#[tokio::test]
+async fn local_config_refusals_return_terminal_500_without_breaker_charge() {
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_secs(60),
+        window_duration: Duration::from_secs(60),
+    };
+    let no_hc = HealthCheckConfig {
+        disable_health_check: true,
+        ..Default::default()
+    };
+    let keyed_non_grpc: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .api_key("test-key")
+            .circuit_breaker_config(cb.clone())
+            .health_config(no_hc.clone())
+            .build(),
+    );
+    let no_connector: Arc<dyn Worker> = Arc::new(
+        without_connector("grpc://127.0.0.1:9")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .circuit_breaker_config(cb.clone())
+            .health_config(no_hc.clone())
+            .build(),
+    );
+    let not_gateway_client: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .engine_connector(Arc::new(StubHostConnector))
+            .circuit_breaker_config(cb)
+            .health_config(no_hc)
+            .build(),
+    );
+
+    for (label, worker) in [
+        ("key_check_refusal", keyed_non_grpc),
+        ("no_engine_connector", no_connector),
+        ("not_gateways_client", not_gateway_client),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let heard = hearing_engine_on(&policies);
+        let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+        let pipeline =
+            RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps).expect("pipeline");
+        let comps = components(registry).await;
+
+        let response = complete(&pipeline, &comps, completion_request(false), None).await;
+        assert_eq!(
+            response.status(),
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            "{label}: local config error must return 500"
+        );
+        assert!(
+            !is_retryable_response(&response),
+            "{label}: local config error must be non-retryable"
+        );
+        assert_eq!(
+            worker.circuit_breaker_state(),
+            CircuitState::Closed,
+            "{label}: local config error must not open breaker"
+        );
+        assert_eq!(breaker_failures(&worker), 0, "{label}");
+        assert!(
+            !ends_from(&heard)
+                .iter()
+                .any(|w| w.contains("ConnectFailed")),
+            "{label}: local config error must not report ConnectFailed: {:?}",
+            ends_from(&heard)
+        );
+    }
+}
+
+#[tokio::test]
+async fn zmq_pending_handshake_returns_retryable_503_without_breaker_charge() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("zmq://127.0.0.1:29999")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .engine_connector(Arc::new(StubHostConnector))
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            })
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let heard = hearing_engine_on(&policies);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline =
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps).expect("pipeline");
+    let comps = components(registry).await;
+
+    let response = complete(&pipeline, &comps, completion_request(false), None).await;
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(is_retryable_response(&response));
+    assert_eq!(
+        error_reason_for_response(&response),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "pending ZMQ handshake must not open the circuit breaker"
+    );
+    assert_eq!(breaker_failures(&worker), 0);
+    assert!(
+        !ends_from(&heard)
+            .iter()
+            .any(|w| w.contains("ConnectFailed")),
+        "pending ZMQ handshake must not report ConnectFailed: {:?}",
+        ends_from(&heard)
+    );
+    worker.abort_background_tasks();
 }
