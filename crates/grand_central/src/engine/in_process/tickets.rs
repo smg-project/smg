@@ -3018,6 +3018,30 @@ impl Tickets {
         self.seek_all(deferred, now);
     }
 
+    pub(crate) fn wake_rooms(
+        &self,
+        rooms: impl IntoIterator<Item = Arc<LoadLimits>>,
+        lent: u64,
+        now: Instant,
+    ) {
+        let deferred = {
+            let mut file = self.file.lock();
+            if file.tickets.is_empty() || lent != file.under {
+                return;
+            }
+            let mut deferred = Vec::new();
+            for room in rooms {
+                let ages = room.entries().ages();
+                file.wake(room.name(), room.model(), &room, ages, lent, now);
+                if let Some(id) = file.deferred_for(room.name(), room.model(), &room, lent, now) {
+                    deferred.push(DeferredSeek(id, lent, room));
+                }
+            }
+            deferred
+        };
+        self.seek_all(deferred, now);
+    }
+
     pub(crate) fn waiting(&self) -> Vec<(Arc<str>, u32)> {
         let file = self.file.lock();
         let held = file.held.iter();

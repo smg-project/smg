@@ -1409,21 +1409,37 @@ impl Admitted {
         (guard, None, reopened)
     }
 
-    /// Returns whether any revalidation cleared an overload mark and owed a wake.
-    pub(crate) fn judge_in_flight_at(&self, worker: (WorkerId, u16)) -> bool {
-        let mut reopened = false;
+    /// Returns the rooms whose revalidation cleared an overload mark and owe a wake.
+    pub(crate) fn judge_in_flight_at(&self, worker: (WorkerId, u16)) -> Vec<Arc<LoadLimits>> {
+        let mut reopened = Vec::new();
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
                 if since.load.live_worker.is_some() {
-                    reopened |= if since.unobservable {
+                    let woke = if since.unobservable {
                         since.rejudge_added()
                     } else {
                         since.judged()
                     };
+                    if woke {
+                        reopened.push(Arc::clone(&since.load_limits));
+                    }
                 }
             }
         }
         reopened
+    }
+
+    pub(crate) fn in_flight_rooms_at(&self, worker: (WorkerId, u16)) -> Vec<Arc<LoadLimits>> {
+        self.senders
+            .load()
+            .get(&worker)
+            .map_or_else(Vec::new, |members| {
+                members
+                    .iter()
+                    .filter(|since| since.load.live_worker.is_some())
+                    .map(|since| Arc::clone(&since.load_limits))
+                    .collect()
+            })
     }
 
     fn judge_in_flight(&self, worker: (WorkerId, u16), but: Option<&Arc<Since>>) -> bool {

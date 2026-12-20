@@ -917,11 +917,16 @@ impl InProcess {
                 .admitted()
                 .filter(|admitted| admitted.reads_in_flight())
             {
-                door.word_caught(|| {
-                    if admitted.judge_in_flight_at((worker, rank)) {
-                        door.wake_owed(&document);
-                    }
-                });
+                let wake = door
+                    .word_caught(|| admitted.judge_in_flight_at((worker, rank)))
+                    .unwrap_or_else(|| admitted.in_flight_rooms_at((worker, rank)));
+                if !wake.is_empty() {
+                    door.word_caught(|| {
+                        let now = tokio::time::Instant::now().into_std();
+                        door.tickets
+                            .wake_rooms(wake, document.thread_keeps_under, now);
+                    });
+                }
             }
         }
         Self::primary_guard_added(door, worker, rank, lease)
