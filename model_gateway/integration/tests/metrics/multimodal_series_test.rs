@@ -1,11 +1,3 @@
-//! The media pipeline's per-request families: histograms with their own
-//! buckets (not summaries), carrying what the record calls say.
-//!
-//! The recorder is this binary's, installed once for all its tests (see
-//! `recorder()` in the group's `mod.rs`). A case reads a sample, and the
-//! absence of one, under its own model: another case's request writes
-//! series of the same families.
-
 use std::time::Duration;
 
 use llm_multimodal::{FetchOutcome, FetchReport, FetchSourceKind, Modality};
@@ -13,12 +5,10 @@ use smg::observability::metrics::Metrics;
 
 use crate::metrics::recorder;
 
-/// The lines of one family.
 fn family<'a>(body: &'a str, name: &str) -> Vec<&'a str> {
     body.lines().filter(|line| line.contains(name)).collect()
 }
 
-/// The value of the sample whose line carries every one of `labels`.
 #[expect(
     clippy::expect_used,
     reason = "a test helper: a missing or non-numeric sample is the test's failure"
@@ -178,9 +168,6 @@ fn the_media_pipeline_families_render_as_histograms_with_their_values() {
     );
 }
 
-/// The images-per-request family renders as a histogram on its own buckets,
-/// not as a summary, with one series per source class; a request without
-/// media is the 0 its first bucket holds.
 #[test]
 fn the_request_images_family_renders_as_a_histogram_by_source_class() {
     let handle = recorder();
@@ -204,7 +191,6 @@ fn the_request_images_family_renders_as_a_histogram_by_source_class() {
     );
 
     let model = "model=\"mm-images-model\"";
-    // A request without media observes 0, which the le="0" bucket carries.
     assert_eq!(
         sample(
             &lines,

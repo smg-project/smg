@@ -1,6 +1,3 @@
-//! Pool mode preprocesses and fixes the process-wide configuration. On Linux,
-//! procfs also verifies that exactly `n` named threads are built on first use.
-
 use std::num::NonZeroUsize;
 
 use image::{DynamicImage, Rgb, RgbImage};
@@ -33,7 +30,6 @@ fn pool_mode_preprocesses_and_rejects_reconfiguration() {
     assert!(out.total_feature_tokens() > 0);
     #[cfg(target_os = "linux")]
     assert_eq!(pool_threads().expect("read Linux pool threads"), 3);
-    // A later, different choice is refused and reports what is in force.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Err(Parallelism::Pool(three))

@@ -1,6 +1,3 @@
-//! The row on the wire: what its writer tells of a store's row, and what
-//! its reader holds, reads past or refuses.
-
 use super::*;
 use crate::store::HttpVersion;
 
@@ -126,10 +123,7 @@ fn a_row_of_defaults_reads_any_gateway_and_no_scrape() {
         told.health_policy.map(|policy| policy.disabled),
         Some(false)
     );
-    // A worker that states nothing for a request's hard demands tells
-    // no block: its row is the row a build before the block told.
     assert_eq!(told.demand_facts, None);
-    // Neither does one whose encode offer states nothing.
     assert_eq!(told.encode, None);
 }
 
@@ -175,10 +169,6 @@ fn every_status_has_its_own_word_on_the_wire() {
     );
 }
 
-/// The wire's row tells whether its worker takes images, and its reader
-/// holds it. A row of a worker that takes none tells no byte of the
-/// field, so it is the row a build before the field told. Such a row
-/// reads as taking none.
 #[test]
 fn a_row_tells_whether_its_worker_takes_images_and_one_that_tells_none_reads_as_taking_none() {
     let seeing = full();
@@ -195,18 +185,12 @@ fn a_row_tells_whether_its_worker_takes_images_and_one_that_tells_none_reads_as_
     let read = |told: &proto::WorkerRow| told_row(told, Instant::now()).map(|row| row.facts.vision);
     assert_eq!(read(&told_seeing), Ok(true));
     assert_eq!(read(&told_blind), Ok(false));
-    // The bit is three bytes of the row that tells it, and none of the
-    // row that does not.
     assert_eq!(told_seeing.encoded_len() - told_blind.encoded_len(), 3);
     let bytes = told_blind.encode_to_vec();
     let again = proto::WorkerRow::decode(bytes.as_slice()).expect("a row");
     assert_eq!(read(&again), Ok(false));
 }
 
-/// The wire's row tells the HTTP version its worker answered, and its
-/// reader holds it. A row that states none tells no byte of the field, so
-/// it is the row a build before the field told. Such a row reads as none
-/// found, and so does a number this build does not know.
 #[test]
 fn a_row_tells_its_workers_http_version_and_an_unknown_number_reads_as_none_found() {
     let stating = |http_version| WorkerRow {
@@ -227,8 +211,6 @@ fn a_row_tells_its_workers_http_version_and_an_unknown_number_reads_as_none_foun
     ] {
         assert_eq!(read(&row(&stating(version))), Ok(version));
     }
-    // The version is three bytes of the row that states one, and none of
-    // the row that states none.
     let silent = row(&stating(HttpVersion::Unknown));
     let told = row(&stating(HttpVersion::Http2));
     assert_eq!(told.encoded_len() - silent.encoded_len(), 3);
@@ -239,12 +221,6 @@ fn a_row_tells_its_workers_http_version_and_an_unknown_number_reads_as_none_foun
     assert_eq!(read(&past), Ok(HttpVersion::Unknown));
 }
 
-/// The wire's row tells its worker's end of the encode handoff, and its
-/// reader holds it. A row of a worker whose offer states nothing tells no
-/// byte of the block, so it is the row a build before the block told. Such
-/// a row reads as one that states no end. An offer that names no form and
-/// states something tells its block. A told row's connector is read as
-/// told.
 #[test]
 fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating_no_end() {
     let offering = full();
@@ -264,9 +240,8 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
     let again = proto::WorkerRow::decode(bytes.as_slice()).expect("a row");
     assert_eq!(read(&again), Ok(EncodeOffer::default()));
 
-    // The wire's weight counts the block as the wire frames it: with no
-    // connector, and at each side of the second byte of the block's own
-    // length and of the connector's.
+    // The weight counts the encode block as framed on the wire: with no connector, and at each side
+    // of where the block's length and the connector's length take a second byte.
     let told = |facts: &WorkerFacts| {
         let stored = WorkerRow {
             facts: facts.clone(),
@@ -288,7 +263,6 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
             "a connector of {connector} bytes"
         );
     }
-    // And the contract's, at each side of the same bytes.
     for contract in [0, 1, 107, 108, 127, 128, NAME_BYTES] {
         let with = WorkerFacts {
             encode: EncodeOffer {
@@ -304,10 +278,6 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
         );
     }
 
-    // The writer tells each form by its own number, and the reader holds it:
-    // a rendezvous comes back a rendezvous, and a prepared input a prepared
-    // input with its contract. An offer that names no form and states
-    // references is no default one, so its block is told too.
     let offers = [
         EncodeOffer {
             handoff: EncodeHandoff::Rendezvous,
@@ -341,10 +311,8 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
         assert_eq!(read(&told), Ok(offer));
     }
 
-    // A told row's connector is read as told. One that holds a blank and
-    // one past a registration's bound are texts a host's own write may
-    // state, and a standby holds the row its leader took. A form this build
-    // does not know is refused by the row's path.
+    // A told row's connector is read as told, even one with a blank or past a registration's bound:
+    // a host's own write may state them, and a standby holds the row its leader took.
     let told_as = |change: fn(&mut proto::EncodeOffer)| {
         let mut told = row(&offering);
         change(told.encode.as_mut().expect("the block"));
@@ -366,10 +334,6 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
     );
 }
 
-/// The wire's row tells its worker's priority and drain window, and its
-/// reader holds them. A row of a worker that states neither tells no byte
-/// of the two fields, so it is the row a build before the fields told.
-/// Such a row reads at priority zero and the default window.
 #[test]
 fn a_row_tells_its_workers_priority_and_drain_window_and_one_that_tells_none_reads_the_defaults() {
     let stating = full();
@@ -391,13 +355,10 @@ fn a_row_tells_its_workers_priority_and_drain_window_and_one_that_tells_none_rea
     };
     assert_eq!(read(&told_stating), Ok((-5, Some(45))));
     assert_eq!(read(&told_plain), Ok((0, None)));
-    // Each number is three bytes of the row that tells it, and none of the
-    // row that does not.
     assert_eq!(told_stating.encoded_len() - told_plain.encoded_len(), 6);
     let bytes = told_plain.encode_to_vec();
     let again = proto::WorkerRow::decode(bytes.as_slice()).expect("a row");
     assert_eq!(read(&again), Ok((0, None)));
-    // A window of no wait crosses as a window.
     let no_wait = WorkerRow {
         facts: WorkerFacts {
             drain_settle_secs: Some(0),
@@ -408,9 +369,6 @@ fn a_row_tells_its_workers_priority_and_drain_window_and_one_that_tells_none_rea
     assert_eq!(read(&row(&no_wait)), Ok((-5, Some(0))));
 }
 
-/// A watcher builds its worker's object from the row it was told, and the
-/// object waits the window that row tells. A row that tells none builds an
-/// object of the default window.
 #[test]
 fn an_object_built_from_a_told_row_waits_the_window_the_row_tells() {
     use smg_worker::worker::HealthCheckConfig;
@@ -440,15 +398,11 @@ fn a_row_crosses_with_its_maker() {
     use crate::store::{ProviderKeyError, Registrant};
 
     let now = Instant::now();
-    // A control call's row says no maker, and a row that says none
-    // reads as a control call's.
     let by_hand = full();
     let told = row(&by_hand);
     assert_eq!(told.maker, None);
     let back = told_row(&told, now).expect("the row");
     assert_eq!(back.maker, Registrant::Control);
-    // A provider's row crosses whole: its name and its key for the
-    // worker.
     let found = WorkerRow {
         maker: Registrant::provider("cluster", "pods/a").expect("a whole maker"),
         ..full()
@@ -461,9 +415,6 @@ fn a_row_crosses_with_its_maker() {
     assert_eq!(told.maker, Some(shown));
     let back = told_row(&told, now).expect("the row");
     assert_eq!(back.maker, found.maker);
-    // The maker's bytes are the wire's, at a key's length on each
-    // side of a length's second byte, and a row holds them inside its
-    // bound.
     for bytes in [1, 110, 127, 128, 300] {
         let maker = Registrant::provider("cluster", "k".repeat(bytes)).expect("a whole maker");
         let with = WorkerRow {
@@ -483,7 +434,6 @@ fn a_row_crosses_with_its_maker() {
     let needs = maker_weight(&found.maker);
     let under = facts(&weighing(ROW_BYTES - needs), None).expect("a row under its bound");
     assert!(room(&under, &under.labels, &found.maker, "spec").is_ok());
-    // One byte past the bound is refused, by the wire's own weight.
     let over = facts(&weighing(ROW_BYTES - needs + 1), None).expect("a row a byte past");
     assert_eq!(
         room(&over, &over.labels, &found.maker, "spec").map_err(|refused| refused.path),
@@ -494,8 +444,6 @@ fn a_row_crosses_with_its_maker() {
         ..found.clone()
     };
     assert!(row(&widest).encoded_len() <= ROW_BYTES);
-    // A maker that breaks a part's rule is refused by that part's path,
-    // in the words of the routine that makes one: no leader makes it.
     let wide = "p".repeat(Registrant::NAME_BYTES + 1);
     let long = "k".repeat(Registrant::KEY_BYTES + 1);
     for (provider, key, path) in [
@@ -531,7 +479,6 @@ fn the_stores_row_comes_back_from_the_wire_fact_by_fact() {
         ..row(&stored)
     };
     assert_eq!(told_row(&sent, now), Ok(stored));
-    // A row of the store's defaults comes back as it is.
     let plain = WorkerRow {
         id: identity(URL, 1),
         facts: WorkerFacts {
@@ -545,7 +492,6 @@ fn the_stores_row_comes_back_from_the_wire_fact_by_fact() {
         maker: Default::default(),
     };
     assert_eq!(told_row(&row(&plain), now), Ok(plain.clone()));
-    // Each status and each role comes back as itself.
     for status in [
         WorkerStatus::Pending,
         WorkerStatus::Ready,
@@ -566,12 +512,6 @@ fn the_stores_row_comes_back_from_the_wire_fact_by_fact() {
     }
 }
 
-/// A controller tells each row the number of its runtime over its
-/// transport, whatever its registration stated: one number for one runtime
-/// over one transport, and never zero. A gateway's watcher keeps the told
-/// number on the row it follows, of a row and of a change that tells one.
-/// A standby's reading keeps none, as the leader's own row holds none: the
-/// two rows are equal but for that number.
 #[cfg(feature = "follower")]
 #[test]
 fn a_followed_row_keeps_the_number_its_controller_told_and_a_standbys_keeps_none() {
@@ -586,9 +526,7 @@ fn a_followed_row_keeps_the_number_its_controller_told_and_a_standbys_keeps_none
     followed.facts.wire_number = sent.wire_number;
     assert_eq!(followed_row(&sent, now), Ok(followed.clone()));
 
-    // Another runtime or another transport is another number, and a row
-    // that names no wire is told the number of HTTP, the wire it is dialed
-    // over.
+    // A row that names no wire is told the number of HTTP, the wire it is dialed over.
     let numbered = |kind: &str, modes| {
         let mut each = stored.clone();
         each.facts.engine_kind = kind.to_owned();
@@ -601,8 +539,6 @@ fn a_followed_row_keeps_the_number_its_controller_told_and_a_standbys_keeps_none
     let read = numbered("vllm", WireModes::GRPC);
     assert!(read > 16_777_218 && read & 0xff == 2, "{read}");
 
-    // A change that tells a row tells its number with it, and the
-    // follower's reading keeps it. One that tells no row keeps none.
     let registered = event(Event::Registered(sent.clone()), 1, 1, 1);
     let (_, _, told) = followed_change(&registered, now).expect("the event reads");
     assert_eq!(told, Some(followed));
@@ -644,7 +580,6 @@ fn a_row_this_build_cannot_hold_is_refused_by_its_path() {
         ("row.health_policy", |row| row.health_policy = None),
         ("row.dp_rank", |row| row.dp_rank = 65_536),
         ("row.dp_size", |row| row.dp_size = 65_536),
-        // A descriptor that tells more than the bootstrap port.
         ("row.pairing", |row| {
             row.pairing = Some(proto::PairingDescriptor {
                 bootstrap_port: 8_998,
@@ -658,7 +593,6 @@ fn a_row_this_build_cannot_hold_is_refused_by_its_path() {
                 ..Default::default()
             });
         }),
-        // A way to decide a constraint past the store's byte.
         ("row.demand_facts.decoding", |row| {
             row.demand_facts = Some(proto::DemandFacts {
                 decoding: 256,
@@ -681,11 +615,8 @@ fn a_row_this_build_cannot_hold_is_refused_by_its_path() {
     assert_eq!(refused.path, "row.overload.kv_usage_permille");
 }
 
-/// Number 8 of a descriptor was its pair class, and the contract
-/// reserves it. A leader built before that can still state it in a row
-/// it tells: the generated reader passes over the number, so the row
-/// reads as the row of its port alone, and a standby or a watcher takes
-/// it.
+/// Number 8 of a descriptor is reserved; a row from an older leader that states it reads as the row
+/// of its port alone.
 #[test]
 fn a_told_row_that_states_the_reserved_number_reads_as_the_row_of_its_port_alone() {
     let stored = full();
@@ -694,7 +625,6 @@ fn a_told_row_that_states_the_reserved_number_reads_as_the_row_of_its_port_alone
         admitted_age_ms: 1_500,
         ..row(&stored)
     };
-    // The told descriptor's own bytes, then number 8 as a varint of 7.
     let mut stated = sent
         .pairing
         .take()
@@ -709,8 +639,6 @@ fn a_told_row_that_states_the_reserved_number_reads_as_the_row_of_its_port_alone
 #[test]
 fn a_parts_load_rows_are_read_past() {
     let at = Instant::now();
-    // A row no build reads: its source names no ingress. An older
-    // leader's part carries load rows, and this build keeps none.
     let sent = proto::LoadSample {
         worker_id: 7,
         dp_rank: 2,

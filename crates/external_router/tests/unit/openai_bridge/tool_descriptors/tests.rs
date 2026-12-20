@@ -48,9 +48,6 @@ fn build_mcp_tool_infos_defaults_to_false_when_hint_absent() {
     assert_eq!(serialized, json!({ "read_only": false }));
 }
 
-/// The JSON tool info is the typed `McpToolInfo` serialised, byte for
-/// byte: the hint read the same way, the description present or absent,
-/// the schema's keys in their order.
 #[test]
 fn the_json_tool_info_is_the_typed_one() {
     let mut described = entry_with_rmcp_annotations(Some(read_only_hint(true)));
@@ -76,9 +73,6 @@ fn the_json_tool_info_is_the_typed_one() {
     }
 }
 
-/// Whether a call of `echo` and a call of `write` wait for an approval, in
-/// that order, once the `require_approval` of a request's one server entry
-/// is applied to a session that lists both tools.
 async fn waits_for_approval(require_approval: Value) -> [bool; 2] {
     let orchestrator = McpOrchestrator::new(McpConfig::default())
         .await
@@ -123,10 +117,6 @@ async fn waits_for_approval(require_approval: Value) -> [bool; 2] {
     waits
 }
 
-/// The object form of `require_approval`: an `always` filter of names asks
-/// an approval of the named tools alone; one that reads `read_only`, or
-/// names nothing, asks it of every tool; a tool also under `never` is still
-/// asked for.
 #[tokio::test]
 async fn an_always_filter_asks_approval_of_the_tools_it_names() {
     for (require_approval, waits) in [
@@ -150,8 +140,6 @@ async fn an_always_filter_asks_approval_of_the_tools_it_names() {
     }
 }
 
-/// What asked no approval asks none: a `never` filter alone and the string
-/// `never`; the string `always` asks it of every tool.
 #[tokio::test]
 async fn a_never_filter_asks_no_approval_and_the_strings_ask_as_before() {
     for (require_approval, waits) in [

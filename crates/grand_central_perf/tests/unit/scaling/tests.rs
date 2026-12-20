@@ -81,7 +81,6 @@ fn a_spread_is_said_of_two_figures_or_more() {
 
 #[test]
 fn a_repeat_with_a_count_of_zero_or_less_or_not_finite_gives_no_ratio() {
-    // A cell each: its 64 and its 512 figure, and its ratio if the pair counts.
     let cases: &[(&str, [f64; 2], Option<&str>)] = &[
         ("counted", [1000.0, 8000.0], Some("1.0000")),
         ("zero-at-64", [0.0, 8000.0], None),
@@ -146,7 +145,7 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
     let (growth, table) = (Growth::builtin().unwrap(), Table::current().unwrap());
     assert_eq!(growth.flat_under, Some(1.02));
     assert_eq!(growth.per_candidate_under, Some(1.02));
-    assert_eq!(growth.allow.len(), 12);
+    assert_eq!(growth.allow.len(), 13);
     for cell in &growth.full_pass {
         assert!(
             table.cell(cell).is_some(),
@@ -192,7 +191,14 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
             .unwrap();
         assert_eq!(allow.issue, "#12016", "{cell}");
     }
-    for flat_cell in ["pick-best-sample", "compose-least-load-sample"] {
+    let held = growth.allow_for("cache-aware-held", "valgrind_instructions_per_decision");
+    assert_eq!(held.map(|allow| allow.issue.as_str()), Some("#13260"));
+    for flat_cell in [
+        "pick-best-sample",
+        "compose-least-load-sample",
+        "cache-aware",
+        "cache-aware-no-holder",
+    ] {
         assert!(
             !growth.full_pass.iter().any(|cell| cell == flat_cell)
                 && growth

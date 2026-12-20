@@ -238,6 +238,19 @@ impl ProviderProfile {
         self == Self::Zai && zai::is_glm53_flash(model)
     }
 
+    /// MiniMax-M3.1-Flash permits small text deltas at the start of a chat stream.
+    /// Opaque names inherit this contract only when their vendor names agree.
+    pub fn allows_small_initial_deltas(self, model: &str) -> bool {
+        const FLASH: &str = "MiniMax-M3.1-Flash";
+        self == Self::Minimax
+            && served_under(model, |name| {
+                name.split('/').any(|segment| {
+                    starts_with_ignore_ascii_case(segment, FLASH)
+                        && !segment[FLASH.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+                })
+            })
+    }
+
     /// The thinking on/off preference the profile reads from a request's
     /// effective `reasoning_effort` (`thinking.effort`, else the top-level
     /// field) when the request states no `thinking.type`. The OpenAI reading
@@ -1050,6 +1063,33 @@ mod tests {
             == "MiniMax-M3-served-under-a-kimi-name"));
         // A name the table does not know is read as itself.
         assert!(served_under("unregistered-model", |name| name == "unregistered-model"));
+    }
+
+    /// Only an unambiguous Flash name relaxes MiniMax's packet size contract.
+    #[test]
+    fn small_initial_deltas_follow_the_m31_flash_aliases() {
+        ProviderProfile::register_model_aliases([
+            (
+                "opaque-early-delta",
+                "MiniMaxAI/MiniMax-M3.1-Flash-early-delta",
+            ),
+            ("MiniMax-M3.1-Flash-shared", "shared-early-delta"),
+            ("MiniMax-M3-shared", "shared-early-delta"),
+        ]);
+        for (model, allowed) in [
+            ("minimaxai/minimax-m3.1-flash", true),
+            ("opaque-early-delta", true),
+            ("shared-early-delta", false),
+            ("MiniMax-M3", false),
+            ("MiniMax-M3.1-Flashback", false),
+            ("MiniMax-M3.1-Flash2", false),
+        ] {
+            assert_eq!(
+                ProviderProfile::for_model(model).allows_small_initial_deltas(model),
+                allowed,
+                "{model}"
+            );
+        }
     }
 
     #[test]

@@ -1,9 +1,3 @@
-//! The generate route over the gRPC pipeline refuses a request that names
-//! media, as the chat route refuses media no worker takes: the pipeline
-//! carries text and token ids to the engine and nothing else, so a body with
-//! `image_data`, `video_data` or `audio_data` is answered 400
-//! `multimodal_not_supported` instead of being served without its media. A
-//! text-only body is served as before.
 #![expect(clippy::unwrap_used, reason = "test failures should panic")]
 
 use std::{sync::Arc, time::Duration};
@@ -26,7 +20,6 @@ use crate::common;
 
 const MODEL: &str = "generate-media-test-model";
 
-/// A regular gRPC router over one canned worker of `MODEL`.
 async fn router() -> Box<dyn RouterTrait> {
     let port = serve_canned_worker(Canned {
         model: MODEL,
@@ -52,7 +45,6 @@ async fn router() -> Box<dyn RouterTrait> {
     build_grpc_router(config, MODEL, vec![worker]).await
 }
 
-/// A text generate request of `MODEL` with `extra` merged into its body.
 fn request(extra: &Value) -> GenerateRequest {
     let mut body = json!({
         "model": MODEL,
@@ -69,8 +61,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("generate-media-test-tenant"))
 }
 
-/// Each media field, alone or beside another, is refused before any worker
-/// sees the request, under the chat route's code.
 #[tokio::test]
 async fn a_generate_request_with_media_is_refused_as_the_chat_route_refuses_it() {
     let router = router().await;
@@ -98,8 +88,6 @@ async fn a_generate_request_with_media_is_refused_as_the_chat_route_refuses_it()
     }
 }
 
-/// A text-only body is served as before, a media field set to null, to an
-/// empty list or to a list of nulls and empty lists naming no media.
 #[tokio::test]
 async fn a_text_only_generate_request_is_served_as_before() {
     let router = router().await;

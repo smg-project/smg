@@ -19,7 +19,6 @@ fn ended(tick: wasmtime::Result<UpdateDeadline>) -> bool {
     }
 }
 
-/// Keeps the calling thread on the CPU for `micros` of its own clock.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn burn(micros: u64) {
     let from = thread_cpu_micros().expect("a thread clock");
@@ -28,7 +27,6 @@ fn burn(micros: u64) {
     }
 }
 
-/// Sleep models host delay. A watched call without a start reading uses the first CPU tick reading.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_tick_ends_a_call_on_the_cpu_its_thread_had_since_a_reading() {
@@ -76,7 +74,6 @@ fn a_tick_ends_a_call_on_the_cpu_its_thread_had_since_a_reading() {
     );
 }
 
-/// `init` and calls on hosts without a thread clock use the wall deadline.
 #[test]
 fn a_tick_ends_a_call_nothing_watches() {
     assert!(ended(tick(&mut Watch::default())), "an init's watch");
@@ -89,7 +86,6 @@ fn a_tick_ends_a_call_nothing_watches() {
     assert!(ended(tick(&mut unwatched)), "whatever its bound");
 }
 
-/// A CPU start reading must never shorten a call the wall clock would let run.
 #[test]
 fn a_start_reading_meets_no_tick_before_the_wall_clocks_deadline() {
     assert_eq!(
@@ -116,10 +112,8 @@ fn a_start_reading_meets_no_tick_before_the_wall_clocks_deadline() {
     }
 }
 
-/// For a watched call with a start reading, reread unless on time and covered by fuel.
 #[test]
 fn a_late_call_is_judged_once_on_its_readings() {
-    // A watched call is late at its bound rounded up to whole ticks.
     const BOUND: u64 = 1_500;
     const LATE: u64 = 2 * EPOCH_TICK_MICROS;
     const START: u64 = 100;
@@ -139,8 +133,6 @@ fn a_late_call_is_judged_once_on_its_readings() {
         watched: false,
         ..read
     };
-    // Times and fuel are in microseconds. With both readings, sample and spend agree.
-    // Otherwise sample the charge and spend fuel if watched, the charge if unwatched.
     let rows = [
         (
             "past its bound, a microsecond short of late, read: no stall, and no time but its fuel",
@@ -454,10 +446,8 @@ fn a_sample_past_a_mark_its_low_end_is_short_of_is_uncovered() {
     }
 }
 
-/// A clock interrupt at the plugin's own bound keeps its decision's sample out of the unread count.
 #[test]
 fn a_parted_sample_is_unread_unless_the_bound_ended_a_call_of_its_decision() {
-    // Only elapsed time crosses half the frame, so the sample arms an unarmed ring either way.
     let (micros, low_micros, frame_micros) = (600, 100, 1_000);
     assert!(ThreadRing::uncovered(micros, low_micros, frame_micros));
     let mut ring = ThreadRing::new();
@@ -479,14 +469,12 @@ fn a_parted_sample_is_unread_unless_the_bound_ended_a_call_of_its_decision() {
         "the bound ended a call: the sample is the plugin's, never unread"
     );
     assert!(ring.armed(), "and the ring is armed all the same");
-    // Recorded like any other: sixty-four of them are a slow window.
     let last = (1..Latency::EVERY)
         .map(|_| ring.take(micros, low_micros, frame_micros, true))
         .last();
     assert_eq!(last, Some((false, true)));
 }
 
-/// If the arming decision records a sample, the 128th sample after it can overwrite it.
 #[test]
 fn an_armed_ring_stays_armed_for_its_length_in_samples() {
     let mut ring = ThreadRing::new();
@@ -509,7 +497,6 @@ fn an_armed_ring_stays_armed_for_its_length_in_samples() {
     assert!(!ring.armed(), "the arm fell with the ring's length");
 }
 
-/// If CPU reads succeed while armed, at most one sample per ring is slow from unread time alone.
 #[test]
 fn one_unread_sample_a_ring_length_never_reads_slow() {
     let mut ring = ThreadRing::new();
@@ -519,7 +506,6 @@ fn one_unread_sample_a_ring_length_never_reads_slow() {
         // The ring ignores a single outlier for p99.
         ring.arm();
         tripped |= ring.record(50_000, 100);
-        // Armed, a late call is read: its sample is the plugin's own.
         for _ in 1..Latency::SAMPLES {
             tripped |= ring.record(10, 100);
         }

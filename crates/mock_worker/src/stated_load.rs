@@ -1,14 +1,5 @@
-//! The load a test states for a worker through the admin API
-//! (`POST /admin/load/{worker}`). The fields it names are reported in the
-//! place of the worker's own counts on every road a load report leaves by:
-//! the HTTP `/v1/loads` answer, a gRPC `GetLoads` answer, a pushed load
-//! record and a ZMQ rank's stats. A field it does not name keeps the
-//! worker's own count. The statement stands until a later one replaces it
-//! or `DELETE` clears it.
-//!
-//! The admin API finds a worker's statement by name. A gRPC stream keeps
-//! the same source from its [`Registration`] to avoid a fleet lookup on
-//! each tick. Each report takes one [`Current`] for all its ranks.
+//! The fields of a load a test states through the admin API replace the worker's own counts in
+//! every load report, on every road; a field it does not name keeps the worker's own.
 
 use std::{
     collections::HashMap,
@@ -24,8 +15,6 @@ use smg_grpc_client::common_proto::NamedValue;
 
 use crate::engine::LoadSnapshot;
 
-/// The fields of one statement, for a worker or for one rank of it. A field
-/// is `None` where the test named none: the worker's own count stands.
 #[derive(Clone, Default)]
 pub(crate) struct Fields {
     pub(crate) num_running_reqs: Option<i32>,
@@ -35,8 +24,7 @@ pub(crate) struct Fields {
     pub(crate) max_total_num_tokens: Option<i32>,
     max_running_requests: Option<i32>,
     pub(crate) token_usage: Option<f64>,
-    /// A test can state that an optional figure is absent (`null`), even on a
-    /// rank that counts it.
+    /// A test can state that an optional figure is absent (`null`), even on a rank that counts it.
     pub(crate) num_resident_tokens: Option<Option<i64>>,
     pub(crate) active_token_usage: Option<Option<f64>>,
     pub(crate) values: Option<Arc<Vec<NamedValue>>>,
@@ -46,9 +34,7 @@ fn read<T: DeserializeOwned>(field: &str, value: &Value) -> Result<T, String> {
     T::deserialize(value).map_err(|e| format!("{field}: {e}"))
 }
 
-/// A count as a statement gives it: not negative, since a pushed record and
-/// a ZMQ rank's stats carry it unsigned, and one statement reads the same on
-/// every road.
+/// A count is not negative, since a pushed record and a ZMQ rank's stats carry it unsigned.
 fn count<T>(field: &str, value: &Value) -> Result<T, String>
 where
     T: DeserializeOwned + Default + PartialOrd + std::fmt::Display,
@@ -117,15 +103,11 @@ impl Fields {
         Ok(())
     }
 
-    /// The named values a report carries: the stated ones, else the worker's
-    /// own ([`Current::overlay`] fills them in), else none.
     pub(crate) fn into_values(self) -> Vec<NamedValue> {
         self.values.map(Arc::unwrap_or_clone).unwrap_or_default()
     }
 }
 
-/// One statement: the posted body, which `GET` answers with, and its fields
-/// as each report reads them, for the worker and by rank.
 struct StatedLoad {
     body: Value,
     fields: Fields,
@@ -168,14 +150,10 @@ fn registry() -> &'static RwLock<Workers> {
     WORKERS.get_or_init(RwLock::default)
 }
 
-/// Reports that look up a worker by name can skip the registry until the first POST.
 static EVER_STATED: AtomicBool = AtomicBool::new(false);
 
-/// A worker's place in the registry, held while the worker serves. Its end
-/// takes the worker out: the load routes answer a stopped worker's name as
-/// unknown, and its ranks bind no later statement of the fleet. A later
-/// registration under the same name takes the entry, and the end of the
-/// earlier one then leaves it alone.
+/// A later registration under the same name takes the entry, and the end of the earlier one leaves
+/// it alone.
 #[must_use = "the worker leaves the registry where this is dropped"]
 pub(crate) struct Registration {
     worker: String,
@@ -200,12 +178,8 @@ impl Drop for Registration {
     }
 }
 
-/// A worker that starts, by name, with the number of ranks it reports by:
-/// the load routes accept the name while the answer is held. The name starts
-/// clean, as its script does ([`crate::script::register`]): a port a stopped
-/// worker of this process had, bound again, hands its successor no stated
-/// load. Registered ahead of the script's name, which lists the worker in
-/// the fleet: a test that finds the worker there can state its load.
+/// Registered ahead of the script's name, which lists the worker in the fleet, so a test that finds
+/// the worker there can state its load.
 pub(crate) fn register(worker: &str, ranks: usize) -> Registration {
     let source = Arc::new(Source::default());
     let entry = Worker {
@@ -222,9 +196,6 @@ pub(crate) fn register(worker: &str, ranks: usize) -> Registration {
     }
 }
 
-/// The answer of the load routes: the worker's name with the body stated for
-/// it, `null` where none is, and under `all` every worker's. `None` for a
-/// name no worker of the process has.
 fn answer(workers: &Workers, name: &str) -> Option<Value> {
     let row = |name: &str, worker: &Worker| {
         let load = worker.source.current();
@@ -244,7 +215,6 @@ fn answer(workers: &Workers, name: &str) -> Option<Value> {
     }
 }
 
-/// What is stated for `worker` now (`GET /admin/load/{worker}`).
 pub(crate) fn status(worker: &str) -> Option<Value> {
     answer(
         &registry().read().unwrap_or_else(PoisonError::into_inner),
@@ -252,10 +222,6 @@ pub(crate) fn status(worker: &str) -> Option<Value> {
     )
 }
 
-/// Replaces what is stated for `name` (`all`: for every worker) with `body`,
-/// or clears it with `None`, and answers as [`status`] does. A body that
-/// does not parse, or whose `ranks` do not count the ranks of a worker it
-/// addresses, is refused with the reason, and what was stated stands.
 pub(crate) fn replace(name: &str, body: Option<Value>) -> Result<Option<Value>, String> {
     let stated = body.map(StatedLoad::parse).transpose()?.map(Arc::new);
     let mut workers = registry().write().unwrap_or_else(PoisonError::into_inner);
@@ -294,15 +260,12 @@ pub(crate) fn replace(name: &str, body: Option<Value>) -> Result<Option<Value>, 
     Ok(answer(&workers, name))
 }
 
-/// What is stated for a worker at the moment a report is made.
 #[derive(Clone, Default)]
 pub(crate) struct Current {
     stated: Option<Arc<StatedLoad>>,
     once: bool,
 }
 
-/// What is stated for `worker`, read once for a report: a poll of several
-/// ranks lays one statement over all its rows.
 pub(crate) fn current(worker: &str) -> Current {
     if !EVER_STATED.load(Ordering::SeqCst) {
         return Current::default();
@@ -315,18 +278,12 @@ pub(crate) fn current(worker: &str) -> Current {
 }
 
 impl Current {
-    /// Whether a test stated a load for the worker since it started, cleared
-    /// since or not: a road that pushes a report only with a request's
-    /// outputs (a ZMQ rank) reports from then on, so that what a gateway
-    /// holds follows a clear as it follows a statement.
+    /// True once a test stated a load since the worker started, even if cleared; a ZMQ rank then
+    /// reports from then on so a clear reaches the gateway.
     pub(crate) fn stated_once(&self) -> bool {
         self.once
     }
 
-    /// Lays the fields stated for `rank` over the snapshot its wire is about
-    /// to report, and hands back what a snapshot does not hold: the active
-    /// KV usage and the named values, which are the worker's own
-    /// (`own_values`) where the test stated none.
     pub(crate) fn overlay(
         &self,
         rank: usize,
@@ -379,8 +336,6 @@ impl StatedLoad {
         })
     }
 
-    /// The fields stated for `rank` (the worker's, where no list of ranks is
-    /// stated), with those a snapshot holds laid over `load`.
     fn over(&self, rank: usize, load: &mut LoadSnapshot) -> Fields {
         let fields = self
             .ranks
@@ -511,8 +466,6 @@ mod tests {
         assert!(fields.num_running_reqs.is_none());
         assert!(!now.stated_once());
 
-        // The end of the earlier registration leaves its successor's entry,
-        // and the end of that one takes the name out.
         drop(first);
         assert_eq!(status(worker), clean);
         replace(worker, Some(json!({"num_running_reqs": 5})))
@@ -532,8 +485,6 @@ mod tests {
 
     #[test]
     fn a_stopped_workers_ranks_bind_no_statement_of_the_fleet() {
-        // Two names of this case alone: the fleet's other workers take a
-        // list of one rank or refuse it by their own count.
         let (two, one) = ("fleet:two-ranks", "fleet:one-rank");
         let stopped = register(two, 2);
         let _serving = register(one, 1);

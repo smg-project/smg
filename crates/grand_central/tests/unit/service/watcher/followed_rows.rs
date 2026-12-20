@@ -1,6 +1,3 @@
-//! A gateway's copy of its controller's rows through a controller started
-//! anew and through a worker's next life.
-
 use std::{iter, sync::Arc, time::Instant};
 
 use smg_worker::{
@@ -22,11 +19,8 @@ use crate::{
 
 const A: &str = "grpc://10.0.0.1:8000";
 const B: &str = "grpc://10.0.0.2:8000";
-/// The term of a controller started anew.
 const TERM_ANEW: u64 = super::TERM + 1;
 
-/// A controller with one model's two workers, both ready, and a watcher
-/// that followed its snapshot.
 fn two_ready() -> (Told, Watcher<Members>, [WorkerId; 2]) {
     let told = Told::new();
     let rows = [A, B].map(|key| {
@@ -41,9 +35,6 @@ fn two_ready() -> (Told, Watcher<Members>, [WorkerId; 2]) {
     (told, watcher, rows)
 }
 
-/// The watcher follows a controller started anew: its stream is bid start
-/// again, and the controller's snapshot tells the same rows, each under
-/// another id and in `status`. The new ids, as the snapshot tells them.
 fn started_anew(
     told: &Told,
     watcher: &mut Watcher<Members>,
@@ -83,7 +74,6 @@ fn heard(events: &mut broadcast::Receiver<RegistryEvent>) -> Vec<&'static str> {
         .collect()
 }
 
-/// No model stands with no worker, and a request in flight still counts.
 #[test]
 fn a_snapshot_of_a_controller_started_anew_replaces_each_object_and_removes_none() {
     let cases = [
@@ -121,8 +111,6 @@ fn a_snapshot_of_a_controller_started_anew_replaces_each_object_and_removes_none
     }
 }
 
-/// The controller tells the next life of `old`'s key, and the watcher
-/// takes it. The next life's id.
 fn next_life(
     told: &mut Told,
     watcher: &mut Watcher<Members>,
@@ -139,14 +127,12 @@ fn next_life(
     new
 }
 
-/// The controller writes `to` on `id`, and the watcher takes it.
 fn turns(told: &mut Told, watcher: &mut Watcher<Members>, id: WorkerId, to: WorkerStatus) {
     let change = told.store.set_status(id, to, told.row(id).revision);
     let event = told.event(change.expect("a status change"), None);
     assert_eq!(watcher.take(&event, Instant::now()), Ok(()));
 }
 
-/// A same-worker next life stays ready; one behind a drain starts pending.
 #[test]
 fn a_next_lifes_open_breaker_passes_on_and_goes_on_trial_when_it_turns_ready() {
     let (mut told, mut watcher, [first, _]) = two_ready();
@@ -171,7 +157,6 @@ fn a_next_lifes_open_breaker_passes_on_and_goes_on_trial_when_it_turns_ready() {
     assert_eq!(object.circuit_breaker_state(), CircuitState::HalfOpen);
 }
 
-/// The breaker passes to a pending row under a new id, and is tried at ready.
 #[test]
 fn a_snapshot_under_another_id_hands_on_an_open_breaker_that_goes_on_trial_at_ready() {
     let (told, mut watcher, [first, _]) = two_ready();

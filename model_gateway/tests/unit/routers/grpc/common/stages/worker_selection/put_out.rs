@@ -1,9 +1,3 @@
-//! For controller placements, [`watched`] listens for the controller to name the request's
-//! lease. Preemption before the first byte ends the work and gives up the lease. The 503
-//! carries a one-second retry hint and `X-SMG-Preempted` to distinguish it from overload.
-//! After the first byte, preemption fails. The controller counts no preemption and the
-//! arrival waits for the running request to finish.
-
 use std::cell::Cell;
 
 use axum::body::Body;
@@ -22,11 +16,9 @@ use crate::{
 
 const PUT_OUT_ROWS: &str = "smg_policy_admission_preempted_total{";
 
-/// Observation window after the controller counts the arrival as held.
 const HELD: Duration = Duration::from_millis(300);
 
-/// One send fills the limit for bands up to 0. The queue for -99 through 0 can preempt
-/// `bulk` (-100) before its first byte. An arrival without a class defaults to band 0.
+/// An arrival without a class defaults to band 0, so it waits in `queues[2]`, which may preempt.
 fn with_the_right(pair: bool) -> PolicySpec {
     let banded = serde_json::to_value(banded_spec(serde_json::json!({})));
     let mut banded = banded.expect("the spec's text");
@@ -55,7 +47,6 @@ impl Bed {
         leases_the_controller_holds(self.control, "the request's sends", whole).await;
     }
 
-    /// Sum the rows matching every supplied label in one read of the controller's metrics.
     async fn counted(&self, family: &str, labels: &[&str]) -> u64 {
         let client = http_client_builder().no_proxy().build();
         let page = client.expect("a client");
@@ -65,7 +56,6 @@ impl Bed {
     }
 }
 
-/// Supply prefill then decode URLs for a pair. A regular request uses only the first URL.
 async fn on_a_bed<F: Future<Output = ()>>(
     mode: WorkerSelectionMode,
     urls: [&str; 2],
@@ -130,7 +120,6 @@ fn waits<F: Future + Unpin>(request: &mut F) -> bool {
     request.now_or_never().is_none()
 }
 
-/// The arrival must wait for the watch to end the victim's work before taking its place.
 async fn a_placed_request_is_put_out_ahead_of_its_first_byte(bed: Bed) {
     let sent = Cell::new(false);
     let work = async {
@@ -191,7 +180,6 @@ async fn a_pair_its_controller_names_is_put_out_ahead_of_its_first_byte() {
     Box::pin(on_a_bed(mode, urls, steps)).await;
 }
 
-/// `committed()` marks the first byte for the watch before the worker answers.
 async fn a_request_whose_first_byte_went_ends_whole(bed: Bed) {
     let sent = Cell::new(false);
     let (answer, answered) = oneshot::channel::<()>();
