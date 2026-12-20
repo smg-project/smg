@@ -1,10 +1,5 @@
-//! The validation of a Gateway and its listeners.
-//!
-//! Listeners conflict within a Gateway as the Gateway API defines it, and
-//! across the Gateways of the controller too, since they share one data
-//! plane: on one port, a listener of another Gateway may not use another
-//! protocol, nor a hostname that overlaps an older Gateway's listener, so a
-//! newer Gateway can neither shadow nor take hostnames from an older one.
+//! Listeners also conflict across the controller's Gateways, which share one data plane, so a newer
+//! Gateway can neither shadow nor take hostnames from an older one.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -32,10 +27,8 @@ use crate::{
     ObjectKey,
 };
 
-/// Why a listener conflicts with another, as a reason and message.
 pub(crate) type Conflict = Option<(&'static str, String)>;
 
-/// The namespaces a listener admits Routes from.
 #[derive(Clone, Debug)]
 pub(crate) enum AllowedFrom {
     Same,
@@ -45,7 +38,6 @@ pub(crate) enum AllowedFrom {
     None,
 }
 
-/// A listener as validated, with the route entries attached to it.
 #[derive(Debug)]
 pub(crate) struct ListenerPlan {
     pub name: String,
@@ -62,7 +54,6 @@ pub(crate) struct ListenerPlan {
     pub entries: Vec<RouteEntry>,
 }
 
-/// A Gateway as validated.
 #[derive(Debug)]
 pub(crate) struct GatewayPlan {
     pub key: ObjectKey,
@@ -73,7 +64,7 @@ pub(crate) struct GatewayPlan {
 }
 
 impl GatewayPlan {
-    /// The status of the Gateway once routes are attached.
+    /// The Gateway's status, listing `addresses` only when some listener is programmed.
     pub fn status(&self, addresses: &[GatewayStatusAddress]) -> GatewayStatus {
         let listeners = self
             .listeners
@@ -95,11 +86,8 @@ impl GatewayPlan {
     }
 }
 
-/// Build a rejected `GatewayPlan` for a Gateway owned by SMG whose GatewayClass
-/// is not accepted (for example, because the class sets unsupported
-/// `parametersRef`). Keeping the plan in `gateways` with every listener
-/// unprogrammed ensures routes targeting it receive `Accepted=False` status
-/// updates instead of retaining stale `Accepted=True` entries.
+/// Keeping the rejected plan with every listener unprogrammed makes routes targeting it get
+/// `Accepted=False` instead of stale `Accepted=True`.
 pub(crate) fn reject_gateway(
     gateway: &Gateway,
     reason: &'static str,
@@ -157,7 +145,6 @@ pub(crate) fn reject_gateway(
     }
 }
 
-/// Kubernetes label name / non-empty label value syntax (`[A-Za-z0-9]([-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?`).
 fn is_valid_label_segment(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
@@ -171,8 +158,6 @@ fn is_valid_label_segment(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Kubernetes DNS1123 subdomain syntax for a label key prefix (<= 253 bytes,
-/// dot-separated lowercase alphanumeric/hyphen labels).
 fn is_valid_dns_subdomain(s: &str) -> bool {
     if s.is_empty() || s.len() > 253 {
         return false;
@@ -264,7 +249,6 @@ fn http_route_kind() -> RouteGroupKind {
     }
 }
 
-/// Context for validating and resolving Secret and CA ConfigMap references on a Gateway.
 pub(crate) struct SecretContext<'a> {
     pub grants: &'a ReferenceGrantIndex,
     pub secrets: &'a BTreeMap<ObjectKey, Arc<Secret>>,
@@ -274,8 +258,6 @@ pub(crate) struct SecretContext<'a> {
     pub resolved_certs: &'a mut BTreeMap<ObjectKey, CompiledTlsCertificate>,
 }
 
-/// Why a Secret reference cannot be used, as a reason and message, or the
-/// referenced Secret.
 fn resolve_secret(
     reference: &SecretObjectReference,
     namespace: &str,
@@ -323,8 +305,6 @@ struct ListenerCheck {
     resolved: Result<(), (&'static str, String)>,
 }
 
-/// Resolve a frontend client-CA `ObjectReference` (`Gateway.spec.tls.frontend`,
-/// GEP-91) to its validated PEM bytes.
 fn resolve_frontend_ca_ref(
     reference: &ObjectReference,
     namespace: &str,
@@ -386,8 +366,7 @@ fn resolve_frontend_ca_ref(
     }
 }
 
-/// Select the effective `FrontendTLSValidation` for an HTTPS listener on
-/// `port`: `perPort[port]` overrides `default`.
+/// `perPort[port]` overrides `default`.
 fn effective_frontend_validation(
     frontend: Option<&FrontendTLSConfig>,
     port: u16,
@@ -600,10 +579,8 @@ fn plan_listener(
         }
     }
 
-    // `InvalidRouteKinds` on a mixed `allowedRoutes.kinds` list reports
-    // `ResolvedRefs=False` while still programming the listener for any valid
-    // kinds it supports (`!supported_kinds.is_empty()`). Certificate and TLS
-    // errors still block programming.
+    // `InvalidRouteKinds` on a mixed kinds list reports `ResolvedRefs=False` but still programs the
+    // listener for its valid kinds; certificate and TLS errors block programming.
     let programmed = accepted.is_ok() && cert_resolved.is_ok() && !supported_kinds.is_empty();
     let resolved = cert_resolved.and_then(|()| route_kinds_err.map_or(Ok(()), Err));
     let plan = ListenerPlan {
@@ -623,9 +600,8 @@ fn plan_listener(
     (plan, ListenerCheck { accepted, resolved })
 }
 
-/// Validate a Gateway the controller owns. `external` holds, by listener
-/// index, the conflicts with listeners of other Gateways
-/// ([`cross_gateway_conflicts`]); a missing entry is no conflict.
+/// `external` holds conflicts with other Gateways' listeners by listener index; a missing entry is
+/// no conflict.
 pub(crate) fn plan_gateway(
     gateway: &Gateway,
     secrets: &mut SecretContext<'_>,
@@ -645,7 +621,6 @@ pub(crate) fn plan_gateway(
         checks.push(check);
     }
 
-    // Conflicts among the listeners that are otherwise valid.
     let mut by_port: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
     for (i, l) in listeners.iter().enumerate() {
         if checks[i].accepted.is_ok() {
@@ -883,13 +858,8 @@ pub(crate) fn plan_gateway(
     }
 }
 
-/// The conflicts of each Gateway's listeners with the listeners of other
-/// Gateways, by Gateway and listener index. `plans` are the Gateways as
-/// planned without them, oldest first: a programmed listener claims its port,
-/// protocol and hostname, and a later Gateway's listener on that port
-/// conflicts when its protocol differs (`ProtocolConflict`) or its hostname
-/// overlaps the claimed one (`HostnameConflict`). Listeners of one Gateway
-/// never conflict here; [`plan_gateway`] checks those.
+/// `plans` are oldest first: a programmed listener claims its port; a later Gateway's listener on
+/// that port conflicts if its protocol or TLS client validation differs or its hostname overlaps.
 pub(crate) fn cross_gateway_conflicts(
     plans: &[&GatewayPlan],
 ) -> BTreeMap<ObjectKey, Vec<Conflict>> {

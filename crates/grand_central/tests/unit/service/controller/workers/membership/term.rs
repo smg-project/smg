@@ -1,6 +1,3 @@
-//! For control and replica writes here, the store must still lead the term that admitted
-//! the call. The holder's public connect and drain methods serve hosts without a term.
-
 use super::*;
 
 /// A lock wait can outlast the term. The drain must report lost leadership as distinct from
@@ -49,7 +46,6 @@ fn a_drain_whose_call_lost_its_term_writes_nothing_and_is_refused_as_not_leading
     );
 }
 
-/// The term can end between registration and the connect signal, even for a waiting caller.
 #[test]
 fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
     let waits = proto::RegisterWorkerRequest {
@@ -70,7 +66,6 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         (pending, pending)
     );
     assert_eq!(store.epoch(), 1, "the registration's write alone");
-    // An equal retry can return the existing row even if its own term prevents the signal.
     MemoryStore::set_term(store.as_ref(), TERM + 2);
     let again = proto::RegisterWorkerRequest {
         wait_ready: true,
@@ -84,7 +79,6 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         (status(door.objects.told_row(&store, id)), store.epoch()),
         (pending, 1)
     );
-    // Under the current term the retry can change status without rewriting the row.
     let told = door
         .register(&operator(), under(TERM + 2), &again)
         .expect("unmoved");

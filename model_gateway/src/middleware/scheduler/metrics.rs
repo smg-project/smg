@@ -1,7 +1,3 @@
-//! Scheduler metrics share the gateway's `smg_` prefix. Static class and outcome labels avoid
-//! per-request allocation. Admission and queue paths record counters and queue wait in seconds.
-//! The sampler refreshes capacity and autoscaling gauges off the admission path.
-
 use std::{sync::Arc, time::Duration};
 
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
@@ -23,7 +19,7 @@ const CLASS_CAPACITY_PRESSURE: &str = "smg_scheduler_class_capacity_pressure";
 
 /// `outcome` label values for [`record_admit`].
 pub mod outcome {
-    /// Admitted (fast path or after queueing — not distinguished).
+    /// A request admitted, at once or after queueing.
     pub const ADMITTED: &str = "admitted";
     pub const REJECTED_QUEUE_FULL: &str = "rejected_queue_full";
     pub const REJECTED_QUEUE_TIMEOUT: &str = "rejected_queue_timeout";
@@ -31,7 +27,7 @@ pub mod outcome {
     pub const CLIENT_CANCELLED: &str = "client_cancelled";
 }
 
-/// Register descriptions. Called once from `observability::metrics::init_metrics`.
+/// Registers the descriptions of the scheduler's metrics.
 pub fn describe() {
     describe_counter!(
         ADMIT_TOTAL,
@@ -78,7 +74,8 @@ pub fn record_queue_wait(class: Class, wait: Duration) {
     histogram!(QUEUE_WAIT_SECONDS, "class" => class.as_str()).record(wait.as_secs_f64());
 }
 
-/// Count a successful preemption even if the preemptor receives no slot.
+/// Counts a preemption of a `victim_class` request by a `by_class` one, even when the preemptor
+/// gets no slot.
 pub fn record_preemption(victim_class: Class, by_class: Class) {
     counter!(
         PREEMPTION_TOTAL,
@@ -99,7 +96,8 @@ pub fn record_clamp(requested: Class, effective: Class, tenant: Arc<str>) {
     .increment(1);
 }
 
-/// Use the bounded tenant label as for [`record_clamp`] to help identify misconfigured clients.
+/// Counts a request whose priority header names no class, under the bounded tenant label
+/// [`record_clamp`] takes.
 pub fn record_unknown_priority(tenant: Arc<str>) {
     counter!(UNKNOWN_PRIORITY_TOTAL, "tenant" => tenant).increment(1);
 }

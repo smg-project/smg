@@ -34,9 +34,6 @@ async fn namespace_stream_events_and_completed_output_agree() {
     assert_eq!(event["response"]["output"][0]["namespace"], "weather");
 }
 
-/// Whether a name is a declared custom tool is read from the declared tools
-/// in place: the ask allocates nothing, for a top-level tool and for a
-/// namespace member alike.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),

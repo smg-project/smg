@@ -1,16 +1,5 @@
-//! Regular gRPC generation and time to first token (TTFT) start at the answering dispatch,
-//! including time spent waiting for response headers. A batch uses its earliest dispatch.
-//! A streamed batch has one TTFT and uses all its tokens for TPOT.
-//!
-//! An entry stamp covers the handler. The connection reads the body outside it. With a stamp,
-//! each completed answer records one wait from entry to dispatch, including failed attempts.
-//! Labels match TTFT for streams or generation for collected answers, which have no TTFT or TPOT.
-//! A chat client leaving after the first chunk skips all four records even with a stamp.
-//!
-//! Responses uses chat labels. Each tool-loop turn is a chat generation with its own wait, even
-//! when the streamed loop runs in a separate task. The first wait starts at request entry.
-//! Later waits start with their turn, excluding the previous generation and tool call.
-//! `render_after` captures the metrics on a current-thread runtime.
+//! Regular gRPC generation and TTFT start at the answering dispatch, including time spent waiting
+//! for response headers. A batch uses its earliest dispatch.
 
 use std::{
     sync::{
@@ -53,7 +42,6 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 use tonic::{Request, Response, Status};
 
 const MODEL: &str = "regular-dispatch-ttft-test-model";
-/// This model selects the transcription family that sends a chat-shaped generation to the engine.
 const ASR_MODEL: &str = "qwen3-asr-dispatch-ttft-test-model";
 const ASR_ALIAS: &str = "dispatch-ttft-test-transcription-alias";
 const CLIP: &[u8] = b"not real audio";
@@ -72,8 +60,6 @@ const _: () = assert!(FIRST_TOKEN_SLACK.as_millis() < FAILED_ATTEMPT_DELAY.as_mi
 const ENTRY_LEAD: Duration = Duration::from_millis(100);
 const DISPATCH_WAIT: &str = "smg_router_dispatch_wait_seconds";
 
-/// As with a Python servicer holding headers, the RPC returns with the first chunk buffered.
-/// The rest of the answer follows after `POST_FIRST_DELAY`.
 fn held_headers_engine(output_ids: Option<Vec<u32>>) -> HeldHeadersEngine {
     HeldHeadersEngine {
         hold: HELD_HEADERS_DELAY,
@@ -116,8 +102,6 @@ async fn transcription_router() -> Box<dyn RouterTrait> {
     transcription_router_over(&[port], None).await
 }
 
-/// Rendering media as template text bypasses audio processing. The mock tokens give the
-/// transcript readable text.
 fn transcription_context(
     config: RouterConfigBuilder,
 ) -> impl std::future::Future<Output = Arc<AppContext>> {
@@ -176,7 +160,6 @@ impl Route {
         }
     }
 
-    /// Each prompt in a batch contributes `OUTPUT_TOKENS`.
     fn output_tokens(self) -> u32 {
         match self {
             Self::BatchedCompletions => 2 * OUTPUT_TOKENS,
@@ -316,7 +299,6 @@ async fn request_entered(
         assert!(ended, "{body}");
     } else {
         let response: serde_json::Value = serde_json::from_str(&body).expect("JSON response");
-        // A generate answer is one object, or one per prompt.
         let answer = response.get(0).unwrap_or(&response);
         let output_tokens = match route {
             Route::Messages => response["usage"]["output_tokens"].as_u64(),
@@ -443,7 +425,6 @@ fn held_headers_are_included(route: Route, streaming: bool) {
         assert!(ttft.is_none(), "{endpoint}: collected TTFT {ttft:?}");
         assert!(tpot.is_none(), "{endpoint}: collected TPOT {tpot:?}");
     }
-    // Without an entry stamp there is no starting point for dispatch wait.
     assert!(
         sample(&rendered, DISPATCH_WAIT, "count", endpoint).is_none(),
         "{endpoint}: a dispatch wait outside an entry stamp:\n{rendered}"
@@ -522,7 +503,6 @@ fn dispatch_wait_beside_the_ttft(rendered: &str, labels: &[&str]) -> f64 {
     dispatch_waits_beside_the_ttfts(rendered, labels, 1)
 }
 
-/// Returns the sum of the matching streams' dispatch waits in seconds.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn dispatch_waits_beside_the_ttfts(rendered: &str, labels: &[&str], streams: u32) -> f64 {
     for family in [DISPATCH_WAIT, "smg_router_ttft_seconds"] {
@@ -540,8 +520,6 @@ fn dispatch_waits_beside_the_ttfts(rendered: &str, labels: &[&str], streams: u32
     metrics_capture::sample(rendered, DISPATCH_WAIT, "sum", labels).expect("histogram sum")
 }
 
-/// For streams, wait plus TTFT covers entry through the first token. For collected answers,
-/// ending the wait after the header hold would count it twice in wait plus generation.
 #[expect(
     clippy::print_stderr,
     reason = "report the measured intervals alongside the regression result"
@@ -659,13 +637,11 @@ fn collected_batched_completions_records_one_dispatch_wait() {
     under_an_entry_stamp(Route::BatchedCompletions, false);
 }
 
-/// Transcription uses the generate processor but has its own endpoint label.
 #[test]
 fn collected_transcription_records_its_dispatch_wait_and_no_ttft() {
     under_an_entry_stamp(Route::Transcriptions, false);
 }
 
-/// All workers share the counter so only the first generate call fails.
 #[derive(Clone)]
 struct FailsFirstEngine {
     calls: Arc<AtomicU32>,
@@ -736,7 +712,6 @@ fn a_retried_dispatch_anchors_at_the_answering_attempt() {
     );
 }
 
-/// As in chat, the resolved retry settings let another worker answer after a retryable failure.
 #[tokio::test]
 async fn a_transcription_answers_on_its_retry() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -778,7 +753,6 @@ impl VllmAnswers for CountedEngine {
     }
 }
 
-/// The gateway rejects a complete but all-blank transcript without replaying the same audio.
 #[tokio::test]
 async fn a_blank_transcript_is_refused_behind_one_dispatch() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -810,7 +784,6 @@ async fn a_blank_transcript_is_refused_behind_one_dispatch() {
     );
 }
 
-/// The alias must use the model's two attempts even though the router allows only one.
 #[tokio::test]
 async fn a_transcription_by_an_alias_retries_under_its_model_s_settings() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -857,7 +830,6 @@ async fn a_transcription_by_an_alias_retries_under_its_model_s_settings() {
     );
 }
 
-/// As on HTTP, audio above `max_buffered_request_bytes` cannot be retried.
 #[tokio::test]
 async fn a_transcription_above_the_buffer_bound_gets_one_attempt() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -891,7 +863,6 @@ async fn a_transcription_above_the_buffer_bound_gets_one_attempt() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one attempt and no retry");
 }
 
-/// The route records these timings together at stream end.
 #[test]
 fn a_client_leaving_after_the_first_chunk_records_no_stream_metrics() {
     let rendered = render_after(|| async {
@@ -910,7 +881,7 @@ fn a_client_leaving_after_the_first_chunk_records_no_stream_metrics() {
             .expect("a frame");
         assert!(first.is_data(), "the first frame carries the first chunk");
         drop(body);
-        // The next send detects the disconnect after the delay. Allow time for any records.
+        // The engine ends its stream within this time: a gateway that read on would have recorded.
         tokio::time::sleep(POST_FIRST_DELAY * 3).await;
     });
     for family in [
@@ -929,11 +900,8 @@ fn a_client_leaving_after_the_first_chunk_records_no_stream_metrics() {
 const TOOL_CALL: &str =
     "<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{\"query\":\"test\"}}\n</tool_call>";
 const FINAL_ANSWER: &str = "Final answer after tools";
-/// The scripted tokenizer reads each generation's text from ID 100, sent with the headers.
 const TOOL_LOOP_IDS: [u32; 2] = [100, 101];
 
-/// With the MCP tool enabled, the first generation calls search and the next answers after one
-/// result. Both turns use the same header hold and delay after the first chunk.
 async fn tool_loop_router() -> Box<dyn RouterTrait> {
     let engine = held_headers_engine(Some(TOOL_LOOP_IDS.to_vec()));
     let port = serve_engine(engine.into_server()).await;
@@ -996,8 +964,6 @@ async fn streamed_responses(
     body
 }
 
-/// With entry backdated by `ENTRY_LEAD`, subtracting that lead from the sum of both waits gives
-/// an upper bound on the second wait. It must be shorter than the first generation.
 async fn tool_loop(
     router: &dyn RouterTrait,
     mcp: &MockMCPServer,
