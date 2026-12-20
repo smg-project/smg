@@ -4726,7 +4726,6 @@ mod tests {
             .is_none());
         let budget_ctx = VisionPreprocessingContext {
             token_budget: Some(300),
-            ..Default::default()
         };
         let _ = proc
             .preprocess_with_context(&[&kept_img], &budget_ctx)
