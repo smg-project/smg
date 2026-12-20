@@ -286,6 +286,7 @@ type ModelGroupSummaries =
     DashMap<String, FxHashMap<(WorkerType, ConnectionMode), GroupSummaryEntry>, FxBuildHasher>;
 
 type WorkerIndexedModels = DashMap<usize, (Weak<dyn Worker>, FxHashSet<String>), FxBuildHasher>;
+type WorkerRegisteredModels = DashMap<usize, (Weak<dyn Worker>, Arc<[Arc<str>]>), FxBuildHasher>;
 
 fn same_worker_weak(weak: &Weak<dyn Worker>, worker: &Arc<dyn Worker>) -> bool {
     weak.strong_count() > 0 && std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(worker))
@@ -363,6 +364,7 @@ pub struct WorkerRegistry<G> {
     model_group_summaries: ModelGroupSummaries,
 
     worker_indexed_models: WorkerIndexedModels,
+    worker_registered_models: WorkerRegisteredModels,
 
     indexed_models: AtomicUsize,
     fleet_models: AtomicUsize,
@@ -444,6 +446,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 capped_shards,
             ),
             worker_indexed_models: DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            ),
+            worker_registered_models: DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
             ),
@@ -1216,17 +1222,42 @@ impl<G: Generation> WorkerRegistry<G> {
         .unwrap_or_default()
     }
 
-    pub(crate) fn for_each_indexed_model(
+    pub(crate) fn for_each_registered_model(
         &self,
         worker: &Arc<dyn Worker>,
         mut f: impl FnMut(&str),
     ) -> bool {
-        self.with_indexed_models(worker, |models| {
-            for model_id in models {
-                f(model_id);
-            }
-        })
-        .is_some()
+        let Some(entry) = self
+            .worker_registered_models
+            .get(&Arc::as_ptr(worker).addr())
+        else {
+            return false;
+        };
+        let (stored, models) = entry.value();
+        if !same_worker_weak(stored, worker) {
+            return false;
+        }
+        for model_id in models.iter() {
+            f(model_id);
+        }
+        true
+    }
+
+    fn record_registered_models<'a>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        model_ids: impl IntoIterator<Item = &'a str>,
+    ) {
+        let ptr = Arc::as_ptr(worker).addr();
+        let models: Arc<[Arc<str>]> = model_ids.into_iter().map(Arc::from).collect();
+        self.worker_registered_models
+            .insert(ptr, (Arc::downgrade(worker), models));
+    }
+
+    fn forget_registered_models(&self, worker: &Arc<dyn Worker>) {
+        let ptr = Arc::as_ptr(worker).addr();
+        self.worker_registered_models
+            .remove_if(&ptr, |_, (stored, _)| same_worker_weak(stored, worker));
     }
 
     fn indexed_model_ids(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[String]>> {
@@ -1710,6 +1741,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
         };
+        self.record_registered_models(&new_worker, new_models.iter().map(String::as_str));
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
         self.note_entering(&mut update, new_worker.as_ref(), left.is_some());
@@ -2511,10 +2543,13 @@ impl<G: Generation> WorkerRegistry<G> {
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.before_worker_insert);
 
-        // Record origin before the worker becomes visible: a visible worker with no origin would be
-        // treated as mesh-imported.
+        // Record origin and complete registration-time models before the handle becomes visible.
         self.worker_origins.insert(worker_id.clone(), origin);
+        self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        if let Some(old) = &left {
+            self.forget_registered_models(old);
+        }
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
         Metrics::worker_registered(worker.url());
@@ -3654,6 +3689,9 @@ mod overload_edge {
                 Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
+            if let Some(old) = &left {
+                self.forget_registered_models(old);
+            }
             (left, update)
         }
     }

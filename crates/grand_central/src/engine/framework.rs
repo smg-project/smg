@@ -8039,13 +8039,6 @@ impl Engine {
         Some(binding.decode_profile.unwrap_or(binding.profile))
     }
 
-    /// Report age limit configured on the engine's view, if any.
-    #[cfg(feature = "in-process")]
-    #[inline(always)]
-    pub(crate) const fn max_report_age_ms(&self) -> Option<u64> {
-        self.max_report_age_ms
-    }
-
     /// What any decision of `phase` may read, over every binding that covers the phase.
     pub fn needs_for_phase(&self, phase: Phase) -> Needs {
         self.phase_needs[slot(phase)]

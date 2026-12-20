@@ -554,7 +554,7 @@ impl LeastLoadPolicy {
         let mean_prefill = f64::from(self.mean_prefill_tokens);
         let pool_mean = if use_kv {
             decode_model.map_or(0, |model| {
-                snapshot.map_or(0, |s| s.decode_active_kv_mean(model, None))
+                snapshot.map_or(0, |s| s.decode_active_kv_mean(model))
             })
         } else {
             0

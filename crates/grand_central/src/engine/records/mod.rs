@@ -109,17 +109,6 @@ impl DecisionClock {
         u64::try_from(at.saturating_duration_since(self.origin).as_micros()).unwrap_or(u64::MAX)
     }
 
-    /// Earliest sample instant accepted by `LoadReportCutoff::new(now_micros, max_age_ms)`.
-    #[must_use]
-    pub(crate) fn cutoff_instant(&self, now_micros: u64, max_age_ms: u64) -> Option<Instant> {
-        let cutoff_micros = now_micros.saturating_sub(max_age_ms.saturating_mul(1_000));
-        if cutoff_micros == 0 {
-            return None;
-        }
-        self.origin
-            .checked_add(Duration::from_micros(cutoff_micros))
-    }
-
     #[inline]
     fn membership_epoch(&self) -> u64 {
         self.pools.load(Ordering::Relaxed)
@@ -201,16 +190,10 @@ impl<'a> Live<'a> {
         reserve_decode_waits(rows);
         let loads = self.loads?;
         let pages = loads.decode_pages();
-        if pages.is_empty() {
-            return None;
-        }
-        let min_sampled_at = engine
-            .max_report_age_ms()
-            .and_then(|max_age_ms| self.clock.cutoff_instant(self.now_micros, max_age_ms));
-        Some(DecodeKv {
+        (!pages.is_empty()).then(|| DecodeKv {
             pages,
             covered: loads.all_decodes_measured(),
-            mean_active_tokens: loads.decode_active_kv_mean(model, min_sampled_at),
+            mean_active_tokens: loads.decode_active_kv_mean(model),
         })
     }
 

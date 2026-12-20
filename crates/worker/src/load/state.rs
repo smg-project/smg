@@ -8,7 +8,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, Weak,
     },
     time::Instant,
 };
@@ -129,7 +129,6 @@ impl DecodeMeanModels {
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 struct DecodeMeanSample {
-    key: u64,
     contrib: DecodeContribution,
     models: DecodeMeanModels,
 }
@@ -199,8 +198,7 @@ impl Reading {
                             effective_requests: effective,
                             clean: reported > 0 && local <= reported,
                         };
-                        let key = instant_key(self.decode_sampled_at());
-                        self.decode_mean = Some(counts.add_mean(key, contrib, for_each_model));
+                        self.decode_mean = Some(counts.add_mean(contrib, for_each_model));
                     }
                 }
             } else {
@@ -341,7 +339,7 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
-/// Active-KV totals summed over scored decode reports.
+/// Active-KV totals summed O(1) over scored decode reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DecodeModelTotals {
     clean_active_tokens: u128,
@@ -390,14 +388,6 @@ impl DecodeModelTotals {
         self.workers = self.workers.saturating_sub(1);
     }
 
-    fn add_assign(&mut self, other: Self) {
-        self.clean_active_tokens += other.clean_active_tokens;
-        self.clean_requests += other.clean_requests;
-        self.all_active_tokens += other.all_active_tokens;
-        self.all_requests += other.all_requests;
-        self.workers += other.workers;
-    }
-
     /// Prefers clean workers (`local_at_sample <= reported`) so pre-enqueue transfers cannot skew
     /// the mean; falls back to `reported.max(local_at_sample)` across all reporting decode workers.
     fn mean_active_tokens(&self) -> u32 {
@@ -413,313 +403,27 @@ impl DecodeModelTotals {
     }
 }
 
-const TRIE_BITS: u32 = 4;
-const TRIE_ARITY: usize = 1 << TRIE_BITS;
-const TRIE_TOP_SHIFT: u32 = 64 - TRIE_BITS;
-const EPOCH_MID: u64 = 1u64 << 63;
-
-fn decode_time_epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
-}
-
-/// Maps any `Instant` monotonically to a 64-bit nanosecond key centered on process epoch.
-#[inline]
-fn instant_key(at: Instant) -> u64 {
-    let epoch = decode_time_epoch();
-    match at.checked_duration_since(epoch) {
-        Some(delta) => {
-            EPOCH_MID.saturating_add(u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX))
-        }
-        None => EPOCH_MID.saturating_sub(
-            u64::try_from(epoch.saturating_duration_since(at).as_nanos()).unwrap_or(u64::MAX),
-        ),
-    }
-}
-
-#[inline]
-fn trie_nibble(key: u64, shift: u32) -> usize {
-    ((key >> shift) as usize) & (TRIE_ARITY - 1)
-}
-
-#[derive(Clone)]
-enum DecodeTrieNode {
-    Leaf {
-        key: u64,
-        totals: DecodeModelTotals,
-    },
-    Branch {
-        subtree: DecodeModelTotals,
-        min_key: u64,
-        max_key: u64,
-        children: [Option<Arc<Self>>; TRIE_ARITY],
-    },
-}
-
-impl DecodeTrieNode {
-    #[inline]
-    fn totals(&self) -> DecodeModelTotals {
-        match self {
-            Self::Leaf { totals, .. } => *totals,
-            Self::Branch { subtree, .. } => *subtree,
-        }
-    }
-
-    #[inline]
-    fn min_key(&self) -> u64 {
-        match self {
-            Self::Leaf { key, .. } => *key,
-            Self::Branch { min_key, .. } => *min_key,
-        }
-    }
-
-    #[inline]
-    fn max_key(&self) -> u64 {
-        match self {
-            Self::Leaf { key, .. } => *key,
-            Self::Branch { max_key, .. } => *max_key,
-        }
-    }
-}
-
-fn make_trie_branch(children: [Option<Arc<DecodeTrieNode>>; TRIE_ARITY]) -> DecodeTrieNode {
-    let mut subtree = DecodeModelTotals::default();
-    let mut min_key = u64::MAX;
-    let mut max_key = 0;
-    for child in children.iter().flatten() {
-        subtree.add_assign(child.totals());
-        min_key = min_key.min(child.min_key());
-        max_key = max_key.max(child.max_key());
-    }
-    DecodeTrieNode::Branch {
-        subtree,
-        min_key,
-        max_key,
-        children,
-    }
-}
-
-fn insert_trie_node(
-    slot: &mut Option<Arc<DecodeTrieNode>>,
-    key: u64,
-    contrib: DecodeContribution,
-    shift: u32,
-) {
-    let Some(node_arc) = slot else {
-        *slot = Some(Arc::new(DecodeTrieNode::Leaf {
-            key,
-            totals: DecodeModelTotals::from_contrib(contrib),
-        }));
-        return;
-    };
-    match Arc::make_mut(node_arc) {
-        DecodeTrieNode::Leaf {
-            key: existing_key,
-            totals,
-        } if *existing_key == key => {
-            totals.add_contrib(contrib);
-        }
-        DecodeTrieNode::Leaf {
-            key: existing_key,
-            totals: existing_totals,
-        } => {
-            let old_key = *existing_key;
-            let old_totals = *existing_totals;
-            let mut children: [Option<Arc<DecodeTrieNode>>; TRIE_ARITY] = Default::default();
-            children[trie_nibble(old_key, shift)] = Some(Arc::new(DecodeTrieNode::Leaf {
-                key: old_key,
-                totals: old_totals,
-            }));
-            insert_trie_node(
-                &mut children[trie_nibble(key, shift)],
-                key,
-                contrib,
-                shift.saturating_sub(TRIE_BITS),
-            );
-            *node_arc = Arc::new(make_trie_branch(children));
-        }
-        DecodeTrieNode::Branch {
-            subtree,
-            min_key,
-            max_key,
-            children,
-        } => {
-            insert_trie_node(
-                &mut children[trie_nibble(key, shift)],
-                key,
-                contrib,
-                shift.saturating_sub(TRIE_BITS),
-            );
-            subtree.add_contrib(contrib);
-            *min_key = (*min_key).min(key);
-            *max_key = (*max_key).max(key);
-        }
-    }
-}
-
-fn remove_trie_node(
-    slot: &mut Option<Arc<DecodeTrieNode>>,
-    key: u64,
-    contrib: DecodeContribution,
-    shift: u32,
-) {
-    let Some(node_arc) = slot else {
-        return;
-    };
-    match node_arc.as_ref() {
-        DecodeTrieNode::Leaf {
-            key: existing_key, ..
-        } if *existing_key != key => return,
-        DecodeTrieNode::Branch { children, .. } if children[trie_nibble(key, shift)].is_none() => {
-            return;
-        }
-        _ => {}
-    }
-    let collapse = match Arc::make_mut(node_arc) {
-        DecodeTrieNode::Leaf { totals, .. } => {
-            totals.sub_contrib(contrib);
-            if totals.workers == 0 {
-                *slot = None;
-            }
-            None
-        }
-        DecodeTrieNode::Branch {
-            subtree,
-            min_key,
-            max_key,
-            children,
-        } => {
-            remove_trie_node(
-                &mut children[trie_nibble(key, shift)],
-                key,
-                contrib,
-                shift.saturating_sub(TRIE_BITS),
-            );
-            let mut count = 0usize;
-            let mut sole_leaf: Option<Arc<DecodeTrieNode>> = None;
-            let mut next_totals = DecodeModelTotals::default();
-            let mut next_min = u64::MAX;
-            let mut next_max = 0;
-            for child in children.iter().flatten() {
-                count += 1;
-                if count == 1 && matches!(child.as_ref(), DecodeTrieNode::Leaf { .. }) {
-                    sole_leaf = Some(Arc::clone(child));
-                } else {
-                    sole_leaf = None;
-                }
-                next_totals.add_assign(child.totals());
-                next_min = next_min.min(child.min_key());
-                next_max = next_max.max(child.max_key());
-            }
-            if count == 0 {
-                *slot = None;
-                None
-            } else if let Some(leaf) = sole_leaf {
-                Some(leaf)
-            } else {
-                *subtree = next_totals;
-                *min_key = next_min;
-                *max_key = next_max;
-                None
-            }
-        }
-    };
-    if let Some(leaf) = collapse {
-        *slot = Some(leaf);
-    }
-}
-
-/// Fixed-depth 16-ary persistent timestamp trie (max depth 16, strict O(1) reads with zero
-/// allocations regardless of fleet size).
-#[derive(Clone, Default)]
-struct DecodeModelBucket {
-    root: Option<Arc<DecodeTrieNode>>,
-}
-
-impl DecodeModelBucket {
-    fn is_empty(&self) -> bool {
-        self.root.is_none()
-    }
-
-    fn insert(&mut self, key: u64, contrib: DecodeContribution) {
-        insert_trie_node(&mut self.root, key, contrib, TRIE_TOP_SHIFT);
-    }
-
-    fn remove(&mut self, key: u64, contrib: DecodeContribution) {
-        remove_trie_node(&mut self.root, key, contrib, TRIE_TOP_SHIFT);
-    }
-
-    fn totals_since(&self, min_sampled_at: Option<Instant>) -> DecodeModelTotals {
-        let Some(root) = &self.root else {
-            return DecodeModelTotals::default();
-        };
-        let Some(cutoff) = min_sampled_at else {
-            return root.totals();
-        };
-        let cutoff_key = instant_key(cutoff);
-        if root.min_key() >= cutoff_key {
-            return root.totals();
-        }
-        if root.max_key() < cutoff_key {
-            return DecodeModelTotals::default();
-        }
-        let mut acc = DecodeModelTotals::default();
-        let mut current = Some(root.as_ref());
-        let mut shift = TRIE_TOP_SHIFT;
-        while let Some(node) = current {
-            if node.max_key() < cutoff_key {
-                break;
-            }
-            if node.min_key() >= cutoff_key {
-                acc.add_assign(node.totals());
-                break;
-            }
-            match node {
-                DecodeTrieNode::Leaf { key, totals } => {
-                    if *key >= cutoff_key {
-                        acc.add_assign(*totals);
-                    }
-                    break;
-                }
-                DecodeTrieNode::Branch { children, .. } => {
-                    let idx = trie_nibble(cutoff_key, shift);
-                    for child in children[idx + 1..].iter().flatten() {
-                        acc.add_assign(child.totals());
-                    }
-                    current = children[idx].as_deref();
-                    shift = shift.saturating_sub(TRIE_BITS);
-                }
-            }
-        }
-        acc
-    }
-}
-
-fn insert_model_bucket(
-    by_model: &mut PersistentMap<DecodeModelBucket>,
+fn add_model_totals(
+    by_model: &mut PersistentMap<DecodeModelTotals>,
     model: &str,
-    key: u64,
     contrib: DecodeContribution,
 ) -> Arc<str> {
-    if let Some(bucket) = by_model.get_mut(model) {
-        bucket.insert(key, contrib);
+    if let Some(totals) = by_model.get_mut(model) {
+        totals.add_contrib(contrib);
         return by_model.key(model).unwrap_or_else(|| Arc::from(model));
     }
-    let mut bucket = DecodeModelBucket::default();
-    bucket.insert(key, contrib);
-    by_model.upsert(model, bucket, |_| {});
+    by_model.upsert(model, DecodeModelTotals::from_contrib(contrib), |_| {});
     by_model.key(model).unwrap_or_else(|| Arc::from(model))
 }
 
-fn remove_model_bucket(
-    by_model: &mut PersistentMap<DecodeModelBucket>,
+fn sub_model_totals(
+    by_model: &mut PersistentMap<DecodeModelTotals>,
     model: &str,
-    key: u64,
     contrib: DecodeContribution,
 ) {
-    let empty = if let Some(bucket) = by_model.get_mut(model) {
-        bucket.remove(key, contrib);
-        bucket.is_empty()
+    let empty = if let Some(totals) = by_model.get_mut(model) {
+        totals.sub_contrib(contrib);
+        totals.workers == 0
     } else {
         false
     };
@@ -735,8 +439,8 @@ struct DecodeCounts {
     used: u32,
     free: Option<NonZeroU32>,
     unmeasured: usize,
-    fleet: DecodeModelBucket,
-    by_model: PersistentMap<DecodeModelBucket>,
+    fleet: DecodeModelTotals,
+    by_model: PersistentMap<DecodeModelTotals>,
 }
 
 impl DecodeCounts {
@@ -763,31 +467,26 @@ impl DecodeCounts {
 
     fn add_mean(
         &mut self,
-        key: u64,
         contrib: DecodeContribution,
         for_each_model: impl FnOnce(&mut dyn FnMut(&str)),
     ) -> DecodeMeanSample {
-        self.fleet.insert(key, contrib);
+        self.fleet.add_contrib(contrib);
         let mut models = DecodeMeanModels::None;
         let mut record = |model_id: &str| {
             if model_id.is_empty() || model_id == UNKNOWN_MODEL_ID || models.contains(model_id) {
                 return;
             }
-            let key_arc = insert_model_bucket(&mut self.by_model, model_id, key, contrib);
+            let key_arc = add_model_totals(&mut self.by_model, model_id, contrib);
             models.push(key_arc);
         };
         for_each_model(&mut record);
-        DecodeMeanSample {
-            key,
-            contrib,
-            models,
-        }
+        DecodeMeanSample { contrib, models }
     }
 
     fn subtract_mean(&mut self, sample: &DecodeMeanSample) {
-        self.fleet.remove(sample.key, sample.contrib);
+        self.fleet.sub_contrib(sample.contrib);
         sample.models.for_each(|model| {
-            remove_model_bucket(&mut self.by_model, model, sample.key, sample.contrib);
+            sub_model_totals(&mut self.by_model, model, sample.contrib);
         });
     }
 
@@ -796,27 +495,6 @@ impl DecodeCounts {
         if let Some(mean) = sample.decode_mean.take() {
             self.subtract_mean(&mean);
         }
-    }
-
-    #[cfg(test)]
-    fn rekey_mean(&mut self, sample: &mut Reading) {
-        let new_key = instant_key(sample.decode_sampled_at());
-        let Some(mean) = sample.decode_mean.as_mut() else {
-            return;
-        };
-        let old_key = mean.key;
-        if old_key == new_key {
-            return;
-        }
-        self.fleet.remove(old_key, mean.contrib);
-        self.fleet.insert(new_key, mean.contrib);
-        mean.models.for_each(|model| {
-            if let Some(bucket) = self.by_model.get_mut(model) {
-                bucket.remove(old_key, mean.contrib);
-                bucket.insert(new_key, mean.contrib);
-            }
-        });
-        mean.key = new_key;
     }
 
     /// Every replacement and eviction retires the old sample's position.
@@ -1027,17 +705,17 @@ impl LoadSnapshot {
     }
 
     /// Pool-wide mean active KV tokens per decode request for `model` (or across the whole decode
-    /// fleet for wildcard placement), considering only reports sampled at or after `min_sampled_at`.
-    pub fn decode_active_kv_mean(&self, model: &str, min_sampled_at: Option<Instant>) -> u32 {
-        let bucket = if model.is_empty() || model == UNKNOWN_MODEL_ID {
+    /// fleet for wildcard placement), or `0` when none is active.
+    pub fn decode_active_kv_mean(&self, model: &str) -> u32 {
+        let totals = if model.is_empty() || model == UNKNOWN_MODEL_ID {
             &self.counts.fleet
         } else {
-            let Some(bucket) = self.counts.by_model.get(model) else {
+            let Some(totals) = self.counts.by_model.get(model) else {
                 return 0;
             };
-            bucket
+            totals
         };
-        bucket.totals_since(min_sampled_at).mean_active_tokens()
+        totals.mean_active_tokens()
     }
 
     /// `worker`'s live or retained report for scoring, with its sample instant and its one-based
@@ -1329,7 +1007,12 @@ impl TestFeed {
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
                 if let Some(worker) = by_url.get(url.as_str()) {
-                    sample.local_at_sample = reconcile_local_at_sample(worker, load, sampled_at);
+                    let baseline_at = if worker.worker_type() == &WorkerType::Decode {
+                        sample.decode_sampled_at()
+                    } else {
+                        sampled_at
+                    };
+                    sample.local_at_sample = reconcile_local_at_sample(worker, load, baseline_at);
                     sample.measure_decode(worker.as_ref(), &mut counts);
                 } else {
                     sample.unmeasured_decode = true;
@@ -1464,8 +1147,13 @@ impl<G: Generation> LoadState<G> {
         for (worker, outcome) in outcomes {
             if let LoadOutcome::Report(report) = outcome {
                 worker.enable_load_timeline();
+                let baseline_at = if worker.worker_type() == &WorkerType::Decode {
+                    report.decode_sampled_at()
+                } else {
+                    report.sampled_at
+                };
                 report.local_at_sample =
-                    reconcile_local_at_sample(worker, &report.load, report.sampled_at);
+                    reconcile_local_at_sample(worker, &report.load, baseline_at);
             }
         }
     }
@@ -1514,7 +1202,7 @@ impl<G: Generation> LoadState<G> {
                         worker.as_ref(),
                         &mut snapshot.counts,
                         |record| {
-                            self.registry.for_each_indexed_model(&worker, record);
+                            self.registry.for_each_registered_model(&worker, record);
                         },
                     );
                     Some(report)
@@ -1708,7 +1396,6 @@ impl<G: Generation> LoadState<G> {
                 return;
             };
             sample.sampled_at -= by;
-            snapshot.counts.rekey_mean(sample);
             changed.record(key);
         });
     }
@@ -2526,17 +2213,17 @@ mod tests {
         ]);
         let snap = state.snapshot();
         assert_eq!(
-            snap.decode_active_kv_mean("long-model", None),
+            snap.decode_active_kv_mean("long-model"),
             150_000,
             "clean peer d1 keeps model mean at 150k without distortion from d0's 3 transfers"
         );
         assert_eq!(
-            snap.decode_active_kv_mean("short-model", None),
+            snap.decode_active_kv_mean("short-model"),
             2_000,
             "other model pool stays isolated from long-model"
         );
         assert_eq!(
-            snap.decode_active_kv_mean(UNKNOWN_MODEL_ID, None),
+            snap.decode_active_kv_mean(UNKNOWN_MODEL_ID),
             120_400,
             "fleet-wide wildcard mean sums clean decoders once across all models (602k / 5)"
         );
@@ -2548,7 +2235,7 @@ mod tests {
             LoadOutcome::report(report_at(2, 0.45, now)),
         )]);
         assert_eq!(
-            state.snapshot().decode_active_kv_mean("long-model", None),
+            state.snapshot().decode_active_kv_mean("long-model"),
             150_000,
             "all-unclean fallback uses effective requests (4 + 3) so transfers do not inflate mean"
         );
@@ -2556,12 +2243,9 @@ mod tests {
         // Withdrawing every worker for a model prunes its bucket back to 0.
         state.publish(vec![(Arc::clone(&d0), Empty), (Arc::clone(&d1), Empty)]);
         let after_evict = state.snapshot();
-        assert_eq!(after_evict.decode_active_kv_mean("long-model", None), 0);
+        assert_eq!(after_evict.decode_active_kv_mean("long-model"), 0);
         assert!(after_evict.counts.by_model.get("long-model").is_none());
-        assert_eq!(
-            after_evict.decode_active_kv_mean("short-model", None),
-            2_000
-        );
+        assert_eq!(after_evict.decode_active_kv_mean("short-model"), 2_000);
 
         // Multi-model decoder (A + B) contributes to both A and B alongside a drained B-only peer.
         let ab = make_decode("grpc://ab:50051", &["model-a", "model-b", "model-a"]);
@@ -2580,52 +2264,32 @@ mod tests {
             ),
         ]);
         let multi = state.snapshot();
-        assert_eq!(multi.decode_active_kv_mean("model-a", None), 150_000);
-        assert_eq!(multi.decode_active_kv_mean("model-b", None), 150_000);
+        assert_eq!(multi.decode_active_kv_mean("model-a"), 150_000);
+        assert_eq!(multi.decode_active_kv_mean("model-b"), 150_000);
 
-        // Cutoff excludes expired samples (100k/100) while keeping fresh samples (600k/4).
+        // Pre-retired reports and recover() demotions to AdmissionOnly leave no mean behind.
+        state.recover(vec![]);
+        let recovered = state.snapshot();
+        assert_eq!(recovered.decode_active_kv_mean("model-a"), 0);
+        assert_eq!(recovered.decode_active_kv_mean("model-b"), 0);
+        assert_eq!(recovered.decode_active_kv_mean(UNKNOWN_MODEL_ID), 0);
+        assert!(recovered.counts.by_model.is_empty());
+
         let stale = make_decode("grpc://stale:50051", &["model-b"]);
         for _ in 0..100 {
             stale.increment_load();
         }
         state.publish(vec![(
             Arc::clone(&stale),
-            LoadOutcome::report(report_at(100, 0.10, now)),
-        )]);
-        state.backdate_sample_for_test(stale.url(), Duration::from_secs(10));
-        let aged = state.snapshot();
-        assert_eq!(
-            aged.decode_active_kv_mean("model-b", Some(now - Duration::from_secs(5))),
-            150_000,
-            "expired peer is excluded under report-age cutoff"
-        );
-        assert_eq!(
-            aged.decode_active_kv_mean("model-b", Some(now + Duration::from_secs(1))),
-            0,
-            "cutoff newer than every report returns 0"
-        );
-
-        // Pre-retired reports and recover() demotions to AdmissionOnly leave no mean behind.
-        state.recover(vec![]);
-        let recovered = state.snapshot();
-        assert_eq!(recovered.decode_active_kv_mean("model-a", None), 0);
-        assert_eq!(recovered.decode_active_kv_mean("model-b", None), 0);
-        assert_eq!(recovered.decode_active_kv_mean(UNKNOWN_MODEL_ID, None), 0);
-        assert!(recovered.counts.by_model.is_empty());
-
-        state.publish(vec![(
-            Arc::clone(&stale),
             LoadOutcome::report(report_at(0, 0.10, now)).retired(),
         )]);
         assert_eq!(
-            state.snapshot().decode_active_kv_mean("model-b", None),
+            state.snapshot().decode_active_kv_mean("model-b"),
             0,
             "pre-retired AdmissionOnly report does not enter decode mean"
         );
         assert_eq!(
-            state
-                .snapshot()
-                .decode_active_kv_mean(UNKNOWN_MODEL_ID, None),
+            state.snapshot().decode_active_kv_mean(UNKNOWN_MODEL_ID),
             0,
             "pre-retired AdmissionOnly report does not enter fleet mean"
         );
@@ -2636,16 +2300,13 @@ mod tests {
             LoadOutcome::report(report_at(4, 0.60, now)),
         )]);
         let held_before_fail = state.snapshot();
-        assert_eq!(
-            held_before_fail.decode_active_kv_mean("model-a", None),
-            150_000
-        );
+        assert_eq!(held_before_fail.decode_active_kv_mean("model-a"), 150_000);
         state.backdate_sample_for_test(ab.url(), Duration::from_secs(60));
         state.publish(vec![(Arc::clone(&ab), Failed)]);
-        assert_eq!(state.snapshot().decode_active_kv_mean("model-a", None), 0);
-        assert_eq!(state.snapshot().decode_active_kv_mean("model-b", None), 0);
+        assert_eq!(state.snapshot().decode_active_kv_mean("model-a"), 0);
+        assert_eq!(state.snapshot().decode_active_kv_mean("model-b"), 0);
         assert_eq!(
-            held_before_fail.decode_active_kv_mean("model-a", None),
+            held_before_fail.decode_active_kv_mean("model-a"),
             150_000,
             "held older snapshot stays isolated across subsequent publishes and retirements"
         );
@@ -2663,12 +2324,9 @@ mod tests {
             Arc::clone(&refreshed),
             LoadOutcome::report(report_at(4, 0.60, now)),
         )]);
+        assert_eq!(state.snapshot().decode_active_kv_mean("only-a"), 150_000);
         assert_eq!(
-            state.snapshot().decode_active_kv_mean("only-a", None),
-            150_000
-        );
-        assert_eq!(
-            state.snapshot().decode_active_kv_mean("unindexed-b", None),
+            state.snapshot().decode_active_kv_mean("unindexed-b"),
             0,
             "refreshed model card not indexed in registry must not receive decode mean"
         );
@@ -2693,58 +2351,78 @@ mod tests {
             LoadOutcome::report(report_at(4, 0.60, now)),
         )]);
         assert_eq!(
-            state
-                .snapshot()
-                .decode_active_kv_mean("discovered-model", None),
+            state.snapshot().decode_active_kv_mean("discovered-model"),
             150_000,
             "set_models override before registration is indexed in the decode mean bucket"
         );
 
-        // Multi-node timestamp trie matches brute force before and after removals and preserves clones.
-        let mut bucket = DecodeModelBucket::default();
-        let mut entries = Vec::new();
-        for i in 1u32..=64 {
-            let at = now - Duration::from_millis(u64::from((i * 17) % 13) * 100);
-            let contrib = DecodeContribution {
-                active_tokens: i * 1_000,
-                reported_requests: u64::from((i % 5) + 1),
-                effective_requests: u64::from((i % 5) + 2),
-                clean: i % 3 != 0,
-            };
-            bucket.insert(instant_key(at), contrib);
-            entries.push((at, contrib));
+        // Concurrent registration exposes the full registration-time model set atomically.
+        let concurrent: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://conc:50051")
+                .models(vec![ModelCard::new("conc-a"), ModelCard::new("conc-b")])
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        concurrent.set_status(WorkerStatus::Ready);
+        for _ in 0..4 {
+            concurrent.increment_load();
         }
-        let cloned = bucket.clone();
-        let check_probes = |subject: &DecodeModelBucket,
-                            active: &[(Instant, DecodeContribution)]| {
-            for ms in [0u64, 100, 500, 1_200, 1_300] {
-                let cutoff = now - Duration::from_millis(ms);
-                for delta in [Duration::ZERO, Duration::from_nanos(1)] {
-                    let probe = cutoff + delta;
-                    let mut expected = DecodeModelTotals::default();
-                    for &(at, contrib) in active {
-                        if at >= probe {
-                            expected.add_contrib(contrib);
-                        }
-                    }
-                    assert_eq!(subject.totals_since(Some(probe)), expected);
-                }
-            }
-        };
-        check_probes(&bucket, &entries);
-        for &(at, contrib) in entries.iter().step_by(2) {
-            bucket.remove(instant_key(at), contrib);
-        }
-        let kept: Vec<_> = entries.iter().skip(1).step_by(2).copied().collect();
-        check_probes(&bucket, &kept);
-        let mut expected_all = DecodeModelTotals::default();
-        for &(_, contrib) in &entries {
-            expected_all.add_contrib(contrib);
-        }
+        let (reached_rx, resume_tx) = registry.arm_after_model_index_write_pause();
+        let reg_bg = Arc::clone(&registry);
+        let conc_bg = Arc::clone(&concurrent);
+        let handle = std::thread::spawn(move || reg_bg.register(conc_bg).expect("registered"));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("registration paused after first model");
+        state.publish(vec![(
+            Arc::clone(&concurrent),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        assert_eq!(state.snapshot().decode_active_kv_mean("conc-a"), 150_000);
         assert_eq!(
-            cloned.totals_since(None),
-            expected_all,
-            "cloned trie stays untouched after removals in the newer copy"
+            state.snapshot().decode_active_kv_mean("conc-b"),
+            150_000,
+            "mid-registration publish still contributes to every model card atomically"
+        );
+        resume_tx.send(()).expect("resume registration");
+        let _ = handle.join().expect("registration completes");
+
+        // Fresh idle zero-KV rank reconciles local_at_sample at rank time, not older envelope time.
+        let idle_rank = make_decode("grpc://idle-rank:50051", &["rank-ts"]);
+        let unclean_peer = make_decode("grpc://peer-rank:50051", &["rank-ts"]);
+        idle_rank.enable_load_timeline();
+        unclean_peer.enable_load_timeline();
+        for _ in 0..4 {
+            idle_rank.increment_load();
+        }
+        let old_env = Instant::now();
+        while Instant::now() == old_env {
+            std::hint::spin_loop();
+        }
+        for _ in 0..4 {
+            idle_rank.decrement_load();
+        }
+        for _ in 0..2 {
+            unclean_peer.increment_load();
+        }
+        let fresh_rank = Instant::now();
+        let mut idle_resp = (*report_at(0, 0.0, old_env)).clone();
+        idle_resp.loads[0].sampled_at = Some(fresh_rank);
+        state.publish(vec![
+            (
+                Arc::clone(&idle_rank),
+                LoadOutcome::report(Arc::new(idle_resp)),
+            ),
+            (
+                Arc::clone(&unclean_peer),
+                LoadOutcome::report(report_at(1, 0.30, fresh_rank)),
+            ),
+        ]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("rank-ts"),
+            150_000,
+            "idle rank reconciled at fresh rank time does not dilute unclean peer fallback mean"
         );
     }
 
