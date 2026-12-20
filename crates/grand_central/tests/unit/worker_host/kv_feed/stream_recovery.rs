@@ -12,8 +12,8 @@ use kv_index::salt::{content_hash_with_seed, namespace_seed};
 use parking_lot::Mutex;
 use smg_worker::{
     common_proto::{
-        kv_cache_event::Data, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheEvent, KvEventBatch,
-        KvSnapshotChunk,
+        kv_cache_event::Data, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared,
+        KvCacheEvent, KvEventBatch, KvSnapshotChunk,
     },
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
@@ -347,20 +347,21 @@ fn live_batch(sequence_number: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
 
 fn snapshot_batch(
     sequence_number: u64,
-    index: u32,
-    count: u32,
-    unknown_before: u64,
-    events: Vec<KvCacheEvent>,
+    chunk: KvSnapshotChunk,
+    stored_events: Vec<KvCacheEvent>,
 ) -> KvEventBatch {
+    let mut events = Vec::with_capacity(stored_events.len() + usize::from(chunk.index == 0));
+    if chunk.index == 0 {
+        events.push(KvCacheEvent {
+            event_id: 0,
+            data: Some(Data::Cleared(KvCacheCleared::default())),
+        });
+    }
+    events.extend(stored_events);
     KvEventBatch {
         sequence_number,
         events,
-        snapshot: Some(KvSnapshotChunk {
-            index,
-            count,
-            unknown_before,
-            ..KvSnapshotChunk::default()
-        }),
+        snapshot: Some(chunk),
         ..KvEventBatch::default()
     }
 }
@@ -461,8 +462,26 @@ async fn data_loss_clears_stale_blocks_before_snapshot_and_rebuilds_live_state()
             Err(Status::data_loss("subscriber lagged")),
         ]),
         Script::StreamOpen(vec![
-            Ok(snapshot_batch(9, 0, 2, 0, vec![stored_event(None, &[B])])),
-            Ok(snapshot_batch(10, 1, 2, 0, vec![stored_event(None, &[C])])),
+            Ok(snapshot_batch(
+                9,
+                KvSnapshotChunk {
+                    index: 0,
+                    count: 2,
+                    blocks: 2,
+                    unknown_before: 0,
+                },
+                vec![stored_event(None, &[B])],
+            )),
+            Ok(snapshot_batch(
+                10,
+                KvSnapshotChunk {
+                    index: 1,
+                    count: 2,
+                    blocks: 2,
+                    unknown_before: 0,
+                },
+                vec![stored_event(None, &[C])],
+            )),
             Ok(live_batch(11, vec![stored_event(None, &[D])])),
         ]),
     ]);
@@ -499,9 +518,12 @@ async fn out_of_range_after_relay_restart_distinguishes_primed_and_late_joined_s
         Script::Refuse(Status::out_of_range("cursor expired after relay restart")),
         Script::StreamOpen(vec![Ok(snapshot_batch(
             10,
-            0,
-            1,
-            0,
+            KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: 2,
+                unknown_before: 0,
+            },
             vec![stored_event(None, &[2]), stored_event(None, &[4])],
         ))]),
     ]);
@@ -528,20 +550,33 @@ async fn out_of_range_after_relay_restart_distinguishes_primed_and_late_joined_s
     primed.assert_live_status(10, 2, false);
     primed.stop().await;
 
-    // Late-joined snapshot (unknown_before > 0) stays degraded until a clean snapshot arrives.
+    // Late-joined snapshot (unknown_before > 0) stays degraded across live batches until the
+    // `OutOfRange` at cursor 11 clears the lane; the retry from 0 then brings a clean snapshot.
     let late_engine = PausedEngine::new(vec![
         relay_restart_stream_1(),
         Script::Refuse(Status::out_of_range("cursor expired after relay restart")),
         Script::Stream(vec![
-            Ok(snapshot_batch(10, 0, 1, 4, vec![stored_event(None, &[4])])),
+            Ok(snapshot_batch(
+                10,
+                KvSnapshotChunk {
+                    index: 0,
+                    count: 1,
+                    blocks: 1,
+                    unknown_before: 4,
+                },
+                vec![stored_event(None, &[4])],
+            )),
             Ok(live_batch(11, vec![stored_event(None, &[6])])),
         ]),
         Script::Refuse(Status::out_of_range("cursor expired before clean snapshot")),
         Script::StreamOpen(vec![Ok(snapshot_batch(
             12,
-            0,
-            1,
-            0,
+            KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: 2,
+                unknown_before: 0,
+            },
             vec![stored_event(None, &[4]), stored_event(None, &[5])],
         ))]),
     ]);
@@ -582,6 +617,8 @@ async fn out_of_range_after_relay_restart_distinguishes_primed_and_late_joined_s
     assert_eq!(clean_resubscribe_seq, 0);
     assert_eq!(late.tables.resyncs(ResyncReason::OutOfRange), 2);
     late.assert_root_blocks(&[], &[1, 2, 3, 4, 6, 9]);
+    assert_eq!(late.tables.cursor(late.row, 0), Some(KvCursor::default()));
+    late.assert_live_status(0, 0, false);
     release_clean
         .send(())
         .expect("collector awaiting clean snapshot");
@@ -608,9 +645,12 @@ async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_s
             label: "eof_mid_snapshot",
             partial_stream: Script::Stream(vec![Ok(snapshot_batch(
                 8,
-                0,
-                3,
-                0,
+                KvSnapshotChunk {
+                    index: 0,
+                    count: 3,
+                    blocks: 4,
+                    unknown_before: 0,
+                },
                 vec![stored_event(None, &[1]), stored_event(None, &[2])],
             ))]),
             kept_partial: &[1, 2],
@@ -622,13 +662,34 @@ async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_s
             partial_stream: Script::StreamOpen(vec![
                 Ok(snapshot_batch(
                     8,
-                    0,
-                    3,
-                    0,
+                    KvSnapshotChunk {
+                        index: 0,
+                        count: 3,
+                        blocks: 4,
+                        unknown_before: 0,
+                    },
                     vec![stored_event(None, &[1]), stored_event(None, &[2])],
                 )),
-                Ok(snapshot_batch(9, 1, 3, 0, vec![stored_event(None, &[3])])),
-                Ok(snapshot_batch(10, 1, 3, 0, vec![stored_event(None, &[4])])),
+                Ok(snapshot_batch(
+                    9,
+                    KvSnapshotChunk {
+                        index: 1,
+                        count: 3,
+                        blocks: 4,
+                        unknown_before: 0,
+                    },
+                    vec![stored_event(None, &[3])],
+                )),
+                Ok(snapshot_batch(
+                    10,
+                    KvSnapshotChunk {
+                        index: 1,
+                        count: 3,
+                        blocks: 4,
+                        unknown_before: 0,
+                    },
+                    vec![stored_event(None, &[4])],
+                )),
             ]),
             kept_partial: &[1, 2, 3],
             absent_at_pause: &[4],
@@ -649,12 +710,24 @@ async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_s
             Script::StreamOpen(vec![
                 Ok(snapshot_batch(
                     19,
-                    0,
-                    2,
-                    0,
+                    KvSnapshotChunk {
+                        index: 0,
+                        count: 2,
+                        blocks: 3,
+                        unknown_before: 0,
+                    },
                     vec![stored_event(None, &[7]), stored_event(None, &[8])],
                 )),
-                Ok(snapshot_batch(20, 1, 2, 0, vec![stored_event(None, &[9])])),
+                Ok(snapshot_batch(
+                    20,
+                    KvSnapshotChunk {
+                        index: 1,
+                        count: 2,
+                        blocks: 3,
+                        unknown_before: 0,
+                    },
+                    vec![stored_event(None, &[9])],
+                )),
                 Ok(live_batch(21, vec![stored_event(None, &[10])])),
             ]),
         ]);
