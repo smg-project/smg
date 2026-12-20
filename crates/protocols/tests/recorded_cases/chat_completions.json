@@ -1091,7 +1091,7 @@
       "field": "response_format.json_schema.name",
       "departure": "json_schema_name_bounds_unchecked",
       "body": {
-        "model": "m",
+        "model": "gpt-4o",
         "messages": [{"role": "user", "content": "hi"}],
         "response_format": {
           "type": "json_schema",
@@ -1132,7 +1132,7 @@
           "/response_format/json_schema/name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       },
-      "note": "65-character schema name exceeds the documented 64-character maximum under ProviderProfile::OpenAi as well."
+      "note": "65-character schema name exceeds the documented 64-character maximum under ProviderProfile::OpenAi."
     },
     {
       "id": "request_reasoning_effort_arbitrary_string_accepted",
