@@ -55,7 +55,8 @@ It also refuses a spec larger than the 131,072 bytes that `--policy-spec` reads,
 A scheduler file of several thousand tenants prints more than that, so such a gateway runs its built spec and cannot move it into a file.
 
 `--print-policy-spec` also exits 1 when flags leave a served request family (`single`, `pd-pair` or `epd`) without a plan, while still printing the spec.
-It names the omitted families and the refusal that left them out; a start with the same flags warns once and answers those requests 501.
+It names the omitted families and the refusal that left them out.
+A start with the same flags and `--grand-central on` warns once and answers those requests 501; under `off`, the built-in policies serve them.
 
 ## The four flags
 
