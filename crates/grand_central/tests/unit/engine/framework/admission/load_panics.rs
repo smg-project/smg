@@ -280,7 +280,9 @@ fn a_load_read_that_panics_during_a_restate_publishes_clear_and_signal_expiry() 
             value: 0.0,
             age_ms: None,
         }];
-        LoadSnapshot::from_loads_for_test(once((room.workers[0].url().to_owned(), report)).collect())
+        LoadSnapshot::from_loads_for_test(
+            once((room.workers[0].url().to_owned(), report)).collect(),
+        )
     };
     let start = Instant::now();
     room.staffed(&snapshot(9, start), start);
