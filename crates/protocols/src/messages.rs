@@ -2547,14 +2547,9 @@ impl ListModelsResponse {
         Self::page_of(&entries, query)
     }
 
-    /// The page `query` asks of `entries`, the entries of served models, one
-    /// of an id, in the order given: the first `limit` entries, the ones
-    /// after the `after_id` entry or the ones just before the `before_id`
-    /// entry, with the page markers the public list carries; `has_more` says
-    /// whether the inventory goes on past the page in the direction read.
-    /// Every served model is `active`, so another `lifecycle` keeps nothing.
-    /// A cursor that names no entry is the refusal's message. Only the
-    /// page's entries are copied.
+    /// Pages deduplicated `entries` by `query` (`limit`, `after_id`, `before_id`, `lifecycle`).
+    /// Served models are `active`, so other lifecycles yield an empty page; an unknown cursor
+    /// returns the refusal message. Only the requested slice is copied.
     pub fn page_of(entries: &[ModelInfo], query: &ListModelsQuery) -> Result<Self, String> {
         let active = query
             .lifecycle

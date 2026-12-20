@@ -19,7 +19,7 @@ use openai_protocol::{
     models::{ListModelsResponse, ModelObject},
     worker::ProviderType,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use serde_json::Value;
 use smg_external_router::{known, ExternalRouterSpec};
@@ -89,7 +89,6 @@ impl ModelShape {
         }
     }
 
-    /// As [`Self::list`], of a list published with the fleet: no card is read or copied.
     async fn published(
         self,
         list: &ModelList,
@@ -302,7 +301,6 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// One list in each API family's entries: the same names in the same order.
 #[derive(Debug)]
 struct ModelList {
     openai: ListModelsResponse,
@@ -310,43 +308,40 @@ struct ModelList {
 }
 
 impl ModelList {
-    /// The entries of `cards`, one of an id, in the order given.
+    /// Deduplicates `cards` by id (first wins) so both shapes stay row-aligned.
     fn of(cards: Vec<ModelCard>) -> Self {
-        let anthropic = cards
-            .iter()
-            .map(messages::ModelInfo::from_model_card)
-            .collect();
+        let mut seen = FxHashSet::with_capacity_and_hasher(cards.len(), Default::default());
+        let mut openai = Vec::with_capacity(cards.len());
+        let mut anthropic = Vec::with_capacity(cards.len());
+        for card in cards {
+            if seen.insert(card.id.clone()) {
+                anthropic.push(messages::ModelInfo::from_model_card(&card));
+                openai.push(card.into_model_object());
+            }
+        }
         Self {
+            openai: ListModelsResponse {
+                object: "list".to_owned(),
+                data: openai,
+            },
             anthropic,
-            openai: ListModelsResponse::from_model_cards(cards),
         }
     }
 }
 
-/// What the two endpoints answer for one fleet: built as the fleet is published, and read
-/// through [`WorkerRegistryExt::served_models`].
+/// Published model lists and lookup table for one fleet (`WorkerRegistryExt::served_models`).
 #[derive(Debug)]
 pub(crate) struct ServedModels {
-    /// The self-hosted models, then their aliases.
     listed: ModelList,
-    /// The list under `include_external=true`. `None` for a fleet of no worker.
     with_external: Option<ModelList>,
-    /// A self-hosted model's row in `listed`, under its id and under each alias of it.
     by_name: FxHashMap<String, usize>,
 }
 
 impl ServedModels {
-    /// Reads every member's cards once, and copies a card for a listed name, not for a member.
-    ///
-    /// Cards come first, then their self-hosted aliases, so clients can discover each name
-    /// they can use. Each group is in id order: registry order varies, and a cursor must work
-    /// across replicas. `aliases` are the registry's active ones, so no registered id, losing
-    /// claim, reserved wildcard or promotion an open batch holds back is listed. Where
-    /// members' cards of one id differ, the first member's answers.
-    ///
-    /// An external worker lists `spec.models`: lazy discovery can replace `worker.models()`
-    /// with one caller's catalogue. A card that names no provider takes `provider_of`'s, as
-    /// admission reads a worker. With none, OpenAI reports `self_hosted`.
+    /// Builds sorted self-hosted, alias, and external (`spec.models`) entries in one member pass,
+    /// copying only emitted fields. First member wins per id; active `aliases` exclude registered
+    /// ids, losing claims, wildcards, and held batch promotions. External cards without a provider
+    /// take `provider_of(spec)` (else OpenAI reports `self_hosted`).
     pub(crate) fn of(members: &[Arc<dyn Worker>], aliases: &[PublishedModelAlias]) -> Self {
         let self_hosted = || aliases.iter().filter(|alias| alias.self_hosted);
         let model_of: FxHashMap<&str, &str> = self_hosted()
@@ -359,7 +354,7 @@ impl ServedModels {
             if spec.runtime_type == RuntimeType::External {
                 for card in spec.models.iter() {
                     keep_first(&mut external, &card.id, || {
-                        let mut card = card.clone();
+                        let mut card = listed_card(card, &card.id);
                         if card.provider.is_none() {
                             card.provider = provider_support::provider_of(spec);
                         }
@@ -369,14 +364,10 @@ impl ServedModels {
                 continue;
             }
             worker.any_model(&mut |card| {
-                keep_first(&mut models, &card.id, || card.clone());
+                keep_first(&mut models, &card.id, || listed_card(card, &card.id));
                 for alias in &card.aliases {
                     if model_of.get(alias.as_str()) == Some(&card.id.as_str()) {
-                        keep_first(&mut names, alias, || ModelCard {
-                            id: alias.clone(),
-                            aliases: Vec::new(),
-                            ..card.clone()
-                        });
+                        keep_first(&mut names, alias, || listed_card(card, alias));
                     }
                 }
                 false
@@ -418,6 +409,16 @@ impl ServedModels {
         let row = *self.by_name.get(name)?;
         let (openai, anthropic) = (&self.listed.openai.data, &self.listed.anthropic);
         openai.get(row).zip(anthropic.get(row))
+    }
+}
+
+/// The fields of `card` the published entries emit, under `id`.
+fn listed_card(card: &ModelCard, id: &str) -> ModelCard {
+    ModelCard {
+        display_name: card.display_name.clone(),
+        provider: card.provider.clone(),
+        context_length: card.context_length,
+        ..ModelCard::new(id)
     }
 }
 

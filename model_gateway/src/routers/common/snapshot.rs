@@ -77,8 +77,7 @@ pub struct ModelWorkerSnapshot {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
-    /// What the model endpoints answer for a fleet, built as the fleet is
-    /// published. A model's own generation holds none.
+    /// Published model entries for fleet generations; `None` on per-model generations.
     served_models: Option<Arc<ServedModels>>,
 }
 
@@ -299,8 +298,6 @@ impl Generation for ModelWorkerSnapshot {
         Self::from_routing(Arc::clone(&self.routing))
     }
 
-    /// The members, their cards and the aliases stand, and with them what the
-    /// model endpoints answer: no worker is read again.
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
         let mut fleet = self.again();
         fleet.served_models.clone_from(&self.served_models);
@@ -333,9 +330,7 @@ pub(crate) trait WorkerRegistryExt {
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]>;
 
-    /// What `GET /v1/models` and `GET /v1/models/{id}` answer for the
-    /// published fleet: one handle, with no worker and no registry map read.
-    /// It keeps no worker and no generation alive.
+    /// Published model entries for `/v1/models` and `/v1/models/{id}`; pins no worker.
     fn served_models(&self) -> Arc<ServedModels>;
 }
 

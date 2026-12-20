@@ -849,9 +849,6 @@ async fn the_card_walk_skips_external_workers_and_reads_every_self_hosted_one() 
     }
 }
 
-/// A fleet of `replicas` self-hosted workers of the model `m` with the alias `m-alias`, and
-/// one external worker registered with the card `ext`. `reads` counts every worker's reads,
-/// and every card holds a chat template of `template_bytes` bytes.
 fn counted_fleet(
     replicas: usize,
     reads: &Arc<AtomicUsize>,
@@ -890,7 +887,6 @@ fn counted_fleet(
     registry
 }
 
-/// A caller that holds a gateway key, with the headers of each API family.
 struct Caller {
     client: reqwest::Client,
     auth: AuthConfig,
@@ -899,7 +895,6 @@ struct Caller {
 }
 
 impl Caller {
-    /// The requests [`Self::ask`] makes of a [`counted_fleet`], in its order.
     const ASKS: [&'static str; 6] = [
         "a model by its id",
         "a model by its alias",
@@ -922,7 +917,6 @@ impl Caller {
         }
     }
 
-    /// The request numbered `ask` in [`Self::ASKS`].
     async fn ask(&self, registry: &WorkerRegistry, ask: usize) -> Response {
         let (client, auth) = (&self.client, &self.auth);
         match ask {
@@ -942,10 +936,6 @@ impl Caller {
     }
 }
 
-/// A request to either endpoint reads no worker, whatever the count of workers, and answers
-/// the pinned bytes: a model by its id and by its alias, an unknown id, the list in both
-/// shapes and the list with the external registration cards. Publishing the fleet again,
-/// with no membership change, reads no worker either.
 #[tokio::test]
 async fn a_request_for_models_reads_no_worker_whatever_their_count() {
     const MODEL: &str = r#"{"id":"m","object":"model","created":0,"owned_by":"self_hosted"}"#;
@@ -1022,9 +1012,6 @@ async fn a_request_for_models_reads_no_worker_whatever_their_count() {
     );
 }
 
-/// A request to either endpoint copies no card, whatever the count of workers. Where every
-/// card holds a chat template of `TEMPLATE_BYTES`, each copy of a card allocates that much
-/// more than where the cards hold none: a request allocates the same for both fleets.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -1071,7 +1058,6 @@ fn a_request_for_models_copies_no_card_whatever_their_count() {
     );
 }
 
-/// A self-hosted worker at `url` serving `cards`, not yet registered.
 fn self_hosted(url: &str, cards: Vec<ModelCard>) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -1082,8 +1068,6 @@ fn self_hosted(url: &str, cards: Vec<ModelCard>) -> Arc<dyn Worker> {
     )
 }
 
-/// The card a walk of `registry`'s workers answers `name` with: the first self-hosted card
-/// of the id the name resolves to.
 fn walked_card(registry: &WorkerRegistry, name: &str) -> Option<ModelCard> {
     let canonical = registry.resolve_self_hosted_model_alias(name);
     let wanted = canonical.as_deref().unwrap_or(name);
@@ -1094,8 +1078,6 @@ fn walked_card(registry: &WorkerRegistry, name: &str) -> Option<ModelCard> {
         .find_map(|worker| worker.models().into_iter().find(|card| card.id == wanted))
 }
 
-/// The self-hosted list a walk of `registry`'s workers gives: every card by id, then every
-/// alias the registry resolves to the card that declares it, by id.
 fn walked_list(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards: Vec<ModelCard> = registry
         .get_all()
@@ -1125,8 +1107,6 @@ fn walked_list(registry: &WorkerRegistry) -> Vec<ModelCard> {
     cards
 }
 
-/// The list under `include_external=true` a walk gives: the self-hosted list and every
-/// external worker's registration cards, by id, the first card of an id alone.
 fn walked_inventory(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = walked_list(registry);
     for worker in registry.get_all() {
@@ -1150,8 +1130,6 @@ async fn answer(response: Response) -> (StatusCode, String) {
     (response.status(), text_of(response).await)
 }
 
-/// Holds every answer of the two endpoints, in both shapes, to a walk of `registry`'s
-/// workers: the list, the list with the external registration cards, and each of `names`.
 async fn assert_answers_as_a_walk(registry: &WorkerRegistry, names: &[&str], case: &str) {
     let caller = Caller::new();
     let (client, auth) = (&caller.client, &caller.auth);
@@ -1209,10 +1187,6 @@ async fn assert_answers_as_a_walk(registry: &WorkerRegistry, names: &[&str], cas
     }
 }
 
-/// Every answer of the two endpoints is the one a walk of the workers gives, at each state
-/// of a fleet whose members, cards and aliases change: replicas whose cards differ, a
-/// contested alias, an alias only an external worker claims, refreshed cards, a batch, a
-/// replacement, cards set before registration and an alias's name registered as a model.
 #[tokio::test]
 async fn the_published_models_answer_as_a_walk_of_the_workers_does() {
     const NAMES: [&str; 17] = [
@@ -1742,4 +1716,88 @@ fn batched_cross_model_handoff_waits_for_publication_in_model_endpoints() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(json_of(response).await["id"], "B");
     });
+}
+
+/// Duplicate card ids collapse in both shapes (first wins) so `ServedModels::model`
+/// never pairs misaligned OpenAI and Anthropic rows by index.
+#[test]
+fn model_list_deduplicates_both_shapes_by_id_so_rows_stay_aligned() {
+    let list = ModelList::of(vec![
+        ModelCard::new("a")
+            .with_display_name("First A")
+            .with_context_length(4096),
+        ModelCard::new("a")
+            .with_display_name("Second A")
+            .with_context_length(8192),
+        ModelCard::new("b").with_display_name("B"),
+    ]);
+    let openai_ids: Vec<&str> = list.openai.data.iter().map(|m| m.id.as_str()).collect();
+    let anthropic_ids: Vec<&str> = list.anthropic.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(openai_ids, ["a", "b"]);
+    assert_eq!(anthropic_ids, ["a", "b"]);
+    assert_eq!(list.anthropic[0].display_name, "First A");
+    assert_eq!(list.anthropic[0].max_tokens, Some(4096));
+    assert_eq!(list.anthropic[1].display_name, "B");
+}
+
+/// Fleet publication copies only emitted fields, not `chat_template` or full alias lists,
+/// for self-hosted, alias, and external rows.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn publishing_served_models_does_not_copy_unemitted_card_fields_or_alias_lists() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    const TEMPLATE_BYTES: usize = 64 << 10;
+    let active: Vec<String> = (0..32).map(|i| format!("a{i:02}")).collect();
+    let published: Vec<PublishedModelAlias> = active
+        .iter()
+        .map(|alias| PublishedModelAlias {
+            alias: alias.clone(),
+            canonical_id: Arc::from("m"),
+            self_hosted: true,
+        })
+        .collect();
+    let make_members = |heavy: bool| -> Vec<Arc<dyn Worker>> {
+        let mut local_card = ModelCard::new("m")
+            .with_display_name("Model M")
+            .with_context_length(4096)
+            .with_aliases(active.iter().cloned());
+        let mut ext_card = ModelCard::new("ext");
+        if heavy {
+            let template = "t".repeat(TEMPLATE_BYTES);
+            local_card = local_card.with_chat_template(template.as_str());
+            ext_card = ext_card.with_chat_template(template.as_str());
+            for i in 0..128 {
+                local_card
+                    .aliases
+                    .push(format!("unused-{i:03}-{}", "x".repeat(1024)));
+            }
+        }
+        let local = self_hosted("http://local.invalid:8000", vec![local_card]);
+        let ext: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://api.openai.com")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(vec![ext_card])
+                .health_config(no_health_check())
+                .build(),
+        );
+        vec![local, ext]
+    };
+
+    let plain = make_members(false);
+    let heavy = make_members(true);
+    let measure = |members: &[Arc<dyn Worker>]| {
+        drop(ServedModels::of(members, &published));
+        bytes_allocated_during(|| drop(ServedModels::of(members, &published)))
+    };
+    let extra = measure(&heavy).saturating_sub(measure(&plain));
+    assert_eq!(
+        extra, 0,
+        "publication copied {extra} extra bytes from unemitted card fields or alias lists"
+    );
 }
