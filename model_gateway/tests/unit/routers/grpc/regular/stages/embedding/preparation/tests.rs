@@ -3,7 +3,6 @@ use serde_json::json;
 
 use super::*;
 
-/// The error code of a refusal.
 async fn code_of(response: Response) -> (StatusCode, String) {
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 4096)
@@ -68,9 +67,6 @@ async fn an_empty_member_is_refused_by_its_position() {
     );
 }
 
-/// The structured-member array is refused by the stage's own arm, not by
-/// the deserializer behind it: the code alone cannot tell the two apart,
-/// the message names what this route does not serve.
 #[tokio::test]
 async fn an_array_of_structured_members_is_refused_as_not_served_here() {
     let refused = embedding_inputs(&json!([{"text": "a"}])).expect_err("refused");
@@ -86,8 +82,6 @@ async fn an_array_of_structured_members_is_refused_as_not_served_here() {
     );
 }
 
-/// A member of a token-id batch that holds an id past the vocabulary is
-/// refused under its place in the batch, with the code of a token refusal.
 #[tokio::test]
 async fn a_refused_member_of_a_token_id_batch_is_named_by_its_place() {
     let tokenizer = llm_tokenizer::MockTokenizer::new();

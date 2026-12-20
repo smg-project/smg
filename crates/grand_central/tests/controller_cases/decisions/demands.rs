@@ -1,7 +1,3 @@
-//! With probes disabled here, the connect signal readies each worker. Initial frames can
-//! trigger builds after registration. Once the fleet is serving requests, the first frame
-//! after an acknowledged change must see it.
-
 use super::*;
 
 async fn demanded(
@@ -31,7 +27,6 @@ async fn demanded(
     named(answers).await.map(|(named, _)| named)
 }
 
-/// Like [`encoded_as`] without forwarding an image to the decode.
 async fn encoded(
     requests: &mpsc::Sender<DecideRequest>,
     answers: &mut tonic::Streaming<proto::DecideAnswer>,
@@ -42,7 +37,6 @@ async fn encoded(
     encoded_as(requests, answers, n, model, demands, false).await
 }
 
-/// On success, return the item's encoder IDs or the stage that found no endpoint.
 async fn encoded_as(
     requests: &mpsc::Sender<DecideRequest>,
     answers: &mut tonic::Streaming<proto::DecideAnswer>,
@@ -114,7 +108,6 @@ async fn settled(
     }
 }
 
-/// On protocols 2 and 3, a valid demand no worker meets sheds at its own stage with no endpoint.
 #[tokio::test]
 async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations_meet_it() {
     use std::collections::BTreeSet;
@@ -381,7 +374,6 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
                 BTreeSet::from([second]),
             ),
         ];
-        // Here a standalone prefill matches runtime but ignores the decoding constraint.
         let sides = [
             (
                 "a prefill's runtime",
@@ -500,8 +492,6 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         }
         assert_eq!(named, BTreeSet::from([seeing.id]), "vision");
 
-        // The controller asks the worker object about realtime support. The label supplies
-        // that fact outside `DemandFacts`.
         let mut request = RegisterWorkerRequest::default();
         request.spec = Some({
             let mut worker_spec = WorkerSpec::default();
@@ -542,8 +532,6 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         }
         assert_eq!(named, BTreeSet::from([live.id]), "realtime");
 
-        // Without an item list, encode returns the same unspecified Busy with or without a
-        // demand and leaves the stream open.
         requests
             .send({
                 let mut decide_request = DecideRequest::default();
@@ -622,7 +610,6 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
     served.expect("a clean stop");
 }
 
-/// The encoder must match the prefill's handoff and meet a frame's demand for vision.
 #[tokio::test]
 async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its_end() {
     use std::collections::BTreeSet;
@@ -769,8 +756,6 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             assert_eq!(row.encode, None, "{name} states no end and is told none");
         }
 
-        // While registrations trigger builds, another stage may shed first. Once `encoders`
-        // sheds for the missing handoff, it must keep doing so until the update.
         const ENCODERS: &str = "encoders";
         let mut asked = 0u32;
         let mut sheds = Vec::new();
@@ -803,7 +788,6 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             panic!("a change in place: {:?}", again.event);
         };
         assert_eq!(encoder.encode, producing, "the answer tells the block");
-        // The update preserves status. The ready encoder lacked a handoff when `encoders` shed.
         assert_eq!(
             encoder.status,
             proto::WorkerStatus::Ready as i32,
@@ -819,7 +803,6 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             }
         }
 
-        // Omitting vision on update preserves the encoder's explicit refusal.
         assert!(!encoder.vision, "a registration that states none keeps it");
         let mut pixels = proto::Demands::default();
         pixels.vision = true;
@@ -848,8 +831,6 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             }
         }
 
-        // As in discovery, a new row with no vision field accepts images by default unless
-        // `supports_vision` is `"false"`.
         let silent = worker("e2", proto::Role::Encode, producing.clone());
         let added = register(silent, Mode::Add)
             .await
@@ -880,8 +861,6 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
         }
         assert_eq!(named, BTreeSet::from([seeing.id, unsaid.id]), "vision");
 
-        // As in discovery, a new row with no offer uses runtime and role here. The prefill
-        // inherits rendezvous. No rule reads a decode's handoff.
         const MEETING: &str = "model-m";
         let meets = |name: &str, role: proto::Role, encode: Option<EncodeOffer>| {
             let mut spec = worker(name, role, encode);
@@ -916,7 +895,6 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             "a prefill that states no end takes the item its runtime's encoder hands"
         );
 
-        // A supplied block replaces the whole offer. An empty block clears the handoff.
         let emptied = meets("p1", proto::Role::Prefill, Some(EncodeOffer::default()));
         let again = register(emptied, Mode::Upsert)
             .await
@@ -932,8 +910,6 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             "a prefill whose block states no end is handed no item"
         );
 
-        // As in the gateway, only the push runtime checks decode vision for forwarded images.
-        // Rendezvous can still place this request.
         const SEEING: &str = "model-s";
         let mut seen = Vec::new();
         for (name, role, states, vision) in [

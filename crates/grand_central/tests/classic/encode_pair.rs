@@ -1,20 +1,4 @@
-//! Replay deterministic encode-pair rows. Check encoder offers separately from the
-//! decision. A placed request with items must be offered the ready encoders in its
-//! prefill's class that take its media, subject to the spread filter in `replay`.
-//! A request without items consults no encoder.
-//!
-//! Compare the pair and whether items share one key. Compare refusals by name.
 //! The engine's ring and the gateway's ring can assign a key to different encoders.
-//! On the engine's ring each pick must be offered. In `decided`, equal keys within a
-//! request must share an encoder unless the items form a spread, whose chunks must
-//! use distinct encoders. See `decided_sticky` for the check across requests.
-//! Off the ring and on the second replay with a lent ring, each key must match its
-//! recorded encoder. A combined key uses its recorded text on the lent ring.
-//!
-//! When a sticky request carries a routing key, the gateway uses it for both sides of
-//! the pair. The encode policy still uses item keys independently of that header.
-//! See `PolicyRegistry::select_worker_for_model`, `encode_selection_over` and
-//! `assign_encode_workers`.
 
 use std::{sync::Arc, time::Instant};
 
@@ -45,16 +29,12 @@ const MODEL: &str = "m";
 
 pub const POLICY: &str = "encode_pair";
 
-/// For requests with items, these refusals mean no partnered prefill has an encoder
-/// in its class that takes the media, regardless of readiness.
 const PERMANENT: [&str; 3] = [
     "ec_incompatible",
     "encode_not_supported",
     "encode_vision_unsupported",
 ];
 
-/// The rule reads connector roles for push, no extra data for rendezvous and a contract
-/// from each side for prepared input.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Form {
@@ -77,7 +57,6 @@ struct Encoder {
     in_flight: u32,
     #[serde(default)]
     contract: Option<String>,
-    /// Optional registered limit on running requests for prepared input.
     #[serde(default)]
     limit: Option<u16>,
 }
@@ -89,7 +68,6 @@ struct Prefill {
     connector: Option<String>,
     open: bool,
     in_flight: u32,
-    /// The decodes the gateway pairs it with, by index.
     partners: Vec<u32>,
     #[serde(default)]
     contract: Option<String>,
@@ -105,24 +83,18 @@ struct Decode {
 
 #[derive(Debug, Deserialize)]
 struct Request {
-    /// The keys of its encode items.
     items: Vec<String>,
     references: bool,
     images: bool,
-    /// The decode of the pair must take images.
     decode_images: bool,
-    /// Fanout encodes items separately. Without it a pushing runtime uses one key.
     fanout: bool,
-    /// Routing header value for the sticky override.
     #[serde(default)]
     key: Option<String>,
-    /// In sticky rows, optional prefill and decode loads apply from this request onward.
     #[serde(default)]
     loads: Option<[Vec<u32>; 2]>,
 }
 
 impl Encoder {
-    /// Eligibility for a chunk in the gateway's spread.
     fn light(&self) -> bool {
         self.in_flight < 2
             && self
@@ -132,8 +104,6 @@ impl Encoder {
 }
 
 impl Row {
-    /// Several prepared-input items form a spread. The first named encoder identifies the
-    /// handoff for the pair.
     fn spreads(&self, request: &Request, encoders: &[u32]) -> bool {
         let named = encoders
             .first()
@@ -144,7 +114,6 @@ impl Row {
 }
 
 impl Request {
-    /// References require the encoder itself to process them.
     fn taken_by(&self, encoder: &Encoder) -> bool {
         (!self.references || encoder.references) && (!self.images || encoder.images)
     }
@@ -156,16 +125,11 @@ enum Answer {
     Placed {
         prefill: usize,
         decode: usize,
-        /// The encoders the request's items were offered, by index.
         offered: Vec<u32>,
-        /// Placement keys may represent individual items, spread chunks or the entire request.
         keys: Vec<String>,
-        /// Each key's encoder, by index.
         encoders: Vec<u32>,
-        /// Recorded key positions for prepared-input ring placements.
         #[serde(default)]
         places: Vec<u64>,
-        /// Offered encoders in walk order from each recorded position.
         #[serde(default)]
         walks: Vec<Vec<u32>>,
     },
@@ -185,7 +149,6 @@ struct Row {
     prefill_policy: String,
     decode_policy: String,
     encode_policy: String,
-    /// Sticky assignment uses the same spelling in gateway settings and the spec.
     #[serde(default)]
     assignment: Option<Assignment>,
     encoders: Vec<Encoder>,
@@ -209,9 +172,8 @@ fn handoff(form: Option<Form>) -> EncodeHandoff {
     }
 }
 
-/// The gateway derives both handoffs from runtime, but rows record forms only on
-/// encoders. Those sharing a prefill's runtime must agree so it has one form.
-/// Return encoder offers first, then prefill offers, each in row order.
+/// Encoders sharing a prefill's runtime must agree on the handoff form, because the gateway derives
+/// both handoffs from runtime.
 fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
     let forms: Vec<EncodeHandoff> = (row.encoders.iter())
         .map(|encoder| handoff(encoder.handoff))
@@ -261,8 +223,7 @@ fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
     Ok((encoders, prefills))
 }
 
-/// For recorded forms with recognized runtime names, discovery must infer the form
-/// without labels. This check needs the sheet's real names, unlike the inline tokens.
+/// This check needs the sheet's real runtime names, unlike the inline tokens.
 fn found_forms(row: &Row) -> Vec<String> {
     let encoders = row.encoders.iter().enumerate();
     let unstated = encoders.filter_map(|(at, encoder)| {
@@ -330,7 +291,6 @@ fn replay(row: &Row) -> Vec<String> {
                         takes(place) && encoder(place).is_some_and(|encoder| encoder.open)
                     })
                     .collect();
-                // For a spread, restrict the offer to light encoders only if any qualify.
                 let light = |place: &u32| encoder(*place).is_some_and(Encoder::light);
                 if row.spreads(request, offered) && here.iter().any(light) {
                     here.retain(light);
@@ -383,10 +343,8 @@ fn replay(row: &Row) -> Vec<String> {
     found
 }
 
-/// Both sides of the pair use this policy, as do encoders off the ring.
 const FEWEST: &str = "power_of_two:least_requests";
 
-/// Use count-first to replay least requests on each applicable side of the EPD plan.
 fn engine(row: &Row) -> Option<InProcess> {
     if row.prefill_policy != FEWEST || row.decode_policy != FEWEST {
         return None;
@@ -410,7 +368,6 @@ fn address(list: &str, at: usize) -> String {
     format!("http://{list}-{at}:8000")
 }
 
-/// Readiness, in-flight count and any registered running limit belong on the object.
 fn object(
     list: &str,
     at: usize,
@@ -446,7 +403,6 @@ fn takes_images(vision: bool) -> FixedFacts {
     said
 }
 
-/// The replay host imposes no pair admission limits.
 #[derive(Debug)]
 struct Open;
 
@@ -460,7 +416,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// Lists, fixed facts and cells share the order prefill, decode, encode.
 struct Fleet {
     lists: [Arc<[Arc<dyn Worker>]>; 3],
     said: [Vec<FixedFacts>; 3],
@@ -541,7 +496,6 @@ impl LendsLists for Asked<'_> {
     }
 }
 
-/// Pair refusals share the name `placement` outside the named stage cases.
 fn refusal(stage: &str) -> &'static str {
     match stage {
         "encoders" => "unavailable",
@@ -553,16 +507,11 @@ fn refusal(stage: &str) -> &'static str {
     }
 }
 
-/// Synthetic walk for an answer without a recorded walk. Equal keys share a position.
-/// Put the recorded encoder first, then the others in list order. This tests selection
-/// of the first offered encoder from the item's own key. The gateway's actual walk
-/// order cannot be inferred from that answer.
+/// The gateway's actual walk order cannot be inferred from an answer without a recorded walk.
 #[derive(Debug)]
 struct ByAnswer<'a> {
     keys: &'a [String],
-    /// Each placed key's encoder, by its place in the row's list.
     encoders: &'a [u32],
-    /// The encoders the row lists.
     listed: usize,
 }
 
@@ -582,7 +531,6 @@ impl LentRing for ByAnswer<'_> {
     }
 }
 
-/// Prepared-input answers can supply actual positions and walks over offered encoders.
 /// The policy skips encoders at their load bound, so the first reached need not win.
 #[derive(Debug)]
 struct ByWalk<'a> {
@@ -605,8 +553,6 @@ impl LentRing for ByWalk<'_> {
     }
 }
 
-/// `offers` follows encoder order. For placed keys the lent replay uses `ByWalk`
-/// when recorded, otherwise `ByAnswer`.
 fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: bool) -> Vec<String> {
     let Some(engine) = engine(row) else {
         return vec!["a policy this replay does not build".to_string()];
@@ -651,7 +597,6 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
                     places,
                     walks,
                 });
-                // A spread's keys are its chunks', and none is the one key.
                 let one = !row.spreads(request, recorded) && *placed_by != request.items;
                 (
                     Some(of_answer),
@@ -677,7 +622,6 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
         };
         let seed = at as u64 + 1;
         let id = seed.to_le_bytes();
-        // The prefill request has no wire constraint and sends its decode with it.
         let asked = Asked {
             request: HostRequest::of(&id, {
                 let mut facts = RequestFacts::default();
@@ -726,7 +670,6 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
                         placed.one()
                     ));
                 }
-                // Each chunk's key must be the first item of the corresponding run.
                 if spread {
                     let runs = placed.runs(request.items.len());
                     let firsts: Vec<_> =
@@ -784,8 +727,6 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
 
 const HEADER: &str = "x-smg-routing-key";
 
-/// Use the recorded assignment and three policies with the sticky override enabled.
-/// No load limits; other settings keep their defaults. These requests ignore the recorder's main policy.
 fn sticky_spec(row: &Row, assignment: Assignment) -> Result<PolicySpec, String> {
     let side = |policy: &str| match policy {
         FEWEST => Ok(PolicySettings::PowerOfTwo {
@@ -813,8 +754,6 @@ fn sticky_spec(row: &Row, assignment: Assignment) -> Result<PolicySpec, String> 
     settings.policy_document().map_err(|err| err.to_string())
 }
 
-/// Sticky rows use `InProcess::place`. In the lent replay the request supplies
-/// `ByAnswer` for placed keys. Report both sides sent before ending either.
 fn decided_sticky(
     row: &Row,
     assignment: Assignment,
@@ -828,7 +767,6 @@ fn decided_sticky(
         Ok(applied) => applied,
         Err(refusal) => return vec![format!("refused here: {refusal}")],
     };
-    // The engine as a host holds it: for the life of the process.
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
     let ring = row.encode_policy != FEWEST;
     let fleet = Fleet::of(row);
@@ -957,8 +895,6 @@ fn decided_sticky(
             .filter_map(|at| u32::try_from(at).ok())
             .collect();
         let same = if ring && !lent {
-            // With the engine's ring, each item key must keep its first encoder across the row
-            // even when the routing header changes.
             here.len() == recorded.len()
                 && here.iter().all(|encoder| offered.contains(encoder))
                 && (placed_by.iter().map(String::as_str).zip(&here)).all(|(key, &encoder)| {
@@ -1011,8 +947,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// Examples of each form use one order-preserving renaming of runtimes, as the copied
-/// row check requires. The encode rule compares runtime names only for equality.
 pub const INLINE: &str = r#"{
   "recorded_from": "2142b16e83d8fff75dd16c478bb460a24dbb2ed4",
   "policy": "encode_pair",

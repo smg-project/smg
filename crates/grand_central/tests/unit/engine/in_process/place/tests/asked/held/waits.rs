@@ -1,13 +1,5 @@
-//! The wait of an ask that states a ticket, a queue that comes late or that
-//! nobody places, and a kept ticket's longest wait.
-
 use super::*;
 
-/// An ask that states a ticket waits for its answer as long as the ticket
-/// has left, whatever shorter wait its host states, and its frame states
-/// that wait. So an answer that comes behind the host's own wait is
-/// taken: a turn's pick is not lost to it. A first ask waits its host's
-/// wait and no longer.
 #[tokio::test(start_paused = true)]
 async fn an_ask_that_states_a_ticket_waits_as_long_as_the_ticket_has_left() {
     let mut peer = Peer::speaking(8, 3);
@@ -38,11 +30,6 @@ async fn an_ask_that_states_a_ticket_waits_as_long_as_the_ticket_has_left() {
     assert_eq!(budget(&first), WAIT, "a first ask waits its host's wait");
 }
 
-/// A queue that comes behind its ask's wait is not taken. The link gives
-/// its ticket up by name, as it gives a late pick's lease back: the
-/// ticket would keep its place at the controller with no request on it.
-/// A ticket that a request of the host holds is said no word of: that
-/// request asks again with it.
 #[tokio::test(start_paused = true)]
 async fn a_late_queue_is_given_up_but_for_a_ticket_its_request_holds() {
     let mut peer = Peer::speaking(8, 3);
@@ -58,7 +45,6 @@ async fn a_late_queue_is_given_up_but_for_a_ticket_its_request_holds() {
     assert_eq!(report(&mut peer).await, gone);
     drop(placement);
 
-    // The asker of a held ticket left ahead of the ticket's queue again.
     let held_one = TICKET + 1;
     let ticket = held(&host, &mut peer, &request, queued(held_one)).await;
     let again = PlaceRequest {
@@ -72,11 +58,6 @@ async fn a_late_queue_is_given_up_but_for_a_ticket_its_request_holds() {
     assert!(silent(&mut peer), "the ticket is its request's still");
 }
 
-/// An answer that is read and let go unplaced gives its queue's ticket up
-/// by name: a queue bears no lease, and the ticket would keep its place
-/// at the controller with no request on it. The ticket's own queue again,
-/// let go by a request that holds the ticket, says no word: that
-/// request's hold ends the ticket.
 #[tokio::test(start_paused = true)]
 async fn a_queue_let_go_unplaced_gives_its_ticket_up() {
     let mut peer = Peer::speaking(8, 3);
@@ -101,10 +82,6 @@ async fn a_queue_let_go_unplaced_gives_its_ticket_up() {
     assert_eq!(report(&mut peer).await, gone);
 }
 
-/// A queue's ticket given up before it was filed is let go at the link
-/// too: one that came behind its ask's wait, and one read and let go
-/// unplaced. A turn that crosses either word takes no place among the
-/// turns the link keeps. So the link keeps 1,024 other turns behind both.
 #[tokio::test(start_paused = true)]
 async fn a_turn_of_a_queue_given_up_late_or_unplaced_takes_no_place() {
     let mut peer = Peer::speaking(8, 3);
@@ -113,7 +90,6 @@ async fn a_turn_of_a_queue_given_up_late_or_unplaced_takes_no_place() {
     let request = host.request();
     let (late, unplaced) = (TICKET, TICKET + 1);
 
-    // A queue behind its ask's wait: the link gives its ticket up.
     let asked = host.ask(&request).await;
     assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
     peer.requests.next().await.expect("the ask went out");
@@ -123,7 +99,6 @@ async fn a_turn_of_a_queue_given_up_late_or_unplaced_takes_no_place() {
     assert_eq!(report(&mut peer).await, gone);
     drop(placement);
 
-    // A queue read and let go unplaced: its guard gives the ticket up.
     let (_, asked) = host.asked(&mut peer, &request, queued(unplaced)).await;
     drop(asked);
     let gone = given_up(unplaced, Reason::Abandoned);
@@ -135,9 +110,6 @@ async fn a_turn_of_a_queue_given_up_late_or_unplaced_takes_no_place() {
     assert!(host.link.stands(), "neither turn took a place");
 }
 
-/// A kept ticket's longest wait runs on, from the request's first
-/// answer. Past it the host refuses the request and gives the ticket up
-/// by name, whatever time its last ask named.
 #[tokio::test(start_paused = true)]
 async fn a_kept_ticket_ends_at_its_longest_wait() {
     let mut peer = Peer::speaking(8, 3);

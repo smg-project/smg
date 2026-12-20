@@ -1,26 +1,5 @@
 //! LongCat: reasoning between `<longcat_think>` and `</longcat_think>`, each call between
-//! `<longcat_tool_call>` and `</longcat_tool_call>` as its name and keyed arguments
-//! (`<longcat_arg_key>`, `<longcat_arg_value>`), typed by the request's tools. Everything else
-//! is content. The template writes a newline after the name, after each `</longcat_arg_key>` and
-//! after each `</longcat_arg_value>`, as GLM 4.5 and 4.6 write theirs under the plain tags
-//! ([`glm4()`](super::glm4()); `keyed::Tags::LONGCAT`), and one after each call's close.
-//!
-//! The template writes the thinking switch into the user turn (`/think_on` when the request's
-//! `enable_thinking` is true, `/think_off` otherwise, its default; `reasoning_effort` moves
-//! nothing), then the assistant header: `<longcat_think>` alone when thinking is on, so the
-//! output starts inside the thought, and `<longcat_think>\n\n</longcat_think>\n` otherwise, so
-//! it starts in content. A turn opens with `<longcat_assistant>`, so the prompt's replay starts
-//! there. A call is written right after the content's last byte. Recorded as `longcat-2.5`
-//! (meituan-longcat/LongCat-2.5).
-//!
-//! The table carries the one part of the layout that the tags write: the newline after the
-//! thought's close, before the content or the first call. A forced call written where the
-//! model's own close left the engine begins on its own line, as GLM 4.6's does
-//! ([`Format::grammar_for`]). The default prompt writes that newline itself
-//! (`</longcat_think>\n`), so there the tag owes none and begins with the call's marker on
-//! every start ([`Format::thought_closed`]); GLM 4.6's bare close leaves the newline to the tag.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! `<longcat_tool_call>` and `</longcat_tool_call>` as its name and keyed arguments.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
@@ -64,12 +43,8 @@ mod tests {
     /// the turn opened, an empty thought closed, and the template's newline after the close.
     const PROMPT: &str = "<longcat_assistant><longcat_think>\n\n</longcat_think>\n";
 
-    /// The tail when the request turns thinking on (`/think_on`): the turn opened, and its
-    /// thought open.
     const THINKING: &str = "<longcat_assistant><longcat_think>";
 
-    /// An output as the template renders a turn: content, one call right after it (a string and
-    /// an integer argument), each tag on its own line, and the newline after the call's close.
     const OUTPUT: &str = concat!(
         "Let me check.<longcat_tool_call>get_weather\n",
         "<longcat_arg_key>city</longcat_arg_key>\n",
@@ -91,7 +66,6 @@ mod tests {
     fn a_rendered_turn_gives_its_content_and_its_call_typed_by_the_tools_and_every_byte() {
         let events = run(PROMPT, &[OUTPUT]);
         assert_eq!(bytes(&events), OUTPUT);
-        // The prompt closed the thought, so there is none in the output.
         assert!(!events
             .iter()
             .any(|event| matches!(event, Event::ReasoningStart)));
@@ -99,9 +73,7 @@ mod tests {
         assert_eq!(content(&events), "Let me check.");
         assert_eq!(events[1], dropped("<longcat_tool_call>"));
         assert_eq!(names(&events), ["get_weather"]);
-        // The newlines between the tags are wrappers, not values; the tool types the integer.
         assert_eq!(arguments_of(&events, 0), r#"{"city": "Paris", "days": 3}"#);
-        // The newline after the close is whitespace alone: dropped at the end, not content.
         assert!(events.contains(&Event::Dropped {
             text: Text::uncounted("\n"),
             why: DropReason::Whitespace,
@@ -114,7 +86,6 @@ mod tests {
 
     #[test]
     fn the_prompt_that_opens_the_thought_starts_the_output_inside_it() {
-        // `/think_on`: the template wrote `<longcat_think>` alone.
         let output = "The user asks about Paris.</longcat_think>It is cold there.";
         let events = run(THINKING, &[output]);
         assert_eq!(bytes(&events), output);
@@ -146,7 +117,6 @@ mod tests {
         let events = run(THINKING, &[output]);
         assert_eq!(bytes(&events), output);
         assert_eq!(reasoning(&events), "Two cities.");
-        // The newlines between and after the calls are dropped spacing.
         assert_eq!(content(&events), "Here are both.");
         assert_eq!(arguments_of(&events, 0), r#"{"city": "Paris"}"#);
         assert_eq!(arguments_of(&events, 1), r#"{"city": "Rome"}"#);
@@ -158,7 +128,6 @@ mod tests {
 
     #[test]
     fn a_call_without_arguments_is_its_name_and_the_newline() {
-        // The recorded zero-argument call: `<longcat_tool_call>NAME\n</longcat_tool_call>`.
         let output = "<longcat_tool_call>get_weather\n</longcat_tool_call>\n";
         let events = run(PROMPT, &[output]);
         assert_eq!(bytes(&events), output);
@@ -171,7 +140,6 @@ mod tests {
 
     #[test]
     fn a_call_marker_in_the_content_is_content() {
-        // A call is entered at its own marker alone: the plain syntax in a code fence is content.
         let output = "The syntax is:\n\n```\n<tool_call>\n{\"name\": \"get_weather\", \
                       \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n```\n\nThat is all.";
         let events = run(PROMPT, &[output]);
@@ -182,7 +150,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_the_turn_opener() {
-        // A call marker in the user's turn: the replay starts at the last turn opener.
         let prompt = concat!(
             "<longcat_user>Why did you print <longcat_tool_call> there? /think_off ",
             "<longcat_assistant><longcat_think>\n\n</longcat_think>\n"
@@ -203,8 +170,6 @@ mod tests {
 
     #[test]
     fn a_prompt_with_thinking_off_has_written_the_templates_newline_itself() {
-        // `/think_off`: the prompt wrote the newline after the close, so a forced call starts
-        // with the marker alone; `/think_on` wrote nothing after a close.
         a_forced_tag_after_a_prompt_that_wrote_the_templates_text(
             &longcat(),
             &weather_tools(),
@@ -216,9 +181,6 @@ mod tests {
 
     #[test]
     fn a_forced_call_after_the_thoughts_close_begins_with_the_templates_newline() {
-        // After the model's own close the tag begins with the template's newline
-        // (`</longcat_think>\n<longcat_tool_call>` in the recorded history turns); with the thought
-        // closed, at the first token or where the engine does not say, the calls at once.
         a_forced_tag_begins_with_the_templates_text(
             &longcat(),
             &weather_tools(),

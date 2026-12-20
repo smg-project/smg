@@ -1,6 +1,3 @@
-//! Gateway sessions drain turns in grant order. Local hosts wait on tickets directly,
-//! so their turns never enter a gateway list.
-
 #[cfg(feature = "controller")]
 use std::{sync::mpsc, thread};
 
@@ -52,8 +49,6 @@ fn a_turn_at_a_later_document_is_listed_for_its_gateway() {
     assert_eq!(turns.take(), [id]);
 }
 
-/// A session may drain turns its stream never sends. Replay the gateway's outstanding turns
-/// immediately when a session starts.
 #[tokio::test]
 async fn a_session_that_starts_is_told_every_turn_that_stands() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -84,7 +79,6 @@ async fn a_session_that_starts_is_told_every_turn_that_stands() {
     assert_eq!(turns, [second, waits], "in the order the turns came");
 }
 
-/// Leave the list undrained so stale entries survive until the final check if cleanup fails.
 #[test]
 fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -108,7 +102,6 @@ fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     };
     let passed = tickets.admit(&asks, spec.pool(), &spec, later);
     assert!(matches!(passed, Admitted::Passed { .. }), "{passed:?}");
-    // The third turn expires without a follow-up request, freeing room for the fourth.
     let fourth = waits(4, later);
     tickets.sweep(&spec, later + DISPATCH_TTL);
     let left = ids.map(|id| tickets.waiter(id).is_none());
@@ -116,8 +109,6 @@ fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     assert_eq!(turns.take(), [fourth], "and the list with it");
 }
 
-/// Remove the list last. Releasing a booking can grant another ticket of the same gateway.
-/// Vary which ticket wins so one case can remove the booked ticket before the waiting one.
 #[test]
 fn a_gateway_that_is_let_go_takes_its_tickets_with_it() {
     for second in [-100, -10] {
@@ -155,7 +146,6 @@ fn a_gateway_that_is_let_go_takes_its_tickets_with_it() {
     }
 }
 
-/// Under the current spec a replaced session's call returns true, so the caller does not retry.
 #[test]
 fn a_replaced_sessions_word_takes_no_ticket_off() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -185,8 +175,6 @@ fn a_replaced_sessions_word_takes_no_ticket_off() {
     assert_eq!(spec.pool().booked.get(), 0, "no part stays booked");
 }
 
-/// When a current session reports no holdings, the gateway stays. Its existing list must still
-/// receive later turns after the tickets are removed.
 #[test]
 fn a_gateway_that_stays_keeps_its_list_of_turns() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -211,8 +199,6 @@ fn a_gateway_that_stays_keeps_its_list_of_turns() {
     assert_eq!(turns.take(), [next], "the list it holds hears that turn");
 }
 
-/// Like local give-up, both calls reject specs older than the file's last apply. Those specs
-/// cannot release current bookings. On rejection the caller retries once with the active spec.
 #[cfg(feature = "controller")]
 #[test]
 fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
@@ -305,8 +291,6 @@ fn a_door_asks_once_more_where_its_ask_was_not_taken() {
     assert_eq!(asks.get(), 1, "taken at once");
 }
 
-/// As for local tickets, taking a turn under another admission frees the original booking.
-/// Switching admissions before the turn discards the ticket and starts a new arrival.
 #[test]
 fn a_gateways_ticket_under_another_admission_passes_at_its_turn_and_is_new_before_it() {
     let next = "daily";
@@ -341,8 +325,6 @@ fn a_gateways_ticket_under_another_admission_passes_at_its_turn_and_is_new_befor
     assert!(tickets.waiter(third).is_none(), "the ticket left the file");
 }
 
-/// Sessions check for evictions on every wake, usually for a turn. With no leases named, one
-/// flag read suffices. Once named, leases drain on the next take, which clears the flag.
 #[cfg(feature = "controller")]
 #[test]
 fn a_take_with_no_lease_named_takes_no_lock() {

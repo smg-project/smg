@@ -1,6 +1,3 @@
-//! Error type for the RL control plane. Every variant maps to one HTTP status
-//! and a JSON body `{"error": <code>, "message": <text>, ...context}`.
-
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -76,7 +73,6 @@ impl RlError {
         }
     }
 
-    /// JSON body with the code, message, and per-variant context fields.
     pub fn to_json(&self) -> Value {
         let mut body = json!({ "error": self.code(), "message": self.to_string() });
         match self {
