@@ -793,6 +793,18 @@ impl F32PatchFormula {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn pad(&self) -> [[u8; 4]; 3] {
+        self.pad
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn pad(&self) -> [[u8; 4]; 3] {
+        match *self {}
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
         debug_assert_eq!(dst.len(), src.len() * 4, "f32 run length mismatch");

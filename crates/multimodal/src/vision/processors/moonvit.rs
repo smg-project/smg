@@ -356,8 +356,9 @@ impl PatchPlanesWriter<4> for F32PatchFormula {
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
-        _pad: [[u8; 4]; 3],
+        pad: [[u8; 4]; 3],
     ) -> bool {
+        debug_assert_eq!(pad, self.pad(), "planes pad must agree with formula pad");
         self.write_patches(dst, rgb, layout);
         true
     }
@@ -373,6 +374,11 @@ fn write_patch_planes<const N: usize, W: PatchPlanesWriter<N>>(
     formula: &W,
     pad: [[u8; N]; 3],
 ) -> bool {
+    debug_assert_eq!(
+        formula.element_size(),
+        N,
+        "writer element size must match plane cell width"
+    );
     let PatchGrid {
         image: (image_w, image_h),
         grid: (grid_w, grid_h),
@@ -482,12 +488,12 @@ impl MoonVitF16Road {
 }
 
 #[inline(always)]
-fn write_f16_image_wire<W: PatchPlanesWriter<2>>(
+fn write_formula_image_wire<const N: usize, W: PatchPlanesWriter<N>>(
     cells: &mut [u8],
     rgb: &[u8],
     layout: &PatchGrid,
     writer: &W,
-    pad: [[u8; 2]; 3],
+    pad: [[u8; N]; 3],
     use_planes: bool,
     fallback: impl FnOnce(&mut [u8], &[u8], &PatchGrid),
 ) {
@@ -525,7 +531,7 @@ fn preprocess_float16_wire(
                 grid,
                 patch,
             };
-            write_f16_image_wire(cells, rgb, &layout, &formula, pad, use_planes, |c, r, l| {
+            write_formula_image_wire(cells, rgb, &layout, &formula, pad, use_planes, |c, r, l| {
                 formula.write_patches(c, r, l, pad);
             });
             written.set(written.get() + elements);
@@ -733,6 +739,38 @@ impl MoonVitF32Road {
     }
 }
 
+#[inline(always)]
+fn write_f32_image_wire(
+    cells: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    road: &PatchRoadF32,
+    levels: &F32Levels,
+) {
+    match road {
+        PatchRoadF32::Planes(formula) => {
+            write_formula_image_wire(
+                cells,
+                rgb,
+                layout,
+                formula,
+                formula.pad(),
+                true,
+                |c, r, l| {
+                    formula.write_patches(c, r, l);
+                },
+            );
+        }
+        PatchRoadF32::Gathered(formula) => {
+            formula.write_patches(cells, rgb, layout);
+        }
+        PatchRoadF32::Tables => {
+            let (cells, _) = cells.as_chunks_mut::<4>();
+            write_wire_patches(rgb, layout.image, layout.grid, layout.patch, levels, cells);
+        }
+    }
+}
+
 fn preprocess_float32_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
@@ -760,20 +798,7 @@ fn preprocess_float32_wire(
                 grid,
                 patch,
             };
-            match road {
-                PatchRoadF32::Planes(formula) if size.1 >= patch => {
-                    let pad = [0, 1, 2].map(|channel| levels[channel][0]);
-                    let wrote = write_patch_planes(cells, rgb, &layout, formula, pad);
-                    debug_assert!(wrote);
-                }
-                PatchRoadF32::Planes(formula) | PatchRoadF32::Gathered(formula) => {
-                    formula.write_patches(cells, rgb, &layout);
-                }
-                PatchRoadF32::Tables => {
-                    let (cells, _) = cells.as_chunks_mut::<4>();
-                    write_wire_patches(rgb, size, grid, patch, levels, cells);
-                }
-            }
+            write_f32_image_wire(cells, rgb, &layout, road, levels);
             written.set(written.get() + elements);
         },
         |wire, total_patches| {
@@ -1738,10 +1763,11 @@ mod tests {
         assert!(F32PatchFormula::reproducing(clip_mean, clip_std, &clip_levels).is_none());
 
         let norms = [
-            ([0.5_f64; 3], [0.5_f64; 3]),
-            ([0.5_f64, 0.25, 0.75], [0.5_f64, 0.5, 0.25]),
+            ([0.5_f64; 3], [0.5_f64; 3], true),
+            ([0.5_f64, 0.25, 0.75], [0.5_f64, 0.5, 0.25], true),
+            ([0.0_f64; 3], [1.0_f64; 3], false),
         ];
-        for (mean, std) in norms {
+        for (mean, std, expect_formula) in norms {
             let f32_levels = normalized_levels(&mean, &std);
             for patch in [1usize, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
                 let mut params = params_with_patch(patch);
@@ -1751,10 +1777,21 @@ mod tests {
                 let (road, levels) = cache.get_or_init(&params).unwrap();
                 #[cfg(target_arch = "x86_64")]
                 if std::arch::is_x86_feature_detected!("avx2") {
-                    if (8..16).contains(&patch) {
-                        assert!(matches!(road, PatchRoadF32::Planes(_)), "patch={patch}");
+                    if !expect_formula {
+                        assert!(
+                            matches!(road, PatchRoadF32::Tables),
+                            "patch={patch} mean={mean:?} std={std:?}"
+                        );
+                    } else if (8..16).contains(&patch) {
+                        assert!(
+                            matches!(road, PatchRoadF32::Planes(_)),
+                            "patch={patch} mean={mean:?} std={std:?}"
+                        );
                     } else {
-                        assert!(matches!(road, PatchRoadF32::Gathered(_)), "patch={patch}");
+                        assert!(
+                            matches!(road, PatchRoadF32::Gathered(_)),
+                            "patch={patch} mean={mean:?} std={std:?}"
+                        );
                     }
                 }
                 for (w, h, extra_col, extra_row) in [
@@ -1767,8 +1804,10 @@ mod tests {
                     (patch, patch, 1, 1),
                     (patch.saturating_sub(1).max(1), patch, 0, 0),
                     (patch, patch.saturating_sub(1).max(1), 0, 0),
+                    (patch, patch.saturating_sub(1).max(1), 1, 1),
                     (patch + 1, patch + 1, 0, 0),
                     (2 * patch + 5, 2 * patch + 3, 0, 0),
+                    (2 * patch + 5, 2 * patch + 3, 1, 1),
                 ] {
                     let gw = w.div_ceil(patch) + extra_col;
                     let gh = h.div_ceil(patch) + extra_row;
@@ -1780,32 +1819,60 @@ mod tests {
                     let rgb = generated_bytes(w * h * 3, (patch * 101 + w * 7 + h) as u32);
                     let elems = gw * gh * 3 * patch * patch;
                     let mut got = vec![0xA5u8; elems * 4];
-                    match road {
-                        PatchRoadF32::Planes(formula) if h >= patch => {
-                            let pad = [0, 1, 2].map(|ch| levels[ch][0]);
-                            assert!(write_patch_planes(&mut got, &rgb, &layout, formula, pad));
-                        }
-                        PatchRoadF32::Planes(formula) | PatchRoadF32::Gathered(formula) => {
-                            formula.write_patches(&mut got, &rgb, &layout);
-                        }
-                        PatchRoadF32::Tables => {
-                            write_wire_patches(
-                                &rgb,
-                                (w, h),
-                                (gw, gh),
-                                patch,
-                                levels,
-                                got.as_chunks_mut::<4>().0,
-                            );
-                        }
-                    }
+                    write_f32_image_wire(&mut got, &rgb, &layout, road, levels);
                     let mut want_f32 = Vec::with_capacity(elems);
                     write_patches(&rgb, (w, h), (gw, gh), patch, &f32_levels, &mut want_f32);
                     let want: Vec<u8> = want_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
                     assert_eq!(
                         got, want,
-                        "dirty 0xA5 f32 wire mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row})"
+                        "dirty 0xA5 f32 wire mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row}) mean={mean:?} std={std:?}"
                     );
+                    if let PatchRoadF32::Planes(formula) = road {
+                        if h >= patch && extra_row == 1 && w == patch && h == patch {
+                            struct FalseBelowF32<'a>(&'a F32PatchFormula);
+                            impl StripWriter for FalseBelowF32<'_> {
+                                fn element_size(&self) -> usize {
+                                    self.0.element_size()
+                                }
+                                fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+                                    self.0.write_run(dst, src, channel);
+                                }
+                            }
+                            impl PatchPlanesWriter<4> for FalseBelowF32<'_> {
+                                fn write_below(
+                                    &self,
+                                    _: &mut [u8],
+                                    _: &[u8],
+                                    _: &PatchGrid,
+                                    _: [[u8; 4]; 3],
+                                ) -> bool {
+                                    false
+                                }
+                            }
+                            let mut got_fb = vec![0xA5u8; elems * 4];
+                            let mut fb_hits = 0usize;
+                            write_formula_image_wire(
+                                &mut got_fb,
+                                &rgb,
+                                &layout,
+                                &FalseBelowF32(formula),
+                                formula.pad(),
+                                true,
+                                |c, r, l| {
+                                    fb_hits += 1;
+                                    formula.write_patches(c, r, l);
+                                },
+                            );
+                            assert_eq!(
+                                fb_hits, 1,
+                                "false write_below fallback not taken patch={patch} mean={mean:?} std={std:?}"
+                            );
+                            assert_eq!(
+                                got_fb, want,
+                                "false write_below dirty 0xA5 f32 mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row}) mean={mean:?} std={std:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1859,8 +1926,7 @@ mod tests {
     #[test]
     fn float32_planes_request_pads_distinct_channel_column_and_bottom_row() {
         use crate::vision::{execution, rgb_runs::split_counts};
-        // Merge padding widens 9x9 at patch 9 to a 2x2 grid (one padded column and one padded
-        // bottom row), and distinct per-channel norms expose channel swaps in `pad`.
+        // merge_size = 2 widens 9x9 at patch 9 to a 2x2 grid.
         let mut params = params_with_patch(9);
         params.mean = [0.5, 0.25, 0.75];
         params.std = [0.5, 0.5, 0.25];
@@ -1885,6 +1951,11 @@ mod tests {
             after.short - before.short,
             usize::from(f32_formula),
             "9x9 merge-padded float32 request must take the planes road when formula runs"
+        );
+        assert_eq!(
+            wire.encoder_input.shape(),
+            &[4, 3, 9, 9],
+            "9x9 at patch 9 must pad to a 2x2 grid"
         );
         assert_eq!(
             wire.encoder_input.write_as(EncoderDtype::Float32),
@@ -2192,7 +2263,7 @@ mod tests {
                     }
                     let mut got_fb = vec![0xA5u8; bytes];
                     let mut fb_hits = 0usize;
-                    write_f16_image_wire(
+                    write_formula_image_wire(
                         &mut got_fb,
                         &rgb,
                         &layout,
