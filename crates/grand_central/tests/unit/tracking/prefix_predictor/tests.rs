@@ -1086,8 +1086,8 @@ fn a_write_that_meets_another_prefixs_block_keeps_its_own_on_the_lists() {
     assert_eq!(predictor.sweep(2), 2);
     predictor.record(&[10, 20, 30, 40], worker(2), 2);
     predictor.check();
-    // The block it meets may be the request's deepest while its worker was sent another: room is
-    // not made out of that one, here under a bound lowered below what is held.
+    // The request's deepest block, 20, is another worker's. With the bound lowered below what is
+    // held, eviction reaches the worker's own block (10, the oldest) and must stop there.
     let mut predictor = PrefixPredictor::new(64);
     predictor.record(&[10], worker(1), 1);
     predictor.record(&[20], worker(2), 2);

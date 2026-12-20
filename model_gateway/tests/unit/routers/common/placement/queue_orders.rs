@@ -257,9 +257,7 @@ async fn a_starved_pair_of_a_band_is_tried_first_past_its_threshold() {
     let placed = ask(0, &hold).expect("the higher band is placed at its turn");
 
     let mut next = held(0);
-    // A second past the threshold: under a paused clock a ticket's age reads a moment short
-    // of the time slept.
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    until_aged(Duration::from_secs(11)).await;
     drop(placed);
     let hold = low.await.expect("the starved pair's turn comes");
     let waits = futures::poll!(&mut next).is_pending();

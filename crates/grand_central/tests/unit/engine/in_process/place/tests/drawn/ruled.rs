@@ -183,10 +183,10 @@ fn a_draw_among_a_rules_workers_places_each_of_them_evenly() {
             chi_square += apart * apart / f64::from(even);
         }
     }
-    assert!(chi_square < 102.0, "a chi-square of {chi_square:.1}");
     // At 31 degrees of freedom, 102 is the first integer with a smaller upper tail than
-    // the two-sided six-deviation normal bound. Expect about four draws per request
-    // and a full list about once per 50 requests.
+    // the two-sided six-deviation normal bound.
+    assert!(chi_square < 102.0, "a chi-square of {chi_square:.1}");
+    // Expect about four draws per request and a full list about once per 50 requests.
     let calls = asked.get();
     assert!(calls < REQUESTS * 8, "the rule was asked {calls} times");
 }
@@ -195,13 +195,13 @@ fn a_draw_among_a_rules_workers_places_each_of_them_evenly() {
 /// outside the rule cannot win. About three draws in ten run out.
 #[test]
 fn a_draw_among_a_rules_workers_gives_each_its_share_by_its_load() {
+    // At 8,000 requests per pair, even the smallest nonzero share puts a 10% error about
+    // nine deviations out. The six-deviation test detects it in about 998 runs per 1,000.
     const REQUESTS: u32 = 224_000;
     const PAIRS: u32 = 28;
     let engine = hosted(engine_of(&stock()));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
     let list = pool(32);
-    // At 8,000 requests per pair, even the smallest nonzero share puts a 10% error about
-    // nine deviations out. The six-deviation test detects it in about 998 runs per 1,000.
     let taken: Vec<usize> = (0..8).map(|i| 1 + 4 * i).collect();
     for (in_flight, &at) in taken.iter().enumerate() {
         for _ in 0..in_flight {

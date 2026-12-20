@@ -219,7 +219,7 @@ fn a_named_decision_writes_no_kept_write_on() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// Beyond the eight retained rows, the pick's column entry still identifies a full match.
+/// However many workers hold the prompt, the pick's own column entry identifies a full match.
 /// A same-tick repeat records nothing. Two seconds later a refresh adds no blocks.
 #[test]
 fn a_pick_of_a_holder_past_the_kept_rows_leaves_nothing_out() {

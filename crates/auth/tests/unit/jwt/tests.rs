@@ -5,7 +5,7 @@ use super::{
     test_support::{now, test_jwk, token, token_for_kid, validator, validator_over, ISSUER},
     *,
 };
-use crate::jwks::test_support::discovery_server;
+use crate::{error::JwksError, jwks::test_support::discovery_server};
 
 #[test]
 fn test_audience_contains() {
