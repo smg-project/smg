@@ -491,6 +491,50 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
         found(single, &shared, "worker: { p1: 2 }"),
         ["`burst`: `p1` served 0 of the 4 answers, where the cell expects 2 (by worker: d1 2, d2 2)"]
     );
+    let split = [(p1, "d1"), (p1, "d2"), (p2, "d1"), (p2, "d2")];
+    assert_eq!(
+        found(PAIR, &split, "worker: { p1: 2, p2: 2 }, in_turn: true"),
+        [
+            "`burst`: the prefill workers did not serve in turn from answer 2 (request \
+             `e2e-2-burst`, prefill receipts of [\"p1\"])"
+        ]
+    );
+    let mut receipts = crate::receipts::Receipts::default();
+    let failed_id = receipts.issue("burst", 0, None, false, None, None);
+    receipts.ingest([crate::receipts::Receipt {
+        worker: "p1".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 1,
+        request_id: String::new(),
+        x_request_id: Some(failed_id.clone()),
+    }]);
+    let headerless = Seen {
+        receipts,
+        ..seen_of(vec![Answer {
+            id: failed_id,
+            ..answer(503, None, 2)
+        }])
+    };
+    assert_eq!(
+        findings_among(
+            PAIR,
+            &headerless,
+            "  - answers: { of: burst, status: 503, worker: { p1: 1, d1: 0 } }"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        findings_among(
+            PAIR,
+            &headerless,
+            "  - answers: { of: burst, status: 503, worker: { p1: 0 } }"
+        ),
+        [
+            "`burst`: `p1` received the request of 1 of the 1 answers, where the cell expects 0 \
+             (by prefill worker: p1 1, p2 0, none 0)"
+        ]
+    );
 }
 
 #[test]
