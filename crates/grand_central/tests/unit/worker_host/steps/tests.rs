@@ -192,16 +192,11 @@ impl Fixture {
             })
     }
 
-    /// A row that stands ahead of a case's job: written through the
-    /// holder, as a control call's.
     fn laid(&self, facts: WorkerFacts) {
         let written = self.objects.upsert(&self.store, facts, Registrant::Control);
         written.expect("the store takes the write");
     }
 
-    /// The fixture of a host whose door writes the store alone. The
-    /// registry holds a row's object only where a case lays it. For
-    /// the cases of a door's answer under an object that lags its row.
     fn around() -> Self {
         let mut fixture = Self::new();
         fixture.door = Arc::new(StoreDoor::new(Arc::clone(&fixture.store)));
@@ -290,9 +285,6 @@ async fn four_rank_rows_stand_as_four_objects_under_their_ranks() {
     }
 }
 
-/// A worker that serves several engines over one connection states
-/// their count and no rank. It registers as one row under its own
-/// address, and the object that stands for it holds no rank.
 #[tokio::test]
 async fn a_worker_that_states_a_width_and_no_rank_stands_as_one_row() {
     let f = Fixture::new();
@@ -316,9 +308,6 @@ async fn a_worker_that_states_a_width_and_no_rank_stands_as_one_row() {
     assert_eq!((held.dp_rank(), held.dp_size()), (None, Some(4)));
 }
 
-/// A join base drops an HTTP address's trailing slash and a row's facts
-/// keep the address as written. The door reads the engine from the
-/// facts, for a plain worker and for a ranked one.
 #[tokio::test]
 async fn a_worker_registered_with_a_trailing_slash_is_laid_under_its_address_as_written() {
     const SLASHED: &str = "http://worker:8000/";
@@ -423,7 +412,6 @@ async fn a_registration_that_is_not_local_is_skipped_and_writes_no_row() {
             StepResult::Skip
         );
         assert!(cx.data.workers.is_none());
-        // A run the host's steps have built nothing for yet is skipped as well.
         cx.data.actual_workers = None;
         assert_eq!(
             f.write().execute(&mut cx).await.expect("skipped"),
@@ -478,8 +466,6 @@ async fn a_row_already_draining_counts_as_drained_once_and_is_taken() {
     assert!(f.objects.read_row_under(URL).is_none());
 }
 
-/// A source that says gone and then found inside the settle window: the
-/// registration is another one, and the removal leaves its row.
 #[tokio::test]
 async fn a_worker_found_again_while_its_removal_settles_is_registered_anew_and_stays() {
     let f = Fixture::new();
@@ -495,7 +481,6 @@ async fn a_worker_found_again_while_its_removal_settles_is_registered_anew_and_s
         .expect("the draining row");
     assert_eq!(draining.status, WorkerStatus::Draining);
 
-    // Equal facts, found again: the URL's next life, out of the drain.
     let mut cx = f.registration(WorkerJobAsker::Startup, vec![worker]);
     assert_eq!(
         f.write().execute(&mut cx).await.expect("registered anew"),
@@ -512,15 +497,12 @@ async fn a_worker_found_again_while_its_removal_settles_is_registered_anew_and_s
         [URL]
     );
 
-    // The removal's guard names the row that left: the new one stays.
     f.remove().execute(&mut removal).await.expect("skipped");
     assert!(removal.data.removed_workers.is_empty());
     assert!(removal.data.worker_urls.is_empty());
     assert_eq!(f.objects.told_row_under(&f.store, URL), Some(anew));
 }
 
-/// The door answers that the row left, under an object the holder has
-/// not dropped yet: the worker stays the job's at either step.
 #[tokio::test]
 async fn a_removal_keeps_a_worker_whose_row_left_under_its_object() {
     let f = Fixture::around();
@@ -588,13 +570,6 @@ async fn a_fact_past_its_bound_fails_a_registration_by_its_name() {
     assert_eq!(f.store.epoch(), 0);
 }
 
-/// A found encoder's row weighs its end of the encode handoff. Two
-/// workers that discovery finds hold the same labels, which fill their
-/// rows and state the producer's role on a connector: a decode, whose row
-/// states no end and weighs the row's bound, and an encoder, whose row
-/// weighs its end more. The decode's job writes its row. The encoder's job
-/// fails at the door's step by the row's name, in the store's words, is
-/// tried no second time and writes nothing.
 #[tokio::test]
 async fn a_found_encoders_row_past_its_bound_fails_its_registration_by_the_rows_name() {
     let filled = |kind: WorkerType, last: usize| -> Arc<dyn Worker> {
@@ -751,9 +726,6 @@ async fn a_create_only_job_adds_a_row_and_fails_where_one_stands() {
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     assert_eq!(f.store.epoch(), epoch);
 
-    // Two ranks, the second standing with another label: the door
-    // checks every rank in its one turn ahead of a write, so the first
-    // is not written.
     let f = Fixture::new();
     let ranks = ranked_workers(2);
     f.laid(WorkerFacts {
@@ -770,8 +742,6 @@ async fn a_create_only_job_adds_a_row_and_fails_where_one_stands() {
     );
     assert_eq!(f.store.epoch(), epoch);
 
-    // The second standing as the job states it: the job is the same add
-    // tried again, and it lays the first rank.
     let f = Fixture::new();
     let ranks = ranked_workers(2);
     f.laid(found::stated(ranks[1].as_ref(), None, None));
@@ -783,7 +753,6 @@ async fn a_create_only_job_adds_a_row_and_fails_where_one_stands() {
         .expect("the first rank laid");
     assert_eq!(f.objects.all_rows(&f.store).1.len(), 2);
 
-    // Two free ranks are added whole.
     let f = Fixture::new();
     let mut cx = f.registration(WorkerJobAsker::Api, ranked_workers(2));
     cx.data.registration_mode = WorkerRegistrationMode::CreateOnly;
@@ -791,10 +760,6 @@ async fn a_create_only_job_adds_a_row_and_fails_where_one_stands() {
     assert_eq!(f.objects.all_rows(&f.store).1.len(), 2);
 }
 
-/// The registration step's write of an add, tried again, reads each rank
-/// that stands as an upsert reads it. So a standing rank that states the
-/// default window's own number is the job's own rank: the write lays the
-/// rank that is left, and the rank that stood keeps its number.
 #[tokio::test]
 async fn an_add_tried_again_reads_a_standing_rank_as_an_upsert_does() {
     let number = u32::try_from(HealthCheckConfig::default().drain_settle_secs)
@@ -844,9 +809,6 @@ async fn a_replacement_by_id_is_laid_over_the_row_behind_that_worker() {
     };
     let write = f.write();
 
-    // Another revision than the job's, an id the registry does not
-    // hold, a built worker at another URL, or two built workers: the
-    // door is not asked.
     for (mode, workers, said) in [
         (
             by_id(id.as_str(), revision + 1),
@@ -877,8 +839,6 @@ async fn a_replacement_by_id_is_laid_over_the_row_behind_that_worker() {
     }
     assert_eq!(f.objects.read_row_under(URL).as_ref(), Some(&before));
 
-    // The worker of that id at that revision: its row takes the new
-    // labels in place, and the worker keeps its id in the registry.
     let mut cx = f.registration(WorkerJobAsker::Api, vec![relabelled()]);
     cx.data.registration_mode = by_id(id.as_str(), revision);
     assert_eq!(
@@ -893,7 +853,6 @@ async fn a_replacement_by_id_is_laid_over_the_row_behind_that_worker() {
     );
     assert_eq!(f.host.registry.get_id_by_url(URL), Some(id.clone()));
 
-    // The worker drains: its removal wins, and the replacement is told.
     let live = f.host.registry.get(&id).expect("the worker");
     let seen = f.objects.standing_of(&id, &live).expect("its row");
     f.door
@@ -909,10 +868,6 @@ async fn a_replacement_by_id_is_laid_over_the_row_behind_that_worker() {
     );
 }
 
-/// A replacement by id is its maker's whole statement of what a
-/// registration can state: a threshold it leaves out is cleared. An add
-/// states its own. An upsert and an update in place keep the standing
-/// row's.
 #[tokio::test]
 async fn a_replacement_by_id_clears_a_threshold_it_leaves_out_and_the_other_verbs_keep_it() {
     let f = Fixture::new();
@@ -942,19 +897,16 @@ async fn a_replacement_by_id_clears_a_threshold_it_leaves_out_and_the_other_verb
     };
     let write = f.write();
 
-    // An add states its own pair.
     let mut cx = f.registration(WorkerJobAsker::Api, vec![limited(Some(8))]);
     cx.data.registration_mode = WorkerRegistrationMode::CreateOnly;
     write.execute(&mut cx).await.expect("added");
     assert_eq!(pair(), eight);
 
-    // An upsert that leaves the threshold out keeps the row's.
     let mut cx = f.registration(WorkerJobAsker::Api, vec![limited(None)]);
     cx.data.registration_mode = WorkerRegistrationMode::Upsert;
     write.execute(&mut cx).await.expect("upserted");
     assert_eq!(pair(), eight);
 
-    // So does an update in place.
     let (id, live) = standing();
     let seen = f.objects.standing_of(&id, &live).expect("its row");
     let over = Some(Over::Updated(&live));
@@ -968,7 +920,6 @@ async fn a_replacement_by_id_clears_a_threshold_it_leaves_out_and_the_other_verb
         .expect("updated");
     assert_eq!(pair(), eight);
 
-    // A replacement by id that leaves it out clears it.
     let (id, live) = standing();
     let by_id = |live: &Arc<dyn Worker>| WorkerRegistrationMode::ReplaceById {
         worker_id: id.as_str().to_owned(),
@@ -980,19 +931,12 @@ async fn a_replacement_by_id_clears_a_threshold_it_leaves_out_and_the_other_verb
     assert_eq!(pair(), Overload::default());
     let (_, live) = standing();
 
-    // One that states a threshold sets it.
     let mut cx = f.registration(WorkerJobAsker::Api, vec![limited(Some(3))]);
     cx.data.registration_mode = by_id(&live);
     write.execute(&mut cx).await.expect("replaced again");
     assert_eq!(pair().waiting_requests, Some(3));
 }
 
-/// A row may state the drain window at the default's own number, as a
-/// control call's registration does, and a built worker that waits the
-/// default states no window of its own. An upsert and an update in place
-/// keep the row's number. A replacement by id reads with no word of the
-/// row: the row states the window the replacement's worker waits, as wide
-/// as a row holds, or none at the default, whatever stood.
 #[tokio::test]
 async fn a_replacement_by_id_clears_a_window_at_the_default_and_the_other_verbs_keep_it() {
     let f = Fixture::new();
@@ -1018,20 +962,17 @@ async fn a_replacement_by_id_clears_a_window_at_the_default_and_the_other_verbs_
     };
     let write = f.write();
 
-    // The row states the default's own number.
     f.laid(WorkerFacts {
         drain_settle_secs: Some(number),
         ..facts(waiting(default).as_ref(), None)
     });
     assert_eq!(row().drain_settle_secs, Some(number));
 
-    // An upsert of a worker that waits the default keeps the row's.
     let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default)]);
     cx.data.registration_mode = WorkerRegistrationMode::Upsert;
     write.execute(&mut cx).await.expect("upserted");
     assert_eq!(row().drain_settle_secs, Some(number));
 
-    // So does an update in place.
     let (id, live) = standing();
     let seen = f.objects.standing_of(&id, &live).expect("its row");
     let over = Some(Over::Updated(&live));
@@ -1045,8 +986,6 @@ async fn a_replacement_by_id_clears_a_window_at_the_default_and_the_other_verbs_
         .expect("updated");
     assert_eq!(row().drain_settle_secs, Some(number));
 
-    // A replacement by id that waits another window states it over the
-    // row's number.
     let (id, live) = standing();
     let by_id = |live: &Arc<dyn Worker>| WorkerRegistrationMode::ReplaceById {
         worker_id: id.as_str().to_owned(),
@@ -1057,7 +996,6 @@ async fn a_replacement_by_id_clears_a_window_at_the_default_and_the_other_verbs_
     write.execute(&mut cx).await.expect("replaced");
     assert_eq!(row().drain_settle_secs, Some(number + 40));
 
-    // One that waits the default states no window, whatever stood.
     f.laid(WorkerFacts {
         drain_settle_secs: Some(number),
         ..row()
@@ -1069,7 +1007,6 @@ async fn a_replacement_by_id_clears_a_window_at_the_default_and_the_other_verbs_
     write.execute(&mut cx).await.expect("replaced again");
     assert_eq!(row().drain_settle_secs, None);
 
-    // Over a row that states none, one that waits another window sets it.
     let (_, live) = standing();
     let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default + 40)]);
     cx.data.registration_mode = by_id(&live);
@@ -1077,11 +1014,6 @@ async fn a_replacement_by_id_clears_a_window_at_the_default_and_the_other_verbs_
     assert_eq!(row().drain_settle_secs, Some(number + 40));
 }
 
-/// At a step's second read a worker registered anew under the URL is
-/// told from the one the step selected, and from one that left. A URL's
-/// next life is laid in its old life's place: an object stands under the
-/// id still, at another revision, and a step tells its worker moved by
-/// that. A worker registered behind a removal stands under another id.
 #[tokio::test]
 async fn a_worker_registered_anew_between_a_steps_reads_is_told_from_one_gone() {
     let f = Fixture::new();
@@ -1091,10 +1023,8 @@ async fn a_worker_registered_anew_between_a_steps_reads_is_told_from_one_gone() 
     let Held::Is(selected) = held(&f.host.registry, &first, URL) else {
         panic!("the worker stands under its id");
     };
-    // What a step keeps of its first read: the id and the revision.
     let revision = selected.revision();
 
-    // Other models: the URL's next life, in its old life's place.
     f.seed(&Registrant::Control, worker(URL, "other").as_ref())
         .expect("registered anew");
     let second = f.host.registry.get_id_by_url(URL).expect("its id still");
@@ -1112,7 +1042,6 @@ async fn a_worker_registered_anew_between_a_steps_reads_is_told_from_one_gone() 
         .expect("removed");
     assert!(matches!(held(&f.host.registry, &second, URL), Held::Gone));
 
-    // Behind the removal a registration stands under a new id.
     f.seed(&Registrant::Control, worker(URL, "model").as_ref())
         .expect("registered again");
     let third = f.host.registry.get_id_by_url(URL).expect("the new id");
@@ -1145,8 +1074,6 @@ async fn a_registration_needs_created_workers_and_an_asker_that_registers() {
 #[tokio::test(start_paused = true)]
 async fn a_removal_marks_its_rows_draining_and_takes_them_behind_the_workers_own_window() {
     let f = Fixture::new();
-    // The registration states a drain window of thirty seconds: the row
-    // carries it, and the object the holder builds settles by it.
     let checks = HealthCheckConfig {
         drain_settle_secs: 30,
         ..HealthCheckConfig::default()
@@ -1266,10 +1193,8 @@ async fn a_removal_leaves_workers_without_a_row() {
     );
     assert!(removal.data.removed_workers.is_empty());
     assert_eq!(f.store.epoch(), 0);
-    // Not the store's worker: the job keeps it for the host's own steps.
     assert_eq!(removal.data.worker_urls, [URL]);
 
-    // A worker gone from the registry stays the job's as well.
     let mut gone = f.removal(
         WorkerJobAsker::Api,
         vec![worker("http://gone:8000", "model")],
@@ -1341,8 +1266,6 @@ fn a_removal_skip_logs_one_reason_and_masks_the_address() {
     }
 }
 
-/// A row that moved under the held object is left, and its worker leaves
-/// the job at either step.
 #[tokio::test]
 async fn a_removal_leaves_a_row_that_moved_and_drops_its_worker_from_the_job() {
     let f = Fixture::around();
@@ -1375,9 +1298,6 @@ async fn a_removal_leaves_a_row_that_moved_and_drops_its_worker_from_the_job() {
     }
 }
 
-/// A removal the door refuses its asker fails the drain with the door's
-/// sentence where the job drained nothing. Beside a worker the job
-/// drained, the refused one leaves the job.
 #[tokio::test]
 async fn a_removal_the_door_refuses_its_asker_fails_with_the_doors_sentence() {
     let provider = Registrant::provider("discovery", URL).expect("a provider's maker");
@@ -1455,7 +1375,6 @@ async fn a_worker_registered_again_while_it_drains_is_not_taken() {
     assert!(removal.data.removed_workers.is_empty());
     assert!(removal.data.worker_urls.is_empty());
     assert_eq!(f.objects.told_row_under(&f.store, URL), row);
-    // Other facts, found again: the row is out of the drain as well.
     let status = row.map(|row| row.status);
     assert_ne!(status, Some(WorkerStatus::Draining));
 }
@@ -1553,8 +1472,7 @@ fn the_lines_at_the_door_order_their_steps() {
             dependency.map(StepId::new).into_iter().collect::<Vec<_>>()
         );
         assert!(step.depends_on_any.is_empty());
-        // The two writes at the door are this module's: ten seconds and
-        // one attempt each. The other two steps are the worker crate's.
+        // The two steps at the door are this module's: ten seconds and one attempt each.
         if id.ends_with("_at_door") {
             assert!(matches!(step.on_failure, FailureAction::FailWorkflow));
             assert_eq!(step.timeout, Some(Duration::from_secs(10)));

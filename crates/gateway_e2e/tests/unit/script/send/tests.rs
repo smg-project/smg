@@ -147,7 +147,6 @@ fn an_answer_names_its_worker_by_the_gateways_header_or_by_where_it_was_sent() {
 
 #[tokio::test]
 async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_on_has_no_answer() {
-    // A server that ends every connection with no answer.
     let address = hanging_up("");
     let client = http::client().unwrap();
     let lost = |id: &str| {
@@ -169,7 +168,6 @@ async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_
 
 #[tokio::test]
 async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
-    // The worker's own count rises by one with each read of it, from 0.
     let admin = serving(|read| json!({ "workers": [{ "worker": "http:7002", "requests": read }] }));
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
@@ -193,7 +191,6 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
 
 #[tokio::test]
 async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_counted_it() {
-    // Each worker's own count rises by one with each read of it, from 0.
     let counting = |listener: &'static str| {
         serving(move |read| json!({ "workers": [{ "worker": listener, "requests": read }] }))
     };
@@ -201,7 +198,6 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
     with_admin(&mut bed, "idle", &counting("http:7001"), "http:7001");
     with_admin(&mut bed, "busy", &counting("http:7002"), "http:7002");
     let client = http::client().unwrap();
-    // The two together count none, then two, then the four asked.
     until_counted(
         &mut bed,
         &client,
@@ -229,9 +225,6 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
 
 #[tokio::test]
 async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name() {
-    // A worker whose count stays at none, and a server that refuses every
-    // request: the request reaches no worker, and the wait for the count
-    // ends with the refusal, not with its time.
     let admin = idle_admin("http:7002", 0);
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
@@ -269,14 +262,11 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
 
 #[test]
 fn a_send_to_a_worker_itself_takes_the_rise_of_that_workers_count() {
-    // An open send's requests are all counted when its step ends.
     assert_eq!(own_rise("busy", 5, 8, 3).unwrap(), 3);
     // A request of a read send that the worker refused ahead of its
     // generation route is none it counted.
     assert_eq!(own_rise("busy", 5, 7, 3).unwrap(), 2);
     assert_eq!(own_rise("busy", 5, 5, 3).unwrap(), 0);
-    // A rise above what the step sent, and a count that fell: a request of
-    // some other sender would hide in either.
     for now in [9, 4] {
         let other = format!("{:#}", own_rise("busy", 5, now, 3).unwrap_err());
         assert_eq!(
@@ -288,11 +278,8 @@ fn a_send_to_a_worker_itself_takes_the_rise_of_that_workers_count() {
     }
 }
 
-/// An open request that had failed when the workers' count reaches the
-/// step's fails the step on that read: the next step does not begin.
 #[tokio::test]
 async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the_count() {
-    // A worker that has counted the step's one request already.
     let admin = idle_admin("http:7002", 1);
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
@@ -411,7 +398,6 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
         seen.receipts.sent
     );
 
-    // A held send whose baseline metrics read fails must also leave `receipts.sent` empty.
     use crate::bed::tests::metrics_of;
     *metrics_of(&mut bed) = format!("{failing_admin}/metrics");
     let held_send: SendStep =
@@ -582,7 +568,6 @@ async fn open_send_resolves_transport_request_id_headers_without_misattributing_
             .unwrap();
     let closed_send: SendStep = serde_yaml::from_str("{ as: probe }").unwrap();
 
-    // Verify reqwest's wire `content-length` and `host` match what the harness computes.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -621,7 +606,6 @@ async fn open_send_resolves_transport_request_id_headers_without_misattributing_
     let mut receipts = Receipts::default();
     requests(&open_send, &id_headers, &bed, &client, &mut receipts).unwrap();
     requests(&closed_send, &id_headers, &bed, &client, &mut receipts).unwrap();
-    // Simulate the closed request echoing the gateway's selected `content-length` ID.
     receipts.rebind("probe", 0, &expected_len);
 
     assert_eq!(receipts.sent[0].effective_id(), expected_len);
@@ -655,7 +639,6 @@ async fn open_send_resolves_transport_request_id_headers_without_misattributing_
     );
     assert!(receipts.ambiguity(&closed_id).is_some());
 
-    // Same for `host` transport header selection.
     let host_headers = vec!["host".to_string(), "x-correlation-id".to_string()];
     let mut host_receipts = Receipts::default();
     requests(&open_send, &host_headers, &bed, &client, &mut host_receipts).unwrap();

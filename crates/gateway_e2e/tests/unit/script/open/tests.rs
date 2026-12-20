@@ -17,12 +17,8 @@ async fn held_plain(name: String, number: usize, request: RequestBuilder) -> Res
 #[tokio::test]
 async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_run() {
     let client = http::client().unwrap();
-    // A listener that takes a connection and reads nothing: a request to it
-    // stays open.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let silent = format!("http://{}", listener.local_addr().unwrap());
-    // The requests of `ended`, and beside them one that is still open at
-    // the end: how the end of the open requests reads them.
     let end_of = |ended: Vec<RequestBuilder>| {
         let held = client.post(&silent);
         async move {
@@ -39,19 +35,13 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
             end
         }
     };
-    // A request that is still open is ended there, and so is none that
-    // failed. Neither is one that was answered to its end.
     end_of(Vec::new()).await.unwrap();
     let whole = serving(|_| json!({}));
     end_of(vec![client.post(&whole)]).await.unwrap();
-    // So is a stream that ends whole, an event of it that writes its error
-    // as `null` and ends its choice with no error among them.
     let stream = "HTTP/1.1 200 OK\r\n\r\n\
                   data: {\"error\": null, \"choices\": [{\"finish_reason\": \"stop\"}]}\n\n\
                   data: [DONE]\n\n";
     end_of(vec![client.post(hanging_up(stream))]).await.unwrap();
-    // And so is an answer of one long line that is no data. Data that long
-    // fails its request: what it states is not read.
     let long = |begins: &'static str| {
         let line = format!("{begins}{}\n\n", "x".repeat(EVENT_KEPT + 1));
         client.post(writing(move |_| format!("HTTP/1.1 200 OK\r\n\r\n{line}")))
@@ -63,11 +53,6 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
         "`backlog`: open request 1 ended with an event over 64 KiB"
     );
 
-    // One that got no answer at all, one that was refused, one whose answer
-    // ends short of the length its head states, and a stream that ends whole
-    // behind an event that states an error: as the gateway ends the stream
-    // of a worker that failed, as an event of the type `error` does, and as
-    // a worker does that ends a choice on an error of its generation.
     for (answer, said) in [
         (
             "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\n\
@@ -99,9 +84,6 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
     }
 }
 
-/// An open request that is no stream is answered with one JSON body. A
-/// worker can answer it with status 200 and a choice that ends on an error
-/// of its generation: that request did not stand open either.
 #[tokio::test]
 async fn an_open_request_answered_whole_in_json_fails_the_run_where_it_states_an_error() {
     let client = http::client().unwrap();
@@ -129,9 +111,6 @@ async fn an_open_request_answered_whole_in_json_fails_the_run_where_it_states_an
             "{answer}"
         );
     }
-    // A whole answer is bounded by its own size, not by an event's: one
-    // over 64 KiB passes, and one over 4 MiB fails. A body that is no JSON
-    // states nothing it can be held to.
     held(json!({ "text": "x".repeat(EVENT_KEPT) }))
         .await
         .unwrap();
@@ -156,8 +135,6 @@ async fn an_open_request_whose_task_failed_fails_the_run_and_none_is_left_open()
     let client = http::client().unwrap();
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let silent = format!("http://{}", listener.local_addr().unwrap());
-    // A task that failed by itself, as a stopped one does not, beside a
-    // request that is still open.
     let mut open = JoinSet::new();
     open.spawn(held_plain("held".to_string(), 0, client.post(&silent)));
     let failed = open.spawn(async { panic!("the task failed") });
@@ -169,10 +146,6 @@ async fn an_open_request_whose_task_failed_fails_the_run_and_none_is_left_open()
     assert!(open.is_empty());
 }
 
-/// A stream on a route that ends with a known last event, and that ends
-/// short of it, was cut: an open request with such an answer did not stand
-/// open. A stream with that event passes, and so does one on a route that
-/// has no such event.
 #[tokio::test]
 async fn an_open_stream_that_ends_short_of_its_done_line_fails_the_run() {
     let client = http::client().unwrap();
@@ -203,15 +176,11 @@ async fn an_open_stream_that_ends_short_of_its_done_line_fails_the_run() {
     held(format!("{token}/v1/embeddings")).await.unwrap();
 }
 
-/// An open request whose error event came before the end of the open
-/// requests fails the run, though its task had not read the event yet.
 #[tokio::test]
 async fn an_open_request_whose_error_came_before_the_end_fails_the_run() {
     use tokio::sync::oneshot;
 
     let client = http::client().unwrap();
-    // A server that answers one request with an error event, and says when
-    // it has written it.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (wrote, written) = oneshot::channel();
@@ -232,9 +201,6 @@ async fn an_open_request_whose_error_came_before_the_end_fails_the_run() {
     assert!(open.is_empty());
 }
 
-/// An event is whole at the blank line that ends it. A stream that stops
-/// inside an event was cut, though the event's data is `[DONE]`; and the
-/// data of an event's several lines is read as one.
 #[tokio::test]
 async fn an_open_stream_is_read_by_whole_events_alone() {
     let client = http::client().unwrap();
@@ -260,9 +226,6 @@ async fn an_open_stream_is_read_by_whole_events_alone() {
     held(crlf, CHAT).await.unwrap();
 }
 
-/// An open stream is read as the SSE format reads it: a line ends at a
-/// CR, a LF or both, any field opens an event, and an event's data is JSON
-/// or `[DONE]`. A route with a known last event is cut short of it.
 #[tokio::test]
 async fn an_open_stream_is_read_as_the_event_stream_format_reads_it() {
     let client = http::client().unwrap();
@@ -335,8 +298,6 @@ async fn an_open_stream_is_read_as_the_event_stream_format_reads_it() {
     }
 }
 
-/// What `Events` hands on for `bytes`, fed one at a time, and whether an
-/// event is still open at their end.
 fn events_of(bytes: &[u8]) -> (Vec<String>, bool) {
     let mut events = Events::default();
     let mut whole = Vec::new();
@@ -348,9 +309,6 @@ fn events_of(bytes: &[u8]) -> (Vec<String>, bool) {
     (whole, events.begun())
 }
 
-/// The rules of the event-stream format's interpretation (WHATWG HTML,
-/// "Interpreting an event stream"), one case each, against the reader.
-/// Bytes are fed one at a time, so a case holds for any split into chunks.
 #[test]
 fn the_reader_follows_each_rule_of_the_event_stream_format() {
     let rules: [(&str, &[u8], &[&str], bool); 18] = [
@@ -460,8 +418,6 @@ fn the_reader_follows_each_rule_of_the_event_stream_format() {
     }
 }
 
-/// Each route's last event is of its own kind: the literal `[DONE]` on the
-/// OpenAI routes, and JSON of the type `message_stop` on `/v1/messages`.
 #[tokio::test]
 async fn a_routes_last_event_is_of_that_routes_kind_alone() {
     let client = http::client().unwrap();
@@ -492,15 +448,12 @@ async fn a_routes_last_event_is_of_that_routes_kind_alone() {
     assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
 }
 
-/// What an open request's body asks decides whether its answer must be an event stream.
 #[tokio::test]
 async fn an_open_request_that_asks_for_a_stream_fails_the_run_unless_answered_as_an_event_stream() {
     let client = http::client().unwrap();
     let stream = "data: {\"type\": \"message_stop\"}\n\n";
     let whole = "{\"type\": \"message\"}";
     let no_stream = Err("`backlog`: open request 1 ended with an answer that is no event stream");
-    // Whether the body asks for a stream, the answer's content type, its
-    // body, and how the request ends.
     let table = [
         (true, Some("text/event-stream"), stream, Ok(())),
         (true, Some("Text/Event-Stream; v=1"), stream, Ok(())),

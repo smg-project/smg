@@ -1,5 +1,3 @@
-//! Routers and middleware share a [`RateLimitManager`] built at startup.
-
 use std::sync::Arc;
 
 use tracing::info;
@@ -19,15 +17,13 @@ use crate::{
     tenant::is_header_tenant_key,
 };
 
-/// Every admitted caller needs the handle immediately, so admission carries it.
 pub enum Reservation {
     Admitted(Arc<SharedReservationHandle>),
     Denied { retry_after_secs: u64 },
 }
 
-/// Call [`Self::reserve`] once per logical request before any internal retry loop. Resolve the
-/// handle exactly once at the end. A second admission for the same charge ID creates a separate
-/// handle that could abandon the reservation before the first settles it.
+/// Call [`Self::reserve`] once per logical request before any retry loop and resolve the handle
+/// once; a second admission could abandon the reservation before the first settles.
 pub struct RateLimitManager {
     backend: Backend,
     document: Option<AdminDocument<RateLimitYaml>>,
@@ -36,13 +32,10 @@ pub struct RateLimitManager {
 
 #[derive(Debug)]
 pub struct DocumentOutcome {
-    /// The applied revision, or the live revision checked by a dry run.
     pub revision: Arc<Applied<RateLimitYaml>>,
     /// `false` for a dry run.
     pub applied: bool,
-    /// Summary of the submitted document, even on a dry run.
     pub summary: PolicySummary,
-    /// What it changes against the revision it was checked against.
     pub changes: PolicyChanges,
     /// What the application did to the live buckets; `None` for a dry run.
     pub buckets: Option<PolicyReplacement>,
@@ -51,17 +44,13 @@ pub struct DocumentOutcome {
 #[derive(Debug)]
 pub enum DocumentRefusal {
     NoDocument,
-    /// The message identifies which startup check the submitted document failed.
     Invalid(String),
     Stale(Arc<Applied<RateLimitYaml>>),
-    /// The backend in use takes no new policy while running.
     BackendFixed(String),
-    /// The document has no JSON form to hash; nothing was applied.
     Record(serde_json::Error),
 }
 
 impl RateLimitManager {
-    /// Use a custom backend without a policy document.
     pub fn new(backend: Arc<dyn RateLimitBackend>) -> Self {
         Self {
             backend: Backend::Dyn(backend),
@@ -70,8 +59,6 @@ impl RateLimitManager {
         }
     }
 
-    /// Build the local backend at startup. Disabled rate limiting returns `Ok(None)`.
-    /// Fail startup on any `Err`, including invalid YAML or no Tokio runtime for the sweep.
     pub fn from_config(rc: &RouterConfig) -> Result<Option<Arc<Self>>, String> {
         if !rc.tenant_rate_limit_enabled {
             return Ok(None);
@@ -96,17 +83,10 @@ impl RateLimitManager {
         })
     }
 
-    /// Live document with its revision and ETag, or `None` for [`Self::new`].
-    /// The startup file supplies the document until the first applied replacement.
     pub fn document(&self) -> Option<Arc<Applied<RateLimitYaml>>> {
         self.document.as_ref().map(AdminDocument::load)
     }
 
-    /// Pass the ETag of the revision you read. Replacements must pass the same checks as at
-    /// startup. After compilation, one writer holds the lock from the ETag check through the swap.
-    /// A mismatch returns the live revision in [`DocumentRefusal::Stale`]. Dry runs leave policy
-    /// and revision unchanged. A successful write updates buckets per
-    /// `LocalRateLimitBackend::replace_policy` and records the next revision under `principal`.
     pub fn replace_document(
         &self,
         expected_etag: &str,
@@ -151,8 +131,7 @@ impl RateLimitManager {
     }
 
     /// Only [`Self::replace_document`] may call this or the revision and ETag could lag the policy.
-    /// Run startup checks on the document first. Compilation skips `header_keys_reachable`.
-    /// Trait-object backends reject live policy changes.
+    /// Compilation skips `header_keys_reachable`.
     fn replace_policy(&self, policy: CompiledPolicySet) -> Result<PolicyReplacement, String> {
         match &self.backend {
             Backend::Local(backend) => Ok(backend.replace_policy(policy)),
@@ -174,7 +153,6 @@ impl RateLimitManager {
 }
 
 /// Serving requests produce `header:` keys only with a trusted header.
-/// Startup and document replacement must enforce the same rule.
 fn header_keys_reachable(yaml: &RateLimitYaml, trusts_tenant_header: bool) -> Result<(), String> {
     if trusts_tenant_header {
         return Ok(());

@@ -1,6 +1,3 @@
-//! The requests of a script that stay open: each read to its end beside
-//! the script, and all of them ended with it.
-
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -19,44 +16,27 @@ pub(super) enum Outcome {
     PreDispatch,
 }
 
-/// The most of one event's data that is kept. An event of a stream the
-/// harness asks for is far shorter.
 const EVENT_KEPT: usize = 64 * 1024;
 const EVENT_OVER: &str = "an event over 64 KiB";
-/// The most of a field's name that is kept: enough to tell `data` apart.
 const FIELD_KEPT: usize = 5;
-/// The most of an open request's whole JSON answer that is read. It holds every choice at once,
-/// so it may be far longer than an event.
 const ANSWER_KEPT: usize = 4 * 1024 * 1024;
-/// The finish reasons of a choice that say its generation failed: the
-/// engines' own words, which the gateway passes on to its callers.
 const FAILED_REASONS: [&str; 3] = ["abort", "error", "failed"];
-/// The routes whose stream ends with a known last event, or was cut.
 const LAST_EVENTS: [(&str, Last); 4] = [
     (CHAT, Last::Done),
     ("/v1/completions", Last::Done),
     ("/generate", Last::Done),
     ("/v1/messages", Last::OfType("message_stop")),
 ];
-/// The data of the last event of an OpenAI stream.
 const DONE: &str = "[DONE]";
-/// The byte order mark that may open a stream, and is dropped there.
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
-/// The last event of a route's stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Last {
-    /// One whose data is `DONE` itself.
     Done,
-    /// One whose data is JSON of this type.
     OfType(&'static str),
 }
-/// How long the open requests may end by themselves before they are ended.
 const END_GRACE: Duration = Duration::from_millis(250);
 
-/// Sends an open request and validates its answer to the end unless `cancel` drops it earlier
-/// or a non-success response matches `ends`. Returns [`Outcome::PreDispatch`] when a listed
-/// non-success response carries neither `x-smg-routed-worker-id` nor `x-smg-preempted`.
 pub(super) async fn held_open(
     name: String,
     number: usize,
@@ -218,39 +198,27 @@ async fn read_body(
     Ok(body)
 }
 
-/// The events of a streamed answer, read by the rules of the event-stream
-/// format (`the_reader_follows_each_rule_of_the_event_stream_format` lists
-/// them). Of a field other than `data` only the first bytes of its name
-/// are kept, and of the data `EVENT_KEPT` bytes.
 #[derive(Debug, Default)]
 struct Events {
-    /// How many bytes of `BOM` open the stream so far, until a byte that is
-    /// not the next one, or the whole mark, ends the look.
     bom: usize,
     past_bom: bool,
-    /// The name of the line's field, until its colon.
     field: Vec<u8>,
     line: Line,
-    /// Whether the event being read holds a field.
     begun: bool,
     data: Option<Vec<u8>>,
-    /// Whether the byte before ended a line at a CR: a LF after it ends none.
     after_cr: bool,
 }
 
-/// Where the line being read is.
 #[derive(Debug, Default, PartialEq, Eq)]
 enum Line {
     #[default]
     Empty,
     Name,
-    /// The colon was read: a space ahead of the value is dropped.
     Colon,
     Value,
 }
 
 impl Events {
-    /// Reads one byte: the data of the event it makes whole, if any.
     fn read(&mut self, byte: u8) -> Result<Option<Vec<u8>>, &'static str> {
         if !self.past_bom {
             if BOM.get(self.bom) == Some(&byte) {
@@ -305,8 +273,6 @@ impl Events {
         Ok(None)
     }
 
-    /// Ends a line: a field's line opens an event, a line of no text ends
-    /// one, and a comment, whose name is empty, does neither.
     fn end_line(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
         if self.line == Line::Name && self.field == b"data" {
             self.open_data()?;
@@ -321,7 +287,6 @@ impl Events {
         Ok(None)
     }
 
-    /// Opens a `data` field's value: one more line of the event's data.
     fn open_data(&mut self) -> Result<(), &'static str> {
         match &mut self.data {
             Some(data) if data.len() >= EVENT_KEPT => return Err(EVENT_OVER),
@@ -331,15 +296,11 @@ impl Events {
         Ok(())
     }
 
-    /// Whether an event has begun and not ended.
     fn begun(&self) -> bool {
         self.begun || !self.field.is_empty() || (!self.past_bom && self.bom > 0)
     }
 }
 
-/// Whether an event, or a whole answer, states an error: it is of the type
-/// `error`, holds an `error` that is not null, or holds a choice whose
-/// finish reason is one of `FAILED_REASONS`.
 fn fails(answer: &Value) -> bool {
     let failed = |choice: &Value| {
         let reason = choice["finish_reason"].as_str();
@@ -351,14 +312,12 @@ fn fails(answer: &Value) -> bool {
         || choices.is_some_and(|choices| choices.iter().any(failed))
 }
 
-/// Whether a request's body is JSON whose `stream` is true.
 fn asks_stream(request: &Request) -> bool {
     let body = request.body().and_then(Body::as_bytes);
     let body = body.and_then(|body| serde_json::from_slice::<Value>(body).ok());
     body.is_some_and(|body| body["stream"] == true)
 }
 
-/// Whether an answer's content type is `kind`, whatever its parameters.
 fn is_of_type(response: &Response, kind: &str) -> bool {
     let value = response.headers().get(CONTENT_TYPE);
     value
@@ -366,10 +325,6 @@ fn is_of_type(response: &Response, kind: &str) -> bool {
         .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with(kind))
 }
 
-/// Ends the requests that are still open, and fails for one that had ended by itself with no
-/// answer, with a refusal or with its answer cut: it did not stand open, as its cell counts on.
-/// A request that was answered to its end is none. Every request is read here, so none ends
-/// unseen behind the check. An answer that came within `END_GRACE` is read first.
 pub(super) async fn end_open(open: &mut JoinSet<Result<()>>) -> Result<()> {
     let mut first = Ok(());
     let _ = timeout(END_GRACE, async {
@@ -384,7 +339,6 @@ pub(super) async fn end_open(open: &mut JoinSet<Result<()>>) -> Result<()> {
     while let Some(ended) = open.join_next().await {
         let ended = match ended {
             Ok(ended) => ended,
-            // A request that was still open: it was ended just above.
             Err(stopped) if stopped.is_cancelled() => continue,
             Err(failed) => Err(failed.into()),
         };

@@ -1,5 +1,3 @@
-//! An audit preserves live decisions. Composition rejects the first conflicting change by path.
-
 use std::{fs, path::Path};
 
 use super::*;
@@ -62,7 +60,6 @@ fn an_audit_names_the_audited_profile_as_the_standing_bindings_shadow() {
     AppliedSpec::validate(&unbound).expect("the composed spec runs");
 }
 
-/// Shadow each changed or renamed side of a pair so promotion uses the audited names.
 #[test]
 fn a_pair_takes_the_audits_profiles_by_side_and_an_unchanged_binding_none() {
     let standing = read(PAIRED);
@@ -128,7 +125,6 @@ fn an_audit_that_differs_in_more_than_its_profiles_is_refused_by_the_first_path(
     assert_eq!(path, "plans.pd-pair");
     let (path, _) = refused(|spec| spec.explain.sample = 7);
     assert_eq!(path, "explain.sample");
-    // Even unbound admissions belong to the standing spec.
     let (path, _) = refused(|spec| {
         let listed = read("apiVersion: smg.policy/v1\nadmissions:\n  held: {}\nprofiles:\n  p:\n    pick: random\n");
         spec.admissions = listed.admissions;
@@ -159,7 +155,6 @@ fn an_audit_that_differs_in_more_than_its_profiles_is_refused_by_the_first_path(
     });
     assert_eq!(path, "bindings[1].shadow");
 
-    // The binding's own shadow leaves no slot for the audit.
     let mut shadowed = read(PAIRED);
     shadowed.bindings[1].shadow = Some(ShadowSpec::Profile("pre".to_owned()));
     let mut twin = shadowed.clone();
@@ -206,7 +201,6 @@ fn an_audit_of_another_encode_profile_is_refused_at_the_bindings_profile_key() {
     );
 }
 
-/// A new or changed profile needs a live binding. A canary or existing shadow cannot name it.
 #[test]
 fn a_profile_an_audit_cannot_run_as_a_shadow_refuses_it_by_its_name() {
     let beside = "a canary or a shadow of the standing spec names this profile, and an audit runs no other in their place: write it as the standing spec states it";
@@ -249,7 +243,6 @@ fn a_profile_an_audit_cannot_run_as_a_shadow_refuses_it_by_its_name() {
     assert_eq!(path, "profiles.spare");
 }
 
-/// Shared plugin entries must agree. Only plugins named by copied profiles can be added.
 #[test]
 fn an_audit_adds_the_plugins_its_copied_profiles_name() {
     let standing = read(STANDING);
@@ -300,7 +293,6 @@ fn an_audit_adds_the_plugins_its_copied_profiles_name() {
     assert_eq!(path, "plugins.tiers");
 }
 
-/// Compose against the original base so the second audit inherits no additions from the first.
 #[test]
 fn a_second_audit_holds_no_key_of_the_first() {
     let standing = read(PAIRED);
@@ -332,7 +324,6 @@ fn a_second_audit_holds_no_key_of_the_first() {
     assert_eq!(again.bindings[1].shadow, None);
 }
 
-/// A lone profile's default binding may be implicit or written out. Either digest matches the base.
 #[test]
 fn an_audits_base_digests_as_the_file_it_was_composed_over() {
     let digest = |spec: &PolicySpec| spec.digest().expect("a digest");
@@ -384,7 +375,6 @@ fn an_audits_base_digests_as_the_file_it_was_composed_over() {
     assert!(base_of(&second).is(digest(&bare)));
 }
 
-/// The reserved prefix includes the slash. Report the first profile under `audit/` by path.
 #[test]
 fn a_profile_under_the_audits_prefix_is_refused_by_its_name() {
     let checked = |document: &str| read(document).writes_no_audit_profile();
@@ -411,7 +401,6 @@ fn expected_document(item: &str) -> &str {
     body[..body.find("```").expect("the fence's end")].trim_start_matches('\n')
 }
 
-/// Reading the generated YAML must recover the spec at the requested number with the same digest.
 #[test]
 fn every_corpus_document_reads_back_to_one_digest_as_the_door_writes_it() {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");

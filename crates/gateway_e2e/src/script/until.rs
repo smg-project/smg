@@ -1,6 +1,3 @@
-//! The `until` step: a wait until the gateway reads a worker's load report,
-//! until a series of its metrics page holds a value, or until it answers ready.
-
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -18,8 +15,6 @@ use crate::{
     metrics::{self, Metric},
 };
 
-/// Waits for the step's condition. A wait for a metric takes from `held`
-/// the count of requests held that a held send left there.
 pub(super) async fn run(
     until: &Until,
     held: &mut Option<(f64, u64)>,
@@ -43,8 +38,6 @@ pub(super) async fn run(
     }
 }
 
-/// Waits until the gateway's last read of a worker's load report is the
-/// one the step names.
 async fn until_reads(
     want: &LoadRead,
     within_ms: u64,
@@ -84,11 +77,6 @@ async fn until_reads(
     }
 }
 
-/// Waits until a series of the named metrics page (or of every gateway's page
-/// under `of: each`) holds the value the step names. Behind a held send it
-/// first waits for [`EVER_HELD`] to rise by the send's requests from what it
-/// read before them (`rise`), and reads the series on later pages alone. An
-/// open request that has failed fails the step at once.
 async fn until_metric(
     want: &Metric,
     within_ms: u64,
@@ -135,9 +123,9 @@ async fn until_metric(
                 }
             } else {
                 let page = page_beside(open, client, bed, of).await?;
-                // A page renders the held gauge before the counts, so the page
-                // that first counts the requests held may show them in no queue
-                // yet: the condition is read on later pages alone.
+                // A page renders the held gauge before the counts, so the page that first counts
+                // the requests held may show them in no queue yet: the condition is read on later
+                // pages alone.
                 if let Some((before, held)) = rise {
                     let now = held_so_far(&page);
                     if now >= before + held as f64 {
@@ -174,10 +162,6 @@ async fn until_metric(
     }
 }
 
-/// Waits until the gateway `of`, or each gateway under `each`, answers its
-/// readiness route with a success: under `each`, every one in the same round of
-/// reads, since a gateway that was ready can cease to be. An open request that
-/// has failed fails the step at once.
 async fn until_ready(
     of: &str,
     within_ms: u64,
@@ -189,7 +173,6 @@ async fn until_ready(
         metrics::EACH_GATEWAY => bed.gateway_names(),
         name => vec![name.to_string()],
     };
-    // The gateway asked last, and the last answer that was not ready with its gateway.
     let (mut asked, mut last) = (of, None);
     let reads = async {
         loop {
@@ -197,7 +180,6 @@ async fn until_ready(
                 asked = name;
                 let readiness = format!("{}/readiness", bed.gateway(Some(name))?);
                 match beside_open(open, http::get_text(client, &readiness)).await? {
-                    // A ready answer takes back what the same gateway answered before.
                     Ok(_) => last = last.take().filter(|(unready, _)| *unready != name),
                     Err(error) => {
                         last = Some((name, format!("{error:#}")));
@@ -221,7 +203,6 @@ async fn until_ready(
     }
 }
 
-/// Whether a load is the one a step waits for.
 fn holds(want: &LoadRead, load: Load) -> bool {
     want.running.is_none_or(|bound| bound.holds(load.running))
         && want.waiting.is_none_or(|bound| bound.holds(load.waiting))
