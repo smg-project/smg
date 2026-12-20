@@ -612,6 +612,12 @@ impl Since {
         self.stabilize(true)
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejudge_added(&self) -> bool {
+        self.stabilize(false)
+    }
+
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
     /// observer), serialized under `Admitted::kept`. On a sized pool, only owes
     /// a sizing wake when live `in_flight` actually fell below the last observed

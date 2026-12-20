@@ -1311,9 +1311,21 @@ impl Admitted {
         (guard, None, reopened)
     }
 
-    /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.
+    /// Returns whether any revalidation cleared an overload mark and owed a wake.
     pub(crate) fn judge_in_flight_at(&self, worker: (WorkerId, u16)) -> bool {
-        self.judge_in_flight(worker, None)
+        let mut reopened = false;
+        if let Some(members) = self.senders.load().get(&worker) {
+            for since in &**members {
+                if since.load.live_worker.is_some() {
+                    reopened |= if since.unobservable {
+                        since.rejudge_added()
+                    } else {
+                        since.judged()
+                    };
+                }
+            }
+        }
+        reopened
     }
 
     fn judge_in_flight(&self, worker: (WorkerId, u16), but: Option<&Arc<Since>>) -> bool {

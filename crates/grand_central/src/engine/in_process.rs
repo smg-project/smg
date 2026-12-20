@@ -911,9 +911,11 @@ impl InProcess {
                 .admitted()
                 .filter(|admitted| admitted.reads_in_flight())
             {
-                if admitted.judge_in_flight_at((worker, rank)) {
-                    door.word_caught(|| door.wake_owed(&document));
-                }
+                door.word_caught(|| {
+                    if admitted.judge_in_flight_at((worker, rank)) {
+                        door.wake_owed(&document);
+                    }
+                });
             }
         }
         Self::primary_guard_added(door, worker, rank, lease)
