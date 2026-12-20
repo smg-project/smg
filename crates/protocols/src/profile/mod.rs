@@ -44,12 +44,12 @@ enum Registered {
     /// and whether the alias's own name names the vendor whose contract it
     /// resolves to (such an alias is read as its own name, the way a request
     /// naming it always was; an opaque alias, and one vendor's name for
-    /// another vendor's model, are read as the served model). `contract` is
-    /// what the name itself takes, as a served model, from its own aliases.
+    /// another vendor's model, are read as the served model).
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
         own_contract: bool,
+        /// Contract this name carries as a served model from its own aliases.
         contract: Option<ProviderProfile>,
     },
     /// A served model whose own name selects no vendor contract and which
@@ -222,6 +222,11 @@ impl ProviderProfile {
             .get(model)
             .and_then(Registered::served_contract);
         contract.unwrap_or_else(|| Self::from_model_segments(model))
+    }
+
+    /// Select the profile `model` names literally, ignoring configured aliases and contracts.
+    pub fn for_model_name(model: &str) -> Self {
+        Self::from_model_segments(model)
     }
 
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
@@ -1118,6 +1123,18 @@ mod tests {
         );
         assert_eq!(
             ProviderProfile::for_served_model(OPAQUE),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_model_name(SERVED),
+            ProviderProfile::OpenAi
+        );
+        assert_eq!(
+            ProviderProfile::for_model_name(OPAQUE),
+            ProviderProfile::Generic
+        );
+        assert_eq!(
+            ProviderProfile::for_model_name(VENDOR_NAME),
             ProviderProfile::DeepSeek
         );
         assert_eq!(

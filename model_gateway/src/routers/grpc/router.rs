@@ -297,12 +297,10 @@ impl GrpcRouter {
         response
     }
 
-    /// The chat request as the pipeline takes it: validated, its `model`
-    /// field canonical, in the `Arc` the request context holds, with the
-    /// provider profile of that resolution. Done before
-    /// the async hops of [`Self::route_chat_impl`], so that only the handle
-    /// travels through their state machines, not a copy of the 1 KiB request
-    /// per hop.
+    /// The chat request as the pipeline takes it: validated, canonical `model`,
+    /// in its `Arc`, with the resolved provider profile. Done before the async
+    /// hops of [`Self::route_chat_impl`], so only the handle travels through
+    /// their state machines, not a copy of the 1 KiB request per hop.
     fn chat_request_for_pipeline(
         &self,
         mut body: Arc<ChatCompletionRequest>,

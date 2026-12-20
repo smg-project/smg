@@ -1,16 +1,12 @@
-//! The provider profile a route applies, from its one resolution of the name a request carries.
+//! Unit tests for `resolved_model_profile`.
 
 use openai_protocol::profile::ProviderProfile;
 
 use super::resolved_model_profile;
 
-/// An alias and a served name the configuration does not know are read as a configured alias
-/// of the same names is: the profiles come first from the names alone, then from the alias
-/// table, where the route reads what request validation does.
 #[test]
 fn an_alias_reads_as_a_configured_alias_of_the_same_names_does() {
     use ProviderProfile::{DeepSeek, Generic, Kimi, OpenAi};
-    // Names unique to this test: the alias table is process-wide.
     let aliases = [
         ("alias-rule/fast", "deepseek-v4-pro", DeepSeek),
         (
@@ -42,12 +38,9 @@ fn an_alias_reads_as_a_configured_alias_of_the_same_names_does() {
     assert_eq!(resolve(), validated);
 }
 
-/// A name the registry resolves to no alias is read as request validation reads it: a
-/// configured alias of that name is followed at the route as it is at validation.
 #[test]
 fn a_name_that_is_no_alias_reads_as_request_validation_reads_it() {
     use ProviderProfile::{DeepSeek, OpenAi};
-    // Names unique to this test: the alias table is process-wide.
     const SERVED: &str = "gpt-5.4-profile-rule-beside-an-alias";
     ProviderProfile::register_model_aliases([(SERVED, "deepseek-v4-pro")]);
     let names = [
@@ -60,13 +53,9 @@ fn a_name_that_is_no_alias_reads_as_request_validation_reads_it() {
     assert_eq!(routed, names.map(ProviderProfile::for_model));
 }
 
-/// The aliases of a served name that is a configured alias itself. The route reads request
-/// validation's profile of the alias or of the served name, never a third: the alias's for
-/// every configured alias, a chain recorded in either order, and wherever the two are alike.
 #[test]
 fn the_route_reads_validations_profile_of_an_alias_wherever_validation_has_one() {
-    use ProviderProfile::{Generic, Kimi, Minimax};
-    // Names unique to this test: the alias table is process-wide.
+    use ProviderProfile::{Generic, Kimi, Minimax, OpenAi};
     ProviderProfile::register_model_aliases([
         ("route-rule/prod", "route-rule/MiniMax-M3"),
         ("route-rule/fast", "route-rule/prod"),
@@ -74,8 +63,11 @@ fn the_route_reads_validations_profile_of_an_alias_wherever_validation_has_one()
         ("route-rule-two/prod", "route-rule-two/MiniMax-M3"),
         ("route-rule/deepseek-v4-pro", "route-rule/MiniMax-M3"),
         ("route-rule/shadowed", "route-rule/kimi-k3"),
+        ("route-rule/inactive-fast", "route-rule/MiniMax-M3"),
+        ("route-rule/inactive/kimi-k3", "route-rule/MiniMax-M3"),
+        ("route-rule/contract/deepseek-v4-pro", "route-rule/bound"),
+        ("route-rule/bound", "route-rule/MiniMax-M3"),
     ]);
-    // The alias and its served name, validation's reading of each, and the route's.
     let rows = [
         (
             "route-rule/fast",
@@ -91,7 +83,6 @@ fn the_route_reads_validations_profile_of_an_alias_wherever_validation_has_one()
             Minimax,
             Generic,
         ),
-        // From here on, names only a worker's card declares.
         (
             "route-rule/MiniMax-card",
             "route-rule/deepseek-v4-pro",
@@ -119,6 +110,41 @@ fn the_route_reads_validations_profile_of_an_alias_wherever_validation_has_one()
             Generic,
             Kimi,
             Generic,
+        ),
+        (
+            "route-rule/inactive-fast",
+            "route-rule/gpt-4o",
+            Minimax,
+            OpenAi,
+            OpenAi,
+        ),
+        (
+            "route-rule/inactive/kimi-k3",
+            "route-rule/gpt-4o",
+            Minimax,
+            OpenAi,
+            OpenAi,
+        ),
+        (
+            "route-rule/card/kimi-k3",
+            "route-rule/prod",
+            Kimi,
+            Minimax,
+            Kimi,
+        ),
+        (
+            "route-rule/card/kimi-k3",
+            "route-rule/bound",
+            Kimi,
+            Minimax,
+            Minimax,
+        ),
+        (
+            "route-rule/card/kimi-k3",
+            "route-rule/deepseek-v4-pro",
+            Kimi,
+            Minimax,
+            Minimax,
         ),
     ];
     let read = rows.map(|(alias, served, ..)| {
