@@ -787,6 +787,7 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
     struct ReservationHost {
         registry: Arc<WorkerRegistry>,
         retry_id: Mutex<Option<WorkerId>>,
+        seen: Mutex<Vec<Option<WorkerId>>>,
     }
 
     #[async_trait]
@@ -810,6 +811,7 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         }
 
         fn failed_with_id(&self, job: &Work, own_id: Option<&WorkerId>) {
+            self.seen.lock().unwrap().push(own_id.cloned());
             if let Some(id) = own_id {
                 self.registry.release_reservation_if_id(job.key(), id);
             }
@@ -820,6 +822,7 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
     let host = Arc::new(ReservationHost {
         registry: Arc::clone(&registry),
         retry_id: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
     });
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
     let url = Work::Other("first").key();
@@ -828,7 +831,12 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
     let outcome = queue
         .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
         .await;
-    assert!(outcome.is_err());
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "create failed after removal".to_string()
+        ))
+    );
 
     let retry_id = host
         .retry_id
@@ -866,5 +874,10 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         registry.get_id_by_url_or_reservation(url),
         Some(kept_retry),
         "run_kept must also pass the start mark_id to failed_with_id"
+    );
+    assert_eq!(
+        *host.seen.lock().unwrap(),
+        vec![Some(old_id), Some(retry_id)],
+        "both process_job and run_kept must forward the start mark_id to failed_with_id"
     );
 }

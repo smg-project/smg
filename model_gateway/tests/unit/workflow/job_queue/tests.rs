@@ -3460,6 +3460,7 @@ async fn a_tokenizer_job_reports_a_run_that_ends_past_its_bound() {
 async fn a_failed_create_does_not_release_a_retrys_newer_reservation() {
     use std::sync::Mutex;
 
+    use smg_worker::workflow::single_attempt;
     use wfaas::{
         FailureAction, FunctionStep, StepDefinition, StepId, WorkflowContext, WorkflowDefinition,
         WorkflowError,
@@ -3497,6 +3498,7 @@ async fn a_failed_create_does_not_release_a_retrys_newer_reservation() {
             "Fail after removal and retry reserve",
             Arc::new(step),
         )
+        .with_retry(single_attempt())
         .with_failure_action(FailureAction::FailWorkflow),
     );
     engines
@@ -3518,7 +3520,15 @@ async fn a_failed_create_does_not_release_a_retrys_newer_reservation() {
             Duration::from_secs(5),
         )
         .await;
-    assert!(outcome.is_err());
+    match outcome {
+        Err(JobOutcomeError::Failed(message)) => {
+            assert!(
+                message.contains("later step failed"),
+                "unexpected failure message: {message}"
+            );
+        }
+        other => panic!("expected JobOutcomeError::Failed, got {other:?}"),
+    }
 
     let retry_id = retry_slot
         .lock()
