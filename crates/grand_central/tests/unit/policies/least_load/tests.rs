@@ -489,6 +489,28 @@ fn decode_kv_respects_report_age_cutoff_and_wildcard_fleet_aggregate() {
         "with expired peer excluded, 600k peer beats 450k reported plus 2 unaccounted (300k)"
     );
 
+    // Rank-level sampled_at overrides the report envelope in both directions (matching load_report.rs).
+    let mut fresh_rank_expired_env = make_load(4, 0.60, expired_at);
+    fresh_rank_expired_env.loads[0].sampled_at = Some(now);
+    let mut expired_rank_fresh_env = make_load(100, 0.10, now);
+    expired_rank_fresh_env.loads[0].sampled_at = Some(expired_at);
+    let loads_rank_override = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (w_unclean.url().to_owned(), make_load(3, 0.45, now)),
+            (w_clean.url().to_owned(), fresh_rank_expired_env),
+            (w_expired.url().to_owned(), expired_rank_fresh_env),
+        ],
+        |url| with_expired.iter().find(|w| w.url() == url).cloned(),
+    );
+    let live_override = Live::at(aged.engine(), &clock, now, Some(&loads_rank_override), None);
+    let view_override = live_override
+        .decode_kv(aged.engine(), with_expired.len(), "model-a")
+        .unwrap();
+    assert_eq!(
+        view_override.mean_active_tokens, 150_000,
+        "fresh rank on expired envelope stays included while expired rank on fresh envelope is excluded"
+    );
+
     // Wildcard global pool: idle model-a worker first must still read model-b's 150k fleet mean.
     let idle_a = worker_with_model_aliases("http://wa:1", "model-a", &[], WorkerType::Decode);
     let busy_b = worker_with_model_aliases("http://wb:2", "model-b", &[], WorkerType::Decode);

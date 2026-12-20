@@ -4,19 +4,16 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::collections::HashMap;
 use std::{
-    cmp::Ordering,
-    hash::BuildHasher,
     num::NonZeroU32,
     ptr,
     sync::{
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
-        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock, Weak,
     },
     time::Instant,
 };
 
 use parking_lot::Mutex;
-use rustc_hash::FxBuildHasher;
 use tokio::sync::{watch, Notify};
 
 use super::{
@@ -79,12 +76,6 @@ enum SampleState {
     AdmissionOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DecodeMeanKey {
-    sampled_at: Instant,
-    slot: NonZeroU32,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DecodeContribution {
     active_tokens: u32,
@@ -138,8 +129,7 @@ impl DecodeMeanModels {
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 struct DecodeMeanSample {
-    key: DecodeMeanKey,
-    #[cfg(test)]
+    key: u64,
     contrib: DecodeContribution,
     models: DecodeMeanModels,
 }
@@ -179,11 +169,24 @@ impl Reading {
         }
     }
 
-    fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
+    fn decode_sampled_at(&self) -> Instant {
+        self.load
+            .loads
+            .first()
+            .and_then(|rank| rank.sampled_at)
+            .unwrap_or(self.sampled_at)
+    }
+
+    fn measure_decode_with_models(
+        &mut self,
+        worker: &dyn Worker,
+        counts: &mut DecodeCounts,
+        for_each_model: impl FnOnce(&mut dyn FnMut(&str)),
+    ) {
         if worker.worker_type() == &WorkerType::Decode {
             if let Some(tokens) = self.load.decode_active_kv_tokens(&worker.metadata().spec) {
                 self.decode_slot = counts.insert(tokens);
-                if let Some(slot) = self.decode_slot.filter(|_| self.scored()) {
+                if self.decode_slot.is_some() && self.scored() {
                     let reported = u64::try_from(self.load.total_running_reqs().max(0))
                         .unwrap_or(0)
                         + u64::try_from(self.load.total_waiting_reqs().max(0)).unwrap_or(0);
@@ -196,11 +199,8 @@ impl Reading {
                             effective_requests: effective,
                             clean: reported > 0 && local <= reported,
                         };
-                        let key = DecodeMeanKey {
-                            sampled_at: self.sampled_at,
-                            slot,
-                        };
-                        self.decode_mean = Some(counts.add_mean(worker, key, contrib));
+                        let key = instant_key(self.decode_sampled_at());
+                        self.decode_mean = Some(counts.add_mean(key, contrib, for_each_model));
                     }
                 }
             } else {
@@ -209,6 +209,21 @@ impl Reading {
             self.unmeasured_decode = self.decode_slot.is_none();
             counts.unmeasured += usize::from(self.unmeasured_decode);
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
+        self.measure_decode_with_models(worker, counts, |record| {
+            let mut saw_card = false;
+            worker.any_model(&mut |card| {
+                saw_card = true;
+                record(&card.id);
+                false
+            });
+            if !saw_card {
+                record(worker.model_id());
+            }
+        });
     }
 
     fn scored(&self) -> bool {
@@ -288,7 +303,7 @@ impl LoadEntry {
 // A late rank can move the sample time back. Keep publication order across monitor changes.
 fn next_publication() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A worker's latest publication: its sample, or the publication number of an empty answer that
@@ -333,6 +348,7 @@ struct DecodeModelTotals {
     clean_requests: u64,
     all_active_tokens: u128,
     all_requests: u64,
+    workers: u32,
 }
 
 impl DecodeModelTotals {
@@ -346,6 +362,7 @@ impl DecodeModelTotals {
             clean_requests: if c.clean { c.reported_requests } else { 0 },
             all_active_tokens: u128::from(c.active_tokens),
             all_requests: c.effective_requests,
+            workers: 1,
         }
     }
 
@@ -356,6 +373,21 @@ impl DecodeModelTotals {
         }
         self.all_active_tokens += u128::from(c.active_tokens);
         self.all_requests += c.effective_requests;
+        self.workers += 1;
+    }
+
+    fn sub_contrib(&mut self, c: DecodeContribution) {
+        if c.clean {
+            self.clean_active_tokens = self
+                .clean_active_tokens
+                .saturating_sub(u128::from(c.active_tokens));
+            self.clean_requests = self.clean_requests.saturating_sub(c.reported_requests);
+        }
+        self.all_active_tokens = self
+            .all_active_tokens
+            .saturating_sub(u128::from(c.active_tokens));
+        self.all_requests = self.all_requests.saturating_sub(c.effective_requests);
+        self.workers = self.workers.saturating_sub(1);
     }
 
     fn add_assign(&mut self, other: Self) {
@@ -363,6 +395,7 @@ impl DecodeModelTotals {
         self.clean_requests += other.clean_requests;
         self.all_active_tokens += other.all_active_tokens;
         self.all_requests += other.all_requests;
+        self.workers += other.workers;
     }
 
     /// Prefers clean workers (`local_at_sample <= reported`) so pre-enqueue transfers cannot skew
@@ -380,198 +413,227 @@ impl DecodeModelTotals {
     }
 }
 
+const TRIE_BITS: u32 = 4;
+const TRIE_ARITY: usize = 1 << TRIE_BITS;
+const TRIE_TOP_SHIFT: u32 = 64 - TRIE_BITS;
+const EPOCH_MID: u64 = 1u64 << 63;
+
+fn decode_time_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Maps any `Instant` monotonically to a 64-bit nanosecond key centered on process epoch.
 #[inline]
-fn mean_priority(key: DecodeMeanKey) -> u64 {
-    let mut hash = FxBuildHasher.hash_one((key.slot.get(), key.sampled_at));
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    hash ^ (hash >> 33)
+fn instant_key(at: Instant) -> u64 {
+    let epoch = decode_time_epoch();
+    match at.checked_duration_since(epoch) {
+        Some(delta) => {
+            EPOCH_MID.saturating_add(u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX))
+        }
+        None => EPOCH_MID.saturating_sub(
+            u64::try_from(epoch.saturating_duration_since(at).as_nanos()).unwrap_or(u64::MAX),
+        ),
+    }
+}
+
+#[inline]
+fn trie_nibble(key: u64, shift: u32) -> usize {
+    ((key >> shift) as usize) & (TRIE_ARITY - 1)
 }
 
 #[derive(Clone)]
-struct DecodeMeanNode {
-    key: DecodeMeanKey,
-    priority: u64,
+enum DecodeTrieNode {
+    Leaf {
+        key: u64,
+        totals: DecodeModelTotals,
+    },
+    Branch {
+        subtree: DecodeModelTotals,
+        min_key: u64,
+        max_key: u64,
+        children: [Option<Arc<Self>>; TRIE_ARITY],
+    },
+}
+
+impl DecodeTrieNode {
+    #[inline]
+    fn totals(&self) -> DecodeModelTotals {
+        match self {
+            Self::Leaf { totals, .. } => *totals,
+            Self::Branch { subtree, .. } => *subtree,
+        }
+    }
+
+    #[inline]
+    fn min_key(&self) -> u64 {
+        match self {
+            Self::Leaf { key, .. } => *key,
+            Self::Branch { min_key, .. } => *min_key,
+        }
+    }
+
+    #[inline]
+    fn max_key(&self) -> u64 {
+        match self {
+            Self::Leaf { key, .. } => *key,
+            Self::Branch { max_key, .. } => *max_key,
+        }
+    }
+}
+
+fn make_trie_branch(children: [Option<Arc<DecodeTrieNode>>; TRIE_ARITY]) -> DecodeTrieNode {
+    let mut subtree = DecodeModelTotals::default();
+    let mut min_key = u64::MAX;
+    let mut max_key = 0;
+    for child in children.iter().flatten() {
+        subtree.add_assign(child.totals());
+        min_key = min_key.min(child.min_key());
+        max_key = max_key.max(child.max_key());
+    }
+    DecodeTrieNode::Branch {
+        subtree,
+        min_key,
+        max_key,
+        children,
+    }
+}
+
+fn insert_trie_node(
+    slot: &mut Option<Arc<DecodeTrieNode>>,
+    key: u64,
     contrib: DecodeContribution,
-    subtree: DecodeModelTotals,
-    min_sampled_at: Instant,
-    max_sampled_at: Instant,
-    left: Option<Arc<Self>>,
-    right: Option<Arc<Self>>,
-}
-
-impl DecodeMeanNode {
-    fn leaf(key: DecodeMeanKey, priority: u64, contrib: DecodeContribution) -> Self {
-        Self {
-            key,
-            priority,
-            contrib,
-            subtree: DecodeModelTotals::from_contrib(contrib),
-            min_sampled_at: key.sampled_at,
-            max_sampled_at: key.sampled_at,
-            left: None,
-            right: None,
-        }
-    }
-
-    fn recompute(&mut self) {
-        let mut subtree = DecodeModelTotals::from_contrib(self.contrib);
-        let mut min_sampled_at = self.key.sampled_at;
-        let mut max_sampled_at = self.key.sampled_at;
-        if let Some(left) = &self.left {
-            subtree.add_assign(left.subtree);
-            min_sampled_at = left.min_sampled_at;
-        }
-        if let Some(right) = &self.right {
-            subtree.add_assign(right.subtree);
-            max_sampled_at = right.max_sampled_at;
-        }
-        self.subtree = subtree;
-        self.min_sampled_at = min_sampled_at;
-        self.max_sampled_at = max_sampled_at;
-    }
-}
-
-fn rotate_right(root: &mut Arc<DecodeMeanNode>) {
-    let Some(mut left_arc) = Arc::make_mut(root).left.take() else {
-        return;
-    };
-    let left_right = Arc::make_mut(&mut left_arc).right.take();
-    {
-        let old_root = Arc::make_mut(root);
-        old_root.left = left_right;
-        old_root.recompute();
-    }
-    let old_root_arc = std::mem::replace(root, left_arc);
-    let new_root = Arc::make_mut(root);
-    new_root.right = Some(old_root_arc);
-    new_root.recompute();
-}
-
-fn rotate_left(root: &mut Arc<DecodeMeanNode>) {
-    let Some(mut right_arc) = Arc::make_mut(root).right.take() else {
-        return;
-    };
-    let right_left = Arc::make_mut(&mut right_arc).left.take();
-    {
-        let old_root = Arc::make_mut(root);
-        old_root.right = right_left;
-        old_root.recompute();
-    }
-    let old_root_arc = std::mem::replace(root, right_arc);
-    let new_root = Arc::make_mut(root);
-    new_root.left = Some(old_root_arc);
-    new_root.recompute();
-}
-
-fn insert_mean_node(
-    slot: &mut Option<Arc<DecodeMeanNode>>,
-    key: DecodeMeanKey,
-    priority: u64,
-    contrib: DecodeContribution,
+    shift: u32,
 ) {
     let Some(node_arc) = slot else {
-        *slot = Some(Arc::new(DecodeMeanNode::leaf(key, priority, contrib)));
+        *slot = Some(Arc::new(DecodeTrieNode::Leaf {
+            key,
+            totals: DecodeModelTotals::from_contrib(contrib),
+        }));
         return;
     };
-    let node = Arc::make_mut(node_arc);
-    match key.cmp(&node.key) {
-        Ordering::Less => {
-            insert_mean_node(&mut node.left, key, priority, contrib);
-            if node
-                .left
-                .as_ref()
-                .is_some_and(|left| left.priority > node.priority)
-            {
-                rotate_right(node_arc);
-            } else {
-                node.recompute();
-            }
+    match Arc::make_mut(node_arc) {
+        DecodeTrieNode::Leaf {
+            key: existing_key,
+            totals,
+        } if *existing_key == key => {
+            totals.add_contrib(contrib);
         }
-        Ordering::Greater => {
-            insert_mean_node(&mut node.right, key, priority, contrib);
-            if node
-                .right
-                .as_ref()
-                .is_some_and(|right| right.priority > node.priority)
-            {
-                rotate_left(node_arc);
-            } else {
-                node.recompute();
-            }
+        DecodeTrieNode::Leaf {
+            key: existing_key,
+            totals: existing_totals,
+        } => {
+            let old_key = *existing_key;
+            let old_totals = *existing_totals;
+            let mut children: [Option<Arc<DecodeTrieNode>>; TRIE_ARITY] = Default::default();
+            children[trie_nibble(old_key, shift)] = Some(Arc::new(DecodeTrieNode::Leaf {
+                key: old_key,
+                totals: old_totals,
+            }));
+            insert_trie_node(
+                &mut children[trie_nibble(key, shift)],
+                key,
+                contrib,
+                shift.saturating_sub(TRIE_BITS),
+            );
+            *node_arc = Arc::new(make_trie_branch(children));
         }
-        Ordering::Equal => {
-            node.contrib = contrib;
-            node.recompute();
-        }
-    }
-}
-
-fn merge_mean_nodes(
-    left: Option<Arc<DecodeMeanNode>>,
-    right: Option<Arc<DecodeMeanNode>>,
-) -> Option<Arc<DecodeMeanNode>> {
-    match (left, right) {
-        (None, right) => right,
-        (left, None) => left,
-        (Some(mut left), Some(mut right)) => {
-            if left.priority >= right.priority {
-                let node = Arc::make_mut(&mut left);
-                let left_right = node.right.take();
-                node.right = merge_mean_nodes(left_right, Some(right));
-                node.recompute();
-                Some(left)
-            } else {
-                let node = Arc::make_mut(&mut right);
-                let right_left = node.left.take();
-                node.left = merge_mean_nodes(Some(left), right_left);
-                node.recompute();
-                Some(right)
-            }
+        DecodeTrieNode::Branch {
+            subtree,
+            min_key,
+            max_key,
+            children,
+        } => {
+            insert_trie_node(
+                &mut children[trie_nibble(key, shift)],
+                key,
+                contrib,
+                shift.saturating_sub(TRIE_BITS),
+            );
+            subtree.add_contrib(contrib);
+            *min_key = (*min_key).min(key);
+            *max_key = (*max_key).max(key);
         }
     }
 }
 
-fn remove_mean_node(slot: &mut Option<Arc<DecodeMeanNode>>, key: DecodeMeanKey) {
+fn remove_trie_node(
+    slot: &mut Option<Arc<DecodeTrieNode>>,
+    key: u64,
+    contrib: DecodeContribution,
+    shift: u32,
+) {
     let Some(node_arc) = slot else {
         return;
     };
-    match key.cmp(&node_arc.key) {
-        Ordering::Less => {
-            if node_arc.left.is_none() {
-                return;
-            }
-            let node = Arc::make_mut(node_arc);
-            remove_mean_node(&mut node.left, key);
-            node.recompute();
+    match node_arc.as_ref() {
+        DecodeTrieNode::Leaf {
+            key: existing_key, ..
+        } if *existing_key != key => return,
+        DecodeTrieNode::Branch { children, .. } if children[trie_nibble(key, shift)].is_none() => {
+            return;
         }
-        Ordering::Greater => {
-            if node_arc.right.is_none() {
-                return;
+        _ => {}
+    }
+    let collapse = match Arc::make_mut(node_arc) {
+        DecodeTrieNode::Leaf { totals, .. } => {
+            totals.sub_contrib(contrib);
+            if totals.workers == 0 {
+                *slot = None;
             }
-            let node = Arc::make_mut(node_arc);
-            remove_mean_node(&mut node.right, key);
-            node.recompute();
+            None
         }
-        Ordering::Equal => {
-            if let Some(old) = slot.take() {
-                let (left, right) = match Arc::try_unwrap(old) {
-                    Ok(node) => (node.left, node.right),
-                    Err(shared) => (shared.left.clone(), shared.right.clone()),
-                };
-                *slot = merge_mean_nodes(left, right);
+        DecodeTrieNode::Branch {
+            subtree,
+            min_key,
+            max_key,
+            children,
+        } => {
+            remove_trie_node(
+                &mut children[trie_nibble(key, shift)],
+                key,
+                contrib,
+                shift.saturating_sub(TRIE_BITS),
+            );
+            let mut count = 0usize;
+            let mut sole_leaf: Option<Arc<DecodeTrieNode>> = None;
+            let mut next_totals = DecodeModelTotals::default();
+            let mut next_min = u64::MAX;
+            let mut next_max = 0;
+            for child in children.iter().flatten() {
+                count += 1;
+                if count == 1 && matches!(child.as_ref(), DecodeTrieNode::Leaf { .. }) {
+                    sole_leaf = Some(Arc::clone(child));
+                } else {
+                    sole_leaf = None;
+                }
+                next_totals.add_assign(child.totals());
+                next_min = next_min.min(child.min_key());
+                next_max = next_max.max(child.max_key());
+            }
+            if count == 0 {
+                *slot = None;
+                None
+            } else if let Some(leaf) = sole_leaf {
+                Some(leaf)
+            } else {
+                *subtree = next_totals;
+                *min_key = next_min;
+                *max_key = next_max;
+                None
             }
         }
+    };
+    if let Some(leaf) = collapse {
+        *slot = Some(leaf);
     }
 }
 
-/// Persistent time-ordered treap of decode KV contributions: O(1) when all reports are fresh,
-/// O(log N) with zero allocations under a report-age cutoff.
+/// Fixed-depth 16-ary persistent timestamp trie (max depth 16, strict O(1) reads with zero
+/// allocations regardless of fleet size).
 #[derive(Clone, Default)]
 struct DecodeModelBucket {
-    root: Option<Arc<DecodeMeanNode>>,
+    root: Option<Arc<DecodeTrieNode>>,
 }
 
 impl DecodeModelBucket {
@@ -579,12 +641,12 @@ impl DecodeModelBucket {
         self.root.is_none()
     }
 
-    fn insert(&mut self, key: DecodeMeanKey, contrib: DecodeContribution) {
-        insert_mean_node(&mut self.root, key, mean_priority(key), contrib);
+    fn insert(&mut self, key: u64, contrib: DecodeContribution) {
+        insert_trie_node(&mut self.root, key, contrib, TRIE_TOP_SHIFT);
     }
 
-    fn remove(&mut self, key: DecodeMeanKey) {
-        remove_mean_node(&mut self.root, key);
+    fn remove(&mut self, key: u64, contrib: DecodeContribution) {
+        remove_trie_node(&mut self.root, key, contrib, TRIE_TOP_SHIFT);
     }
 
     fn totals_since(&self, min_sampled_at: Option<Instant>) -> DecodeModelTotals {
@@ -592,32 +654,41 @@ impl DecodeModelBucket {
             return DecodeModelTotals::default();
         };
         let Some(cutoff) = min_sampled_at else {
-            return root.subtree;
+            return root.totals();
         };
-        if root.min_sampled_at >= cutoff {
-            return root.subtree;
+        let cutoff_key = instant_key(cutoff);
+        if root.min_key() >= cutoff_key {
+            return root.totals();
         }
-        if root.max_sampled_at < cutoff {
+        if root.max_key() < cutoff_key {
             return DecodeModelTotals::default();
         }
         let mut acc = DecodeModelTotals::default();
         let mut current = Some(root.as_ref());
+        let mut shift = TRIE_TOP_SHIFT;
         while let Some(node) = current {
-            if node.max_sampled_at < cutoff {
+            if node.max_key() < cutoff_key {
                 break;
             }
-            if node.min_sampled_at >= cutoff {
-                acc.add_assign(node.subtree);
+            if node.min_key() >= cutoff_key {
+                acc.add_assign(node.totals());
                 break;
             }
-            if node.key.sampled_at >= cutoff {
-                acc.add_contrib(node.contrib);
-                if let Some(right) = &node.right {
-                    acc.add_assign(right.subtree);
+            match node {
+                DecodeTrieNode::Leaf { key, totals } => {
+                    if *key >= cutoff_key {
+                        acc.add_assign(*totals);
+                    }
+                    break;
                 }
-                current = node.left.as_deref();
-            } else {
-                current = node.right.as_deref();
+                DecodeTrieNode::Branch { children, .. } => {
+                    let idx = trie_nibble(cutoff_key, shift);
+                    for child in children[idx + 1..].iter().flatten() {
+                        acc.add_assign(child.totals());
+                    }
+                    current = children[idx].as_deref();
+                    shift = shift.saturating_sub(TRIE_BITS);
+                }
             }
         }
         acc
@@ -627,7 +698,7 @@ impl DecodeModelBucket {
 fn insert_model_bucket(
     by_model: &mut PersistentMap<DecodeModelBucket>,
     model: &str,
-    key: DecodeMeanKey,
+    key: u64,
     contrib: DecodeContribution,
 ) -> Arc<str> {
     if let Some(bucket) = by_model.get_mut(model) {
@@ -643,10 +714,11 @@ fn insert_model_bucket(
 fn remove_model_bucket(
     by_model: &mut PersistentMap<DecodeModelBucket>,
     model: &str,
-    key: DecodeMeanKey,
+    key: u64,
+    contrib: DecodeContribution,
 ) {
     let empty = if let Some(bucket) = by_model.get_mut(model) {
-        bucket.remove(key);
+        bucket.remove(key, contrib);
         bucket.is_empty()
     } else {
         false
@@ -691,13 +763,12 @@ impl DecodeCounts {
 
     fn add_mean(
         &mut self,
-        worker: &dyn Worker,
-        key: DecodeMeanKey,
+        key: u64,
         contrib: DecodeContribution,
+        for_each_model: impl FnOnce(&mut dyn FnMut(&str)),
     ) -> DecodeMeanSample {
         self.fleet.insert(key, contrib);
         let mut models = DecodeMeanModels::None;
-        let mut saw_card = false;
         let mut record = |model_id: &str| {
             if model_id.is_empty() || model_id == UNKNOWN_MODEL_ID || models.contains(model_id) {
                 return;
@@ -705,26 +776,18 @@ impl DecodeCounts {
             let key_arc = insert_model_bucket(&mut self.by_model, model_id, key, contrib);
             models.push(key_arc);
         };
-        worker.any_model(&mut |card| {
-            saw_card = true;
-            record(&card.id);
-            false
-        });
-        if !saw_card {
-            record(worker.model_id());
-        }
+        for_each_model(&mut record);
         DecodeMeanSample {
             key,
-            #[cfg(test)]
             contrib,
             models,
         }
     }
 
     fn subtract_mean(&mut self, sample: &DecodeMeanSample) {
-        self.fleet.remove(sample.key);
+        self.fleet.remove(sample.key, sample.contrib);
         sample.models.for_each(|model| {
-            remove_model_bucket(&mut self.by_model, model, sample.key);
+            remove_model_bucket(&mut self.by_model, model, sample.key, sample.contrib);
         });
     }
 
@@ -737,19 +800,19 @@ impl DecodeCounts {
 
     #[cfg(test)]
     fn rekey_mean(&mut self, sample: &mut Reading) {
+        let new_key = instant_key(sample.decode_sampled_at());
         let Some(mean) = sample.decode_mean.as_mut() else {
             return;
         };
         let old_key = mean.key;
-        let new_key = DecodeMeanKey {
-            sampled_at: sample.sampled_at,
-            slot: old_key.slot,
-        };
-        self.fleet.remove(old_key);
+        if old_key == new_key {
+            return;
+        }
+        self.fleet.remove(old_key, mean.contrib);
         self.fleet.insert(new_key, mean.contrib);
         mean.models.for_each(|model| {
             if let Some(bucket) = self.by_model.get_mut(model) {
-                bucket.remove(old_key);
+                bucket.remove(old_key, mean.contrib);
                 bucket.insert(new_key, mean.contrib);
             }
         });
@@ -777,7 +840,7 @@ const MAX_CHANGED_KEYS: usize = 1024;
 
 fn next_stream_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Position of a [`LoadSnapshot`] in its publisher's stream, passed to
@@ -1447,7 +1510,13 @@ impl<G: Generation> LoadState<G> {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
                     }
-                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
+                    report.measure_decode_with_models(
+                        worker.as_ref(),
+                        &mut snapshot.counts,
+                        |record| {
+                            self.registry.for_each_indexed_model(&worker, record);
+                        },
+                    );
                     Some(report)
                 }
                 LoadOutcome::Empty => {
@@ -1646,7 +1715,7 @@ impl<G: Generation> LoadState<G> {
 
     #[cfg(test)]
     pub(crate) fn publish_count(&self) -> u64 {
-        self.publishes.load(AtomicOrdering::Relaxed)
+        self.publishes.load(Ordering::Relaxed)
     }
 
     /// Publishers serialize on the watch channel's internal lock; a snapshot no reader holds is
@@ -1674,7 +1743,7 @@ impl<G: Generation> LoadState<G> {
                 }
             };
             if changed {
-                self.publishes.fetch_add(1, AtomicOrdering::Relaxed);
+                self.publishes.fetch_add(1, Ordering::Relaxed);
             }
             changed
         });
@@ -2581,7 +2650,30 @@ mod tests {
             "held older snapshot stays isolated across subsequent publishes and retirements"
         );
 
-        // Runtime set_models override on a wildcard worker indexes under the discovered model.
+        // refresh_models does not reindex membership, so refreshed cards must not leak into other pools.
+        let refreshed = make_decode("grpc://ref:50051", &["only-a"]);
+        for _ in 0..4 {
+            refreshed.increment_load();
+        }
+        assert!(registry.refresh_models(
+            &refreshed,
+            vec![ModelCard::new("only-a"), ModelCard::new("unindexed-b")],
+        ));
+        state.publish(vec![(
+            Arc::clone(&refreshed),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("only-a", None),
+            150_000
+        );
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("unindexed-b", None),
+            0,
+            "refreshed model card not indexed in registry must not receive decode mean"
+        );
+
+        // Runtime set_models override before registration is indexed under the discovered model.
         let discovered: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://disc:50051")
                 .worker_type(WorkerType::Decode)
@@ -2605,10 +2697,10 @@ mod tests {
                 .snapshot()
                 .decode_active_kv_mean("discovered-model", None),
             150_000,
-            "set_models override is indexed in the decode mean bucket"
+            "set_models override before registration is indexed in the decode mean bucket"
         );
 
-        // Multi-node treap totals_since matches brute force across duplicate and distinct times.
+        // Multi-node timestamp trie matches brute force before and after removals and preserves clones.
         let mut bucket = DecodeModelBucket::default();
         let mut entries = Vec::new();
         for i in 1u32..=64 {
@@ -2619,43 +2711,40 @@ mod tests {
                 effective_requests: u64::from((i % 5) + 2),
                 clean: i % 3 != 0,
             };
-            let key = DecodeMeanKey {
-                sampled_at: at,
-                slot: NonZeroU32::new(i).unwrap(),
-            };
-            bucket.insert(key, contrib);
+            bucket.insert(instant_key(at), contrib);
             entries.push((at, contrib));
         }
         let cloned = bucket.clone();
-        for ms in [0u64, 100, 500, 1_200, 1_300] {
-            let cutoff = now - Duration::from_millis(ms);
-            for delta in [Duration::ZERO, Duration::from_nanos(1)] {
-                let probe = cutoff + delta;
-                let mut expected = DecodeModelTotals::default();
-                for &(at, contrib) in &entries {
-                    if at >= probe {
-                        expected.add_contrib(contrib);
+        let check_probes = |subject: &DecodeModelBucket,
+                            active: &[(Instant, DecodeContribution)]| {
+            for ms in [0u64, 100, 500, 1_200, 1_300] {
+                let cutoff = now - Duration::from_millis(ms);
+                for delta in [Duration::ZERO, Duration::from_nanos(1)] {
+                    let probe = cutoff + delta;
+                    let mut expected = DecodeModelTotals::default();
+                    for &(at, contrib) in active {
+                        if at >= probe {
+                            expected.add_contrib(contrib);
+                        }
                     }
+                    assert_eq!(subject.totals_since(Some(probe)), expected);
                 }
-                assert_eq!(bucket.totals_since(Some(probe)), expected);
             }
+        };
+        check_probes(&bucket, &entries);
+        for &(at, contrib) in entries.iter().step_by(2) {
+            bucket.remove(instant_key(at), contrib);
         }
-        for i in (1u32..=64).step_by(2) {
-            bucket.remove(DecodeMeanKey {
-                sampled_at: entries[(i - 1) as usize].0,
-                slot: NonZeroU32::new(i).unwrap(),
-            });
+        let kept: Vec<_> = entries.iter().skip(1).step_by(2).copied().collect();
+        check_probes(&bucket, &kept);
+        let mut expected_all = DecodeModelTotals::default();
+        for &(_, contrib) in &entries {
+            expected_all.add_contrib(contrib);
         }
         assert_eq!(
-            cloned.totals_since(None).mean_active_tokens(),
-            {
-                let mut expected = DecodeModelTotals::default();
-                for &(_, contrib) in &entries {
-                    expected.add_contrib(contrib);
-                }
-                expected.mean_active_tokens()
-            },
-            "cloned treap stays untouched after removals in the newer copy"
+            cloned.totals_since(None),
+            expected_all,
+            "cloned trie stays untouched after removals in the newer copy"
         );
     }
 

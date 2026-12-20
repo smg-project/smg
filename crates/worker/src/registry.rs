@@ -1212,6 +1212,19 @@ impl<G: Generation> WorkerRegistry<G> {
         .unwrap_or_default()
     }
 
+    pub(crate) fn for_each_indexed_model(
+        &self,
+        worker: &Arc<dyn Worker>,
+        mut f: impl FnMut(&str),
+    ) -> bool {
+        self.with_indexed_models(worker, |models| {
+            for model_id in models {
+                f(model_id);
+            }
+        })
+        .is_some()
+    }
+
     fn indexed_model_ids(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[String]>> {
         self.with_indexed_models(worker, |models| {
             (!models.is_empty()).then(|| models.iter().cloned().collect())

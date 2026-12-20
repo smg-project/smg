@@ -513,7 +513,7 @@ impl LeastLoadPolicy {
     #[cfg(test)]
     fn score_inputs(&self, workers: &[Arc<dyn Worker>], candidates: &[Candidate]) -> ScoreInputs {
         let snapshot = self.snapshot();
-        self.score_inputs_with_snapshot(workers, candidates, snapshot.as_deref())
+        self.score_inputs_with_snapshot(workers, candidates, snapshot.as_deref(), None)
     }
 
     fn score_inputs_with_snapshot(
@@ -521,6 +521,7 @@ impl LeastLoadPolicy {
         workers: &[Arc<dyn Worker>],
         candidates: &[Candidate],
         snapshot: Option<&LoadSnapshot>,
+        model_id: Option<&str>,
     ) -> ScoreInputs {
         let (mut tp_sum, mut tp_count) = (0.0, 0u32);
         let mut reporting = 0;
@@ -534,12 +535,16 @@ impl LeastLoadPolicy {
             use_kv &= report.decode_kv_tokens.is_some();
             let worker = &workers[candidate.idx];
             if worker.worker_type() == &WorkerType::Decode && report.decode_kv_tokens.is_some() {
-                let model = worker.model_id();
-                decode_model = match decode_model {
-                    None => Some(model),
-                    Some(prev) if prev == model => Some(prev),
-                    Some(_) => Some(UNKNOWN_MODEL_ID),
-                };
+                if let Some(requested) = model_id {
+                    decode_model = Some(requested);
+                } else {
+                    let model = worker.model_id();
+                    decode_model = match decode_model {
+                        None => Some(model),
+                        Some(prev) if prev == model => Some(prev),
+                        Some(_) => Some(UNKNOWN_MODEL_ID),
+                    };
+                }
             }
             if let Some(rate) = report.live_rate {
                 tp_sum += rate;
@@ -814,7 +819,7 @@ impl LeastLoadPolicy {
 
         let (first, rest) = resolved.split_first()?;
 
-        let inputs = self.score_inputs_with_snapshot(workers, resolved, snapshot);
+        let inputs = self.score_inputs_with_snapshot(workers, resolved, snapshot, info.model_id);
         let resident = match objective {
             Objective::ExpectedWait => None,
             Objective::ResidentWork { request_tokens } => {
@@ -1894,6 +1899,60 @@ mod tests {
         assert_eq!(score_at(0.035), 45_000.0 / 2000.0);
         assert_eq!(score_at(0.040), 45_000.0 / 2000.0);
         assert_eq!(score_at(0.060), 61_024.0 / 2000.0);
+
+        // Named request with mixed primary model IDs (B-only + A+B) must stay isolated from model C.
+        let make_models_decode = |url: &str, models: &[&str]| -> Arc<dyn Worker> {
+            use smg_worker::{model_card::ModelCard, test_support::no_health_check};
+
+            use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+            let w = BasicWorkerBuilder::new(url)
+                .models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                )
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build();
+            w.set_status(smg_worker::worker::WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        let b_only = make_models_decode("http://mb0:1", &["model-b"]);
+        let ab = make_models_decode("http://mab:2", &["model-a", "model-b"]);
+        let c_only = make_models_decode("http://mc0:3", &["model-c"]);
+        for _ in 0..4 {
+            b_only.increment_load();
+            c_only.increment_load();
+        }
+        for _ in 0..5 {
+            ab.increment_load();
+        }
+        let all_models = [Arc::clone(&b_only), Arc::clone(&ab), Arc::clone(&c_only)];
+        feed.publish_with_workers(
+            &all_models,
+            &HashMap::from([
+                (
+                    b_only.url().to_owned(),
+                    decode_load(4, 0.60, 1_000_000, true),
+                ),
+                (ab.url().to_owned(), decode_load(0, 0.0, 1_000_000, true)),
+                (
+                    c_only.url().to_owned(),
+                    decode_load(4, 0.04, 1_000_000, true),
+                ),
+            ]),
+        );
+        let b_pool = [Arc::clone(&b_only), Arc::clone(&ab)];
+        let b_info = SelectWorkerInfo {
+            model_id: Some("model-b"),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.select_worker(&b_pool, &b_info),
+            Some(0),
+            "model-b request reads model-b's 150k mean (not fleet 80k) so 600k beats 5*150k"
+        );
     }
 
     #[test]

@@ -383,6 +383,7 @@ pub struct SelectWorkerInfo<'a> {
     pub role: WorkerRole,
     pub overload_lifted: bool,
     pub named: Option<NamedList<'a>>,
+    pub model_id: Option<&'a str>,
 }
 
 /// The list never changes while it lives (a membership change makes a new one), so its address
