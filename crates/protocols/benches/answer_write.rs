@@ -2,7 +2,8 @@
 //! stream-chunk response shapes across `openai-protocol` families.
 //! Each fixture is deserialized once outside `b.iter` and serialized into one
 //! pre-warmed `Vec<u8>`, as the gateway's `json_response` writes unary answers.
-//! Stream rows time whole chunks, which its gRPC streams write field by field.
+//! Stream rows time whole chunks except `write/responses-output-item`, which
+//! times only the protocol item without the gateway's event wrapper.
 //! Build/run: `cargo bench -p openai-protocol --bench answer_write [--no-run]`.
 
 #![expect(
