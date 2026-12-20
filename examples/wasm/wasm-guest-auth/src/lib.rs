@@ -1,10 +1,5 @@
-//! WASM Guest Auth Example for Shepherd Model Gateway
-//!
-//! This example demonstrates API key authentication middleware
-//! for Shepherd Model Gateway using the WebAssembly Component Model.
-//!
-//! Features:
-//! - API Key authentication
+//! WASM Guest Auth Example for Shepherd Model Gateway. This example demonstrates API key
+//! authentication middleware for Shepherd Model Gateway using the WebAssembly Component Model.
 
 wit_bindgen::generate!({
     path: "../../../crates/wasm/src/interface",
@@ -17,13 +12,10 @@ use exports::smg::gateway::{
 };
 use smg::gateway::middleware_types::{Action, Request, Response};
 
-/// Expected API Key (in production, this should be passed as configuration)
 const EXPECTED_API_KEY: &str = "secret-api-key-12345";
 
-/// Main middleware implementation
 struct Middleware;
 
-// Helper function to find header value
 fn find_header_value(
     headers: &[smg::gateway::middleware_types::Header],
     name: &str,
@@ -34,11 +26,8 @@ fn find_header_value(
         .map(|h| h.value.clone())
 }
 
-// Implement on-request interface
 impl OnRequestGuest for Middleware {
     fn on_request(req: Request) -> Action {
-        // API Key Authentication
-        // Check for API key in Authorization header for /api routes
         if req.path.starts_with("/api") || req.path.starts_with("/v1") {
             let api_key = find_header_value(&req.headers, "authorization")
                 .and_then(|h| {
@@ -48,23 +37,19 @@ impl OnRequestGuest for Middleware {
                 })
                 .or_else(|| find_header_value(&req.headers, "x-api-key"));
 
-            // Reject if API key is missing or invalid
             if api_key.as_deref() != Some(EXPECTED_API_KEY) {
                 return Action::Reject(401);
             }
         }
 
-        // Authentication passed, continue processing
         Action::Continue
     }
 }
 
-// Implement on-response interface (empty - not used for auth)
 impl OnResponseGuest for Middleware {
     fn on_response(_resp: Response) -> Action {
         Action::Continue
     }
 }
 
-// Export the component
 export!(Middleware);

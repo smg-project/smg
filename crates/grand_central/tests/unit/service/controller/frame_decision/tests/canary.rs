@@ -1,8 +1,3 @@
-//! A `single` binding's canary decides at a controller as in a host's own process. For `pd-pair`
-//! and `epd`, the lease file keeps the first decision's canary flag, also when a late dispatch
-//! files the pair again. A decode call runs the canary decode profile of the binding its frame
-//! matches, or that binding's own if the flag is clear or the binding has no canary.
-
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::*;
@@ -24,12 +19,9 @@ use crate::{
     Draw,
 };
 
-/// The place of the binding's own profile among the document's, which
-/// orders its profiles by name.
 const LIVE: u16 = 0;
 const NEXT: u16 = 1;
 
-/// The canary header is the view's second header.
 fn document(own: &str, second: &str, by: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -55,7 +47,6 @@ fn drawn(opened: u64, percent: u8) -> bool {
     Draw::for_stage(opened, "canary").next_u64() % 100 < u64::from(percent)
 }
 
-/// A key's fingerprint fixes its side across seeds. An unkeyed request uses its seed.
 #[test]
 fn a_canary_takes_one_side_of_a_seed_and_of_a_key_at_a_controller_as_in_a_hosts_own_engine() {
     let document = document("random", "random", r#""percent": 50"#);
@@ -107,8 +98,6 @@ fn a_canary_takes_one_side_of_a_seed_and_of_a_key_at_a_controller_as_in_a_hosts_
     );
 }
 
-/// Like `match.header`, the canary reads the header at its view index, by its first value if sent
-/// twice. Nothing is drawn: the side is the same at every seed.
 #[test]
 fn a_canary_by_a_header_reads_a_frames_header_at_the_views_place() {
     let by = r#""header": { "name": "x-canary", "values": ["on"] }"#;
@@ -137,7 +126,6 @@ fn a_canary_by_a_header_reads_a_frames_header_at_the_views_place() {
         assert_eq!(carrying(seed, &[]), Some(LIVE), "seed {seed}");
         assert_eq!(carrying(seed, &[(1, "off")]), Some(LIVE), "seed {seed}");
         assert_eq!(carrying(seed, &[(0, "on")]), Some(LIVE), "seed {seed}");
-        // Sent twice: the first value is the header's.
         let twice = [(1, "on"), (1, "off")];
         assert_eq!(carrying(seed, &twice), Some(NEXT), "seed {seed}");
         let twice = [(1, "off"), (1, "on")];
@@ -145,7 +133,6 @@ fn a_canary_by_a_header_reads_a_frames_header_at_the_views_place() {
     }
 }
 
-/// Like `match.tenant`, the canary accepts the name or its fingerprint, independent of seed.
 #[test]
 fn a_canary_by_tenants_reads_the_tenant_a_frame_states() {
     let document = document("random", "random", r#""tenants": ["acme"]"#);
@@ -177,7 +164,6 @@ fn a_canary_by_tenants_reads_the_tenant_a_frame_states() {
     }
 }
 
-/// The controller accepts any listed tenant and priority band a frame states: no caller checks.
 #[test]
 fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() {
     let served = Controller::served_catalog(StageRegistry::builtin());
@@ -201,7 +187,6 @@ fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() 
     }
 }
 
-/// A frame's one position list serves its binding or named profile, leaving none for the canary.
 #[test]
 fn a_canary_with_a_ring_of_its_own_is_refused_at_a_controller() {
     let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
@@ -237,8 +222,6 @@ fn a_canary_with_a_ring_of_its_own_is_refused_at_a_controller() {
     assert_eq!(refused, ("bindings[0].canary.profile".to_owned(), lacks));
 }
 
-/// The canary's pick is leased, and its stage hears the issue under the store's
-/// hold of the file's turn.
 #[test]
 fn a_canarys_pick_is_leased_and_its_stage_hears_the_issue() {
     let kept = Arc::new(Mutex::new(Vec::new()));
@@ -273,8 +256,6 @@ fn a_canarys_pick_is_leased_and_its_stage_hears_the_issue() {
     assert_eq!(heard[0].id, lease.id, "of the lease on file");
 }
 
-/// Where its decider lent its slot, a binding with a stage that may refuse by lease reports in
-/// either profile decides after applying what waits at the other files, whichever profile decides.
 #[test]
 fn a_binding_whose_canary_may_refuse_by_reports_applies_what_waits_at_the_other_files() {
     let mut catalog = StageRegistry::builtin();
@@ -353,8 +334,6 @@ fn a_canary_beside_a_request_match_decides_the_frames_of_its_own_binding() {
     }
 }
 
-/// A request-matched model's lease-report refusal capability is the union over the bindings a
-/// request can take and their canaries, so a request the binding behind takes applies first too.
 #[test]
 fn a_matched_models_canary_that_may_refuse_by_reports_gives_the_model_its_word() {
     let mut catalog = StageRegistry::builtin();
@@ -384,11 +363,8 @@ fn a_matched_models_canary_that_may_refuse_by_reports_gives_the_model_its_word()
     }
 }
 
-/// What a scope was shown at each decision that opened it: the workers
-/// whose own rows carried the stalled bit.
 type Seen = Arc<Mutex<Vec<Vec<WorkerId>>>>;
 
-/// Models a plugin that sees candidate rows without filtering them.
 #[derive(Debug)]
 struct Shown(Seen);
 
@@ -417,7 +393,6 @@ impl Filter for Shown {
     }
 }
 
-/// A stage that opens over rows needs the gateway veto written into those rows to avoid a decline.
 #[test]
 fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
     let seen = Seen::default();
@@ -428,7 +403,6 @@ fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
     catalog
         .picker("by-reports", || Box::new(ByReports))
         .expect("a free name");
-    // Each profile needs the healthy filter for vetoes. Only the canary opens the row scope.
     let both = |mut document: PolicySpec| {
         for profile in document.profiles.values_mut() {
             profile.filter.push("healthy".into());
@@ -438,8 +412,6 @@ fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
         next.filter.push("shown".into());
         document
     };
-    // A share of fifty, then a size match: both capabilities are the binding's or the model's, so
-    // they hold even for a frame the canary leaves.
     let shared = document("random", "by-reports", r#""percent": 50"#);
     let documents = [(both(shared), false), (both(matched("by-reports")), true)];
     for (document, by_size) in documents {
@@ -475,8 +447,6 @@ fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
     }
 }
 
-/// The controller's catalog says a decode follows its pair's first decision, as the lease file
-/// keeps the canary flag, so it takes a pair's canary over whatever catalog it is handed.
 #[test]
 fn a_controller_takes_a_canary_under_a_pairs_plan_over_whatever_catalog_it_is_handed() {
     let served = Controller::served_catalog(StageRegistry::builtin());
@@ -510,7 +480,6 @@ fn a_controller_takes_a_canary_under_a_pairs_plan_over_whatever_catalog_it_is_ha
     assert!(pair.validate_in(&served, &[]).is_ok());
     let served_over = Controller::served_catalog(says);
     assert!(pair.validate_in(&served_over, &[]).is_ok());
-    // The encode request uses the same capability through its pair.
     let mut epd = serde_json::to_value(&pair).expect("the document serializes");
     epd["bindings"][0]["plan"] = "epd".into();
     epd["bindings"][0]["profile"]["encode"] = "live".into();
@@ -526,7 +495,6 @@ fn a_controller_takes_a_canary_under_a_pairs_plan_over_whatever_catalog_it_is_ha
 
 #[test]
 fn a_pairs_canary_decides_both_calls_of_a_pair_at_a_controller() {
-    // The places of the four profiles, which a document orders by name.
     const DECODES: u16 = 0;
     const NEXT_DECODES: u16 = 1;
     const NEXT_PREFILLS: u16 = 2;
@@ -573,7 +541,6 @@ fn a_pairs_canary_decides_both_calls_of_a_pair_at_a_controller() {
             (PREFILLS, DECODES)
         };
         assert_eq!(first.trace().made_under(), Some(prefills), "pair {n}");
-        // Expire some pairs before dispatch to exercise recovery of the original canary flag.
         if n % 4 == 0 {
             now += DISPATCH_TTL + Duration::from_secs(1);
             assert!(!store.expire(now).is_empty(), "pair {n} waited out");
@@ -676,7 +643,6 @@ fn a_pairs_decode_call_runs_the_canary_decode_profile_of_the_binding_its_frame_f
 
 #[test]
 fn an_encode_requests_canary_decides_both_calls_of_its_pair_at_a_controller() {
-    // The pair's four profiles among the document's five, ordered by name: `encoders` is second.
     const DECODES: u16 = 0;
     const NEXT_DECODES: u16 = 2;
     const NEXT_PREFILLS: u16 = 3;
@@ -746,7 +712,6 @@ fn an_encode_requests_canary_decides_both_calls_of_its_pair_at_a_controller() {
         assert!(MemoryStore::dispatched(
             &store, GATEWAY, prefill.id, sent, now
         ));
-        // Vary the decode seed to catch a fresh draw. Decode frames carry no encode items.
         let mut call = frame_of(ENCODED, n.wrapping_add(100), 1, WireModes::NONE, None);
         call.encode = None;
         call.decode_of = Some(prefill.id.0);
@@ -765,7 +730,6 @@ fn an_encode_requests_canary_decides_both_calls_of_its_pair_at_a_controller() {
     );
 }
 
-/// The stored flag wins even if the decode frame would put the tenant on the other side.
 #[test]
 fn an_encode_requests_canary_by_tenants_decides_both_calls_of_its_pair_at_a_controller() {
     const DECODES: u16 = 0;
@@ -953,7 +917,6 @@ fn an_encode_requests_decode_call_runs_the_canary_decode_profile_of_the_binding_
             assert!(MemoryStore::dispatched(
                 &store, GATEWAY, prefill.id, sent, now
             ));
-            // Decode frames vary the prompt size without carrying encode items.
             let mut call = sized(frame_of(ENCODED, n, 1, WireModes::NONE, None), again);
             call.encode = None;
             call.decode_of = Some(prefill.id.0);

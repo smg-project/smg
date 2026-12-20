@@ -1,6 +1,3 @@
-//! Worker discovery as a running host uses it, and the one conversion
-//! that produces it from configuration.
-
 #[cfg(any(feature = "file", feature = "kubernetes"))]
 use std::time::Duration;
 use std::{error::Error, sync::Arc};
@@ -25,12 +22,6 @@ use super::{
 };
 
 /// The selected worker-discovery provider, resolved for the running host.
-///
-/// `Option<RuntimeDiscoveryConfig>` is on versus off; a variant has no `enabled` flag.
-/// A provider is a variant only in a build that holds its feature. The Kubernetes and
-/// Consul settings are boxed: each is several times the size of the file or Slurm settings.
-/// The enum is `non_exhaustive` (a build holds the providers of every host in it), so a
-/// host matches it with an arm for the rest.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum RuntimeDiscoveryConfig {
@@ -45,17 +36,8 @@ pub enum RuntimeDiscoveryConfig {
 }
 
 impl RuntimeDiscoveryConfig {
-    /// Resolve configuration into its runtime form.
-    ///
-    /// Every input surface of a host (a command line, a language binding) converts through
-    /// here, so a setting cannot reach the runtime through one surface and be dropped by
-    /// another. Values arrive as the surface built them, defaults included: a command
-    /// line's port 80 and `KubernetesDiscoveryConfig`'s port 8000 are each kept.
-    ///
-    /// Settings for a provider this build does not hold are refused, naming the provider
-    /// and the feature that builds it. For a built provider, settings are checked before
-    /// runtime inputs are resolved; with roles absent, settings that apply to any roles
-    /// are still checked.
+    /// Settings for a provider this build does not hold are refused; for a built provider, settings
+    /// are checked before runtime inputs are resolved.
     pub fn from_config(
         discovery: &DiscoveryConfig,
         roles: Option<Roles>,
@@ -78,7 +60,6 @@ impl RuntimeDiscoveryConfig {
     }
 }
 
-/// The refusal of settings for a provider this build does not hold.
 #[cfg(not(all(
     feature = "consul",
     feature = "file",
@@ -200,7 +181,6 @@ pub async fn start_service_discovery(
     config: RuntimeDiscoveryConfig,
     host: Arc<dyn DiscoveryHost>,
 ) -> Result<task::JoinHandle<()>, Box<dyn Error + Send + Sync>> {
-    // A build with no provider has no variant to start, and nothing takes the host.
     #[cfg(not(any(
         feature = "consul",
         feature = "file",

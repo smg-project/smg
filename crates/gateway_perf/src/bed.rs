@@ -14,10 +14,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    http,
-    paths::{DEFAULT_GW_ARGS, DEFAULT_PATHS},
-};
+use crate::http;
 
 /// Whether a loopback port can be bound right now.
 pub fn port_free(port: u16) -> bool {
@@ -54,25 +51,6 @@ impl Fleet {
         match self {
             Self::Grpc | Self::PrefillDecode => "grpc",
             Self::Http => "http",
-        }
-    }
-
-    /// Whether the fleet's mock engines answer a path in the shape it measures: the
-    /// HTTP wire answers `/generate` in the chat shape, so the generate paths read a
-    /// gRPC fleet only.
-    pub fn serves(self, path: &str) -> bool {
-        match self {
-            Self::Grpc | Self::PrefillDecode => true,
-            Self::Http => !path.starts_with("generate"),
-        }
-    }
-
-    /// The paths a cell run drives when none are named: the same five on
-    /// every fleet, the HTTP fleet included since the mock's HTTP wire serves
-    /// the Messages route.
-    pub fn default_paths(self) -> &'static str {
-        match self {
-            Self::Grpc | Self::PrefillDecode | Self::Http => DEFAULT_PATHS,
         }
     }
 }
@@ -156,6 +134,8 @@ pub fn pick_ports(base: u16, workers: u16, prefill: u16, first: u16, last: u16) 
     }
     bail!("no free port block of {span} ports in {first}-{last}; pass --port-base")
 }
+
+pub const DEFAULT_GW_ARGS: &str = "--tool-call-parser json";
 
 /// What `bed.sh` needs to know, from the flags.
 #[derive(Clone, Debug)]
@@ -293,7 +273,7 @@ pub struct BedInfo {
 
 /// One bed under `run_dir`.
 pub struct Bed {
-    pub cfg: BedConfig,
+    cfg: BedConfig,
     pub gateway_bin: PathBuf,
     pub run_dir: PathBuf,
     pub jemalloc_stats: bool,
@@ -409,8 +389,6 @@ impl Bed {
         let info = match info {
             Ok(info) => info,
             Err(err) => {
-                // The script said up, but the bed cannot be read: a start that is not usable
-                // is a failed start, and it is taken down like one.
                 self.down();
                 return Err(err);
             }
@@ -449,6 +427,21 @@ impl Bed {
     /// The gateway's log so far (empty when there is none yet).
     pub fn gateway_log(&self) -> String {
         fs::read_to_string(self.run_dir.join("bed").join("gateway.log")).unwrap_or_default()
+    }
+
+    pub fn script_counts(&self) -> ScriptCounts {
+        match self.admin_url() {
+            Ok(admin) => script_counts_at(
+                admin,
+                self.cfg.workers,
+                self.cfg.ports().mock_base,
+                self.cfg.fleet.wire(),
+            ),
+            Err(_) => ScriptCounts {
+                unreadable: u64::from(self.cfg.workers) + 1,
+                ..ScriptCounts::default()
+            },
+        }
     }
 }
 
@@ -505,21 +498,6 @@ pub struct ScriptCounts {
     pub misses: u64,
     pub unreadable: u64,
     pub queued_left: Option<u64>,
-}
-
-pub fn script_counts(bed: &Bed) -> ScriptCounts {
-    match bed.admin_url() {
-        Ok(admin) => script_counts_at(
-            admin,
-            bed.cfg.workers,
-            bed.cfg.ports().mock_base,
-            bed.cfg.fleet.wire(),
-        ),
-        Err(_) => ScriptCounts {
-            unreadable: u64::from(bed.cfg.workers) + 1,
-            ..ScriptCounts::default()
-        },
-    }
 }
 
 /// The counts over the `workers` engines from `mock_base` on the `wire` (the script

@@ -1,13 +1,5 @@
-//! A pick never waits to write the record. Only its thread sees a pending write.
-//! A worker leaving makes all pending writes for that record stale, even for other workers.
-//! The thread keeps the newest eight writes across records. Eviction and thread exit count
-//! unwritten entries as left out unless a leave stopped them.
-//! The gateway's `select_worker_with_tokens` defers no tree writes. When it stores a prompt,
-//! it does so during worker selection.
-
 use super::*;
 
-/// With a hash index, the thread can retry pending writes at its next record write or repeat.
 #[test]
 fn a_pick_that_meets_a_held_record_keeps_its_prefix_for_its_thread() {
     let (affinity, _, _) = hosted(false);
@@ -33,7 +25,6 @@ fn a_pick_that_meets_a_held_record_keeps_its_prefix_for_its_thread() {
     assert!(elsewhere().is_empty());
     bed.decide(&request(&asked, 7, NOW), Some(2));
     assert_eq!(elsewhere(), [(2, 0, 4)]);
-    // After the last-use tick, even a full match can need a write to refresh it.
     {
         let _reader = record.predictor.read();
         bed.decide(&request(&asked, 7, NOW + 2 * SECOND), Some(2));
@@ -57,7 +48,6 @@ fn a_pick_that_meets_a_held_record_keeps_its_prefix_for_its_thread() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// For the same record and worker, a pending extension replaces its prefix as the newest write.
 #[test]
 fn a_thread_keeps_eight_writes_and_a_conversations_turns_are_one() {
     let (affinity, _, _) = hosted(false);
@@ -98,11 +88,9 @@ fn a_thread_keeps_eight_writes_and_a_conversations_turns_are_one() {
         assert_eq!(eight, (0, vec![(2, 0, 4)], vec![(2, 0, 6)]));
         assert_eq!(nine, (1, vec![], vec![(2, 0, 6)], vec![(2, 0, 4)]));
     });
-    // One eviction plus eight writes still pending at thread exit.
     assert_eq!(bed.affinity.left_out(), 9);
 }
 
-/// A continuation for the same worker replaces a stale prefix whatever the leave count.
 #[test]
 fn a_stale_kept_write_leaves_for_the_write_that_continues_it() {
     let (affinity, _, _) = hosted(false);
@@ -116,7 +104,8 @@ fn a_stale_kept_write_leaves_for_the_write_that_continues_it() {
         let keeper = scope.spawn(|| {
             other.affinity.while_held(|| {
                 bed.affinity.while_held(|| {
-                    // An extra slot for the stale prefix would evict the other record's write.
+                    // Eight writes fill `Waiting::MOST`: a stale prefix kept in a slot of its own
+                    // would push out `other`'s write.
                     other.decide(&request(&prompt(8_000, 4), 7, NOW), Some(2));
                     bed.decide(&request(&leading, 7, NOW), Some(1));
                     for more in 2..8 {
@@ -140,7 +129,6 @@ fn a_stale_kept_write_leaves_for_the_write_that_continues_it() {
     });
 }
 
-/// Even with its record locked, a stale write must let the next free record's write through.
 #[test]
 fn a_stale_kept_write_met_held_leaves_and_the_write_behind_it_is_written() {
     for leading in [false, true] {
@@ -186,8 +174,6 @@ fn a_stale_kept_write_met_held_leaves_and_the_write_behind_it_is_written() {
     }
 }
 
-/// With no accounting time here, named rows bypass the record under the tree index.
-/// A pair side or a single decision given the whole column can reach it and retry writes.
 #[test]
 fn a_named_decision_writes_no_kept_write_on() {
     let (affinity, _, _) = hosted(false);
@@ -219,8 +205,6 @@ fn a_named_decision_writes_no_kept_write_on() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// Beyond the eight retained rows, the pick's column entry still identifies a full match.
-/// A same-tick repeat records nothing. Two seconds later a refresh adds no blocks.
 #[test]
 fn a_pick_of_a_holder_past_the_kept_rows_leaves_nothing_out() {
     let (affinity, _, _) = hosted(false);

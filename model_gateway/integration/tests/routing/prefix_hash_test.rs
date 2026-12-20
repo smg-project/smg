@@ -1,10 +1,3 @@
-//! Prefix-hash policy integration tests for the regular HTTP router.
-//!
-//! Only pre-tokenized `/generate` requests carry token IDs. Chat and
-//! completions requests reach the policy with routing text alone, so these
-//! tests drive the router the way a client does and assert that text-only
-//! traffic is both served and hashed onto a stable worker.
-
 use std::{collections::HashSet, sync::Arc};
 
 use axum::{
@@ -26,7 +19,6 @@ mod prefix_hash_tests {
 
     const WORKER_COUNT: u16 = 3;
 
-    /// Start `WORKER_COUNT` recorded workers behind a prefix-hash router.
     async fn setup(
         router_port: u16,
         worker_port: u16,
@@ -123,7 +115,6 @@ mod prefix_hash_tests {
         );
         assert_eq!(served.iter().sum::<usize>(), 12);
 
-        // Every prompt reached a worker, and no prompt was split across them.
         let prompts: HashSet<String> = recorders
             .iter()
             .flat_map(|r| r.bodies())

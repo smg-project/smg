@@ -1,6 +1,3 @@
-//! Cases of a pair mode: the pair of presets it means, two sides that
-//! name two values of one place, and the single request behind its pairs.
-
 use super::*;
 
 #[test]
@@ -37,13 +34,11 @@ fn two_sides_that_name_two_values_of_one_place_are_refused() {
             setting, "cache_index, cache_ttl_secs, max_tree_size, eviction_interval_secs",
             "the index settings stand once under a model, so two sweep intervals have no document: {value}"
         );
-    // Each side's value is spelled as in the configuration.
     assert_eq!(
         value,
         r#"["tree",180,67108864,120] and ["tree",180,67108864,60]"#
     );
 
-    // Two block sizes: the view holds only one.
     let sized = |blocks: usize| {
         let mut side = cache_aware(0.3, 64, 1.5, 120, 67_108_864);
         if let PolicySettings::CacheAware { block_size, .. } = &mut side {
@@ -65,12 +60,8 @@ fn two_sides_that_name_two_values_of_one_place_are_refused() {
     );
 }
 
-/// The pair mode binds the pair over its two phases and every other request behind it under the
-/// main policy's profile, for one router or many; the pair's own document has no single side.
 #[test]
 fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
-    // A token count takes one prefill worker and the gateway's own routing places it by the
-    // main policy.
     let settings = round_robin_pairs_under(at_flag_defaults("least_load"));
     let document = settings
         .policy_document()
@@ -91,13 +82,11 @@ fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
             },
         ]),
     );
-    // Many routers plan an encode side ahead of the same two families.
     assert_eq!(
         many_routers(settings.clone()).policy_document(),
         Ok(with_encode_side(document.clone()))
     );
 
-    // (no binding takes a single request, its place is the main policy's profile)
     let single_request = |document: &PolicySpec| {
         let applied = validated(document).expect("the controller takes the document");
         let place = applied.engine().place_for("", Phase::Single);
@@ -112,12 +101,8 @@ fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
     assert_eq!(single_request(&document), (false, true));
 }
 
-/// In the pair mode, a main policy that states a setting no document says leaves the single
-/// binding out, for one router or many: pairs are planned alone, no binding takes a single request.
 #[test]
 fn a_pair_mode_plans_pairs_alone_where_its_main_policy_has_no_document() {
-    // Under the override the pair's hash ring has a document; a `cache_aware` main policy that
-    // names a selection policy has none.
     let mut unsaid = at_flag_defaults("cache_aware");
     if let PolicySettings::CacheAware {
         selection_policy, ..
@@ -142,8 +127,6 @@ fn a_pair_mode_plans_pairs_alone_where_its_main_policy_has_no_document() {
         Place::Unbound
     );
 
-    // Under a main policy the override has a rule for (the prefix ring is one), the same pair
-    // binds its single request, and the rule belongs to the single binding.
     for main in ["random", "prefix_hash"] {
         keyed.policy = at_flag_defaults(main);
         let both = keyed
@@ -159,12 +142,8 @@ fn a_pair_mode_plans_pairs_alone_where_its_main_policy_has_no_document() {
     }
 }
 
-/// The view holds one block size and a prefix ring names none. A size named by the main policy or
-/// the pair, not the ring's own, moves its key (96 under depth 256) or leaves no block (512).
 #[test]
 fn a_pair_mode_plans_pairs_alone_where_a_block_size_would_move_a_rings_key() {
-    // One router then plans the pair alone; many routers serve each family as a fleet of its
-    // own and keep both bindings. At the ring's own size the single request is bound.
     let ring = || at_flag_defaults("prefix_hash");
     let both_ways = |blocks: usize| {
         [
@@ -202,8 +181,6 @@ fn a_pair_mode_plans_pairs_alone_where_a_block_size_would_move_a_rings_key() {
         assert_eq!(both.bindings.len(), 2);
         assert_eq!(validated(&both).err(), None);
     }
-    // A ring beside a side that names the size counts in it, and the single request is bound
-    // under a main policy that names none.
     let mixed = RoutingSettings {
         mode: pair_mode(Some(ring()), Some(cache_aware_over(96))),
         ..config(PolicySettings::RoundRobin)
@@ -215,8 +192,6 @@ fn a_pair_mode_plans_pairs_alone_where_a_block_size_would_move_a_rings_key() {
     assert_eq!(validated(&both).err(), None);
 }
 
-/// Over gRPC or ZMQ one router counts tokens with no worker: its document is the pair's own and
-/// reads nothing for the main policy. Over HTTP, or with many routers, a single request is bound.
 #[test]
 fn a_pair_mode_of_one_router_binds_a_single_request_over_http_alone() {
     let over = |connection_mode| RoutingSettings {

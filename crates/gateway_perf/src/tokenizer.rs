@@ -1,20 +1,3 @@
-//! A small, self-contained tokenizer directory for the gateway perf bed.
-//!
-//! The bed needs a tokenizer with a chat template so the gateway renders and encodes
-//! every request the way it does in production; fetching one from a model hub makes a
-//! CI job depend on the network and on a third party's rate limits. This writes one
-//! from nothing, in the shape the gateway's own encoder takes (the shape of the common
-//! byte-level BPE tokenizers: a BPE model over the 256 byte symbols, the ByteLevel
-//! pre-tokenizer with its word-splitting pattern, an NFC normalizer, a ByteLevel decoder),
-//! with merges that make every word of the load client's deterministic prompts, tool
-//! schemas and scripted answers one token, in both spellings (after a space and bare)
-//! and in title case. Anything else encodes to its bytes: no unknown token, every text
-//! decodes back to itself. Role markers are added special tokens.
-//!
-//! The numbers measured on it are relative (base against head on the same tokenizer). Pass a
-//! real tokenizer directory instead (`--tokenizer <dir or hub id>`) when absolute per-request
-//! costs with a production template are the question.
-
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -24,8 +7,7 @@ use std::{
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 
-/// The load client's prompt vocabulary (crates/mock_worker/src/bin/stress_load.rs,
-/// `VOCAB_TEXT`), kept in one place here: the bed's prompts encode without an unknown.
+/// Must match `VOCAB_TEXT` in crates/mock_worker/src/bin/stress_load.rs.
 pub const PROMPT_WORDS: &str = "the of and to in is that for it as with on be by this are from or an at which have not were but \
 one all their there when who will more if out so what up its about into than them can only other \
 new some could time these two may then do first any my now such like our over man me even most \
@@ -48,8 +30,6 @@ death week body word field experience really class already money free informatio
 cost market growth design test data model result process report rate level change read write \
 file code error check build run";
 
-/// Words around the prompts in the load client's request bodies: roles, tool schemas and
-/// results, the JSON-schema answer format, the scripted answers, the template's own words.
 pub const STRUCTURE_WORDS: &str = "
 system user assistant tool tools Tools developer content role function type object string integer
 array items properties required additionalProperties minimum maximum enum format description
@@ -62,10 +42,7 @@ model m1 text image_url input_text output_text
 ";
 
 pub const SPECIAL: [&str; 3] = ["<|start|>", "<|end|>", "<|pad|>"];
-/// The byte-level symbol of a space (the GPT-2 byte alphabet).
 pub const SPACE: &str = "Ġ";
-/// The word-splitting pattern of the common byte-level tokenizers: contractions, a letter
-/// run with one leading non-letter, single digits, punctuation runs, newlines, then spaces.
 pub const SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub const CHAT_TEMPLATE: &str = concat!(
@@ -94,9 +71,6 @@ pub const CHAT_TEMPLATE: &str = concat!(
     r"{%- if add_generation_prompt %}{{ '<|start|>assistant\n' }}{%- endif %}",
 );
 
-/// The 256 byte symbols of byte-level BPE (GPT-2's `bytes_to_unicode`): printable
-/// ASCII and Latin-1 letters stand for themselves, the other bytes get code points
-/// from 256 up, in byte order.
 pub fn byte_alphabet() -> Vec<String> {
     let keep = |b: u32| {
         (b'!'.into()..=b'~'.into()).contains(&b)
@@ -123,7 +97,6 @@ fn to_symbols(word: &str, alphabet: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Python's `str.capitalize()`: the first character upper, the rest lower.
 fn capitalize(word: &str) -> String {
     let mut chars = word.chars();
     match chars.next() {
@@ -135,8 +108,6 @@ fn capitalize(word: &str) -> String {
     }
 }
 
-/// Every word that gets a merge chain: the prompt vocabulary, the structure words,
-/// the extras, each also in title case; sorted so the output is deterministic.
 pub fn words_of(extra_words: &[String]) -> Vec<String> {
     let mut words: BTreeSet<String> = PROMPT_WORDS
         .split_whitespace()
@@ -149,14 +120,9 @@ pub fn words_of(extra_words: &[String]) -> Vec<String> {
     words.into_iter().collect()
 }
 
-/// The vocabulary and the ordered merges: for every word, after a space (the common
-/// spelling inside a text) and bare (the first word of a text), the chain that joins its
-/// byte symbols left to right. A BPE applies the lowest-ranked pair present, so chain order
-/// decides what wins where words overlap: every spaced chain before every bare one (a spaced
-/// chain only ever meets its own prefixes), and longer words before shorter ones within each
-/// group, so a word's own chain outranks those of the shorter words inside it. Every spaced
-/// spelling is then one token; a bare word that contains a prefix of a longer listed word
-/// may take two, at the start of a text only.
+/// A BPE applies the lowest-ranked pair present, so every spaced chain goes before every bare one,
+/// and longer words before shorter ones, so a word's own chain outranks those of the shorter words
+/// inside it.
 pub fn merges_for(words: &[String], alphabet: &[String]) -> (Vec<String>, Vec<(String, String)>) {
     let mut by_length: Vec<&String> = words.iter().collect();
     by_length.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -188,7 +154,6 @@ pub fn merges_for(words: &[String], alphabet: &[String]) -> (Vec<String>, Vec<(S
     (vocab, merges)
 }
 
-/// `tokenizer.json`.
 pub fn tokenizer_json(vocab: &[String], merges: &[(String, String)]) -> Value {
     let ids: Map<String, Value> = vocab
         .iter()
@@ -241,7 +206,6 @@ pub fn tokenizer_json(vocab: &[String], merges: &[(String, String)]) -> Value {
     })
 }
 
-/// `tokenizer_config.json`.
 pub fn tokenizer_config() -> Value {
     json!({
         "tokenizer_class": "PreTrainedTokenizerFast",
@@ -259,7 +223,6 @@ pub fn tokenizer_config() -> Value {
     })
 }
 
-/// Writes the directory; returns the vocabulary (the specials last).
 pub fn write(out: &Path, extra_words: &[String]) -> Result<Vec<String>> {
     fs::create_dir_all(out)?;
     let alphabet = byte_alphabet();

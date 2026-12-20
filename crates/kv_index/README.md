@@ -33,8 +33,11 @@ worker that holds it) and, per run, a coverage bitset with one bit per worker sl
 partial holders, `(worker, cutoff)` entries for workers that hold a prefix of the run. A worker is
 in the bitset or in the table, never both. A tail eviction lowers a cutoff or turns a full holder
 into a partial one; a prefix join adds a partial entry; a decode that extends a prefix to the end
-of the run promotes the worker back to the bitset. None of those split the run, so a popular
-prompt prefix stays one run however many workers hold different lengths of it.
+of the run promotes the worker back to the bitset. None of those splits the run by itself. Past
+16 partial holders a run is split at their median cutoff (where the arena and the run slab have
+room for the split), and the holders at or past the cut hold the prefix whole. So the table a
+lookup reads stays small, and a prompt head a whole fleet shares becomes a run of its own, whose
+holders are coverage bits.
 
 **Children at any offset.** A chain that diverges from a run becomes a child keyed by the offset
 and the next block hash in the run's child table (an open-addressing table in the arena, so the
@@ -42,9 +45,10 @@ root with tens of thousands of children inserts in constant time). The run itsel
 the divergence. This is what keeps the index's shape stable under the engines' churn: a request's
 decode blocks are private content stored under the prompt's last block, they diverge from the
 prompt chain at the prompt's end, and they die when the engine evicts them; as children they come
-and go without leaving a boundary in the prompt chain. Splits remain for the two cases that need
+and go without leaving a boundary in the prompt chain. Splits remain for the three cases that need
 one: a hole (a worker evicted a block in the middle of a chain it otherwise keeps, so the coverage
-genuinely changes at that position) and a store whose parent sits inside a run (a stale parent).
+genuinely changes at that position), a store whose parent sits inside a run (a stale parent), and
+a run past 16 partial holders (above).
 
 **Holes are exact.** Because coverage is uniform within a run, a worker that evicts a middle block
 stops covering the piece that holds it and nothing else; a lookup stops there for that worker and

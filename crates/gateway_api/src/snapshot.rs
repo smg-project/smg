@@ -1,6 +1,3 @@
-//! The shared, swappable snapshot of the compiled state, and the
-//! leadership predicate that gates status writes.
-
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -11,8 +8,8 @@ use tokio::sync::watch;
 
 use crate::compiler::CompiledGatewayState;
 
-/// The reading side of the compiled state: a lock-free load for the
-/// request path, and a version counter to wait on for changes.
+/// The reading side of the compiled state: a lock-free load for the request path, and a version
+/// counter to wait on for changes.
 #[derive(Clone, Debug)]
 pub struct GatewaySnapshotHandle {
     current: Arc<ArcSwap<CompiledGatewayState>>,
@@ -49,7 +46,7 @@ pub struct GatewaySnapshotPublisher {
 }
 
 impl GatewaySnapshotPublisher {
-    /// Swap in a new state and wake the subscribers. Returns its version.
+    /// Swap in a new state, wake the subscribers and return the new version.
     pub fn publish(&self, state: impl Into<Arc<CompiledGatewayState>>) -> u64 {
         self.current.store(state.into());
         let mut version = 0;
@@ -77,8 +74,7 @@ pub fn snapshot_channel() -> (GatewaySnapshotPublisher, GatewaySnapshotHandle) {
     )
 }
 
-/// Whether this replica holds leadership and may write status. Every
-/// replica compiles and serves; only the leader writes.
+/// Whether this replica holds leadership and may write status; every replica compiles and serves.
 pub trait Leadership: Send + Sync {
     /// Whether this replica is the leader now.
     fn is_leader(&self) -> bool;

@@ -14,7 +14,7 @@ use tonic::Status;
 use super::{
     leader_picks, local_pick, promotion_after, same_fleet,
     unit::{lease_at, receipt, received},
-    Decisions, Recovery, Replication, PACE,
+    Decisions, KillAttempt, KillSkip, Recovery, Replication, PACE,
 };
 use crate::{load::gateway_index, net::loopback, replicas::ROOM};
 
@@ -66,7 +66,7 @@ async fn a_worker_must_be_serving_a_request_across_the_signal() {
             .expect("a pre-exit request");
         let signal = killed..=entered + Duration::from_millis(sent);
         assert_eq!(
-            usage.busy_through(signal),
+            usage.busy_through(signal).is_ok(),
             busy,
             "signal from +{age} to +{sent} ms"
         );
@@ -243,14 +243,21 @@ async fn a_slow_clock_sample_needs_a_fresh_renewal_before_dating_placements() {
                 Duration::ZERO,
                 deadline,
                 || Ok(lease_at(1, renewal)),
-                ready(Ok(())),
+                (ready(Ok(())), ready(())),
                 wall,
                 kill,
             )
             .await
             .expect("the signal fits the renewal window");
         assert_eq!(sent, allowed, "renewal {renewal}, paused {pause_us} µs");
-        assert_eq!(sample.is_some(), allowed);
+        match (allowed, pause_us) {
+            (true, _) => assert!(matches!(sample, KillAttempt::Killed(_))),
+            (false, 0) => assert!(matches!(sample, KillAttempt::Unchanged)),
+            (false, _) => assert!(matches!(
+                sample,
+                KillAttempt::Skipped(KillSkip::SampledLate)
+            )),
+        }
     }
 }
 
@@ -393,7 +400,6 @@ async fn a_conflict_cannot_date_recovery_or_hide_behind_an_old_write() {
     let killed = time::Instant::now().into_std();
     let promoted = killed + PACE;
     let next = promoted + PACE;
-    // A gateway can dispatch locally after the controller picked an unusable target.
     for local in [false, true] {
         let fleet = received(url, [(7, promoted), (0, next), (1, next)]);
         let gateway =
@@ -587,7 +593,6 @@ async fn a_local_send_needs_the_gateways_pick_for_that_request_and_worker() {
     let url = "http://127.0.0.1:9010";
     let missing = json!({"code": "DECISION_NOT_KEPT"});
     let sent = time::Instant::now().into_std();
-    // Request 9 can use the last counted send before the earlier pick for 7 arrives.
     let signal = sent + Duration::from_secs(1);
     let killed = UNIX_EPOCH + Duration::from_secs(1);
     let promoted = signal + Duration::from_secs(3);

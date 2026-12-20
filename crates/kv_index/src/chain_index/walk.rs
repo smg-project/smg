@@ -1,11 +1,8 @@
-//! The lookup: a walk from the root along the request's content hashes, scoring every worker
-//! by how many leading blocks it holds, read without locks under the runs' versions.
-
 use super::*;
 
 impl ChainIndex {
-    /// Score every worker by how many leading blocks of the request it holds. With `early_exit`,
-    /// report the workers holding the first block, each scored 1.
+    /// Scores every worker by how many leading blocks of the request it holds; with `early_exit`,
+    /// scores 1 for each worker holding the first block.
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
         let mut out = OverlapScores::default();
         self.score_into(
@@ -19,9 +16,6 @@ impl ChainIndex {
         out
     }
 
-    /// The lookup behind [`find_matches`](Self::find_matches), for callers that keep their own
-    /// hash type and result shape: `hash_of` reads a block's content hash, `report` receives
-    /// every `(worker, score)` with a non-empty prefix (once each). Nothing is allocated.
     /// Returns the number of runs walked, a measure of how fragmented the matched path is.
     pub fn score_into<T>(
         &self,
@@ -39,16 +33,8 @@ impl ChainIndex {
         }
     }
 
-    /// The lookup for a caller that keeps a few of a request's holders, the deepest. Of the
-    /// workers `within` names (a bit an id, as a coverage word holds them; a word past its end
-    /// names none) that hold a leading part of the request, at most `cap` go to `kept`, which
-    /// is emptied first, each with its score and in no order: every worker of a score that
-    /// fits whole, from the deepest score down, and of the score the cap cuts as many as fit,
-    /// each of its workers as likely as another by `below` (asked for a value under its
-    /// argument, which is at least two; an answer at or past it reads as the last). A score
-    /// the cap cuts is never listed: a head the whole fleet holds costs its coverage words and
-    /// one draw a worker kept. Allocates only while `kept` grows to `cap`. Returns the runs
-    /// walked, as [`score_into`](Self::score_into) does.
+    /// Of the score the cap cuts, as many workers as fit are drawn by `below`, asked for a value
+    /// under its argument (at least two); an answer at or past it reads as the last.
     pub fn deepest_into<T>(
         &self,
         content_hashes: &[T],
@@ -83,10 +69,6 @@ impl ChainIndex {
         walked
     }
 
-    /// The run under the root that starts with the content hash `first`, with its generation:
-    /// whether any worker holds a chain starting there, read under the root's version. This is
-    /// the lookup's first step, and what lets a sharded lookup pass over a shard that cannot
-    /// hold the request at all.
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
         let (root_id, key) = self.root_for_key(first);
         let root = self.slab.run(root_id);
@@ -99,7 +81,6 @@ impl ChainIndex {
         }
     }
 
-    /// The lookup from the run under the root that [`head_entry`](Self::head_entry) found.
     pub(crate) fn score_from<T>(
         &self,
         entry: (u32, u32),
@@ -117,8 +98,6 @@ impl ChainIndex {
         )
     }
 
-    /// The walk behind every lookup: the holders go to `holders`, a coverage word at a time where
-    /// a stretch of the path ends for its workers together.
     fn walk_from<T, H: Holders>(
         &self,
         entry: (u32, u32),
@@ -156,13 +135,9 @@ impl ChainIndex {
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
                 }
-                // The partial-holder table is another line of the arena: read it only when it
-                // can change the answer, that is at the first run (every entry is a holder there)
-                // or when a worker still alive does not hold this whole run. A worker moving from
-                // a prefix to the whole run gains its bit before it loses its entry, so the
-                // coverage word is read again after the table and both reads count: a bit seen
-                // either time makes the worker whole, and an entry gone by the table read means
-                // its bit was set before the second read.
+                // A worker moving from a prefix to the whole run gains its bit before it loses its
+                // entry, so the coverage word is read again after the partial table and a bit seen
+                // either time counts.
                 let mut partials = 0usize;
                 if window.partials != NONE
                     && (position == 0
@@ -184,8 +159,6 @@ impl ChainIndex {
                     }
                 }
                 let next = if position + matched < content_hashes.len() {
-                    // A child may continue the run from this offset, at its end or at a divergence
-                    // inside it.
                     self.arena.table_find(
                         window.children,
                         self.child_key(matched, hash_of(&content_hashes[position + matched])),
@@ -209,11 +182,8 @@ impl ChainIndex {
                     emit(&alive[..words], 1, holders);
                     return walked;
                 }
-                // Prefix holders, in one pass: at the first run every entry is a holder, later
-                // only those still alive. One that holds the whole matched stretch of a run the
-                // request leaves inside goes on (a child hanging off the divergence may continue
-                // it); the rest end here with what they hold. A whole holder is never in the
-                // table, and a worker gaining its bit while its entry lingers counts as whole.
+                // A split cuts a run before it makes the holders that reach the cut whole, so the
+                // stretch may be the whole run.
                 let mut through = [0u64; MAX_WORDS];
                 for &entry in &partial[..partials] {
                     let worker = entry as u32;
@@ -222,10 +192,10 @@ impl ChainIndex {
                         continue;
                     }
                     let cutoff = (entry >> 32) as usize;
-                    if matched < len && cutoff >= matched {
+                    if cutoff >= matched {
                         through[index] |= bit;
                     } else {
-                        holders.one(worker, (position + cutoff.min(matched)) as u32);
+                        holders.one(worker, (position + cutoff) as u32);
                         // Reported here: not among the holders dropped below.
                         alive[index] &= !bit;
                     }
@@ -263,18 +233,12 @@ impl ChainIndex {
     }
 }
 
-/// What a walk hands its holders to: a coverage word at a time where a stretch of the path ends
-/// for its workers together, one worker where a prefix holder ends inside a run. Every word of
-/// one score comes before the next score or the next single worker.
+/// Every word of one score comes before the next score or the next single worker.
 trait Holders {
-    /// The workers of coverage word `index` whose bits are set in `word` hold `score` leading
-    /// blocks; `word` is never zero.
     fn word(&mut self, index: usize, word: u64, score: u32);
-    /// `worker` holds `score` leading blocks.
     fn one(&mut self, worker: u32, score: u32);
 }
 
-/// Every holder to a caller's `report`, one call a worker.
 struct Each<F>(F);
 
 impl<F: FnMut(u32, u32)> Holders for Each<F> {
@@ -304,15 +268,10 @@ fn emit(alive: &[u64], score: u32, holders: &mut impl Holders) {
     }
 }
 
-/// The workers of one score as their coverage words; `count` of zero is no group.
-/// `mask` marks which entries of `words`/`ones` are non-zero (one bit per word,
-/// `MAX_WORDS == 16`), so active slots are visited and cleared without scanning
-/// or copying the full 152-byte arrays.
 struct Group {
     score: u32,
     count: u32,
     mask: u16,
-    /// The workers of each word, counted as the word came.
     ones: [u8; MAX_WORDS],
     words: [u64; MAX_WORDS],
 }
@@ -348,14 +307,10 @@ impl Group {
     }
 }
 
-/// Branchless prefix tree over `Group::ones` (`MAX_WORDS == 16`) for multi-word random draws.
-/// Avoids unpredictable linear scans across up to 16 coverage words on every draw.
+/// Built for `MAX_WORDS == 16`, as `Group::mask` is.
 struct WordTree {
-    /// Left-half sum of `0..8`.
     half: u16,
-    /// Left-quarter sums: `0..4`, `8..12`.
     quarter: [u16; 2],
-    /// Left-pair sums: `0..2`, `4..6`, `8..10`, `12..14`.
     pair: [u16; 4],
 }
 
@@ -374,8 +329,6 @@ impl WordTree {
         }
     }
 
-    /// Locate the word holding the `nth` set bit (branchlessly), decrement its ancestor sums,
-    /// and return `(word_index, offset_within_word)`.
     #[inline]
     fn pick(&mut self, ones: &[u8; MAX_WORDS], mut nth: u32) -> (usize, u32) {
         let h = u32::from(self.half);
@@ -407,14 +360,12 @@ impl WordTree {
     }
 }
 
-/// The place of the `nth` set bit of `word`, counted from the lowest; `nth` is under the word's
-/// count of them. Branchless SWAR prefix sums + 6-step arithmetic binary descent.
+/// `nth` must be under the word's count of set bits.
 #[inline]
 pub(super) fn select(word: u64, mut nth: u32) -> u32 {
     let pairs = word - ((word >> 1) & 0x5555_5555_5555_5555);
     let fours = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
     let bytes = (fours + (fours >> 4)) & 0x0f0f_0f0f_0f0f_0f0f;
-    // Byte `i` of the product holds the bits set in bytes `0..=i`.
     let running = bytes.wrapping_mul(0x0101_0101_0101_0101);
 
     let s32 = ((running >> 24) & 0xff) as u32;
@@ -440,41 +391,24 @@ pub(super) fn select(word: u64, mut nth: u32) -> u32 {
     pos + u32::from(nth >= (((word >> pos) & 1) as u32))
 }
 
-/// The deepest holders of one lookup under a cap ([`ChainIndex::deepest_into`]).
-///
-/// One invariant: **a score the cap cuts is never listed.** A stretch of the path that ends for
-/// many workers at once arrives as its coverage words; where the cap cuts it the words are kept
-/// as they came, and the workers that fit are taken by position when the walk is over. A worker
-/// is handled by itself only where its score fits whole or it ends alone inside a run.
 struct Deepest<'a, B> {
-    /// The workers the caller reads, a bit an id; a word past the end names none.
     within: &'a [u64],
     cap: usize,
-    /// The caller's draw: a value under its argument, which is at least two.
     below: B,
-    /// The workers kept one by one, each with its score: every one deeper than `cut`.
     kept: &'a mut Vec<(u32, u32)>,
-    /// Backing storage for the `cut` and `coming` groups; promoted by index swap instead of
-    /// copying the 152-byte arrays.
     groups: [Group; 2],
-    /// Index in `groups` of the score the cap cuts, while fewer than `cap` deeper workers are kept.
     cut: u8,
-    /// Index in `groups` of the score currently arriving as coverage words.
     coming: u8,
-    /// Once `kept` is full: how many workers of its least score the walk handed. The kept ones
-    /// of that score are a uniform draw of them.
     seen: u32,
 }
 
 impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
-    /// The least score among the kept workers and how many hold it.
     fn floor(&self) -> (u32, u32) {
         let least = self.kept.iter().map(|kept| kept.1).min().unwrap_or(0);
         let holders = self.kept.iter().filter(|kept| kept.1 == least).count();
         (least, holders as u32)
     }
 
-    /// A value under `under` by the caller's draw; one of one reads no value of it.
     fn draw(&mut self, under: u32) -> u32 {
         if under < 2 {
             return 0;
@@ -482,12 +416,10 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
         (self.below)(under).min(under - 1)
     }
 
-    /// One worker by itself.
     fn push(&mut self, worker: u32, score: u32) {
         if self.kept.len() < self.cap {
             self.kept.push((worker, score));
             if self.kept.len() == self.cap {
-                // Full of workers deeper than the score the cap cut: that score is past it.
                 self.groups[self.cut as usize].clear();
                 self.seen = self.floor().1;
             }
@@ -498,8 +430,6 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
             return;
         }
         let gives = if score == least {
-            // One more of the least score: it takes a kept one's place with the chance the
-            // kept ones are of all the walk handed.
             self.seen += 1;
             let at = self.draw(self.seen);
             if at >= holders {
@@ -518,14 +448,10 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
             *place = (worker, score);
         }
         if score > least && holders == 1 {
-            // The least score left with its last worker: the next one up is the least, and
-            // every worker of it the walk handed is kept.
             self.seen = self.floor().1;
         }
     }
 
-    /// The score that was coming is whole. Where the cap cuts it, it is kept as its words and
-    /// what is shallower is dropped; where it fits, its workers are kept one by one.
     fn settle(&mut self) {
         let coming = self.coming as usize;
         let coming_count = self.groups[coming].count;
@@ -567,7 +493,6 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
         }
     }
 
-    /// The walk is over: the workers that fit of the score the cap cut, by position.
     fn finish(mut self) {
         self.settle();
         let cut_idx = self.cut as usize;

@@ -1,5 +1,3 @@
-//! What a dispatch of a lease on file moves of its listing, as the file lends the dispatch.
-
 use std::time::Instant;
 
 use super::*;
@@ -12,8 +10,6 @@ use crate::{
     tracking::lease::{Dispatch, LeaseId, DISPATCH_TTL},
 };
 
-/// A single's lease of 4,096 tokens on file, whose pick states that its first target holds
-/// three quarters of the prompt.
 fn single_stating() -> Sides {
     let mut targets = Targets::new();
     targets.push(Target {
@@ -50,8 +46,6 @@ fn single_stating() -> Sides {
     }
 }
 
-/// A single's send is read as a single's, at what its worker holds, under whatever side its
-/// frame names: the counts take it so.
 #[test]
 fn a_singles_send_is_read_as_a_singles_under_any_side() {
     let found = single_stating();

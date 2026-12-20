@@ -1,28 +1,23 @@
-//! Per-stage runners for filters and scorers: iota-aware default `Filter::retain`,
-//! intact-pool soft-filter passes, slice-written folded filters, and batched `combine`.
-
 use std::ops::Deref;
 
 use super::{
-    bandless, AscendingMask, Buffers, Candidate, Constraints, Filter, Planned, RequestFacts,
-    TieBand, WeightedScorer,
+    bandless, needs_index, AscendingMask, Buffers, Candidate, Constraints, Filter, Planned,
+    RequestFacts, TieBand, WeightedScorer, WorkerId,
 };
 use crate::stages::filters::RowTests;
 
-/// Scorer columns batched per accumulation pass in [`combine_stages`].
 pub(super) const STAGE_BATCH: usize = 4;
 const _: () = assert!(STAGE_BATCH == 4, "combine_rest splits exactly four columns");
 
-/// Pool size ceiling for multi-column scorer batching; larger pools accumulate one column at a time.
+/// Pool size ceiling for multi-column scorer batching; larger pools accumulate one column at a
+/// time.
 pub(super) const STAGE_BATCH_MAX_ROWS: usize = 2048;
 
 /// Cap per `fill(0.0)` call so glibc stays on vector `memset` instead of byte-wise `rep stosb`.
 const ZERO_CHUNK: usize = 512;
 
-/// Smallest pool where SIMD iota verification beats the scalar bounds-checked scan.
 const IOTA_MIN_ROWS: usize = 16;
 
-/// Default [`Filter::retain`] body: scans `candidates` directly when `kept` is `0..candidates.len()`.
 #[inline(always)]
 pub(super) fn retain_rows(
     kept: &mut Vec<u32>,
@@ -97,7 +92,6 @@ fn retain_kept_from(
     kept.truncate(write);
 }
 
-/// Runs one soft filter without copying `kept` into `before_soft` while all rows remain intact.
 #[inline(always)]
 pub(super) fn retain_soft_stage<H>(
     buf: &mut Buffers,
@@ -107,11 +101,14 @@ pub(super) fn retain_soft_stage<H>(
     cx: &Constraints<'_>,
     intact: &mut bool,
 ) where
-    H: Deref,
-    H::Target: Filter,
+    H: Deref<Target = dyn Filter>,
 {
     if *intact {
-        buf.retain_by(&**soft, facts, candidates, cx);
+        if needs_index(facts.tried, cx.excluded) {
+            buf.retain_soft_indexed(soft, facts, candidates, cx);
+        } else {
+            buf.retain_by(&**soft, facts, candidates, cx);
+        }
         if buf.is_empty() {
             buf.keep_rows(0..candidates.len() as u32);
         } else {
@@ -122,16 +119,16 @@ pub(super) fn retain_soft_stage<H>(
     }
 }
 
-/// Folded whole-pool filter pass writing directly into a pre-sized slice.
 #[inline(always)]
-pub(super) fn keep_folded_rows(
+pub(super) fn keep_folded_rows<const INDEXED: bool>(
     tests: RowTests,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
+    not_excluded: impl Fn(WorkerId) -> bool,
 ) -> bool {
-    if tests == RowTests::none() {
+    if !INDEXED && tests == RowTests::none() {
         kept.clear();
         kept.extend(0..candidates.len() as u32);
         return !kept.is_empty();
@@ -153,13 +150,13 @@ pub(super) fn keep_folded_rows(
     if masked {
         let mut stalled = AscendingMask::new(cx.stalled);
         for (i, c) in (0u32..).zip(candidates) {
-            if !stalled.contains(i) && tests.keeps(facts, c, cx) {
+            if !stalled.contains(i) && tests.keeps(facts, c, cx) && not_excluded(c.id) {
                 keep_row(i);
             }
         }
     } else {
         for (i, c) in (0u32..).zip(candidates) {
-            if tests.keeps(facts, c, cx) {
+            if tests.keeps(facts, c, cx) && not_excluded(c.id) {
                 keep_row(i);
             }
         }

@@ -2,8 +2,6 @@ use axum::http::StatusCode;
 
 use super::*;
 
-/// Minimal stub implementing RouterTrait so we can test the default
-/// `is_pd_mode` logic without spinning up a real router.
 #[derive(Debug)]
 struct StubRouter {
     type_name: &'static str,
@@ -19,7 +17,6 @@ impl RouterTrait for StubRouter {
     }
 }
 
-/// The status of an answer and the code and message of its JSON error object.
 pub(crate) async fn error_shape(answer: Response) -> (StatusCode, String, String) {
     let status = answer.status();
     let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
@@ -39,8 +36,6 @@ fn body<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> T {
     serde_json::from_value(json).expect("a request body")
 }
 
-/// Every default answer of the trait is the JSON error object, a 501
-/// under the endpoint's own code, like the refusals the routers write.
 #[tokio::test]
 async fn every_default_answer_is_the_json_error_object_under_its_code() {
     use serde_json::json;
@@ -228,7 +223,6 @@ async fn every_default_answer_is_the_json_error_object_under_its_code() {
 
 #[test]
 fn test_is_pd_mode_for_pd_router_types() {
-    // "pd" (HTTP PD) and "grpc_pd" should both be recognized as PD mode
     let pd = StubRouter { type_name: "pd" };
     assert!(pd.is_pd_mode());
 
