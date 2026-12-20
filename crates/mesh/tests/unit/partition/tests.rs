@@ -5,7 +5,7 @@ use crate::service::gossip::{NodeState, NodeStatus};
 
 fn create_test_config() -> PartitionConfig {
     PartitionConfig {
-        unreachable_timeout: Duration::from_millis(100),
+        unreachable_timeout: Duration::from_secs(30),
         min_cluster_size: 3,
         quorum_threshold: 2,
     }
@@ -91,17 +91,16 @@ fn test_detect_partition_with_quorum() {
 
     let cluster_state = three_alive_nodes();
 
-    detector.update_last_seen("node1");
-    detector.update_last_seen("node2");
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(35);
+    {
+        let mut last_seen = detector.last_seen.write();
+        last_seen.insert("node3".to_string(), t0);
+        last_seen.insert("node1".to_string(), later);
+        last_seen.insert("node2".to_string(), later);
+    }
 
-    // A never-seen node counts as reachable, so node3 is seen once, then left to time out.
-    detector.update_last_seen("node3");
-    std::thread::sleep(Duration::from_millis(150));
-
-    detector.update_last_seen("node1");
-    detector.update_last_seen("node2");
-
-    let state = detector.detect_partition(&cluster_state);
+    let state = detector.detect_partition_at(&cluster_state, later);
     assert_eq!(state, PartitionState::PartitionedWithQuorum);
     assert!(detector.should_serve());
 }
@@ -114,15 +113,16 @@ fn test_detect_partition_without_quorum() {
 
     let cluster_state = three_alive_nodes();
 
-    detector.update_last_seen("node1");
-    detector.update_last_seen("node2");
-    detector.update_last_seen("node3");
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(35);
+    {
+        let mut last_seen = detector.last_seen.write();
+        last_seen.insert("node1".to_string(), later);
+        last_seen.insert("node2".to_string(), t0);
+        last_seen.insert("node3".to_string(), t0);
+    }
 
-    std::thread::sleep(Duration::from_millis(150));
-
-    detector.update_last_seen("node1");
-
-    let state = detector.detect_partition(&cluster_state);
+    let state = detector.detect_partition_at(&cluster_state, later);
     assert_eq!(state, PartitionState::PartitionedWithoutQuorum);
     assert!(!detector.should_serve());
 }
@@ -152,9 +152,8 @@ fn test_get_unreachable_nodes() {
     let unreachable = detector.get_unreachable_nodes(&cluster_state);
     assert!(unreachable.is_empty());
 
-    std::thread::sleep(Duration::from_millis(150));
-
-    let unreachable = detector.get_unreachable_nodes(&cluster_state);
+    let later = Instant::now() + Duration::from_secs(35);
+    let unreachable = detector.get_unreachable_nodes_at(&cluster_state, later);
     assert_eq!(unreachable.len(), 3);
     assert!(unreachable.contains(&"node1".to_string()));
     assert!(unreachable.contains(&"node2".to_string()));
@@ -176,14 +175,15 @@ fn test_get_unreachable_nodes_with_recent_updates() {
         create_node_state("node2", "127.0.0.1:8081", NodeStatus::Alive),
     );
 
-    detector.update_last_seen("node1");
-    std::thread::sleep(Duration::from_millis(50));
+    let t0 = Instant::now();
+    {
+        let mut last_seen = detector.last_seen.write();
+        last_seen.insert("node1".to_string(), t0);
+        last_seen.insert("node2".to_string(), t0 + Duration::from_secs(15));
+    }
 
-    detector.update_last_seen("node2");
-
-    std::thread::sleep(Duration::from_millis(60));
-
-    let unreachable = detector.get_unreachable_nodes(&cluster_state);
+    let unreachable =
+        detector.get_unreachable_nodes_at(&cluster_state, t0 + Duration::from_secs(35));
     assert!(unreachable.contains(&"node1".to_string()));
     assert!(!unreachable.contains(&"node2".to_string()));
 }

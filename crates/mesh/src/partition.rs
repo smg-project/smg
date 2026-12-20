@@ -60,7 +60,14 @@ impl PartitionDetector {
     /// Classify the partition from the `Alive` nodes of `cluster_state` and when each was last
     /// seen, and keep the result as the current state.
     pub fn detect_partition(&self, cluster_state: &BTreeMap<String, NodeState>) -> PartitionState {
-        let now = Instant::now();
+        self.detect_partition_at(cluster_state, Instant::now())
+    }
+
+    fn detect_partition_at(
+        &self,
+        cluster_state: &BTreeMap<String, NodeState>,
+        now: Instant,
+    ) -> PartitionState {
         let last_seen = self.last_seen.read();
 
         let mut alive_count = 0;
@@ -113,7 +120,14 @@ impl PartitionDetector {
         &self,
         cluster_state: &BTreeMap<String, NodeState>,
     ) -> Vec<String> {
-        let now = Instant::now();
+        self.get_unreachable_nodes_at(cluster_state, Instant::now())
+    }
+
+    fn get_unreachable_nodes_at(
+        &self,
+        cluster_state: &BTreeMap<String, NodeState>,
+        now: Instant,
+    ) -> Vec<String> {
         let last_seen = self.last_seen.read();
         cluster_state
             .iter()

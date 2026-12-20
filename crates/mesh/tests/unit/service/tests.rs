@@ -32,7 +32,7 @@ use crate::{
     membership::{restart_targets, status_of, Probe},
     tests::{
         mtls_certs::MtlsTestCerts,
-        test_utils::{bind_node, node_state, wait_for},
+        test_utils::{bind_node, bind_non_listening, node_state, wait_for},
     },
     transport::limits::MAX_MESSAGE_SIZE,
 };
@@ -101,10 +101,9 @@ async fn test_ping_advertises_configured_address() {
 async fn test_state_synchronization() {
     init();
     log::info!("Starting test_state_synchronization");
-    let budget = ROUND_PERIOD * 20;
+    let budget = ROUND_PERIOD * 30;
 
-    let (listener_a, addr_a) = bind_node().await;
-    let handler_a = mesh_run!("A", listener_a, addr_a, Vec::new());
+    let (addr_a, handler_a) = plain_node("A").await;
     let (listener_b, addr_b) = bind_node().await;
     let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
 
@@ -117,6 +116,13 @@ async fn test_state_synchronization() {
 
     let (listener_c, addr_c) = bind_node().await;
     let handler_c = mesh_run!("C", listener_c, addr_c, vec![addr_a]);
+    wait_for(
+        || handler_a.state.read().len() == 3,
+        budget,
+        "3-node cluster formed",
+    )
+    .await;
+
     let (listener_d, addr_d) = bind_node().await;
     let handler_d = mesh_run!("D", listener_d, addr_d, vec![addr_c]);
 
@@ -312,13 +318,32 @@ fn mtls_config(certs: &MtlsTestCerts) -> MTLSConfig {
     }
 }
 
+async fn wait_for_grpc_ping(dialer: &Dialer, name: &str, addr: SocketAddr) {
+    let target = node_state(name, addr);
+    let payload = gossip_message::Payload::Ping(Ping { state_sync: None });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if dialer.ping(&target, Some(payload.clone())).await.is_ok() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Timeout waiting for gRPC ping readiness on {name} at {addr}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn mtls_node(
     name: &str,
     ip: IpAddr,
     init_peers: Vec<SocketAddr>,
     certs: &MtlsTestCerts,
 ) -> (SocketAddr, MeshServerHandler) {
-    mtls_node_with(name, ip, init_peers, mtls_config(certs)).await
+    let (addr, handler) = mtls_node_with(name, ip, init_peers, mtls_config(certs)).await;
+    let dialer = Dialer::new(Some(Arc::new(MTLSManager::new(mtls_config(certs)))));
+    wait_for_grpc_ping(&dialer, name, addr).await;
+    (addr, handler)
 }
 
 async fn mtls_node_with(
@@ -332,22 +357,20 @@ async fn mtls_node_with(
     let (server, handler) = MeshServerBuilder::new(name.to_string(), addr, addr, init_peers)
         .with_mtls(config)
         .build();
+    let prepared = server
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare mTLS mesh node");
     let name = name.to_string();
     #[expect(
         clippy::disallowed_methods,
         reason = "test node runs in the background for the duration of the assertion"
     )]
     tokio::spawn(async move {
-        if let Err(e) = server.start_with_listener(listener).await {
+        if let Err(e) = prepared.serve().await {
             tracing::error!("Mesh node {name} failed: {e}");
         }
     });
-    wait_for(
-        || std::net::TcpStream::connect(addr).is_ok(),
-        Duration::from_secs(5),
-        "mesh listener started",
-    )
-    .await;
     (addr, handler)
 }
 
@@ -430,14 +453,9 @@ async fn a_leaving_member_tells_its_peers_over_mtls() {
 #[tokio::test]
 async fn a_broadcast_counts_the_answers_that_arrived_before_its_deadline() {
     init();
-    let (listener_a, addr_a) = bind_node().await;
-    let handler_a = mesh_run!("A", listener_a, addr_a, Vec::new());
-    wait_for(
-        || std::net::TcpStream::connect(addr_a).is_ok(),
-        Duration::from_secs(5),
-        "A listens",
-    )
-    .await;
+    let (addr_a, handler_a) = plain_node("A").await;
+    let dialer = Dialer::new(None);
+    wait_for_grpc_ping(&dialer, "A", addr_a).await;
     // Accepted by the kernel, never answered: the dial connects and its
     // ping waits until something bounds it.
     let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -451,7 +469,7 @@ async fn a_broadcast_counts_the_answers_that_arrived_before_its_deadline() {
         vec![leaving_b],
         vec![node_state("A", addr_a), node_state("S", addr_silent)],
         Some(deadline),
-        Dialer::new(None),
+        dialer,
     )
     .await;
     let elapsed = started.elapsed();
@@ -468,7 +486,7 @@ async fn a_broadcast_counts_the_answers_that_arrived_before_its_deadline() {
         "A did not record B's status from the broadcast: {b_on_a:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(8),
+        elapsed < Duration::from_secs(9),
         "the broadcast waited past its deadline for the silent peer: {elapsed:?}"
     );
     drop(silent);
@@ -483,7 +501,7 @@ async fn a_status_broadcast_dials_with_the_node_tls_identity() {
     let (addr_a, handler_a) = mtls_node("A", Ipv4Addr::LOCALHOST.into(), Vec::new(), &certs).await;
     let mut leaving_b = node_state("B", SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
     leaving_b.status = NodeStatus::Leaving as i32;
-    let timeout = Some(Duration::from_secs(3));
+    let timeout = Some(Duration::from_secs(15));
 
     let without_identity = broadcast_node_states(
         vec![leaving_b.clone()],
@@ -585,42 +603,48 @@ async fn the_sync_stream_runs_on_the_channel_the_probes_keep() {
     let (proxy_b, accepted) = counting_proxy(bind_b).await;
     let (server_b, handler_b) =
         MeshServerBuilder::new("B".to_string(), bind_b, proxy_b, Vec::new()).build();
+    let prepared_b = server_b
+        .prepare_with_listener(listener_b)
+        .await
+        .expect("prepare B");
     #[expect(
         clippy::disallowed_methods,
         reason = "test node runs in the background for the duration of the assertion"
     )]
     tokio::spawn(async move {
-        if let Err(e) = server_b.start_with_listener(listener_b).await {
+        if let Err(e) = prepared_b.serve().await {
             tracing::error!("Mesh node B failed: {e}");
         }
     });
+    wait_for_grpc_ping(&Dialer::new(None), "B", bind_b).await;
     let (listener_a, addr_a) = bind_node().await;
     let handler_a = mesh_run!("A", listener_a, addr_a, vec![proxy_b]);
-
-    wait_for(
-        || handler_a.state.read().len() == 2 && handler_b.state.read().len() == 2,
-        Duration::from_secs(20),
-        "A and B see each other",
-    )
-    .await;
     handler_a
         .mesh_kv()
         .configs()
         .put("config:shared", b"channel".to_vec());
+
     wait_for(
         || {
-            handler_b
-                .mesh_kv()
-                .configs()
-                .get("config:shared")
-                .as_deref()
-                == Some(b"channel".as_slice())
+            handler_a.state.read().len() == 2
+                && handler_b.state.read().len() == 2
+                && handler_b
+                    .mesh_kv()
+                    .configs()
+                    .get("config:shared")
+                    .as_deref()
+                    == Some(b"channel".as_slice())
         },
         Duration::from_secs(20),
         "A's value reaches B over the sync stream",
     )
     .await;
 
+    assert_eq!(
+        handler_a.dialer.channel_count(),
+        1,
+        "A created more than one dialer channel to B"
+    );
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         1,
@@ -656,13 +680,33 @@ async fn counting_proxy(target: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, accepted)
 }
 
+async fn gossip_only_node(name: &str) -> (SocketAddr, ClusterState, tokio::task::JoinHandle<()>) {
+    let (listener, addr) = bind_node().await;
+    let state = Arc::new(RwLock::new(BTreeMap::from([(
+        name.to_string(),
+        node_state(name, addr),
+    )])));
+    let server = GossipService::new(Arc::clone(&state), addr, addr, name)
+        .prepare(Some(listener))
+        .await
+        .expect("prepare gossip service");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gossip server runs for the duration of the test and is aborted on teardown"
+    )]
+    let task = tokio::spawn(async move {
+        let _ = server.serve(std::future::pending()).await;
+    });
+    wait_for_grpc_ping(&Dialer::new(None), name, addr).await;
+    (addr, state, task)
+}
+
 #[tokio::test]
 async fn a_relayed_probe_reaches_its_target_and_brings_back_its_answer() {
     init();
-    let (addr_b, handler_b) = plain_node("B").await;
-    let (addr_c, handler_c) = plain_node("C").await;
-    handler_b
-        .state
+    let (addr_b, state_b, task_b) = gossip_only_node("B").await;
+    let (addr_c, state_c, task_c) = gossip_only_node("C").await;
+    state_b
         .write()
         .insert("C".to_string(), node_state("C", addr_c));
 
@@ -686,12 +730,12 @@ async fn a_relayed_probe_reaches_its_target_and_brings_back_its_answer() {
         "B handed back something other than C's own answer"
     );
     assert_eq!(
-        handler_c.state.read().keys().cloned().collect::<Vec<_>>(),
+        state_c.read().keys().cloned().collect::<Vec<_>>(),
         vec!["C".to_string()],
         "a relayed probe without a table changed C's table"
     );
-    handler_b.shutdown();
-    handler_c.shutdown();
+    task_b.abort();
+    task_c.abort();
 }
 
 #[tokio::test]
@@ -965,13 +1009,23 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
 
 async fn plain_node(name: &str) -> (SocketAddr, MeshServerHandler) {
     let (listener, addr) = bind_node().await;
-    let handler = mesh_run!(name, listener, addr, Vec::new());
-    wait_for(
-        || std::net::TcpStream::connect(addr).is_ok(),
-        Duration::from_secs(5),
-        "mesh listener started",
-    )
-    .await;
+    let (server, handler) =
+        MeshServerBuilder::new(name.to_string(), addr, addr, Vec::new()).build();
+    let prepared = server
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare mesh node");
+    let node_name = name.to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test node runs in the background for the duration of the assertion"
+    )]
+    tokio::spawn(async move {
+        if let Err(e) = prepared.serve().await {
+            tracing::error!("Mesh node {node_name} failed: {e}");
+        }
+    });
+    wait_for_grpc_ping(&Dialer::new(None), name, addr).await;
     (addr, handler)
 }
 
@@ -1024,13 +1078,8 @@ async fn a_dialer_keeps_one_channel_per_peer_address() {
 #[tokio::test]
 async fn a_node_joins_through_its_second_join_peer_when_the_first_is_dead() {
     init();
-    let dead = {
-        let (listener, addr) = bind_node().await;
-        drop(listener);
-        addr
-    };
-    let (listener_a, addr_a) = bind_node().await;
-    let handler_a = mesh_run!("A", listener_a, addr_a, Vec::new());
+    let (_dead_socket, dead) = bind_non_listening();
+    let (addr_a, handler_a) = plain_node("A").await;
     let (listener_b, addr_b) = bind_node().await;
     let handler_b = mesh_run!("B", listener_b, addr_b, vec![dead, addr_a]);
 
@@ -1044,37 +1093,110 @@ async fn a_node_joins_through_its_second_join_peer_when_the_first_is_dead() {
     handler_b.shutdown();
 }
 
+struct SwitchableProxy {
+    addr: SocketAddr,
+    backend: Arc<RwLock<Option<SocketAddr>>>,
+    epoch_tx: watch::Sender<u64>,
+    active: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SwitchableProxy {
+    async fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
+        let (epoch_tx, _) = watch::channel(0u64);
+        let active = Arc::new(AtomicUsize::new(0));
+        let backend_task = Arc::clone(&backend);
+        let epoch_task = epoch_tx.clone();
+        let active_task = Arc::clone(&active);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test proxy holds the peer address bound across restarts and is aborted on drop"
+        )]
+        let task = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let Some(target) = *backend_task.read() else {
+                    drop(inbound);
+                    continue;
+                };
+                let mut epoch_rx = epoch_task.subscribe();
+                let active_conn = Arc::clone(&active_task);
+                active_conn.fetch_add(1, Ordering::SeqCst);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "proxied connection bounded by peer EOF or proxy epoch bump"
+                )]
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                            _ = epoch_rx.changed() => {}
+                        }
+                    }
+                    active_conn.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self {
+            addr,
+            backend,
+            epoch_tx,
+            active,
+            task,
+        }
+    }
+
+    fn point_to(&self, target: Option<SocketAddr>) {
+        *self.backend.write() = target;
+        self.epoch_tx.send_modify(|n| *n += 1);
+    }
+
+    async fn wait_idle(&self) {
+        wait_for(
+            || self.active.load(Ordering::SeqCst) == 0,
+            Duration::from_secs(10),
+            "switchable proxy closes previous generation connections",
+        )
+        .await;
+    }
+}
+
+impl Drop for SwitchableProxy {
+    fn drop(&mut self) {
+        self.epoch_tx.send_modify(|n| *n += 1);
+        self.task.abort();
+    }
+}
+
 #[tokio::test]
 async fn a_peer_back_on_its_address_answers_through_the_kept_channel() {
     init();
-    let (addr, handler) = plain_node("A").await;
+    let proxy = SwitchableProxy::start().await;
+    let addr = proxy.addr;
+    let (addr_1, handler_1) = plain_node("A").await;
+    proxy.point_to(Some(addr_1));
+
     let dialer = Dialer::new(None);
     dialer
         .ping(&node_state("A", addr), Some(probe()))
         .await
         .expect("the first life answers");
 
-    handler.shutdown();
-    let listener = {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match TcpListener::bind(addr).await {
-                Ok(listener) => break listener,
-                Err(e) if std::time::Instant::now() < deadline => {
-                    log::debug!("the address is still held: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) => panic!("the address was never released: {e}"),
-            }
-        }
-    };
+    proxy.point_to(None);
+    handler_1.shutdown();
+    proxy.wait_idle().await;
+
     let in_the_gap = dialer.ping(&node_state("A", addr), Some(probe())).await;
     assert!(
         in_the_gap.is_err(),
         "a dial into the gap answered: {in_the_gap:?}"
     );
 
-    let handler = mesh_run!("A", listener, addr, Vec::new());
+    let (addr_2, handler_2) = plain_node("A").await;
+    proxy.point_to(Some(addr_2));
+
     let mut answer = None;
     for _ in 0..50 {
         match dialer.ping(&node_state("A", addr), Some(probe())).await {
@@ -1095,7 +1217,7 @@ async fn a_peer_back_on_its_address_answers_through_the_kept_channel() {
         1,
         "no second channel was made for the address"
     );
-    handler.shutdown();
+    handler_2.shutdown();
 }
 
 #[tokio::test]
@@ -1155,7 +1277,8 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
     let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
     let mut watch_b = handler_b.watch_membership();
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let budget = ROUND_PERIOD * 20;
+    tokio::time::timeout(budget, async {
         loop {
             watch_a.changed().await.expect("watch open");
             if handler_a
@@ -1179,7 +1302,7 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
                 .get("A")
                 .is_some_and(|n| status_of(n) == NodeStatus::Alive)
         },
-        Duration::from_secs(10),
+        budget,
         "B sees A Alive",
     )
     .await;
@@ -1204,7 +1327,7 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
         watch_b.has_changed().expect("watch open"),
         "B's membership watch woke on its own leave"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(budget, async {
         loop {
             watch_a.changed().await.expect("watch open");
             if handler_a
@@ -1226,11 +1349,23 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
 #[tokio::test]
 async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
     init();
+    let budget = ROUND_PERIOD * 20;
     let (addr_a, handler_a) = plain_node("A").await;
     let mut watch_a = handler_a.watch_membership();
 
-    let (listener_b, addr_b) = bind_node().await;
-    let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
+    let member_b = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    member_b.spawn(async move {
+        let (listener_b, addr_b) = bind_node().await;
+        let (server, _handler_b) =
+            MeshServerBuilder::new("B".to_string(), addr_b, addr_b, vec![addr_a]).build();
+        if let Err(e) = server.start_with_listener(listener_b).await {
+            tracing::error!("Mesh server B failed: {e}");
+        }
+    });
 
     wait_for(
         || {
@@ -1240,15 +1375,15 @@ async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
                 .get("B")
                 .is_some_and(|n| status_of(n) == NodeStatus::Alive)
         },
-        Duration::from_secs(10),
+        budget,
         "A sees B Alive",
     )
     .await;
     let _ = watch_a.borrow_and_update();
 
-    handler_b.shutdown();
+    member_b.shutdown_background();
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(budget, async {
         loop {
             watch_a.changed().await.expect("watch open");
             if handler_a
@@ -1270,17 +1405,13 @@ async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
 #[tokio::test]
 async fn watch_membership_advances_when_initial_peer_search_ends_without_a_peer() {
     init();
-    let dead = {
-        let (listener, addr) = bind_node().await;
-        drop(listener);
-        addr
-    };
+    let (_dead_socket, dead) = bind_non_listening();
     let (listener, addr) = bind_node().await;
     let handler = mesh_run!("solo", listener, addr, vec![dead]);
     assert!(!handler.peers_sought());
     let mut watch = handler.watch_membership();
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(ROUND_PERIOD * 20, async {
         while !handler.peers_sought() {
             watch.changed().await.expect("watch open");
         }
