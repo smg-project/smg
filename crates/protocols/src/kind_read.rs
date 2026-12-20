@@ -1,12 +1,10 @@
-//! The read of a list whose items are objects of several kinds, the kind named
-//! by one key: today the `messages` of a chat request, by `role`. Inside
-//! [`direct`] an item is read straight into the variant its kind names; a value
-//! that stands before that key is kept as it was parsed until the kind is
-//! known. An item that is no object and every read outside [`direct`] take the
-//! derived read of the type, which first copies the whole item into a generic
-//! tree. Both read a body into the same value and refuse the same bodies: a
-//! value the variant ignores is parsed before it is dropped, as the derived
-//! read parses it. Every refusal is worded by the derived read.
+//! Direct tagged-item reads: chat `messages` (by `role`) and Decisions /
+//! System One `questions` (by `type`, via `common::read_direct`). Inside
+//! [`direct`] an item is read straight into the variant its kind names,
+//! holding values before that key until the kind is known. Non-objects and
+//! reads outside [`direct`] take the derived read; both accept the same
+//! bodies, validate ignored values, and let the derived read word every
+//! refusal.
 
 use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
 
@@ -27,12 +25,11 @@ thread_local! {
     static DIRECT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f`, the parse of a body of type `T`, with the direct read of a
-/// message on when `T` is the chat request itself. The caller parses again
-/// outside when `f` refuses a body, so that the refusal names the path and the
-/// place of the error as the derived read does. A chat request nested in
-/// another body type may be parsed where a refusal is not retried, so it keeps
-/// the derived read: every other type turns the switch off.
+/// Runs `f`, the parse of a body of type `T`, with [`list`] and
+/// `common::read_direct` enabled only when `T` is `ChatCompletionRequest`,
+/// `DecisionsRequest`, or `SystemOneRequest`. The caller retries outside
+/// [`direct`] on refusal so errors keep derived paths and wording; nested
+/// parses and all other types turn the switch off.
 #[cfg(feature = "axum")]
 pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
     /// Puts the switch back when the direct read ends, also by a panic.
