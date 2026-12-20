@@ -957,14 +957,19 @@ fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
         let Some(body) = send.body.as_ref() else {
             continue;
         };
-        let body_tokens = if speaks_grpc && send.to.is_none() && route == "/generate" {
-            body.get("sampling_params")
-                .and_then(|params| params.get("max_new_tokens"))
-                .and_then(Value::as_u64)
-        } else {
-            ["max_completion_tokens", "max_tokens", "max_new_tokens"]
-                .iter()
+        let top_level = |keys: &[&str]| {
+            keys.iter()
                 .find_map(|key| body.get(*key).and_then(Value::as_u64))
+        };
+        let body_tokens = match (speaks_grpc, route) {
+            (true, "/generate") => body
+                .get("sampling_params")
+                .and_then(|params| params.get("max_new_tokens"))
+                .and_then(Value::as_u64),
+            (true, "/v1/chat/completions") => top_level(&["max_completion_tokens", "max_tokens"]),
+            (true, "/v1/responses") => top_level(&["max_output_tokens"]),
+            (true, _) => top_level(&["max_tokens"]),
+            (false, _) => top_level(&["max_completion_tokens", "max_tokens", "max_new_tokens"]),
         };
         let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
         if effective_tokens <= 1 {
@@ -1132,6 +1137,71 @@ expect:
     )
     .unwrap();
     assert!(ended_after_token_violations("trtllm-generate", &trtllm_generate).is_empty());
+
+    let grpc_chat_max_new = parse(
+        "shows: gRPC chat ignores top-level max_new_tokens and falls back to worker output-tokens.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      body: { model: mock-model, max_new_tokens: 2, messages: [{ role: user, content: hello }] }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("grpc-chat-max-new", &grpc_chat_max_new),
+        vec!["grpc-chat-max-new: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let trtllm_completions_ignored_cap = parse(
+        "shows: gRPC completions ignores max_completion_tokens so TRT-LLM uses its default of 16.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_completion_tokens: 1 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(
+        ended_after_token_violations("trtllm-completions", &trtllm_completions_ignored_cap)
+            .is_empty()
+    );
+
+    let trtllm_responses_one = parse(
+        "shows: gRPC responses reads max_output_tokens before applying the TRT-LLM default.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /v1/responses
+      body: { model: mock-model, input: hello, max_output_tokens: 1 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("trtllm-responses-one", &trtllm_responses_one),
+        vec!["trtllm-responses-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
 }
 
 #[test]
