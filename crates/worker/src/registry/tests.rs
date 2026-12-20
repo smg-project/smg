@@ -3216,6 +3216,54 @@ fn a_removed_workers_address_is_retired_until_its_last_handle_is_gone() {
 }
 
 #[test]
+fn replacing_a_decode_worker_with_a_non_decode_clears_pd_admission_window() {
+    use crate::metrics::writers::PD_ADMISSION_WINDOW;
+
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let url = "grpc://role-flip-pd-window:9000";
+    let decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "32")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    metrics::with_local_recorder(&recorder, || {
+        let registry = WorkerRegistry::new();
+        let id = registry.register(decode).unwrap();
+        metrics::gauge!(PD_ADMISSION_WINDOW, "worker" => url).set(32.0);
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        assert!(
+            rendered.contains(&format!("{PD_ADMISSION_WINDOW}{{worker=\"{url}\"}} 32")),
+            "{rendered}"
+        );
+
+        assert!(registry.replace(&id, prefill));
+        rendered.clear();
+        series.render_into(&mut rendered);
+        assert!(
+            !rendered.contains(&format!("{PD_ADMISSION_WINDOW}{{worker=\"{url}\"}}")),
+            "{rendered}"
+        );
+    });
+}
+
+#[test]
 fn a_replaced_workers_guard_keeps_the_removed_address_retired_until_it_drops() {
     let series = worker_series::installed_or_default();
     let recorder = WorkerSeriesRecorder::new(

@@ -591,8 +591,8 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
 
     let wrapped = PanicOnSecondRefresh {
         spec,
-        // Each order refreshes in hand_owed, then in wake_all: call 4 is wake_all's second order.
-        panic_on_call: Cell::new(4),
+        // Each order refreshes once in wake_all: call 2 is wake_all's second order.
+        panic_on_call: Cell::new(2),
         calls: Cell::new(0),
     };
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

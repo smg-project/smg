@@ -662,26 +662,23 @@ impl http_body::Body for RecvBody {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 
-    use tokio::net::TcpSocket;
-
-    /// The port is bound but not listening, so the host answers the connect with a reset; a made-up
-    /// scheme such as `invalid://endpoint` is dialled as HTTP/2 instead.
+    /// Holds a connection, not a listener. A made-up scheme would be dialled as HTTP/2 instead.
     pub(crate) struct RefusedEndpoint {
-        _reservation: TcpSocket,
+        _connection: (TcpStream, TcpStream),
         pub(crate) url: String,
     }
 
     pub(crate) fn refused_endpoint() -> RefusedEndpoint {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("a loopback port of the system's choice");
-        let port = socket.local_addr().expect("the bound port").port();
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
         RefusedEndpoint {
-            _reservation: socket,
-            url: format!("grpc://127.0.0.1:{port}"),
+            _connection: (dialed, accepted),
+            url: format!("grpc://{addr}"),
         }
     }
 
@@ -696,7 +693,7 @@ pub(crate) mod testing {
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn black_hole_endpoint() -> BlackHoleEndpoint {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
         socket
             .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("a loopback port of the system's choice");

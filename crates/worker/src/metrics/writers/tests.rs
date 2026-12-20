@@ -1032,6 +1032,136 @@ fn an_applied_batch_renders_as_its_separate_records() {
 }
 
 #[test]
+fn clear_pd_admission_window_removes_from_series_and_resets_on_plain_recorder() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        test_support::no_health_check,
+    };
+
+    let grpc_decode = <BasicWorkerBuilder>::new("grpc://pd-clear:9001")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "64")
+        .health_config(no_health_check())
+        .build();
+    let http_decode = <BasicWorkerBuilder>::new("http://pd-clear:9002")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Http)
+        .label("max_running_requests", "16")
+        .health_config(no_health_check())
+        .build();
+
+    let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
+    let series_recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(&workers),
+    );
+    metrics::with_local_recorder(&series_recorder, || {
+        gauge!(PD_ADMISSION_WINDOW, "worker" => grpc_decode.url().to_owned()).set(64.0);
+        Metrics::clear_pd_admission_window_with(&grpc_decode, Some(&workers));
+        let mut rendered = String::new();
+        workers.render_into(&mut rendered);
+        assert!(!rendered.contains(PD_ADMISSION_WINDOW), "{rendered}");
+    });
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        Metrics::set_pd_admission_window(&grpc_decode, Some(64));
+        Metrics::clear_pd_admission_window_with(&grpc_decode, None);
+        Metrics::clear_pd_admission_window_with(&http_decode, None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        rendered.contains("smg_pd_admission_window{worker=\"grpc://pd-clear:9001\"} 0"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("http://pd-clear:9002"), "{rendered}");
+}
+
+#[test]
+fn plain_recorder_cleanup_skips_decoder_that_never_published_a_window() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        test_support::no_health_check,
+    };
+
+    let unpublished = <BasicWorkerBuilder>::new("grpc://pd-never-published:9003")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "32")
+        .health_config(no_health_check())
+        .build();
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        Metrics::clear_pd_admission_window_with(&unpublished, None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        !rendered.contains("grpc://pd-never-published:9003"),
+        "clearing an unpublished decoder must not mint a zero gauge:\n{rendered}"
+    );
+}
+
+#[test]
+fn rebuilt_decode_worker_removed_before_republication_resets_plain_recorder_gauge() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        registry::WorkerRegistry,
+        test_support::{no_health_check, Members},
+    };
+
+    const URL: &str = "grpc://pd-rebuilt-remove:9004";
+    let first: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "64")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let rebuilt: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "64")
+            .health_config(no_health_check())
+            .build(),
+    );
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        let registry = WorkerRegistry::<Members>::new();
+        let id = registry.register(Arc::clone(&first)).expect("registers");
+        Metrics::set_pd_admission_window(first.as_ref(), Some(64));
+        assert!(registry.replace(&id, Arc::clone(&rebuilt)));
+        Metrics::clear_pd_admission_window_with(rebuilt.as_ref(), None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 0")),
+        "removing a rebuilt decoder before republication must reset plain-recorder gauge to 0:\n{rendered}"
+    );
+}
+
+#[test]
 fn kept_kv_event_handles_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
     let recorder = WorkerSeriesRecorder::new(
