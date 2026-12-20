@@ -962,7 +962,9 @@ struct WorkerLoad {
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
-    /// Bounds the load-panic warning to once per membership.
+    /// Set when `worker.load()` panics; only `Held::restate` retries and clears it.
+    load_panicked: AtomicBool,
+    /// Bounds the load-panic warning to once per failure episode.
     load_panic_warned: AtomicBool,
 }
 
@@ -1100,7 +1102,7 @@ fn live_count(count: i64) -> f64 {
 }
 
 #[inline(never)]
-fn read_live_load(worker: &dyn Worker, warned: &AtomicBool) -> Option<i64> {
+fn read_live_load(worker: &dyn Worker, panicked: &AtomicBool, warned: &AtomicBool) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
         tests::load_panics::run_the_worker_load_step(worker);
@@ -1108,7 +1110,7 @@ fn read_live_load(worker: &dyn Worker, warned: &AtomicBool) -> Option<i64> {
     })) {
         Ok(guards) => Some(i64::try_from(guards).unwrap_or(i64::MAX)),
         Err(panic) => {
-            worker::unread(worker, warned, panic);
+            worker::unread(worker, panicked, warned, panic);
             None
         }
     }
@@ -1132,14 +1134,25 @@ impl WorkerLoad {
 
     #[inline(always)]
     pub(super) fn in_flight(&self) -> i64 {
+        self.read_in_flight(false)
+    }
+
+    #[inline(always)]
+    fn read_in_flight(&self, retry: bool) -> i64 {
         let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
             return self.unsent_in_flight.load(SeqCst);
         };
+        let was_panicked = self.load_panicked.load(SeqCst);
+        if was_panicked && !retry {
+            return i64::MAX;
+        }
         let mut spins = 0_u32;
         loop {
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let Some(guards) = read_live_load(&*worker, &self.load_panic_warned) else {
+                let Some(guards) =
+                    read_live_load(&*worker, &self.load_panicked, &self.load_panic_warned)
+                else {
                     return i64::MAX;
                 };
                 #[cfg(test)]
@@ -1149,6 +1162,11 @@ impl WorkerLoad {
                 // transfer that finished between checks.
                 fence(Acquire);
                 if self.tx_active.load(SeqCst) == 0 && self.tx_epoch.load(SeqCst) == epoch {
+                    if was_panicked {
+                        // Clear warning flag first so any later failure episode warns again.
+                        self.load_panic_warned.store(false, Relaxed);
+                        self.load_panicked.store(false, SeqCst);
+                    }
                     return guards.saturating_add(unsent);
                 }
             }
@@ -1523,12 +1541,17 @@ impl Held {
                 .flatten();
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
+            let mut try_live = true;
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
+                let live = load.read_in_flight(try_live);
+                if live == i64::MAX {
+                    try_live = false;
+                }
                 member
                     .last_in_flight
                     .max(since.last_unobservable_in_flight.load(SeqCst))
-                    .max(load.in_flight())
+                    .max(live)
             } else {
                 0
             };
@@ -1591,7 +1614,10 @@ impl Held {
                 let in_flight = if rule.terms.in_flight == 0.0 {
                     0
                 } else {
-                    let live = load.in_flight();
+                    let live = load.read_in_flight(try_live);
+                    if live == i64::MAX {
+                        try_live = false;
+                    }
                     member.last_in_flight = live;
                     if since.unobservable {
                         since.last_unobservable_in_flight.store(live, SeqCst);
@@ -1714,6 +1740,7 @@ impl Held {
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
+                load_panicked: AtomicBool::new(false),
                 load_panic_warned: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));

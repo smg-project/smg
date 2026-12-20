@@ -6,13 +6,16 @@ use std::{
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc,
     },
     time::{Duration, Instant},
 };
 
-use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+use smg_worker::{
+    identity::basic::Worker,
+    test_support::{ready_worker, without_runtime_state},
+};
 
 use super::{
     load_limit, look, measure, queued_and_sent, room_holding, worker_id, Admitted, BandEntries,
@@ -22,6 +25,7 @@ use super::{
 use crate::{
     engine::framework::admission::{edges::tests::logged, over_bit, BandTerms, Since},
     stages::cost_terms::CostTerm,
+    tracking::Placed,
 };
 
 type WorkerLoadStep = Rc<dyn Fn(&dyn Worker)>;
@@ -52,7 +56,6 @@ pub(in crate::engine::framework::admission) fn run_the_worker_load_step(worker: 
     }
 }
 
-/// Panics every `Worker::load` read on this thread while `armed` is true.
 fn panic_load_while(armed: &Arc<AtomicBool>) -> WorkerLoadHookGuard {
     let armed = Arc::clone(armed);
     on_worker_load(move |_| {
@@ -103,7 +106,6 @@ fn single(hold: Hold, rules: Vec<LoadLimitRule>, queued: i32) -> (Room, Arc<Sinc
     (room, member, start)
 }
 
-/// #13125. Contained load panics leave the turn ended and judge releases at once.
 #[test]
 fn a_restate_whose_load_read_panics_ends_its_turn_and_a_release_is_judged_at_once() {
     for hold in [COUNT_ONLY, measure::sizing(COUNT_ONLY)] {
@@ -137,7 +139,6 @@ fn a_restate_whose_load_read_panics_ends_its_turn_and_a_release_is_judged_at_onc
     }
 }
 
-/// #13125. Even a non-load unwind inside the turn leaves `restating` even.
 #[test]
 fn a_restate_that_unwinds_ends_its_turn() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -159,8 +160,6 @@ fn a_restate_that_unwinds_ends_its_turn() {
     assert!(!room.overloaded(0), "the release is judged at once");
 }
 
-/// #13289. A panicking dispatch recheck finishes `load.sent.add`, keeps the crossing, caps usage
-/// at ceiling while panicking, and returns usage to zero once a covering report arrives.
 #[test]
 fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
     let settings = SentSettings {
@@ -219,11 +218,9 @@ fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
     assert!(room.load_limits.open());
 }
 
-/// #13289. When `on.past(near)` is false, `Since::judged`'s first live read is caught and sets
-/// the overload mark.
 #[test]
 fn a_first_live_read_panic_in_judged_marks_the_worker_full() {
-    let (room, member, _) = single(COUNT_ONLY, vec![live(0, 10.0)], 0);
+    let (room, member, start) = single(COUNT_ONLY, vec![live(0, 10.0)], 0);
     let armed = Arc::new(AtomicBool::new(true));
     let _hook = panic_load_while(&armed);
     assert!(room.pick(1, 0, Part::default()));
@@ -236,11 +233,13 @@ fn a_first_live_read_panic_in_judged_marks_the_worker_full() {
     assert!(!room.load_limits.open());
     armed.store(false, SeqCst);
     room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(!room.load_limits.open(), "recheck waits for restate retry");
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
     assert_eq!(member.load.over.load(SeqCst), 0);
     assert!(room.load_limits.open());
 }
 
-/// A load panic during a restate still lets the other rules clear and publishes report expiry.
 #[test]
 fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() {
     let entry = BandTerms {
@@ -290,7 +289,6 @@ fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() 
     assert!(room.load_limits.open_at(0) && room.load_limits.open_at(1));
 }
 
-/// A worker whose load panics stays closed until a later read succeeds at or under its reopen mark.
 #[test]
 fn a_worker_whose_load_panics_reopens_under_its_reopen_mark() {
     let (room, member, start) = single(COUNT_ONLY, vec![live(0, 10.0)], 0);
@@ -320,10 +318,8 @@ fn a_worker_whose_load_panics_reopens_under_its_reopen_mark() {
     assert!(room.load_limits.open());
 }
 
-/// The warning uses the masked address, logs once per membership across repeated panics, and
-/// workers behind the panicking one are still restated in the same pass.
 #[test]
-fn a_panicking_load_warns_once_with_redacted_url_and_restates_other_workers() {
+fn a_panicking_load_warns_once_per_episode_bounds_retries_and_restates_other_workers() {
     let raw_url = "http://user:secret@10.0.0.1:8000/v1?token=topsecret";
     let w0 = ready_worker(raw_url, MODEL);
     let w1 = ready_worker("http://worker-1:8000", MODEL);
@@ -333,22 +329,40 @@ fn a_panicking_load_warns_once_with_redacted_url_and_restates_other_workers() {
     let rules = vec![queued_and_sent(10.0), live(1, 10.0)];
     let (room, start) = room_with(COUNT_ONLY, rules, workers, &[(0, 0), (1, 0)]);
     let target_url = w0.url().to_owned();
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
     let _hook = on_worker_load(move |worker| {
         if worker.url() == target_url {
-            panic_any("persistent worker load panic");
+            calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) {
+                panic_any("persistent worker load panic");
+            }
         }
     });
     let output = logged(|| {
         let at = start + Duration::from_secs(1);
         let loads = room.loads(&[(0, 0), (1, 10)], at);
         room.admitted.reported(&loads, &room.clock, at);
+        assert!(room.overloaded(0), "panicking worker reads as full");
+        assert!(
+            room.overloaded(1),
+            "other worker follows its report of ten immediately after reported"
+        );
         room.admitted
             .swept(&room.clock, start + Duration::from_secs(2));
         room.admitted
             .swept(&room.clock, start + Duration::from_secs(3));
         assert!(room.pick(1, 0, Part::default()));
         room.admitted.unbook(Key::Seed(1), FIRST);
+        room.admitted.uses(|_| {});
     });
+    assert_eq!(
+        calls.load(SeqCst),
+        3,
+        "only reported and the two sweeps call worker.load(); pick/unbook/uses skip it"
+    );
     let warns: Vec<_> = output
         .lines()
         .filter(|line| line.contains("a worker's load read panicked"))
@@ -356,7 +370,7 @@ fn a_panicking_load_warns_once_with_redacted_url_and_restates_other_workers() {
     assert_eq!(
         warns.len(),
         1,
-        "repeated panics on one membership log once: {output}"
+        "repeated panics in one episode log once: {output}"
     );
     assert!(
         warns[0].contains(&redacted),
@@ -367,9 +381,115 @@ fn a_panicking_load_warns_once_with_redacted_url_and_restates_other_workers() {
         !output.contains("secret") && !output.contains("topsecret"),
         "warning must not leak raw URL credentials or query: {output}"
     );
-    assert!(room.overloaded(0), "panicking worker reads as full");
-    assert!(
-        room.overloaded(1),
-        "other worker in the same pass still follows its report of ten"
+    // Heal on a sweep, then fail a second time: the new episode logs its own warning once.
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(4));
+    assert!(!room.overloaded(0), "healed worker reopens on sweep");
+    armed.store(true, SeqCst);
+    let second_output = logged(|| {
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(5));
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(6));
+    });
+    let second_warns = second_output
+        .lines()
+        .filter(|line| line.contains("a worker's load read panicked"))
+        .count();
+    assert_eq!(
+        second_warns, 1,
+        "second failure episode logs once: {second_output}"
     );
+}
+
+#[test]
+fn an_intermittent_load_panic_does_not_loop_stabilize_forever() {
+    let (room, _, start) = single(COUNT_ONLY, vec![live(0, 1.0)], 0);
+    assert!(room.pick(1, 0, Part::default()));
+    assert!(room.overloaded(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls_cb = Arc::clone(&calls);
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if !armed_cb.load(SeqCst) {
+            return;
+        }
+        let n = calls_cb.fetch_add(1, SeqCst);
+        assert!(n < 12, "stabilize looped past 12 reads on 0/panic/panic");
+        if !n.is_multiple_of(3) {
+            panic_any("intermittent load panic");
+        }
+    });
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(
+        calls.load(SeqCst),
+        2,
+        "once the second read panics, stabilize stops calling worker.load()"
+    );
+    assert!(room.overloaded(0));
+    assert!(!room.load_limits.open());
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert!(!room.overloaded(0));
+    assert!(room.load_limits.open());
+}
+
+#[test]
+fn a_panicking_recheck_rechecks_over_when_a_concurrent_recheck_cleared_it() {
+    let (room, member, _) = single(COUNT_ONLY, vec![live(0, 1.0)], 0);
+    assert!(room.pick(1, 0, Part::default()));
+    assert!(room.overloaded(0));
+    let member_cb = Arc::clone(&member);
+    let stage = Arc::new(AtomicUsize::new(0));
+    let stage_cb = Arc::clone(&stage);
+    let _hook = on_worker_load(move |_| {
+        if stage_cb.fetch_add(1, SeqCst) == 0 {
+            // Concurrent recheck B runs while A holds stale `was` with the mark set.
+            assert!(member_cb.rejudged());
+            assert_eq!(member_cb.load.over.load(SeqCst), 0);
+            panic_any("A panics after B cleared the mark");
+        }
+    });
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "A reloads over and re-sets the mark"
+    );
+    assert!(!room.load_limits.open());
+}
+
+#[test]
+fn a_panicking_final_sample_in_recheck_unobservable_does_not_reopen_the_room() {
+    let w = without_runtime_state(ready_worker("http://worker-0:8000", MODEL));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let (room, _) = room_with(COUNT_ONLY, vec![live(0, 1.0)], workers, &[(0, 0)]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
+    let guard = Placed::from(Arc::clone(&w)).guard(None);
+    assert!(room.pick(1, 0, Part::default()));
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(room.overloaded(0), "guard keeps worker overloaded at 1/1");
+    drop(guard);
+    // Calls 0 and 1 run inside `stabilize(false)` (seeing 0 and clearing); call 2 is `after`.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        if calls_cb.fetch_add(1, SeqCst) == 2 {
+            panic_any("final after-sample panics");
+        }
+    });
+    assert!(
+        !room
+            .admitted
+            .recheck_unobservable_in_flight(&room.load_limits),
+        "panicking after-sample must not report reopened"
+    );
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert!(!room.load_limits.open());
 }

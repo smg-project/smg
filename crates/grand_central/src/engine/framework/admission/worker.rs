@@ -502,7 +502,7 @@ impl Since {
         self.rejudged();
     }
 
-    /// Unwind-safe: uses only atomics, never calls custom `Worker::load()`, and marks unobservable
+    /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
     /// capacity stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
@@ -606,6 +606,9 @@ impl Since {
         let cleared = self.stabilize(false);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
+        if after == i64::MAX {
+            return self.stabilize(false);
+        }
         if cleared {
             return true;
         }
@@ -699,6 +702,13 @@ impl Since {
                 continue;
             }
             if next == was {
+                if self.load.load_panicked.load(SeqCst) {
+                    let now = self.load.over.load(SeqCst);
+                    if now != was {
+                        was = now;
+                        continue;
+                    }
+                }
                 // A smaller part can let a ticket fit without clearing a mark.
                 if notify_resized {
                     let _ = load_limits.resized(self.pool);
@@ -803,11 +813,17 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// Contains a panic from [`Worker::load`]: releases its payload and warns once per membership
-/// with the worker's masked address.
+/// Contains a panic from [`Worker::load`]: latches `panicked`, releases the payload, and warns
+/// once per failure episode with the worker's masked address.
 #[cold]
 #[inline(never)]
-pub(super) fn unread(worker: &dyn Worker, warned: &AtomicBool, panic: Box<dyn Any + Send>) {
+pub(super) fn unread(
+    worker: &dyn Worker,
+    panicked: &AtomicBool,
+    warned: &AtomicBool,
+    panic: Box<dyn Any + Send>,
+) {
+    panicked.store(true, SeqCst);
     release(panic);
     if !warned.swap(true, Relaxed) {
         contained(|| {

@@ -2931,8 +2931,7 @@ impl Tickets {
 }
 
 /// Ensures a leaving ticket's booked turn, unbook latch hold, and empty-order
-/// `WAITS` flag are still released if a refresh on a custom unobservable worker
-/// panics.
+/// `WAITS` flag are still released if a non-`load()` panic unwinds a refresh.
 struct LeftCleanup<'a, R: Room> {
     room: &'a R,
     part: Part,
@@ -2949,6 +2948,8 @@ impl<R: Room> Drop for LeftCleanup<'_, R> {
             if !held {
                 held = self.room.begin_unbook_hold();
             }
+            #[cfg(test)]
+            tests::run_at_the_left_cleanup_unbook();
             self.room.unbook(self.part, self.pools);
             if held {
                 self.room.mark_unobservable_stale();
