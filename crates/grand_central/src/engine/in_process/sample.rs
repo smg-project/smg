@@ -1,17 +1,13 @@
 //! Each thread counts independently; a change of spec number or generation resets the count.
 
-use std::{
-    cell::Cell,
-    panic::{catch_unwind, AssertUnwindSafe},
-    time::Instant,
-};
+use std::{cell::Cell, time::Instant};
 
 use super::{with_shadow::Beside, InProcess, Loaded, PoolMembers};
 use crate::engine::{
     decision::Decision,
     decision_engine::{AlonePick, DecideOutcome, Request, RequestMaker},
     explain::{shadow::Shadowed, DecisionRecord, SampleCount},
-    framework::{release, Engine},
+    framework::Engine,
     records,
     view::Phase,
 };
@@ -46,13 +42,15 @@ fn found_by<'m>(maker: &'m impl RequestMaker, own_id: &'m [u8]) -> &'m [u8] {
     }
 }
 
-/// Sampling runs behind an already-committed decision; isolate host callback panics.
+/// Sampling runs behind an already-committed decision: isolate host callback panics and count
+/// them as held decision faults.
 #[cold]
 #[inline(never)]
-fn sampled(record: impl FnOnce()) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(record)) {
-        release(payload);
-    }
+fn sampled(own: Loaded<'_, '_>, record: impl FnOnce()) {
+    let _ = own.caught(|| {
+        record();
+        Ok(())
+    });
 }
 
 #[inline(always)]
@@ -65,7 +63,9 @@ pub(super) fn whole(
     beside: Option<Beside>,
 ) {
     if own.document.samples {
-        sampled(|| made_and_counted(own, maker, request, at, written, beside));
+        sampled(own, || {
+            made_and_counted(own, maker, request, at, written, beside);
+        });
     }
 }
 
@@ -95,7 +95,9 @@ pub(super) fn noted(
     binding_at: Option<usize>,
 ) {
     if own.document.samples {
-        sampled(|| asked_and_counted(own, maker, at, written, binding_at));
+        sampled(own, || {
+            asked_and_counted(own, maker, at, written, binding_at);
+        });
     }
 }
 
@@ -139,6 +141,19 @@ fn counted(
 #[cold]
 #[inline(never)]
 pub(super) fn place(
+    own: Loaded<'_, '_>,
+    maker: &impl RequestMaker,
+    pick: AlonePick,
+    members: &PoolMembers,
+    clock: impl FnOnce() -> Instant,
+    binding_at: Option<usize>,
+) {
+    sampled(own, || {
+        place_inner(own, maker, pick, members, clock, binding_at);
+    });
+}
+
+fn place_inner(
     own: Loaded<'_, '_>,
     maker: &impl RequestMaker,
     pick: AlonePick,

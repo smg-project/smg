@@ -27,7 +27,7 @@ pub(crate) struct Paid {
     counts: Counts,
     /// Kept when its end is counted: a request whose turn came starved is never put out.
     starved: bool,
-    /// Set on unwind-restored turns whose admission decision was already counted once.
+    /// Set on unwind-restored records whose admission decision was already counted once.
     unwound: bool,
 }
 
@@ -50,7 +50,7 @@ impl Paid {
             deadline,
             counts: Counts::Nothing,
             starved: ticket.starved,
-            unwound: true,
+            unwound: false,
         }
     }
 
@@ -269,7 +269,8 @@ pub(in crate::engine::in_process) fn clear_taken_cached() {
 
 pub(in crate::engine::in_process) fn pop_taken(restore: bool) {
     let popped = TAKEN.with_borrow_mut(Vec::pop);
-    if let Some((t, id, p)) = popped.filter(|_| restore && thread::panicking()) {
+    if let Some((t, id, mut p)) = popped.filter(|_| restore && thread::panicking()) {
+        p.unwound = true;
         let mut file = t.file.lock();
         if !file.tickets.contains_key(&id) {
             file.charged_here.0.entry(id).or_insert(p);

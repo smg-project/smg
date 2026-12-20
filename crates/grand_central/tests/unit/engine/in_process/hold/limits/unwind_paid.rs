@@ -909,14 +909,44 @@ async fn sampling_header_panic_after_keep_does_not_fault_or_double_charge() {
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
 
+    let faults = engine.faults();
     header_panics.store(true, Ordering::SeqCst);
     let placed = place(Some(ticket), None)
         .expect("sampling header panic must not fault a completed decision or lose paid state");
     assert!(!header_panics.load(Ordering::SeqCst));
+    assert_eq!(
+        engine.faults(),
+        faults + 1,
+        "sampling panic must count toward decision faults"
+    );
     assert_eq!(limit_judged(engine), (2, 0));
     assert!(engine.explained(b"req-after").is_none());
     drop(placed);
     assert_eq!(held(engine), (vec![0.0], 0));
+
+    let mut plain_doc = stock("round_robin");
+    plain_doc.generation = 1;
+    plain_doc.explain.sample = 1;
+    let plain_engine = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate(&plain_doc).expect("plain sampling spec validates"),
+    )));
+    let plain_members = PublishedList::new(pool(1));
+    let plain_faults = plain_engine.faults();
+    header_panics.store(true, Ordering::SeqCst);
+    let plain_placed = plain_engine
+        .place(&PlaceRequest {
+            headers: &headers,
+            explain_id_header: Some("x-explain-id"),
+            ..request(0, 0, None, WorkerLists::Single(plain_members.lent()))
+        })
+        .expect("alone-pick sampling header panic must not fault placement");
+    assert!(!header_panics.load(Ordering::SeqCst));
+    assert_eq!(
+        plain_engine.faults(),
+        plain_faults + 1,
+        "alone-pick sampling panic must count toward decision faults"
+    );
+    drop(plain_placed);
 }
 
 #[tokio::test]
@@ -957,4 +987,71 @@ async fn give_up_after_unwind_clears_restored_paid_record() {
     );
     let after = place(Some(ticket)).map(|_| ());
     assert!(shed_by_limit(&after), "{after:?}");
+}
+
+#[test]
+fn lead_taken_arrival_that_unwinds_does_not_inflate_admission_counts() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
+        }]
+    });
+    let (doc, armed, catalog) = with_panic_filter(stock("round_robin"), load_limits, 1);
+    let engine = make_engine(&doc, &catalog);
+    let members = PublishedList::new(pool(1));
+    let gw = GatewayId(21);
+    let term1 = 1 << LeaseId::MINTED_UNDER;
+    let term3 = 3 << LeaseId::MINTED_UNDER;
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(1);
+    let busy = load_snapshot(&[1], t0);
+    let idle = load_snapshot(&[0], t1);
+
+    let ask = |ticket: Option<u64>, term: u64, loads: &Arc<LoadSnapshot>, at: Instant| {
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        asks.loads = Some(Arc::clone(loads));
+        let asker = Asker {
+            minted_under: term,
+            ..asker_for(ticket, gw)
+        };
+        let in_force = engine.in_force();
+        engine
+            .under(&in_force)
+            .for_ticket(ticket, gw)
+            .decide_without_lease_beside(&asks, Some(&asker), at, None)
+            .map(|(decision, _)| decision)
+    };
+
+    engine.reported(&busy, t0);
+    let Decision::Queue(queued) = ask(None, term1, &busy, t0).expect("queues") else {
+        panic!("controller arrival must queue while busy");
+    };
+    let id = queued.ticket;
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 0);
+
+    let in_force = engine.in_force();
+    assert!(engine.tickets.lead_taken(&*in_force, term3, t1));
+    drop(in_force);
+
+    engine.reported(&idle, t1);
+    armed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ask(Some(id), term3, &idle, t1).err(),
+        Some(DecisionRefused::Faulted)
+    );
+    assert!(!armed.load(Ordering::SeqCst));
+    assert!(engine.tickets.own_for(id, gw, "batch", MODEL, FIRST));
+
+    let retry = ask(Some(id), term3, &idle, t1 + Duration::from_millis(1)).expect("retry places");
+    assert!(matches!(retry, Decision::Pick(_)), "{retry:?}");
+    assert_eq!(limit_judged(engine), (1, 0));
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        0,
+        "restored lead-taken retry must not inflate passed admission count"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
 }
