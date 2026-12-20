@@ -60,9 +60,10 @@ def clear_class_workers() -> None:
 
 
 # The tokenizers that encoded an answer, by model directory, each ready to
-# encode and decode (``_tokenizer``), and whether each decoder uses ByteFallback.
+# encode and decode (``_tokenizer``), and the raw ``<0xHH>`` byte token ids
+# for directories whose decoder uses ByteFallback (``None`` otherwise).
 _TOKENIZERS: dict[str, Any] = {}
-_HAS_BYTE_FALLBACK: dict[str, bool] = {}
+_BYTE_FALLBACK_IDS: dict[str, frozenset[int] | None] = {}
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
@@ -77,12 +78,8 @@ def _decoder_has_byte_fallback(decoder: Any) -> bool:
     return False
 
 
-def _is_byte_token(tokenizer: Any, token_id: int) -> bool:
-    """Whether ``token_id`` is a ``<0xHH>`` byte token as ``ByteFallback`` reads it."""
-    id_to_token = getattr(tokenizer, "id_to_token", None)
-    if id_to_token is None:
-        return False
-    token = id_to_token(token_id)
+def _is_byte_token_text(token: Any) -> bool:
+    """Whether ``token`` is a ``<0xHH>`` byte spelling as ``ByteFallback`` reads it."""
     if (
         not isinstance(token, str)
         or len(token) != 6
@@ -91,6 +88,38 @@ def _is_byte_token(tokenizer: Any, token_id: int) -> bool:
         return False
     high, low = token[3], token[4]
     return low in _HEX_DIGITS and (high in _HEX_DIGITS or high == "+")
+
+
+def _raw_byte_token_ids(config: dict[str, Any]) -> frozenset[int]:
+    """Token ids whose raw vocab/added text is a ``<0xHH>`` byte token, or
+    normalized added tokens under a normalizer (whose 0.23+ decode spelling can
+    normalize to ``<0xHH>`` even when 0.22's ``id_to_token`` returns raw content)."""
+    ids: set[int] = set()
+    vocab = (config.get("model") or {}).get("vocab")
+    if isinstance(vocab, dict):
+        for token, token_id in vocab.items():
+            if _is_byte_token_text(token) and isinstance(token_id, int):
+                ids.add(token_id)
+    elif isinstance(vocab, list):
+        for token_id, entry in enumerate(vocab):
+            if isinstance(entry, list) and entry and _is_byte_token_text(entry[0]):
+                ids.add(token_id)
+    has_normalizer = config.get("normalizer") is not None
+    for entry in config.get("added_tokens") or ():
+        if isinstance(entry, dict) and (
+            _is_byte_token_text(entry.get("content"))
+            or (has_normalizer and entry.get("normalized"))
+        ):
+            token_id = entry.get("id")
+            if isinstance(token_id, int):
+                ids.add(token_id)
+    return frozenset(ids)
+
+
+def _is_byte_like(tokenizer: Any, token_id: int, raw_byte_ids: frozenset[int]) -> bool:
+    """Superset of Rust's ``byte_fallback_values``: raw vocab/added ``<0xHH>`` or
+    normalized ``id_to_token`` spelling."""
+    return token_id in raw_byte_ids or _is_byte_token_text(tokenizer.id_to_token(token_id))
 
 
 def _tokenizer(model_dir: str) -> Any:
@@ -110,9 +139,14 @@ def _tokenizer(model_dir: str) -> Any:
         if compile_tokenizer is not None:
             tokenizer = compile_tokenizer()
         with open(path, encoding="utf-8") as handle:
-            has_byte_fallback = _decoder_has_byte_fallback(json.load(handle).get("decoder"))
+            config = json.load(handle)
+        byte_ids = (
+            _raw_byte_token_ids(config)
+            if _decoder_has_byte_fallback(config.get("decoder"))
+            else None
+        )
         _TOKENIZERS[model_dir] = tokenizer
-        _HAS_BYTE_FALLBACK[model_dir] = has_byte_fallback
+        _BYTE_FALLBACK_IDS[model_dir] = byte_ids
     return tokenizer
 
 
@@ -123,7 +157,7 @@ def _validate_rolling_window(
     text: str,
     advice: str,
     *,
-    has_byte_fallback: bool = False,
+    byte_fallback_ids: frozenset[int] | None = None,
 ) -> None:
     """Verify each piece matches the rolling-window streaming decode delta
     (``DecodeStream`` and the gateway's ``stepped`` / ``step_decode_lenient_into``)."""
@@ -131,30 +165,6 @@ def _validate_rolling_window(
     prefix = ""
     prefix_index = 0
     for step, (token_id, piece) in enumerate(zip(ids, pieces), start=1):
-        if has_byte_fallback and not prefix and 0 < prefix_index == len(window):
-            stable_seed_end = next(
-                (
-                    i + 1
-                    for i in range(prefix_index - 1, -1, -1)
-                    if not _is_byte_token(tokenizer, window[i])
-                ),
-                0,
-            )
-            if stable_seed_end < prefix_index:
-                window = window[:stable_seed_end]
-                prefix_index = stable_seed_end
-                prefix = tokenizer.decode(window, skip_special_tokens=False) if window else ""
-        if (
-            has_byte_fallback
-            and 0 < prefix_index == len(window)
-            and prefix == "\ufffd" * prefix_index
-            and _is_byte_token(tokenizer, window[prefix_index - 1])
-            and _is_byte_token(tokenizer, token_id)
-        ):
-            raise ValueError(
-                f"{text!r}: streaming window decode at id {step} treats prefix {prefix!r} as a "
-                f"lost byte run and emits '\ufffd', not full-prefix piece {piece!r}; {advice}"
-            )
         if not prefix and window:
             prefix = tokenizer.decode(window, skip_special_tokens=False)
             if prefix.endswith("\ufffd"):
@@ -174,11 +184,31 @@ def _validate_rolling_window(
                 f"{text!r}: streaming window decode at id {step} emits {delta!r}, not full-prefix "
                 f"piece {piece!r}; {advice}"
             )
-        if delta and step < len(ids):
-            new_prefix_index = len(window) - prefix_index
-            window = window[prefix_index:]
-            prefix = tokenizer.decode(window, skip_special_tokens=False)
-            prefix_index = new_prefix_index
+        if delta:
+            if step < len(ids) or byte_fallback_ids is not None:
+                new_prefix_index = len(window) - prefix_index
+                window = window[prefix_index:]
+                prefix = tokenizer.decode(window, skip_special_tokens=False)
+                prefix_index = new_prefix_index
+                if byte_fallback_ids is not None and (
+                    prefix.endswith("\ufffd")
+                    or (
+                        step < len(ids)
+                        and not prefix
+                        and any(_is_byte_like(tokenizer, tid, byte_fallback_ids) for tid in window)
+                    )
+                ):
+                    raise ValueError(
+                        f"{text!r}: streaming window decode at id {step} retains ByteFallback "
+                        f"prefix {prefix!r}; {advice}"
+                    )
+        elif byte_fallback_ids is not None and (
+            len(window) - prefix_index >= 4 or step == len(ids)
+        ):
+            raise ValueError(
+                f"{text!r}: streaming window decode at id {step} leaves "
+                f"{len(window) - prefix_index} pending ids under ByteFallback; {advice}"
+            )
 
 
 def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
@@ -250,7 +280,7 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
         pieces,
         text,
         advice,
-        has_byte_fallback=_HAS_BYTE_FALLBACK.get(model_dir, False),
+        byte_fallback_ids=_BYTE_FALLBACK_IDS.get(model_dir),
     )
     return ids, pieces
 

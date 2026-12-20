@@ -21,7 +21,7 @@ from infra.worker import Worker
 answers_module = importlib.import_module("fixtures.mock_answers")
 
 
-def _model_dir(path, model, pre_tokenizer, decoder=None, added_tokens=None):
+def _model_dir(path, model, pre_tokenizer, decoder=None, added_tokens=None, normalizer=None):
     """A model directory holding ``tokenizer.json`` of ``model``,
     ``pre_tokenizer`` and ``decoder``, written as the file a model ships:
     every tokenizers release loads it, where the Python API to build one
@@ -31,7 +31,7 @@ def _model_dir(path, model, pre_tokenizer, decoder=None, added_tokens=None):
         "truncation": None,
         "padding": None,
         "added_tokens": list(added_tokens or ()),
-        "normalizer": None,
+        "normalizer": normalizer,
         "pre_tokenizer": pre_tokenizer,
         "post_processor": None,
         "decoder": decoder,
@@ -94,14 +94,21 @@ def byte_model_dir(tmp_path):
     return _byte_level_bpe(tmp_path, vocab, whole_words=False)
 
 
-def _byte_fallback_model(path, extra_decoders=()):
+def _byte_fallback_model(
+    path,
+    extra_decoders=(),
+    *,
+    before_decoders=(),
+    added_tokens=None,
+    normalizer=None,
+):
     vocab = {"<unk>": 0, **{f"<0x{byte:02X}>": byte + 1 for byte in range(256)}}
     model = _bpe(vocab, unk_token="<unk>", byte_fallback=True)
     decoder = {
         "type": "Sequence",
-        "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}, *extra_decoders],
+        "decoders": [*before_decoders, {"type": "ByteFallback"}, {"type": "Fuse"}, *extra_decoders],
     }
-    return _model_dir(path, model, None, decoder)
+    return _model_dir(path, model, None, decoder, added_tokens=added_tokens, normalizer=normalizer)
 
 
 @pytest.fixture
@@ -135,6 +142,80 @@ def empty_prefix_fallback_model_dir(tmp_path):
             {"type": "Replace", "pattern": {"Regex": "^b"}, "content": ""},
         ],
     )
+
+
+@pytest.fixture
+def normalized_byte_fallback_model_dir(tmp_path):
+    """A ByteFallback directory with added token ``N`` normalized to ``<0x41>``,
+    a ``Replace(<0x41> -> N)`` stage ahead of ByteFallback, and ``^N$ -> ""``
+    after Fuse."""
+    added = [
+        {
+            "id": 257,
+            "content": "N",
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": True,
+            "special": False,
+        }
+    ]
+    return _byte_fallback_model(
+        tmp_path,
+        [{"type": "Replace", "pattern": {"Regex": "^N$"}, "content": ""}],
+        before_decoders=[{"type": "Replace", "pattern": {"String": "<0x41>"}, "content": "N"}],
+        added_tokens=added,
+        normalizer={"type": "Replace", "pattern": {"String": "N"}, "content": "<0x41>"},
+    )
+
+
+@pytest.fixture
+def lost_pending_fallback_model_dir(tmp_path):
+    """A ByteFallback directory where ``^b$ -> ""`` plus post-Fuse regexes leave
+    four pending byte tokens that trigger ``lost_pending_run`` at token 7."""
+    return _byte_fallback_model(
+        tmp_path,
+        [
+            {"type": "Replace", "pattern": {"Regex": "^b$"}, "content": ""},
+            {"type": "Replace", "pattern": {"Regex": "^\ufffd{3}$"}, "content": "ab\u00e9"},
+            {"type": "Replace", "pattern": {"Regex": "^\ufffd$|\u00e9x*$"}, "content": "\u00e9xxx"},
+        ],
+    )
+
+
+@pytest.fixture
+def four_pending_fallback_model_dir(tmp_path):
+    """A ByteFallback directory where ``^ax{1,4}$ -> a`` keeps four empty-delta
+    byte tokens pending behind non-empty prefix ``a``."""
+    return _byte_fallback_model(
+        tmp_path,
+        [{"type": "Replace", "pattern": {"Regex": "^ax{1,4}$"}, "content": "a"}],
+    )
+
+
+@pytest.fixture
+def sentencepiece_fallback_model_dir(tmp_path):
+    """A Llama 2 / TinyLlama-shaped ByteFallback chain where a standalone ``▁``
+    token decodes to ``""`` after ``Strip`` without being a byte token."""
+    vocab = {
+        "<unk>": 0,
+        **{f"<0x{byte:02X}>": byte + 1 for byte in range(256)},
+        "▁": 257,
+        "▁The": 258,
+        "▁capital": 259,
+    }
+    model = _bpe(vocab, unk_token="<unk>", byte_fallback=True, ignore_merges=True)
+    decoder = {
+        "type": "Sequence",
+        "decoders": [
+            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            {"type": "ByteFallback"},
+            {"type": "Fuse"},
+            {"type": "Strip", "content": " ", "start": 1, "stop": 0},
+        ],
+    }
+    pre = {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": True}
+    return _model_dir(tmp_path, model, pre, decoder)
 
 
 @pytest.fixture
@@ -461,18 +542,35 @@ def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
             "abcd",
             "streaming window decode at id 4 emits 'X', not full-prefix piece 'd'",
         ),
-        # ByteFallback with ^b -> U+FFFD: retained prefix U+FFFD triggers lost_byte on id 3.
+        # ByteFallback with ^b -> U+FFFD: retained prefix U+FFFD can trigger tainted_run.
         (
             "tainted_fallback_model_dir",
             "abc",
-            "streaming window decode at id 3 treats prefix '\ufffd' as a lost byte run "
-            "and emits '\ufffd', not full-prefix piece 'c'",
+            "streaming window decode at id 2 retains ByteFallback prefix '\ufffd'",
         ),
-        # ByteFallback with ^b -> "" and ^c$ -> X: empty byte prefix is truncated before id 3.
+        # ByteFallback with ^b -> "" and ^c$ -> X: empty retained byte prefix can be truncated.
         (
             "empty_prefix_fallback_model_dir",
             "abc",
-            "streaming window decode at id 3 emits 'X', not full-prefix piece 'c'",
+            "streaming window decode at id 2 retains ByteFallback prefix ''",
+        ),
+        # Normalized added token N -> <0x41> with Replace(<0x41> -> N) ahead of ByteFallback.
+        (
+            "normalized_byte_fallback_model_dir",
+            "xNz",
+            "streaming window decode at id 2 retains ByteFallback prefix ''",
+        ),
+        # ByteFallback with ^b$ -> "" and post-Fuse regexes leaving four pending byte tokens.
+        (
+            "lost_pending_fallback_model_dir",
+            "ab\u00e9xxx",
+            "streaming window decode at id 2 retains ByteFallback prefix ''",
+        ),
+        # ByteFallback with non-empty prefix 'a' and four consecutive empty-delta byte tokens.
+        (
+            "four_pending_fallback_model_dir",
+            "axxxxy",
+            "streaming window decode at id 5 leaves 4 pending ids under ByteFallback",
         ),
     ],
 )
@@ -497,6 +595,16 @@ def test_a_replacement_character_only_in_the_retained_window_prefix_is_accepted(
     pieces, ids = _posted_pieces(monkeypatch, retained_prefix_replacement_model_dir, "abc")
     assert pieces == ["a", "b", "c"]
     assert ids == [0, 1, 2]
+
+
+def test_a_non_byte_empty_prefix_under_byte_fallback_is_accepted(
+    monkeypatch, sentencepiece_fallback_model_dir
+):
+    # A standalone ▁ token decodes to "" after Strip(" ", 1, 0), as in a double space
+    # on Llama 2 / TinyLlama, without being a ByteFallback byte token.
+    pieces, ids = _posted_pieces(monkeypatch, sentencepiece_fallback_model_dir, "The  capital")
+    assert pieces == ["The", " ", " capital"]
+    assert ids == [258, 257, 259]
 
 
 @pytest.mark.parametrize(
