@@ -39,8 +39,9 @@ folder, and no other package. In such a package:
   run nowhere.
 
 A gate is a test gate only where it cannot hold without `test`: the plain
-`cfg(test)`, or an `all` with such a member. An `any` with another member, or a
-`not`, gates product code too.
+`cfg(test)`, an `all` with such a member, or an equivalent predicate such as
+`any(false, test)` or `not(not(test))`. An `any` with a member that holds
+without `test`, or a `not` of `test`, gates product code too.
 
 A package in mid-move says so by a file `tests/unit/MOVING.md`. There the first
 rule is not asked: a test module that has not moved yet may stand under `src`,
@@ -159,7 +160,7 @@ def string_span(text, at):
 
     try:
         return ESCAPE.sub(character, close.group()[:-1]), close.end()
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -692,24 +693,39 @@ class Source:
     def inline_layers(self, at, own, folder, in_test=False, start_guard=CONST_TRUE):
         """Layered transition DAG of enclosing inline-module folders for `at`.
         Layer 0 holds `(folder, own)`; each later layer holds deduplicated
-        `(place, [(prev_idx, edge_guard), ...])` entries."""
+        `(place, [(prev_idx, edge_guard), ...])` entries with impossible
+        transitions pruned against accumulated predecessor invariants."""
+        env = {TEST_ATOM: True} if in_test else None
+        init_guard = simplify(start_guard, env)
+        if not is_sat(init_guard):
+            init_guard = CONST_TRUE
         layers = [[((folder, own), [])]]
+        invs = [init_guard]
         for head, start, end, name in self.inline:
             if not start < at < end:
                 continue
-            paths, uncovered = guarded_paths_of(self.attributes(head)[0], in_test, start_guard)
+            paths, uncovered = guarded_paths_of(self.attributes(head)[0], in_test, init_guard)
             index = {}
             next_layer = []
+            next_terms = []
 
             def add_edge(place, prev_idx, edge_guard):
+                if edge_guard == CONST_TRUE:
+                    cond = invs[prev_idx]
+                else:
+                    cond = simplify(("all", (invs[prev_idx], edge_guard)), env)
+                    if not is_sat(cond):
+                        return
                 idx = index.get(place)
                 if idx is None:
                     idx = len(next_layer)
                     index[place] = idx
                     next_layer.append((place, []))
+                    next_terms.append([])
                 edge = (prev_idx, edge_guard)
                 if edge not in next_layer[idx][1]:
                     next_layer[idx][1].append(edge)
+                    next_terms[idx].append(cond)
 
             for prev_idx, (state, _) in enumerate(layers[-1]):
                 base, parent = state if len(layers) == 1 else (state, state)
@@ -720,6 +736,7 @@ class Source:
                         posixpath.normpath(posixpath.join(parent, raw(name))), prev_idx, uncovered
                     )
             layers.append(next_layer)
+            invs = [_merge_inv(terms, env) for terms in next_terms]
         return layers
 
     def in_macro(self, at):
@@ -826,6 +843,32 @@ class Source:
     def disabled_gate(self, at):
         """The outermost never-true cfg covering the item at `at`, as (place, text), or None."""
         return self.item_gate(at)[0]
+
+
+def _expr_size(expr):
+    """Total AST node count of `expr`."""
+    kind, payload = expr
+    if kind in ("const", "var"):
+        return 1
+    if kind == "not":
+        return 1 + _expr_size(payload)
+    return 1 + sum(_expr_size(item) for item in payload)
+
+
+def _merge_inv(terms, env):
+    """Sound necessary condition for reaching a folder via any guard in `terms`."""
+    if len(terms) == 1:
+        return terms[0]
+    merged = simplify(("any", tuple(terms)), env)
+    if _expr_size(merged) <= 64:
+        return merged
+    common = None
+    for term in terms:
+        parts = set(term[1]) if term[0] == "all" else {term}
+        common = parts if common is None else common & parts
+        if not common:
+            return CONST_TRUE
+    return simplify(("all", tuple(sorted(common, key=repr))), env)
 
 
 def _dag_reaches(layers, target_idx, start_guard, child_guard, env):

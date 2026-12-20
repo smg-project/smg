@@ -1932,6 +1932,7 @@ def test_cfg_key_value_string_spans_and_malformed_predicates(tmp_path):
             '#[cfg(all(true = "x", not(true = "x")))]\nmod bad_true_kv;\n'
             "#[cfg(all(not(), not(not())))]\nmod bad_not;\n"
             "#[cfg(all(unix\n)]\nmod unclosed;\n"
+            '#[cfg(feature = "\\u{80000000}")]\nmod huge_unicode;\n'
         ),
         "tests/suite/diff_val.rs": "",
         "tests/suite/comma_val.rs": "",
@@ -1941,6 +1942,7 @@ def test_cfg_key_value_string_spans_and_malformed_predicates(tmp_path):
         "tests/suite/bad_true_kv.rs": "",
         "tests/suite/bad_not.rs": "",
         "tests/suite/unclosed.rs": "",
+        "tests/suite/huge_unicode.rs": "",
     }
     assert faults(tmp_path / "distinct", distinct_and_opaque) == []
 
@@ -2207,6 +2209,60 @@ def test_nested_inline_cfg_attr_folders_do_not_grow_exponentially():
     assert len(targets) == 2 * (depth + 1)
 
 
+def test_repeated_flag_nested_inline_modules_prune_unreachable_folders(tmp_path):
+    depth = 14
+    repeated = (
+        "".join(f'#[cfg_attr(unix, path = "u")]\nmod m{i} {{\n' for i in range(depth))
+        + "mod cases;\n"
+        + "}\n" * depth
+    )
+    src = layout.Source(repeated)
+    at = src.mods[-1][0]
+    layers = src.inline_layers(at, "tests/suite", "tests/suite")
+    assert len(layers[-1]) == 2
+    assert sum(len(edges) for layer in layers for _, edges in layer) == 2 * depth
+    targets = layout.mod_targets(
+        src,
+        at,
+        "cases",
+        [f"m{i}" for i in range(depth)],
+        "tests/suite",
+        "tests/suite",
+        False,
+        layout.CONST_TRUE,
+    )
+    all_u = "/".join(["u"] * depth)
+    all_m = "/".join(f"m{i}" for i in range(depth))
+    assert {path for path, _ in targets} == {
+        f"tests/suite/{all_u}/cases.rs",
+        f"tests/suite/{all_u}/cases/mod.rs",
+        f"tests/suite/{all_m}/cases.rs",
+        f"tests/suite/{all_m}/cases/mod.rs",
+    }
+
+    mixed = "/".join(["u", *(f"m{i}" for i in range(1, depth))])
+    files = {
+        "tests/suite/main.rs": repeated,
+        f"tests/suite/{all_u}/cases.rs": "",
+        f"tests/suite/{all_m}/cases.rs": "",
+        f"tests/suite/{mixed}/cases.rs": "",
+    }
+    assert faults(tmp_path / "repeated", files) == [f"tests/suite/{mixed}/cases.rs: {UNBUILT}"]
+
+    disjunctive = (
+        "".join(
+            f'#[cfg_attr(a, path = "u")]\n#[cfg_attr(b, path = "u")]\nmod m{i} {{\n'
+            for i in range(depth)
+        )
+        + "mod cases;\n"
+        + "}\n" * depth
+    )
+    disj_src = layout.Source(disjunctive)
+    disj_layers = disj_src.inline_layers(disj_src.mods[-1][0], "tests/suite", "tests/suite")
+    assert len(disj_layers[-1]) == 2
+    assert sum(len(edges) for layer in disj_layers for _, edges in layer) == 3 * depth
+
+
 def test_solver_budget_exhaustion_falls_back_conservatively(tmp_path, monkeypatch):
     # Unsatisfiable 2-variable 4-clause CNF requires branching; SAT_STEP_LIMIT = 0 accepts safely.
     four_clause = {
@@ -2309,6 +2365,15 @@ def test_parse_cfg_normalizes_raw_identifiers_and_string_literals():
         "all",
         (("any", (("var", layout.TEST_ATOM),)), ("not", ("var", ("unix", None)))),
     )
-    for bad in ('true = "x"', "all(unix", "not()", "not(a, b)", 'feature = "\\u{110000}"', ""):
+    for bad in (
+        'true = "x"',
+        "all(unix",
+        "not()",
+        "not(a, b)",
+        'feature = "\\u{110000}"',
+        'feature = "\\u{80000000}"',
+        'feature = "\\u{FFFFFFFFFFFFFFFF}"',
+        "",
+    ):
         parsed = parse(bad)
         assert parsed[0] == "var" and parsed[1][0] == "?", (bad, parsed)
