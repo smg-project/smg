@@ -66,16 +66,40 @@ pub struct KimiDeveloperExt {
 
 impl ProviderExt for KimiSystemExt {
     const PROFILE: ProviderProfile = ProviderProfile::Kimi;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        let Self { tools } = self;
+        tools.is_none()
+    }
 }
 
 impl ProviderExt for KimiUserExt {
     const PROFILE: ProviderProfile = ProviderProfile::Kimi;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        let Self { tools } = self;
+        tools.is_none()
+    }
 }
 
 impl ProviderExt for KimiAssistantExt {
     const PROFILE: ProviderProfile = ProviderProfile::Kimi;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        let Self { tools } = self;
+        tools.is_none()
+    }
 }
 
 impl ProviderExt for KimiDeveloperExt {
     const PROFILE: ProviderProfile = ProviderProfile::Kimi;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        let Self { tools } = self;
+        tools.is_none()
+    }
 }
