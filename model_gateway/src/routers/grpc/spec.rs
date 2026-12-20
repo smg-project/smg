@@ -128,9 +128,21 @@ impl ChatResponseSpec {
         provider: ProviderProfile,
         assignment: Assignment,
     ) -> Self {
+        Self::for_dispatch(request, provider, assignment, None)
+    }
+
+    /// Preserve the alias's batching rule within the selected provider.
+    pub(crate) fn for_dispatch(
+        request: &ChatCompletionRequest,
+        provider: ProviderProfile,
+        assignment: Assignment,
+        alias_wire: Option<Wire>,
+    ) -> Self {
         let table_reads = assignment.format.reads_calls_without_tools();
         Self {
-            wire: Wire::of(provider, &request.model),
+            wire: alias_wire
+                .filter(|_| provider == ProviderProfile::Minimax)
+                .unwrap_or_else(|| Wire::of(provider, &request.model)),
             tool_choice: request.tool_choice.clone(),
             tools: scans_for_tool_calls_for(request, provider, table_reads)
                 .then(|| request.shared_tool_list_for(provider)),

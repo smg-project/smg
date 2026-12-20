@@ -2892,6 +2892,65 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
     }
 }
 
+/// Dispatch uses the canonical worker but keeps the same stream contract as HTTP.
+#[tokio::test]
+async fn m31_flash_batching_follows_the_requested_alias() {
+    use openai_protocol::profile::ProviderProfile;
+
+    use crate::routers::grpc::{
+        context::RequestContext, regular::symphony::Assignment, spec::ChatResponseSpec, wire::Wire,
+    };
+
+    let aliases = [
+        (
+            "MiniMax-M3-strict",
+            "MiniMax-M3.1-Flash-worker",
+            Wire::Minimax,
+        ),
+        (
+            "MiniMax-M3.1-Flash-fast",
+            "MiniMax-M3-worker",
+            Wire::MinimaxM31Flash,
+        ),
+        (
+            "MiniMax-M3.1-Flash-public",
+            "shared-chat-worker",
+            Wire::MinimaxM31Flash,
+        ),
+        ("MiniMax-M3-public", "shared-chat-worker", Wire::Minimax),
+    ];
+    ProviderProfile::register_model_aliases(aliases.map(|(alias, id, _)| (alias, id)));
+    for (alias, canonical, expected) in aliases {
+        let app = grpc_ctx(regular_routing_mode()).await;
+        register_worker(
+            &app,
+            "grpc://127.0.0.1:30001",
+            WorkerType::Regular,
+            ModelCard::new(canonical).with_alias(alias),
+        );
+        let router = GrpcRouter::new(&app, Mode::Regular).expect("router");
+        let (body, id) = router
+            .chat_request_for_pipeline(Arc::new(chat_request(alias, true)), alias)
+            .expect("valid chat request");
+        let ctx = RequestContext::for_resolved_chat(
+            body,
+            None,
+            id,
+            Arc::clone(&router.shared_components),
+        );
+        let request = ctx.chat_request_arc();
+        assert_eq!(request.model, canonical);
+        let spec = ChatResponseSpec::for_dispatch(
+            &request,
+            ProviderProfile::for_model(&request.model),
+            Assignment::plain(),
+            ctx.state.alias_wire,
+        );
+        assert_eq!(spec.wire, expected, "{alias}");
+        assert_eq!(spec.wire, Wire::for_model(alias));
+    }
+}
+
 #[tokio::test]
 async fn route_chat_and_responses_resolve_aliases_and_reject_unknown_or_removed_alias() {
     const CANONICAL: &str = "canonical-model";

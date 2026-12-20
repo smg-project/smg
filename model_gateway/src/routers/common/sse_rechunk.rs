@@ -192,7 +192,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
         }
     }
 
-    /// Start reasoning immediately but keep a five-character answer in one event.
+    /// Start reasoning immediately but keep an answer of `min_tail_chars` in one event.
     pub(crate) fn start_text_early(&mut self) {
         for (field, pending) in PAYLOAD_FIELDS.iter().zip(&mut self.fields) {
             pending.text_threshold = if *field == "content" {
