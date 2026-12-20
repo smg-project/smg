@@ -3791,7 +3791,14 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
 
     for (dtype, expected_large) in [
         (EncoderDtype::BFloat16, if gathered { 1 } else { 2 }),
-        (EncoderDtype::Float16, 2),
+        (
+            EncoderDtype::Float16,
+            if pixtral_f16_one_pass_expected() {
+                1
+            } else {
+                2
+            },
+        ),
         (EncoderDtype::Float32, if gathered { 1 } else { 2 }),
     ] {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
