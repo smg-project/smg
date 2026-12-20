@@ -64,7 +64,10 @@ fn real_threads() -> (impl Fn(usize, Wait) -> io::Result<()>, impl Fn(usize)) {
             wait();
             let _ = ended.send(());
         };
-        thread::Builder::new().spawn(waits).map(drop)
+        thread::Builder::new()
+            .name("waiter".to_owned())
+            .spawn(waits)
+            .map(drop)
     };
     let end = move |count: usize| {
         for _ in 0..count {
@@ -285,43 +288,51 @@ fn a_pool_rayon_held_before_the_start_stays_with_a_warning() {
     assert_eq!(second, Ok(false));
 }
 
+#[cfg(target_os = "linux")]
 fn wait_until_parked(thread_name: &str) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::{fs, time::Instant};
+    use std::{fs, path::Path, time::Instant};
 
-        let deadline = Instant::now() + WAIT;
-        while Instant::now() < deadline {
-            if let Ok(tasks) = fs::read_dir("/proc/self/task") {
-                for entry in tasks.flatten() {
-                    let path = entry.path();
-                    let Ok(comm) = fs::read_to_string(path.join("comm")) else {
-                        continue;
-                    };
-                    if comm.trim() != thread_name {
-                        continue;
-                    }
-                    if let Ok(stat) = fs::read_to_string(path.join("stat")) {
-                        let state = stat
-                            .rsplit_once(')')
-                            .and_then(|(_, rest)| rest.split_whitespace().next());
-                        if state == Some("S") {
-                            return;
-                        }
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(1));
+    let read_task = |path: &Path| match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(3) =>
+        {
+            None
         }
-        panic!("{thread_name} did not park in rayon::scope within {WAIT:?}");
+        Err(error) => panic!("read {}: {error}", path.display()),
+    };
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        let tasks = fs::read_dir("/proc/self/task").expect("read /proc/self/task");
+        for entry in tasks {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => panic!("read /proc/self/task entry: {error}"),
+            };
+            let path = entry.path();
+            let Some(comm) = read_task(&path.join("comm")) else {
+                continue;
+            };
+            if comm.trim() != thread_name {
+                continue;
+            }
+            let Some(stat) = read_task(&path.join("stat")) else {
+                continue;
+            };
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next());
+            if state == Some("S") {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = thread_name;
-        thread::sleep(Duration::from_millis(100));
-    }
+    panic!("{thread_name} did not park in rayon::scope within {WAIT:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn adopt_does_not_deadlock_when_the_sole_global_worker_calls_it() {
     let case = "adopt_does_not_deadlock_when_the_sole_global_worker_calls_it";
@@ -365,6 +376,7 @@ fn adopt_does_not_deadlock_when_the_sole_global_worker_calls_it() {
     assert!(inside.is_err(), "{inside:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn build_on_does_not_deadlock_when_the_sole_global_worker_calls_it() {
     let case = "build_on_does_not_deadlock_when_the_sole_global_worker_calls_it";
