@@ -542,5 +542,83 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+
+        // Draining after a mismatched element must preserve JSON syntax errors.
+        for bad in [
+            r#"{"model":"m","tokens":[-1,1e400]}"#,
+            r#"{"model":"m","tokens":[1,"x","\udc00"]}"#,
+        ] {
+            let err = serde_json::from_str::<DetokenizeRequest>(bad).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                serde_json::error::Category::Syntax,
+                "{bad}: {err}"
+            );
+        }
+        for bad in [
+            r#"{"model":"m","prompt":[1,1e400]}"#,
+            r#"{"model":"m","prompt":["ok","\udc00"]}"#,
+            r#"{"model":"m","prompt":{"a":1e400}}"#,
+        ] {
+            let err = serde_json::from_str::<TokenizeRequest>(bad).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                serde_json::error::Category::Syntax,
+                "{bad}: {err}"
+            );
+        }
+        for bad in ["[1,1e400]", r#"["ok","\udc00"]"#, r#"{"a":1e400}"#] {
+            let err = serde_json::from_str::<crate::common::StringOrArray>(bad).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                serde_json::error::Category::Syntax,
+                "{bad}: {err}"
+            );
+        }
+
+        assert_eq!(cautious_capacity::<u32>(Some(1024), 1), 1024);
+        assert_eq!(cautious_capacity::<u32>(Some(usize::MAX), 1), 1024);
+        assert_eq!(cautious_capacity::<u32>(Some(10), 1), 11);
+        assert_eq!(cautious_capacity::<u32>(None, 1), 0);
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn drained_syntax_errors_keep_invalid_json_code() {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{header::CONTENT_TYPE, Request, StatusCode},
+        };
+
+        use crate::validated::ValidatedJson;
+
+        async fn rejection_code<T>(body: &'static str) -> String
+        where
+            T: de::DeserializeOwned + Validate + Normalizable + Send + 'static,
+        {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = ValidatedJson::<T>::from_request(req, &())
+                .await
+                .err()
+                .expect("malformed body must be rejected");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            v["error"]["code"].as_str().unwrap().to_owned()
+        }
+
+        assert_eq!(
+            rejection_code::<DetokenizeRequest>(r#"{"model":"m","tokens":[-1,1e400]}"#).await,
+            "invalid_json"
+        );
+        assert_eq!(
+            rejection_code::<TokenizeRequest>(r#"{"model":"m","prompt":["ok","\udc00"]}"#).await,
+            "invalid_json"
+        );
     }
 }

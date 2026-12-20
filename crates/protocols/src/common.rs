@@ -264,8 +264,8 @@ pub(crate) trait FromStringOrArray: Sized {
 pub(crate) fn cautious_capacity<T>(size_hint: Option<usize>, extra: usize) -> usize {
     const MAX_PREALLOC_BYTES: usize = 4096;
     size_hint.map_or(0, |hint| {
-        hint.min(MAX_PREALLOC_BYTES / size_of::<T>().max(1))
-            .saturating_add(extra)
+        hint.saturating_add(extra)
+            .min(MAX_PREALLOC_BYTES / size_of::<T>().max(1))
     })
 }
 
@@ -280,17 +280,16 @@ pub(crate) fn untagged_enum_err<E: de::Error>(name: &'static str) -> E {
 #[cold]
 #[inline(never)]
 pub(crate) fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
-    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+    while seq.next_element_seed(crate::kind_read::Checked)?.is_some() {}
     Ok(())
 }
 
 #[cold]
 #[inline(never)]
 pub(crate) fn drain_map<'de, A: de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
-    while map
-        .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
-        .is_some()
-    {}
+    while map.next_key_seed(crate::kind_read::Checked)?.is_some() {
+        map.next_value_seed(crate::kind_read::Checked)?;
+    }
     Ok(())
 }
 
@@ -318,12 +317,12 @@ macro_rules! untagged_reject_other {
         fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { $on_other }
         #[cold]
         fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            d.deserialize_any(de::IgnoredAny)?;
+            serde::de::DeserializeSeed::deserialize($crate::kind_read::Checked, d)?;
             $on_other
         }
         #[cold]
         fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            d.deserialize_any(de::IgnoredAny)?;
+            serde::de::DeserializeSeed::deserialize($crate::kind_read::Checked, d)?;
             $on_other
         }
         #[cold]
