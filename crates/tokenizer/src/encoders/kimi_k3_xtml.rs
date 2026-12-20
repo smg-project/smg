@@ -2690,8 +2690,9 @@ mod tests {
         assert!(p_n < p_a && p_a < p_o, "got: {text}");
     }
 
-    /// Whenever `needs_tool_result_normalization` is false, rendering directly
-    /// matches rendering after `normalize_xtml_tool_result_messages` on both scan and map turns.
+    /// Rendering directly matches rendering after `normalize_xtml_tool_result_messages`
+    /// on every generated turn, scan or map. A clean turn takes the no-clone road, and
+    /// a dirty one is normalized from `find_dirty_tool_run`'s offset with its index.
     #[test]
     fn no_clone_prescan_matches_normalizer_over_generated_turns() {
         let mut seed = 0x2026_1218_c3b0_0001u64;

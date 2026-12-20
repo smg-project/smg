@@ -40,8 +40,8 @@ pub fn bytes() -> usize {
 }
 
 fn count_call(n: usize) {
-    CALLS.with(|calls| calls.set(calls.get() + 1));
-    BYTES.with(|b| b.set(b.get() + n));
+    CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
+    BYTES.with(|b| b.set(b.get().wrapping_add(n)));
 }
 
 pub struct Counting;

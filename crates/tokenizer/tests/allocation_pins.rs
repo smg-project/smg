@@ -15,7 +15,7 @@ mod common;
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use common::counting_alloc::{calls, Counting};
+use common::counting_alloc::{bytes, calls, Counting};
 use llm_tokenizer::{
     cache::L1Cache,
     chat_template::ChatTemplateParams,
@@ -1466,11 +1466,16 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
 fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     use serde_json::{json, Map, Value};
 
-    let body = "x".repeat(102_400);
+    const BODY_LEN: usize = 102_400;
+    let body = "x".repeat(BODY_LEN);
     let plain = vec![json!({"role": "user", "content": body})];
     let mut with_extra_obj = Map::new();
     with_extra_obj.insert("role".to_string(), Value::String("user".to_string()));
     with_extra_obj.insert("content".to_string(), Value::String(body));
+    with_extra_obj.insert(
+        "unused_payload".to_string(),
+        Value::String("b".repeat(BODY_LEN)),
+    );
     for i in 0..40 {
         with_extra_obj.insert(format!("ignored_{i}"), Value::String(format!("val_{i}")));
     }
@@ -1480,14 +1485,18 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         add_generation_prompt: true,
         ..Default::default()
     };
+    let b0 = bytes();
     let (plain_out, plain_calls) = allocations_during(|| {
         apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &plain, &params)
             .expect("render plain 100 KB")
     });
+    let plain_bytes = bytes().wrapping_sub(b0);
+    let b1 = bytes();
     let (extra_out, extra_calls) = allocations_during(|| {
         apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &with_extra, &params)
             .expect("render 100 KB with extra fields")
     });
+    let extra_bytes = bytes().wrapping_sub(b1);
     assert_eq!(plain_out, extra_out);
     assert_eq!(
         extra_calls, plain_calls,
@@ -1496,6 +1505,15 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     assert_eq!(
         plain_calls, 51,
         "100 KB single-turn XTML render made {plain_calls} allocs (main: 87)"
+    );
+    assert!(
+        (2 * BODY_LEN..340_000).contains(&plain_bytes),
+        "100 KB render allocated {plain_bytes} bytes (expected in {}..340000)",
+        2 * BODY_LEN
+    );
+    assert_eq!(
+        extra_bytes, plain_bytes,
+        "100 KB ignored field must allocate 0 extra bytes ({extra_bytes} vs {plain_bytes})"
     );
 
     let mut msgs = vec![json!({"role": "system", "content": "sys"})];
