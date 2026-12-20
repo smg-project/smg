@@ -1,8 +1,11 @@
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use axum::response::Response;
-use openai_protocol::responses::{
-    ResponseOutputItem, ResponseStatus, ResponsesRequest, ResponsesResponse, ResponsesUsage,
+use openai_protocol::{
+    chat::ChatCompletionResponse,
+    responses::{
+        ResponseOutputItem, ResponseStatus, ResponsesRequest, ResponsesResponse, ResponsesUsage,
+    },
 };
 use serde_json::json;
 use smg_mcp::{McpServerBinding, McpToolSession, ToolExecutionInput};
@@ -257,10 +260,9 @@ pub(super) async fn execute_tool_loop(
                         if mcp_call_ids.contains(call_id)
                 )
             });
-            openai_bridge::inject_client_visible_mcp_output_items(
+            state.finalize_output(
                 &session,
                 &mut responses_response.output,
-                state.mcp_call_items,
                 &user_function_names,
             );
 
@@ -364,10 +366,9 @@ pub(super) async fn execute_tool_loop(
                             if mcp_call_ids.contains(call_id)
                     )
                 });
-                openai_bridge::inject_client_visible_mcp_output_items(
+                state.finalize_output(
                     &session,
                     &mut responses_response.output,
-                    state.mcp_call_items,
                     &user_function_names,
                 );
 
@@ -383,6 +384,22 @@ pub(super) async fn execute_tool_loop(
                 return Ok((responses_response, issued));
             }
 
+            let prefix_items = intermediate_turn_output_items(&chat_response, original_request)
+                .map_err(|e| {
+                    error!(
+                        function = "tool_loop",
+                        iteration = state.iteration,
+                        error = %e,
+                        context = "intermediate_turn",
+                        "Failed to convert ChatCompletionResponse to ResponsesResponse"
+                    );
+                    error::internal_error(
+                        "convert_to_responses_format_failed",
+                        format!("Failed to convert to responses format: {e}"),
+                    )
+                })?;
+            state.finish_turn(prefix_items);
+
             state.final_turn = tool_call_limit == Some(McpToolCallLimit::User);
 
             // Start timing before building the next request to exclude earlier generations and tool
@@ -393,3 +410,38 @@ pub(super) async fn execute_tool_loop(
         }
     }
 }
+
+fn intermediate_turn_output_items(
+    chat_response: &ChatCompletionResponse,
+    original_request: &ResponsesRequest,
+) -> Result<Vec<ResponseOutputItem>, String> {
+    let Some(choice) = chat_response.choices.first() else {
+        return Ok(Vec::new());
+    };
+    let has_reasoning = choice
+        .message
+        .reasoning_content
+        .as_deref()
+        .is_some_and(|text| !text.is_empty());
+    let has_content = choice
+        .message
+        .content
+        .as_deref()
+        .is_some_and(|text| !text.is_empty());
+    if !has_reasoning && !has_content {
+        return Ok(Vec::new());
+    }
+    let mut output =
+        conversions::chat_to_responses(chat_response, original_request, None, None)?.output;
+    output.retain(|item| {
+        matches!(
+            item,
+            ResponseOutputItem::Reasoning { .. } | ResponseOutputItem::Message { .. }
+        )
+    });
+    Ok(output)
+}
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/regular/responses/non_streaming/tests.rs"]
+mod tests;
