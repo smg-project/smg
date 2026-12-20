@@ -1972,8 +1972,6 @@ struct Known {
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
     said: Box<[edges::Said]>,
-    unobservable: Vec<Arc<Since>>,
-    observable: Vec<Arc<Since>>,
 }
 
 #[derive(Debug, Default)]
@@ -1981,10 +1979,11 @@ struct Kept {
     latest: Option<Arc<LoadSnapshot>>,
     last_cursor: LoadCursor,
     known: Vec<Known>,
-    known_by_room: FxHashMap<u64, usize>,
     workers: FxHashMap<Key, Held>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
+    /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
+    unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
 }
@@ -2033,6 +2032,30 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
         }
     }
     debug_assert!(removed, "{key:?} was not filed under {url}");
+}
+
+type Unobservable = FxHashMap<u64, FxHashMap<Key, Arc<Since>>>;
+
+fn unindex_unobservable(map: &mut Unobservable, room: u64, key: Key) {
+    if let Some(members) = map.get_mut(&room) {
+        members.remove(&key);
+        if members.is_empty() {
+            map.remove(&room);
+        }
+    }
+}
+
+fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
+    for m in held.of.iter().filter(|m| m.pool == 0) {
+        let room = m.load_limits.number();
+        if m.unobservable {
+            map.entry(room)
+                .or_default()
+                .insert(key, Arc::clone(&m.since));
+        } else {
+            unindex_unobservable(map, room, key);
+        }
+    }
 }
 
 /// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
@@ -2530,16 +2553,12 @@ impl Admitted {
         if of.hold.follows() {
             load_limits.share_among(of.part.load(Relaxed));
         }
-        let idx = kept.known.len();
-        kept.known_by_room.insert(load_limits.number(), idx);
         kept.known.push(Known {
             admission,
             model: model.into(),
             load_limits: Arc::clone(&load_limits),
             lists: Default::default(),
             said: vec![edges::Said::default(); of.rules.len()].into(),
-            unobservable: Vec::new(),
-            observable: Vec::new(),
         });
         Some(load_limits)
     }
@@ -2562,6 +2581,7 @@ impl Admitted {
             known,
             workers: held,
             by_url,
+            unobservable,
             expiries,
             ..
         } = &mut *kept;
@@ -2589,6 +2609,7 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        sync_unobservable(unobservable, key, held);
                         deferred.0.push(old);
                     }
                     held
@@ -2600,6 +2621,9 @@ impl Admitted {
                 }
             };
             held.join(load_limits, pool, key, wake);
+            if held.of.last().is_some_and(|m| m.unobservable) {
+                sync_unobservable(unobservable, key, held);
+            }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2619,17 +2643,26 @@ impl Admitted {
         let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        if let Some(known) = kept
-            .known_by_room
-            .get(&load_limits.number())
-            .and_then(|&idx| kept.known.get(idx))
-        {
-            for since in &known.unobservable {
+        if let Some(members) = kept.unobservable.get(&load_limits.number()) {
+            for since in members.values() {
                 reopened |= since.recheck_unobservable();
             }
-            if stale_gen != 0 {
-                for since in &known.observable {
-                    reopened |= since.rejudged();
+        }
+        if stale_gen != 0 {
+            let is_room = |k: &&Known| std::ptr::eq(&*k.load_limits, load_limits);
+            if let Some(known) = kept.known.iter().find(is_room) {
+                let mut seen = FxHashSet::default();
+                for (pool, lists) in known.lists.iter().enumerate() {
+                    for &(_, key) in lists.iter().flat_map(|(_, keys)| keys.iter()) {
+                        if seen.insert((pool, key)) {
+                            let of = kept.workers.get(&key).into_iter().flat_map(|h| &h.of);
+                            for m in of.filter(|m| !m.unobservable && m.pool == pool) {
+                                if std::ptr::eq(&*m.load_limits, load_limits) {
+                                    reopened |= m.since.rejudged();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2770,9 +2803,9 @@ impl Admitted {
             latest,
             last_cursor,
             known,
-            known_by_room,
             workers,
             by_url,
+            unobservable,
             expiries,
             share_changed,
         } = kept;
@@ -2836,12 +2869,16 @@ impl Admitted {
                             by_url,
                             expiries,
                         ));
+                        sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
                         }
                     }
                 }
                 for member in leave {
+                    if member.unobservable {
+                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
+                    }
                     member.since.gone();
                 }
             }
@@ -2853,23 +2890,9 @@ impl Admitted {
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }
-            for known in known.iter_mut() {
-                known.unobservable.clear();
-                known.observable.clear();
-            }
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
                 senders.extend(held.senders(*key));
-                for member in &held.of {
-                    if let Some(&idx) = known_by_room.get(&member.load_limits.number()) {
-                        let list = if member.unobservable {
-                            &mut known[idx].unobservable
-                        } else {
-                            &mut known[idx].observable
-                        };
-                        list.push(Arc::clone(&member.since));
-                    }
-                }
             }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining

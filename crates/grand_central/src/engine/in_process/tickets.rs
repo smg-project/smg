@@ -1527,6 +1527,7 @@ impl File {
     }
 
     /// A booking on an older spec's room is not released: those load limits are gone.
+    /// May release `Tickets::file`; callers must revalidate state read before the call.
     fn left<'a, R: Rooms>(
         (tickets, locked): (&Tickets, &mut MutexGuard<'_, Self>),
         (ticket, emptied): (&Ticket, bool),
@@ -1667,7 +1668,8 @@ impl File {
             }
             ticket.counts = Counts::Nothing;
             let ended = (TicketEnd::Client, now);
-            Self::left((tickets, locked), (&ticket, true), ended, rooms, now);
+            let emptied = !locked.order_has_waiting(&ticket.admission, &ticket.model);
+            Self::left((tickets, locked), (&ticket, emptied), ended, rooms, now);
             locked.spare_waiters.keep(ticket.waiter);
         }
     }
@@ -1702,45 +1704,52 @@ impl File {
         locked: &mut MutexGuard<'_, Self>,
         rooms: &'a R,
         now: Instant,
-        mut refresh: bool,
+        refresh: bool,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
-        loop {
-            if rooms.number() != locked.under {
-                return deferred;
-            }
-            let under = locked.under;
-            let mut to_refresh = Vec::new();
-            locked.each_order(rooms, |tickets, told, (order, waiting), room| {
-                if let Some(room) = room {
-                    if refresh && rooms.needs_unobservable_refresh(&room) {
-                        to_refresh.push(room);
-                        return;
-                    }
-                    if !to_refresh.is_empty() {
-                        return;
-                    }
-                    Self::hand_owed_of(&room, |handed, ages| {
-                        Self::wake_order(tickets, told, (order, waiting), handed, ages, now);
-                    });
-                    let ages = room.entries().ages();
-                    Self::wake_order(tickets, told, (order, waiting), &room, ages, now);
-                    if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
-                        deferred.push(DeferredSeek(id, under, room));
-                    }
-                }
-            });
-            if to_refresh.is_empty() {
-                return deferred;
-            }
-            deferred.clear();
-            MutexGuard::unlocked(locked, || {
-                for room in &to_refresh {
-                    rooms.refresh_unobservable(room);
-                }
-            });
-            refresh = false;
+        if rooms.number() != locked.under {
+            return deferred;
         }
+        let mut refreshed: Vec<R::Room<'a>> = Vec::new();
+        if refresh {
+            locked.each_order(rooms, |_, _, _, room| {
+                if let Some(room) = room.filter(|r| rooms.needs_unobservable_refresh(r)) {
+                    if !refreshed.iter().any(|r| r.number() == room.number()) {
+                        refreshed.push(room);
+                    }
+                }
+            });
+            if !refreshed.is_empty() {
+                MutexGuard::unlocked(locked, || {
+                    for room in &refreshed {
+                        rooms.refresh_unobservable(room);
+                    }
+                });
+                if rooms.number() != locked.under {
+                    return deferred;
+                }
+            }
+        }
+        let under = locked.under;
+        locked.each_order(rooms, |tickets, told, (order, waiting), room| {
+            if let Some(room) = room {
+                if refresh
+                    && rooms.needs_unobservable_refresh(&room)
+                    && !refreshed.iter().any(|r| r.number() == room.number())
+                {
+                    return;
+                }
+                Self::hand_owed_of(&room, |handed, ages| {
+                    Self::wake_order(tickets, told, (order, waiting), handed, ages, now);
+                });
+                let ages = room.entries().ages();
+                Self::wake_order(tickets, told, (order, waiting), &room, ages, now);
+                if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
+                    deferred.push(DeferredSeek(id, under, room));
+                }
+            }
+        });
+        deferred
     }
 
     fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
@@ -2380,9 +2389,7 @@ impl Tickets {
         let Some(lent) = lent.filter(|lent| lent.number() == room.number()) else {
             return (true, None);
         };
-        if rooms.needs_unobservable_refresh(&lent) {
-            rooms.refresh_unobservable(&lent);
-        }
+        rooms.refresh_unobservable(&lent);
         let mut file = self.file.lock();
         let handed = Handed {
             room,
@@ -3071,6 +3078,12 @@ impl Tickets {
                 .collect();
             let mut deferred = Vec::new();
             for id in gone {
+                if rooms.number() < file.under {
+                    break;
+                }
+                if !file.tickets.get(&id).is_some_and(stale) {
+                    continue;
+                }
                 if let Some((ticket, emptied)) = file.leave(id) {
                     let end = match ticket.stands {
                         Stands::Turned(..) => TicketEnd::Abandoned,

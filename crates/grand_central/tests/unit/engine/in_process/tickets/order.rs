@@ -595,3 +595,135 @@ fn a_gateways_ticket_that_passes_is_listed_for_its_session() {
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(turns.take(), [small], "the turn of the ticket that fits");
 }
+
+#[test]
+fn wake_all_respects_first_fit_reach_when_another_order_needs_refresh() {
+    struct OneUnobservable {
+        spec: Spec,
+        unobs_room: u64,
+        refreshes: Cell<u32>,
+    }
+
+    impl Rooms for OneUnobservable {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.spec.room(admission, model, pools)
+        }
+
+        fn needs_unobservable_refresh(&self, room: &Self::Room<'_>) -> bool {
+            room.number() == self.unobs_room
+        }
+
+        fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
+            self.refreshes.set(self.refreshes.get() + 1);
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let models = ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+    let mut spec = Spec::default();
+    for model in models {
+        let pool = Pool {
+            entries: BandEntries::of([first_fit((-100, -100))]),
+            largest: Cell::new(PART.tokens),
+            terms: Terms {
+                queue_size: 64,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        spec = spec.with(model, model, pool);
+    }
+    let unobs_pool = Pool {
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let unobs_room = unobs_pool.number();
+    spec = spec.with("unobs", "unobs", unobs_pool);
+
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let mut seed = 1_u64;
+    let mut pairs = Vec::new();
+    for model in models {
+        let pool = &spec.0[&(model, model)];
+        for _ in 0..31 {
+            let ask = Asked {
+                admission: model,
+                model,
+                ..large(-100, seed)
+            };
+            seed += 1;
+            let _ = held(tickets.admit(&ask, pool, &spec, now));
+        }
+        let fit_32 = held(tickets.admit(
+            &Asked {
+                admission: model,
+                model,
+                ..asked(-100, seed)
+            },
+            pool,
+            &spec,
+            now,
+        ));
+        seed += 1;
+        let fit_33 = held(tickets.admit(
+            &Asked {
+                admission: model,
+                model,
+                ..asked(-100, seed)
+            },
+            pool,
+            &spec,
+            now,
+        ));
+        seed += 1;
+        pairs.push((model, fit_32, fit_33));
+    }
+    let _unobs = held(tickets.admit(
+        &Asked {
+            admission: "unobs",
+            model: "unobs",
+            ..asked(-100, seed)
+        },
+        &spec.0[&("unobs", "unobs")],
+        &spec,
+        now,
+    ));
+
+    for model in models {
+        spec.0[&(model, model)].free.set(2);
+    }
+    let wrapped = OneUnobservable {
+        spec,
+        unobs_room,
+        refreshes: Cell::new(0),
+    };
+    tickets.reported(&wrapped, now);
+    assert_eq!(wrapped.refreshes.get(), 1);
+    for (model, fit_32, fit_33) in pairs {
+        assert_eq!(
+            stands(&tickets, fit_32),
+            Some(Wait::Now),
+            "{model}: ticket 32 must wake within REACH"
+        );
+        assert_eq!(
+            stands(&tickets, fit_33),
+            None,
+            "{model}: ticket 33 must not wake in the same report (beyond REACH=32)"
+        );
+    }
+}
