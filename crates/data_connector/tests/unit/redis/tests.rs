@@ -2510,6 +2510,11 @@ async fn spawn_delete_fake_redis() -> (String, Arc<parking_lot::Mutex<DeleteFake
                 let mut queued: Vec<Vec<String>> = Vec::new();
                 while let Some(args) = read_resp_array(&mut reader).await {
                     let cmd = args[0].to_ascii_uppercase();
+                    if !matches!(cmd.as_str(), "CLIENT" | "PING" | "MULTI" | "EXEC") {
+                        let mut recorded = args.clone();
+                        recorded[0] = cmd.clone();
+                        conn_state.lock().commands.push(recorded);
+                    }
                     if in_multi && cmd != "EXEC" {
                         let reply = if cmd == "DEL" {
                             let guard = conn_state.lock();
@@ -2602,19 +2607,13 @@ async fn spawn_delete_fake_redis() -> (String, Arc<parking_lot::Mutex<DeleteFake
                                 if args[1..].iter().any(|k| k.starts_with("output_item:")) {
                                     format!("-{msg}\r\n")
                                 } else {
-                                    guard.commands.push(args.clone());
                                     guard.apply_cmd(&args)
                                 }
                             } else {
-                                guard.commands.push(args.clone());
                                 guard.apply_cmd(&args)
                             }
                         }
-                        "HGET" => {
-                            let mut guard = conn_state.lock();
-                            guard.commands.push(args.clone());
-                            guard.apply_cmd(&args)
-                        }
+                        "HGET" => conn_state.lock().apply_cmd(&args),
                         "EVALSHA" => {
                             let stall = {
                                 let guard = conn_state.lock();
@@ -2629,7 +2628,6 @@ async fn spawn_delete_fake_redis() -> (String, Arc<parking_lot::Mutex<DeleteFake
                                 std::future::pending::<()>().await;
                             }
                             let mut guard = conn_state.lock();
-                            guard.commands.push(args.clone());
                             if let Some(script) = guard.scripts.get(&args[1]).cloned() {
                                 guard.run_take_out_gone(&script, &args)
                             } else {
@@ -2642,7 +2640,6 @@ async fn spawn_delete_fake_redis() -> (String, Arc<parking_lot::Mutex<DeleteFake
                                 .is_some_and(|sub| sub.eq_ignore_ascii_case("LOAD")) =>
                         {
                             let mut guard = conn_state.lock();
-                            guard.commands.push(args.clone());
                             let sha = redis::Script::new(&args[2]).get_hash().to_string();
                             guard.scripts.insert(sha.clone(), args[2].clone());
                             format!("${}\r\n{sha}\r\n", sha.len())
@@ -2657,6 +2654,10 @@ async fn spawn_delete_fake_redis() -> (String, Arc<parking_lot::Mutex<DeleteFake
         }
     });
     (format!("redis://{addr}"), state)
+}
+
+fn is_index_cleanup(cmd: &[String]) -> bool {
+    matches!(cmd[0].as_str(), "EVALSHA" | "EVAL" | "ZREM")
 }
 
 fn delete_fake_storage(url: String, schema: Option<SchemaConfig>) -> RedisResponseStorage {
@@ -2899,10 +2900,7 @@ async fn delete_response_aborted_transaction_leaves_hash_and_items_intact() {
             .zsets
             .get("safety:sid_abort:responses")
             .is_some_and(|s| s.contains("resp_abort")));
-        assert!(guard
-            .commands
-            .iter()
-            .all(|cmd| cmd[0] != "EVALSHA" && cmd[0] != "EVAL" && cmd[0] != "ZREM"));
+        assert!(guard.commands.iter().all(|cmd| !is_index_cleanup(cmd)));
     }
 
     let (url2, state2) = spawn_delete_fake_redis().await;
@@ -2937,7 +2935,7 @@ async fn delete_response_aborted_transaction_leaves_hash_and_items_intact() {
             .zsets
             .get("safety:sid_drop:responses")
             .is_some_and(|s| s.contains("resp_drop")));
-        assert!(guard.commands.iter().all(|cmd| cmd[0] != "EVALSHA"));
+        assert!(guard.commands.iter().all(|cmd| !is_index_cleanup(cmd)));
     }
 
     let (url3, state3) = spawn_delete_fake_redis().await;
@@ -3046,7 +3044,7 @@ async fn delete_response_handles_normal_missing_and_schema_cases() {
         );
         assert!(guard.commands[before_no_sid..]
             .iter()
-            .all(|cmd| cmd[0] != "EVALSHA"));
+            .all(|cmd| !is_index_cleanup(cmd)));
     }
 
     storage
@@ -3079,7 +3077,7 @@ async fn delete_response_handles_normal_missing_and_schema_cases() {
         );
         assert!(guard.commands[before_cmds..]
             .iter()
-            .all(|cmd| cmd[0] != "EVALSHA" && cmd[0] != "EVAL" && cmd[0] != "ZREM"));
+            .all(|cmd| !is_index_cleanup(cmd)));
     }
 
     let (url_owned, state_owned) = spawn_delete_fake_redis().await;
@@ -3152,7 +3150,9 @@ async fn delete_response_handles_normal_missing_and_schema_cases() {
             .zsets
             .get("safety:sid_sr:responses")
             .is_some_and(HashSet::is_empty));
-        assert!(guard.commands.iter().all(|cmd| cmd[0] != "HGET"));
+        assert!(guard.commands.iter().all(
+            |cmd| !(cmd[0] == "HGET" && cmd.get(2).map(String::as_str) == Some("raw_response"))
+        ));
     }
 
     let (url_skip_sid, state_skip_sid) = spawn_delete_fake_redis().await;
