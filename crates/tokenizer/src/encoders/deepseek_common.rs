@@ -1273,6 +1273,134 @@ mod tests {
         assert_eq!(turn.developer_content().unwrap(), "Be brief.");
     }
 
+    /// Linear lookup up to `SMALL_OBJECT_MAX` matches `Map::get` and falls back above it.
+    #[test]
+    fn small_object_field_matches_map_get_and_falls_back_above_cap() {
+        for non_obj in [json!(null), json!(true), json!(7), json!("s"), json!([1])] {
+            assert_eq!(field(&non_obj, "role"), non_obj.get("role"));
+        }
+        assert_eq!(SMALL_OBJECT_MAX, 6);
+        for len in 0..=12usize {
+            let mut map = serde_json::Map::with_capacity(len);
+            for i in 0..len {
+                map.insert(format!("k{i}"), json!(i));
+            }
+            let val = Value::Object(map);
+            let mut probes = vec!["absent".to_string()];
+            if len > 0 {
+                probes.push("k0".to_string());
+                probes.push(format!("k{}", len - 1));
+            }
+            for key in &probes {
+                SMALL_SCAN_HITS.with(|c| c.set(0));
+                assert_eq!(field(&val, key), val.get(key), "len={len} key={key}");
+                let hits = SMALL_SCAN_HITS.with(|c| c.get());
+                assert_eq!(
+                    hits,
+                    usize::from(len <= 6),
+                    "len={len} key={key} fast-path gate"
+                );
+            }
+        }
+    }
+
+    /// Single-pass `Turn::read` matches `Map::get` on duplicates, case/space, escapes, and types.
+    #[test]
+    fn turn_read_single_pass_matches_map_get_across_keys_types_and_escapes() {
+        // Duplicate keys in JSON text keep the parser's last entry; escaped keys decode normally.
+        let dup: Value = serde_json::from_str(
+            r#"{"role":"user","role":"assistant","content":"a","content":"b"}"#,
+        )
+        .unwrap();
+        let esc: Value =
+            serde_json::from_str(r#"{"\u0072ole":"user","\u0063ontent":"ok"}"#).unwrap();
+        let case_space = json!({
+            "Role": "user", "role ": "system", " content": "x", "CONTENT": "y",
+            "Reasoning_Content": "r", "Tools": [{"function": {"name": "f"}}],
+        });
+        let wrong_types = json!({
+            "role": 5, "content": null, "tool_calls": [], "tools": null,
+            "response_format": "", "reasoning_content": 42,
+        });
+        let truthy_rf =
+            json!({"role": "system", "content": "", "response_format": {"type": "json"}});
+        let non_obj = json!([1, 2]);
+        let empty = json!({});
+
+        for (i, msg) in [
+            &dup,
+            &esc,
+            &case_space,
+            &wrong_types,
+            &truthy_rf,
+            &non_obj,
+            &empty,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slice = [msg.clone()];
+            let turn = Turn::read(0, &slice).unwrap();
+            assert_eq!(
+                turn.role,
+                msg.get("role").and_then(Value::as_str).unwrap_or(""),
+                "case {i}"
+            );
+            assert_eq!(
+                turn.content,
+                msg.get("content").and_then(Value::as_str).unwrap_or(""),
+                "case {i}"
+            );
+            assert_eq!(
+                turn.reasoning_content,
+                msg.get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "case {i}"
+            );
+            assert_eq!(
+                turn.response_format,
+                msg.get("response_format").filter(|v| truthy(v)),
+                "case {i}"
+            );
+            assert_eq!(
+                turn.tools.is_some(),
+                msg.get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !tools_from_openai_format(a).is_empty()),
+                "case {i}"
+            );
+            assert_eq!(
+                turn.tool_calls.is_some(),
+                msg.get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !tool_calls_from_openai_format(a).is_empty()),
+                "case {i}"
+            );
+        }
+        assert_eq!(Turn::read(0, &[dup]).unwrap().role, "assistant");
+        assert_eq!(Turn::read(0, &[esc]).unwrap().role, "user");
+        assert_eq!(Turn::read(0, &[case_space]).unwrap().role, "");
+
+        // 6-key message takes the fast scan; 7-key message falls back to hashed lookups.
+        for len in [6usize, 7] {
+            let mut map = serde_json::Map::with_capacity(len);
+            map.insert("role".to_string(), json!("user"));
+            for i in 1..len {
+                map.insert(format!("extra_{i}"), json!(i));
+            }
+            let msgs = [Value::Object(map)];
+            SMALL_SCAN_HITS.with(|c| c.set(0));
+            let turn = Turn::read(0, &msgs).unwrap();
+            assert_eq!(turn.role, "user");
+            assert_eq!(
+                SMALL_SCAN_HITS.with(|c| c.get()),
+                usize::from(len <= 6),
+                "Turn::read cap at len={len}"
+            );
+        }
+    }
+
     /// The refusal sentences are the gateway's error bodies (its tokenizer
     /// wrapper reports a renderer's error through `Display`), so each stays as
     /// the renderers' references spell it.

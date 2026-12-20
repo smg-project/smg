@@ -1370,6 +1370,135 @@ mod tests {
         ));
     }
 
+    /// Prebuilt `memmem` scanners agree with `str::contains` on edges, cuts, and UTF-8.
+    #[test]
+    fn image_placeholder_and_token_memmem_match_str_contains() {
+        for (needle, check) in [
+            (
+                IMAGE_PLACEHOLDER,
+                contains_image_placeholder as fn(&str) -> bool,
+            ),
+            (IMAGE, contains_image_token as fn(&str) -> bool),
+        ] {
+            let cut_end = &needle[..needle.len() - needle.chars().next_back().unwrap().len_utf8()];
+            let cut_start = &needle[needle.chars().next().unwrap().len_utf8()..];
+            let cases = [
+                String::new(),
+                "hi".to_string(),
+                "Hello, how are you today?".to_string(),
+                needle.to_string(),
+                format!("{needle}tail"),
+                format!("head{needle}"),
+                format!("日本語{needle}😀"),
+                format!("{needle}mid{needle}"),
+                cut_end.to_string(),
+                format!("pre{cut_end}post"),
+                cut_start.to_string(),
+                format!("pre{cut_start}post"),
+            ];
+            for s in &cases {
+                assert_eq!(check(s), s.contains(needle), "s={s:?}");
+            }
+            assert!(!check(cut_end), "one-byte-short needle must not match");
+        }
+    }
+
+    /// Multiple invalid fields on one message raise `main`'s fixed error in both key orders.
+    #[test]
+    fn two_wrong_fields_keep_fixed_error_order_in_both_key_orders() {
+        let mk = |entries: &[(&str, Value)]| -> Value {
+            let mut m = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                m.insert((*k).to_string(), v.clone());
+            }
+            Value::Object(m)
+        };
+        enum Want {
+            Placeholder,
+            Unsupported,
+            InvalidDev,
+        }
+        let pairs: Vec<(Vec<(&str, Value)>, Want)> = vec![
+            (
+                vec![
+                    ("role", json!("user")),
+                    ("content", json!(IMAGE_PLACEHOLDER)),
+                    ("content_blocks", json!([{"type": "image"}])),
+                ],
+                Want::Placeholder,
+            ),
+            (
+                vec![
+                    ("role", json!("assistant")),
+                    ("reasoning_content", json!(IMAGE_PLACEHOLDER)),
+                    ("content_blocks", json!([{"type": "image"}])),
+                ],
+                Want::Placeholder,
+            ),
+            (
+                vec![
+                    ("role", json!("user")),
+                    ("content", json!([{"type": "bogus"}])),
+                    ("content_blocks", json!([{"type": "image"}])),
+                ],
+                Want::Unsupported,
+            ),
+            (
+                vec![
+                    ("role", json!("mystery")),
+                    ("content", json!(IMAGE_PLACEHOLDER)),
+                ],
+                Want::Placeholder,
+            ),
+            (
+                vec![
+                    ("role", json!("developer")),
+                    ("content", json!("")),
+                    ("task", json!("bad_task")),
+                ],
+                Want::InvalidDev,
+            ),
+        ];
+        for (entries, want) in pairs {
+            let fwd = mk(&entries);
+            let mut rev_entries = entries.clone();
+            rev_entries.reverse();
+            let rev = mk(&rev_entries);
+            let ef = encode_messages(
+                std::slice::from_ref(&fwd),
+                ThinkingMode::Chat,
+                &params(None),
+            )
+            .unwrap_err();
+            let er = encode_messages(
+                std::slice::from_ref(&rev),
+                ThinkingMode::Chat,
+                &params(None),
+            )
+            .unwrap_err();
+            match want {
+                Want::Placeholder => {
+                    assert!(matches!(ef, DsEncodingError::PlaceholderInText));
+                    assert_eq!(ef.to_string(), er.to_string());
+                }
+                Want::Unsupported => {
+                    assert!(matches!(ef, DsEncodingError::UnsupportedContentPart(_)));
+                    assert_eq!(ef.to_string(), er.to_string());
+                }
+                Want::InvalidDev => {
+                    let fwd_s = fwd.to_string();
+                    let rev_s = rev.to_string();
+                    assert!(
+                        matches!(ef, DsEncodingError::InvalidMessage { ref role, ref msg } if role == "developer" && *msg == fwd_s)
+                    );
+                    assert!(
+                        matches!(er, DsEncodingError::InvalidMessage { ref role, ref msg } if role == "developer" && *msg == rev_s)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn continue_final_message_omits_the_eos_token() {
         let msgs = [
