@@ -1,18 +1,20 @@
-//! The series read from the sources match `published_series.txt`: each family a macro, a
-//! recorder's method or a hand-written page's `Family` constant describes, its type, the label keys
-//! of its record calls and, for a histogram a macro describes, its buckets as the gateway's exporter
-//! renders them. Not read: a family or key passed through a variable or added by a helper, and a
-//! hand-written page's keys.
+//! Keep every described or statically named record family and each distinct set of label keys.
+//! Use `-` for no labels and `?` for unseen calls or keys hidden by helpers or expressions.
+//! Variable family names and hand-written pages' keys cannot be traced.
+//! The gateway's exporter supplies the buckets for histograms described by macro.
 
 #![expect(clippy::expect_used, reason = "test failures should panic")]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
+use anyhow::Context;
 use metrics::histogram;
+use metrics_exporter_prometheus::PrometheusHandle;
 use regex::Regex;
 use smg::observability::metrics::{start_prometheus, PrometheusConfig};
 
@@ -26,13 +28,45 @@ const FAMILY_NAME: &str = r#"^\s*(?:"([a-z][a-z0-9_]*)"|(?:[a-z_][a-z0-9_]*::)*(
 #[derive(Default)]
 struct Family {
     types: BTreeSet<String>,
-    label_keys: BTreeSet<String>,
+    recorded_types: BTreeSet<String>,
+    label_sets: BTreeSet<String>,
     described_by_macro: bool,
+}
+
+impl Family {
+    fn line(&self, name: &str) -> String {
+        let join = |values: &BTreeSet<String>, separator: &str| {
+            if values.is_empty() {
+                return "?".to_owned();
+            }
+            values
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(separator)
+        };
+        let mut line = name.to_owned();
+        if !self.types.is_empty() {
+            line.push(' ');
+            line.push_str(&join(&self.types, "/"));
+        }
+        if self.types.is_empty() || !self.recorded_types.is_subset(&self.types) {
+            line.push_str(" recorded=");
+            line.push_str(&join(&self.recorded_types, "/"));
+        }
+        format!("{line} labels={}", join(&self.label_sets, "|"))
+    }
 }
 
 #[test]
 fn the_series_read_from_the_sources_match_the_kept_list() {
-    let families = families_in_sources();
+    let families = families_in_sources(&product_sources(&repo_root()));
+    let described = families
+        .values()
+        .filter(|family| !family.types.is_empty())
+        .count();
+    assert!(described > 150, "only {described} described families found");
+
     let histograms: Vec<String> = families
         .iter()
         .filter(|(_, family)| family.described_by_macro && family.types.contains("histogram"))
@@ -43,14 +77,7 @@ fn the_series_read_from_the_sources_match_the_kept_list() {
     let listed: BTreeSet<String> = families
         .iter()
         .map(|(name, family)| {
-            let types = family.types.iter().cloned().collect::<Vec<_>>().join("/");
-            let keys = family
-                .label_keys
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut line = format!("{name} {types} labels={keys}");
+            let mut line = family.line(name);
             if let Some(rendered) = buckets.get(name) {
                 line.push(' ');
                 line.push_str(rendered);
@@ -82,9 +109,140 @@ fn lines(rows: &[&String]) -> String {
     rows.iter().map(|row| format!("  {row}\n")).collect()
 }
 
-/// The families described by a literal or a constant, their types and their record calls' keys.
-fn families_in_sources() -> BTreeMap<String, Family> {
-    let sources = product_sources();
+#[test]
+fn each_record_contributes_its_own_label_set() {
+    for (records, expected) in [
+        (r#"counter!(name, "model" => id)"#, "?"),
+        (r#"counter!("requests")"#, "-"),
+        (r#"counter!("requests", &[])"#, "-"),
+        (r#"counter!("requests", vec![])"#, "-"),
+        (r#"counter!("requests", labels.clone())"#, "?"),
+        (r#"Key::from_parts("requests", labels)"#, "?"),
+        (r#"r.counter("requests", &[("rank", rank)])"#, "rank,?"),
+        (r#"counter!("requests", "rank" => r, key => id)"#, "rank,?"),
+        (r#"counter!("requests", "rank" => value(a, b),)"#, "rank"),
+        (r#"counter!("requests", "rank" => ",[]")"#, "rank"),
+        (
+            r#"counter!("requests", "worker" => w, "endpoint" => e);
+               counter!("requests", "endpoint" => e, "worker" => w);
+               counter!("requests", "worker" => w)"#,
+            "endpoint,worker|worker",
+        ),
+        (
+            r#"counter!("requests"); counter!("requests", labels);
+               counter!("requests", "model" => id)"#,
+            "-|?|model",
+        ),
+    ] {
+        let code = format!(r#"describe_counter!("requests", "help"); {records}"#);
+        let families = families_in_sources(&[(PathBuf::new(), without_comments(&code))]);
+        assert_eq!(
+            families["requests"].line("requests"),
+            format!("requests counter labels={expected}"),
+            "{records}"
+        );
+    }
+}
+
+#[test]
+fn a_record_only_rename_keeps_both_names_visible() {
+    let code = r#"
+        describe_gauge!("old", "help");
+        const NEW: &str = "new";
+        gauge!(NEW);
+        counter!("hits");
+        r.histogram("latency", &[("rank", rank)]);
+        Key::from_parts("queued", vec![Label::new("kind", value)]);
+    "#;
+    let families = families_in_sources(&[(PathBuf::new(), code.to_owned())]);
+    let rows: Vec<_> = families
+        .iter()
+        .map(|(name, family)| family.line(name))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "hits recorded=counter labels=-",
+            "latency recorded=histogram labels=rank,?",
+            "new recorded=gauge labels=-",
+            "old gauge labels=?",
+            "queued recorded=? labels=kind",
+        ]
+    );
+}
+
+#[test]
+fn only_paths_inside_the_checkout_exclude_sources() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    for parent in ["tests", "benches", "examples"] {
+        let root = temp.path().join(parent).join("smg");
+        let source = root.join("crates/product/src");
+        fs::create_dir_all(root.join("model_gateway/src")).expect("gateway source directory");
+        fs::create_dir_all(source.join(parent)).expect("nested directory");
+        fs::write(source.join("lib.rs"), "product").expect("product file");
+        fs::write(source.join(parent).join("nested.rs"), "excluded").expect("nested file");
+        for excluded in ["tests.rs", "unit_test.rs", "unit_tests.rs"] {
+            fs::write(source.join(excluded), "excluded").expect("excluded file");
+        }
+        assert_eq!(
+            product_sources(&root),
+            [(source.join("lib.rs"), "product".to_owned())]
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "missing_source_root")]
+fn an_unreadable_directory_names_the_path() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    rust_files(&temp.path().join("missing_source_root"), &mut Vec::new());
+}
+
+#[test]
+#[should_panic(expected = "unreadable.rs")]
+fn an_unreadable_source_names_the_file() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    for sub in SOURCE_ROOTS {
+        fs::create_dir_all(temp.path().join(sub)).expect("source directory");
+    }
+    fs::write(temp.path().join("crates/unreadable.rs"), [0xff]).expect("invalid UTF-8");
+    product_sources(temp.path());
+}
+
+#[test]
+fn a_distribution_needs_its_type_and_its_own_sample() {
+    let summary = "# TYPE probe summary";
+    let histogram = "# TYPE probe histogram";
+    let count = r#"probe_count{snapshot="buckets"} 1"#;
+    let bucket = r#"probe_bucket{snapshot="buckets",le="0.5"} 1"#;
+    for (kind, sample, bounds, expected) in [
+        ("", "", "", None),
+        (summary, "", "", None),
+        ("", count, "", None),
+        (summary, r#"probe_count{snapshot="other"} 1"#, "", None),
+        (summary, r#"probe_count{snapshot="buckets"} 0"#, "", None),
+        (histogram, count, "", None),
+        (summary, count, "", Some("summary")),
+        (histogram, count, bucket, Some("buckets=0.5")),
+    ] {
+        let text = format!("{kind}\n{sample}\n{bounds}");
+        assert_eq!(
+            rendered_distribution("probe", &text).as_deref(),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn repeated_renders_share_the_global_recorder() {
+    let names = ["catalogue_probe".to_owned()];
+    let first = rendered_buckets(&names);
+    assert_eq!(rendered_buckets(&names), first);
+}
+
+/// The families described or recorded under a resolvable name, with their types and label sets.
+fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family> {
     let constant = Regex::new(r#"const ([A-Z][A-Z0-9_]*):\s*&str\s*=\s*"([a-z][a-z0-9_]*)""#)
         .expect("a valid pattern");
     let local_constants: Vec<BTreeMap<&str, &str>> = sources
@@ -151,7 +309,7 @@ fn families_in_sources() -> BTreeMap<String, Family> {
         r#"\bFamily\s*\{\s*name:\s*"([a-z][a-z0-9_]*)",\s*kind:\s*"(counter|gauge|histogram)""#,
     )
     .expect("a valid pattern");
-    for (_, code) in &sources {
+    for (_, code) in sources {
         for found in hand_written.captures_iter(code) {
             let (_, [name, kind]) = found.extract();
             let family = families.entry(name.to_owned()).or_default();
@@ -162,36 +320,67 @@ fn families_in_sources() -> BTreeMap<String, Family> {
         unread.is_empty(),
         "descriptions whose family is neither a literal nor a constant of one value: {unread:?}"
     );
-    assert!(
-        families.len() > 150,
-        "only {} described families found",
-        families.len()
-    );
-
     let record = Regex::new(
-        r"\b(?:counter|gauge|histogram)!\(|\bKey::from_parts\(|\.(?:counter|gauge|histogram)\(",
+        r"\b(counter|gauge|histogram)!\(|\bKey::from_parts\(|\.(counter|gauge|histogram)\(",
     )
     .expect("a valid pattern");
-    // `"key" => value` in a macro; `("key", value)` in a label or a pair.
-    let label_key = Regex::new(r#""([a-z_][a-z0-9_]*)"\s*=>|\(\s*"([a-z_][a-z0-9_]*)"\s*,"#)
+    let label_key = Regex::new(r#"^(?:(?:Label::new)?\(\s*)?"([a-z_][a-z0-9_]*)"\s*(?:=>|,)"#)
         .expect("a valid pattern");
     for (file, (_, code)) in sources.iter().enumerate() {
-        for call in record.find_iter(code) {
-            let arguments = &code[call.end()..];
-            let Some(family) = resolve(file, arguments).and_then(|name| families.get_mut(&name))
-            else {
+        for call in record.captures_iter(code) {
+            let arguments = &code[call.get(0).expect("record call").end()..];
+            let Some(name) = resolve(file, arguments) else {
                 continue;
             };
-            for key in label_key.captures_iter(&arguments[..closing_paren(arguments)]) {
-                let key = key
-                    .get(1)
-                    .or_else(|| key.get(2))
-                    .expect("each form names its key");
-                family.label_keys.insert(key.as_str().to_owned());
+            let family = families.entry(name).or_default();
+            let method = call.get(2);
+            if let Some(kind) = call.get(1).or(method) {
+                family.recorded_types.insert(kind.as_str().to_owned());
             }
+            let inside = &arguments[..closing_paren(arguments)];
+            let labels = inside.split_once(',').map_or("", |(_, labels)| labels);
+            family
+                .label_sets
+                .insert(label_set(labels, method.is_some(), &label_key));
         }
     }
     families
+}
+
+fn label_set(labels: &str, wrapper: bool, label_key: &Regex) -> String {
+    let labels = labels.trim().trim_end_matches(',').trim_end();
+    let entries = labels
+        .strip_prefix("&[")
+        .or_else(|| labels.strip_prefix("vec!["))
+        .and_then(|items| items.strip_suffix(']'))
+        .unwrap_or(labels);
+    let mut depth = 0;
+    let mut keys = BTreeSet::new();
+    let mut partial = wrapper;
+    for entry in entries.split(|c| {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    }) {
+        let entry = entry.trim();
+        if let Some(key) = label_key.captures(entry) {
+            keys.insert(key[1].to_owned());
+        } else if !entry.is_empty() {
+            partial = true;
+        }
+    }
+    let mut keys = keys.into_iter().collect::<Vec<_>>();
+    if partial {
+        keys.push("?".to_owned());
+    }
+    if keys.is_empty() {
+        "-".to_owned()
+    } else {
+        keys.join(",")
+    }
 }
 
 /// The offset of the `)` that closes a call whose `(` stands just before `text`.
@@ -214,31 +403,40 @@ fn closing_paren(text: &str) -> usize {
 
 /// Every Rust source of the published crates, outside tests, benches and examples, as
 /// (path, product code).
-fn product_sources() -> Vec<(PathBuf, String)> {
-    let root = repo_root();
+fn product_sources(root: &Path) -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
     for sub in SOURCE_ROOTS {
         rust_files(&root.join(sub), &mut files);
     }
-    let test_path = Regex::new(r"/(tests|benches|examples)/|/tests\.rs$|_tests?\.rs$")
-        .expect("a valid pattern");
     files
         .into_iter()
-        .filter(|path| !test_path.is_match(&path.to_string_lossy()))
+        .filter(|path| {
+            let relative = path
+                .strip_prefix(root)
+                .expect("a source under the checkout");
+            let file = relative.file_name().expect("a Rust file").to_string_lossy();
+            !relative
+                .iter()
+                .any(|part| part == "tests" || part == "benches" || part == "examples")
+                && file != "tests.rs"
+                && !file.ends_with("_test.rs")
+                && !file.ends_with("_tests.rs")
+        })
         .map(|path| {
-            let text = fs::read_to_string(&path).unwrap_or_default();
+            let text = fs::read_to_string(&path)
+                .with_context(|| path.display().to_string())
+                .expect("read product source");
             let code = without_test_modules(&without_comments(&text));
             (path, code)
         })
         .collect()
 }
 
-/// The text without its comments, and with the braces and parentheses inside its string and
-/// character literals blanked, so that those left are the code's own.
+/// Blank delimiters inside literals so they cannot split a call or a label list.
 fn without_comments(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let blank = |c: char| {
-        if matches!(c, '{' | '}' | '(' | ')') {
+        if matches!(c, '{' | '}' | '(' | ')' | '[' | ']' | ',') {
             ' '
         } else {
             c
@@ -357,13 +555,16 @@ fn without_test_modules(code: &str) -> String {
     out
 }
 
-/// Each histogram family's rendering by the gateway's exporter: its bucket bounds, or `summary`
-/// where no bucket list matches it. This test alone installs that exporter in this binary.
+/// Each histogram family's rendering by the gateway's exporter, installed once per binary: its
+/// bucket bounds, or `summary` where no bucket list matches it.
 fn rendered_buckets(histograms: &[String]) -> BTreeMap<String, String> {
-    let handle = start_prometheus(PrometheusConfig {
-        port: 0,
-        host: "127.0.0.1".to_string(),
-        duration_buckets: None,
+    static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+    let handle = HANDLE.get_or_init(|| {
+        start_prometheus(PrometheusConfig {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            duration_buckets: None,
+        })
     });
     for name in histograms {
         histogram!(name.clone(), "snapshot" => "buckets").record(0.0);
@@ -372,19 +573,32 @@ fn rendered_buckets(histograms: &[String]) -> BTreeMap<String, String> {
     histograms
         .iter()
         .map(|name| {
-            let bucket = format!("{name}_bucket{{snapshot=\"buckets\",le=\"");
-            let bounds: Vec<&str> = text
-                .lines()
-                .filter_map(|line| line.strip_prefix(&bucket))
-                .filter_map(|rest| rest.split('"').next())
-                .filter(|bound| *bound != "+Inf")
-                .collect();
-            let rendered = if bounds.is_empty() {
-                "summary".to_owned()
-            } else {
-                format!("buckets={}", bounds.join(","))
-            };
+            let rendered = rendered_distribution(name, &text)
+                .with_context(|| format!("missing or inconsistent distribution for {name}"))
+                .expect("the exporter rendered the recorded sample");
             (name.clone(), rendered)
         })
         .collect()
+}
+
+fn rendered_distribution(name: &str, text: &str) -> Option<String> {
+    let count = format!("{name}_count{{snapshot=\"buckets\"}} ");
+    let samples = text.lines().find_map(|line| line.strip_prefix(&count))?;
+    if samples.parse::<u64>().ok()? == 0 {
+        return None;
+    }
+    let prefix = format!("# TYPE {name} ");
+    let kind = text.lines().find_map(|line| line.strip_prefix(&prefix))?;
+    let bucket = format!("{name}_bucket{{snapshot=\"buckets\",le=\"");
+    let bounds: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(&bucket))
+        .filter_map(|rest| rest.split_once('"').map(|(bound, _)| bound))
+        .filter(|bound| *bound != "+Inf")
+        .collect();
+    match (kind, bounds.is_empty()) {
+        ("summary", true) => Some("summary".to_owned()),
+        ("histogram", false) => Some(format!("buckets={}", bounds.join(","))),
+        _ => None,
+    }
 }
