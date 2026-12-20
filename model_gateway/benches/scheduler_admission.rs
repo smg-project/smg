@@ -1,7 +1,3 @@
-//! Per-request cost of `PriorityScheduler::admit` before dispatch to a backend.
-//! Compare the synchronous fast path and the async entry point with `TokenBucket`.
-//! At capacity, requests that reach the zero-depth queue get `QueueFull` (HTTP 429).
-
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -24,7 +20,6 @@ use tokio::runtime::Builder;
 use tokio_util::sync::CancellationToken;
 
 /// Zero reservations isolate capacity limits and avoid the reservation guard at small capacities.
-/// Apart from reservations and queue depth, keep each class's defaults.
 fn settings(queue_size: u32) -> SchedulerSettings {
     use std::collections::HashMap;
 
@@ -47,9 +42,6 @@ fn rid(s: &str) -> RequestId {
     RequestId(s.to_string())
 }
 
-/// With a free slot, both paths include the packed slot CAS, handle allocation, Arc clone and
-/// registry insert. Dropping the permit frees the slot and empties the registry between iterations.
-/// The async row also covers entering the future and checking the fast path.
 fn bench_fast_path_admit(c: &mut Criterion) {
     let mut group = c.benchmark_group("fast_path_admit");
 
@@ -86,8 +78,6 @@ fn bench_fast_path_admit(c: &mut Criterion) {
     group.finish();
 }
 
-/// `Class::Default` cannot preempt here. With all slots held and queue depth zero,
-/// admission rejects immediately without searching for a victim or waiting.
 fn bench_admit_at_capacity(c: &mut Criterion) {
     let mut group = c.benchmark_group("admit_at_capacity");
 
@@ -127,11 +117,6 @@ fn bench_admit_at_capacity(c: &mut Criterion) {
     group.finish();
 }
 
-/// Both first-byte marks protect the Bulk requests from Interactive preemption.
-/// Handle marks leave all N in the class count ahead of the first byte. The first search
-/// removes them from the search order (see `first_victim_search`). The `N` row measures
-/// subsequent searches, which visit none of them. In `permit_mark/N`, marking through each
-/// permit as the response body does brings the count to zero, so admission skips the scan.
 fn bench_preemption_victim_search(c: &mut Criterion) {
     let mut group = c.benchmark_group("preemption_victim_search");
 
@@ -186,7 +171,6 @@ fn bench_preemption_victim_search(c: &mut Criterion) {
     group.finish();
 }
 
-/// Hold the permits to keep the marked Bulk requests in the registry and the class count.
 fn hold_marked_on_handle(scheduler: &Arc<PriorityScheduler>, n: usize) -> Vec<SchedulerPermit> {
     (0..n)
         .map(|i| {
@@ -199,7 +183,6 @@ fn hold_marked_on_handle(scheduler: &Arc<PriorityScheduler>, n: usize) -> Vec<Sc
         .collect()
 }
 
-/// Requires a full scheduler with no eligible victim and a zero-depth Interactive queue.
 async fn search_and_reject(scheduler: &Arc<PriorityScheduler>, request_id: &RequestId) {
     let outcome = scheduler
         .admit(
@@ -244,8 +227,6 @@ fn bench_first_victim_search(c: &mut Criterion) {
     group.finish();
 }
 
-/// Mean time per caller for `iters` searches. Each caller uses its own runtime and starts timing
-/// after the barrier.
 fn search_at_once(scheduler: &Arc<PriorityScheduler>, callers: usize, iters: u64) -> Duration {
     let ready = Barrier::new(callers);
     let searching = thread::scope(|scope| {
@@ -290,8 +271,6 @@ fn bench_victim_search_at_once(c: &mut Criterion) {
     group.finish();
 }
 
-/// With no refill, only returning a token restores capacity, like dropping a scheduler permit.
-/// The two rows isolate the per-iteration `block_on` overhead for comparison with `admit_async`.
 fn bench_baseline_token_bucket(c: &mut Criterion) {
     let mut group = c.benchmark_group("baseline_token_bucket");
 

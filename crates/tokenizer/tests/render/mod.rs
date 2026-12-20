@@ -1,6 +1,3 @@
-//! Chat-template rendering integration tests: the template formats, the renderers a checkpoint
-//! selects and their parity with the reference renders.
-
 mod chat_template_continuation;
 mod chat_template_format_detection;
 mod chat_template_integration;

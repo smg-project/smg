@@ -1,17 +1,3 @@
-//! Exactness harness: the run-compressed `ChainIndex` against the `ReferenceIndexer`.
-//!
-//! A seeded corpus (stores, extensions, divergent siblings, tail and whole-chain removals,
-//! clears, worker removals) plus evictions that leave holes: a
-//! block in the middle of a chain, or its first block, goes away while the worker keeps the blocks
-//! after it.
-//! An engine with prefix caching produces exactly that when it evicts by block, and it keeps
-//! reporting the later blocks as stored until it evicts them too. The reference says such a chain
-//! matches up to the hole and no further; the chain index must say the same, and must heal when the
-//! engine re-stores the missing block after its parent.
-//!
-//! After every round of events, lookups built from live chains and from mutated chains must score
-//! identically in both indexers; at the end, the chain index must hold exactly the reference's
-//! blocks. Scale with `KV_INDEX_EXACTNESS_EVENTS` (default 20000) and `KV_INDEX_EXACTNESS_SEED`.
 #![expect(clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,8 +52,6 @@ impl Harness {
     fn new(seed: u64, workers: usize) -> Self {
         let mut rng = Rng::new(seed);
         let mut harness = Self {
-            // `KV_INDEX_EXACTNESS_SHARDS` shards (default one, the chain index itself); workers are
-            // interned round robin, so two shards hold every other worker and share most content.
             production: ShardedChainIndex::new(
                 env_or("KV_INDEX_EXACTNESS_SHARDS", 1) as usize,
                 1024,
@@ -116,7 +100,6 @@ impl Harness {
         self.workers[self.rng.below(self.workers.len())]
     }
 
-    /// A new user turn: a prompt prefix plus fresh blocks.
     fn new_chain(&mut self) -> Vec<ContentHash> {
         let prompt = &self.prompts[self.rng.below(self.prompts.len())];
         let mut contents = prompt.clone();
@@ -126,10 +109,6 @@ impl Harness {
         contents
     }
 
-    /// Store `contents` on `worker` as the engine would: only the suffix the worker does not hold,
-    /// after the last block it does hold. A fully held chain is re-stored for its last block, which
-    /// exercises the duplicate-store path. A chain with a hole is re-stored from the hole on, which
-    /// is how an engine heals one.
     fn store(&mut self, worker: u32, contents: Vec<ContentHash>) {
         let blocks = blocks_of(&contents);
         let held = self.maps.get(&worker).expect("worker map");
@@ -190,8 +169,6 @@ impl Harness {
         self.events += 1;
     }
 
-    /// Evict a tail: the chain's blocks from a random position on, together with the same
-    /// positions of every other held chain of that worker that runs through them.
     fn remove_tail(&mut self) {
         let Some(index) = self.pick_held() else {
             return;
@@ -219,9 +196,6 @@ impl Harness {
         self.held.retain(|h| !h.contents.is_empty());
     }
 
-    /// Evict one to three blocks strictly inside a chain, or its first block, and keep the rest:
-    /// a hole. The held chain is left as it is, so later lookups cross the hole and a later
-    /// extension re-stores from the hole on.
     fn remove_middle(&mut self) {
         let Some(index) = self.pick_held() else {
             return;
@@ -244,8 +218,6 @@ impl Harness {
         self.holes += 1;
     }
 
-    /// Evict a whole conversation: the chain's blocks beyond the longest prefix it shares with
-    /// another held chain of the same worker.
     fn remove_chain(&mut self) {
         let Some(index) = self.pick_held() else {
             return;
@@ -295,8 +267,6 @@ impl Harness {
         self.events += 1;
     }
 
-    /// Store `blocks` after `parent` exactly as given, on both indexers; the outcomes must agree.
-    /// Returns whether the store was accepted.
     fn store_blocks(
         &mut self,
         worker: u32,
@@ -319,10 +289,8 @@ impl Harness {
         produced.is_ok()
     }
 
-    /// The engine stores a tail after a parent it names regardless of whether the index still
-    /// holds it (removed, or never stored on this worker): both indexers reject it the same way,
-    /// and the gateway's fallback then files the tail without a parent, at position 0 under the
-    /// tail's own hashes.
+    /// The engine names a parent whether or not the index holds it; where it does not, both
+    /// indexers reject the store, and the gateway's fallback files the tail without a parent.
     fn store_tail_under_named_parent(&mut self) {
         let Some(index) = self.pick_held() else {
             return;
@@ -344,8 +312,6 @@ impl Harness {
         }
     }
 
-    /// The engine announces a held chain whole, from the root: blocks it filed elsewhere (a
-    /// parentless tail) move back to their positions, blocks already in place stay.
     fn restore_whole_chain(&mut self) {
         let Some(index) = self.pick_held() else {
             return;
@@ -356,8 +322,6 @@ impl Harness {
         self.store_blocks(worker, &blocks, None);
     }
 
-    /// A second or third physical copy of a block the engine already reported: the same store
-    /// again, one block or a run of blocks, under its real parent.
     fn store_again(&mut self) {
         let Some(index) = self.pick_held() else {
             return;
@@ -371,10 +335,6 @@ impl Harness {
         self.store_blocks(worker, &blocks[from..to], parent);
     }
 
-    /// A twin: the same content under the same parent, named by another engine hash (an engine
-    /// whose hash carries more than the chain, or a feed read against the wrong tokens). The
-    /// index files it onto the position it holds and counts the conflict; the reference keeps
-    /// one block per engine hash. `salt` keeps a twin's names distinct per round.
     fn store_twins(&mut self, salt: u64) -> Vec<SequenceHash> {
         let Some(index) = self.pick_held() else {
             return Vec::new();
@@ -399,9 +359,6 @@ impl Harness {
         }
     }
 
-    /// One step of the wild corpus: the replayed corpus's events plus stores under parents the
-    /// index may not hold, whole-chain re-announcements, repeated stores and, with `twins`,
-    /// twin names; `twin_names` collects twin names for later removal by name.
     fn step_wild(&mut self, twins: bool, twin_names: &mut Vec<(u32, SequenceHash)>) {
         let roll = self.rng.below(1000);
         match roll {
@@ -420,7 +377,6 @@ impl Harness {
                 }
             }
             950..=979 => {
-                // Remove a twin by its own name, or the original name under a twin.
                 if !twin_names.is_empty() && self.rng.chance(1, 2) {
                     let at = self.rng.below(twin_names.len());
                     let (worker, name) = twin_names.swap_remove(at);
@@ -444,7 +400,6 @@ impl Harness {
                 self.store(worker, chain);
             }
             370..=599 => {
-                // Extend a held chain by another turn on the same worker.
                 let Some(index) = self.pick_held() else {
                     return;
                 };
@@ -456,8 +411,6 @@ impl Harness {
                 self.store(worker, contents);
             }
             600..=729 => {
-                // A sibling that diverges at a random position, including 1 and the last block,
-                // stored on a random worker (often another one, which shares the prefix blocks).
                 let Some(index) = self.pick_held() else {
                     return;
                 };
@@ -593,7 +546,6 @@ impl Harness {
         self.check_lookup(QueryKind::Unknown, unknown, out);
     }
 
-    /// The per-worker counters must agree with the maps the lanes keep.
     fn check_counters(&self, label: &str) {
         for (&worker, map) in &self.maps {
             assert_eq!(
@@ -701,7 +653,6 @@ fn replayed_corpus_with_holes_matches_the_reference() {
     }
 }
 
-/// A worker holds [A, B, C]; a request [A, X, C] shares only A with it.
 #[test]
 fn a_divergence_at_the_tail_is_not_hidden() {
     let production = ChainIndex::new();
@@ -724,7 +675,6 @@ fn a_divergence_at_the_tail_is_not_hidden() {
     assert_eq!(produced.get(&worker), Some(&1));
 }
 
-/// w1 holds the whole chain, w2 only its first 6 blocks, and w3 everything but block 0.
 #[test]
 fn partial_holders_score_their_own_prefix() {
     let production = ChainIndex::new();
@@ -762,8 +712,6 @@ fn partial_holders_score_their_own_prefix() {
     assert_eq!(production.debug_blocks(), reference.blocks());
 }
 
-/// Two holes in one chain, healed one at a time, with a sibling branching off between them: the
-/// score follows the first remaining hole until both are healed.
 #[test]
 fn holes_heal_independently() {
     let production = ChainIndex::new();
@@ -825,12 +773,6 @@ fn holes_heal_independently() {
     assert_eq!(production.debug_blocks(), reference.blocks());
 }
 
-/// The production index against the reference after every few events of a wild corpus: stores
-/// under parents the worker no longer holds (and the gateway's parentless fallback after the
-/// rejection), whole chains announced again from the root, repeated stores of held blocks,
-/// tails, holes, clears and worker churn, from several seeds. The full state is compared every
-/// 16 events, the lookups every 64, the counters at the end. Scale with
-/// `KV_INDEX_WILD_EVENTS` (default 3000 per seed) and `KV_INDEX_WILD_SEEDS` (default 6).
 #[test]
 fn wild_event_sequences_match_the_reference_at_every_step() {
     let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
@@ -874,10 +816,6 @@ fn wild_event_sequences_match_the_reference_at_every_step() {
     }
 }
 
-/// The same corpus with twins (one position named by two engine hashes): the index files a
-/// twin onto the position it holds and counts the conflict, so it holds at most what the
-/// reference holds and scores no worker higher than the reference does; removals by either
-/// name, stores under either name and the cut-and-join they lead to must never panic.
 #[test]
 fn twins_never_panic_and_never_overstate_the_reference() {
     let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;

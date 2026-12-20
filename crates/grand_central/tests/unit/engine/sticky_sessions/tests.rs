@@ -47,11 +47,9 @@ fn the_latest_dispatch_leads_and_the_one_before_it_is_the_failover() {
     table.lookup(s(7), 20, &RULE);
     table.dispatched(s(7), SessionVerdict::Pinned, WorkerId(1), 0);
     assert_eq!(table.pins(s(7)), Some([WorkerId(1), WorkerId(0)]));
-    // A worker outside the pins (the pins were unroutable) leads.
     table.lookup(s(7), 30, &RULE);
     table.dispatched(s(7), SessionVerdict::Pinned, WorkerId(2), 0);
     assert_eq!(table.pins(s(7)), Some([WorkerId(2), WorkerId(1)]));
-    // A failover hit leaves the unroutable pin first. A respill to that failover swaps the pins.
     table.lookup(s(7), 40, &RULE);
     table.dispatched(s(7), SessionVerdict::Pinned, WorkerId(1), 0);
     assert_eq!(table.pins(s(7)), Some([WorkerId(2), WorkerId(1)]));
@@ -81,7 +79,6 @@ fn an_empty_key_or_target_writes_nothing() {
     assert!(table.is_empty());
 }
 
-/// In either recovery mode a move fronts a nonzero target on an existing key before commit.
 #[test]
 fn a_respills_move_fronts_the_worker_taken_and_makes_no_entry() {
     for rule in [RULE, ORIGINAL] {
@@ -101,7 +98,6 @@ fn a_respills_move_fronts_the_worker_taken_and_makes_no_entry() {
     }
 }
 
-/// Both reads precede either move. The final pins must match those from the two commits alone.
 #[test]
 fn two_respills_of_one_capped_pin_both_front_the_later_one_last() {
     let ends = [true, false].map(|moved| {
@@ -123,7 +119,6 @@ fn two_respills_of_one_capped_pin_both_front_the_later_one_last() {
     assert_eq!(ends, [Some([WorkerId(2), WorkerId(3)]); 2]);
 }
 
-/// The claim's own commit confirms it on the claimed worker or withdraws it elsewhere.
 #[test]
 fn a_respills_move_beside_an_open_claim_ends_where_the_commits_alone_end() {
     let (claimed, taken) = (WorkerId(1), WorkerId(2));
@@ -162,7 +157,6 @@ fn a_respills_move_beside_an_open_claim_ends_where_the_commits_alone_end() {
     }
 }
 
-/// B reads second but dispatches first. Its failover hit cannot consume A's respill verdict.
 #[test]
 fn a_respill_verdict_travels_with_its_decision_past_another_decisions_reading() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -187,12 +181,10 @@ fn a_respill_verdict_travels_with_its_decision_past_another_decisions_reading() 
     );
 }
 
-/// Mix the counter across the bits used to select a shard.
 fn mixed(count: u64) -> Session {
     s(count.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
 }
 
-/// Even if no sweep is due, the first `sweep_due` confines later lookups to their key's shard.
 #[test]
 fn a_read_leaves_every_sweep_to_the_hosts_pass_once_one_has_run() {
     let table = SessionTable::new(RULE.sweep_micros).with_shards(8);
@@ -204,7 +196,6 @@ fn a_read_leaves_every_sweep_to_the_hosts_pass_once_one_has_run() {
     pin(2, 1_100);
     assert_eq!(table.pins(mixed(1)), None, "a read swept");
     assert_eq!(table.len(), 1);
-    // The host must keep calling to reclaim expired keys that lookups skip.
     table.sweep_due(1_150);
     assert_eq!(table.len(), 1);
     pin(3, 9_000);

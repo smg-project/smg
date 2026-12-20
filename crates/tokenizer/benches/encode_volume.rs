@@ -1,18 +1,3 @@
-//! Per-token cost of one encode against the volume of text one thread has
-//! encoded: a document of N tokens encoded again after one pass over it
-//! (`repeat`: every piece it holds was seen once already) and a document of N
-//! tokens no pass has seen, after documents of the same size (`fresh`). The
-//! corpus is cache-hostile by default: pseudo-words from a vocabulary of some
-//! 170,000 words, most of them seen once in a document, digits and short CJK
-//! runs, no special tokens; `VOLUME_BENCH_CORPUS=prose` uses repeated
-//! paragraphs instead.
-//!
-//! `VOLUME_BENCH_TOKENIZERS=name=dir,...` selects the tokenizers (without it
-//! the bench says so on one line and exits without measuring, so a plain
-//! `cargo bench` of the crate passes it by); `VOLUME_BENCH_TOKENS` the
-//! document sizes (default 10000,50000,100000,200000,500000);
-//! `VOLUME_BENCH_ROUNDS` the samples per cell (default 3). One JSON line per
-//! measurement and a table at the end.
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,
@@ -36,7 +21,6 @@ fn tokens_of(tokenizer: &dyn Tokenizer, text: &str) -> usize {
         .len()
 }
 
-/// Nanoseconds per token of one encode of `text`.
 fn ns_per_token(tokenizer: &dyn Tokenizer, text: &str) -> f64 {
     let t0 = Instant::now();
     let encoding = black_box(tokenizer.encode(text, false).expect("encode"));
@@ -74,13 +58,11 @@ fn main() {
         let bytes_per_token = probe.len() as f64 / tokens_of(tokenizer.as_ref(), &probe) as f64;
         for &tokens in &sizes {
             let bytes = (tokens as f64 * bytes_per_token) as usize;
-            // The same document, encoded once more after one pass over it.
             let text = corpora::body(CORPUS_VAR, tokens as u64, bytes);
             let measured = tokens_of(tokenizer.as_ref(), &text);
             let mut repeat: Vec<f64> = (0..rounds)
                 .map(|_| ns_per_token(tokenizer.as_ref(), &text))
                 .collect();
-            // Documents of the same size no pass has seen, one after another.
             let mut fresh: Vec<f64> = (1..=rounds)
                 .map(|round| {
                     let text =

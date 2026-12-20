@@ -13,10 +13,6 @@ use super::{
 };
 use crate::validated::Normalizable;
 
-// ============================================================================
-// The native Generate API (one engine's own format)
-// ============================================================================
-
 /// A request to the native generate route: the input as text, token ids or
 /// embeddings with its media, the model, the sampling parameters, and the
 /// log-probability, hidden-state, session and adapter options.
@@ -636,19 +632,15 @@ impl Normalizable for GenerateRequest {
 /// prompts is refused as that route refuses it, and a negative id in
 /// `input_ids` is refused.
 fn validate_generate_request(req: &GenerateRequest) -> Result<(), ValidationError> {
-    // A body with no prompt at all is refused. `input_embeds` is a prompt on
-    // the paths that forward the body as-is.
+    // `input_embeds` is a prompt on the paths that forward the body as-is.
     if req.text.is_none() && req.input_ids.is_none() && req.input_embeds.is_none() {
         return Err(invalid(
             "missing_required_parameter",
             "One of 'text', 'input_ids' or 'input_embeds' is required.",
         ));
     }
-    // An empty text with no ids and no media is no prompt, as the completions
-    // route reads an empty prompt: the same refusal. Beside ids the engine
-    // serves the ids without reading the text; beside a media item it is the
-    // media-only prompt, sent with an empty text as the engine reads it. The
-    // embeds rescue nothing: with a text present the engine drops them.
+    // Beside ids the engine serves the ids without reading the text; the embeds rescue nothing, as
+    // with a text present the engine drops them.
     if req.text.as_deref() == Some("") && req.input_ids.is_none() && !req.carries_media() {
         return Err(invalid_at(
             "text",
@@ -657,8 +649,6 @@ fn validate_generate_request(req: &GenerateRequest) -> Result<(), ValidationErro
         ));
     }
 
-    // An empty list of ids is no prompt, as an empty `messages` is no
-    // conversation on the chat route: the same refusal.
     let no_ids = match &req.input_ids {
         Some(InputIds::Single(ids)) => ids.is_empty(),
         Some(InputIds::Batch(sequences)) => {
@@ -674,15 +664,11 @@ fn validate_generate_request(req: &GenerateRequest) -> Result<(), ValidationErro
         ));
     }
 
-    // A batch of id lists is a batch of prompts: the bound of the completions
-    // and embeddings routes.
     if let Some(InputIds::Batch(sequences)) = &req.input_ids {
         validate_batch_len("input_ids", sequences.len()).map_err(|e| on_field(e, "input_ids"))?;
     }
-    // So is a batch of embeds. The list is one prompt only where the first
-    // value of its first vector is a float, however many vectors it holds;
-    // any other list of lists, an empty first one too, is a batch of its
-    // length.
+    // The list is one prompt only where the first value of its first vector is a float; any other
+    // list of lists, an empty first one too, is a batch of its length.
     if let Some(Value::Array(prompts)) = &req.input_embeds {
         let batch = prompts
             .first()
@@ -694,10 +680,8 @@ fn validate_generate_request(req: &GenerateRequest) -> Result<(), ValidationErro
         }
     }
 
-    // A negative id is no token. Refused here, both wires answer it the same
-    // way at the boundary: the HTTP routers key the routing tokens with a
-    // cast that would wrap it, and an engine refuses it in its own words one
-    // hop later; the gRPC stage's own check becomes a second line.
+    // Refused here because the HTTP routers key the routing tokens with a cast that would wrap a
+    // negative id.
     let negative = match &req.input_ids {
         Some(InputIds::Single(ids)) => ids.iter().copied().find(|&id| id < 0),
         Some(InputIds::Batch(sequences)) => sequences.iter().flatten().copied().find(|&id| id < 0),
@@ -742,11 +726,9 @@ impl GenerationRequest for GenerateRequest {
 
     fn cache_partition(&self) -> CachePartition<'_> {
         CachePartition {
-            // Another engine's `cache_salt` is a passthrough extension on this
-            // protocol; `extra_key` is the native API's typed classification key.
+            // Another engine's `cache_salt` is a passthrough extension on this protocol.
             cache_salt: self.other.get("cache_salt").and_then(Value::as_str),
             extra_key: self.extra_key.as_deref(),
-            // Either name identifies the adapter the engine namespaces by.
             lora_path: self.lora_path.as_deref().or(self.lora_id.as_deref()),
         }
     }
@@ -756,7 +738,6 @@ impl GenerationRequest for GenerateRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        // Check fields in priority order: text, input_ids
         if let Some(ref text) = self.text {
             return text.clone();
         }
@@ -768,13 +749,11 @@ impl GenerationRequest for GenerateRequest {
             };
         }
 
-        // No text input found
         String::new()
     }
 
     fn routing_tokens(&self) -> Option<&[i32]> {
-        // Token ids win over text: they key routing on what the backend KV
-        // cache keys on. Empty ids fall back to text.
+        // Token ids win over text: they key routing on what the backend KV cache keys on.
         match &self.input_ids {
             Some(InputIds::Single(ids)) if !ids.is_empty() => Some(ids),
             // A batch is dispatched to a single worker; the first sequence is
@@ -787,10 +766,6 @@ impl GenerationRequest for GenerateRequest {
         }
     }
 }
-
-// ============================================================================
-// Native Generate Response Types
-// ============================================================================
 
 /// Native generate response (single completion or array for n>1)
 ///
@@ -817,7 +792,6 @@ pub struct GenerateResponse {
     /// The prompt token ids sent to the engine, when requested. The
     /// gateway's gRPC path fills them; through an HTTP router the answer
     /// carries them only if the worker returns them.
-    // Shared, not copied, by the choices of one request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_token_ids: Option<Arc<[u32]>>,
     pub meta_info: GenerateMetaInfo,
@@ -983,15 +957,13 @@ mod tests {
             Some("\"input_embeds\"")
         );
 
-        // The embeds of one prompt (two levels) are no batch, however many
-        // vectors they hold.
+        // The embeds of one prompt (two levels) are no batch, however many vectors they hold.
         r.input_embeds = Some(Value::Array(vec![
             serde_json::json!([0.5]);
             crate::common::MAX_BATCH_PROMPTS + 1
         ]));
         assert!(validate_generate_request(&r).is_ok());
 
-        // A list whose first value is no float is a batch of its length.
         let mut prompts = vec![serde_json::json!([1])];
         prompts.extend(vec![
             serde_json::json!([[0.5]]);

@@ -1,0 +1,12 @@
+# As spec.yaml, but the live profile lists no filter: it takes the
+# overloaded worker in its turn, as its shadow does.
+apiVersion: smg.policy/v1
+profiles:
+  live:
+    pick: round-robin
+  twin:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: live
+    shadow: twin

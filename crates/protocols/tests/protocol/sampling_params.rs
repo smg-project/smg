@@ -62,8 +62,6 @@ fn generate_request_preserves_nested_custom_params_round_trip() {
     );
 }
 
-/// The generate form bounds no count of stop sequences; each one is held to
-/// the length bound of every form.
 #[test]
 fn a_stop_sequence_longer_than_the_bound_is_refused_and_the_count_is_free() {
     let params = |stop: Value| -> SamplingParams {
