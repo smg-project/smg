@@ -623,7 +623,7 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 30);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 116);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 98);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -641,8 +641,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 130),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 153),
+        ("responses-parts-all-variants", LEADING_TYPE, 112),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 122),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");
