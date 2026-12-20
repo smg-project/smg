@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use tracing::{subscriber::DefaultGuard, Dispatch, Level};
-use tracing_subscriber::{layer::SubscriberExt, Layer, Registry};
+use tracing_subscriber::{layer::SubscriberExt, registry::LookupSpan, Layer, Registry};
 
 /// This thread's default subscriber until drop.
 /// With one live dispatcher, `tracing` caches interest in a new callsite using only the
@@ -218,6 +218,53 @@ impl Drop for EveryLine {
             print!("{}", String::from_utf8_lossy(&self.capture.0.lock()));
         }
     }
+}
+
+/// `traced_test`'s `logs_assert`, with the judge outside the lock of the log every test's lines wait
+/// for: that call filters each line the whole test process wrote while it holds the lock. The scope
+/// is the root of the caller's current span: the traced test's own, under a child span too.
+pub(crate) fn traced_lines_assert(judge: impl Fn(&[&str]) -> Result<(), String>) {
+    let scope = tracing::Span::current().with_subscriber(|(id, traced)| {
+        let spans = traced.downcast_ref::<Registry>()?;
+        Some(spans.span(id)?.scope().from_root().next()?.name())
+    });
+    let scope = scope.flatten().expect("a traced test's span");
+    let log = tracing_test::internal::global_buf().lock();
+    let log = log.expect("the traced tests' log").clone();
+    let log = String::from_utf8(log).expect("utf-8 lines");
+    let scoped = format!(" {scope}:");
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains(&scoped)).collect();
+    if let Err(why) = judge(&lines) {
+        panic!("the judge of the lines: {why}");
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+#[should_panic(expected = "the judge of the lines: its own test's one line")]
+fn traced_lines_assert_fails_the_test_whose_judge_refuses_its_own_lines() {
+    tracing::warn!("a line of this test");
+    traced_lines_assert(|lines: &[&str]| match lines {
+        [line] if line.contains("WARN") && line.contains("a line of this test") => {
+            Err("its own test's one line".to_owned())
+        }
+        _ => Ok(()),
+    });
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn traced_lines_assert_under_a_child_span_reads_the_lines_of_its_test() {
+    tracing::warn!("a line of this test");
+    tracing::info_span!("child").in_scope(|| {
+        tracing::warn!("a line under the child");
+        traced_lines_assert(|lines: &[&str]| match lines {
+            [own, under] if own.contains("of this test") && under.contains("under the child") => {
+                Ok(())
+            }
+            _ => Err(format!("the lines read: {lines:?}")),
+        });
+    });
 }
 
 #[test]

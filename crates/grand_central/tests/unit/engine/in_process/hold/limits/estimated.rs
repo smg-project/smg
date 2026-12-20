@@ -1,11 +1,3 @@
-//! A new local single request can split its charge before the hold if it passes the initial
-//! check, states a nonzero body size and uses a profile that reads holders. With an input
-//! budget by kind, the decision estimates the deepest holder's prefix as cached and the rest
-//! as uncached. A ticket keeps that split for settlement against the original charge.
-//!
-//! Here pairs and profiles that read no holders charge the whole body as uncached. If demand
-//! prevents naming, the same charge follows the decline.
-
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -38,18 +30,15 @@ use crate::{
     },
 };
 
-/// Prompt length and default body size in tokens.
 const PROMPT: u32 = 4_096;
 
 /// Allow up to five seconds of refill on the engine clock at 12,000 tokens per minute.
 const SLACK: f64 = 1_000.0;
 
-/// Starts `PROMPT` apart give disjoint prompts.
 fn prompt(first: u32) -> Vec<u32> {
     (first..first + PROMPT).collect()
 }
 
-/// Counts requests for the prompt's token key without a cache partition.
 struct Entry<'a> {
     tokens: &'a [u32],
     asked: AtomicU32,
@@ -92,7 +81,6 @@ fn stating<'a>(
     }
 }
 
-/// Enable `batch` on the first binding without a load limit.
 fn limiting(mut document: PolicySpec, limits: Value) -> PolicySpec {
     let written = json!({ "rate_limits": limits });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
@@ -118,8 +106,6 @@ fn by_kind(uncached: u32) -> Value {
     }])
 }
 
-/// The host lends its sent-prefix tree for the process lifetime. A worker holds a prompt
-/// from its first send.
 fn lent(document: &PolicySpec) -> &'static InProcess {
     let (engine, _tree) = lending(validated(document));
     Box::leak(Box::new(engine))
@@ -146,7 +132,6 @@ fn stand(engine: &InProcess, uncached: f64, cached: f64) {
     );
 }
 
-/// Number of requests with a retained charge record.
 fn words(engine: &InProcess) -> usize {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -162,7 +147,6 @@ fn good(tokens_cached: u32) -> Outcome {
     }
 }
 
-/// Returns the retry hint in seconds and the amount recorded in the host's refusal cell.
 #[track_caller]
 fn refused(engine: &'static InProcess, request: &PlaceRequest<'_>) -> (u16, Option<LimitAmount>) {
     let kept = Cell::new(None);
@@ -186,7 +170,6 @@ fn refused(engine: &'static InProcess, request: &PlaceRequest<'_>) -> (u16, Opti
 
 #[test]
 fn a_decision_charges_its_holders_part_as_cached_and_its_end_corrects_by_it() {
-    // At 6,000 uncached tokens per minute, two whole bodies cannot fit before refill.
     let engine = lent(&limiting(stock("cache_aware"), by_kind(6_000)));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -257,7 +240,6 @@ fn a_refusal_skips_the_cache_lookup_only_if_both_parts_can_take_the_whole_body()
     }
 }
 
-/// For `count-only`, the decision records the budget that would refuse in the host's cell.
 #[test]
 fn a_counted_limit_of_a_kind_tells_the_host_the_amount_it_lacks() {
     let limits = json!([{
@@ -290,7 +272,6 @@ fn a_counted_limit_of_a_kind_tells_the_host_the_amount_it_lacks() {
     drop((placed, counted));
 }
 
-/// Without a cached prefix the whole body exceeds the remaining uncached budget.
 #[test]
 fn a_request_that_passes_the_look_is_refused_inside_its_decision() {
     let engine = lent(&limiting(stock("cache_aware"), by_kind(6_000)));
@@ -310,8 +291,6 @@ fn a_request_that_passes_the_look_is_refused_inside_its_decision() {
     drop(placed);
 }
 
-/// Until the first host count, `share: auto` refuses every request here. A fully cached prompt
-/// gets a one-second hint. A whole uncached body exceeds the budget even after refill.
 #[test]
 fn a_request_kept_out_until_a_first_count_takes_its_estimate() {
     let stating_hosts = |number: u64, limits: Option<Value>| {
@@ -351,7 +330,6 @@ fn a_request_kept_out_until_a_first_count_takes_its_estimate() {
     drop(first);
 }
 
-/// The first send makes the next estimate fully cached, beyond the budget even after refill.
 #[test]
 fn a_cached_budgets_refusal_takes_no_ticket_and_no_pick() {
     let limits = json!([{
@@ -367,7 +345,6 @@ fn a_cached_budgets_refusal_takes_no_ticket_and_no_pick() {
     let members = PublishedList::new(Arc::clone(&list));
     let tokens = prompt(0);
     let entry = Entry::of(&tokens);
-    // Use an unheld band to warm the cache without entering the hold.
     let first = engine.place(&stating(0, None, &members, &entry));
     let mut first = first.expect("nothing is asked of the cached budget");
     first.sent(Side::Single);
@@ -378,8 +355,6 @@ fn a_cached_budgets_refusal_takes_no_ticket_and_no_pick() {
     assert_eq!(held(engine).1, 0, "nothing booked");
 }
 
-/// The warm send costs one uncached body. It and three bodyless picks fill both workers,
-/// so the next request takes a ticket charged for one fully cached body.
 fn held_under_a_full_load_limit(
     members: &PublishedList,
     entry: &Entry<'_>,
@@ -450,8 +425,6 @@ async fn a_held_request_is_charged_once_and_its_turn_ends_by_what_its_ticket_kep
     stand(engine, whole, whole);
 }
 
-/// Keeping the admission and limits preserves their counters across the push. Even a profile
-/// that reads no holders must use the ticket's split or it could charge cached tokens twice.
 #[tokio::test]
 async fn a_turn_under_a_pushed_profile_that_names_no_holder_ends_by_what_its_ticket_kept() {
     let list = pool(2);
@@ -483,7 +456,6 @@ async fn a_turn_under_a_pushed_profile_that_names_no_holder_ends_by_what_its_tic
     stand(engine, whole, whole);
 }
 
-/// Giving up the ticket leaves no charge record for settlement and refunds neither budget.
 #[test]
 fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
     let list = pool(2);
@@ -506,8 +478,6 @@ fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
     drop(again);
 }
 
-/// The call gives up its first pick without a count, moving the cached estimate to uncached.
-/// Its later ask settles against the whole body. Four targets per decision force three asks.
 #[test]
 fn a_calls_later_ask_settles_against_a_whole_body_behind_an_estimate() {
     let load_limits =
@@ -543,8 +513,6 @@ fn a_calls_later_ask_settles_against_a_whole_body_behind_an_estimate() {
     stand(engine, 2.0 * whole - 2_000.0, 2_000.0);
 }
 
-/// Failure without counts and abandonment both keep the charge but move the estimate to
-/// uncached. A retry inherits no estimate and incurs no second charge.
 #[test]
 fn an_end_that_failed_moves_its_estimate_to_the_uncached_budget() {
     let engine = lent(&limiting(stock("cache_aware"), by_kind(20_000)));
@@ -644,7 +612,6 @@ fn a_profile_that_names_no_holders_and_a_pair_charge_the_whole_body() {
     drop(placed);
 }
 
-/// With no input kind budgeted, even a cached prompt costs the total limit its full size.
 #[test]
 fn a_limit_with_no_input_kind_charges_the_whole_body_as_it_did() {
     let plain = json!([{ "by": "admission", "tokens_per_minute": 12_000, "mode": "enforce" }]);
@@ -675,15 +642,12 @@ fn a_limit_with_no_input_kind_charges_the_whole_body_as_it_did() {
             "{spent} tokens are spent, not about two whole bodies"
         );
         if by_kind {
-            // With neither input part budgeted, only the second request's input split remains.
             assert_eq!(inputs(engine), [whole, 0.0], "no part as cached");
         }
         drop((first, second));
     }
 }
 
-/// A successful end without counts preserves the split even after eviction before the first byte.
-/// If the host reruns the request, its put-back ticket carries that split into settlement.
 #[tokio::test]
 async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
     for runs_again in [false, true] {
@@ -704,7 +668,6 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
         drop(warm);
         stand(engine, whole, 0.0);
 
-        // Fill the other worker and leave one place beside the warm send.
         let other = |worker: &dyn Worker| worker.url() != holder.url();
         let bare = |priority: i32, ticket: Option<Ticket>| {
             let request = PlaceRequest {

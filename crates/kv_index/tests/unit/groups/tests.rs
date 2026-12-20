@@ -402,9 +402,10 @@ fn a_block_a_group_retains_outlives_its_main_copy() {
 }
 
 /// The window group's store comes ahead of the main group's (the engines publish it first,
-/// a relay snapshot replays the group lanes first): its blocks wait by the worker's hash
-/// and are placed when the main store names them, in that batch or a later one; a removal
-/// while waiting takes them out, a clear forgets them, and the wait is bounded.
+/// a relay snapshot replays one group entry of a rank ahead of its main lane): its blocks
+/// wait by the worker's hash and are placed when the main store names them, in that batch or
+/// a later one; a removal while waiting takes them out, a clear forgets them, and the wait is
+/// bounded.
 #[test]
 fn a_group_store_ahead_of_its_main_store_is_placed_when_the_main_store_comes() {
     let path = prefixes(4);

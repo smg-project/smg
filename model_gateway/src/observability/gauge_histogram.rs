@@ -10,10 +10,7 @@ pub struct BucketBounds<const N: usize> {
 }
 
 impl<const N: usize> BucketBounds<N> {
-    /// # Panics
-    ///
-    /// Panics at compile time (in const context) or runtime if bounds are not
-    /// strictly ascending.
+    /// Panics: at compile time or runtime if bounds are not strictly ascending.
     #[must_use]
     pub const fn new(bounds: [u64; N]) -> Self {
         let mut i = 1;
@@ -53,14 +50,12 @@ impl<const N: usize> BucketBounds<N> {
         &self.bounds
     }
 
-    /// Find the bucket index for a value. O(log N).
     #[inline]
     #[must_use]
     pub fn bucket_index(&self, value: u64) -> usize {
         self.bounds.partition_point(|&bound| bound < value)
     }
 
-    /// Get the upper bound for a bucket index, or None for the +Inf bucket.
     #[inline]
     #[must_use]
     pub const fn upper_bound(&self, idx: usize) -> Option<u64> {
@@ -71,7 +66,6 @@ impl<const N: usize> BucketBounds<N> {
         }
     }
 
-    /// Get the lower bound for a bucket index (0 for the first bucket).
     #[inline]
     #[must_use]
     pub const fn lower_bound(&self, idx: usize) -> u64 {
@@ -82,10 +76,6 @@ impl<const N: usize> BucketBounds<N> {
         }
     }
 
-    /// Compute bucket counts into a pre-allocated buffer. **Zero allocation.**
-    ///
-    /// # Panics
-    ///
     /// Panics if `counts.len() < bucket_count()`.
     #[inline]
     pub fn compute_counts_into(&self, counts: &mut [usize], observations: &[u64]) {
@@ -100,7 +90,6 @@ impl<const N: usize> BucketBounds<N> {
         }
     }
 
-    /// Prefer [`Self::compute_counts_into`] on hot paths to avoid allocation.
     #[must_use]
     pub fn compute_counts(&self, observations: &[u64]) -> Vec<usize> {
         let mut counts = vec![0usize; self.bucket_count()];
@@ -109,15 +98,12 @@ impl<const N: usize> BucketBounds<N> {
     }
 }
 
-/// Pre-registered gauge handles for a histogram with specific labels.
 #[derive(Clone)]
 pub struct GaugeHistogramHandle {
     gauges: Vec<metrics::Gauge>,
 }
 
 impl GaugeHistogramHandle {
-    /// Supply one count per bucket. Each update uses one atomic `set` per bucket without
-    /// key lookups or allocation.
     #[inline]
     pub fn set_counts(&self, counts: &[usize]) {
         debug_assert_eq!(
@@ -136,7 +122,6 @@ impl GaugeHistogramHandle {
     }
 }
 
-/// Define a static factory and call [`Self::register`] for each label combination.
 #[derive(Debug)]
 pub struct GaugeHistogramVec<const N: usize> {
     name: &'static str,
@@ -144,7 +129,6 @@ pub struct GaugeHistogramVec<const N: usize> {
 }
 
 impl<const N: usize> GaugeHistogramVec<N> {
-    /// Stores the name and bounds without allocating or registering gauges.
     #[must_use]
     pub const fn new(name: &'static str, bounds: &'static BucketBounds<N>) -> Self {
         Self { name, bounds }
@@ -160,14 +144,7 @@ impl<const N: usize> GaugeHistogramVec<N> {
         self.bounds
     }
 
-    /// Register once per label combination at startup or first use. Cloning the handle
-    /// shares the registered gauges through `Arc` clones.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let handle = HISTOGRAM.register(&[("router", "round_robin"), ("model", "llama")]);
-    /// ```
+    /// Register once per label combination at startup or first use.
     pub fn register(&self, labels: &[(&'static str, &str)]) -> GaugeHistogramHandle {
         let bucket_count = self.bounds.bucket_count();
         let mut gauges = Vec::with_capacity(bucket_count);
@@ -193,7 +170,6 @@ impl<const N: usize> GaugeHistogramVec<N> {
         GaugeHistogramHandle { gauges }
     }
 
-    /// Register with no additional labels (just gt/le).
     pub fn register_no_labels(&self) -> GaugeHistogramHandle {
         self.register(&[])
     }

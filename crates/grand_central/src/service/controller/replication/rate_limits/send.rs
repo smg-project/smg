@@ -48,7 +48,6 @@ impl Sample {
     }
 }
 
-/// One complete baseline per leader and policy. The ring keeps just the indices.
 #[derive(Debug)]
 pub(crate) struct Samples {
     term: u64,
@@ -275,9 +274,8 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
-    /// The cut's pages under the policy `number`; `None` until a set counts that policy, as an
-    /// empty set of an older one says nothing of its limits. Copies sent with no `document`
-    /// count the policy the standby runs: it checks their number, layout and budget against its own.
+    /// `None` until a set counts policy `number`, as an empty set of an older one says nothing of
+    /// its limits.
     pub(crate) fn new(
         document: Option<GenerationEvent>,
         samples: Option<Arc<Samples>>,

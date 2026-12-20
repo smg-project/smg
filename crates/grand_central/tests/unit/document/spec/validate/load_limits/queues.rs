@@ -1,6 +1,3 @@
-//! What the engine is given of a scheduler: the held range, each queue's priority, the hold's
-//! size and wait, and its entries.
-
 use serde_json::{json, Value};
 
 use super::hold_of;
@@ -9,12 +6,10 @@ use crate::{
     engine::framework::admission::{BandEntries, BandTerms, Hold},
 };
 
-/// The scheduler that `written` states.
 fn scheduler(written: Value) -> AdmissionScheduler {
     serde_json::from_value(written).expect("a well-formed scheduler")
 }
 
-/// The entry of a queue of `bands` that states a size and a wait alone.
 fn entry(bands: (i32, i32), queue_size: u16, queue_timeout_ms: u32) -> BandTerms {
     BandTerms {
         bands,
@@ -26,7 +21,6 @@ fn entry(bands: (i32, i32), queue_size: u16, queue_timeout_ms: u32) -> BandTerms
     }
 }
 
-/// A hold under `enforce` at the whole share, with a retry range of 1 to 5 seconds.
 fn hold(queue_timeout_ms: u32, queue_size: u16, entries: BandEntries) -> Hold {
     Hold {
         enforce: true,
@@ -38,8 +32,6 @@ fn hold(queue_timeout_ms: u32, queue_size: u16, entries: BandEntries) -> Hold {
     }
 }
 
-/// A scheduler of one queue stating only priority, size and wait is a hold with no entry,
-/// also when a cap equal to the queue's size is written.
 #[test]
 fn one_queue_of_its_required_words_alone_is_a_hold_with_no_entry() {
     let queue = json!({ "priority": -1, "size": 8, "timeout_ms": 1000 });
@@ -57,8 +49,6 @@ fn one_queue_of_its_required_words_alone_is_a_hold_with_no_entry() {
     assert_eq!(built, hold(1000, 8, BandEntries::NONE.over([-1])));
 }
 
-/// A queue that says one word beyond the hold's own two is an entry with its own words: a size
-/// under the cap, a threshold, or an order other than `fifo`.
 #[test]
 fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     let retry = json!({ "min": 1, "max": 5 });
@@ -91,8 +81,6 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     assert_eq!(of(json!(8), fits), hold(1000, 8, one(first_fit)));
 }
 
-/// A queue that says only the hold's own two words gives no entry beside one that does, and
-/// the held range runs to the upper queue's priority.
 #[test]
 fn a_queue_beside_an_entry_reads_the_holds_own_words() {
     let written = json!({
@@ -125,8 +113,6 @@ fn a_queue_beside_an_entry_reads_the_holds_own_words() {
     assert_eq!(built, hold(120_000, 256, entries));
 }
 
-/// A queue's `preemptible` gives an entry only where a queue over it states `can_preempt` under
-/// `enforce`. Under `count-only` nobody is put out, so the word is dropped there too.
 #[test]
 fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches_it() {
     let of = |mode: &str, can_preempt: bool| {
@@ -144,13 +130,11 @@ fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches
     let upper = entry((0, i32::MAX), 8, 1000);
     let lower = entry((i32::MIN, -1), 8, 1000);
 
-    // No queue over the lower one states the right: the hold keeps no entry.
     assert_eq!(
         of("enforce", false),
         hold(1000, 8, BandEntries::NONE.over(tops))
     );
 
-    // The upper queue states the right: both are entries, the lower keeping its word.
     let reached = BandEntries::of([upper, lower]).over(tops);
     let reached = reached.putting_out([
         (true, QueuePreemptible::Never),
@@ -158,7 +142,6 @@ fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches
     ]);
     assert_eq!(of("enforce", true), hold(1000, 8, reached));
 
-    // Under `count-only` the right does not act: the lower queue keeps no word and is no entry.
     let counted = BandEntries::of([upper]).over(tops);
     let counted = counted.putting_out([(false, QueuePreemptible::Never)]);
     let counted = Hold {
@@ -168,8 +151,6 @@ fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches
     assert_eq!(of("count-only", true), counted);
 }
 
-/// The hold's own wait is the longest among the queues that say the hold's own two words; one
-/// with a shorter wait is an entry and keeps its wait.
 #[test]
 fn the_holds_own_wait_is_the_longest_among_the_queues_that_say_no_more() {
     let written = json!({
@@ -188,8 +169,6 @@ fn the_holds_own_wait_is_the_longest_among_the_queues_that_say_no_more() {
     assert_eq!(built, hold(1000, 8, entries));
 }
 
-/// With no cap written, the cap is the sum of the queues' sizes, so each queue is an entry and
-/// the hold's own wait, which no band reads, is the longest of all.
 #[test]
 fn the_cap_is_the_sum_of_the_sizes_where_none_is_written() {
     let written = json!({
@@ -210,8 +189,6 @@ fn the_cap_is_the_sum_of_the_sizes_where_none_is_written() {
     assert_eq!(built, counted);
 }
 
-/// A table of no queues (a room's default) reads each band as a queue of its own; given the
-/// whole list, it finds a number's queue among them.
 #[test]
 fn a_table_of_no_queues_keeps_each_band_as_a_queue_of_its_own() {
     let entries = BandEntries::of([entry((-10, -1), 4, 500)]);
@@ -230,8 +207,6 @@ fn a_table_of_no_queues_keeps_each_band_as_a_queue_of_its_own() {
     );
 }
 
-/// A number's queue is the lowest whose priority is at or over it, in any list order; a number
-/// over the highest queue is held by none.
 #[test]
 fn a_number_goes_to_the_lowest_queue_at_or_over_it() {
     let upper = json!({ "priority": 100, "size": 8, "timeout_ms": 1000 });
@@ -271,7 +246,6 @@ fn a_number_goes_to_the_lowest_queue_at_or_over_it() {
     assert_eq!(built.entries.queue_of(0), 0);
 }
 
-/// A scheduler of eight queues is held whole.
 #[test]
 fn eight_queues_are_held_whole() {
     let tops = [70, 60, 50, 40, 30, 20, 10, 0];
