@@ -1251,3 +1251,22 @@ fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
         "missing {expected_overflow} in:\n{rendered}"
     );
 }
+
+#[test]
+fn pd_role_label_reuses_known_roles_and_does_not_intern_unknown_ones() {
+    for known in ["prefill", "decode", "encode", "null"] {
+        let first = pd_role_label(known);
+        let second = pd_role_label(known);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "{known} should reuse static Arc"
+        );
+        assert_eq!(&*first, known);
+    }
+    let unknown = "pd-role-label-unknown-test";
+    let first = pd_role_label(unknown);
+    let second = pd_role_label(unknown);
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(&*first, unknown);
+    assert!(!is_interned(unknown));
+}

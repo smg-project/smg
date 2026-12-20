@@ -50,6 +50,20 @@ fn rank_label(dp_rank: i32) -> Arc<str> {
         .map_or_else(|| intern_string(&dp_rank.to_string()), Arc::clone)
 }
 
+pub(crate) fn pd_role_label(role: &str) -> Arc<str> {
+    static PREFILL: Lazy<Arc<str>> = Lazy::new(|| Arc::from("prefill"));
+    static DECODE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("decode"));
+    static ENCODE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("encode"));
+    static NULL: Lazy<Arc<str>> = Lazy::new(|| Arc::from("null"));
+    match role {
+        "prefill" => Arc::clone(&PREFILL),
+        "decode" => Arc::clone(&DECODE),
+        "encode" => Arc::clone(&ENCODE),
+        "null" => Arc::clone(&NULL),
+        other => Arc::from(other),
+    }
+}
+
 #[cfg(any(test, feature = "test-util"))]
 pub fn interner_size() -> usize {
     STRING_INTERNER.len()
@@ -111,7 +125,7 @@ mod handles {
     use parking_lot::Mutex;
     use rustc_hash::FxHashMap;
 
-    use super::{intern_model_label, intern_string, rank_label};
+    use super::{intern_model_label, intern_string, pd_role_label, rank_label};
     #[cfg(test)]
     pub(super) use crate::metrics::handles::force_on_this_thread;
     pub(super) use crate::metrics::handles::{is_sentinel, keep_handles, kept, nested};
@@ -186,7 +200,7 @@ mod handles {
                 return None;
             }
             self.pd.reserve_exact(1);
-            self.pd.push(EnginePdHandles::new(intern_string(role)));
+            self.pd.push(EnginePdHandles::new(pd_role_label(role)));
             self.pd.last_mut()
         }
     }
@@ -1584,16 +1598,10 @@ impl Metrics {
                 continue;
             }
             let mut unkept_pd;
-            let pd = match rank.as_deref_mut() {
-                Some(rank) => match rank.pd(pd_load.role) {
-                    Some(kept) => kept,
-                    None => {
-                        unkept_pd = handles::EnginePdHandles::new(Arc::from(pd_load.role));
-                        &mut unkept_pd
-                    }
-                },
+            let pd = match rank.as_deref_mut().and_then(|rank| rank.pd(pd_load.role)) {
+                Some(kept) => kept,
                 None => {
-                    unkept_pd = handles::EnginePdHandles::new(intern_string(pd_load.role));
+                    unkept_pd = handles::EnginePdHandles::new(pd_role_label(pd_load.role));
                     &mut unkept_pd
                 }
             };
