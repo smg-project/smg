@@ -580,6 +580,13 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 struct MergedPoll {
     pushed: usize,
     dropped_from_verdict: bool,
+    replayed_push: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PollMerge {
+    carries_capacity: bool,
+    replayed_push: bool,
 }
 
 struct PolledWidth {
@@ -1420,6 +1427,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut replayed_push = true;
         let mut excluded = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -1463,6 +1471,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     return !leaving;
                 }
             }
+            replayed_push &= sample.received.is_some() && !sample.unpublished;
             sample.unpublished = false;
             row.verdict_excluded = sample.verdict_excluded;
             if let Some(i) = slot {
@@ -1516,9 +1525,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
+        replayed_push &= pushed > 0 && pushed == load.loads.len() && !excluded && !departed;
         MergedPoll {
             pushed,
             dropped_from_verdict: excluded || departed,
+            replayed_push,
         }
     }
 
@@ -1630,9 +1641,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 true
             });
             let times = (answer.asked, answer.received);
-            let capacity =
+            let merged =
                 self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
-            for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
+            for ((worker, response), merge) in engine.into_iter().zip(merged) {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
@@ -1647,9 +1658,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 let mut report = LoadOutcome::report(Arc::clone(&load));
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
+                } else if merge.replayed_push {
+                    report = report.replayed();
                 }
                 outcomes.push((Arc::clone(&worker), report));
-                group_loads.push((worker, load, carries_capacity));
+                group_loads.push((worker, load, merge.carries_capacity));
             }
         }
         debug!(
@@ -1657,13 +1670,14 @@ impl<G: Generation> WorkerMonitor<G> {
             group_loads.len(),
             outcomes.len()
         );
-        if !outcomes.is_empty() {
-            self.load_state.publish(outcomes);
-        }
+        let skipped = self.load_state.publish(outcomes);
         drop(reports);
         if !group_loads.is_empty() {
             let rows = group_loads.iter().map(|(_, load, _)| load.loads.len());
-            self.poll_counts.published(rows.sum());
+            let published = rows.sum::<usize>().saturating_sub(skipped);
+            if published > 0 {
+                self.poll_counts.published(published);
+            }
         }
         self.end_tick(workers, &group_loads);
         true
@@ -1685,6 +1699,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
         self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+            .into_iter()
+            .map(|merge| merge.carries_capacity)
+            .collect()
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
@@ -1709,9 +1726,9 @@ impl<G: Generation> WorkerMonitor<G> {
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
         retired: &FxHashMap<usize, u64>,
-    ) -> Vec<bool> {
+    ) -> Vec<PollMerge> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
-            return vec![false; engine.len()];
+            return vec![PollMerge::default(); engine.len()];
         }
         for (worker, response) in &mut *engine {
             if let Some(load) = response.as_mut() {
@@ -1751,10 +1768,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 .get_mut(worker.url())
                 .filter(|file| file.pushed_by(worker));
             let mut merged = MergedPoll::default();
+            let mut carries_capacity = false;
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
-                capacity.push(ranks && load.has_absolute_token_data());
+                carries_capacity = ranks && load.has_absolute_token_data();
                 let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
@@ -1784,9 +1802,11 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                     }
                 }
-            } else {
-                capacity.push(false);
             }
+            capacity.push(PollMerge {
+                carries_capacity,
+                replayed_push: merged.replayed_push,
+            });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
                     let member = PolledMember {
@@ -8546,6 +8566,43 @@ mod native_loads_tests {
         );
         assert_eq!(after.verified_dp_rank_count(), Some(2));
         assert!(!after.dp_rank_count_unverified);
+    }
+
+    #[tokio::test]
+    async fn pushed_pinned_dp_decode_ranks_publish_decode_slots() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        let grpc = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+        };
+        let decode_ranks: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|rank| {
+                reg_worker(&reg, "grpc://verified-pinned-decode.invalid:50051", |b| {
+                    grpc(b).worker_type(WorkerType::Decode).dp_config(rank, 4)
+                })
+            })
+            .collect();
+        let active_usages = [0.65, 0.03, 0.25, 0.0];
+        for (rank, (worker, &active)) in decode_ranks.iter().zip(&active_usages).enumerate() {
+            let record = crate::common_proto::EngineLoad {
+                running_requests: if active > 0.0 { 3 } else { 0 },
+                max_total_num_tokens: Some(128_000),
+                token_usage: 0.9,
+                active_token_usage: Some(active),
+                dp_rank_count: Some(4),
+                ..Default::default()
+            };
+            mon.apply_pushed_load(worker, rank as i32, &record, at);
+        }
+        mon.flush_pushed();
+        let snapshot = mon.load_state.snapshot();
+        assert!(snapshot.all_decodes_measured());
+        for (worker, expected) in decode_ranks.iter().zip([83_200, 3_840, 32_000, 0]) {
+            let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
+            let idx = (slot.expect("pushed pinned decode rank measured").get() - 1) as usize;
+            assert_eq!(snapshot.decode_pages()[idx / 256][idx % 256], expected);
+        }
     }
 
     #[tokio::test]

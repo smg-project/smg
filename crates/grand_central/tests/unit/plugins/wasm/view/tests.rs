@@ -516,7 +516,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         ring_positions: &[],
         decode_ring_positions: None,
         session_key_from_rid: false,
-        held_blocks: 6,
+        held_tokens: 6,
         decode_kv: None,
     };
     let exposure = Exposure {
