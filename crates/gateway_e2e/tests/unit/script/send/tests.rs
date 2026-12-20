@@ -1573,7 +1573,7 @@ async fn non_held_open_send_correlates_ambiguous_invalid_multimodal_request_with
 #[tokio::test]
 async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime() {
     use crate::{
-        bed::tests::{gateway_of, on_port, writing},
+        bed::tests::{bed_of, gateway_of, on_port, writing},
         cell::Worker,
     };
 
@@ -1637,21 +1637,15 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
          connection: close\r\n\r\n{body_400}",
         body_400.len()
     );
-    let mut grpc_rid_bed = bed();
+    let mut grpc_rid_bed = bed_of(&[("idle", "grpc://127.0.0.1:7001")]);
     let grpc_worker: Worker = serde_yaml::from_str("{ name: idle, wire: grpc }").unwrap();
     on_port(&mut grpc_rid_bed, "idle", 7001, &grpc_worker);
     *gateway_of(&mut grpc_rid_bed) = writing(move |_| reply_400.clone());
     with_admin(
         &mut grpc_rid_bed,
         "idle",
-        &idle_admin("http:7001", 0),
-        "http:7001",
-    );
-    with_admin(
-        &mut grpc_rid_bed,
-        "busy",
-        &idle_admin("http:7002", 0),
-        "http:7002",
+        &idle_admin("grpc:7001", 0),
+        "grpc:7001",
     );
     let mut open = JoinSet::new();
     let open_ended = OpenEnded::default();
@@ -1659,7 +1653,8 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
     let mut held = None;
     let mut seen = Seen::default();
     let empty_rid: SendStep = serde_yaml::from_str(
-        "{ as: empty_rid, count: 1, open: true, body: { model: mock-model, rid: \"\" }, \
+        "{ as: empty_rid, count: 1, open: true, \
+         body: { model: mock-model, rid: \"\", messages: [{ role: user, content: hi }] }, \
          ends: [{ status: 400 }] }",
     )
     .unwrap();
