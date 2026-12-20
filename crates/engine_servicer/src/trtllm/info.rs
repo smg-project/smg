@@ -118,11 +118,11 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, _, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        ranks,
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, max_running_requests),
         |dp_rank, max_total_num_tokens| {
@@ -140,8 +140,8 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
     })
 }
 
-/// A `dp_rank` of `None` names rank 0; no entry before the engine connects or for a rank past the
-/// connected ones.
+/// A `dp_rank` of `None` names the lowest managed rank; no entry before the engine connects or for
+/// an unmanaged rank.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
@@ -150,10 +150,11 @@ pub(super) fn rank_load_with_status(
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |index| client.rank_load(index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        state.shared.rank_count(state.model.data_parallel_size),
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, max_running_requests),
         |rank, max_total_num_tokens| {
