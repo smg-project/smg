@@ -223,11 +223,24 @@ const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
     "title",
 ];
 
-fn validate_against_schema(
+enum ValidationError {
+    Schema(String),
+    Mismatch(String),
+}
+
+impl ValidationError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Schema(msg) | Self::Mismatch(msg) => msg,
+        }
+    }
+}
+
+fn check_schema_supported(
     doc: &Value,
     schema: &Value,
-    instance: &Value,
     at: &str,
+    seen_refs: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let schema_obj = schema
         .as_object()
@@ -237,7 +250,6 @@ fn validate_against_schema(
             return Err(format!("{at}: unsupported schema keyword `{key}`"));
         }
     }
-
     if let Some(reference) = schema_obj.get("$ref") {
         for key in schema_obj.keys() {
             if !matches!(key.as_str(), "$ref" | "description" | "title") {
@@ -253,9 +265,11 @@ fn validate_against_schema(
         let target = doc["components"]["schemas"]
             .get(name)
             .ok_or_else(|| format!("{at}: unresolved $ref {reference}"))?;
-        return validate_against_schema(doc, target, instance, at);
+        if seen_refs.insert(reference.to_string()) {
+            check_schema_supported(doc, target, at, seen_refs)?;
+        }
+        return Ok(());
     }
-
     if let Some(additional) = schema_obj.get("additionalProperties") {
         if !additional.is_boolean() {
             return Err(format!(
@@ -263,24 +277,117 @@ fn validate_against_schema(
             ));
         }
     }
-
     if let Some(branches) = schema_obj.get("oneOf") {
         let branches = branches
             .as_array()
             .ok_or_else(|| format!("{at}: non-array oneOf {branches}"))?;
+        for (idx, branch) in branches.iter().enumerate() {
+            check_schema_supported(doc, branch, &format!("{at}.oneOf[{idx}]"), seen_refs)?;
+        }
+    }
+    if let Some(props) = schema_obj.get("properties") {
+        let props = props
+            .as_object()
+            .ok_or_else(|| format!("{at}: non-object properties {props}"))?;
+        for (key, prop_schema) in props {
+            check_schema_supported(doc, prop_schema, &format!("{at}.{key}"), seen_refs)?;
+        }
+    }
+    if let Some(prefix) = schema_obj.get("prefixItems") {
+        let prefix = prefix
+            .as_array()
+            .ok_or_else(|| format!("{at}: non-array prefixItems {prefix}"))?;
+        for (idx, item_schema) in prefix.iter().enumerate() {
+            check_schema_supported(doc, item_schema, &format!("{at}[{idx}]"), seen_refs)?;
+        }
+    }
+    if let Some(item_schema) = schema_obj.get("items") {
+        check_schema_supported(doc, item_schema, &format!("{at}[]"), seen_refs)?;
+    }
+    Ok(())
+}
+
+fn validate_against_schema(
+    doc: &Value,
+    schema: &Value,
+    instance: &Value,
+    at: &str,
+) -> Result<(), String> {
+    let mut seen_refs = BTreeSet::new();
+    check_schema_supported(doc, schema, at, &mut seen_refs)?;
+    validate_against_schema_inner(doc, schema, instance, at).map_err(ValidationError::into_message)
+}
+
+fn validate_against_schema_inner(
+    doc: &Value,
+    schema: &Value,
+    instance: &Value,
+    at: &str,
+) -> Result<(), ValidationError> {
+    let schema_obj = schema.as_object().ok_or_else(|| {
+        ValidationError::Schema(format!("{at}: expected schema object, got {schema}"))
+    })?;
+    for key in schema_obj.keys() {
+        if !SUPPORTED_SCHEMA_KEYS.contains(&key.as_str()) {
+            return Err(ValidationError::Schema(format!(
+                "{at}: unsupported schema keyword `{key}`"
+            )));
+        }
+    }
+
+    if let Some(reference) = schema_obj.get("$ref") {
+        for key in schema_obj.keys() {
+            if !matches!(key.as_str(), "$ref" | "description" | "title") {
+                return Err(ValidationError::Schema(format!(
+                    "{at}: unsupported $ref sibling keyword `{key}`"
+                )));
+            }
+        }
+        let reference = reference
+            .as_str()
+            .ok_or_else(|| ValidationError::Schema(format!("{at}: non-string $ref {reference}")))?;
+        let name = reference
+            .strip_prefix("#/components/schemas/")
+            .ok_or_else(|| {
+                ValidationError::Schema(format!("{at}: unsupported $ref {reference}"))
+            })?;
+        let target = doc["components"]["schemas"]
+            .get(name)
+            .ok_or_else(|| ValidationError::Schema(format!("{at}: unresolved $ref {reference}")))?;
+        return validate_against_schema_inner(doc, target, instance, at);
+    }
+
+    if let Some(additional) = schema_obj.get("additionalProperties") {
+        if !additional.is_boolean() {
+            return Err(ValidationError::Schema(format!(
+                "{at}: unsupported non-boolean additionalProperties {additional}"
+            )));
+        }
+    }
+
+    if let Some(branches) = schema_obj.get("oneOf") {
+        let branches = branches
+            .as_array()
+            .ok_or_else(|| ValidationError::Schema(format!("{at}: non-array oneOf {branches}")))?;
         let mut matches = 0usize;
         let mut errors = Vec::new();
         for (idx, branch) in branches.iter().enumerate() {
-            match validate_against_schema(doc, branch, instance, &format!("{at}.oneOf[{idx}]")) {
+            match validate_against_schema_inner(
+                doc,
+                branch,
+                instance,
+                &format!("{at}.oneOf[{idx}]"),
+            ) {
                 Ok(()) => matches += 1,
-                Err(err) => errors.push(err),
+                Err(ValidationError::Mismatch(err)) => errors.push(err),
+                Err(err @ ValidationError::Schema(_)) => return Err(err),
             }
         }
         if matches != 1 {
-            return Err(format!(
+            return Err(ValidationError::Mismatch(format!(
                 "{at}: expected exactly 1 oneOf branch to match, got {matches} ({})",
                 errors.join("; ")
-            ));
+            )));
         }
     }
 
@@ -288,7 +395,11 @@ fn validate_against_schema(
         let allowed: Vec<&str> = match expected_type {
             Value::String(kind) => vec![kind.as_str()],
             Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
-            other => return Err(format!("{at}: unexpected schema type {other}")),
+            other => {
+                return Err(ValidationError::Schema(format!(
+                    "{at}: unexpected schema type {other}"
+                )));
+            }
         };
         let matched = allowed.iter().any(|kind| match *kind {
             "object" => instance.is_object(),
@@ -301,25 +412,27 @@ fn validate_against_schema(
             _ => false,
         });
         if !matched {
-            return Err(format!(
+            return Err(ValidationError::Mismatch(format!(
                 "{at}: expected type {expected_type}, got {instance}"
-            ));
+            )));
         }
     }
 
     if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
         if !allowed.contains(instance) {
-            return Err(format!(
+            return Err(ValidationError::Mismatch(format!(
                 "{at}: value {instance} not in enum {}",
                 Value::Array(allowed.clone())
-            ));
+            )));
         }
     }
 
     if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
         if let Some(actual) = instance.as_f64() {
             if actual < minimum {
-                return Err(format!("{at}: value {actual} is below minimum {minimum}"));
+                return Err(ValidationError::Mismatch(format!(
+                    "{at}: value {actual} is below minimum {minimum}"
+                )));
             }
         }
     }
@@ -328,7 +441,9 @@ fn validate_against_schema(
         if let Some(required) = schema.get("required").and_then(Value::as_array) {
             for field in required.iter().filter_map(Value::as_str) {
                 if !obj.contains_key(field) {
-                    return Err(format!("{at}: missing required property `{field}`"));
+                    return Err(ValidationError::Mismatch(format!(
+                        "{at}: missing required property `{field}`"
+                    )));
                 }
             }
         }
@@ -336,14 +451,16 @@ fn validate_against_schema(
         if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
             for key in obj.keys() {
                 if !properties.is_some_and(|props| props.contains_key(key)) {
-                    return Err(format!("{at}: unexpected property `{key}`"));
+                    return Err(ValidationError::Mismatch(format!(
+                        "{at}: unexpected property `{key}`"
+                    )));
                 }
             }
         }
         if let Some(props) = properties {
             for (key, value) in obj {
                 if let Some(prop_schema) = props.get(key) {
-                    validate_against_schema(doc, prop_schema, value, &format!("{at}.{key}"))?;
+                    validate_against_schema_inner(doc, prop_schema, value, &format!("{at}.{key}"))?;
                 }
             }
         }
@@ -352,30 +469,30 @@ fn validate_against_schema(
     if let Some(arr) = instance.as_array() {
         if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
             if (arr.len() as u64) < min_items {
-                return Err(format!(
+                return Err(ValidationError::Mismatch(format!(
                     "{at}: array length {} is below minItems {min_items}",
                     arr.len()
-                ));
+                )));
             }
         }
         if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
             if (arr.len() as u64) > max_items {
-                return Err(format!(
+                return Err(ValidationError::Mismatch(format!(
                     "{at}: array length {} exceeds maxItems {max_items}",
                     arr.len()
-                ));
+                )));
             }
         }
         if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
             for (idx, item_schema) in prefix.iter().enumerate() {
                 if let Some(item) = arr.get(idx) {
-                    validate_against_schema(doc, item_schema, item, &format!("{at}[{idx}]"))?;
+                    validate_against_schema_inner(doc, item_schema, item, &format!("{at}[{idx}]"))?;
                 }
             }
         }
         if let Some(item_schema) = schema.get("items") {
             for (idx, item) in arr.iter().enumerate() {
-                validate_against_schema(doc, item_schema, item, &format!("{at}[{idx}]"))?;
+                validate_against_schema_inner(doc, item_schema, item, &format!("{at}[{idx}]"))?;
             }
         }
     }
@@ -859,6 +976,24 @@ fn schema_validator_fails_closed_on_unsupported_keywords() {
             json!({"oneOf": [{"type": "string"}, {"type": "string"}]}),
             json!("ok"),
             "expected exactly 1 oneOf branch to match, got 2",
+        ),
+        (
+            "oneOf nested unsupported keyword",
+            json!({"oneOf": [{"type": "string"}, {"const": "ok"}]}),
+            json!("ok"),
+            "unsupported schema keyword `const`",
+        ),
+        (
+            "oneOf nested unresolved ref",
+            json!({"oneOf": [{"type": "string"}, {"$ref": "#/components/schemas/NoSuchSchema"}]}),
+            json!("ok"),
+            "unresolved $ref #/components/schemas/NoSuchSchema",
+        ),
+        (
+            "oneOf nested unsupported property keyword",
+            json!({"oneOf": [{"type": "string"}, {"type": "object", "properties": {"x": {"const": 1}}}]}),
+            json!("ok"),
+            "unsupported schema keyword `const`",
         ),
     ] {
         let err = validate_against_schema(&doc, &schema, &instance, label)
