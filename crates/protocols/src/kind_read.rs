@@ -44,10 +44,16 @@ pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
         }
     }
 
-    let on =
-        std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>();
+    let id = std::any::TypeId::of::<T>();
+    let on = id == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
+        || id == std::any::TypeId::of::<crate::decisions::DecisionsRequest>()
+        || id == std::any::TypeId::of::<crate::systemone::SystemOneRequest>();
     let _restore = Restore(DIRECT.replace(on));
     f()
+}
+
+pub(crate) fn is_direct() -> bool {
+    DIRECT.get()
 }
 
 pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
@@ -150,11 +156,12 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for Item<'_, 'de, T> {
 }
 
 /// A key of an item, borrowed from the body where it holds no escape.
-struct Key;
+pub(crate) struct Key;
 
 impl<'de> DeserializeSeed<'de> for Key {
     type Value = Cow<'de, str>;
 
+    #[inline]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_str(self)
     }
@@ -167,6 +174,7 @@ impl<'de> Visitor<'de> for Key {
         f.write_str("a string key")
     }
 
+    #[inline]
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
         Ok(Cow::Borrowed(v))
     }
@@ -235,7 +243,7 @@ impl<'de, A: MapAccess<'de>, T: ByKind> MapAccess<'de> for Rest<'_, 'de, A, T> {
 /// A value that stood before the kind key, kept as it was parsed until the kind
 /// is known.
 #[derive(Default)]
-enum Held<'de> {
+pub(crate) enum Held<'de> {
     #[default]
     Null,
     Bool(bool),
@@ -247,7 +255,7 @@ enum Held<'de> {
     Map(Vec<(Cow<'de, str>, Held<'de>)>),
 }
 
-struct Hold;
+pub(crate) struct Hold;
 
 impl<'de> DeserializeSeed<'de> for Hold {
     type Value = Held<'de>;
@@ -312,7 +320,7 @@ impl<'de> Visitor<'de> for Hold {
 /// A kept value as a source for the hints the fields of an item ask for: each
 /// takes the kinds the JSON parser takes for it. Every other hint and every
 /// other kind is refused, and a refused body is read again by the derived read.
-struct Replayed<'de, E>(Held<'de>, PhantomData<E>);
+pub(crate) struct Replayed<'de, E>(Held<'de>, PhantomData<E>);
 
 impl<'de, E: de::Error> IntoDeserializer<'de, E> for Held<'de> {
     type Deserializer = Replayed<'de, E>;
