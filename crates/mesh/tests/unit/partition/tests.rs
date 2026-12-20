@@ -183,6 +183,24 @@ fn test_get_unreachable_nodes_with_recent_updates() {
 }
 
 #[test]
+fn test_update_last_seen_does_not_regress_timestamp() {
+    let config = create_test_config();
+    let detector = PartitionDetector::new(config);
+    let cluster_state = three_alive_nodes();
+
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(35);
+    detector.update_last_seen_at("node1", later);
+    detector.update_last_seen_at("node1", t0);
+
+    let unreachable = detector.get_unreachable_nodes_at(&cluster_state, later);
+    assert!(
+        !unreachable.contains(&"node1".to_string()),
+        "older timestamp regressed node1's last_seen: {unreachable:?}"
+    );
+}
+
+#[test]
 fn test_detect_partition_ignores_non_alive_nodes() {
     let config = create_test_config();
     let detector = PartitionDetector::new(config);

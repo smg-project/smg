@@ -1097,8 +1097,7 @@ async fn a_node_joins_through_its_second_join_peer_when_the_first_is_dead() {
 
 struct SwitchableProxy {
     addr: SocketAddr,
-    backend: Arc<RwLock<Option<SocketAddr>>>,
-    epoch_tx: watch::Sender<u64>,
+    backend: watch::Sender<Option<SocketAddr>>,
     active: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1107,11 +1106,9 @@ impl SwitchableProxy {
     async fn start() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let backend: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
-        let (epoch_tx, _) = watch::channel(0u64);
+        let (backend, _) = watch::channel(None);
         let active = Arc::new(AtomicUsize::new(0));
-        let backend_task = Arc::clone(&backend);
-        let epoch_task = epoch_tx.clone();
+        let backend_task = backend.clone();
         let active_task = Arc::clone(&active);
         #[expect(
             clippy::disallowed_methods,
@@ -1119,22 +1116,22 @@ impl SwitchableProxy {
         )]
         let task = tokio::spawn(async move {
             while let Ok((mut inbound, _)) = listener.accept().await {
-                let Some(target) = *backend_task.read() else {
+                let mut backend_rx = backend_task.subscribe();
+                let Some(target) = *backend_rx.borrow_and_update() else {
                     drop(inbound);
                     continue;
                 };
-                let mut epoch_rx = epoch_task.subscribe();
                 let active_conn = Arc::clone(&active_task);
                 active_conn.fetch_add(1, Ordering::SeqCst);
                 #[expect(
                     clippy::disallowed_methods,
-                    reason = "proxied connection bounded by peer EOF or proxy epoch bump"
+                    reason = "proxied connection bounded by peer EOF or proxy backend change"
                 )]
                 tokio::spawn(async move {
                     if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
                         tokio::select! {
                             _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
-                            _ = epoch_rx.changed() => {}
+                            _ = backend_rx.changed() => {}
                         }
                     }
                     active_conn.fetch_sub(1, Ordering::SeqCst);
@@ -1144,15 +1141,13 @@ impl SwitchableProxy {
         Self {
             addr,
             backend,
-            epoch_tx,
             active,
             task,
         }
     }
 
     fn point_to(&self, target: Option<SocketAddr>) {
-        *self.backend.write() = target;
-        self.epoch_tx.send_modify(|n| *n += 1);
+        self.backend.send_replace(target);
     }
 
     async fn wait_idle(&self) {
@@ -1167,7 +1162,7 @@ impl SwitchableProxy {
 
 impl Drop for SwitchableProxy {
     fn drop(&mut self) {
-        self.epoch_tx.send_modify(|n| *n += 1);
+        self.backend.send_replace(None);
         self.task.abort();
     }
 }
@@ -1361,20 +1356,22 @@ async fn hard_stoppable_member(
         .build()
         .unwrap();
     let (ready_tx, ready_rx) = oneshot::channel();
-    let name = name.to_string();
+    let member_name = name.to_string();
     let advertise = proxy.addr;
-    let backend = Arc::clone(&proxy.backend);
+    let backend = proxy.backend.clone();
     rt.spawn(async move {
         let (listener, bind_addr) = bind_node().await;
-        *backend.write() = Some(bind_addr);
+        backend.send_replace(Some(bind_addr));
         let _ = ready_tx.send(());
         let (server, _handler) =
-            MeshServerBuilder::new(name.clone(), bind_addr, advertise, vec![join_peer]).build();
+            MeshServerBuilder::new(member_name.clone(), bind_addr, advertise, vec![join_peer])
+                .build();
         if let Err(e) = server.start_with_listener(listener).await {
-            tracing::error!("Mesh server {name} failed: {e}");
+            tracing::error!("Mesh server {member_name} failed: {e}");
         }
     });
     ready_rx.await.expect("hard-stoppable member bound");
+    wait_for_grpc_ping(&Dialer::new(None), name, proxy.addr).await;
     rt
 }
 
@@ -1428,7 +1425,9 @@ async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
 #[tokio::test]
 async fn shutdown_stops_the_serving_mesh_server() {
     init();
+    let proxy = SwitchableProxy::start().await;
     let (listener, addr) = bind_node().await;
+    proxy.point_to(Some(addr));
     let (server, handler) = MeshServerBuilder::new("A".to_string(), addr, addr, Vec::new()).build();
     let prepared = server
         .prepare_with_listener(listener)
@@ -1439,7 +1438,9 @@ async fn shutdown_stops_the_serving_mesh_server() {
         reason = "serving task is awaited to completion after handler.shutdown()"
     )]
     let task = tokio::spawn(prepared.serve());
-    wait_for_grpc_ping(&Dialer::new(None), "A", addr).await;
+    let dialer = Dialer::new(None);
+    wait_for_grpc_ping(&dialer, "A", proxy.addr).await;
+    assert_eq!(proxy.active.load(Ordering::SeqCst), 1);
 
     handler.shutdown();
 
@@ -1448,6 +1449,8 @@ async fn shutdown_stops_the_serving_mesh_server() {
         .expect("mesh server task exits after handler.shutdown()")
         .expect("mesh server task does not panic");
     assert!(result.is_ok(), "mesh server exited with error: {result:?}");
+    proxy.wait_idle().await;
+    drop(dialer);
 }
 
 #[tokio::test]

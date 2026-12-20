@@ -53,12 +53,21 @@ impl PartitionDetector {
 
     /// Update last seen time for a node.
     pub fn update_last_seen(&self, node_name: &str) {
-        self.update_last_seen_at(node_name, Instant::now());
+        let mut last_seen = self.last_seen.write();
+        Self::record_last_seen(&mut last_seen, node_name, Instant::now());
     }
 
+    #[cfg(test)]
     fn update_last_seen_at(&self, node_name: &str, now: Instant) {
         let mut last_seen = self.last_seen.write();
-        last_seen.insert(node_name.to_string(), now);
+        Self::record_last_seen(&mut last_seen, node_name, now);
+    }
+
+    fn record_last_seen(last_seen: &mut BTreeMap<String, Instant>, node_name: &str, now: Instant) {
+        last_seen
+            .entry(node_name.to_string())
+            .and_modify(|seen| *seen = (*seen).max(now))
+            .or_insert(now);
     }
 
     /// Classify the partition from the `Alive` nodes of `cluster_state` and when each was last
