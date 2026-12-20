@@ -1091,7 +1091,7 @@ where
             // 2026-10-21.) Any other content type is decided, read and parsed
             // as axum's extractor does, which decides what it accepts and how
             // it refuses.
-            let data = if has_plain_json_content_type(&req) {
+            if has_plain_json_content_type(&req) {
                 let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
                     .await
                     .map_err(json_rejection)?;
@@ -1100,7 +1100,7 @@ where
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                     return read_on_pool(bytes, typed::<T>).await;
                 }
-                typed(&bytes)?
+                typed(&bytes)
             } else {
                 // Boxed: axum's extractor future is the largest of the three
                 // here, and only a body under another content type takes it.
@@ -1114,9 +1114,8 @@ where
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                     return read_on_pool(bytes, stock::<T>).await;
                 }
-                stock(&bytes)?
-            };
-            checked(data)
+                stock(&bytes)
+            }
         }
     }
 }
@@ -1245,20 +1244,29 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
     })
 }
 
-/// A body under the plain JSON content type, parsed as `T`.
+/// A body under the plain JSON content type, parsed, normalized, and validated as `T`.
 #[cfg(feature = "axum")]
-fn typed<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, Response> {
+#[inline(always)]
+fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: &[u8],
+) -> Result<ValidatedJson<T>, Response> {
     // The body is checked as text once, as a whole: a parse from bytes
     // checks every key and every string on its own.
-    let direct = std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|text| crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok());
-    match direct {
-        Some(data) => Ok(data),
-        None => Json::<T>::from_bytes(bytes)
-            .map(|Json(data)| data)
-            .map_err(json_rejection),
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let guard = crate::kind_read::enter_direct::<T>();
+        let mut parsed = T::deserialize(&mut de);
+        drop(guard);
+        if let Ok(data) = &mut parsed {
+            if de.end().is_ok() {
+                check(data)?;
+                if let Ok(data) = parsed {
+                    return Ok(ValidatedJson(data));
+                }
+            }
+        }
     }
+    stock(bytes)
 }
 
 /// Whether axum's extractor takes a body under `content_type`, answered by
@@ -1278,35 +1286,42 @@ async fn json_type_taken(content_type: Option<HeaderValue>) -> Result<(), JsonRe
 }
 
 /// A body under another content type axum's extractor takes, parsed as
-/// that extractor parses it.
+/// that extractor parses it, then normalized and validated.
 #[cfg(feature = "axum")]
-fn stock<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Response> {
-    Json::<T>::from_bytes(bytes)
+fn stock<T: DeserializeOwned + Validate + Normalizable>(
+    bytes: &[u8],
+) -> Result<ValidatedJson<T>, Response> {
+    let mut data = Json::<T>::from_bytes(bytes)
         .map(|Json(data)| data)
-        .map_err(json_rejection)
+        .map_err(json_rejection)?;
+    check(&mut data)?;
+    Ok(ValidatedJson(data))
 }
 
-/// A parsed body, normalized and then validated.
 #[cfg(feature = "axum")]
-fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, Response> {
+#[cold]
+fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
+    let (param, code) = first_violation(validation_errors);
+    rejection(
+        StatusCode::BAD_REQUEST,
+        &code,
+        param,
+        message_of(validation_errors),
+    )
+}
+
+/// Normalizes and validates a parsed body in place.
+#[cfg(feature = "axum")]
+fn check<T: Validate + Normalizable>(data: &mut T) -> Result<(), Response> {
     // Normalize the request (apply defaults based on other fields)
     data.normalize();
 
     // Then, automatically validate the data
-    data.validate().map_err(|validation_errors| {
-        let (param, code) = first_violation(&validation_errors);
-        rejection(
-            StatusCode::BAD_REQUEST,
-            &code,
-            param,
-            message_of(&validation_errors),
-        )
-    })?;
-
-    Ok(ValidatedJson(data))
+    data.validate()
+        .map_err(|validation_errors| validation_rejection(&validation_errors))
 }
 
-/// `parse` ([`typed`] or [`stock`]) and [`checked`] of a body of
+/// `read` ([`typed`] or [`stock`]) of a body of
 /// [`PARSE_OFFLOAD_MIN_BYTES`] or more, as one job on the blocking pool
 /// behind one of the [`parse_permits`]:
 /// the request's task waits for the job and the runtime thread serves other
@@ -1321,7 +1336,7 @@ fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, 
 #[cfg(feature = "axum")]
 async fn read_on_pool<T>(
     bytes: Bytes,
-    parse: fn(&[u8]) -> Result<T, Response>,
+    read: fn(&[u8]) -> Result<ValidatedJson<T>, Response>,
 ) -> Result<ValidatedJson<T>, Response>
 where
     T: Validate + Normalizable + Send + 'static,
@@ -1333,13 +1348,13 @@ where
     let job = tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
         let _permit = permit;
-        parse(&shared).and_then(checked)
+        read(&shared)
     });
     match job.await {
         Ok(read) => read,
         Err(failed) => match failed.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => parse(&bytes).and_then(checked),
+            Err(_) => read(&bytes),
         },
     }
 }
