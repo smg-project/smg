@@ -296,6 +296,9 @@ impl FlushEpochs {
             .is_some_and(|&at| at > since)
     }
 
+    /// The caller holds `updating` through the whole pass, so `forget`/`keep`/`forget_prefixes`
+    /// stay serial and a record's `flushed_at` never names a flush it has not taken; the map is
+    /// stored ahead of the epoch, which a reader checks first.
     fn advance(&self, workers: &[WorkerId]) -> u64 {
         let next = self.epoch.load(Ordering::Relaxed) + 1;
         let mut map = self
@@ -308,22 +311,6 @@ impl FlushEpochs {
         self.by_worker.store(Some(Arc::new(map)));
         self.epoch.store(next, Ordering::Release);
         next
-    }
-
-    fn prune(&self, keep: impl Fn(WorkerId) -> bool) {
-        if self
-            .by_worker
-            .load()
-            .as_deref()
-            .is_some_and(|m| m.keys().any(|&w| !keep(w)))
-        {
-            let _held = self.updating.lock();
-            if let Some(mut map) = self.by_worker.load().as_deref().cloned() {
-                map.retain(|&w, _| keep(w));
-                self.by_worker
-                    .store((!map.is_empty()).then(|| Arc::new(map)));
-            }
-        }
     }
 }
 
@@ -372,26 +359,31 @@ impl Affinity {
     /// [`Self::forget_prefixes`]): read before an answer [`decide_behind`] is handed.
     pub(super) fn leaves(&self) -> (u64, u64) {
         (
-            self.leaves.load(Ordering::Relaxed),
+            self.leaves.load(Ordering::Acquire),
             self.flushes.epoch.load(Ordering::Acquire),
         )
     }
 
     #[inline(always)]
-    fn stands(&self, worker: WorkerId, (leaves, flush): (u64, u64)) -> bool {
-        self.leaves.load(Ordering::Relaxed) == leaves
-            && (self.flushes.epoch.load(Ordering::Acquire) == flush
-                || !self.flushes.flushed_after(worker, flush))
+    fn leaves_match(&self, leaves: u64) -> bool {
+        self.leaves.load(Ordering::Acquire) == leaves
+    }
+
+    #[inline(always)]
+    fn flush_stands(&self, worker: WorkerId, flush: u64) -> bool {
+        self.flushes.epoch.load(Ordering::Acquire) == flush
+            || !self.flushes.flushed_after(worker, flush)
     }
 
     /// Makes every record forget `worker`: call when it leaves the pool, is replaced, or joins with
     /// no leave told before.
     pub fn forget(&self, worker: WorkerId) {
-        self.leaves.fetch_add(1, Ordering::Relaxed);
+        let _updating = self.flushes.updating.lock();
+        self.leaves.fetch_add(1, Ordering::Release);
         for record in self.records.lock().values() {
             record.forget_many(std::slice::from_ref(&worker), None);
         }
-        self.flushes.prune(|id| id != worker);
+        self.flushes.by_worker.store(None);
     }
 
     /// Clears sent prefixes for each worker in `workers` after a cache flush without invalidating
@@ -408,12 +400,13 @@ impl Affinity {
     }
 
     pub(super) fn keep(&self, standing: &[WorkerId]) {
-        self.leaves.fetch_add(1, Ordering::Relaxed);
+        let _updating = self.flushes.updating.lock();
+        self.leaves.fetch_add(1, Ordering::Release);
         let standing: FxHashSet<WorkerId> = standing.iter().copied().collect();
         for record in self.records.lock().values() {
             record.keep(&standing);
         }
-        self.flushes.prune(|id| standing.contains(&id));
+        self.flushes.by_worker.store(None);
     }
 
     pub(super) fn unstated(&self, stated: impl Fn(&str) -> bool) -> Vec<(Box<str>, u64)> {
@@ -680,14 +673,11 @@ impl PrefixRecord {
     }
 
     #[inline(always)]
-    fn is_flushed(&self, target: WorkerId, since: u64) -> bool {
-        self.flushed_at.load(Ordering::Acquire) != since
-            && self.flushes.flushed_after(target, since)
-    }
-
-    #[inline(always)]
     fn stands(&self, target: WorkerId, (left, flush): (u64, u64)) -> bool {
-        self.left.load(Ordering::Relaxed) == left && !self.is_flushed(target, flush)
+        self.left.load(Ordering::Relaxed) == left
+            && (self.flushed_at.load(Ordering::Acquire) == flush
+                || (!self.flushes.flushed_after(target, flush)
+                    && self.left.load(Ordering::Acquire) == left))
     }
 
     fn bound_to(&self, bound: usize) {
@@ -2182,7 +2172,7 @@ impl Waiting {
         self.writes.iter().filter(move |write| {
             std::ptr::eq(&*write.record, record)
                 && write.left == left
-                && !record.is_flushed(write.target, write.flush)
+                && record.stands(write.target, (left, write.flush))
         })
     }
 
@@ -2192,7 +2182,7 @@ impl Waiting {
         record: &PrefixRecord,
         keys: &[u64],
         target: WorkerId,
-        (left, flush): (u64, u64),
+        epochs: (u64, u64),
     ) -> Option<usize> {
         let found = self.writes.iter().enumerate().find(|(_, write)| {
             let last = write.keys.last();
@@ -2200,19 +2190,13 @@ impl Waiting {
             leads && write.target == target && std::ptr::eq(&*write.record, record)
         });
         let (at, kept) = found?;
-        if kept.left != left && kept.left == record.left.load(Ordering::Relaxed) {
-            return None;
-        }
-        let stale_flush = record.is_flushed(kept.target, kept.flush);
-        if !stale_flush
-            && kept.flush != flush
-            && kept.flush == record.flushed_at.load(Ordering::Relaxed)
-        {
+        let kept_live = record.stands(kept.target, (kept.left, kept.flush));
+        if kept_live && !record.stands(target, epochs) {
             return None;
         }
         let write = self.writes.remove(at);
         self.spare.push(write.keys);
-        (write.left == left && !stale_flush).then_some(write.done)
+        kept_live.then_some(write.done)
     }
 
     fn keep(
@@ -2632,6 +2616,7 @@ pub(super) fn decide_behind<'p, 'h>(
     leaves: (u64, u64),
     made: Decision,
 ) -> Decision {
+    let refused = Cell::new(false);
     decide_hashed::<Never>(
         affinity,
         pool,
@@ -2642,7 +2627,16 @@ pub(super) fn decide_behind<'p, 'h>(
         None,
         token_key,
         text_key,
-        |target| affinity.stands(target.id, leaves) && sends_to(target),
+        |target| {
+            !refused.get()
+                && affinity.leaves_match(leaves.0)
+                && sends_to(target)
+                && ((affinity.flush_stands(target.id, leaves.1) && affinity.leaves_match(leaves.0))
+                    || {
+                        refused.set(true);
+                        false
+                    })
+        },
         hashed,
         &|_, _, _| None,
         now,

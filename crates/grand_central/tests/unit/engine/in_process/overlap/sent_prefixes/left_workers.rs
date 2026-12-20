@@ -292,3 +292,159 @@ fn partial_flush_preserves_queued_writes_of_unflushed_workers() {
     assert_eq!(elsewhere(&kept_after_held), [(1, 0, 4)]);
     assert_eq!(bed.affinity.left_out(), 0);
 }
+
+#[test]
+fn decide_behind_does_not_spill_flushed_first_target_onto_fallback() {
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let two_targets = || {
+        let mut targets = Targets::new();
+        for pos in [2u32, 3] {
+            targets.push(Target {
+                position: pos,
+                id: bed.ids[pos as usize],
+                ..Target::default()
+            });
+        }
+        Decision::Pick(Pick {
+            targets,
+            trace: Trace::default(),
+            session_verdict: SessionVerdict::None,
+        })
+    };
+
+    let stale = prompt(6_000, 4);
+    let seen = bed.affinity.leaves();
+    bed.affinity.forget_prefixes(&[bed.ids[2]]);
+    let asked = RefCell::new(Vec::new());
+    let decision = decide_behind(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&stale, 7, NOW),
+        |_| None,
+        || None,
+        |target| {
+            asked.borrow_mut().push(target.position);
+            true
+        },
+        || None,
+        Instant::now,
+        seen,
+        two_targets(),
+    );
+    assert!(decision.pick().is_some());
+    assert!(
+        bed.holders(&stale, NOW).is_empty(),
+        "flushed first target must not store prompt on fallback target"
+    );
+    assert_eq!(
+        *asked.borrow(),
+        [2],
+        "sends_to must ask the first target and stop once flush refuses it"
+    );
+
+    let fallback = prompt(7_000, 4);
+    let seen = bed.affinity.leaves();
+    bed.affinity.forget_prefixes(&[bed.ids[2]]);
+    let asked = RefCell::new(Vec::new());
+    let decision = decide_behind(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&fallback, 7, NOW),
+        |_| None,
+        || None,
+        |target| {
+            asked.borrow_mut().push(target.position);
+            target.position == 3
+        },
+        || None,
+        Instant::now,
+        seen,
+        two_targets(),
+    );
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        bed.holders(&fallback, NOW),
+        [(3, 0, 4)],
+        "unflushed fallback target must record when maker refuses first target"
+    );
+    assert_eq!(*asked.borrow(), [2, 3]);
+
+    let left_prompt = prompt(8_000, 4);
+    let seen = bed.affinity.leaves();
+    bed.affinity.forget(bed.ids[2]);
+    let asked = RefCell::new(Vec::new());
+    let decision = decide_behind(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&left_prompt, 7, NOW),
+        |_| None,
+        || None,
+        |target| {
+            asked.borrow_mut().push(target.position);
+            true
+        },
+        || None,
+        Instant::now,
+        seen,
+        two_targets(),
+    );
+    assert!(decision.pick().is_some());
+    assert!(bed.holders(&left_prompt, NOW).is_empty());
+    assert!(asked.borrow().is_empty());
+}
+
+#[test]
+fn membership_change_reclaims_obsolete_flush_epochs_and_does_not_revive_flushed_writes() {
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let asked = prompt(9_000, 4);
+    assert!(bed.holders(&asked, NOW).is_empty());
+    let record = {
+        let records = bed.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("the model's record"))
+    };
+    let stale_left = record.left.load(Ordering::Acquire);
+    let mut waiting = Waiting::new();
+    let mut keys = vec![11, 22, 33, 44];
+    let read = RecordRead {
+        tick: 0,
+        blocks: 0,
+        depth: 0,
+        whole: false,
+        fresh: false,
+        left: stale_left,
+        flush: record.flushed_at.load(Ordering::Acquire),
+        waits: false,
+        reader: Reader::ALONE,
+    };
+    waiting.keep(&record, &mut keys, 0, bed.ids[0], read, None);
+
+    bed.affinity
+        .forget_prefixes(&[bed.ids[0], WorkerId(99_999)]);
+    assert!(waiting.standing(&record, stale_left).next().is_none());
+
+    bed.affinity.forget(bed.ids[0]);
+    assert!(
+        waiting.standing(&record, stale_left).next().is_none(),
+        "membership leave after flush must not revive flushed queued write"
+    );
+    assert!(
+        bed.affinity.flushes.by_worker.load().is_none(),
+        "membership change must reclaim obsolete flush entries including removed workers"
+    );
+
+    bed.affinity.forget_prefixes(&[WorkerId(88_888)]);
+    assert!(bed.affinity.flushes.by_worker.load().is_some());
+    bed.affinity.keep(&bed.ids);
+    assert!(bed.affinity.flushes.by_worker.load().is_none());
+}
