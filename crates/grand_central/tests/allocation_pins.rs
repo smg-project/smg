@@ -2233,9 +2233,9 @@ mod status_tells {
     }
 
     /// A worker has one routing summary per model plus the fleet's; a state move allocates once
-    /// when any live summary sits past the four inline slots. Because a fleet write attaches its
-    /// new summary before dropping the old one and overflow entries never move back, a 3-model
-    /// worker alternates allocating and not on every fleet write (4+ models always allocate).
+    /// when any live summary sits past the four inline slots. A write attaches each new summary
+    /// before its old one drops, and overflow entries never move back. Behind writes that none of
+    /// its models sees, a 3-model worker alternates allocating and not (4+ models always allocate).
     #[cfg(feature = "in-process")]
     #[test]
     fn a_status_tell_lists_the_summaries_past_its_states_four_slots() {
