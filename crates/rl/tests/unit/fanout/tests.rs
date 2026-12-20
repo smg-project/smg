@@ -405,6 +405,14 @@ async fn fanout_dp_flush_does_not_rescan_worker_list_per_group() {
         fn get(&self, id: &str) -> Option<RlWorkerInfo> {
             self.workers.iter().find(|w| w.id == id).cloned()
         }
+
+        fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+            self.workers
+                .iter()
+                .filter(|w| w.is_dp_aware && w.base_url == base_url)
+                .map(|w| w.url.clone())
+                .collect()
+        }
     }
 
     let dp_worker = |id: &str, url: &str| {
@@ -450,6 +458,78 @@ async fn fanout_dp_flush_does_not_rescan_worker_list_per_group() {
         list_calls.load(Ordering::SeqCst),
         1,
         "fan-out must not call view.list() again per flushed DP group"
+    );
+    assert_eq!(hook.flattened().len(), 6);
+}
+
+#[tokio::test]
+async fn fanout_dp_flush_does_not_rescan_worker_list_when_dp_size_is_missing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::testing::FakeCacheClear;
+
+    struct CountingView {
+        workers: Vec<RlWorkerInfo>,
+        list_calls: Arc<AtomicUsize>,
+    }
+
+    impl RlWorkerView for CountingView {
+        fn list(&self) -> Vec<RlWorkerInfo> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            self.workers.clone()
+        }
+
+        fn get(&self, id: &str) -> Option<RlWorkerInfo> {
+            self.workers.iter().find(|w| w.id == id).cloned()
+        }
+
+        fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+            self.workers
+                .iter()
+                .filter(|w| w.is_dp_aware && w.base_url == base_url)
+                .map(|w| w.url.clone())
+                .collect()
+        }
+    }
+
+    let e0 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let e1 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let e2 = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let hook = FakeCacheClear::new();
+    let view = Arc::new(CountingView {
+        workers: vec![
+            worker("g0r0", &format!("{}@0", e0.url), RuntimeType::Sglang),
+            worker("g0r1", &format!("{}@1", e0.url), RuntimeType::Sglang),
+            worker("g1r0", &format!("{}@0", e1.url), RuntimeType::Sglang),
+            worker("g1r1", &format!("{}@1", e1.url), RuntimeType::Sglang),
+            worker("g2r0", &format!("{}@0", e2.url), RuntimeType::Sglang),
+            worker("g2r1", &format!("{}@1", e2.url), RuntimeType::Sglang),
+        ],
+        list_calls: Arc::clone(&list_calls),
+    });
+    let cfg = RlConfig {
+        enabled: true,
+        control_timeout_secs: 5,
+        fanout_concurrency: 8,
+    };
+    let app = router::<()>(Arc::new(
+        RlState::new(view, cfg).with_cache_clear(Arc::clone(&hook) as Arc<dyn crate::RlCacheClear>),
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        1,
+        "fan-out must not call view.list() again when dp_size is missing"
     );
     assert_eq!(hook.flattened().len(), 6);
 }

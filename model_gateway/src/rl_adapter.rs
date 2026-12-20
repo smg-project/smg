@@ -248,6 +248,15 @@ impl RlWorkerView for RegistryRlView {
         let worker = self.registry.get(&WorkerId::from_string(id.to_string()))?;
         self.info(&worker)
     }
+
+    fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+        self.registry
+            .global_generation()
+            .dp_rank_urls(base_url)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
 }
 
 /// The RL state over the workers of `registry`, or `None` when `config.rl.enabled` is false.

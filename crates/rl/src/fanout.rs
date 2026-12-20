@@ -16,7 +16,7 @@ use crate::{
     discovery::{collapse, merged_labels},
     error::RlError,
     metrics::record_fanout,
-    proxy::{call_worker_matching, ProxyRequest},
+    proxy::{call_worker_matching, ProxyCallError, ProxyRequest},
     selector::Selector,
     state::RlState,
     view::{RlWorkerInfo, RlWorkerView},
@@ -103,18 +103,25 @@ pub async fn run_fanout_with_selector(
                 });
                 report.results.insert(w.id.clone(), o);
             }
-            Err(e) => {
+            Err(ProxyCallError(e, cleanup_error)) => {
                 let connection_mode = match &e {
                     RlError::NoControlEndpoint {
                         connection_mode, ..
                     } => Some(connection_mode.clone()),
                     _ => None,
                 };
+                let (error, message) = match cleanup_error {
+                    Some(err) => (
+                        "cache_cleanup_failed",
+                        format!("{e}; gateway cache cleanup failed: {err}"),
+                    ),
+                    None => (e.code(), e.to_string()),
+                };
                 report.failed.push(RlFailedCall {
                     worker_id: w.id.clone(),
                     url: w.url.clone(),
-                    error: e.code().to_string(),
-                    message: e.to_string(),
+                    error: error.to_string(),
+                    message,
                     status: None,
                     connection_mode,
                 });

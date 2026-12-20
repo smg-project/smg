@@ -138,6 +138,14 @@ fn request_flushes_cache(req: &ProxyRequest) -> bool {
             .is_ok_and(|f| f.flush_cache.is_none_or(|v| v == Value::Bool(true)))
 }
 
+pub(crate) struct ProxyCallError(pub(crate) RlError, pub(crate) Option<String>);
+
+impl From<RlError> for ProxyCallError {
+    fn from(err: RlError) -> Self {
+        Self(err, None)
+    }
+}
+
 async fn clear_cache(
     state: &RlState,
     worker: &RlWorkerInfo,
@@ -148,34 +156,19 @@ async fn clear_cache(
     if !request_flushes_cache(req) {
         return None;
     }
-    let mut urls: Vec<String> = if worker.is_dp_aware {
-        match (ok_ranks, worker.dp_size) {
-            (Some(ranks), _) => ranks
-                .iter()
-                .map(|r| format!("{}@{r}", worker.base_url))
-                .collect(),
-            (None, Some(n)) if n > 0 => {
-                let mut urls: Vec<String> =
-                    (0..n).map(|r| format!("{}@{r}", worker.base_url)).collect();
-                if !urls.iter().any(|u| u == &worker.url) {
-                    urls.push(worker.url.clone());
-                }
-                urls
-            }
-            (None, _) => {
-                let mut urls: Vec<String> = state
-                    .view
-                    .list()
-                    .into_iter()
-                    .filter(|w| w.is_dp_aware && w.base_url == worker.base_url)
-                    .map(|w| w.url)
-                    .collect();
-                if !urls.iter().any(|u| u == &worker.url) {
-                    urls.push(worker.url.clone());
-                }
-                urls
-            }
+    let mut urls = if worker.is_dp_aware {
+        let mut urls = state.view.dp_rank_urls(&worker.base_url);
+        if !urls.iter().any(|u| u == &worker.url) {
+            urls.push(worker.url.clone());
         }
+        if let Some(ranks) = ok_ranks {
+            urls.retain(|u| {
+                u.rsplit_once('@')
+                    .and_then(|(_, r)| r.parse::<usize>().ok())
+                    .is_some_and(|r| ranks.contains(&r))
+            });
+        }
+        urls
     } else {
         vec![worker.url.clone()]
     };
@@ -218,7 +211,7 @@ pub(crate) async fn call_worker_matching(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
     selector: Option<&Selector>,
-) -> Result<(RlCallOutcome, Option<String>), RlError> {
+) -> Result<(RlCallOutcome, Option<String>), ProxyCallError> {
     // Re-read the worker at concurrency-slot admission so queued fan-out calls never use a stale
     // TLS policy or a worker whose endpoint, labels or selector match changed.
     let live = state.view.get(&worker.id).ok_or_else(|| {
@@ -231,14 +224,16 @@ pub(crate) async fn call_worker_matching(
         return Err(no_control_endpoint(
             worker,
             "worker configuration or labels changed while the control call was queued",
-        ));
+        )
+        .into());
     }
     if let Some(sel) = selector {
         if !sel.matches(&merged_labels(&live)) {
             return Err(no_control_endpoint(
                 worker,
                 "worker no longer matches the fan-out selector",
-            ));
+            )
+            .into());
         }
     }
     let worker = &live;
@@ -249,7 +244,8 @@ pub(crate) async fn call_worker_matching(
         return Err(no_control_endpoint(
             worker,
             "no `rl.control_url` label: set it at registration or through the worker update route (a TokenSpeed gRPC engine advertises it when launched with a routable --rl-control-host; a TokenSpeed engine on the direct ZMQ lane carries the calls itself)",
-        ));
+        )
+        .into());
     };
     let client = worker.control_client.as_ref().map_err(|e| {
         no_control_endpoint(
@@ -277,7 +273,8 @@ pub(crate) async fn call_worker_matching(
             return Err(no_control_endpoint(
                 worker,
                 "a gRPC worker with an API key requires an HTTPS control URL",
-            ));
+            )
+            .into());
         }
         builder = builder.bearer_auth(key);
     }
@@ -306,7 +303,7 @@ pub(crate) async fn call_worker_matching(
                     message: e.to_string(),
                 }
             };
-            return Err(err);
+            return Err(err.into());
         }
     };
     let status = response.status().as_u16();
@@ -323,7 +320,8 @@ pub(crate) async fn call_worker_matching(
                     worker_id: worker.id.clone(),
                     url: worker.url.clone(),
                     message: format!("reading response body: {e}"),
-                });
+                }
+                .into());
             }
         };
         let remaining = BODY_CAP.saturating_sub(collected.len());
@@ -377,7 +375,7 @@ async fn call_over_engine_connection(
     worker: &RlWorkerInfo,
     calls: &dyn RlControlCalls,
     req: &ProxyRequest,
-) -> Result<(RlCallOutcome, Option<String>), RlError> {
+) -> Result<(RlCallOutcome, Option<String>), ProxyCallError> {
     if req.method != Method::POST || req.path.contains('/') {
         return Err(no_control_endpoint(
             worker,
@@ -386,7 +384,8 @@ async fn call_over_engine_connection(
                  {} /{}; label `rl.control_url` to reach the engine's own control app",
                 req.method, req.path
             ),
-        ));
+        )
+        .into());
     }
     // An empty object means the route's defaults, as no body does (callers send `{}` where the
     // framework requires a JSON body), so it is a call without an argument.
@@ -399,9 +398,10 @@ async fn call_over_engine_connection(
             Ok(other) => {
                 return Err(RlError::InvalidBody(format!(
                     "a control call takes a JSON object, got {other}"
-                )))
+                ))
+                .into())
             }
-            Err(e) => return Err(RlError::InvalidBody(e.to_string())),
+            Err(e) => return Err(RlError::InvalidBody(e.to_string()).into()),
         }
     };
     let op = op_label(&req.path);
@@ -439,20 +439,30 @@ async fn call_over_engine_connection(
         && replies
             .iter()
             .all(|(_, res)| matches!(res, Ok(r) if r.success));
-    let cleanup_error = if any_ok {
+    let cleanup_error = if any_ok && state.cache_clear.is_some() && request_flushes_cache(req) {
         let partial = worker.is_dp_aware && !all_ok;
+        let unmapped = partial
+            && replies
+                .iter()
+                .any(|(rank, res)| rank.is_none() && matches!(res, Ok(r) if r.success));
         let ok: Vec<usize> = replies
             .iter()
             .filter_map(|(rank, res)| matches!(res, Ok(r) if r.success).then_some(*rank).flatten())
             .collect();
-        clear_cache(state, worker, req, partial.then_some(ok.as_slice())).await
+        let hook_err = clear_cache(state, worker, req, partial.then_some(ok.as_slice())).await;
+        let unmapped_err =
+            unmapped.then(|| "one or more flushed ranks had no mapped DP rank".to_string());
+        match (hook_err, unmapped_err) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        }
     } else {
         None
     };
     let ranks = replies.len();
     let plain: Vec<RankReply> = replies
         .into_iter()
-        .map(|(_, res)| res.map_err(map_failure))
+        .map(|(_, res)| res.map_err(|f| ProxyCallError(map_failure(f), cleanup_error.clone())))
         .collect::<Result<_, _>>()?;
     let (status, body) = route_answer(&plain);
     let outcome = RlCallOutcome {
@@ -511,7 +521,16 @@ pub(crate) async fn proxy_handler(
             });
             (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
         }
-        Err(e) => e.into_response(),
+        Err(ProxyCallError(e, Some(cleanup_error))) => {
+            let body = serde_json::json!({
+                "error": "cache_cleanup_failed",
+                "message": format!("{e}; gateway cache cleanup failed: {cleanup_error}"),
+                "cache_cleanup_error": cleanup_error,
+                "upstream_error": e.to_json(),
+            });
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+        }
+        Err(ProxyCallError(e, None)) => e.into_response(),
     }
 }
 

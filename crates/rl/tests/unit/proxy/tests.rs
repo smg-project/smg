@@ -860,6 +860,42 @@ async fn dp_aware_single_worker_flush_clears_sibling_ranks_without_touching_non_
 }
 
 #[tokio::test]
+async fn trailing_slash_dp_flush_clears_exact_registered_sibling_urls() {
+    use crate::testing::FakeCacheClear;
+
+    let engine = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let hook = FakeCacheClear::new();
+    let dp = |id: &str, rank: usize| {
+        let mut w = worker(id, &format!("{}/@{rank}", engine.url), RuntimeType::Sglang);
+        w.base_url = engine.url.clone();
+        w.control_url = Some(engine.url.clone());
+        w.is_dp_aware = true;
+        w.dp_size = Some(2);
+        w
+    };
+    let app = router::<()>(state_with_cache_clear(
+        vec![dp("r0", 0), dp("r1", 1)],
+        5,
+        Arc::clone(&hook),
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/r0/engine/flush_cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        hook.take_flattened(),
+        vec![format!("{}/@0", engine.url), format!("{}/@1", engine.url)],
+        "trailing-slash DP siblings must be cleared under their exact registered URLs"
+    );
+}
+
+#[tokio::test]
 async fn partial_engine_connection_flush_clears_only_succeeded_dp_ranks() {
     use crate::testing::FakeCacheClear;
 
@@ -947,6 +983,123 @@ async fn timeout_on_peer_rank_still_clears_acknowledged_dp_rank() {
         hook.take_flattened(),
         vec!["ipc:///tmp/smg-zmq/dp@0".to_string()],
         "acknowledged DP rank 0 must be cleared before propagating rank 1 timeout"
+    );
+}
+
+#[tokio::test]
+async fn timeout_on_peer_rank_with_failing_cleanup_reports_both_errors() {
+    use crate::testing::FakeCacheClear;
+
+    let mixed = FakeCalls::answering_ranked(Ok(vec![
+        (
+            Some(0),
+            Ok(RankReply {
+                success: true,
+                message: String::new(),
+            }),
+        ),
+        (Some(1), Err(CallFailure::Timeout)),
+    ]));
+    let mut r0 = zmq_worker("dp0", mixed);
+    r0.url = "ipc:///tmp/smg-zmq/dp@0".to_string();
+    r0.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r0.is_dp_aware = true;
+    r0.dp_size = Some(2);
+
+    let hook = FakeCacheClear::failing("simulated cleanup panic");
+    let app = router::<()>(state_with_cache_clear(vec![r0], 5, hook));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/workers/dp0/engine/flush_cache")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["error"], "cache_cleanup_failed");
+    assert_eq!(body["cache_cleanup_error"], "simulated cleanup panic");
+    assert_eq!(body["upstream_error"]["error"], "upstream_timeout");
+
+    let fan = app
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dtokenspeed")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fan.status(), StatusCode::MULTI_STATUS);
+    let fbody = json_body(fan).await;
+    assert_eq!(fbody["failed"][0]["error"], "cache_cleanup_failed");
+    let msg = fbody["failed"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("timed out"), "{msg}");
+    assert!(msg.contains("simulated cleanup panic"), "{msg}");
+}
+
+#[tokio::test]
+async fn unmapped_acknowledged_rank_reports_incomplete_cleanup_while_clearing_mapped_ranks() {
+    use crate::testing::FakeCacheClear;
+
+    let mixed = FakeCalls::answering_ranked(Ok(vec![
+        (
+            Some(0),
+            Ok(RankReply {
+                success: false,
+                message: "rank 0 busy".to_string(),
+            }),
+        ),
+        (
+            Some(1),
+            Ok(RankReply {
+                success: true,
+                message: String::new(),
+            }),
+        ),
+        (
+            None,
+            Ok(RankReply {
+                success: true,
+                message: String::new(),
+            }),
+        ),
+    ]));
+    let mut r0 = zmq_worker("dp0", mixed.clone());
+    r0.url = "ipc:///tmp/smg-zmq/dp@0".to_string();
+    r0.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r0.is_dp_aware = true;
+    r0.dp_size = Some(2);
+    let mut r1 = zmq_worker("dp1", mixed);
+    r1.url = "ipc:///tmp/smg-zmq/dp@1".to_string();
+    r1.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r1.is_dp_aware = true;
+    r1.dp_size = Some(2);
+
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(vec![r0, r1], 5, Arc::clone(&hook)));
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/dp0/engine/flush_cache")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["error"], "cache_cleanup_failed");
+    assert_eq!(body["outcome"]["status"], 400);
+    assert_eq!(
+        hook.take_flattened(),
+        vec!["ipc:///tmp/smg-zmq/dp@1".to_string()],
+        "mapped rank 1 must still be cleared even when an unmapped peer also succeeded"
     );
 }
 

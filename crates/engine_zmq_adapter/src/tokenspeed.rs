@@ -643,34 +643,20 @@ pub(crate) struct TokenSpeedHandshakes {
 }
 
 fn control_ranks_of(engines: &[ConnectedEngine], ranks: &RankIndices) -> Vec<Option<u32>> {
-    if ranks.len() == engines.len() {
-        let by_idx: std::collections::HashMap<u32, u32> = ranks
-            .indices
-            .iter()
-            .enumerate()
-            .filter_map(|(r, &i)| u32::try_from(r).ok().map(|r| (i, r)))
-            .collect();
-        return engines
-            .iter()
-            .map(|e| {
-                e.engine_id
-                    .engine_index()
-                    .and_then(|i| by_idx.get(&i).copied())
-            })
-            .collect();
-    }
-    let mut seen = std::collections::HashSet::with_capacity(engines.len());
-    if engines
+    let by_idx: std::collections::HashMap<u32, u32> = ranks
+        .indices
         .iter()
-        .all(|e| seen.insert(e.ready_response.data_parallel_rank))
-    {
-        engines
-            .iter()
-            .map(|e| Some(e.ready_response.data_parallel_rank))
-            .collect()
-    } else {
-        vec![None; engines.len()]
-    }
+        .enumerate()
+        .filter_map(|(r, &i)| u32::try_from(r).ok().map(|r| (i, r)))
+        .collect();
+    engines
+        .iter()
+        .map(|e| {
+            e.engine_id
+                .engine_index()
+                .and_then(|i| by_idx.get(&i).copied())
+        })
+        .collect()
 }
 
 impl TokenSpeedHandshakes {

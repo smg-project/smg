@@ -62,6 +62,8 @@ pub(crate) struct EncodeColumns {
 
 const KEPT_SPELLINGS: usize = 4;
 
+type DpRankUrls = rustc_hash::FxHashMap<Box<str>, Box<[Box<str>]>>;
+
 /// Every role in a PD or EPD selection must come from one generation; two lookups could pair
 /// workers that never coexisted. Alignment keeps the pools off the cache line every request writes.
 #[derive(Debug)]
@@ -77,6 +79,7 @@ pub struct ModelWorkerSnapshot {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
+    dp_ranks: OnceLock<DpRankUrls>,
     /// Published model entries for fleet generations; `None` on per-model generations.
     served_models: Option<Arc<ServedModels>>,
 }
@@ -98,6 +101,7 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            dp_ranks: OnceLock::new(),
             served_models: None,
         }
     }
@@ -245,6 +249,25 @@ impl ModelWorkerSnapshot {
 
     pub(crate) fn routing(&self) -> &RoutingSnapshot {
         &self.routing
+    }
+
+    pub(crate) fn dp_rank_urls(&self, base_url: &str) -> &[Box<str>] {
+        let by_base = self.dp_ranks.get_or_init(|| {
+            let mut grouped: rustc_hash::FxHashMap<&str, Vec<Box<str>>> = Default::default();
+            for worker in self.routing.members().iter() {
+                if worker.is_dp_aware() {
+                    grouped
+                        .entry(worker.base_url())
+                        .or_default()
+                        .push(worker.url().into());
+                }
+            }
+            grouped
+                .into_iter()
+                .map(|(base, urls)| (base.into(), urls.into_boxed_slice()))
+                .collect()
+        });
+        by_base.get(base_url).map_or(&[][..], |urls| urls)
     }
 
     pub(crate) fn pool(&self, pool: RoutingPool) -> &WorkerSnapshot {

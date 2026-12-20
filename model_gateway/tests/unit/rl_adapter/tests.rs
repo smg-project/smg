@@ -1700,3 +1700,120 @@ async fn policy_cache_clear_reports_spawn_blocking_panic_as_error() {
         "expected panic detail in cleanup error, got {err}"
     );
 }
+
+#[tokio::test]
+async fn rl_flush_cache_clears_trailing_slash_http_dp_siblings() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (dp_url, dp_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let trailing_url = format!("{dp_url}/");
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+
+    let rank0 = rl_sglang_worker(&trailing_url, Some((0, 2)));
+    let rank1 = rl_sglang_worker(&trailing_url, Some((1, 2)));
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let rank0_id = context
+        .worker_registry
+        .register(Arc::clone(&rank0))
+        .unwrap()
+        .as_str()
+        .to_string();
+    context
+        .worker_registry
+        .register(Arc::clone(&rank1))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_r0: Vec<u32> = (0..32).collect();
+    let tokens_r1: Vec<u32> = (1000..1032).collect();
+    warm_worker_cache(&policy, &rank0, &tokens_r0, "trailing slash rank 0");
+    warm_worker_cache(&policy, &rank1, &tokens_r1, "trailing slash rank 1");
+    rank0.increment_load();
+    rank0.increment_load();
+    rank1.increment_load();
+    rank1.increment_load();
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let resp = app
+        .oneshot(
+            Request::post(format!("/workers/{rank0_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    dp_srv.abort();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for (label, target, tokens) in [("rank0", &rank0, &tokens_r0), ("rank1", &rank1, &tokens_r1)] {
+        let pair = [Arc::clone(target), Arc::clone(&idle_peer)];
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(1),
+            "{label} with trailing-slash URL must be cleared"
+        );
+    }
+}
+
+#[test]
+fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes() {
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerType},
+    };
+
+    let encode_dp = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("http://dp-enc:30000/")
+                .model(ModelCard::new("llama"))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .http_client(Arc::new(http_client()))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(rank, 2)
+                .build(),
+        )
+    };
+    let view = view_over(vec![
+        encode_dp(0),
+        encode_dp(1),
+        rl_sglang_worker("http://dp-enc:30000/", None),
+        grpc_worker("grpc://unrelated:50051"),
+    ]);
+
+    let mut urls = view.dp_rank_urls("http://dp-enc:30000");
+    urls.sort();
+    assert_eq!(
+        urls,
+        vec![
+            "http://dp-enc:30000/@0".to_string(),
+            "http://dp-enc:30000/@1".to_string(),
+        ]
+    );
+    assert!(
+        view.control_clients
+            .lock()
+            .expect("control_clients")
+            .is_empty(),
+        "dp_rank_urls must read ModelWorkerSnapshot directly without building control clients"
+    );
+}
