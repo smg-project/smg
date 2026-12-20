@@ -209,7 +209,7 @@ Nor are `under`, the cases that read the entry, and `why`, written beside the ke
 | `one_worker` | `true`: one worker served every answer. |
 | `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. `false`: every answer names a worker and the answers break that order. Refused for a send `at_once` or as `null`; `false` is also refused where no answer order can break the turns (fewer than three requests, a send `to` a worker, `one_worker: true`, or one worker). |
 | `took_ms` | How long each answer took, in milliseconds. |
-| `attempts` | How many mock-worker receipts each request left, matched by its `x-request-id` (or `body.rid` on gRPC workers): 0 for a refusal, 1 for a single send, 2 for a retry or a pair. Refused when checked request IDs (or gRPC `body.rid` values) repeat, overlap derived gRPC wire suffixes, cannot be verified unique above 4,096 requests, or carry an empty gRPC `body.rid`. Fails where a request's ID turns out ambiguous in the run: an echoed ID that another request shares, or a receipt that matches more than one request. |
+| `attempts` | How many mock-worker receipts each request left, matched by its `x-request-id` (or `body.rid` on gRPC workers): 0 for a refusal, 1 for a single send, 2 for a retry or a pair. A receipt counts for a request only when no other request could have caused it; another send's empty gRPC `body.rid` still owns the bare empty wire ID and the suffixed wire IDs SMG derives from it. Refused when checked request IDs (or gRPC `body.rid` values) repeat, overlap derived gRPC wire suffixes, cannot be verified unique above 4,096 requests, or carry an empty gRPC `body.rid`. Fails in the run where a request shares a receipt with another request (or shares an echoed ID), or where an answer has no receipt of its own while a receipt of the run matches no request (such as an HTTP receipt with an unreadable `x-request-id` and no `body.rid`). |
 | `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
 | `stream` | `{ events, done, error }`: what the client read of each streamed answer. Not supported yet. |
 | `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. For an open send, a request still open at the script's end counts as ending after every answer recorded during the script. |
@@ -239,10 +239,10 @@ Nor are `each`, the count of each worker alone, and `fleet`, the workers' count 
 |---|---|
 | `name` | The series' name. |
 | `labels` | Labels a sample must carry. The samples that carry them all are added up. |
-| `is`, `min`, `max` | The value itself, the least value, the greatest value. One at least. |
+| `is`, `min`, `max` | The value itself, the least value, the greatest value. One of these or `rose` at least. |
 | `of` | The gateway or controller replica whose page is read, or `each` gateway alone. Refused as `null`. Unwritten, the first gateway. |
-| `since`, `until` | Marks: the value is read at `until`, and a rise from `since`. Not supported yet. |
-| `rose` | A count, or a map of `min` and `max`: how much the value rose between the marks. Not supported yet. |
+| `since`, `until` | Marks (refused as `null`, and in `until` steps): the value is read at `until` (unwritten, the script's end), and `rose` from `since` (must stand before `until`). No mark reads a controller replica that is killed or frozen. |
+| `rose` | A value, or a map of `min` and `max` (refused as `null` or empty): how much the value rose from `since` to `until` (or the script's end). Requires `since`, and `since` requires `rose`; on a controller replica, cannot span a controller `restart`. A series absent at `since` counts as 0; one absent at both reads rose by 0 when another sample of its metric name appears on either page. |
 
 A label's value is the text written: `band: 0` and `le: 0.50` name the values `0` and `0.50`.
 A label's value may also be `{ not: x }`, any value but `x`; that is not supported yet.

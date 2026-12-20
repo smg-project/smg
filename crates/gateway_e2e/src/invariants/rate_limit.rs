@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::{bound_admissions, counted, CHAT};
 use crate::{
+    bed::HOST,
     cell::{request_id_headers, Cell, Kill, Loaded, SendStep, Step},
     metrics::{self, Sample},
     receipts::{is_acceptable_inbound_id, REQUEST_ID_HEADER},
@@ -92,6 +93,7 @@ struct PolicyRateLimit {
     admission: String,
     index: usize,
     rpm: u64,
+    tenant_rpm: BTreeMap<String, u64>,
     burst_s: u64,
     shared: bool,
     by_kind: bool,
@@ -100,6 +102,10 @@ struct PolicyRateLimit {
 }
 
 impl PolicyRateLimit {
+    fn rpm_of(&self, tenant: &str) -> u64 {
+        self.tenant_rpm.get(tenant).copied().unwrap_or(self.rpm)
+    }
+
     /// Matches `Admission::succeed` and `Limit::succeed` in `crates/grand_central`.
     fn retained_across(&self, next: &Self) -> bool {
         self.admission == next.admission
@@ -111,6 +117,7 @@ impl PolicyRateLimit {
     fn unchanged_across(&self, next: &Self, share: Option<f64>, next_share: Option<f64>) -> bool {
         self.retained_across(next)
             && self.rpm == next.rpm
+            && self.tenant_rpm == next.tenant_rpm
             && self.burst_s == next.burst_s
             && share.is_some()
             && share == next_share
@@ -762,10 +769,16 @@ fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
             let by_kind = KIND_FIELDS
                 .iter()
                 .any(|field| limit[field].as_u64().is_some());
+            let own = |(id, entry): (&String, &Value)| {
+                let rpm = entry["requests_per_minute"].as_u64().filter(|&r| r > 0)?;
+                Some((id.clone(), rpm))
+            };
+            let tenants = limit["tenants"].as_object().into_iter().flatten();
             out.push(PolicyRateLimit {
                 admission: name.to_string(),
                 index,
                 rpm,
+                tenant_rpm: tenants.filter_map(own).collect(),
                 burst_s: limit["burst_s"].as_u64().unwrap_or(60),
                 shared,
                 by_kind,
@@ -1080,9 +1093,9 @@ fn check_policy_windows(
     prefix: &str,
     findings: &mut Vec<String>,
 ) {
-    let bound = |dt: f64| max_admitted(limit.rpm, deciding_share, limit.burst_s, dt);
+    let bound = |rpm: u64| move |dt: f64| max_admitted(rpm, deciding_share, limit.burst_s, dt);
     if limit.shared {
-        if let Some(excess) = worst_window(&routed.all, bound) {
+        if let Some(excess) = worst_window(&routed.all, bound(limit.rpm)) {
             findings.push(format!(
                 "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests in {:.3} s, \
                  above the window limit of {}",
@@ -1099,7 +1112,7 @@ fn check_policy_windows(
         return;
     }
     for (tenant, intervals) in &routed.by_tenant {
-        if let Some(excess) = worst_window(intervals, bound) {
+        if let Some(excess) = worst_window(intervals, bound(limit.rpm_of(tenant))) {
             findings.push(format!(
                 "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests for tenant \
                  `{tenant}` in {:.3} s, above the window limit of {}",
@@ -1149,7 +1162,9 @@ fn check_passed_bound(
     prefix: &str,
     findings: &mut Vec<String>,
 ) {
-    let per_bucket = max_admitted(limit.rpm, share, limit.burst_s, window.as_secs_f64());
+    // No tenant's bucket holds more than the largest that the limit or one of its entries states.
+    let most = limit.tenant_rpm.values().copied().fold(limit.rpm, u64::max);
+    let per_bucket = max_admitted(most, share, limit.burst_s, window.as_secs_f64());
     let allowed = if limit.shared {
         per_bucket
     } else {
@@ -1341,7 +1356,7 @@ fn request_tenant(
     fill: &dyn Fn(&str, u32) -> String,
 ) -> String {
     let Some(header) = cfg.header else {
-        return "ip".to_string();
+        return format!("ip:{HOST}");
     };
     let first_id = cfg.request_id_headers.iter().find_map(|name| {
         effective_header(send, step_index, name, via, number, &cfg.sent_ids, fill)
@@ -1364,8 +1379,8 @@ fn request_tenant(
                 let trimmed = header_value.to_str().ok()?.trim();
                 (!trimmed.is_empty()).then(|| format!("header:{trimmed}"))
             })
-            .unwrap_or_else(|| "ip".to_string()),
-        None => "ip".to_string(),
+            .unwrap_or_else(|| format!("ip:{HOST}")),
+        None => format!("ip:{HOST}"),
     }
 }
 
