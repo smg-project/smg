@@ -170,7 +170,7 @@ impl MediaPlan {
         self.counts.get(&modality).copied().unwrap_or_default()
     }
 
-    /// Explicit `"auto"` / `"default"` detail counts as unset; precedence:
+    /// Where `sized_by_cap`, explicit `"auto"` / `"default"` detail counts as unset; precedence:
     /// `part.max_long_side_pixel > part.detail (low/high) > request_long_sides > default`.
     pub(crate) fn into_parts(mut self, sized_by_cap: bool) -> Vec<MediaContentPart> {
         let wide = |cap: Option<NonZeroU16>| cap.map(|cap| u32::from(cap.get()));

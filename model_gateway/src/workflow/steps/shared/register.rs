@@ -25,6 +25,7 @@ use crate::{
     workflow::data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
 };
 
+/// Registers workers in the registry, singly or as a batch.
 pub struct RegisterWorkersStep;
 
 pub(crate) const REGISTER_WORKERS_STEP: &str = "register_workers";

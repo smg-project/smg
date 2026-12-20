@@ -61,8 +61,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
 
         let mut updated_workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_update.len());
 
-        // The admin cap is held again over the merged labels, only when the merge adds keys; every
-        // rank is checked before any is replaced, so a refusal leaves no partial update.
+        // An API update's label cap is held again over the merged labels, only when the merge
+        // adds keys; every rank is checked before any is replaced, so a refusal leaves no partial
+        // update.
         let merged = workers_to_update
             .iter()
             .map(|worker| {

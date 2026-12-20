@@ -1054,6 +1054,8 @@ async fn execute_tool_loop_streaming_internal(
     if terminal_error.is_some() {
         emitter.set_finish_reason(Some("failed"));
     }
+    // A stored foreground stream returns a failed close only after its write, so a disconnect
+    // cannot skip the write.
     let closed = emitter.close_items(&tx).await;
     let tenant = crate::tenant::storage_tenant(&params.tenant_request_meta);
     let persist = OptionFuture::from(writes_record(original_request).then(|| {

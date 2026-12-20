@@ -46,6 +46,7 @@ impl SecretFiles {
         self.paths().count()
     }
 
+    /// File-backed setting names in reload order.
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.by_setting()
             .into_iter()
@@ -84,9 +85,11 @@ pub struct ReloadReport {
     pub control_plane_changed: bool,
 }
 
+/// A key file that failed to load, reported by field and path without the file's contents.
 #[derive(Debug)]
 pub struct BadFile(pub ConfigError);
 
+/// The reason a key entry is refused: an invalid value's bare reason, else the whole error.
 pub fn entry_refusal(error: ConfigError) -> String {
     match error {
         ConfigError::InvalidValue { reason, .. } | ConfigError::ValidationFailed { reason } => {
@@ -96,6 +99,7 @@ pub fn entry_refusal(error: ConfigError) -> String {
     }
 }
 
+/// The authentication keys in force: serving keys, control-plane keys and the admin fallback.
 pub struct KeySets {
     pub serving: AuthConfig,
     pub control_plane: Option<ApiKeySet>,
@@ -181,6 +185,7 @@ impl SecretReloader {
         })
     }
 
+    /// The setting names of the key files this reloader watches, in reload order.
     pub fn watched_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.files.names()
     }
@@ -333,6 +338,8 @@ impl SecretReloader {
         }
     }
 
+    /// Watches the key files and reloads them after changes settle and when the watch attaches or
+    /// recovers.
     pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
         let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
         spawn_file_watch_loop(paths, "key files", move || {

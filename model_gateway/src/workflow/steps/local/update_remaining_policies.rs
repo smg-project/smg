@@ -8,6 +8,8 @@ use crate::{
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
+/// After a removal, rebuilds each affected model's cache-aware policy and the PD cache-aware
+/// policies from the workers that remain.
 pub struct UpdateRemainingPoliciesStep;
 
 #[async_trait]

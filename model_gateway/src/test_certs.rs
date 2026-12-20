@@ -13,6 +13,7 @@ use openssl::{
 };
 use tempfile::TempDir;
 
+/// A test CA, server and client certificates and keys, written to a temporary directory.
 pub struct TestCertificates {
     pub temp_dir: TempDir,
     pub ca_cert_path: PathBuf,
@@ -24,6 +25,8 @@ pub struct TestCertificates {
 }
 
 impl TestCertificates {
+    /// Generate mTLS keys and a self-signed root CA that signs the localhost server certificate and
+    /// the client authentication certificate.
     pub fn generate() -> Result<Self, Box<dyn std::error::Error>> {
         let temp_dir = TempDir::new()?;
         let base_path = temp_dir.path();

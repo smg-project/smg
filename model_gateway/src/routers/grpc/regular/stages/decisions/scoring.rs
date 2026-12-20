@@ -57,8 +57,8 @@ pub(crate) async fn prepare_decisions(
     let mut prompts = Vec::with_capacity(questions.len());
     let mut kinds = Vec::with_capacity(questions.len());
     let mut pair_labels = None;
-    // Encodes run in place up to the budget's bound and on the pool past it, so no worker holds the
-    // request longer.
+    // One budget for all the request's encodes: one per question would let the request hold a
+    // worker past the bound.
     let mut budget = InPlaceBudget::default();
     for (name, question) in questions {
         let kind = match question["type"].as_str() {
@@ -210,8 +210,8 @@ fn render_prompt(tokenizer: &Arc<dyn Tokenizer>, content: &str) -> Result<String
     Ok(rendered.text)
 }
 
-/// These checkpoints can generate a thought before the answer even when the template writes no
-/// marker; Decisions scores the first generated token.
+/// The checkpoints matched here can generate a thought before the answer even when the template
+/// writes no marker; Decisions scores the first generated token.
 fn starts_with_reasoning(model: &str) -> bool {
     let checkpoint = model
         .rsplit('/')

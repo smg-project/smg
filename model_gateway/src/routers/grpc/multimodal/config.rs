@@ -83,6 +83,8 @@ impl MultimodalModelConfig {
         }
     }
 
+    /// `loader` is `Some` (whether the operator's kwargs set `do_resize`) only where the engine's
+    /// loader laid the images out before this pipeline; the router's pipeline passes `None`.
     pub(crate) fn runtime_overlay(
         &self,
         spec: &dyn ModelProcessorSpec,
@@ -720,8 +722,6 @@ impl MultimodalComponents {
         let inflight = max_inflight_bytes
             .map(|bytes| {
                 let inflight = MultimodalInflight::new(bytes);
-                // Zero would refuse every request carrying media; leaving the setting unset means
-                // no limit.
                 anyhow::ensure!(
                     inflight.budget_bytes() > 0,
                     "multimodal_max_inflight_bytes is {bytes}, too little to admit any request \

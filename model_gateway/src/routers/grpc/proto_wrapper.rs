@@ -81,6 +81,7 @@ pub(crate) use self::{
     },
 };
 
+/// One response read from an engine's generate stream, for any backend.
 pub enum ProtoGenerateResponse {
     Sglang(Box<sglang::GenerateResponse>),
     Vllm(Box<vllm::GenerateResponse>),
@@ -188,6 +189,7 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// Whether this is a `Complete` the engine finished with reason `"error"`.
     pub fn engine_error(&self) -> bool {
         match self {
             Self::Sglang(resp) => matches!(
@@ -276,6 +278,8 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// The prompt tokens the engine reports served from its prefix cache, on a chunk or a complete;
+    /// zero when it reports none.
     pub fn cached_tokens(&self) -> u32 {
         match self {
             Self::Sglang(resp) => match &resp.response {
@@ -360,6 +364,7 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// The chunk or complete this response carries, or `None` when it carries neither.
     pub fn into_response(self) -> ProtoResponseVariant {
         match self {
             Self::Sglang(resp) => match resp.response {
@@ -411,6 +416,7 @@ impl ProtoGenerateResponse {
     }
 }
 
+/// What a generate response carries: a chunk, a complete, or nothing.
 pub enum ProtoResponseVariant {
     Chunk(ProtoGenerateStreamChunk),
     Complete(ProtoGenerateComplete),
@@ -440,6 +446,8 @@ macro_rules! wire_field {
 
 macro_rules! engine_response_basics {
     () => {
+        /// How this response's payloads relate to the earlier ones of its stream: `Delta` for vLLM,
+        /// `Cumulative` for every other backend.
         pub fn chunk_semantics(&self) -> ChunkSemantics {
             match self {
                 Self::Vllm(_) => ChunkSemantics::Delta,
@@ -449,6 +457,7 @@ macro_rules! engine_response_basics {
             }
         }
 
+        /// The index of this output when n>1 was requested (0-indexed).
         pub fn index(&self) -> u32 {
             match self {
                 Self::Sglang(c) => c.index,
@@ -481,6 +490,8 @@ macro_rules! engine_response_basics {
             }
         }
 
+        /// The weight version the engine reported for this response; `None` unless a TokenSpeed
+        /// engine reported one.
         pub fn weight_version(&self) -> Option<&str> {
             match self {
                 Self::TokenSpeed(c) => c
@@ -515,6 +526,8 @@ impl ProtoGenerateStreamChunk {
         }
     }
 
+    /// The output's logprobs, read in place; `None` when the engine sent none
+    /// ([`ProtoOutputLogProbs::trtllm`] reads that wire's empty list as none).
     pub fn output_logprobs(&self) -> Option<ProtoOutputLogProbs<'_>> {
         match self {
             Self::Sglang(c) => c.output_logprobs.as_ref().map(ProtoOutputLogProbs::Sglang),
@@ -535,6 +548,7 @@ fn is_reported_version(version: &str) -> bool {
     !version.is_empty() && version != "default"
 }
 
+/// The final response of a generate stream, for any backend.
 #[derive(Clone)]
 pub enum ProtoGenerateComplete {
     Sglang(sglang::GenerateComplete),
@@ -547,6 +561,7 @@ pub enum ProtoGenerateComplete {
 impl ProtoGenerateComplete {
     engine_response_basics!();
 
+    /// Panics unless this is an SGLang complete, which it returns.
     #[expect(
         clippy::panic,
         reason = "typed accessor: the caller guarantees the variant"
@@ -568,6 +583,8 @@ impl ProtoGenerateComplete {
         }
     }
 
+    /// The stop that ended the output, a token id as a JSON number or a stop string as a JSON
+    /// string; `None` when no stop matched.
     pub fn matched_stop_json(&self) -> Option<serde_json::Value> {
         macro_rules! convert {
             ($oneof:expr, $token_id:path, $stop_str:path) => {
@@ -604,6 +621,7 @@ impl ProtoGenerateComplete {
         }
     }
 
+    /// The generated token ids, without the prompt's.
     pub fn output_ids(&self) -> &[u32] {
         match self {
             Self::Sglang(c) => &c.output_ids,
@@ -622,6 +640,8 @@ impl ProtoGenerateComplete {
         wire_field!(self, c => c.spec_draft_tokens, Mlx => 0)
     }
 
+    /// The prompt's logprobs, read in place; `None` when the engine sent none, always so for MLX
+    /// and TokenSpeed.
     pub fn input_logprobs(&self) -> Option<ProtoInputLogProbs<'_>> {
         match self {
             Self::Sglang(c) => c
@@ -637,6 +657,8 @@ impl ProtoGenerateComplete {
         }
     }
 
+    /// The input/prompt logprobs moved out of this answer whole, for a holder that outlives it; the
+    /// answer keeps none.
     pub fn take_input_logprobs(&mut self) -> Option<ProtoInputLogProbs<'static>> {
         match self {
             Self::Sglang(c) => c
@@ -654,6 +676,8 @@ impl ProtoGenerateComplete {
         }
     }
 
+    /// The output's logprobs, read in place; `None` when the engine sent none
+    /// ([`ProtoOutputLogProbs::trtllm`] reads that wire's empty list as none).
     pub fn output_logprobs(&self) -> Option<ProtoOutputLogProbs<'_>> {
         match self {
             Self::Sglang(c) => c.output_logprobs.as_ref().map(ProtoOutputLogProbs::Sglang),
@@ -667,6 +691,8 @@ impl ProtoGenerateComplete {
         }
     }
 
+    /// Takes the media identity a vLLM prefill side returned for its processed references; `None`
+    /// when it sent none and for every other backend.
     pub fn take_media_identity(&mut self) -> Option<vllm::MediaIdentity> {
         match self {
             Self::Vllm(c) => c.media_identity.take(),
@@ -674,6 +700,8 @@ impl ProtoGenerateComplete {
         }
     }
 
+    /// Take the opaque connector KV-transfer params JSON returned by the engine (vLLM only): the
+    /// text is moved out, not copied; an empty one reads as none.
     pub fn take_kv_transfer_params_json(&mut self) -> Option<String> {
         match self {
             Self::Vllm(c) => c.kv_transfer_params_json.take().filter(|s| !s.is_empty()),
@@ -682,6 +710,7 @@ impl ProtoGenerateComplete {
     }
 }
 
+/// A generate response stream from any backend, or one of the gateway's wrappers around one.
 pub enum ProtoStream {
     Sglang(SglangStream),
     Vllm(VllmStream),
@@ -867,6 +896,8 @@ pub struct AheadStream {
     read_at: Instant,
 }
 
+/// A [`ProtoStream`] read for one client, which ends the moment that client's response channel
+/// closes.
 pub struct WatchedStream {
     inner: Option<ProtoStream>,
     client_gone: ClientGone,
@@ -934,17 +965,22 @@ pub struct DecodeStream {
     prefill: PrefillCachedTokens,
 }
 
+/// The prefix-cache hit of a disaggregated request, by sample index, as its prefill side reported
+/// it on each `Complete`.
 #[derive(Debug, Clone, Default)]
 pub struct PrefillCachedTokens {
     by_index: HashMap<u32, u32>,
 }
 
 impl PrefillCachedTokens {
+    /// Record a prefill `Complete`'s cache hit under its sample index.
     pub fn note(&mut self, complete: &ProtoGenerateComplete) {
         self.by_index
             .insert(complete.index(), complete.cached_tokens());
     }
 
+    /// Whether no prefill completion was recorded (a stream another stage drained, or a prefill
+    /// side that ended without one).
     pub fn is_empty(&self) -> bool {
         self.by_index.is_empty()
     }
@@ -969,6 +1005,8 @@ impl PrefillCachedTokens {
     }
 }
 
+/// A [`ProtoStream`] tied to its worker: each response counts as that worker's progress, and the
+/// prompt as pending prefill there until the first response.
 pub struct TrackedStream {
     inner: ProtoStream,
     worker: Arc<dyn Worker>,
@@ -1010,6 +1048,8 @@ impl TrackedStream {
     }
 }
 
+/// What [`ProtoStream::first_response_within`] found as the stream's first item, held for the
+/// reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstItem {
     Response,
@@ -1162,6 +1202,8 @@ impl DispatchBooking {
     }
 }
 
+/// Books and releases one streaming request's dispatch tickets on `worker` with no stream behind
+/// them, for `benches/dispatch_tickets.rs`.
 #[cfg(any(test, feature = "test-util"))]
 pub fn dispatch_ticket_life(worker: &Arc<dyn Worker>, prompt_tokens: u64) {
     let DispatchBooking {
@@ -1198,6 +1240,8 @@ fn reject_engine_error(
 }
 
 impl ProtoStream {
+    /// Counts this stream's responses as progress for `worker`, and `prompt_tokens` as pending
+    /// prefill there until the first response.
     #[must_use]
     pub fn tracked(self, worker: Arc<dyn Worker>, prompt_tokens: u64, streaming: bool) -> Self {
         let booking = DispatchBooking::book(&worker, prompt_tokens, streaming);
@@ -1282,6 +1326,8 @@ impl ProtoStream {
         tokio::time::timeout_at(deadline.into(), self.first_response()).await
     }
 
+    /// Waits however long it takes for a tracked stream's first item; any other stream answers
+    /// [`FirstItem::Response`] at once.
     pub async fn first_response(&mut self) -> FirstItem {
         if let Self::Watched(watched) = self {
             return match watched.inner.as_mut() {
@@ -1362,6 +1408,7 @@ impl ProtoStream {
         Some((first, read_at))
     }
 
+    /// The worker this stream was dispatched to, when it is tracked.
     pub fn worker(&self) -> Option<&Arc<dyn Worker>> {
         match self {
             Self::Tracked(tracked) => Some(&tracked.worker),
@@ -1372,6 +1419,8 @@ impl ProtoStream {
         }
     }
 
+    /// Ends this stream the moment `client`'s response body is dropped: the stream is dropped, its
+    /// abort reaches the engine and its reader meets the end.
     #[must_use]
     pub fn until_client_gone(self, client: &SseSender, request_id: &str) -> Self {
         self.watched(request_id, ClientGone::of(client))
@@ -1385,6 +1434,8 @@ impl ProtoStream {
         }))
     }
 
+    /// This stream as a disaggregated request's decode side: its responses carry `prefill`'s
+    /// prefix-cache hit instead of their own (see [`PrefillCachedTokens`]).
     #[must_use]
     pub fn decode_side(self, prefill: PrefillCachedTokens) -> Self {
         if prefill.is_empty() {
@@ -1498,7 +1549,8 @@ impl ProtoStream {
         *over = Self::Reported(layer);
     }
 
-    /// The stream is then dropped un-marked, which aborts the engine's tail past the stop.
+    /// Tells the worker's 200 with `counted`'s (whole prompt, output, cached) in place of the
+    /// frames' counts, then drops the stream un-marked, which aborts the engine's tail.
     #[inline]
     pub(crate) fn abort_past_stop(mut self, counted: impl Fn() -> (u32, u32, u32)) {
         let plain = self.has_only_watch_and_tracking()
@@ -1563,6 +1615,8 @@ impl ProtoStream {
         }
     }
 
+    /// Whether the stream ended because the client left (see [`Self::until_client_gone`]), so the
+    /// generation did not complete.
     pub fn client_left(&self) -> bool {
         match self {
             Self::Watched(watched) => watched.inner.is_none(),
@@ -1727,6 +1781,8 @@ impl ProtoStream {
         item.map(reject_engine_error)
     }
 
+    /// Marks the stream completed, so that dropping it sends the engine no abort (a ZMQ stream
+    /// ignores this).
     pub fn mark_completed(&mut self) {
         match self {
             Self::Sglang(stream) => stream.mark_completed(),
@@ -1748,6 +1804,8 @@ impl ProtoStream {
         }
     }
 
+    /// Polled at or past `deadline`, the stream ends with the deadline's status and its abort
+    /// reaches the engine at once; a ZMQ stream is left as it is.
     pub fn apply_deadline(&mut self, deadline: RequestDeadline) {
         match self {
             Self::Sglang(stream) => stream.set_deadline(deadline),
@@ -1776,6 +1834,8 @@ impl ProtoStream {
         self.defer_abort_within(DEFERRED_ABORT_MAX_WAIT)
     }
 
+    /// [`Self::defer_abort_until_first_item`], the wait for the first response bounded by `bound`
+    /// where that is shorter than [`DEFERRED_ABORT_MAX_WAIT`].
     #[must_use]
     pub fn defer_abort_within(self, bound: Duration) -> Self {
         match self {
@@ -1886,23 +1946,34 @@ impl FanoutChild for ProtoStream {
     }
 }
 
+/// What a fan-out needs from a child stream.
 pub trait FanoutChild: Send {
+    /// The child's next response, or `None` once it has ended.
     fn next_item(
         &mut self,
     ) -> impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>> + Send;
 
+    /// Mark the child completed so dropping it sends no abort.
     fn mark_completed(&mut self);
 
+    /// Defer the child's abort-on-drop until its first response, the wait bounded by `bound` where
+    /// that is shorter than [`DEFERRED_ABORT_MAX_WAIT`].
     #[must_use]
     fn defer_abort_within(self, bound: Duration) -> Self;
 
+    /// Bound the child by the request's `deadline`, in place (see [`ProtoStream::apply_deadline`]);
+    /// a child with no transport stream under it is left as it is.
     fn apply_deadline(&mut self, _deadline: RequestDeadline) {}
 
+    /// The one worker the child was dispatched to, when it is tracked; a fan-out over several
+    /// workers answers `None`.
     fn worker(&self) -> Option<&Arc<dyn Worker>> {
         None
     }
 }
 
+/// One side of an n>1 request fanned out over prefill-decode pairs, read as one stream with one
+/// child per sample.
 pub struct FanoutStream<C = ProtoStream> {
     children: Vec<Option<C>>,
     cursor: usize,
@@ -1943,6 +2014,7 @@ impl<C: FanoutChild> FanoutStream<C> {
         self.children.iter().flatten().count()
     }
 
+    /// Next response from any open child, stamped with that child's index.
     pub async fn next(&mut self) -> FanoutItem {
         self.next_by(|position, child| {
             Box::pin(async move { (position, child.next_item().await, ()) })
@@ -1988,12 +2060,15 @@ impl<C: FanoutChild> FanoutStream<C> {
         }
     }
 
+    /// Mark every open child completed.
     pub fn mark_completed(&mut self) {
         for child in self.children.iter_mut().flatten() {
             child.mark_completed();
         }
     }
 
+    /// Defer every open child's abort-on-drop until its first response, each child's wait bounded
+    /// by `bound`.
     #[must_use]
     pub fn defer_abort_within(self, bound: Duration) -> Self {
         Self {
@@ -2006,6 +2081,7 @@ impl<C: FanoutChild> FanoutStream<C> {
         }
     }
 
+    /// Bound every open child by the request's `deadline`, in place.
     pub fn apply_deadline(&mut self, deadline: RequestDeadline) {
         for child in self.children.iter_mut().flatten() {
             child.apply_deadline(deadline);

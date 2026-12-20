@@ -38,8 +38,6 @@ pub(crate) fn route_to_endpoint(route: &str) -> &'static str {
     }
 }
 
-/// A 429 is capacity pushback, counted as `rate_limit_error`, not as an internal error of the
-/// router.
 pub(crate) fn error_type_from_status(status: StatusCode) -> &'static str {
     match status.as_u16() {
         400 => metrics_labels::ERROR_VALIDATION,

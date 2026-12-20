@@ -180,6 +180,7 @@ fn consumer_address(addrs: &[String], rank: Option<usize>) -> Option<&str> {
     managed.next().is_none().then_some(addr.as_str())
 }
 
+/// Moves the prompt's ids and media out of `original`: after a failed encode it has none.
 fn encoder_request(
     original: &mut vllm::GenerateRequest,
     worker: &dyn Worker,

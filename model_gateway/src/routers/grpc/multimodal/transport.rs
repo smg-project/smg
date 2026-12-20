@@ -222,8 +222,8 @@ fn clamp_pool_slots(pool_slots: usize, slot_bytes: usize) -> usize {
     pool_slots
 }
 
-/// These mirror the encode servicer's own knobs (same env names, same defaults); the gateway must
-/// not reclaim a slot inside this window.
+/// These env names and defaults mirror the encode servicer's own knobs; the gateway must not
+/// reclaim a slot within the hold returned.
 fn worker_max_hold() -> Duration {
     Duration::from_secs(
         rdma_env_parse::<u64>("SMG_RDMA_LANDING_WAIT_S", 120)
@@ -409,7 +409,7 @@ fn cached_env_dtype(cell: &'static OnceLock<Option<String>>, name: &str) -> Opti
 
 pub(super) const MM_DEVICE_DO_NORMALIZE_LABEL: &str = "mm_device_do_normalize";
 
-/// In that case the worker takes the pixels' own bytes and would normalize floats twice.
+/// A worker that normalizes on device takes the pixels' own bytes, or it would normalize twice.
 pub(super) fn mm_vllm_device_normalizes(workers: Option<&WorkerSelection>) -> bool {
     primary_worker(workers).is_some_and(|worker| device_normalizes(worker.as_ref()))
 }
@@ -511,6 +511,7 @@ fn image_wire_facts_over(
     model_id: &str,
     pools: &[RoutingPool],
     overrides: Option<&DtypeOverrides>,
+    // Called only for a TokenSpeed candidate: its first call builds the RDMA exporter and arena.
     rdma_lane_stages: &dyn Fn() -> bool,
 ) -> ImageWireFacts {
     let mut dtype = overrides.map(|overrides| (overrides, None));
@@ -572,6 +573,7 @@ fn agree_on_image_wire_dtype<'a>(
     Some(())
 }
 
+// The build is asked first: `mm_rdma_exporter` builds the exporter and its arena on first call.
 fn rdma_lane_stages() -> bool {
     STAGES_OVER_RDMA && mm_rdma_exporter().is_some()
 }

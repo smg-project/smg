@@ -317,6 +317,8 @@ struct PDRequestContext<'a> {
     headers: Option<HeaderMap>,
     caller: Option<&'a TenantRequestMeta>,
     samples: u32,
+    /// Whether the attempt asked the decode's stream for its usage frame: the relay then keeps that
+    /// frame from the client.
     keeps_frame: bool,
 }
 
@@ -841,6 +843,8 @@ impl PDRouter {
             .await
         };
 
+        // Each body was read under the payload limit, but a logprob merge joins two, so the re-read
+        // takes no bound.
         let response = tenant_rate_limit::resolve(
             reservation.as_ref(),
             route,
@@ -1152,6 +1156,7 @@ impl PDRouter {
             let (keeps_the_shape, ask, asked, placed);
             let again: Option<AskAgain<'_>> = if asks {
                 keeps_the_shape = |worker: &dyn Worker| {
+                    // This prefill was told of no transfer: never a MoRI-IO decode.
                     !is_moriio_worker(worker)
                         && candidate_filter.is_none_or(|accepts| accepts(worker))
                 };
@@ -2426,6 +2431,7 @@ impl PDRouter {
         }
     }
 
+    /// Pass `outcome_ledger` only where the caller does not record the attempt itself.
     async fn forward_decode_body(
         &self,
         decode_response: reqwest::Response,
@@ -2574,8 +2580,8 @@ impl PDRouter {
         // under its lock and waits for nobody.
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let decider = own.decider(&self.policy_registry);
-        // The engine is stated the request's own id, not the route's key: the link takes one ask an
-        // id at a time and reads a second ask under an id as the first sent again.
+        // The engine is stated the request's own id, not the route's key: it derives the key by its
+        // own rule, and the link reads a second ask under one id as the first sent again.
         let id;
         let inputs = if own.0.is_some() {
             id = own_id();
@@ -3743,6 +3749,7 @@ impl RouterTrait for PDRouter {
     ) -> Response {
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let response_spec = RerankResponseSpec::from(&body);
+        // A rerank charges no tenant, but still states its caller.
         let pair = self.route_pd(headers, None, tenant_meta, body, model_id);
         let response = pair.await;
         if response.status().is_success() {

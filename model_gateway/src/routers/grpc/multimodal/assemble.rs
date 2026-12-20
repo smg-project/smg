@@ -152,6 +152,8 @@ pub(super) struct CompactItemOptions {
     pub detail: Option<llm_multimodal::ImageDetail>,
 }
 
+/// One modality batch's metadata for an SGLang encode worker, its pixels located by offset and
+/// size in the output's pixel buffer instead of wrapped in protobuf.
 #[derive(Debug, Clone)]
 pub struct SglangCompactBatch {
     pub modality: String,
@@ -165,6 +167,7 @@ pub struct SglangCompactBatch {
     pub item_hashes: Vec<String>,
 }
 
+/// Media for an SGLang encode worker: per-batch metadata plus the pixels, in `/dev/shm` or inline.
 #[derive(Debug)]
 pub struct SglangCompactOutput {
     pub batches: Vec<SglangCompactBatch>,
@@ -1269,7 +1272,8 @@ fn ensure_structural_fallback_covers_features(
     Ok(())
 }
 
-/// Reject nonintegral ratios here because the engine would terminate the whole process.
+/// Reject features that are not a whole multiple of the reserved positions here because the
+/// engine would terminate the whole process.
 fn features_fit_reservation(reserved: usize, features: usize) -> bool {
     reserved > 0 && features >= reserved && features.is_multiple_of(reserved)
 }

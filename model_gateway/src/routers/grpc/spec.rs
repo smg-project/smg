@@ -254,7 +254,8 @@ impl MessagesResponseSpec {
 
 impl MessagesResponseSpec {
     /// An engine `length` finish means `max_tokens` only when the whole budget was used and the
-    /// window was not filled, else `model_context_window_exceeded`.
+    /// window was not filled, else `model_context_window_exceeded`. `prompt_tokens` is the engine's
+    /// count, which media expanded on the worker makes larger than `self.prompt_tokens`.
     pub fn length_stop_reason(
         &self,
         prompt_tokens: u32,

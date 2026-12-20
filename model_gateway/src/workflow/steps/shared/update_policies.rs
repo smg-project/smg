@@ -1,5 +1,3 @@
-//! Unified policy update step.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -56,8 +54,8 @@ pub(crate) async fn start_kv_stream(
     }
 }
 
-/// Updates the policy registry for registered workers: local workers (same model, possibly
-/// DP-aware) and external workers (a different model per worker).
+/// Adds each registered worker to its model's policy in the policy registry and starts its stream
+/// on the KV event monitor.
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
@@ -95,8 +93,8 @@ impl UpdatePoliciesStep {
             let pl = &pw.metadata().spec.labels;
             let dl = &dw.metadata().spec.labels;
 
-            // SGLang's prefill side follows the room under the engine's default method (`auto`), so
-            // the decode side is then free in width and method.
+            // SGLang's prefill side follows the room under its default method (`auto`) as under
+            // `follow_bootstrap_room`; the decode side is then free in width and method.
             let method = pl.get("load_balance_method").map(String::as_str);
             let sglang = pw.metadata().spec.runtime_type == RuntimeType::Sglang;
             let follows_room =

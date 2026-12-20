@@ -557,6 +557,7 @@ impl StreamingProcessor {
         Self { backend_type }
     }
 
+    /// Process streaming chat response and return SSE response.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -689,6 +690,7 @@ impl StreamingProcessor {
         })
     }
 
+    /// Process streaming chunks from a single stream (Regular mode)
     #[cfg(any(test, feature = "test-util"))]
     #[expect(clippy::too_many_arguments)]
     pub async fn process_streaming_chunks(
@@ -783,6 +785,7 @@ impl StreamingProcessor {
         terminal
     }
 
+    /// Process prefill/decode streaming chunks (prefill + decode) - PD mode.
     #[expect(clippy::too_many_arguments)]
     pub async fn process_prefill_decode_streaming_chunks(
         &self,
@@ -835,6 +838,7 @@ impl StreamingProcessor {
         result
     }
 
+    /// Process streaming generate response and return SSE response.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -1956,6 +1960,7 @@ impl StreamingProcessor {
             .map_err(|()| "Client disconnected".to_string())
     }
 
+    /// Process streaming Messages API response and return SSE response.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -2098,6 +2103,7 @@ impl StreamingProcessor {
         build_sse_response_driven(reading, rx, guards)
     }
 
+    /// Process Messages API streaming chunks from a single stream.
     #[cfg(any(test, feature = "test-util"))]
     #[expect(clippy::too_many_arguments)]
     pub async fn process_messages_streaming_chunks(
@@ -2180,6 +2186,7 @@ impl StreamingProcessor {
         terminal
     }
 
+    /// Process prefill/decode streaming chunks for Messages API (PD mode).
     #[expect(clippy::too_many_arguments)]
     pub async fn process_prefill_decode_messages_streaming_chunks(
         &self,
@@ -2228,6 +2235,7 @@ impl StreamingProcessor {
         result
     }
 
+    /// Entry point for `/v1/completions` streaming.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -2662,8 +2670,9 @@ impl StreamingProcessor {
         messages::Usage::from_counts(prompt_tokens, 0)
     }
 
-    /// A clean EOF without a `Complete` must serialize `input_tokens: null` rather than claim a
-    /// zero-token prompt; the Anthropic wire puts the cache hit in `cache_read_input_tokens`.
+    /// With neither a `Complete` nor a local stop's counts, `input_tokens` serializes as null
+    /// rather than claim a zero-token prompt; the Anthropic wire puts the cache hit in
+    /// `cache_read_input_tokens`.
     fn final_messages_delta_usage(
         output_tokens: u32,
         authoritative_prompt: Option<u32>,
@@ -2704,6 +2713,8 @@ struct ChoiceState {
     stopped: bool,
     completed: bool,
     tailed: bool,
+    /// Set only when the choice closes (its `Complete` or its local stop's chunk);
+    /// `closed_choices` counts it.
     prompt_tokens: Option<u32>,
     cached_tokens: u32,
     reasoning_tokens: u32,
@@ -3597,20 +3608,24 @@ struct MessagesStream<'a> {
     symphony: (Reader, adapt::messages::Stream),
     symphony_stop: Option<messages::StopReason>,
     delta: Delta,
+    /// Holds the reader's prompt events until the first step takes it, so a step starts from it.
     spare: Events<'static>,
     machine_blocks: Vec<MessageStreamEvent>,
     machine_input: ToolInput,
 
     completion_tokens: CompletionTokenTracker,
     prompt_tokens: u32,
-    /// A clean EOF without a `Complete` leaves `prompt_tokens` at 0, indistinguishable from an
-    /// empty prompt, so settle uses this to tell "no usage" from "zero tokens".
+    /// A clean EOF with neither a `Complete` nor a local stop leaves `prompt_tokens` at 0,
+    /// indistinguishable from an empty prompt, so settle uses this to tell "no usage" from "zero
+    /// tokens".
     saw_complete: bool,
     finish_reason_str: String,
     matched_stop: Option<Value>,
     /// Set once the local stop decoder fires: pins "stop" and ignores later
     /// engine output (the backend has no stop-string detection over ZMQ).
     stopped: bool,
+    /// The gateway's own stop closed the message with its chunk's counts, which count as a
+    /// `Complete`'s.
     closed_by_stop: bool,
     tailed: bool,
     engine_outlived: bool,

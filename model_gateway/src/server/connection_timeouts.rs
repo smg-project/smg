@@ -26,6 +26,7 @@ use tracing::debug;
 
 use crate::observability::metrics::Metrics;
 
+/// The connection-level header-read and idle timeouts, each `None` when disabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectionTimeouts {
     pub header_read: Option<Duration>,
@@ -42,6 +43,7 @@ impl ConnectionTimeouts {
         }
     }
 
+    /// No bound at all: connections live until the client closes them.
     pub fn disabled() -> Self {
         Self {
             header_read: None,
@@ -66,6 +68,8 @@ impl Timeout {
     }
 }
 
+/// Connections closed by each timeout: the figures of
+/// `smg_http_connection_timeouts_total{timeout}`.
 #[derive(Debug, Default)]
 pub struct ConnectionTimeoutStats {
     header_read: AtomicU64,
@@ -126,8 +130,9 @@ impl InFlightGuard {
         self.count.upgraded.store(true, Ordering::Release);
     }
 
-    /// The release does not wake the task because the connection flushes the response afterwards
-    /// and arms the idle bound there; on HTTP/1 a wake here costs a context switch per request.
+    /// Only for a request that ends under a poll of its response: the connection flushes it
+    /// afterwards and arms the idle bound there, so the release need not wake the task (on HTTP/1
+    /// a wake costs a context switch per request).
     fn end(mut self) {
         self.wake = false;
     }
@@ -143,6 +148,8 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// An acceptor that applies [`ConnectionTimeouts`] to every plain-HTTP or TLS connection the inner
+/// acceptor produces.
 #[derive(Clone, Debug)]
 pub struct ConnectionTimeoutAcceptor<A> {
     inner: A,
@@ -223,6 +230,7 @@ struct HeadWait {
     first_byte: Option<Instant>,
 }
 
+/// A connection's stream with the header-read and idle timeouts applied on its read side.
 #[derive(Debug)]
 pub struct TimedConnection<I> {
     inner: I,
@@ -436,6 +444,8 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for TimedConnection<I> {
     }
 }
 
+/// The connection's service, counting each request from its call until its response body ends or is
+/// dropped.
 #[derive(Clone, Debug)]
 pub struct TrackedService<S> {
     inner: S,
@@ -470,6 +480,7 @@ where
     }
 }
 
+/// The service's response future; the request stays in flight across it and its body.
 #[derive(Debug)]
 pub struct TrackedFuture<F> {
     inner: Pin<Box<F>>,
@@ -497,6 +508,7 @@ where
     }
 }
 
+/// A response body that keeps its request in flight until the body ends or is dropped.
 #[derive(Debug)]
 pub struct TrackedBody<B> {
     inner: B,

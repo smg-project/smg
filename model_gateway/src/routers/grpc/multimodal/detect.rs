@@ -84,8 +84,8 @@ fn extract_media_parts<'a>(
     parts
 }
 
-/// A rate that is not finite and above zero, or a count outside 1 to 65,535, is ignored and the
-/// request is not refused for it.
+/// A rate that is not a finite number above zero, or a count outside 1 to 65,535, is ignored
+/// and the request is not refused for it.
 fn request_video_words(other: &Map<String, Value>) -> (Option<f64>, Option<NonZeroU16>) {
     let Some(video) = other
         .get("media_io_kwargs")

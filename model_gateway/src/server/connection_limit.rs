@@ -64,6 +64,7 @@ struct Bound {
 
 const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
+/// The connection limit and its counts: connections open under it and connections refused.
 pub struct ConnectionLimitStats {
     bound: Option<Bound>,
     rejected: AtomicU64,
@@ -104,6 +105,7 @@ impl ConnectionLimitStats {
         self.bound.as_ref().map(|bound| bound.max_connections)
     }
 
+    /// Connections open under the bound now; `None` without a bound (nothing is counted).
     pub fn open(&self) -> Option<usize> {
         self.bound.as_ref().map(|bound| {
             bound
@@ -154,6 +156,8 @@ impl ConnectionLimitStats {
     }
 }
 
+/// An acceptor that bounds the connections open through the inner acceptor; one beyond the bound is
+/// closed before the inner acceptor sees it.
 #[derive(Clone, Debug)]
 pub struct ConnectionLimitAcceptor<A> {
     inner: A,

@@ -26,8 +26,8 @@ pub(crate) fn reported_embedding_rows(
         .min()
 }
 
-/// The range is a fast path, not a guarantee: a tiktoken encoding leaves holes below it, which only
-/// a decode finds.
+/// The range is a fast path, not a guarantee: a tiktoken encoding leaves holes in it, which only a
+/// decode finds.
 fn known_to(tokenizer: &dyn Tokenizer, base_vocab: usize, id: u32) -> bool {
     usize::try_from(id).is_ok_and(|id| id < base_vocab) || tokenizer.id_to_token(id).is_some()
 }

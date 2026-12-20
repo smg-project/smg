@@ -535,7 +535,8 @@ pub(crate) async fn reserve(
     }
 }
 
-/// `max_body_bytes` must be the bound the router read the buffered answer under.
+/// `max_body_bytes` is the bound the router read the buffered answer under, or `usize::MAX` for a
+/// router that holds the body whole already.
 pub(crate) async fn resolve(
     reservation: Option<&TenantReservation>,
     route: &str,
@@ -628,7 +629,8 @@ fn generate_usage(counts: GenerateCounts, samples_per_prompt: u32) -> Option<Usa
 }
 
 /// Thought tokens count as generation, as OpenAI and Responses output counts include reasoning; a
-/// missing `total_input_tokens` makes the usage unreadable.
+/// missing `total_input_tokens` makes the usage unreadable. `total_tool_use_tokens` counts the tool
+/// results fed back to the model, so it is input.
 fn interactions_usage(usage: &UsageCounts) -> Option<UsageSettlement> {
     let thought = count_or_zero(usage.total_thought_tokens)?;
     Some(UsageSettlement {

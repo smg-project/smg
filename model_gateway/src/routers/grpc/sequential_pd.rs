@@ -55,7 +55,7 @@ use crate::{
     },
 };
 
-/// It tells the verdict from an engine's own `DEADLINE_EXCEEDED`.
+/// Tells a decode side's silence verdict from an engine's own `DEADLINE_EXCEEDED`.
 const DECODE_SIDE_SILENCE_MESSAGE: &str = "decode side produced nothing within";
 
 /// Only when decode pulls its prompt KV from prefill: with n>1 decode recomputes the prompt and
@@ -836,7 +836,7 @@ pub(crate) async fn sequential_prefill_side(
         WorkerMetrics::record_worker_request(prefill.as_ref());
     }
     // Booked before the call is polled, for servicers that send their headers with the first
-    // message.
+    // message, and after the bound above is read, so the side's own prompt is not counted twice.
     let prefill_ticket =
         prefill_worker.and_then(|worker| PrefillTicket::book(worker, sides.prompt_tokens));
     let prefill_stream = dispatch_prefill_within(

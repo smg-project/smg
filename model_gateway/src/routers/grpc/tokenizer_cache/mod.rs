@@ -5,7 +5,9 @@ use std::{fs, path::PathBuf};
 
 use crate::server::blocking_http_client;
 
+/// Names a directory with the DeepSeek-V4.1 tokenizer files; when set, nothing is fetched.
 pub const DEEPSEEK_V41_MODEL_DIR_ENV: &str = "DEEPSEEK_V41_MODEL_DIR";
+/// Names a directory with the Kimi-K3 tokenizer files; when set, nothing is fetched.
 pub const KIMI_K3_TOKENIZER_DIR_ENV: &str = "SMG_KIMI_K3_TOKENIZER_DIR";
 
 struct CheckpointTokenizer {
@@ -42,10 +44,14 @@ const KIMI_K3: CheckpointTokenizer = CheckpointTokenizer {
     config_json: r#"{"architectures":["KimiK3ForConditionalGeneration"],"model_type":"kimi_k3"}"#,
 };
 
+/// The DeepSeek-V4.1 tokenizer directory, from `DEEPSEEK_V41_MODEL_DIR` or fetched once; `None`
+/// when the hub never answered.
 pub fn ensure_deepseek_v41_cached() -> Option<PathBuf> {
     DEEPSEEK_V41.ensure_cached()
 }
 
+/// The Kimi-K3 tokenizer directory, from `SMG_KIMI_K3_TOKENIZER_DIR` or fetched once; `None` when
+/// the hub never answered.
 pub fn ensure_kimi_k3_cached() -> Option<PathBuf> {
     KIMI_K3.ensure_cached()
 }
@@ -95,6 +101,7 @@ impl CheckpointTokenizer {
                 "GET {url}: {} bytes, expected at least {min_bytes}",
                 answer.body.len()
             );
+            // Named for this process: the lock is per process; another renames its own whole file.
             let mut part = path.clone().into_os_string();
             part.push(format!(".{}.part", std::process::id()));
             let part = PathBuf::from(part);

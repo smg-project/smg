@@ -19,6 +19,7 @@ use crate::routers::{
     grpc::{context::WorkerSelection, regular::symphony::ByAlias},
 };
 
+/// Resolves the parser names for a model from its workers' cards, the configured names and aliases.
 #[derive(Clone)]
 pub struct ParserResolver {
     /// `None` disables card lookups (parser-free endpoints, tests).
@@ -493,6 +494,8 @@ pub fn messages_reasoning_starts_in_prefill_for(
     )
 }
 
+/// [`resolve_user_thinking`] for a Messages API request, its `thinking` block handed to the
+/// renderer as the prompt is rendered with it.
 pub fn messages_user_thinking_for(
     request: &openai_protocol::messages::CreateMessageRequest,
     provider: ProviderProfile,
@@ -509,6 +512,8 @@ pub fn messages_user_thinking_for(
     )
 }
 
+/// The selected worker's constrained decoding; under PD the decode worker's, whose engine generates
+/// the tokens the grammar constrains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerDecoding {
     pub policy: ConstrainedDecoding,
@@ -538,6 +543,7 @@ impl WorkerDecoding {
         }
     }
 
+    /// Whether the engine constrains every turn with a grammar that starts at the first token.
     pub fn takes_the_whole_turn(self) -> bool {
         self.policy == ConstrainedDecoding::Always && self.start == GrammarStart::FirstToken
     }
@@ -554,6 +560,8 @@ impl WorkerDecoding {
     }
 }
 
+/// Resolve the user's effective thinking preference: the answer of a renderer that resolves the
+/// mode by its own rule, else the generic precedence of [`resolve_thinking_pref`].
 pub fn resolve_user_thinking(
     kwargs: Option<&std::collections::HashMap<String, Value>>,
     reasoning_effort: Option<&str>,

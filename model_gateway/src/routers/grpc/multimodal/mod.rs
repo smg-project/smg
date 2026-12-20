@@ -354,7 +354,7 @@ impl MultimodalIntermediate {
         self.language_model_reads_grids
     }
 
-    /// Such a side cannot be served by a decode worker without a vision encoder.
+    /// A decode side that needs grids cannot be served by a decode worker without a vision encoder.
     pub(crate) fn decode_side_needs_grids(&self) -> bool {
         self.language_model_reads_grids && self.has_grids()
     }
@@ -464,7 +464,7 @@ pub(crate) fn report_jpeg_decoder() {
     });
 }
 
-/// The router calls it once at start-up, in every routing mode, before anything binds.
+/// Start-up calls it in every routing mode before anything binds; later builds call it again.
 pub(crate) fn enforce_jpeg_decoder_policy(
     policy: llm_multimodal::jpeg_turbo::TurboJpegPolicy,
 ) -> anyhow::Result<()> {

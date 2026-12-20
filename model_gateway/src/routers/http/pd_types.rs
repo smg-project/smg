@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+/// A request that serializes with the bootstrap host, port and room fields added to its own.
 #[derive(Serialize)]
 pub struct RequestWithBootstrap<'a, T: Serialize> {
     #[serde(flatten)]
@@ -9,6 +10,7 @@ pub struct RequestWithBootstrap<'a, T: Serialize> {
     pub bootstrap_room: u64,
 }
 
+/// Generate a random bootstrap room ID.
 pub fn generate_room_id() -> u64 {
     // Generate a value in the range [0, 2^63 - 1] to match Python's random.randint(0, 2**63 - 1)
     rand::random::<u64>() & (i64::MAX as u64)
@@ -23,6 +25,7 @@ pub fn generate_room_id_for_rank(rank: usize, dp_size: usize) -> u64 {
     base - base % dp_size + rank as u64
 }
 
+/// PD-specific routing policies.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PDSelectionPolicy {
     Random,

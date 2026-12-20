@@ -143,6 +143,7 @@ pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
 pub(crate) const NO_COUNT_OF_GATEWAYS: &str =
     "no count of gateways yet for `share: auto` (the mesh, --router-selector or the controller)";
 
+/// Result of one readiness evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadinessSnapshot {
     pub workers_ready: bool,
@@ -258,6 +259,7 @@ impl ModelReadiness {
     }
 }
 
+/// Cached readiness evaluation for one pipeline role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ReadinessRoleSnapshot {
     #[serde(rename = "healthy")]
@@ -275,6 +277,7 @@ pub struct ReadinessRoleSnapshot {
     pub ready: bool,
 }
 
+/// Role snapshots included in PD/EPD readiness responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ReadinessRolesSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,6 +286,7 @@ pub struct ReadinessRolesSnapshot {
     pub decode: ReadinessRoleSnapshot,
 }
 
+/// The state the probes read: the cached readiness snapshot and whether the gateway is draining.
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
     inflight_tracker: Arc<InFlightRequestTracker>,
@@ -300,6 +304,7 @@ impl std::fmt::Debug for ProbeState {
 }
 
 impl ProbeState {
+    /// Create probe state with an all-not-ready snapshot.
     pub fn new(inflight_tracker: Arc<InFlightRequestTracker>) -> Arc<Self> {
         Self::following(inflight_tracker, None, None)
     }
@@ -339,10 +344,12 @@ impl ProbeState {
         })
     }
 
+    /// Current readiness snapshot (single atomic pointer load).
     pub fn readiness(&self) -> Arc<ReadinessSnapshot> {
         self.readiness.load_full()
     }
 
+    /// Re-derive the readiness snapshot from live state.
     pub fn recompute(
         &self,
         worker_registry: &WorkerRegistry,
@@ -536,7 +543,7 @@ impl ProbeState {
     }
 
     /// The follower lays a snapshot's workers into the registry one by one, so the cached state can
-    /// read ready over part of the first list; the follower's word comes first.
+    /// read ready over part of the first list; the follower's wait is checked before that state.
     pub fn readiness_response(&self) -> Response {
         if self.inflight_tracker.is_draining() {
             return mark_probe(
@@ -622,8 +629,8 @@ pub fn spawn_readiness_maintainer(
     tokenizer_registry: Arc<TokenizerRegistry>,
     router_config: RouterConfig,
 ) -> JoinHandle<()> {
-    // Subscribe before downgrading: the broadcast Receiver is independent of the registry Arc and
-    // reports `Closed` once every Sender is gone.
+    // Subscribe before the first recompute, so no event falls between them. The broadcast Receiver
+    // is independent of the registry Arc and reports `Closed` once every Sender is gone.
     let mut rx = worker_registry.subscribe_events();
     // Initial synchronous recompute while the strong Arcs are still in scope,
     // so workers registered before this call are reflected on return.
@@ -693,6 +700,8 @@ async fn probe_readiness(State(state): State<Arc<ProbeState>>) -> Response {
     state.readiness_response()
 }
 
+/// The router of the dedicated probe listener: only `/liveness`, `/readiness` and `/health`, with
+/// no middleware.
 pub fn probe_router(probe_state: Arc<ProbeState>) -> Router {
     Router::new()
         .route("/liveness", get(probe_liveness))
@@ -805,7 +814,6 @@ fn admitted(worker: &dyn Worker, lift_overload: bool) -> bool {
     worker.is_available() || (lift_overload && overload::vetoed_by_overload_alone(worker))
 }
 
-/// A worker may still report Ready after a failed load poll or lack media processing.
 fn epd_capacity(
     workers: &ModelWorkerSnapshot,
     config: &RouterConfig,

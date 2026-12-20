@@ -3,6 +3,7 @@ use smg_worker::identity::basic::RuntimeType;
 
 use super::request::counted_len;
 
+/// An embed request for an SGLang or vLLM engine.
 #[derive(Clone)]
 pub enum ProtoEmbedRequest {
     Sglang(Box<sglang::EmbedRequest>),
@@ -10,6 +11,7 @@ pub enum ProtoEmbedRequest {
 }
 
 impl ProtoEmbedRequest {
+    /// The runtime whose message type this request is.
     pub fn runtime_type(&self) -> RuntimeType {
         match self {
             Self::Sglang(_) => RuntimeType::Sglang,
@@ -17,6 +19,7 @@ impl ProtoEmbedRequest {
         }
     }
 
+    /// The request's serialized size in bytes, as prost computes it by reading every field.
     pub fn wire_len(&self) -> usize {
         use prost::Message;
         match self {
@@ -42,6 +45,7 @@ impl ProtoEmbedRequest {
         }
     }
 
+    /// The input's token ids (empty for a text input).
     pub fn token_ids(&self) -> &[u32] {
         match self {
             Self::Sglang(req) => req
@@ -70,6 +74,7 @@ impl ProtoEmbedRequest {
     }
 }
 
+/// An embed response from an SGLang or vLLM engine.
 #[derive(Clone)]
 pub enum ProtoEmbedComplete {
     Sglang(sglang::EmbedResponse),

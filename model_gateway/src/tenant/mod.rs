@@ -21,6 +21,7 @@ pub enum TenantIdentity {
 }
 
 impl TenantIdentity {
+    /// The tenant key for this identity: its id prefixed by its kind, or an explicit key as given.
     #[must_use]
     pub fn into_key(self) -> TenantKey {
         match self {

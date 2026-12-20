@@ -60,6 +60,8 @@ impl ToolLoopState {
         add_model_call_usage(&mut self.usage, usage);
     }
 
+    /// Keep a thought for the turn's first [`Self::record_call`] only if the model has a
+    /// `Format::thought_key_beside_calls` key.
     pub fn keep_turn_thought(
         &mut self,
         thought: Option<impl AsRef<str> + Into<String>>,
@@ -71,6 +73,8 @@ impl ToolLoopState {
             .map(Into::into);
     }
 
+    /// Records an executed call and its output item, after any kept thought; `tools` gives the
+    /// call's namespace.
     pub fn record_call(
         &mut self,
         tools: Option<&[responses::ResponseTool]>,

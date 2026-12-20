@@ -34,6 +34,7 @@ impl ProtoRequest {
         }
     }
 
+    /// The prompt's token ids from either variant (empty for a text input).
     pub fn token_ids(&self) -> &[u32] {
         match self {
             Self::Generate(req) => req.token_ids(),
@@ -53,6 +54,7 @@ pub enum ProtoGenerateRequest {
 
 pub(crate) use smg_grpc_client::media_identity::GRID_KEYS as VLLM_MROPE_GRID_KEYS;
 
+/// The constraint a JSON answer is held to: a structural tag or a JSON schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnswerConstraint {
     StructuralTag(String),
@@ -60,6 +62,8 @@ pub enum AnswerConstraint {
 }
 
 impl ProtoGenerateRequest {
+    /// Appends `ids` to the request's stop token ids; a request without sampling params is left as
+    /// it is, except on TensorRT-LLM.
     pub fn extend_stop_token_ids(&mut self, ids: &[u32]) {
         match self {
             Self::Sglang(req) => {
@@ -97,6 +101,7 @@ impl ProtoGenerateRequest {
         stops.map(std::mem::take).unwrap_or_default()
     }
 
+    /// Panics unless this is an SGLang request, which it returns.
     #[expect(
         clippy::panic,
         reason = "typed accessor: the caller guarantees the variant"
@@ -153,6 +158,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Whether the engine streams its output; when false, it answers once at the end.
     pub fn stream(&self) -> bool {
         match self {
             Self::Vllm(req) => req.stream,
@@ -163,6 +169,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// The request's serialized size in bytes, as prost computes it by reading every field.
     pub fn wire_len(&self) -> usize {
         use prost::Message;
         match self {
@@ -211,6 +218,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Like [`Self::clone_without_mm_pixels`], also omitting vLLM `media_refs`.
     pub fn clone_without_mm_pixels_or_media_refs(&mut self) -> Self {
         let refs = match self {
             Self::Vllm(req) => req.media_refs.take(),
@@ -223,6 +231,7 @@ impl ProtoGenerateRequest {
         clone
     }
 
+    /// Like [`Self::clone_without_mm_pixels`], but skip copying a prepared SGLang prompt.
     pub fn clone_without_mm_pixels_or_prepared_prompt(&mut self) -> Self {
         let prompt = match self {
             Self::Sglang(req) if !req.prepared_control.is_empty() => {
@@ -301,6 +310,8 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// A copy for a decode worker without a vision encoder: a vLLM request's multimodal batches cut
+    /// to their hashes, with no `media_refs`; others as [`Self::clone_without_mm_pixels`].
     pub fn clone_without_mm(&mut self) -> Self {
         match self {
             Self::Vllm(req) => {
@@ -335,6 +346,8 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Drops SGLang and vLLM multimodal inputs whole but only TokenSpeed's encoder inputs, keeping
+    /// the placeholders that place the encode workers' embeddings.
     pub fn clear_mm_pixel_values(&mut self) {
         match self {
             Self::Sglang(req) => {
@@ -377,6 +390,8 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Tells a vLLM decode request the host and port to fetch prefill's KV from; other backends
+    /// ignore it with a warning.
     pub fn set_kv_transfer_params(&mut self, remote_host: String, remote_port: u32) {
         match self {
             Self::Vllm(req) => {
@@ -391,6 +406,8 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Writes `partition` into the request: SGLang takes its salt and extra key, vLLM only the
+    /// salt, other backends nothing.
     pub fn set_cache_partition(&mut self, partition: CachePartition<'_>) {
         match self {
             Self::Vllm(req) => req.cache_salt = partition.cache_salt.map(str::to_owned),
@@ -404,6 +421,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Pin the request to a data-parallel rank (engines without the field ignore it).
     pub fn set_data_parallel_rank(&mut self, rank: i32) {
         match self {
             Self::Vllm(req) => req.data_parallel_rank = Some(rank),
@@ -439,10 +457,13 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Prompt length in tokens, zero for engine-tokenized text (see [`Self::token_ids`]).
     pub fn prompt_len(&self) -> usize {
         self.token_ids().len()
     }
 
+    /// Sends `refs` for the worker to fetch and process; fails on a backend other than vLLM or
+    /// SGLang, and on SGLang for per-item hints or a modality other than image or video.
     pub fn set_media_refs(&mut self, refs: vllm::MediaRefs) -> Result<(), String> {
         match self {
             Self::Vllm(req) => {
@@ -480,6 +501,7 @@ impl ProtoGenerateRequest {
         matches!(self, Self::Vllm(req) if req.media_refs.is_some())
     }
 
+    /// Apply [`Self::clone_without_mm`] in place for vLLM only.
     pub fn strip_mm_to_hashes(&mut self) {
         if let Self::Vllm(req) = self {
             req.media_refs = None;
@@ -511,6 +533,7 @@ impl ProtoGenerateRequest {
         true
     }
 
+    /// The number of parallel samples: one when it is zero, missing or not on the backend's wire.
     pub fn sampling_n(&self) -> u32 {
         let n = match self {
             Self::Vllm(req) => req.sampling_params.as_ref().map(|p| p.n),
@@ -521,6 +544,7 @@ impl ProtoGenerateRequest {
         n.filter(|&n| n > 0).unwrap_or(1)
     }
 
+    /// Set the number of parallel samples (engines without the field ignore it).
     pub fn set_sampling_n(&mut self, n: u32) {
         match self {
             Self::Vllm(req) => {
@@ -542,6 +566,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Returns `None` unless the constraint is a structural tag (see [`AnswerConstraint`]).
     pub fn structural_tag(&self) -> Option<&str> {
         match self {
             Self::Sglang(req) => match req.sampling_params.as_ref()?.constraint.as_ref()? {
@@ -566,6 +591,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Returns `None` unless the constraint is a JSON schema (see [`AnswerConstraint`]).
     pub fn json_schema(&self) -> Option<&str> {
         match self {
             Self::Sglang(req) => match req.sampling_params.as_ref()?.constraint.as_ref()? {
@@ -620,6 +646,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Replace an existing structural tag only.
     pub fn set_structural_tag(&mut self, tag: String) {
         match self {
             Self::Sglang(req) => {
@@ -662,6 +689,8 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Set a tag only if the constraint is absent (e.g. after [`Self::clear_structural_tag`] on
+    /// retry) or already a tag.
     pub fn restore_structural_tag(&mut self, tag: String) {
         match self {
             Self::Sglang(req) => {
@@ -706,6 +735,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Leave the request unconstrained if it had a structural tag.
     pub fn clear_structural_tag(&mut self) {
         match self {
             Self::Sglang(req) => {
@@ -747,6 +777,7 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Sets `constraint` when the request has none or already has a structural tag or JSON schema.
     pub fn restore_answer_constraint(&mut self, constraint: AnswerConstraint) {
         match self {
             Self::Sglang(req) => {
@@ -841,6 +872,8 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Sends the KV connector's JSON verbatim to a vLLM engine; other backends ignore it with a
+    /// warning.
     pub fn set_kv_transfer_params_json(&mut self, json: String) {
         match self {
             Self::Vllm(req) => req.kv_transfer_params_json = Some(json),
@@ -850,6 +883,8 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Whether a vLLM request carries KV-transfer params, as JSON or as a host and port; always
+    /// `false` for other backends.
     pub fn has_kv_transfer_params(&self) -> bool {
         match self {
             Self::Vllm(req) => {
@@ -931,6 +966,8 @@ impl ProtoGenerateRequest {
         Ok(())
     }
 
+    /// Sets a TokenSpeed request's KV bootstrap host, port and room, which its prefill and decode
+    /// requests must share; other backends ignore it with a warning.
     pub fn set_kv_bootstrap_info(
         &mut self,
         bootstrap_host: String,
@@ -982,8 +1019,9 @@ impl ProtoGenerateRequest {
     }
 }
 
-/// Otherwise `prompt` must find the same message with its IDs removed; adding the packed field back
-/// can widen the prompt's varint length prefix.
+/// Equals prost's `encoded_len`. Without a tokenized prompt it is prost's own; otherwise `prompt`
+/// must find the same message with its IDs removed, and adding the packed field back can widen the
+/// prompt's varint length prefix.
 pub(super) fn counted_len<R: prost::Message, P: prost::Message>(
     request: &mut R,
     prompt: impl Fn(&mut R) -> Option<&mut P>,

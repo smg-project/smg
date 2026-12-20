@@ -69,6 +69,7 @@ fn final_queue_refusal(mut response: Response) -> Response {
     response
 }
 
+/// A router's handler for each endpoint; an endpoint a router does not implement answers 501.
 #[async_trait]
 pub trait RouterTrait: Send + Sync + Debug {
     fn as_any(&self) -> &dyn std::any::Any;
@@ -109,6 +110,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route an OpenAI-compatible chat completions request (`/v1/chat/completions`).
     async fn route_chat(
         &self,
         _headers: Option<&HeaderMap>,
@@ -161,6 +163,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route embedding requests (OpenAI-compatible /v1/embeddings)
     async fn route_embeddings(
         &self,
         _headers: Option<&HeaderMap>,
@@ -171,6 +174,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         error::not_implemented("embeddings_not_implemented", "Embeddings not implemented")
     }
 
+    /// Route classification requests (OpenAI-compatible /v1/classify)
     async fn route_classify(
         &self,
         _headers: Option<&HeaderMap>,
@@ -207,6 +211,8 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route an OpenAI-compatible `/v1/audio/transcriptions` request, its multipart form split into
+    /// text fields (`body`) and the file (`audio`).
     async fn route_audio_transcriptions(
         &self,
         _headers: Option<&HeaderMap>,
@@ -221,6 +227,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route a rerank request (`POST /v1/rerank`), which only regular HTTP workers serve.
     async fn route_rerank(
         &self,
         _headers: Option<&HeaderMap>,
@@ -235,6 +242,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route an Anthropic Messages API request (`/v1/messages`).
     async fn route_messages(
         &self,
         _headers: Option<&HeaderMap>,
@@ -248,6 +256,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route Anthropic Messages token counting (/v1/messages/count_tokens)
     async fn route_messages_count_tokens(
         &self,
         _headers: Option<&HeaderMap>,
@@ -261,6 +270,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route Gemini Interactions API requests (/v1/interactions)
     async fn route_interactions(
         &self,
         _headers: Option<&HeaderMap>,
@@ -288,6 +298,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route a realtime client secret create request (/v1/realtime/client_secrets)
     async fn route_realtime_client_secret(
         &self,
         _headers: Option<&HeaderMap>,
@@ -300,6 +311,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route a realtime transcription session create request (/v1/realtime/transcription_sessions)
     async fn route_realtime_transcription_session(
         &self,
         _headers: Option<&HeaderMap>,
@@ -312,6 +324,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route a realtime WebSocket upgrade request.
     async fn route_realtime_ws(&self, _req: Request<Body>, _model_id: &str) -> Response {
         error::not_implemented(
             "realtime_websocket_not_implemented",
@@ -319,6 +332,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
+    /// Route a realtime WebRTC call: the SDP offer a client posts to `/v1/realtime/calls`.
     async fn route_realtime_webrtc(&self, _req: Request<Body>, _model_id: &str) -> Response {
         error::not_implemented(
             "realtime_webrtc_not_implemented",

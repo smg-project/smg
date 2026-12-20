@@ -21,6 +21,7 @@ pub(crate) struct ChatGeneratePreparationStage {
 }
 
 impl ChatGeneratePreparationStage {
+    /// `wire_pools`: the pools the pipeline's mode selects from, for the multimodal wire dtype.
     pub fn new(wire_pools: &'static [RoutingPool]) -> Self {
         Self {
             chat_stage: ChatPreparationStage::new(wire_pools),

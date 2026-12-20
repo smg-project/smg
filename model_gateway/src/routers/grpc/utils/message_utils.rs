@@ -127,6 +127,8 @@ pub(crate) fn process_messages_with_kept_calls(
     )
 }
 
+/// `process_messages` for a Messages request without media, with the prompt's encoding; for
+/// callers outside the pipeline.
 pub fn process_messages_with_encoding(
     request: &CreateMessageRequest,
     tokenizer: &dyn Tokenizer,
@@ -215,7 +217,7 @@ fn process_messages_prompt(
     }
     let template_kwargs = (!kwargs.is_empty()).then_some(kwargs);
     // A renderer without native continuation gets a text-only trailing prefill popped and appended
-    // after the generation prompt; one with thinking stays a closed turn.
+    // after the generation prompt; any other prefill stays a closed turn.
     let continues_final_assistant = messages::continues_final_assistant(request.messages);
     let native_continuation = continues_final_assistant
         && tokenizer
@@ -476,8 +478,9 @@ fn convert_system_message(index: usize, content: &InputContent) -> Result<Value,
     Ok(json!({"role": "system", "content": text}))
 }
 
-/// Such a renderer would write a later system message as bare text with no role marker, glued to
-/// the text before it; the leading run is the system prompt and stays.
+/// A renderer that writes only a leading system run would write a later system message as bare
+/// text with no role marker, glued to the text before it; the leading run is the system prompt and
+/// stays.
 fn system_messages_after_the_first_as_user_turns(messages: &mut [Value]) {
     let mut leading_run = true;
     for message in messages.iter_mut() {
@@ -504,8 +507,8 @@ fn convert_user_message(
         InputContent::Blocks(blocks) => {
             let mut user_parts = Vec::new();
             let mut tool_msgs = Vec::new();
-            // These runs render once every block is read, so a refused block is named ahead of a
-            // missing image placeholder.
+            // Runs closed by a block behind a tool result render once every block is read, so a
+            // refused block is named ahead of a missing image placeholder.
             let mut closed = Vec::new();
             for (position, block) in blocks.iter().enumerate() {
                 if !tool_msgs.is_empty()

@@ -22,8 +22,8 @@ pub(crate) struct RenderedPrompt {
     pub(crate) multimodal_refs: Option<MediaPlan>,
 }
 
-/// The text is lent to the encode and is the caller's again once this returns, unless the encode's
-/// pool failed.
+/// The encode may borrow `text`; it is the caller's again once this returns, empty only where the
+/// encode's pool failed.
 pub(crate) async fn prepare_rendered_prompt(
     ctx: &mut RequestContext,
     tokenizer: &Arc<dyn Tokenizer>,
@@ -115,8 +115,8 @@ pub(crate) async fn prepare_rendered_prompt(
             multimodal_refs = Some(media_plan);
         } else {
             // Preparation counted a worker that processes references as taking every modality; here
-            // none travels, so the matrix refuses before any byte is fetched. Under `router`
-            // preparation asked it.
+            // none travels, so the matrix alone answers before any byte is fetched. Under `router`
+            // preparation already asked it.
             if mm_components.processing != MmProcessingMode::Router {
                 multimodal::ensure_model_accepts_media(
                     &ctx.components.worker_registry,

@@ -70,8 +70,9 @@ impl MmProcessing {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MmRefsError {
-    /// A part's per-item hints (long-side cap, sampling rate) cannot ride to a worker (not every
-    /// media-processing worker of
+    /// Neither side can apply a part's per-item hints (long-side cap, sampling rate): not every
+    /// worker of the model does, or none that does may take the plan's media; and the router has no
+    /// spec for the model, or only the worker processes the modality (audio).
     HintUnsupported,
     /// The plan forwards per-item hints and no candidate selection had applies them, or the one
     /// picked does not: that worker would serve the media unsized.
@@ -92,7 +93,7 @@ pub(crate) enum MmRefsError {
     /// A part kind with no reference form (inline bytes or embeddings).
     UnsupportedPart(&'static str),
     /// A reference the request got wrong, refused before any worker is selected, in the media
-    /// connector's words (`cause`); the cases are listed on `check_forwarded_references`.
+    /// connector's words (`cause`), by `check_forwarded_references`.
     InvalidReference { index: usize, cause: String },
     RefTooLarge {
         index: usize,

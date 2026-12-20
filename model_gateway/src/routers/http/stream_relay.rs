@@ -85,8 +85,9 @@ pub(crate) struct Relay {
     pub(crate) usage: Option<StreamUsageObserver>,
 }
 
-/// Callers must record and report failed heads; the relay accounts only for bodies after a
-/// successful head, deferring success to the end while the breaker is closed.
+/// Callers must record and report failed heads. A successful head is recorded at the body's end
+/// while the breaker is closed, else before the task spawns, so a later success cannot erase a cut
+/// the task reads at once.
 pub(crate) fn relay_streaming_body<S>(stream: S, relay: Relay) -> Response
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -259,6 +260,8 @@ where
                             break;
                         }
                     }
+                    // Also with no chunk in flight, so the upstream drops and the engine can abort
+                    // a long prefill or a stall.
                     () = &mut client_gone => break,
                 }
             }

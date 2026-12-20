@@ -52,12 +52,16 @@ use crate::routers::{
 const MODEL: &str = "bench-model";
 const COMPLETION_PROMPT: &str = "Say hello";
 
+/// The engine's side of one request, pre-encoded as one gRPC data frame per message: a one-token
+/// chunk per character, then the `stop` completion.
 pub struct EngineScript {
     frames: Vec<Bytes>,
     tokens: usize,
 }
 
 impl EngineScript {
+    /// One chunk per character of `text` (a token under the character tokenizer), then the
+    /// completion of choice 0.
     pub fn single_tokens(text: &str) -> Self {
         let tokens = text.chars().count();
         let mut frames: Vec<Bytes> = text
@@ -68,6 +72,8 @@ impl EngineScript {
         Self { frames, tokens }
     }
 
+    /// [`Self::single_tokens`] with each chunk carrying its token's logprobs: the sampled logprob
+    /// and `candidates` ranked alternatives.
     pub fn single_tokens_with_logprobs(text: &str, candidates: u32) -> Self {
         let tokens = text.chars().count();
         let mut frames: Vec<Bytes> = text
@@ -78,6 +84,7 @@ impl EngineScript {
         Self { frames, tokens }
     }
 
+    /// The number of tokens in the script, one per chunk.
     pub fn tokens(&self) -> usize {
         self.tokens
     }
@@ -147,6 +154,8 @@ fn trailers_frame() -> Frame<Bytes> {
     Frame::trailers(trailers)
 }
 
+/// A chat request whose `tool_choice` forces a call, with its model's table and the response spec
+/// carrying the reader the gateway assigns.
 pub struct ForcedChat {
     request: ChatCompletionRequest,
     table: Table,
@@ -156,10 +165,13 @@ pub struct ForcedChat {
 }
 
 impl ForcedChat {
+    /// The forced-call request on a model whose table reads a thought (Qwen3), reasoning separated.
     pub fn on_a_thought_table(named: bool) -> Self {
         Self::new(Table::Qwen3, "<|im_start|>assistant\n", named, true)
     }
 
+    /// The forced-call request on a model whose table reads no thought (Llama 4); no reasoning is
+    /// separated.
     pub fn on_a_plain_table(named: bool) -> Self {
         Self::new(
             Table::Llama4,
@@ -203,6 +215,7 @@ impl ForcedChat {
         forced
     }
 
+    /// Whether the gateway assigns this model's table as the response's reader.
     pub fn assign(&self) -> bool {
         self.assignment().table() == self.table.name()
     }
@@ -219,6 +232,7 @@ impl ForcedChat {
     }
 }
 
+/// A tokenizer, response processor and loopback engine for streaming benchmarks.
 pub struct StreamBench {
     processor: StreamingProcessor,
     tokenizer: Arc<dyn Tokenizer>,
@@ -309,22 +323,29 @@ impl StreamBench {
         }
     }
 
+    /// A chat stream under Symphony's Qwen3 table: the bytes written.
     pub async fn chat_symphony(&self, script: &EngineScript) -> usize {
         self.chat_under(&self.chat_symphony, script).await
     }
 
+    /// A chat stream of a request that forces a call, under the reader the gateway assigns: the
+    /// bytes written.
     pub async fn chat_forced(&self, forced: &ForcedChat, script: &EngineScript) -> usize {
         self.chat_under(&forced.spec, script).await
     }
 
+    /// A plain chat stream asking for logprobs with five candidates each (script from
+    /// [`EngineScript::single_tokens_with_logprobs`]): the bytes written.
     pub async fn chat_logprobs(&self, script: &EngineScript) -> usize {
         self.chat_under(&self.chat_logprobs, script).await
     }
 
+    /// [`Self::chat_logprobs`] under Symphony's Qwen3 table: the bytes written.
     pub async fn chat_symphony_logprobs(&self, script: &EngineScript) -> usize {
         self.chat_under(&self.chat_symphony_logprobs, script).await
     }
 
+    /// The tokenizer the streams decode with (a character is a token).
     pub fn tokenizer(&self) -> &Arc<dyn Tokenizer> {
         &self.tokenizer
     }
@@ -353,6 +374,7 @@ impl StreamBench {
         bytes
     }
 
+    /// A completion stream: the bytes written.
     pub async fn completion(&self, script: &EngineScript) -> usize {
         let stream = self.engine_stream(script);
         let (tx, rx) = sse_channel();
@@ -379,6 +401,7 @@ impl StreamBench {
         bytes
     }
 
+    /// A generate stream: the bytes written.
     pub async fn generate(&self, script: &EngineScript) -> usize {
         let stream = self.engine_stream(script);
         let context = GenerateStreamContext {
@@ -409,10 +432,12 @@ impl StreamBench {
         bytes
     }
 
+    /// A plain Messages stream with thinking requested: the bytes written.
     pub async fn messages(&self, script: &EngineScript) -> usize {
         self.messages_under(&self.messages, script).await
     }
 
+    /// [`Self::messages`] under Symphony's Qwen3 table: the bytes written.
     pub async fn messages_symphony(&self, script: &EngineScript) -> usize {
         self.messages_under(&self.messages_symphony, script).await
     }

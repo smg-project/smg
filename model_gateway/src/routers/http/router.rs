@@ -198,13 +198,15 @@ struct TranscriptionAttempt<'a> {
     scope: Option<&'a InferencePoolScope>,
 }
 
+/// The regular HTTP router: it sends each request to a worker that a registered policy picks.
 pub struct Router {
     worker_registry: Arc<WorkerRegistry>,
     policy_registry: Arc<PolicyRegistry>,
     retry_config: RetryConfig,
     max_payload_size: usize,
     stream_stall_timeout: Option<Duration>,
-    /// `0` disables both kinds of buffering.
+    /// Bounds buffering a request to keep it retryable and the transcription audio held for a
+    /// resend; `0` disables both.
     max_buffered_request_bytes: u64,
     realtime_registry: Arc<RealtimeRegistry>,
     webrtc_bind_addr: Option<std::net::IpAddr>,
@@ -262,6 +264,7 @@ impl std::fmt::Debug for Router {
 }
 
 impl Router {
+    /// Builds the router from the app context's registries and router config; it never errs.
     #[expect(
         clippy::unused_async,
         reason = "async for API consistency with other router constructors"
@@ -1313,10 +1316,9 @@ impl Router {
         endpoint: &str,
         method: Method,
     ) -> Response {
-        // A background response lives on the HTTP worker that answered it, or the decode worker of
-        // a PD pair; the provider and PD routers have no cancel, so this one asks theirs. TODO:
-        // currently the sglang worker is using in-memory state management, so this implementation
-        // has to fan out to all workers.
+        // A background response lives in the memory of the HTTP worker that answered it, or of a PD
+        // pair's decode worker, so all of them are asked. The provider and PD routers have no
+        // cancel: this one asks their workers.
         let workers: Vec<_> = {
             let fleet = self.worker_registry.global_generation();
             [RoutingPool::HttpRegular, RoutingPool::HttpDecode]
@@ -2586,6 +2588,7 @@ const STREAMED_SITE: &str = "Router::route_streaming_request";
 
 enum SelectionRefusal {
     Ready(Response),
+    /// Building the 503 counts a shed, so it waits until the body's model is known.
     AllOverloaded,
     OfModel(Response),
 }
@@ -2853,7 +2856,8 @@ async fn buffer_transcription_response(
     response
 }
 
-/// The backend never processed such a request, so one resend is safe for any route.
+/// The usual cause is a pooled connection the backend closed while idle, which never processed the
+/// request, so one resend is safe for any route.
 fn is_pre_response_transport_error(e: &reqwest::Error) -> bool {
     e.status().is_none()
         && !e.is_timeout()
@@ -3242,6 +3246,8 @@ impl Router {
     }
 }
 
+/// State of [`StreamBodyLayer`]: the app-level router handle (the manager in production, a concrete
+/// router in tests) and the app context carrying the WASM manager.
 #[derive(Clone)]
 pub struct StreamBodyState {
     router: Arc<dyn RouterTrait>,
@@ -3253,6 +3259,8 @@ impl StreamBodyState {
         Self { router, context }
     }
 
+    /// A route layer that streams a request's body to a router able to forward it, and hands every
+    /// other request to the route unchanged.
     pub fn layer(self) -> StreamBodyLayer {
         StreamBodyLayer { state: self }
     }
@@ -3314,6 +3322,8 @@ impl<S> Layer<S> for StreamBodyLayer {
     }
 }
 
+/// Must sit inside the admission layer: a streamed request it answers never reaches the route, yet
+/// holds a permit and races the preemption token.
 #[derive(Clone)]
 pub struct StreamBodyService<S> {
     inner: S,

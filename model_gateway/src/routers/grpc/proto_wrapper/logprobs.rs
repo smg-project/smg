@@ -31,6 +31,8 @@ impl ProtoStream {
     }
 }
 
+/// [`Self::positions`] visits each scored position of a chunk or completion once, in order, pairing
+/// the sampled token and its logprob with that position's ranked candidates.
 #[derive(Clone, Copy, Debug)]
 pub enum ProtoOutputLogProbs<'a> {
     Sglang(&'a sglang::OutputLogProbs),
@@ -63,6 +65,7 @@ impl<'a> TopLogProbsRef<'a> {
         token_ids: &[],
     };
 
+    /// The candidates in the engine's order, `(token id, logprob)`.
     pub fn iter(&self) -> TopLogProbsIter<'a> {
         match *self {
             Self::Columns { values, token_ids } => TopLogProbsIter::Columns {
@@ -131,10 +134,13 @@ macro_rules! columns {
 }
 
 impl<'a> ProtoOutputLogProbs<'a> {
+    /// Wraps TensorRT-LLM's logprob records; `None` when the list is empty.
     pub fn trtllm(records: &'a [trtllm::TokenLogprob]) -> Option<Self> {
         (!records.is_empty()).then_some(Self::Trtllm(records))
     }
 
+    /// The number of scored positions: TensorRT-LLM's records, or the shorter of the sampled-token
+    /// and logprob columns.
     pub fn len(&self) -> usize {
         match *self {
             Self::Sglang(lp) => lp.token_logprobs.len().min(lp.token_ids.len()),
@@ -170,6 +176,7 @@ impl<'a> ProtoOutputLogProbs<'a> {
     }
 }
 
+/// A complete answer's prompt logprobs, borrowed from it or moved out to outlive it.
 #[derive(Clone, Debug)]
 pub enum ProtoInputLogProbs<'a> {
     Sglang(Cow<'a, sglang::InputLogProbs>),
@@ -179,6 +186,7 @@ pub enum ProtoInputLogProbs<'a> {
 }
 
 impl<'a> ProtoInputLogProbs<'a> {
+    /// An empty prompt logprob list yields `None`.
     pub fn trtllm(records: Cow<'a, [trtllm::TokenLogprob]>) -> Option<Self> {
         (!records.is_empty()).then_some(Self::Trtllm(records))
     }

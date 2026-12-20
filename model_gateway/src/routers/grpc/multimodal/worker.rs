@@ -56,8 +56,10 @@ use crate::routers::grpc::proto_wrapper::vllm_mm_identity;
 
 const CONFIG_KEY: &str = "worker";
 
+/// The URL schemes the pipeline fetches: what the Router forwards by reference.
 pub const SCHEMES: &str = "http,https,data";
 
+/// How pixels are written for the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     Normalized,
@@ -66,6 +68,7 @@ pub enum PixelFormat {
     RawU8,
 }
 
+/// What a worker's pipeline is built from.
 #[derive(Debug, Clone)]
 pub struct WorkerMediaSettings {
     pub model_dir: String,
@@ -91,8 +94,8 @@ pub struct WorkerMediaSettings {
     /// An item above the engine's encoder budget is refused here, since the engine would never
     /// schedule it; `None` when the launcher could not tell.
     pub encoder_budget: Option<usize>,
-    /// `Require` refuses to construct the pipeline; `None` leaves it to `SMG_MM_TURBOJPEG`, read
-    /// strictly, so an unreadable value refuses the pipeline.
+    /// When libjpeg-turbo cannot be loaded, `Require` refuses to construct the pipeline. `None`
+    /// leaves it to `SMG_MM_TURBOJPEG`, read strictly, so an unreadable value refuses too.
     pub turbojpeg: Option<TurboJpegPolicy>,
 }
 
@@ -114,8 +117,9 @@ fn default_loader_reads(entry: &str) -> bool {
     }
 }
 
-/// A spec that samples the way the engine's loader does would sample a clip differently from the
-/// engine's own server, so it is refused; a per-class loader never reads the environment variable.
+/// A rule that changes the loader a spec samples like would make the pipeline sample a clip unlike
+/// the engine's own server, so it is refused. A per-class loader never reads the environment
+/// variable (`VLLM_VIDEO_LOADER_BACKEND`), so only flag rules reach its specs.
 fn loader_rule_conflict(
     rule: Option<&str>,
     spec_name: &str,
@@ -273,6 +277,8 @@ fn check_item_counts(
     Ok(())
 }
 
+/// One `media_refs` item, with the per-item hints the request carried, which the pipeline applies
+/// and bounds as it does on the Router.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerMediaItem {
     pub modality: Modality,
@@ -282,6 +288,7 @@ pub struct WorkerMediaItem {
 }
 
 impl WorkerMediaItem {
+    /// Construct a plain item without per-item image detail overrides or hints.
     pub fn new(modality: Modality, url: String) -> Self {
         Self {
             modality,
@@ -292,6 +299,7 @@ impl WorkerMediaItem {
     }
 }
 
+/// Expanded prompt, primary SGLang inputs and additional modality batches.
 pub type SglangMediaOutput = (
     Vec<u32>,
     sglang::MultimodalInputs,
@@ -432,6 +440,7 @@ impl EncoderPixels {
     }
 }
 
+/// Why a request was refused or failed, by whose fault.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerMediaError {
     #[error("{0}")]
@@ -490,6 +499,7 @@ fn unsupported_model_message(
     )
 }
 
+/// The pipeline for one served model.
 pub struct WorkerMediaPipeline {
     components: MultimodalComponents,
     model_id: String,
@@ -505,6 +515,8 @@ pub struct WorkerMediaPipeline {
 }
 
 impl WorkerMediaPipeline {
+    /// Builds the pipeline for a vLLM engine; fails for an unsupported model, or for `RawU8` on a
+    /// processor that produces normalized floats.
     pub async fn new(
         settings: WorkerMediaSettings,
         tokenizer: Arc<dyn TokenizerTrait>,
@@ -512,6 +524,7 @@ impl WorkerMediaPipeline {
         Self::new_for_runtime(settings, tokenizer, RuntimeType::Vllm).await
     }
 
+    /// Builds the pipeline for an SGLang engine; fails as [`Self::new`] does.
     pub async fn new_sglang(
         settings: WorkerMediaSettings,
         tokenizer: Arc<dyn TokenizerTrait>,
@@ -630,8 +643,8 @@ impl WorkerMediaPipeline {
         } else {
             None
         };
-        // Built here so a preprocessor config they cannot serve stops the engine's start rather
-        // than failing its requests.
+        // The processors are built here so a preprocessor config they cannot serve stops the
+        // engine's start rather than failing its requests.
         if item_limits
             .get(&Modality::Image)
             .is_some_and(|limit| limit.limit > 0)
@@ -760,10 +773,13 @@ impl WorkerMediaPipeline {
         })
     }
 
+    /// A hash of the settings that shape the media output, for the models whose SGLang decode can
+    /// run without pixels; `None` for every other model.
     pub fn sglang_identity_key(&self) -> Option<&str> {
         self.sglang_identity_key.as_deref()
     }
 
+    /// The model spec the pipeline resolved (`qwen3_vl`, `llama4`, ...).
     pub fn spec_name(&self) -> &'static str {
         self.spec_name
     }
@@ -772,6 +788,8 @@ impl WorkerMediaPipeline {
         self.pixel_format
     }
 
+    /// The per-request item limits in force and what set each, for the startup log: `image=8 (the
+    /// engine's --limit-mm-per-prompt), ...`.
     pub fn item_limits_summary(&self) -> String {
         let mut limits: Vec<String> = self
             .item_limits
@@ -788,14 +806,18 @@ impl WorkerMediaPipeline {
         limits.join(", ")
     }
 
+    /// The engine's video frame budget the pipeline samples under, if known.
     pub fn video_frame_budget(&self) -> Option<usize> {
         self.components.video_frame_budget
     }
 
+    /// The engine's encoder budget the pipeline holds each item to, if known.
     pub fn encoder_budget(&self) -> Option<usize> {
         self.encoder_budget
     }
 
+    /// Process one request's references against its prompt, which carries one un-expanded anchor
+    /// token per item as the Router sent it.
     pub async fn process(
         &self,
         prompt_token_ids: Vec<u32>,
@@ -828,6 +850,8 @@ impl WorkerMediaPipeline {
         })
     }
 
+    /// Run the shared fetch, sampling and token expansion pipeline, then encode SGLang's processor
+    /// output rather than vLLM's feature contract.
     pub async fn process_sglang(
         &self,
         prompt_token_ids: Vec<u32>,
@@ -837,6 +861,7 @@ impl WorkerMediaPipeline {
             .await
     }
 
+    /// Upper bound of the pixel cache and idle processor buffers on the host.
     pub fn host_cache_capacity_bytes(&self) -> usize {
         self.components
             .pixel_cache

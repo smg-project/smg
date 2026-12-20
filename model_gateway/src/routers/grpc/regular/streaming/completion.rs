@@ -266,6 +266,8 @@ impl<'a> CompletionStream<'a> {
         Ok(())
     }
 
+    /// Call before every flush even when the answer is unused: this unit's first frame of any kind
+    /// claims the body's first.
     fn frame_leaves(&mut self) -> bool {
         !self.first_token_out && !self.sse_buffer.is_empty() && self.first_frame.leaves()
     }

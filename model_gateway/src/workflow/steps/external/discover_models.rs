@@ -36,6 +36,7 @@ static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
 static DATE_SUFFIX_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"-\d{4}-\d{2}(-\d{2})?$").expect("Invalid date regex"));
 
+/// OpenAI /v1/models response format.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelsResponse {
     pub data: Vec<ModelInfo>,
@@ -43,6 +44,7 @@ pub struct ModelsResponse {
     pub object: String,
 }
 
+/// Individual model information from /v1/models.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
@@ -54,6 +56,8 @@ pub struct ModelInfo {
     pub owned_by: Option<String>,
 }
 
+/// Groups model ids that differ only by a date suffix into one card each: the shortest id is the
+/// primary id, the others its aliases.
 pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for model in &models {
@@ -86,6 +90,7 @@ pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
         .collect()
 }
 
+/// Infers a model's type from substrings of its id; the first rule that matches wins, else LLM.
 pub fn infer_model_type_from_id(id: &str) -> ModelType {
     let id_lower = id.to_lowercase();
 
@@ -252,6 +257,8 @@ async fn fetch_models(
     Ok(model_cards)
 }
 
+/// Fetches an external worker's models from its `/v1/models` endpoint; without an API key it
+/// fetches none, which leaves a wildcard worker.
 pub struct DiscoverModelsStep;
 
 #[async_trait]

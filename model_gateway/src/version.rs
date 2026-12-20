@@ -17,10 +17,13 @@ pub const CARGO_VERSION: &str = build_env!(CARGO_VERSION);
 pub const TARGET_TRIPLE: &str = build_env!(TARGET_TRIPLE);
 pub const BUILD_MODE: &str = build_env!(BUILD_MODE);
 
+/// Returns the project name and version, the line `--version` prints.
 pub fn get_version_string() -> String {
     format!("{PROJECT_NAME} {VERSION}")
 }
 
+/// Returns the version line followed by build, git and compiler details, as `--version-verbose`
+/// prints them.
 pub fn get_verbose_version_string() -> String {
     format!(
         "{}\n\n\
@@ -47,6 +50,7 @@ Compiler:\n\
     )
 }
 
+/// Prints the startup banner to stdout: braille art beside the name, version, address and mode.
 #[expect(
     clippy::print_stdout,
     reason = "startup banner is printed before tracing is initialized; stdout is intentional"

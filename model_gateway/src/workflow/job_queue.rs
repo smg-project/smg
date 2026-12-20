@@ -41,8 +41,10 @@ use crate::{
     },
 };
 
+/// The worker crate's job queue, with the gateway's application context as its host.
 pub type JobQueue = queue::JobQueue<AppContext>;
 
+/// A job the gateway's queue runs: a change to workers, MCP servers, WASM modules or tokenizers.
 #[derive(Debug, Clone)]
 pub enum Job {
     AddWorker {
@@ -94,6 +96,7 @@ impl Job {
     pub(crate) const ADD_TOKENIZER_TYPE: &str = "AddTokenizer";
     pub(crate) const REMOVE_TOKENIZER_TYPE: &str = "RemoveTokenizer";
 
+    /// Returns the name of the job's kind, which the queue records in job status and logs.
     pub fn job_type(&self) -> &'static str {
         match self {
             Job::AddWorker { .. } => Self::REGISTRATION_TYPE,
@@ -110,6 +113,8 @@ impl Job {
         }
     }
 
+    /// Returns `worker_url` as a log line writes it: a worker address with any userinfo masked, and
+    /// the names that are not addresses (MCP server, WASM module, tokenizer, `startup`) unchanged.
     pub fn shown_worker(job_type: &str, worker_url: &str) -> String {
         match job_type {
             "InitializeWorkersFromConfig"
@@ -127,6 +132,8 @@ impl Job {
         Endpoint::redacted_str(worker_url)
     }
 
+    /// Returns the key the queue tracks and logs the job under: the worker URL, MCP server name,
+    /// WASM module id, tokenizer id, or `startup`.
     pub fn worker_url(&self) -> &str {
         match self {
             Job::AddWorker { config, .. } => &config.url,
@@ -249,6 +256,8 @@ enum CleanupRemoval {
     Behind,
 }
 
+/// Returns how many registrations the `DELETE` ended; a mark left for a job that has not saved its
+/// state yet counts as one.
 pub(crate) async fn cancel_registration(
     queue: &JobQueue,
     worker_url: &str,
@@ -352,7 +361,8 @@ async fn cancel_registration_states(
 }
 
 /// A `POST`'s job reads the id from the URL's mapping itself, since the reservation has no worker
-/// behind it yet; other kinds own none.
+/// behind it yet; other kinds own none, so a job of another kind at the URL cannot take the mark
+/// a `DELETE` left for the `POST`'s job.
 fn own_mark_id(job: &Job, registry: &WorkerRegistry) -> Option<WorkerId> {
     match job {
         Job::AddWorker {
@@ -599,6 +609,8 @@ impl JobHost for AppContext {
                         let outcome = wfaas::completion_outcome(&state, &label);
                         (state, outcome)
                     }
+                    // No job cleans up after a cancelled registration that is not a POST's, so
+                    // its run is left to finish.
                     Ok(Err(failure)) => return Err(failure),
                     // Left going, the run would register the worker under a job that already
                     // failed.
@@ -993,8 +1005,6 @@ impl JobHost for AppContext {
 }
 
 fn apply_startup_worker_config(spec: &mut WorkerSpec, router_config: &RouterConfig) {
-    // ZMQ startup workers carry the runtime pinned by `--backend`, since the shared handshake
-    // cannot be probed for a wire protocol.
     if let Some(runtime) = router_config.startup_worker_runtime_type {
         spec.runtime_type = runtime;
     }

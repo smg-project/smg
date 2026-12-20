@@ -1057,7 +1057,7 @@ pub(crate) struct WorkerConstraint {
     pub table: bool,
 }
 
-/// It goes with the plan only when the first worker's start got a tag, so a retry to a start the
+/// The tag goes with the plan only when the first worker's start got one, so a retry to a start the
 /// table would give a tag is not covered.
 pub(crate) struct AutoTag {
     /// The model's parser names, both sources owned ([`ModelNames`] borrows the flags from the

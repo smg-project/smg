@@ -35,6 +35,8 @@ pub(crate) struct EncodeItemBootstrapInfo {
     pub bootstrap_room: i64,
 }
 
+/// A request's multimodal input in its backend's form: prepared tensors, or raw images for
+/// TensorRT-LLM.
 #[derive(Debug)]
 pub enum MultimodalData {
     Sglang(SglangMultimodalData),
@@ -44,6 +46,7 @@ pub enum MultimodalData {
 }
 
 impl MultimodalData {
+    /// Bytes of media the request body itself carries.
     pub fn inline_bytes(&self) -> usize {
         match self {
             Self::Sglang(data) => data.inline_bytes(),
@@ -69,6 +72,7 @@ fn tensor_bytes(tensors: &HashMap<String, TensorBytes>) -> usize {
 }
 
 impl VllmMultimodalData {
+    /// Bytes of this batch and of every batch travelling with it.
     pub fn inline_bytes(&self) -> usize {
         self.pixel_values.len()
             + tensor_bytes(&self.model_specific_tensors)
@@ -117,11 +121,13 @@ pub struct VllmMultimodalData {
     pub extra_batches: Vec<VllmMultimodalData>,
 }
 
+/// The raw image files of a TensorRT-LLM request, shared without copying.
 #[derive(Debug)]
 pub struct TrtllmMultimodalData {
     pub image_data: Vec<Bytes>,
 }
 
+/// TokenSpeed multimodal data: preprocessed encoder input with patch-only placeholders.
 #[derive(Debug)]
 pub struct TokenSpeedMultimodalData {
     pub items: Vec<TokenSpeedMultimodalItem>,
@@ -155,6 +161,7 @@ pub struct TensorBytes {
     pub dtype: String,
 }
 
+/// A tensor for a TokenSpeed request, its bytes inline, in shared memory or remote.
 #[derive(Debug, Clone)]
 pub struct TokenSpeedTensor {
     pub storage: TokenSpeedTensorStorage,
@@ -215,6 +222,8 @@ impl SglangMultimodalData {
                 .sum::<usize>()
     }
 
+    /// Convert to the request's `mm_inputs` (this batch) and `extra_mm_inputs` (the batches
+    /// travelling with it).
     pub fn into_protos(mut self) -> (sglang::MultimodalInputs, Vec<sglang::MultimodalInputs>) {
         let extras = std::mem::take(&mut self.extra_batches)
             .into_iter()
@@ -267,6 +276,7 @@ impl SglangMultimodalData {
 }
 
 impl VllmMultimodalData {
+    /// Convert to the request's `mm_inputs` and `extra_mm_inputs`.
     pub fn into_protos(mut self) -> (vllm::MultimodalInputs, Vec<vllm::MultimodalInputs>) {
         let extras = std::mem::take(&mut self.extra_batches)
             .into_iter()

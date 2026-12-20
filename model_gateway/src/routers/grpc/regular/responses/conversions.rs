@@ -96,7 +96,8 @@ pub(crate) fn responses_to_chat(
 }
 
 /// Incremental parity requires each carry to start at a flush boundary (`!keeps_pending_results`)
-/// and hold no `McpCall` before closing an open assistant turn.
+/// and hold no `McpCall` before closing an open assistant turn. A turn folds only the items past
+/// the last fold, so earlier items must not change between turns (`build_next_request` appends).
 #[derive(Default)]
 pub(super) struct FoldedInput {
     messages: Vec<ChatMessage>,

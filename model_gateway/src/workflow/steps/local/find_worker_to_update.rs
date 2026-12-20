@@ -14,6 +14,7 @@ use crate::{
     workflow::data::{require_app_context, WorkerUpdateWorkflowData},
 };
 
+/// Finds the workers registered at the update's URL, rank workers included; fails when none is.
 pub struct FindWorkerToUpdateStep;
 
 #[async_trait]

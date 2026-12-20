@@ -135,8 +135,8 @@ pub(super) async fn put(State(state): State<Arc<AppState>>, request: Request) ->
         Ok(AdminJson(document)) => document,
         Err(refused) => return refused,
     };
-    // The replacement walks every live bucket in the writer's turn; the task logs the applied
-    // write, since a client that leaves mid-write drops this future, not the task.
+    // The replacement walks every live bucket and a second writer blocks for its turn, so both run
+    // off the runtime's workers; a client that leaves mid-write drops this future, not the task.
     let span = tracing::Span::current();
     let replaced = tokio::task::spawn_blocking(move || {
         span.in_scope(|| replace_logged(&manager, &expected, document, &principal, dry_run))

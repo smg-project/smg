@@ -20,11 +20,13 @@ pub struct McpServerConfigRequest {
 }
 
 impl McpServerConfigRequest {
+    /// Check if this server is required for router startup.
     pub fn is_required(&self) -> bool {
         self.config.required
     }
 }
 
+/// Connects the requested MCP server as a static server, discovering its inventory and tools.
 pub struct ConnectMcpServerStep;
 
 #[async_trait]
@@ -78,6 +80,7 @@ impl StepExecutor<McpWorkflowData> for ConnectMcpServerStep {
     }
 }
 
+/// Fails the workflow when a required MCP server did not connect; an optional one logs a warning.
 pub struct ValidateRegistrationStep;
 
 #[async_trait]

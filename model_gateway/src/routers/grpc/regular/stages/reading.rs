@@ -172,7 +172,7 @@ pub(crate) fn forced_call_schema(
 }
 
 /// A worker's cards and labels stay as they are while it is a member, so the registry's membership
-/// snapshot keeps these answers (`ModelWorkerSnapshot::labels`).
+/// snapshot keeps what this reads of them (`ModelWorkerSnapshot::labels`).
 fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels) -> T) -> T {
     together_among(&ctx.components, &ctx.input.model_id, model, take)
 }
@@ -246,8 +246,6 @@ pub(crate) fn needs_tool_descriptions(
     }
 }
 
-/// The gpt-oss table's chat template takes the reasoning effort in three tiers alone, `low`,
-/// `medium` and `high`, and takes any other effort clamped inward.
 pub(crate) fn clamps_effort(components: &SharedComponents, model_id: &str, model: &str) -> bool {
     reading_of(components, model_id, model)
         .is_some_and(|Reading(format, _)| format.name() == Table::GptOss.name())

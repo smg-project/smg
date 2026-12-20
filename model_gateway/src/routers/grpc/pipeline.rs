@@ -963,6 +963,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute the complete pipeline for a chat request.
     #[expect(clippy::too_many_arguments)]
     pub async fn execute_chat(
         &self,
@@ -1009,6 +1010,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute the complete pipeline for a generate request.
     #[expect(clippy::too_many_arguments)]
     pub async fn execute_generate(
         &self,
@@ -1064,6 +1066,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute the complete pipeline for a completion request.
     #[expect(clippy::too_many_arguments)]
     pub async fn execute_completion(
         &self,
@@ -1109,6 +1112,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute the complete pipeline for a Messages API request.
     #[expect(clippy::too_many_arguments)]
     pub async fn execute_messages(
         &self,
@@ -1155,6 +1159,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute a decision batch and settle its single logical reservation.
     #[expect(
         clippy::too_many_arguments,
         reason = "matches the rate-limited endpoint entry contract"
@@ -1203,6 +1208,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute the complete pipeline for an embedding request.
     pub async fn execute_embeddings(
         &self,
         request: Arc<EmbeddingRequest>,
@@ -1246,6 +1252,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute the complete pipeline for an audio transcription request.
     #[expect(
         clippy::too_many_arguments,
         reason = "matches the rate-limited endpoint entry contract"
@@ -1302,6 +1309,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute the complete pipeline for a classify request.
     pub async fn execute_classify(
         &self,
         request: Arc<ClassifyRequest>,
@@ -1345,6 +1353,8 @@ impl RequestPipeline {
         }
     }
 
+    /// Runs one non-streaming chat iteration of the Responses tool loop and returns the chat
+    /// response with any issued session header, or the error response to send.
     pub async fn execute_chat_for_responses(
         &self,
         request: Arc<ChatCompletionRequest>,

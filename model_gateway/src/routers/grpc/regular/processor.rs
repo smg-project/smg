@@ -63,6 +63,7 @@ impl ResponseProcessor {
         }
     }
 
+    /// The processor with its records labeled `backend_type`.
     pub fn with_backend(mut self, backend_type: &'static str) -> Self {
         self.backend_type = backend_type;
         self
@@ -228,6 +229,8 @@ impl ResponseProcessor {
         })
     }
 
+    /// Collects every response of a non-streaming chat request and builds the chat completion with
+    /// its token counts, or the error response to send.
     pub async fn process_non_streaming_chat_response(
         &self,
         execution_result: ExecutionResult,
@@ -328,6 +331,8 @@ impl ResponseProcessor {
         Ok((response, counts))
     }
 
+    /// Collects every response of a non-streaming generate request and builds one response per
+    /// output, or the error response to send.
     pub async fn process_non_streaming_generate_response(
         &self,
         execution_result: ExecutionResult,
@@ -784,8 +789,8 @@ fn matched_stop_string(
     })
 }
 
-/// Cache counters are integers, never null: clients do arithmetic on them; `input_tokens` excludes
-/// the cache hit, so their sum is the prompt.
+/// Cache counters are integers, never null: clients do arithmetic on them. `input_tokens` excludes
+/// the cache hit, so `input_tokens + cache_read_input_tokens` is the prompt.
 fn messages_usage_from_counts(
     prompt_tokens: u32,
     output_tokens: u32,

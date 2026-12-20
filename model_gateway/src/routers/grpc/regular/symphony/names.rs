@@ -252,6 +252,8 @@ pub(crate) struct PromptThought {
 pub(crate) type PromptReplay = Option<PromptThought>;
 
 impl PromptThought {
+    /// Whether the prompt leaves the model inside its thought, as request building decides it: the
+    /// replay's answer, or the request's thinking `switch` where the replay does not decide alone.
     pub fn or_switch(self, switch: impl FnOnce() -> bool) -> bool {
         !self.closed && !self.answer_opened && (self.open || (!self.alone && switch()))
     }

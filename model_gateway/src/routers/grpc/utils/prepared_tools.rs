@@ -121,6 +121,7 @@ impl ForcedCalls {
             .map(|(_, call)| call.clone())
     }
 
+    /// Takes the table's lock before the set's, as every path here does.
     pub(crate) fn keep(&self, key: ForcedCallKey, call: KeptCall) {
         {
             let table = PREPARED_TOOLS.read();
@@ -247,8 +248,8 @@ thread_local! {
     static KEY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A number stands in a key as its JSON text, which begins with a digit or a minus sign and holds
-/// no `END`.
+/// A number stands in a key as its JSON text, which begins with a digit or a minus sign, as none of
+/// these tags does, and holds no `END`.
 const ABSENT: u8 = 0;
 const END: u8 = 0;
 const PRESENT: u8 = 1;
@@ -430,8 +431,8 @@ fn tool_values(tools: &[Tool]) -> Result<Vec<Value>, String> {
         .map_err(|e| format!("Failed to serialize tools: {e}"))
 }
 
-/// The engine's own template reads an absent schema as `"parameters": null`, after the description
-/// and before `strict`.
+/// The engine's own template reads an absent schema as `"parameters": null` in the schema's place:
+/// after the description, or after the name where there is none.
 fn tool_value(tool: &Tool) -> Result<Value, serde_json::Error> {
     let mut value = serde_json::to_value(tool)?;
     if tool.function.parameters.is_none() {

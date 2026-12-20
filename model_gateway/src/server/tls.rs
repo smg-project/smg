@@ -69,6 +69,7 @@ pub struct ClientCertIdentity {
 }
 
 impl ClientCertIdentity {
+    /// Parses a DER-encoded X.509 leaf certificate into a [`ClientCertIdentity`].
     pub fn from_der(der: &[u8]) -> Option<Self> {
         let cert = X509::from_der(der).ok()?;
         let subject = cert
@@ -109,6 +110,7 @@ impl ClientCertIdentity {
         })
     }
 
+    /// Returns the first `spiffe://` URI SAN, if present.
     pub fn spiffe_uri(&self) -> Option<&str> {
         self.uri_sans
             .iter()
@@ -737,6 +739,7 @@ where
     }
 }
 
+/// The server TLS files watched under `--secrets-auto-reload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsFiles {
     pub cert: PathBuf,
@@ -745,10 +748,12 @@ pub struct TlsFiles {
 }
 
 impl TlsFiles {
+    /// Total number of watched TLS files.
     pub fn count(&self) -> usize {
         2 + self.client_cas.len()
     }
 
+    /// Setting names represented by this watch, for startup logging.
     pub fn names(&self) -> Vec<&'static str> {
         let mut names = vec!["tls-cert-path", "tls-key-path"];
         if !self.client_cas.is_empty() {
@@ -782,6 +787,8 @@ impl TlsFiles {
     }
 }
 
+/// Hot-reloads the server TLS certificate, private key, and optional inbound client CA bundle into
+/// a running [`RustlsConfig`] without rebinding.
 pub struct TlsReloader {
     files: TlsFiles,
     client_auth: Option<TlsClientAuthMode>,
@@ -809,6 +816,7 @@ impl TlsReloader {
         }
     }
 
+    /// The setting names of the TLS files this reloader watches.
     pub fn watched_names(&self) -> Vec<&'static str> {
         self.files.names()
     }
@@ -897,6 +905,7 @@ impl TlsReloader {
         }
     }
 
+    /// Starts watching the server TLS files under `--secrets-auto-reload`.
     pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
         let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
         spawn_file_watch_loop(paths, "TLS files", move || {

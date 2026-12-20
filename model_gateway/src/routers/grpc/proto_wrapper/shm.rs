@@ -1,5 +1,8 @@
 //! If `build` fails after `into_proto` staged files, the protocol layer must unlink them because
 //! send cleanup won't run.
+//!
+//! Probes and payloads open with `create_new` and mode 0600: `/dev/shm` is world-writable, so a
+//! planted symlink is never followed, no file is clobbered and no data shows under a loose umask.
 
 use std::{
     fs::{read_dir, remove_file, OpenOptions},
@@ -176,7 +179,7 @@ fn write_new_shm_file(
 }
 
 // TODO: pack a request's tensors into one segment at running offsets (`ShmHandle.offset` is always
-// 0 here).
+// 0 here). Needs consumer offset support and a per-segment refcount to unlink once.
 pub fn write_tokenspeed_shm_with(
     nbytes: usize,
     write_fn: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
@@ -414,6 +417,7 @@ const TOKENSPEED_SHM_NAME_PREFIX: &str = "smg-tokenspeed-";
 const EPD_SHM_NAME_PREFIX: &str = "smg-epd-";
 static EPD_SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Tries to unlink the EPD pixel segment on drop unless [`Self::into_parts`] transfers it.
 #[derive(Debug)]
 pub struct EpdShmGuard {
     name: String,
@@ -422,14 +426,18 @@ pub struct EpdShmGuard {
 }
 
 impl EpdShmGuard {
+    /// Return the segment basename under `/dev/shm`.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Return the allocated payload size in bytes.
     pub fn nbytes(&self) -> usize {
         self.nbytes
     }
 
+    /// Hands the `/dev/shm` file's name, path and size to the caller, who must unlink it; the guard
+    /// no longer will.
     pub fn into_parts(mut self) -> (String, PathBuf, usize) {
         let path = self
             .path
@@ -467,6 +475,8 @@ fn next_epd_shm_name() -> String {
     format!("{}{}-{}-{}", EPD_SHM_NAME_PREFIX, process::id(), nanos, seq)
 }
 
+/// Create a `/dev/shm/smg-epd-...` segment of `nbytes`, fill it with `write_fn`, and return an
+/// [`EpdShmGuard`] that unlinks the segment when dropped.
 pub fn write_epd_shm_with(
     nbytes: usize,
     write_fn: impl FnOnce(&mut [u8]) -> std::io::Result<()>,

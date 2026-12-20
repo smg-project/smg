@@ -146,8 +146,9 @@ impl PendingLogprobs {
     }
 }
 
-// TokenSpeed's gRPC list is cut from a running list by count, so after a choice's first chunk any
-// other cut may hold earlier chunks' rows and none is published.
+// TokenSpeed's gRPC list is cut from a running list by count, so after a choice's first chunk a
+// list with no run of rows equal to the chunk's IDs may hold earlier chunks' rows: none is
+// published.
 fn scored_positions(
     ids: &[u32],
     scores: ProtoOutputLogProbs<'_>,
@@ -347,7 +348,8 @@ pub(crate) fn warn_detokenize_recoveries(
     }
 }
 
-/// For a stage that wrote the refusal's line itself; a failure in the server's class is not marked.
+/// For a stage that wrote the refusal's line itself, and only for an answer in the client's class:
+/// the mark lowers the pipeline's and the access log's lines for it to DEBUG.
 pub(crate) fn reported(mut refusal: axum::response::Response) -> axum::response::Response {
     refusal
         .extensions_mut()

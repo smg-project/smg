@@ -1,6 +1,7 @@
-//! What the reader records about an output: counters per table, one sampled line per non-clean
-//! output, and the request span's `symphony.*` fields; a run's text is model output and is never
-//! logged.
+//! What the reader records about an output: counters per table, a sampled line per output with a
+//! malformed run, an undeclared call or nothing shown, and the request span's `symphony.*` fields.
+//! A run's text is model output and is never logged, but for the first undeclared function's name,
+//! cut to `NAME_SHOWN` bytes.
 
 use std::{
     cell::RefCell,
@@ -154,6 +155,7 @@ fn streamed_a_piece_at_a_time(why: MalformedReason) -> bool {
         | MalformedReason::TextInPlaceOfTheList
         | MalformedReason::TextAfterTheArguments
         | MalformedReason::TextAfterTheList => true,
+        // The crate's enum is open: a reason this build does not know counts an event a run.
         _ => false,
     }
 }

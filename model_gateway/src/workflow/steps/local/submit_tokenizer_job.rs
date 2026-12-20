@@ -14,6 +14,8 @@ use crate::{
     },
 };
 
+/// Queues a tokenizer load for the model of each new local gRPC or ZMQ worker, unless tokenizer
+/// autoload is off.
 pub struct SubmitTokenizerJobStep;
 
 #[async_trait]

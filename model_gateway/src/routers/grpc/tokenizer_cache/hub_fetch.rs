@@ -8,10 +8,17 @@ use std::{
     time::Duration,
 };
 
+/// Tries at a GET the hub rate-limits (HTTP 429) before [`fetch`] gives back the 429 answer.
 pub const RATE_LIMITED_TRIES: u32 = 6;
+/// The hub's rate-limit window (`w=300`): the longest wait between two tries.
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
+/// Retries of a GET that broke below HTTP: no connection, a timeout, or the request or body cut
+/// short.
 pub const TRANSPORT_ERROR_RETRIES: u32 = 6;
+/// The wait before the first retry, doubled each time up to [`TRANSPORT_ERROR_LONGEST_WAIT`] (1, 2,
+/// 4, 8, 8, 8 s: 31 seconds in all).
 pub const TRANSPORT_ERROR_WAIT: Duration = Duration::from_secs(1);
+/// The longest wait before a GET that broke below HTTP is sent again.
 pub const TRANSPORT_ERROR_LONGEST_WAIT: Duration = Duration::from_secs(8);
 
 /// Tests run in parallel and share the cache directory: one download at a time.
@@ -25,6 +32,7 @@ pub fn download_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The hub's answer to a GET, read whole: its status and its body.
 #[derive(Debug)]
 pub struct Answer {
     pub status: reqwest::StatusCode,
@@ -60,6 +68,8 @@ pub fn answered(error: &reqwest::Error) -> bool {
     error.is_decode() || error.is_body()
 }
 
+/// GETs `url` and reads the answer whole, waiting out rate limits and retrying transport errors;
+/// after the last rate-limited try the answer is the 429.
 #[expect(
     clippy::print_stdout,
     reason = "test helper — a GET sent again is said in the log"
@@ -118,6 +128,8 @@ pub fn rate_limit_wait(headers: &reqwest::header::HeaderMap) -> Duration {
     Duration::from_secs(retry_after.or(window_left).unwrap_or(10)).min(RATE_LIMIT_WINDOW)
 }
 
+/// Downloads `url` to `path` unless the file is there, panicking on a failure or fewer than
+/// `min_bytes`; a failed download leaves no file at `path`.
 #[expect(
     clippy::panic,
     clippy::print_stdout,

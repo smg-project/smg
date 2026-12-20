@@ -77,6 +77,7 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     builder.build()
 }
 
+/// Creates one worker for an external endpoint, a wildcard worker when no models were discovered.
 pub struct CreateExternalWorkersStep;
 
 #[async_trait]

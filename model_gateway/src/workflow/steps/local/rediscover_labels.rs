@@ -14,6 +14,7 @@ use crate::{
     workflow::data::{require_app_context, WorkerUpdateWorkflowData},
 };
 
+/// Re-reads a worker's labels from its engine when the update is a label refresh, else skips.
 pub struct RediscoverLabelsStep;
 
 #[async_trait]

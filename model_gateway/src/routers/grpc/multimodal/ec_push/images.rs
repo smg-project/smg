@@ -60,8 +60,8 @@ pub(super) fn split(
     if owners.len() < 2 {
         return None;
     }
-    // Copy the request once: a `data:` url item is the payload, so a copy per group would copy
-    // every payload once per encoder.
+    // Copy the request with its items once and take them out before the per-group copies: a
+    // `data:` url item is the payload, so copying it per group copies it once per encoder.
     let vllm::generate_request::Input::Tokenized(prompt) = original.input.as_mut()? else {
         return None;
     };

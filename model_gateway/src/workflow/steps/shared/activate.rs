@@ -13,6 +13,8 @@ use wfaas::{
 
 use crate::workflow::data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode};
 
+/// Marks a registration's workers Ready, except a ZMQ worker, which stays Pending until its
+/// backend handshake completes.
 pub struct ActivateWorkersStep;
 
 pub(crate) const ACTIVATE_WORKERS_STEP: &str = "activate_workers";

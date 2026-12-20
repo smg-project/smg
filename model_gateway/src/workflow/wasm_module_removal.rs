@@ -71,6 +71,7 @@ impl StepExecutor<WasmRemovalWorkflowData> for FindModuleToRemoveStep {
     }
 }
 
+/// Removes the module with the request's UUID from the WASM module manager.
 pub struct RemoveModuleStep;
 
 #[async_trait]
@@ -124,6 +125,7 @@ pub fn create_wasm_module_removal_workflow() -> WorkflowDefinition<WasmRemovalWo
         )
 }
 
+/// Returns the data a WASM module removal starts from, with no module found yet.
 pub fn create_wasm_removal_workflow_data(
     config: WasmModuleRemovalRequest,
     app_context: Arc<AppContext>,

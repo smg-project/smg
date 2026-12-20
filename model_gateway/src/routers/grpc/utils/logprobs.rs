@@ -177,8 +177,8 @@ pub(crate) fn convert_generate_input_logprobs(
     }
 }
 
-/// A position's map holds up to `logprobs + 1` entries, the sampled token's first; keys are token
-/// texts, so a later candidate of the same text takes the entry.
+/// A position's map holds up to `top_logprobs + 1` entries, the sampled token's first; keys are
+/// token texts, so a later candidate of the same text takes the entry.
 pub(crate) fn convert_proto_to_completion_logprobs(
     proto_logprobs: ProtoOutputLogProbs<'_>,
     tokenizer: &Arc<dyn Tokenizer>,

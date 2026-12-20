@@ -1100,6 +1100,8 @@ async fn v1_tokenizers_remove(
     tokenize::remove_tokenizer(&state.context, &tokenizer_id).await
 }
 
+/// The shutdown grace in seconds a start takes when none is configured: the CLI flag's default and
+/// [`ServerConfig::minimal`]'s.
 pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 180;
 
 pub struct ServerConfig {
@@ -1139,6 +1141,8 @@ impl ServerConfig {
         handed.map(|(watch, _)| watch)
     }
 
+    /// A server with the listener `router_config` names and nothing else switched on, with the
+    /// default shutdown grace.
     pub fn minimal(router_config: RouterConfig) -> Self {
         Self {
             router_config,
@@ -1161,6 +1165,7 @@ impl ServerConfig {
     }
 }
 
+/// What a host binary adds to the gateway at startup.
 #[non_exhaustive]
 pub struct Extensions {
     connector: Option<Arc<dyn EngineConnector>>,
@@ -1168,6 +1173,7 @@ pub struct Extensions {
 }
 
 impl Extensions {
+    /// Extensions that keep the stock connector and the stock policy stages.
     pub fn new() -> Self {
         Self {
             connector: None,
@@ -1183,6 +1189,8 @@ impl Extensions {
         self
     }
 
+    /// Set the table of stages a policy document of this gateway may name, where the gateway runs
+    /// Grand Central (`grand_central` on).
     #[must_use]
     pub fn policy_stages(mut self, stages: StageRegistry) -> Self {
         self.policy_stages = Some(stages);
@@ -1221,11 +1229,13 @@ where
 
 type Serving = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
+/// The routers of one start: the data plane's and, with an admin listener, the control plane's.
 pub struct GatewayApps {
     pub data: Router,
     pub admin: Option<Router>,
 }
 
+/// One router with every route: the layout without an admin listener.
 pub fn build_app(
     app_state: Arc<AppState>,
     serving_auth_config: AuthConfig,
@@ -1276,7 +1286,6 @@ pub fn build_apps(
 ) -> Result<GatewayApps, InvalidHeaderName> {
     let control_plane_auth_state = control_plane_auth_state
         .map(|state| control_plane_state(state, &app_state.context.inflight_tracker));
-    // Pending (upgrade not completed): 30s TTL; disconnected: 60 min TTL.
     app_state.context.realtime_registry.start_reaper(
         Duration::from_secs(3600),
         Duration::from_secs(30),
@@ -2144,6 +2153,7 @@ async fn prepare_mesh_server(
     Ok(Some(prepared))
 }
 
+/// Run the gateway on `runtime` with no extension of a host.
 pub fn run(
     runtime: &tokio::runtime::Runtime,
     config: ServerConfig,
@@ -2151,6 +2161,8 @@ pub fn run(
     run_with(runtime, config, Extensions::default())
 }
 
+/// Runs [`startup_with`] on `runtime` to its end, then flushes and stops logging and tracing on
+/// every exit before giving back its result.
 pub fn run_with(
     runtime: &tokio::runtime::Runtime,
     config: ServerConfig,
@@ -2268,7 +2280,6 @@ fn serve_listeners(
         idle_connection_timeout_secs = router_config.idle_connection_timeout_secs,
         "HTTP connection timeouts (0 = disabled)"
     );
-    // A connection beyond the bound is closed at accept, unanswered. 0 is no bound.
     let max_connections = router_config.max_connections;
     info!(
         max_connections,
@@ -2456,10 +2467,12 @@ fn beside_a_controller(config: &ServerConfig) -> Option<ConfigError> {
     ))
 }
 
+/// Start the gateway listeners and drain them within the configured shutdown budget.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     Box::pin(startup_with(config, Extensions::default())).await
 }
 
+/// [`startup`] with the host's extensions.
 pub async fn startup_with(
     config: ServerConfig,
     extensions: Extensions,
@@ -2567,6 +2580,8 @@ async fn startup_with_inner(
         ))
     };
 
+    // The configuration's warnings come after the subscriber exists: logged before it, they are
+    // lost.
     info!(
         worker_threads = tokio::runtime::Handle::current().metrics().num_workers(),
         pinned = config.router_config.runtime_worker_threads.is_some(),
@@ -2758,6 +2773,8 @@ async fn startup_with_inner(
         .as_ref()
         .map(|c| c.advertise_addr.port());
 
+    // The probe and metrics listeners bind before `ControlPlaneAuthState::try_init`, which may wait
+    // on OIDC/JWKS fetches.
     let (probe_state, mut observability_guard) =
         start_observability_guarded(&config, &app_context, metrics_handle).await?;
 
@@ -3183,11 +3200,8 @@ async fn graceful_shutdown(
     let drain_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     stop_listeners(drain_timeout);
 
-    // Re-check after gating to catch requests that arrived between the snapshot and the accept loop
-    // stopping.
+    // Checked after the listeners are gated, so a request that arrived before then is waited for.
     if inflight_tracker.shutdown_pending() {
-        // The last of the drain is the notice: the listeners close what stands at the end of the
-        // grace, and a `503` written at that instant would not leave.
         let notice = SHUTDOWN_NOTICE.min(drain_timeout / 2);
         let waited = drain_timeout.saturating_sub(notice);
         let drained = inflight_tracker.wait_for_shutdown(waited).await;

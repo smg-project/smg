@@ -44,6 +44,7 @@ use crate::{
     workflow::data::{WorkerRegistrationMode, WorkerWorkflowData},
 };
 
+/// Returns the workflow that registers a local or external worker, timed by `router_config`.
 pub fn create_worker_registration_workflow(
     router_config: &RouterConfig,
 ) -> WorkflowDefinition<WorkerWorkflowData> {
@@ -61,8 +62,8 @@ pub fn create_worker_registration_workflow(
         classify_worker_type = classify_worker_type.with_delay(startup_delay);
     }
 
-    // These steps run one after another: the engine writes a step's whole copy of the run's data
-    // back, so two steps that wait on one step would each drop what the other wrote.
+    // Each local step waits on the one before it: the engine writes a step's whole copy of the
+    // run's data back, so two steps that wait on one step would each drop what the other wrote.
     let check_local_worker = StepDefinition::new(
         CHECK_LOCAL_WORKER_STEP,
         "Check Local Worker",

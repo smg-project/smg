@@ -23,8 +23,10 @@ fn zmq_model(router_model: Option<String>, declared_model: &str) -> Option<Strin
     router_model.filter(|path| declared_model == UNKNOWN_MODEL_ID || declared_model == path)
 }
 
-/// The ZMQ handshake does not say whether a reasoning parser gates grammars; the gateway requests a
-/// first-token start via `GenerateRequestBuildOptions::first_token_grammar` even on gated engines.
+/// The ZMQ handshake does not say whether a reasoning parser gates grammars. Grammars the gateway
+/// shapes to start at the first token request that start via
+/// `GenerateRequestBuildOptions::first_token_grammar` even on gated engines; others use the
+/// engine's own start.
 async fn zmq_worker_labels(model: Option<&str>) -> HashMap<String, String> {
     let mut labels = zmq_model_labels(model).await;
     labels.insert(

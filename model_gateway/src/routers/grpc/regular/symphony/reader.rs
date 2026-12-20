@@ -326,8 +326,9 @@ fn follows_the_opener(opener: u8, byte: u8) -> bool {
     matches!((opener, byte), (b'{', b'"' | b'}') | (b'[', b'{' | b']'))
 }
 
-/// A matched string is a request stop sequence, read as `Other("stop")`; a single-token stop string
-/// forwarded as a stop id reads as the model's stop unless the decoder matched it first.
+/// A matched string is a request stop sequence, read as `Other("stop")` so it closes no open
+/// call; a single-token stop string forwarded as a stop id reads as the model's stop unless the
+/// decoder matched it first.
 pub(crate) fn engine_finish(
     reason: &str,
     matched_stop: Option<&serde_json::Value>,

@@ -383,8 +383,6 @@ fn read_by_an_alias(
     Some((read, set_aside))
 }
 
-/// An `ipc://` path hashes to a fixed handshake port unless overridden by a `tcp://` address; a
-/// `tcp://` base is itself the handshake address and takes no override.
 fn validate_zmq_handshake_address(
     registry: &WorkerRegistry,
     url: &str,

@@ -14,7 +14,4 @@ use smg_worker::identity::basic::Worker;
 pub(crate) use update_policies::start_kv_stream;
 pub use update_policies::UpdatePoliciesStep;
 
-/// Type alias for a collection of workers in workflow context.
-/// Both local (single/DP-aware) and external (multi-model) workflows
-/// use this unified type for consistency.
 pub type WorkerList = Vec<Arc<dyn Worker>>;

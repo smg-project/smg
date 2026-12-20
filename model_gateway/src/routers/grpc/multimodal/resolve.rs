@@ -46,7 +46,7 @@ pub(crate) struct MediaContext {
     pub(crate) components: Arc<MultimodalComponents>,
     pub(crate) tokenizer_id: String,
     pub(crate) tokenizer_source: String,
-    /// Resolved config retained across rendering so evicting `tokenizer_id` cannot fail the request.
+    /// Retained across rendering so evicting `tokenizer_id` cannot fail the request.
     pub(crate) model_config: Option<Arc<MultimodalModelConfig>>,
 }
 

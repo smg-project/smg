@@ -39,6 +39,7 @@ enum PoolTlsTarget {
     Host(String, u16),
 }
 
+/// A validated backend TLS policy for an `InferencePool` scope, caching the clients built for it.
 #[cfg(feature = "gateway-api")]
 pub struct PoolTlsContext {
     policy: BackendTlsPolicyConfig,
@@ -57,6 +58,7 @@ impl fmt::Debug for PoolTlsContext {
 
 #[cfg(feature = "gateway-api")]
 impl PoolTlsContext {
+    /// Validates `policy` once with [`build_client_config`] and wraps it in a reusable context.
     pub fn new(policy: BackendTlsPolicyConfig) -> Result<Self, String> {
         build_client_config(&policy, false).map_err(|err| err.to_string())?;
         Ok(Self {
@@ -65,6 +67,7 @@ impl PoolTlsContext {
         })
     }
 
+    /// The underlying backend TLS/mTLS policy.
     pub fn policy(&self) -> &BackendTlsPolicyConfig {
         &self.policy
     }
@@ -95,6 +98,7 @@ impl PoolTlsContext {
     }
 }
 
+/// Request-scoped Gateway API `InferencePool` target and optional backend TLS context.
 #[cfg(feature = "gateway-api")]
 #[derive(Debug)]
 pub struct InferencePoolScope {
@@ -104,14 +108,17 @@ pub struct InferencePoolScope {
 
 #[cfg(feature = "gateway-api")]
 impl InferencePoolScope {
+    /// Creates a scope restricting routing to `key`, optionally enforcing `tls`.
     pub fn new(key: InferencePoolKey, tls: Option<Arc<PoolTlsContext>>) -> Self {
         Self { key, tls }
     }
 
+    /// The target `InferencePool` identity (`{namespace}/{name}`).
     pub fn key(&self) -> &InferencePoolKey {
         &self.key
     }
 
+    /// The backend TLS policy enforced for this pool, if configured.
     pub fn tls(&self) -> Option<&Arc<PoolTlsContext>> {
         self.tls.as_ref()
     }
@@ -138,6 +145,7 @@ impl fmt::Display for InferencePoolScope {
     }
 }
 
+/// Uninhabited shim when `--features gateway-api` is disabled.
 #[cfg(not(feature = "gateway-api"))]
 #[derive(Debug)]
 pub enum InferencePoolScope {}
@@ -166,6 +174,8 @@ impl fmt::Display for InferencePoolScope {
     }
 }
 
+/// Reads the `InferencePoolScope` from raw request extensions, falling back to the request's
+/// [`RouteRequestMeta`] extension.
 #[inline(always)]
 pub fn scope_of_extensions(extensions: &Extensions) -> Option<&InferencePoolScope> {
     #[cfg(feature = "gateway-api")]
@@ -184,6 +194,7 @@ pub fn scope_of_extensions(extensions: &Extensions) -> Option<&InferencePoolScop
     }
 }
 
+/// Reads the `InferencePoolScope` carried on [`RouteRequestMeta`].
 #[inline(always)]
 pub fn scope_of_meta(meta: Option<&RouteRequestMeta>) -> Option<&InferencePoolScope> {
     #[cfg(feature = "gateway-api")]
@@ -256,8 +267,8 @@ impl Outbound {
     }
 }
 
-/// Also the post-selection pool-isolation backstop (I1) and the fail-closed `BackendTLSPolicy`
-/// enforcer (I2).
+/// Acts as the post-selection pool-isolation backstop and the fail-closed `BackendTLSPolicy`
+/// enforcer.
 #[cfg(feature = "gateway-api")]
 pub(crate) fn outbound(
     worker: &dyn Worker,

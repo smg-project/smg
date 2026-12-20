@@ -22,17 +22,24 @@ pub(crate) fn require_app_context(
     app_context.ok_or_else(|| WorkflowError::ContextValueNotFound("app_context".to_string()))
 }
 
+/// Workflow data that supports worker registration, so the shared steps (register, activate, update
+/// policies) work generically.
 pub trait WorkerRegistrationData: WorkflowData {
+    /// The application context (transient, not serialized).
     fn get_app_context(&self) -> Option<&Arc<AppContext>>;
 
+    /// The worker objects (transient, not serialized).
     fn get_actual_workers(&self) -> Option<&Vec<Arc<dyn Worker>>>;
 
     fn get_labels(&self) -> Option<&HashMap<String, String>>;
 
+    /// The Symphony table whose failure classes exist at zero once the workers are registered, when
+    /// the workflow resolved one.
     fn symphony_table(&self) -> Option<&'static str> {
         None
     }
 
+    /// The semantics of the final registry write; defaults to upsert.
     fn registration_mode(&self) -> WorkerRegistrationMode {
         WorkerRegistrationMode::Upsert
     }
@@ -44,6 +51,7 @@ pub trait WorkerRegistrationData: WorkflowData {
     }
 }
 
+/// What the gateway's own steps keep on a registration between them.
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
@@ -94,6 +102,7 @@ impl WorkflowData for TokenizerWorkflowData {
     }
 }
 
+/// The worker crate's removal data, with this gateway's context as the host its steps read.
 pub type WorkerRemovalWorkflowData = worker_workflow::WorkerRemovalWorkflowData<AppContext>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

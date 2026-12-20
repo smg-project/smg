@@ -221,6 +221,7 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
     }
 }
 
+/// Computes the module file's SHA-256 in bounded-memory chunks, for the duplicate check.
 pub struct CalculateHashStep;
 
 #[async_trait]
@@ -317,6 +318,7 @@ impl StepExecutor<WasmRegistrationWorkflowData> for CheckDuplicateStep {
     }
 }
 
+/// Reads the module file into memory, where the later steps and the module's runs use it.
 pub struct LoadWasmBytesStep;
 
 #[async_trait]
@@ -350,6 +352,7 @@ impl StepExecutor<WasmRegistrationWorkflowData> for LoadWasmBytesStep {
     }
 }
 
+/// Compiles the loaded bytes as a WASM component, so a malformed module fails registration.
 pub struct ValidateWasmComponentStep;
 
 #[async_trait]
@@ -399,6 +402,7 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateWasmComponentStep {
     }
 }
 
+/// Registers the module under the submitter's UUID, making it available for execution.
 pub struct RegisterModuleStep;
 
 #[async_trait]
@@ -475,6 +479,8 @@ impl StepExecutor<WasmRegistrationWorkflowData> for RegisterModuleStep {
     }
 }
 
+/// Returns the workflow that checks a WASM module's path, hashes it, rejects a duplicate, then
+/// loads, compiles and registers it.
 pub fn create_wasm_module_registration_workflow() -> WorkflowDefinition<WasmRegistrationWorkflowData>
 {
     WorkflowDefinition::new("wasm_module_registration", "WASM Module Registration")

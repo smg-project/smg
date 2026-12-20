@@ -77,6 +77,7 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+/// A slice panic quotes between backticks the bytes it indexed: model output, maybe user data.
 fn sanitized(message: &str) -> String {
     let mut out = String::with_capacity(message.len().min(MESSAGE_SHOWN));
     let mut rest = message;

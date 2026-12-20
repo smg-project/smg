@@ -8,6 +8,7 @@ use tracing::{info, warn};
 
 use crate::{middleware::AuthConfig, observability::metrics::PrometheusConfig};
 
+/// Where a secret (a serving key, a store URL) was read from at start-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretSource {
     Flag,
@@ -27,6 +28,7 @@ impl SecretSource {
     }
 }
 
+/// The sources of the secrets a start was given; `None` is a secret that was not given.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SecretSources {
     pub api_key: Option<SecretSource>,

@@ -1071,7 +1071,8 @@ const FINISH_REASON: u8 = 1 << 2;
 const PROMPT_TOKENS: u8 = 1 << 3;
 const COMPLETION_TOKENS: u8 = 1 << 4;
 
-/// It checks no JSON grammar, so a malformed frame may state counts where the parse states none.
+/// The scan checks no JSON grammar, so a malformed frame may state counts where the parse states
+/// none.
 #[derive(Default)]
 struct FrameScan {
     depth: u32,

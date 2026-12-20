@@ -86,6 +86,8 @@ pub struct GrpcRouter {
 }
 
 impl GrpcRouter {
+    /// Errs when the multimodal components fail or, outside EPD mode, no MCP orchestrator is set;
+    /// in EPD mode the Responses endpoint answers 501.
     pub fn new(ctx: &Arc<AppContext>, mode: Mode) -> Result<Self, String> {
         let tokenizer_registry = ctx.tokenizer_registry.clone();
 
@@ -547,6 +549,8 @@ impl GrpcRouter {
         (body, model_id_cloned, tools)
     }
 
+    /// Paths that skip `WorkerSelectionStage` (`max_tokens: 0`, `count_tokens`) call this to fail
+    /// closed on an `InferencePool` scope.
     fn check_inference_pool_scope(
         &self,
         tenant_meta: &TenantRequestMeta,

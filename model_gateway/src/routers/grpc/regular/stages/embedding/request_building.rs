@@ -147,7 +147,6 @@ impl BuildStage for EmbeddingRequestBuildingStage {
     }
 }
 
-/// Any value other than "base64", or none, answers the float array.
 pub(super) fn asked_for_base64(request: &EmbeddingRequest) -> bool {
     request.encoding_format.as_deref() == Some("base64")
 }

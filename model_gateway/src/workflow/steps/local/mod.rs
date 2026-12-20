@@ -40,6 +40,8 @@ use crate::{
     workflow::data::{WorkerRemovalWorkflowData, WorkerUpdateWorkflowData},
 };
 
+/// Returns the worker removal workflow: [`worker_removal_workflow`], then removal from the policy
+/// registry and the release of tokenizers no worker serves any more.
 pub fn create_worker_removal_workflow() -> WorkflowDefinition<WorkerRemovalWorkflowData> {
     worker_removal_workflow(RemovalOrder::Registry)
         .add_step(
@@ -115,6 +117,7 @@ pub fn create_worker_update_workflow() -> WorkflowDefinition<WorkerUpdateWorkflo
         )
 }
 
+/// Returns the data a removal of the workers at `url` starts from, with nothing found yet.
 pub fn create_worker_removal_workflow_data(
     url: String,
     expected_revisions: Option<std::collections::HashMap<String, Option<u64>>>,
@@ -137,6 +140,7 @@ pub fn create_worker_removal_workflow_data(
     }
 }
 
+/// Returns the data an update of the workers at `worker_url` starts from, with nothing found yet.
 pub fn create_worker_update_workflow_data(
     worker_url: String,
     update_config: WorkerUpdateRequest,

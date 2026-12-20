@@ -85,7 +85,6 @@ impl PipelineStage for EmbeddingPreparationStage {
     }
 }
 
-/// Without validation this can also be an object, a mixed array or a negative ID.
 pub(crate) const INVALID_INPUT_CODE: &str = "invalid_input";
 pub(crate) const EMPTY_INPUT_CODE: &str = "empty_input";
 pub(crate) const INVALID_INPUT_TOKEN_CODE: &str = "invalid_input_token";
