@@ -125,23 +125,21 @@ fn a_profile_weighs_by_a_scorers_own_word_and_by_no_need() {
     catalog
         .scorer("reads-column", || Box::new(ReadsColumn))
         .expect("a free name");
-    let said = |score: &str, view: &str| {
+    let said = |score: &str| {
         let document = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"p":{{"score":[{score}],"pick":"best"}}}}}}"#
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":[{score}],"pick":"best"}}}}}}"#
         ));
         let (engine, ..) = document
             .built(&catalog, &[])
             .expect("the document validates");
         (engine.profiles()[0].needs().affinity, engine.weighs(0))
     };
-    for view in ["{}", r#"{"max_report_age_ms":500}"#] {
-        assert_eq!(said(r#""prefix-affinity""#, view), (true, true), "{view}");
-        assert_eq!(said(r#""warmup-slice""#, view), (true, true), "{view}");
-        assert_eq!(said(r#""reads-column""#, view), (true, false), "{view}");
-        let both = r#""reads-column","warmup-slice""#;
-        assert_eq!(said(both, view), (true, true), "{view}");
-        assert_eq!(said(r#""least-load""#, view), (false, false), "{view}");
-    }
+    assert_eq!(said(r#""prefix-affinity""#), (true, true));
+    assert_eq!(said(r#""warmup-slice""#), (true, true));
+    assert_eq!(said(r#""reads-column""#), (true, false));
+    let both = r#""reads-column","warmup-slice""#;
+    assert_eq!(said(both), (true, true));
+    assert_eq!(said(r#""least-load""#), (false, false));
 }
 
 pub(in crate::document) fn doc(text: &str) -> PolicySpec {
@@ -555,6 +553,19 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
           "bindings": [ { "profile": "p", "sessions": "sticky" } ] }"#,
     );
     assert!(err.contains("unknown field `ttl`"), "{err}");
+}
+
+#[test]
+fn a_view_that_writes_a_report_age_limit_is_refused_as_an_unknown_field() {
+    let err = parse_error(
+        r#"{ "apiVersion": "smg.policy/v1", "view": { "max_report_age_ms": 15000 },
+          "profiles": { "p": { "pick": "random" } } }"#,
+    );
+    assert!(err.contains("unknown field `max_report_age_ms`"), "{err}");
+    let yaml = "apiVersion: smg.policy/v1\nview:\n  max_report_age_ms: 15000\nprofiles:\n  p:\n    pick: random\n";
+    let err = serde_yaml::from_str::<PolicySpec>(yaml).expect_err("a refused document");
+    let err = err.to_string();
+    assert!(err.contains("unknown field `max_report_age_ms`"), "{err}");
 }
 
 #[test]

@@ -983,7 +983,7 @@ mutants:
   - name: pick-passthrough
     spec: { profiles: { rr: { pick: passthrough } } }
   - name: harmless-view
-    spec: { view: { max_report_age_ms: 4000 } }
+    spec: { view: { max_block_hashes: 128 } }
   - name: invalid-picker
     spec: { profiles: { rr: { pick: not-a-picker } } }
 ",
