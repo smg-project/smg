@@ -861,6 +861,8 @@ fn run_cells_with(
             settings.out.display()
         );
     }
+    let head_cells: Vec<&str> = head.cells.iter().map(|c| c.name.as_str()).collect();
+    write_json_atomic(&settings.out.join(HEAD_CELLS_FILE), &head_cells)?;
     println!(
         "out {}\nbase {}\nhead {}\ncounters: {}\n{} cells at {:?}, {}",
         settings.out.display(),
@@ -913,8 +915,6 @@ fn run_cells_with(
     beside(&mut records, &plan);
     let mut results = results_of(settings, &records);
     let out = &settings.out;
-    let head_cells: Vec<&str> = head.cells.iter().map(|c| c.name.as_str()).collect();
-    write_json_atomic(&out.join(HEAD_CELLS_FILE), &head_cells)?;
     let (mut pages, mut warned) =
         match pages_of_loaded(&results, &records, gates, bars, growth, &settings.failing) {
             Ok(pair) => pair,

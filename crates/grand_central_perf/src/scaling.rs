@@ -159,11 +159,16 @@ impl Growth {
         })
     }
 
-    pub(crate) fn load_checked(path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<Self> {
-        let growth = Self::load(path)?;
-        if let Some(entry) = growth.bound.iter().find(|e| !has(&e.cell)) {
+    fn check_bounds(&self, path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<()> {
+        if let Some(entry) = self.bound.iter().find(|e| !has(&e.cell)) {
             bail!("{}: bound: unknown cell {:?}", path.display(), entry.cell);
         }
+        Ok(())
+    }
+
+    pub(crate) fn load_checked(path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<Self> {
+        let growth = Self::load(path)?;
+        growth.check_bounds(path, &mut has)?;
         if let Some(cell) = growth.full_pass.iter().find(|c| !has(c)) {
             bail!("{}: full_pass: unknown cell {cell:?}", path.display());
         }
@@ -176,7 +181,9 @@ impl Growth {
             let seen = |r: &BTreeMap<String, f64>| r.keys().any(|k| k.split('/').next() == Some(c));
             table.cell(c).is_some() || order.contains(&c) || run.pr.runs.iter().any(seen)
         };
-        Self::load_checked(path, has)
+        let growth = Self::load(path)?;
+        growth.check_bounds(path, has)?;
+        Ok(growth)
     }
 
     pub fn is_enabled(&self) -> bool {

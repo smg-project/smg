@@ -1111,16 +1111,21 @@ fn report_refuses_an_explicit_growth_bound_for_an_unknown_cell() {
 }
 
 #[test]
-fn report_refuses_an_explicit_growth_full_pass_for_an_unknown_cell() {
+fn report_preserves_legacy_full_pass_for_an_unselected_custom_cell() {
     let dir = tempfile::tempdir().unwrap();
     let no_bars = dir.path().join("no-bars.toml");
-    let bad_full_pass = dir.path().join("bad-full-pass.toml");
-    let good_full_pass = dir.path().join("good-full-pass.toml");
     let custom_full_pass = dir.path().join("custom-full-pass.toml");
+    let custom_with_flat = dir.path().join("custom-with-flat.toml");
+    let good_full_pass = dir.path().join("good-full-pass.toml");
     fs::write(&no_bars, "").unwrap();
     fs::write(
-        &bad_full_pass,
-        "per_candidate_under = 1.02\nfull_pass = [\"admited\"]\n",
+        &custom_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &custom_with_flat,
+        "flat_under = 1.02\nper_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
     )
     .unwrap();
     fs::write(
@@ -1128,11 +1133,38 @@ fn report_refuses_an_explicit_growth_full_pass_for_an_unknown_cell() {
         "per_candidate_under = 1.02\nfull_pass = [\"admitted\"]\n",
     )
     .unwrap();
-    fs::write(
-        &custom_full_pass,
-        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+
+    let plain_over = results(
+        &[],
+        &[
+            ("plain/64/valgrind_instructions_per_decision", &[1_000.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[1_200.0]),
+        ],
+    );
+    let unselected_ok = pages(
+        &plain_over,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&custom_full_pass),
+        &FailingMetrics::default(),
     )
     .unwrap();
+    assert_eq!(unselected_ok.code, 0);
+
+    let flat_fails = pages(
+        &plain_over,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&custom_with_flat),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(flat_fails.code, 1);
+
     let over = results(
         &[],
         &[
@@ -1143,26 +1175,6 @@ fn report_refuses_an_explicit_growth_full_pass_for_an_unknown_cell() {
             ),
         ],
     );
-    let err = match pages(
-        &over,
-        &["admitted"],
-        &[],
-        None,
-        Some(&no_bars),
-        Some(&bad_full_pass),
-        &FailingMetrics::default(),
-    ) {
-        Ok(out) => panic!(
-            "misspelled full_pass must fail, got code {}:\n{}",
-            out.code, out.scaling
-        ),
-        Err(err) => format!("{err:#}"),
-    };
-    assert!(
-        err.contains("admited") && err.contains("full_pass"),
-        "{err}"
-    );
-
     let failed = pages(
         &over,
         &["admitted"],

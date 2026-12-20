@@ -1,5 +1,5 @@
 use gateway_perf::cells::Results;
-use grand_central_perf::cells::{CellRecord, RESULTS_FILE};
+use grand_central_perf::cells::{CellRecord, HEAD_CELLS_FILE, RESULTS_FILE};
 
 use super::*;
 
@@ -290,10 +290,28 @@ fn report_subcommand_refuses_a_misspelled_explicit_growth_bound() {
         "{err}"
     );
 
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let legacy_full_pass = dir.path().join("legacy-full-pass.toml");
+    fs::write(
+        &legacy_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    let legacy_cmd = ReportCmd {
+        out: dir.path().to_path_buf(),
+        gates: None,
+        bars: Some(no_bars),
+        growth: Some(legacy_full_pass),
+        fail_on: Vec::new(),
+    };
+    assert_eq!(run_report(&legacy_cmd).unwrap(), 0);
+
+    fs::write(dir.path().join(HEAD_CELLS_FILE), "[\"cache-aware-held\"]").unwrap();
     let bad_full_pass = dir.path().join("bad-full-pass.toml");
     fs::write(
         &bad_full_pass,
-        "per_candidate_under = 1.02\nfull_pass = [\"admited\"]\n",
+        "per_candidate_under = 1.02\nfull_pass = [\"admitted-typo\"]\n",
     )
     .unwrap();
     let fp_cmd = ReportCmd {
@@ -305,7 +323,7 @@ fn report_subcommand_refuses_a_misspelled_explicit_growth_bound() {
     };
     let fp_err = format!("{:#}", run_report(&fp_cmd).unwrap_err());
     assert!(
-        fp_err.contains("admited") && fp_err.contains("full_pass"),
+        fp_err.contains("admitted-typo") && fp_err.contains("full_pass"),
         "{fp_err}"
     );
 }

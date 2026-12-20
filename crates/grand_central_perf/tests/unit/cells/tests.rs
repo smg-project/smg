@@ -1815,10 +1815,86 @@ fn a_filtered_custom_head_run_replays_its_explicit_growth_file_through_finished(
     not(target_os = "linux"),
     ignore = "a run with no memory read fails; only Linux has /proc"
 )]
+fn legacy_filtered_run_without_head_cells_replays_custom_full_pass_through_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("custom-cell", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let full_pass_only = dir.path().join("full-pass-only.toml");
+    let full_pass_with_flat = dir.path().join("full-pass-with-flat.toml");
+    let bad_bound = dir.path().join("bad-bound.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &full_pass_only,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &full_pass_with_flat,
+        "flat_under = 1.02\nper_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &bad_bound,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    assert_eq!(
+        run_cells(&asked, None, Some(&no_bars), Some(&full_pass_only)).unwrap(),
+        0
+    );
+    fs::remove_file(out.join(HEAD_CELLS_FILE)).unwrap();
+
+    let failing = FailingMetrics::default();
+    let (replayed, warned) =
+        finished(&out, None, Some(&no_bars), Some(&full_pass_only), &failing).unwrap();
+    assert_eq!((replayed.code, warned), (0, 0));
+
+    let (with_flat, warned) = finished(
+        &out,
+        None,
+        Some(&no_bars),
+        Some(&full_pass_with_flat),
+        &failing,
+    )
+    .unwrap();
+    assert_eq!((with_flat.code, warned), (0, 0));
+
+    let bad_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bad_bound), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(
+        bad_err.contains("cache-aware-hled") && bad_err.contains("bound"),
+        "{bad_err}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
 fn failed_initial_head_cells_write_does_not_publish_results_json() {
     let dir = tempfile::tempdir().unwrap();
     let table_cells = cell("plain", "", "");
-    let program = stand_in("1.0000");
+    let ran = dir.path().join("ran");
+    let program = format!(
+        "#!/bin/sh\n: > '{}'\n{}",
+        ran.display(),
+        stand_in("1.0000").strip_prefix("#!/bin/sh\n").unwrap()
+    );
     let base = side("base", &dir.path().join("base"), &table_cells, &program);
     let head = side("pr", &dir.path().join("head"), &table_cells, &program);
     let out = dir.path().join("out");
@@ -1831,7 +1907,12 @@ fn failed_initial_head_cells_write_does_not_publish_results_json() {
     let bars = Bars::default();
     let growth = Growth::default();
     let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("no counters") };
-    assert!(run_cells_with(&asked, &gates, &bars, &growth, &no_counts).is_err());
+    let err = format!(
+        "{:#}",
+        run_cells_with(&asked, &gates, &bars, &growth, &no_counts).unwrap_err()
+    );
+    assert!(err.contains(HEAD_CELLS_FILE), "{err}");
+    assert!(!ran.exists(), "must fail before measuring any cell");
     assert!(!out.join(CELLS_FILE).exists());
     assert!(!out.join(RESULTS_FILE).exists());
 }
