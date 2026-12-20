@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use prost::Message as _;
+use smg_worker::identity::basic::{CONTEXT_WINDOW_LABELS, MODEL_MAX_MODEL_LENS_LABEL};
 
 pub(crate) use crate::service::protocol::told_rows::{
     demand_facts, narrow, offer, refused, told_change, told_row, Refused,
@@ -23,7 +24,7 @@ use crate::{
         Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
-    worker_host::{runtime, takes_images, unstated_end, wire_number},
+    worker_host::{runtime, takes_images, unstated_end, wire_number, CARD_CONTEXT_LENGTHS_LABEL},
 };
 
 const NEW_WIRE: Refused = refused("spec.wire", "a new row names its one wire");
@@ -478,6 +479,12 @@ pub(crate) fn room(
 }
 
 fn label(name: &str, value: &str, path: &'static str) -> Result<(), Refused> {
+    if name == CARD_CONTEXT_LENGTHS_LABEL || name == MODEL_MAX_MODEL_LENS_LABEL {
+        return Err(refused(
+            path,
+            "label key is reserved for internal worker metadata",
+        ));
+    }
     if name.len() > KEY_BYTES {
         return Err(refused(path, "a label's key is at most 128 bytes"));
     }
@@ -932,6 +939,14 @@ pub(crate) fn patch(
     }
     for name in &request.remove_labels {
         labels.remove(name);
+    }
+    if request
+        .labels
+        .keys()
+        .chain(request.remove_labels.iter())
+        .any(|k| CONTEXT_WINDOW_LABELS.contains(&k.as_str()))
+    {
+        labels.remove(CARD_CONTEXT_LENGTHS_LABEL);
     }
     let labels = if labels == standing.labels {
         None

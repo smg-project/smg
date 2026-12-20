@@ -523,7 +523,7 @@ pub fn validate_reserved_model_limits_label(
 }
 
 /// Retains only entries of `raw` for `installed` model IDs, keeping a sentinel when the full
-/// discovery response reported multiple differing limits.
+/// discovery response was incomplete or reported differing limits.
 pub fn filter_model_limits_label(raw: &str, installed: &[ModelCard]) -> Option<String> {
     let parsed: HashMap<String, u64> = serde_json::from_str(raw).ok()?;
     let mut all_vals = parsed.values().copied().filter(|&n| n > 0);

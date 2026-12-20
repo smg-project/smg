@@ -393,15 +393,30 @@ async fn read_model_list_and_path_guarded(
 
 fn record_model_max_lens(labels: &mut HashMap<String, String>, models: &ModelsResponse) {
     let mut per_model = std::collections::BTreeMap::new();
+    for entry in &models.data {
+        if let (Some(id), Some(len)) = (
+            entry.id.as_deref().filter(|id| !id.is_empty()),
+            entry.max_model_len.filter(|&n| n > 0),
+        ) {
+            per_model.entry(id).or_insert(len);
+        }
+    }
     let mut incomplete = false;
     for entry in &models.data {
-        if let Some(id) = entry.id.as_deref().filter(|id| !id.is_empty()) {
-            match entry.max_model_len.filter(|&n| n > 0) {
-                Some(len) => {
-                    per_model.entry(id).or_insert(len);
-                }
-                None => incomplete = true,
-            }
+        let Some(id) = entry.id.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if per_model.contains_key(id) {
+            continue;
+        }
+        if let Some(len) = entry
+            .parent
+            .as_deref()
+            .and_then(|parent| per_model.get(parent).copied())
+        {
+            per_model.insert(id, len);
+        } else {
+            incomplete = true;
         }
     }
     if !per_model.is_empty() {

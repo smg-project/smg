@@ -9,6 +9,7 @@ pub(super) struct ModelsResponseEntry {
     pub owned_by: Option<String>,
     pub id: Option<String>,
     pub root: Option<String>,
+    pub parent: Option<String>,
     pub max_model_len: Option<usize>,
 }
 

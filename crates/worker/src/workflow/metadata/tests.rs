@@ -781,3 +781,35 @@ async fn http_discovery_records_per_model_max_model_len_by_canonical_id() {
         Some(r#"{"":0,"a":8192}"#)
     );
 }
+
+#[tokio::test]
+async fn http_discovery_resolves_adapter_parent_limit_independently_of_order() {
+    use http::StatusCode;
+
+    let client = worker_client();
+    let base_first = serve_json_routes(vec![(
+        "/v1/models",
+        StatusCode::OK,
+        serde_json::json!({"data": [
+            {"id": "base", "max_model_len": 32768},
+            {"id": "sql-lora", "parent": "base"}
+        ]}),
+    )])
+    .await;
+    let adapter_first = serve_json_routes(vec![(
+        "/v1/models",
+        StatusCode::OK,
+        serde_json::json!({"data": [
+            {"id": "sql-lora", "parent": "base"},
+            {"id": "base", "max_model_len": 32768}
+        ]}),
+    )])
+    .await;
+    for url in [base_first, adapter_first] {
+        let labels = model_list_labels(&client, &url, None).await;
+        assert_eq!(
+            label(&labels, MODEL_MAX_MODEL_LENS_LABEL),
+            Some(r#"{"base":32768,"sql-lora":32768}"#)
+        );
+    }
+}

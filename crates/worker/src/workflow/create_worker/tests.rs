@@ -2284,10 +2284,28 @@ async fn create_local_worker_incomplete_catalog_is_order_independent_and_keeps_s
         assert!(kept.contains(r#""":0"#), "{name}: {kept}");
         let mut before = worker.metadata().spec.labels.clone();
         before.insert(MODEL_MAX_MODEL_LENS_LABEL.to_string(), kept.clone());
-        let (b_after, b_changed) =
-            card_for_worker_labels(worker.as_ref(), &models[1], &before, &before);
-        assert_eq!(b_after.context_length, None, "{name}");
-        assert!(b_changed.is_empty(), "{name}");
+        let mut gained = worker.metadata().spec.labels.clone();
+        gained.insert(
+            MODEL_MAX_MODEL_LENS_LABEL.to_string(),
+            r#"{"a":8192,"b":4096}"#.to_string(),
+        );
+        let (a_gained, a_gained_changed) =
+            card_for_worker_labels(worker.as_ref(), &models[0], &before, &gained);
+        let (b_gained, b_gained_changed) =
+            card_for_worker_labels(worker.as_ref(), &models[1], &before, &gained);
+        assert_eq!(a_gained.context_length, Some(8192), "{name}");
+        assert!(a_gained_changed.is_empty(), "{name}");
+        assert_eq!(b_gained.context_length, Some(4096), "{name}");
+        assert_eq!(b_gained_changed, ["context_length"], "{name}");
+
+        let (a_lost, a_lost_changed) =
+            card_for_worker_labels(worker.as_ref(), &a_gained, &gained, &before);
+        let (b_lost, b_lost_changed) =
+            card_for_worker_labels(worker.as_ref(), &b_gained, &gained, &before);
+        assert_eq!(a_lost.context_length, Some(8192), "{name}");
+        assert!(a_lost_changed.is_empty(), "{name}");
+        assert_eq!(b_lost.context_length, None, "{name}");
+        assert_eq!(b_lost_changed, ["context_length"], "{name}");
     }
 }
 

@@ -585,3 +585,86 @@ fn http_card_context_lengths_round_trip_through_facts_and_object() {
     assert_eq!(cards[2].context_length, None);
     assert_eq!(facts(rebuilt_multi.as_ref(), None), multi_facts);
 }
+
+#[test]
+fn http_card_context_lengths_label_respects_membership_value_and_label_bounds() {
+    use smg_worker::model_card::ModelCard;
+
+    use crate::worker_host::found::facts;
+
+    let mut cards: Vec<ModelCard> = (0..819)
+        .map(|i| ModelCard::new(format!("m{i}")).with_context_length(8_192))
+        .collect();
+    cards.push(ModelCard::new("m819").with_context_length(4_096));
+    let many_models = <BasicWorkerBuilder>::new(URL)
+        .connection_mode(ConnectionMode::Http)
+        .models(cards)
+        .label("max_model_len", "8192")
+        .build();
+    let many_facts = facts(&many_models, None);
+    assert!(!many_facts.labels.contains_key(CARD_CONTEXT_LENGTHS_LABEL));
+    many_facts
+        .bounded(&Registrant::Control)
+        .expect("820-model HTTP row must stay within label value bounds");
+
+    let mut full_labels = <BasicWorkerBuilder>::new(URL)
+        .connection_mode(ConnectionMode::Http)
+        .models(vec![
+            ModelCard::new("a").with_context_length(8_192),
+            ModelCard::new("b").with_context_length(4_096),
+        ]);
+    for i in 0..WorkerFacts::LABELS {
+        full_labels = full_labels.label(format!("k{i}"), "v");
+    }
+    let full_worker = full_labels.build();
+    let full_facts = facts(&full_worker, None);
+    assert_eq!(full_facts.labels.len(), WorkerFacts::LABELS);
+    assert!(!full_facts.labels.contains_key(CARD_CONTEXT_LENGTHS_LABEL));
+    full_facts
+        .bounded(&Registrant::Control)
+        .expect("128-label HTTP row must stay within label count bounds");
+}
+
+#[test]
+fn as_built_preserves_window_order_after_set_models_reorder() {
+    use smg_worker::model_card::ModelCard;
+
+    use crate::worker_host::found::{as_built, facts};
+
+    let worker = <BasicWorkerBuilder>::new(URL)
+        .connection_mode(ConnectionMode::Http)
+        .models(vec![
+            ModelCard::new("a").with_context_length(8_192),
+            ModelCard::new("b").with_context_length(4_096),
+        ])
+        .label("max_model_len", "8192")
+        .build();
+    worker.set_models(vec![
+        ModelCard::new("b").with_context_length(4_096),
+        ModelCard::new("a").with_context_length(8_192),
+    ]);
+    let current = row(facts(&worker, None));
+    let rebuilt = object(&as_built(&current, &worker));
+    assert_eq!(rebuilt.context_length("b"), Some(4_096));
+    assert_eq!(rebuilt.context_length("a"), Some(8_192));
+}
+
+#[test]
+fn grpc_row_ignores_http_card_context_lengths_label() {
+    let grpc = WorkerFacts {
+        wire_modes: WireModes::GRPC,
+        models: vec!["m".to_owned()],
+        labels: BTreeMap::from([
+            ("max_model_len".to_owned(), "8192".to_owned()),
+            (CARD_CONTEXT_LENGTHS_LABEL.to_owned(), "4096".to_owned()),
+        ]),
+        ..at("grpc://w:50051")
+    };
+    let rebuilt = object(&row(grpc));
+    assert_eq!(rebuilt.context_length("m"), Some(8_192));
+    assert!(!rebuilt
+        .metadata()
+        .spec
+        .labels
+        .contains_key(CARD_CONTEXT_LENGTHS_LABEL));
+}

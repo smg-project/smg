@@ -220,7 +220,10 @@ fn labels(
                 .map(|w| w.map_or(String::new(), |n| n.to_string()))
                 .collect::<Vec<_>>()
                 .join(",");
-            labels.insert(CARD_CONTEXT_LENGTHS_LABEL.to_owned(), encoded);
+            if labels.len() < WorkerFacts::LABELS && encoded.len() <= WorkerFacts::LABEL_VALUE_BYTES
+            {
+                labels.insert(CARD_CONTEXT_LENGTHS_LABEL.to_owned(), encoded);
+            }
         }
     }
     match spec.pairing_protocol.as_deref().map(str::trim) {
@@ -253,14 +256,14 @@ pub(super) fn untold_engine_id(worker: &dyn Worker) -> Option<String> {
 
 pub(super) fn as_built(row: &WorkerRow, worker: &dyn Worker) -> WorkerRow {
     let spec = &worker.metadata().spec;
-    let windows: Vec<Option<u32>> = spec
-        .models
-        .all()
-        .iter()
-        .map(|c| c.context_length.filter(|&w| w > 0))
-        .collect();
+    let preserved = row.facts.labels.get(CARD_CONTEXT_LENGTHS_LABEL).cloned();
     let mut row = row.clone();
-    row.facts.labels = labels(spec, spec.kv_engine_id.clone(), &windows);
+    row.facts.labels = labels(spec, spec.kv_engine_id.clone(), &[]);
+    if let Some(windows) = preserved {
+        row.facts
+            .labels
+            .insert(CARD_CONTEXT_LENGTHS_LABEL.to_owned(), windows);
+    }
     row
 }
 

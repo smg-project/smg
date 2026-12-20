@@ -19,7 +19,7 @@ pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
-pub(super) const CARD_CONTEXT_LENGTHS_LABEL: &str = "smg.ai/gc-card-context-lengths";
+pub(crate) const CARD_CONTEXT_LENGTHS_LABEL: &str = "smg.ai/gc-card-context-lengths";
 
 /// Start at the row's status without host aliases, credentials or an engine connector.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
@@ -80,9 +80,11 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
     if ranked {
         spec.dp_base_url = Some(address.to_owned());
     }
+    let is_http = wire(*wire_modes) == ConnectionMode::Http;
     let card_windows = spec
         .labels
         .remove(CARD_CONTEXT_LENGTHS_LABEL)
+        .filter(|_| is_http)
         .and_then(|raw| parse_card_windows(&raw, models.len()));
     // Rows hold no operator cards or aliases. Host aliases map to model ids. No ids means
     // a wildcard. Labels can supply card windows independently of the row's demand window.
