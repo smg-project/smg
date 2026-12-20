@@ -1554,14 +1554,14 @@ def test_a_renamed_wire_file_does_not_hide_an_older_lines_copy(mod, tmp_path):
         git(root, "add", "-A")
         git(root, "commit", "-q", "-m", subject)
 
-    def check():
+    def check(mode="check"):
         crates = (
             mod.crate("smg", "model_gateway"),
             mod.crate("wire", "crates/wire", "wire", wire=("crates/wire/proto/",)),
         )
         stream = io.StringIO()
         code = mod.run(
-            root, "v1.0.0", "check", None, mod.Out(stream), crates=crates, packages=(), mirrors=()
+            root, "v1.0.0", mode, None, mod.Out(stream), crates=crates, packages=(), mirrors=()
         )
         return code, stream.getvalue()
 
@@ -1590,6 +1590,28 @@ def test_a_renamed_wire_file_does_not_hide_an_older_lines_copy(mod, tmp_path):
     code, out = check()
     assert code == 1, out
     assert "but v0.2.3 is inside ^0.2.1 [minor]" in out
+
+    # A newer line publishes 0.2.4 differing only by that pure rename: back at 0.2.3 over v1.0.0's
+    # files, ^0.2.3 overlaps 0.2.4 first, but 0.2.4 has zero non-rename file changes and must not
+    # hide v0.9.1's incompatible 0.2.1.
+    git(root, "checkout", "-q", "-b", "rename_line")
+    put(root, "Cargo.toml", root_manifest({"wire": "0.2.4"}))
+    put(root, "crates/wire/Cargo.toml", manifest("wire", "0.2.4"))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "chore(wire): 0.2.4 with renamed proto")
+    git(root, "tag", "v1.1.0")
+    git(root, "checkout", "-q", "main")
+    git(root, "mv", "crates/wire/proto/renamed.proto", "crates/wire/proto/common.proto")
+    git(root, "commit", "-q", "-m", "chore(wire): restore common.proto")
+    code, out = check()
+    assert code == 1, out
+    assert "but v0.2.3 is inside ^0.2.1 [minor]" in out
+    code, out = check("fix")
+    assert code == 0, out
+    assert mod.read_version("cargo", (root / "crates/wire/Cargo.toml").read_text(), "") == "0.3.0"
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out
 
 
 def test_breaking_commits_step_by_breaking_level(mod, tmp_path):

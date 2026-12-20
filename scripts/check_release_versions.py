@@ -618,13 +618,14 @@ def check(
         verdict.files_changed = files_changed(repo, carrier, component)
     alone = None
     if verdict.files_changed == 0 and carrier is None:
-        # A version written by hand over the comparison tag's own files can still sit inside the
-        # caret of a version another line published with other wire files: the files are counted
-        # against that line's copy, and the bumped path below asks for the step. The comparison
+        # A version written by hand over the comparison tag's own files can still overlap the
+        # caret of a version another line published with other wire files: scan newest first until
+        # one has non-rename file changes, and count the files against that copy. The comparison
         # tag's own copy is this code, a rename aside, so it is no candidate here.
-        alone = published_inside(verdict, own=False)
-        if alone is not None:
-            verdict.files_changed = files_changed(repo, tagged[alone], component)
+        for candidate in overlapping_wire_conflicts(verdict, own=False):
+            if changed := files_changed(repo, verdict.wire_conflicts[candidate], component):
+                alone, verdict.files_changed = candidate, changed
+                break
     if verdict.files_changed == 0:
         # Changed since the comparison tag, at a version another line's tag carries with this very
         # code: nothing to publish, but the workspace pin still has to follow the version (the
@@ -689,17 +690,22 @@ def wire_caret_overlaps(published: str, version: str) -> bool:
     )
 
 
+def overlapping_wire_conflicts(verdict: Verdict, *, own: bool = True) -> Iterable[str]:
+    """Published versions (newest first) whose wire files differ from HEAD's and whose caret
+    overlaps ``verdict.version``. With ``own`` false the given tag's version is skipped."""
+    for version in verdict.wire_conflicts:
+        if not own and version == verdict.tag_version:
+            continue
+        if wire_caret_overlaps(version, verdict.version):
+            yield version
+
+
 def published_inside(verdict: Verdict, *, own: bool = True) -> str | None:
     """The newest published version whose caret overlaps the version written by hand while the
     wire files differ from that version's own: the given tag's, or the version of a tag another
     release line made. A dependent resolves to incompatible wire files either way.
     With ``own`` false the given tag's version is no candidate."""
-    for version in verdict.wire_conflicts:
-        if not own and version == verdict.tag_version:
-            continue
-        if wire_caret_overlaps(version, verdict.version):
-            return version
-    return None
+    return next(iter(overlapping_wire_conflicts(verdict, own=own)), None)
 
 
 # --- the report, the proposal, the fixes --------------------------------------
