@@ -490,3 +490,70 @@ fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     let turned = asked(&bed, (9, GATEWAY), Some(ticket), false);
     assert!(turned.pick().is_some(), "by the whole room: {turned:?}");
 }
+
+#[test]
+fn controller_for_ticket_keeps_aged_reserved_headroom_after_close_admission() {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.generation = 1;
+    let written = serde_json::json!({
+        "share": 1.0,
+        "load_limits": {
+            "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
+                { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+            ],
+        },
+    });
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    document.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[])
+        .expect("the document validates for a host that holds requests");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(spec).expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+
+    let first = asked(&bed, (1, GATEWAY), None, false);
+    assert!(
+        first.pick().is_some(),
+        "first request fills worker to 1: {first:?}"
+    );
+    let ticket = ticket_of(&asked(&bed, (2, GATEWAY), None, false));
+
+    let aged_at = Instant::now() + Duration::from_millis(60);
+    bed.0.with_snapshot(|world| world.applied().sweep(aged_at));
+    let ungranted = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+
+    bed.0
+        .with_snapshot(|world| world.applied().front().close_admission());
+
+    let closed = asked(&bed, (3, GATEWAY), Some(ungranted), false);
+    assert!(
+        matches!(closed, Decision::Shed(_)),
+        "ungranted waiting ticket must shed after close: {closed:?}"
+    );
+    let wrong_gateway = asked(&bed, (4, OTHER), Some(ticket), false);
+    assert!(
+        matches!(wrong_gateway, Decision::Shed(_)),
+        "wrong gateway must not claim aged headroom after close: {wrong_gateway:?}"
+    );
+    let turned = asked(&bed, (2, GATEWAY), Some(ticket), false);
+    assert!(
+        turned.pick().is_some(),
+        "already-granted aged turn must pick reserved headroom after close_admission: {turned:?}"
+    );
+}

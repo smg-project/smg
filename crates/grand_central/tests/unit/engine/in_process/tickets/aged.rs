@@ -504,3 +504,156 @@ fn a_starved_turn_is_told_to_its_gateways_session() {
     assert_eq!(turns.take(), [low]);
     assert_eq!(stands(&tickets, high), None);
 }
+
+#[test]
+fn a_starved_turn_keeps_reserved_headroom_across_close() {
+    let spec = ageing(&[entry((-100, -100), 500)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let at_age = now + AGE;
+    let normal = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, at_age));
+    let ungranted = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, at_age));
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), at_age);
+    assert_eq!(stands(&tickets, low), Some(Wait::Now));
+    assert_eq!(stands(&tickets, normal), Some(Wait::Now));
+    assert_eq!(stands(&tickets, ungranted), None);
+
+    let room_num = spec.pool().number();
+    assert_eq!(tickets.reserved_room(low, GatewayId::LOCAL), Some(room_num));
+    assert_eq!(tickets.reserved_room(normal, GatewayId::LOCAL), None);
+    assert_eq!(tickets.reserved_room(ungranted, GatewayId::LOCAL), None);
+
+    let closed_at = at_age + Duration::from_secs(1);
+    assert_eq!(tickets.close(&spec, closed_at), Some(1));
+    assert_eq!(tickets.close(&spec, closed_at), None);
+    let closed_ends = ended(spec.pool());
+    assert_eq!(closed_ends.len(), 3);
+    assert!(closed_ends
+        .iter()
+        .all(|(_, end, _)| *end == TicketEnd::Closed));
+
+    assert_eq!(
+        tickets.reserved_room(low, GatewayId::LOCAL),
+        Some(room_num),
+        "already-granted aged turn must retain reserved_room after close"
+    );
+    assert_eq!(
+        tickets.reserved_room(low, GatewayId(9)),
+        None,
+        "wrong gateway must not see reserved_room after close"
+    );
+    assert_eq!(
+        tickets.reserved_room(normal, GatewayId::LOCAL),
+        None,
+        "ordinary turn must not gain reserved_room after close"
+    );
+    assert_eq!(
+        tickets.reserved_room(ungranted, GatewayId::LOCAL),
+        None,
+        "closed waiting ticket must not hold reserved_room"
+    );
+    assert!(
+        matches!(
+            tickets.inspect_ticket(
+                (low, GatewayId::LOCAL, LeaseId::OWN),
+                (ADMISSION, MODEL, 1),
+                spec.pool(),
+                &spec,
+                closed_at,
+            ),
+            TicketState::Reserved(r) if r == room_num
+        ),
+        "inspect_ticket must report Reserved for aged turn after close"
+    );
+    assert!(
+        matches!(
+            tickets.inspect_ticket(
+                (normal, GatewayId::LOCAL, LeaseId::OWN),
+                (ADMISSION, MODEL, 1),
+                spec.pool(),
+                &spec,
+                closed_at,
+            ),
+            TicketState::Continue
+        ),
+        "ordinary turn must inspect as Continue after close"
+    );
+    assert!(
+        matches!(
+            tickets.inspect_ticket(
+                (ungranted, GatewayId::LOCAL, LeaseId::OWN),
+                (ADMISSION, MODEL, 1),
+                spec.pool(),
+                &spec,
+                closed_at,
+            ),
+            TicketState::Continue
+        ),
+        "closed waiting ticket must inspect as Continue after close"
+    );
+
+    let (passed, aged) = tickets.admit_with_aged(&again(-100, low), spec.pool(), &spec, closed_at);
+    assert_eq!(
+        passed,
+        Admitted::Passed {
+            booked: Some((PART, 1))
+        }
+    );
+    assert!(aged, "admit_with_aged must keep aged headroom after close");
+
+    let (passed, aged) =
+        tickets.admit_with_aged(&again(-10, normal), spec.pool(), &spec, closed_at);
+    assert_eq!(
+        passed,
+        Admitted::Passed {
+            booked: Some((PART, 1))
+        }
+    );
+    assert!(!aged, "ordinary turn must not report aged after close");
+
+    let (admitted, aged) =
+        tickets.admit_with_aged(&again(-100, ungranted), spec.pool(), &spec, closed_at);
+    assert!(matches!(admitted, Admitted::Closed { .. }));
+    assert!(!aged);
+    assert!(tickets.give_up(ungranted, &spec, closed_at));
+    assert_eq!(
+        ended(spec.pool()),
+        closed_ends,
+        "take-up and give-up after close must count nothing"
+    );
+}
+
+#[test]
+fn a_closed_starved_turn_has_no_reserved_headroom_on_a_later_document() {
+    let before = ageing(&[entry((-100, -100), 500)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), before.pool(), &before, now));
+    let at_age = now + AGE;
+    before.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, before.pool(), at_age);
+    assert_eq!(tickets.close(&before, at_age), Some(0));
+
+    let after = ageing(&[entry((-100, -100), 500)]).later();
+    tickets.pushing().applied(&after, at_age);
+    assert_ne!(before.pool().number(), after.pool().number());
+    assert_eq!(
+        tickets.reserved_room(low, GatewayId::LOCAL),
+        Some(before.pool().number())
+    );
+    assert!(matches!(
+        tickets.inspect_ticket(
+            (low, GatewayId::LOCAL, LeaseId::OWN),
+            (ADMISSION, MODEL, 1),
+            after.pool(),
+            &after,
+            at_age,
+        ),
+        TicketState::Continue
+    ));
+    let (passed, aged) = tickets.admit_with_aged(&again(-100, low), after.pool(), &after, at_age);
+    assert_eq!(passed, Admitted::Passed { booked: None });
+    assert!(!aged);
+    assert!(ended(after.pool()).is_empty());
+}
