@@ -1447,6 +1447,32 @@ fn read_only_tool(server: &str) -> ToolEntry {
     ToolEntry::from_server_tool(server, tool)
 }
 
+fn read_http_request(socket: &mut std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    use std::io::Read;
+
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buf[..n]);
+        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|length| length.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if request.len() >= end + 4 + length {
+            return Some((head, request.split_off(end + 4)));
+        }
+    }
+}
+
 struct LateServer {
     url: String,
     handshakes: Arc<AtomicUsize>,
@@ -1494,26 +1520,8 @@ impl LateServer {
             thread,
         };
 
-        let mut request = Vec::new();
-        let mut buf = [0u8; 4096];
-        let (head, body) = loop {
-            let n = socket.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                return;
-            }
-            request.extend_from_slice(&buf[..n]);
-            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-            let length = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|length| length.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if request.len() >= end + 4 + length {
-                break (head, request.split_off(end + 4));
-            }
+        let Some((head, body)) = read_http_request(&mut socket) else {
+            return;
         };
         if !head.starts_with("post ") {
             let _ = socket.write_all(
@@ -1524,6 +1532,7 @@ impl LateServer {
         let request: Value = serde_json::from_slice(&body).unwrap_or_default();
         let method = request["method"].as_str().unwrap_or_default();
         if method == "initialize" && handshakes.fetch_add(1, Ordering::AcqRel) < unanswered {
+            let mut buf = [0u8; 4096];
             let _ = socket.read(&mut buf);
             return;
         }
@@ -2737,28 +2746,10 @@ impl DynamicListServer {
     }
 
     fn answer(mut socket: std::net::TcpStream, deletes: &AtomicUsize, outcome: ListToolsOutcome) {
-        use std::io::{Read, Write};
+        use std::io::Write;
 
-        let mut request = Vec::new();
-        let mut buf = [0u8; 4096];
-        let (head, body) = loop {
-            let n = socket.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                return;
-            }
-            request.extend_from_slice(&buf[..n]);
-            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-            let length = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|length| length.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if request.len() >= end + 4 + length {
-                break (head, request.split_off(end + 4));
-            }
+        let Some((head, body)) = read_http_request(&mut socket) else {
+            return;
         };
         if head.starts_with("delete ") {
             deletes.fetch_add(1, Ordering::AcqRel);
@@ -2919,4 +2910,119 @@ async fn request_context_add_dynamic_server_allows_empty_tool_list() {
         .collect();
     assert_eq!(listed, vec!["base_tool".to_string()]);
     assert_eq!(server.deletes.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_replaces_stale_tools_when_reregistered_empty() {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let empty_server = DynamicListServer::start(ListToolsOutcome::Empty);
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-rereg-empty",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let streamable = |name: &str, url: &str| McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: url.to_string(),
+            token: None,
+            headers: HashMap::new(),
+        },
+        ..sse_server(name, url)
+    };
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    ctx.add_dynamic_server(&streamable("dyn-other", &with_tools.url))
+        .await
+        .expect("other server registration succeeds");
+
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &empty_server.url))
+        .await
+        .expect("re-registration with empty tools succeeds");
+
+    let mut listed: Vec<(String, String)> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.server_key().to_string(),
+                entry.tool_name().to_string(),
+            )
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            ("dyn-other".to_string(), "lookup".to_string()),
+            ("static".to_string(), "base_tool".to_string()),
+        ]
+    );
+    let mut keys = ctx.dynamic_server_keys();
+    keys.sort();
+    assert_eq!(keys, vec!["dyn-other".to_string(), "dyn-rereg".to_string()]);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_preserves_existing_tools_and_client_when_reregistration_fails(
+) {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let failing = DynamicListServer::start(ListToolsOutcome::Error("catalog unavailable"));
+    let orchestrator = McpOrchestrator::new_test();
+
+    let ctx = orchestrator.create_request_context(
+        "req-rereg-fail",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let streamable = |name: &str, url: &str| McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: url.to_string(),
+            token: None,
+            headers: HashMap::new(),
+        },
+        ..sse_server(name, url)
+    };
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    let before_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-rereg").unwrap());
+
+    let err = ctx
+        .add_dynamic_server(&streamable("dyn-rereg", &failing.url))
+        .await
+        .expect_err("failed re-registration must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-rereg") && message.contains("catalog unavailable")
+        ),
+        "unexpected error: {err:?}"
+    );
+    let after_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-rereg").unwrap());
+    assert!(Arc::ptr_eq(&before_client, &after_client));
+    let listed: Vec<(String, String)> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.server_key().to_string(),
+                entry.tool_name().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![("dyn-rereg".to_string(), "lookup".to_string())]
+    );
+    assert_eq!(failing.deletes.load(Ordering::Acquire), 1);
 }

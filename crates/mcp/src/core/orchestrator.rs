@@ -2167,8 +2167,9 @@ impl<'a> McpRequestContext<'a> {
                 )));
             }
         };
-        if !entries.is_empty() {
+        {
             let mut tools = self.dynamic_tools.write();
+            tools.retain(|name, _| name.server_key() != config.name);
             for entry in entries {
                 tools.insert(entry.qualified_name.clone(), entry);
             }
