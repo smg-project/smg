@@ -5466,12 +5466,11 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
     );
 }
 
-/// A thinking switch is a name the template reads from its context, where a
-/// request's kwargs reach it. LFM2.5's template reads `thinking` only as the
-/// loop-local it sets from a history message, and NVIDIA Nemotron Nano 9B
-/// v2's reads `enable_thinking` only as an attribute of the namespace it sets
-/// from the messages' `/think`: neither has a switch a request sets, and the
-/// parser starts where their prompts leave the model, inside `<think>`.
+/// A thinking switch is a name the template reads from its context. LFM2.5's
+/// template reads `thinking` only as a loop-local it sets from a history
+/// message, and NVIDIA Nemotron Nano 9B v2's reads `enable_thinking` only as a
+/// namespace attribute set from the messages' `/think`: neither has a switch,
+/// and the parser starts inside `<think>`, where their prompts leave it.
 #[test]
 fn a_switch_name_the_template_does_not_read_from_its_context_is_no_switch() {
     for template in [

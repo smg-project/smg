@@ -144,8 +144,7 @@ pub enum ThinkingToggle {
 /// template's own renders where they say
 /// (`ChatTemplateState::rendered_thinking_key`,
 /// `ChatTemplateState::rendered_thinking_default`): this is the answer
-/// where they do not, except that a state also drops a boolean key the
-/// template never reads from its context (see `ContextNames`).
+/// where they do not.
 pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
     if template.contains("think_begin_token")
         && template.contains("no_think")
@@ -172,12 +171,10 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
 }
 
 /// The boolean thinking switch the template's text names, and its default:
-/// `enable_thinking` where the template mentions it and reads it from its
-/// context (`reads`, see [`ContextNames`]), else `thinking` where
-/// `mentions_thinking_variable` finds it and the template reads it from its
-/// context; none otherwise. `set enable_thinking = thinking | default(true)`
-/// has none: it binds `enable_thinking`, and the text matcher does not see
-/// its `thinking`.
+/// `enable_thinking`, else a `thinking` variable, each only where the
+/// template reads it from its context (`reads`, see [`ContextNames`]).
+/// `set enable_thinking = thinking | default(true)` names none: it binds
+/// `enable_thinking`, and the text matcher does not see its `thinking`.
 fn boolean_thinking_switch(
     template: &str,
     reads: &dyn Fn(&str) -> bool,
@@ -1024,13 +1021,9 @@ fn detect_all(template: &str) -> Detected {
     }
 }
 
-/// AST detection of content format, think-in-prefill, whether the generation
-/// prompt leaves a think block open, the names the template reads (`None`
-/// where it did not parse), whether the root `set` statements build values
-/// that the template only writes ([`built_values_read_plainly`]), the names
-/// it reads from its context ([`ContextNames`]; `None` where it did not
-/// parse), and the pre-lowered source where its single-line concatenations
-/// were split.
+/// The answers [`detect_all`] takes from the template's AST, in the order it
+/// names them. Each `Option` is `None` where the template did not parse, and
+/// `lowered` also where no single-line concatenation was split.
 #[expect(
     clippy::type_complexity,
     reason = "one tuple of the AST's answers, named where `detect_all` takes it apart"
@@ -1087,19 +1080,11 @@ fn detect_all_with_ast(
     )
 }
 
-/// The names a template reads from its context, the ones a render's kwargs
-/// reach: a bare name read where no statement before it in its scope bound
-/// it. A `set` binds in its scope (the root, a loop's body, a macro's, a
-/// `with` block's), as do a loop's targets, a macro's name and parameters
-/// and an import; an attribute (`ns.enable_thinking`) is a read of its object
-/// alone. The walk follows the text, not a render's paths: a `set` in one
-/// branch of an `if`, in a loop's `else` body or in a block binds its name
-/// for the rest of the scope, where a render that skips it, or reads the name
-/// after the block, takes it from its context. LFM2.5's templates read
-/// `thinking` only as the loop-local they set from a history message, and
-/// NVIDIA Nemotron Nano 9B v2's reads `enable_thinking` only as an attribute
-/// of the namespace it sets from the messages' `/think`: neither name is one
-/// a request's kwargs set.
+/// The names a template reads from its context, where a request's kwargs
+/// reach: a bare name read before a `set`, loop target, macro parameter or
+/// import binds it in its scope (`ns.x` reads `ns`). The walk follows the
+/// text, not a render: a `set` binds for the rest of its scope, even one in an
+/// `if` branch, a loop's `else` or a block that the render skips or leaves.
 struct ContextNames<'a> {
     scopes: Vec<HashSet<&'a str>>,
     read: HashSet<&'a str>,
