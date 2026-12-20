@@ -7712,7 +7712,9 @@ async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
 
 #[tokio::test(start_paused = true)]
 async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_panicked() {
-    use std::{panic::panic_any, sync::atomic::AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::engine::in_process::hold::{step, Step};
 
     let spec: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
@@ -7765,8 +7767,30 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
     let mut p1 = place(&tokens40, None).expect("40 tokens fit");
     let g1 = p1.guard(None);
     let rx = place(&tokens40, None).expect("transient booking crosses 100/100");
-    let Err(Unplaced::Held(t)) = place(&tokens20, None) else {
+    let start = tokio::time::Instant::now().into_std();
+    let doc = engine.in_force();
+    let room = doc.room("batch", MODEL, FIRST).expect("admission room");
+    let facts = RequestFacts {
+        model: MODEL,
+        priority: -100,
+        prompt_tokens: 20,
+        ..RequestFacts::default()
+    };
+    let Step::Answer(Decision::Queue(q1)) = step(
+        engine.under(&doc),
+        &room,
+        &facts,
+        FIRST,
+        None,
+        None,
+        start,
+        true,
+    ) else {
         panic!("20-token ticket (cost 45) must queue at 130/100");
+    };
+    let t = Ticket {
+        id: q1.ticket,
+        max_wait_micros: q1.max_wait_micros,
     };
     let mut turn = pin!(engine.turn(t));
     let (woke, waker) = recording_waker();
@@ -7786,11 +7810,24 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
             panic_any("worker load panics during sizing");
         }
     });
-    let Err(Unplaced::Held(t2)) = place(&tokens20, None) else {
+    let Step::Answer(Decision::Queue(q2)) = step(
+        engine.under(&doc),
+        &room,
+        &facts,
+        FIRST,
+        None,
+        None,
+        start,
+        true,
+    ) else {
         panic!("sizing panic must hold arrival");
     };
     assert_eq!(panicked.load(Ordering::SeqCst), 1, "sizing read must panic");
-    engine.give_up(t2, ReleaseReason::ClientGone);
+    engine.tickets.give_up(q2.ticket, &*doc, start);
+    assert!(
+        turn.as_mut().poll(&mut cx).is_pending(),
+        "cancelling t2 at the fixed instant must not grant t early"
+    );
 
     tokio::time::advance(Duration::from_millis(200)).await;
     woke.0.store(false, Ordering::SeqCst);
