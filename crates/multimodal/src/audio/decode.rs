@@ -2279,4 +2279,189 @@ mod tests {
 
         DIRECT_WAV_WATCH_RATE.store(0, Ordering::SeqCst);
     }
+
+    /// 2,000 generated PCM16 WAV clips (mono/stereo, 0..=600 frames + multi-chunk edges, extremes,
+    /// trailing partial bytes, and chunked feeding) match the scalar reference and exact capacity.
+    #[test]
+    fn direct_wav_pcm16_extend_matches_scalar_and_symphonia_across_2000_clips_and_edges() {
+        const MONO_SCALE: f32 = 1.0 / 32768.0;
+        const STEREO_SCALE: f32 = 1.0 / 65536.0;
+        let max_bytes = 64 * 1024 * 1024;
+        let timeout = Duration::from_secs(30);
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_i16 = || -> i16 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) as i16
+        };
+
+        let edge_lens: &[usize] = &[
+            0,
+            1,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            255,
+            256,
+            257,
+            511,
+            512,
+            513,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET - 1,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET + 1,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET * 2 - 1,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET * 2,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET * 2 + 1,
+            4097,
+        ];
+
+        let assert_slice_bits = |a: &[f32], b: &[f32], tag: &str| {
+            let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+            let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(ab, bb, "{tag}: sample bits");
+        };
+
+        let mut clips_checked = 0_usize;
+        let mut multi_chunk_hits = 0_usize;
+        for channels in [1_u16, 2] {
+            let mut lens: Vec<usize> = (0..=600).collect();
+            lens.extend_from_slice(edge_lens);
+            while lens.len() < 1000 {
+                let n = (next_i16().unsigned_abs() as usize) % 2500 + 1;
+                lens.push(n);
+            }
+            for (idx, &frames) in lens.iter().take(1000).enumerate() {
+                let count = frames * usize::from(channels);
+                let mut pcm = Vec::with_capacity(count);
+                for k in 0..count {
+                    let s = match idx % 5 {
+                        0 => 0_i16,
+                        1 => i16::MAX,
+                        2 => i16::MIN,
+                        3 => {
+                            if k % 2 == 0 {
+                                i16::MIN
+                            } else {
+                                i16::MAX
+                            }
+                        }
+                        _ => next_i16(),
+                    };
+                    pcm.push(s);
+                }
+                let wav = wav_i16(16_000, channels, &pcm);
+                let got = try_decode_wav_pcm_mono_f32(&wav, max_bytes, Instant::now(), timeout);
+                if frames == 0 {
+                    assert!(got.is_none(), "empty WAV declines direct path");
+                    assert!(
+                        decode_audio_mono_f32_symphonia_only(
+                            Bytes::from(wav),
+                            max_bytes,
+                            Instant::now(),
+                            timeout,
+                        )
+                        .is_err(),
+                        "empty WAV must refuse"
+                    );
+                    clips_checked += 1;
+                    continue;
+                }
+                let decoded = got
+                    .expect("direct WAV path must take plain PCM16")
+                    .expect("non-empty PCM16 WAV decodes");
+                assert_eq!(decoded.sample_rate, 16_000);
+                assert_eq!(decoded.samples.len(), frames);
+                assert_eq!(
+                    decoded.samples.capacity(),
+                    frames,
+                    "direct decode must preserve exact try_reserve_exact capacity"
+                );
+                let expected: Vec<f32> = if channels == 1 {
+                    pcm.iter().map(|&s| f32::from(s) * MONO_SCALE).collect()
+                } else {
+                    pcm.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|lr| (i32::from(lr[0]) + i32::from(lr[1])) as f32 * STEREO_SCALE)
+                        .collect()
+                };
+                assert_slice_bits(&decoded.samples, &expected, "scalar parity");
+                if frames > SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET {
+                    multi_chunk_hits += 1;
+                }
+                if idx < 12 || frames >= SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET {
+                    let sym = decode_audio_mono_f32_symphonia_only(
+                        Bytes::from(wav),
+                        max_bytes,
+                        Instant::now(),
+                        timeout,
+                    )
+                    .expect("symphonia parity");
+                    assert_bits_eq(&decoded, &sym, "symphonia parity");
+                }
+                clips_checked += 1;
+            }
+        }
+        assert_eq!(clips_checked, 2000);
+        assert!(
+            multi_chunk_hits >= 10,
+            "test must cover multi-chunk clips + tails, got {multi_chunk_hits}"
+        );
+
+        // Piecewise frame-aligned chunks match one-shot decode; trailing incomplete bytes match base.
+        let mono_raw: Vec<u8> = (0..1200_i16)
+            .flat_map(|i| (i.wrapping_mul(29)).to_le_bytes())
+            .collect();
+        let mut mono_all = Vec::with_capacity(1200);
+        decode_pcm16_mono_chunk(&mono_raw, &mut mono_all);
+        let mut mono_pieces = Vec::with_capacity(1200);
+        for piece in mono_raw.chunks(34) {
+            decode_pcm16_mono_chunk(piece, &mut mono_pieces);
+        }
+        assert_slice_bits(&mono_pieces, &mono_all, "mono pieces");
+        let mut mono_odd = mono_raw.clone();
+        mono_odd.push(0x7f);
+        let mut mono_odd_out = Vec::with_capacity(1200);
+        decode_pcm16_mono_chunk(&mono_odd, &mut mono_odd_out);
+        assert_slice_bits(&mono_odd_out, &mono_all, "mono odd trailing byte");
+
+        let stereo_raw: Vec<u8> = (0..2400_i16)
+            .flat_map(|i| (i.wrapping_mul(37)).to_le_bytes())
+            .collect();
+        let mut stereo_all = Vec::with_capacity(1200);
+        decode_pcm16_stereo_chunk(&stereo_raw, &mut stereo_all);
+        let mut stereo_pieces = Vec::with_capacity(1200);
+        for piece in stereo_raw.chunks(68) {
+            decode_pcm16_stereo_chunk(piece, &mut stereo_pieces);
+        }
+        assert_slice_bits(&stereo_pieces, &stereo_all, "stereo pieces");
+        let mut stereo_half = stereo_raw.clone();
+        stereo_half.extend_from_slice(&[0x12, 0x34]);
+        let mut stereo_half_out = Vec::with_capacity(1200);
+        decode_pcm16_stereo_chunk(&stereo_half, &mut stereo_half_out);
+        assert_slice_bits(&stereo_half_out, &stereo_all, "stereo half frame");
+
+        // Odd trailing byte / stereo half-frame in a WAV container declines direct path to Symphonia.
+        let bad_mono_wav = make_wav((1, 1, 16_000, 16), &[], &[], &mono_odd, &[]);
+        assert!(
+            try_decode_wav_pcm_mono_f32(&bad_mono_wav, max_bytes, Instant::now(), timeout)
+                .is_none()
+        );
+        let bad_stereo_wav = make_wav((1, 2, 16_000, 16), &[], &[], &stereo_half, &[]);
+        assert!(
+            try_decode_wav_pcm_mono_f32(&bad_stereo_wav, max_bytes, Instant::now(), timeout)
+                .is_none()
+        );
+    }
 }
