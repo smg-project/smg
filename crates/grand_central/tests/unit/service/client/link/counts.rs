@@ -17,7 +17,6 @@ fn kept(link: &Link) -> u32 {
     *link.gateways().borrow()
 }
 
-/// A repeated count can raise the term floor without waking readers.
 #[tokio::test]
 async fn the_link_keeps_the_count_of_gateways_that_a_frame_stated_last() {
     let mut peer = Peer::patient(1);
@@ -91,7 +90,6 @@ async fn the_link_keeps_the_count_that_a_welcome_states() {
     drop((first, unstated, stale, later));
 }
 
-/// A valid welcome without the field resets the count to one host, which takes the whole limit.
 #[tokio::test]
 async fn a_link_holds_one_host_at_the_welcome_of_a_controller_that_states_no_count() {
     let link = Link::idle();
@@ -124,7 +122,6 @@ async fn a_welcome_below_the_floor_says_nothing_of_its_controllers_count() {
     drop((leader, stale));
 }
 
-/// A welcome can raise the floor before the decide stream opens unless the dial lost its seat.
 #[tokio::test]
 async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
     let link = Link::idle();
@@ -144,7 +141,6 @@ async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
     drop((stale, first, second));
 }
 
-/// Zero can last a grace period after takeover. The link waits as long as the session stands.
 #[tokio::test(start_paused = true)]
 async fn a_link_awaits_the_count_while_its_session_stands() {
     let peer = Peer::patient(1);
@@ -158,7 +154,6 @@ async fn a_link_awaits_the_count_while_its_session_stands() {
     assert_eq!(next(&mut counts).await, 4);
 }
 
-/// With no count, the link waits the ended session's advertised grace period for a new session.
 #[tokio::test(start_paused = true)]
 async fn a_link_with_no_session_for_a_grace_period_holds_one_host() {
     let mut peer = Peer::patient(1);
@@ -177,7 +172,6 @@ async fn a_link_with_no_session_for_a_grace_period_holds_one_host() {
     assert_eq!(next(&mut counts).await, 3, "the later count stands");
 }
 
-/// Starting a new session cancels the old fallback. Its own grace starts if it ends with no count.
 #[tokio::test(start_paused = true)]
 async fn a_welcome_inside_the_grace_period_keeps_the_link_awaiting() {
     let mut peer = Peer::patient(1);
@@ -197,7 +191,6 @@ async fn a_welcome_inside_the_grace_period_keeps_the_link_awaiting() {
     assert_eq!(next(&mut counts).await, 1, "one host alone");
 }
 
-/// The last known count remains the best estimate however long the link is offline.
 #[tokio::test(start_paused = true)]
 async fn a_link_that_holds_a_count_keeps_it_with_no_session() {
     let mut peer = Peer::patient(1);
@@ -211,7 +204,6 @@ async fn a_link_that_holds_a_count_keeps_it_with_no_session() {
     assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
 }
 
-/// A welcome can supply the count before the controller refuses the decide stream.
 #[tokio::test(start_paused = true)]
 async fn the_count_of_a_welcome_stands_though_its_session_never_starts() {
     let mut peer = Peer::patient(1);
@@ -231,7 +223,6 @@ async fn the_count_of_a_welcome_stands_though_its_session_never_starts() {
     assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
 }
 
-/// The grace period must not extend the lifetime of the ended session's call.
 #[tokio::test(start_paused = true)]
 async fn the_reader_that_awaits_a_welcome_lets_its_sessions_stream_go() {
     let link = Link::idle();
@@ -245,7 +236,6 @@ async fn the_reader_that_awaits_a_welcome_lets_its_sessions_stream_go() {
     drop(decide);
 }
 
-/// Reading every frame lets the controller send each count change even without a spec push.
 #[test]
 fn every_hello_of_a_link_says_that_it_reads_its_counts() {
     let link = Link::idle();

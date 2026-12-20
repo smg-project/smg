@@ -1,8 +1,5 @@
-//! The acceptor's connection accounting, read the way an operator reads
-//! it: the text of a Prometheus recorder installed for the test thread
-//! (the gateway installs the same recorder type for the process), with
-//! the mesh nodes on a current-thread runtime so every task of theirs
-//! records into it.
+//! Mesh nodes run on a current-thread runtime under a thread-local Prometheus recorder, so every
+//! node task records into it.
 
 use std::{future::Future, net::SocketAddr, time::Duration};
 
@@ -19,9 +16,6 @@ use crate::{
 
 const PEER_GAUGE: &str = "router_mesh_peer_connections";
 
-/// Runs `scenario` on a current-thread runtime under a Prometheus
-/// recorder installed for this thread; the rendered text, the way
-/// `/metrics` serves it, once the scenario is done.
 fn metrics_of<F, Fut>(scenario: F) -> String
 where
     F: FnOnce(PrometheusHandle) -> Fut,
@@ -31,8 +25,6 @@ where
     rendered
 }
 
-/// [`metrics_of`] for a scenario with a result of its own: the rendered
-/// text and that result.
 fn metrics_and_result_of<F, Fut, T>(scenario: F) -> (String, T)
 where
     F: FnOnce(PrometheusHandle) -> Fut,
@@ -50,7 +42,6 @@ where
     (handle.render(), result)
 }
 
-/// The peer gauge's lines of a rendered scrape.
 fn peer_gauge_lines(rendered: &str) -> Vec<&str> {
     rendered
         .lines()
@@ -58,7 +49,6 @@ fn peer_gauge_lines(rendered: &str) -> Vec<&str> {
         .collect()
 }
 
-/// A mesh node on an ephemeral loopback port, joining `init_peers`.
 async fn node(name: &str, init_peers: Vec<SocketAddr>) -> (SocketAddr, MeshServerHandler) {
     let (listener, addr) = bind_node().await;
     let (server, handler) =
@@ -75,10 +65,6 @@ async fn node(name: &str, init_peers: Vec<SocketAddr>) -> (SocketAddr, MeshServe
     (addr, handler)
 }
 
-/// Two members: A, the lower name, dials the sync stream; B accepts it
-/// and records the peer gauge. The gauge appears under A's name and
-/// under nothing else: no series with an empty `peer` for the time
-/// before A's first frame named it.
 #[test]
 fn the_peer_gauge_carries_the_dialers_name_and_no_empty_label() {
     let rendered = metrics_of(|metrics| async move {
@@ -105,9 +91,6 @@ fn the_peer_gauge_carries_the_dialers_name_and_no_empty_label() {
     );
 }
 
-/// A stream that closes before its first frame named the dialer was
-/// never a peer connection: neither the gauge nor the reconnect count is
-/// recorded for it, so no series with an empty `peer` is left behind.
 #[test]
 fn a_stream_closed_before_naming_its_peer_leaves_no_series() {
     let rendered = metrics_of(|_| async move {
@@ -121,9 +104,6 @@ fn a_stream_closed_before_naming_its_peer_leaves_no_series() {
         let mut client = GossipClient::connect(format!("http://{addr}"))
             .await
             .expect("connect to the mesh listener");
-        // An outbound stream that ends at once: the acceptor reads no
-        // frame. Its response stream ends once its handler has run its
-        // close path, which is what the assertion is about.
         let response = client
             .sync_stream(tokio_stream::iter(Vec::<StreamMessage>::new()))
             .await
@@ -143,10 +123,6 @@ fn a_stream_closed_before_naming_its_peer_leaves_no_series() {
     );
 }
 
-/// A stream whose dialer named itself and then ended: the acceptor's
-/// series for that name reads 1 while the stream is open and 0 after,
-/// the closed stream is counted under that name, and no series carries
-/// an empty `peer` at any point.
 #[test]
 fn a_named_stream_that_closed_reads_zero_under_its_name() {
     let rendered = metrics_of(|_| async move {
@@ -160,7 +136,6 @@ fn a_named_stream_that_closed_reads_zero_under_its_name() {
         let mut client = GossipClient::connect(format!("http://{addr}"))
             .await
             .expect("connect to the mesh listener");
-        // One heartbeat naming the dialer, then the end of the stream.
         let response = client
             .sync_stream(tokio_stream::iter(vec![build_heartbeat(1, "probe")]))
             .await
@@ -188,7 +163,6 @@ fn a_named_stream_that_closed_reads_zero_under_its_name() {
     );
 }
 
-/// The peer gauge's line for `peer` in a rendered scrape.
 fn peer_gauge_line(rendered: &str, peer: &str) -> Option<String> {
     let prefix = format!("{PEER_GAUGE}{{peer=\"{peer}\"}} ");
     rendered
@@ -197,11 +171,6 @@ fn peer_gauge_line(rendered: &str, peer: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Two accepted streams from one dialer overlap, as they do when the
-/// dialer redials before the acceptor's handler of the old stream has
-/// timed out: the gauge counts the open streams, so it reads 2 while
-/// both are open and 1 once the first closed, not 0 while a stream is
-/// live.
 #[test]
 fn overlapping_streams_of_one_dialer_add_up() {
     let (_, (while_both_open, after_first_closed)) = metrics_and_result_of(|metrics| async move {
@@ -215,8 +184,7 @@ fn overlapping_streams_of_one_dialer_add_up() {
         let mut client = GossipClient::connect(format!("http://{addr}"))
             .await
             .expect("connect to the mesh listener");
-        // Each stream names the dialer with one heartbeat; the acceptor's
-        // answer to it is the sign that its handler learned the name.
+        // The acceptor's answer to the heartbeat shows its handler learned the dialer's name.
         let mut open = Vec::new();
         for _ in 0..2 {
             let (tx, rx) = mpsc::channel::<StreamMessage>(4);
@@ -237,8 +205,6 @@ fn overlapping_streams_of_one_dialer_add_up() {
         }
         let while_both_open = metrics.render();
 
-        // The first stream ends; its response stream ends once the
-        // acceptor's handler has run its close path.
         let (tx_first, mut inbound_first) = open.remove(0);
         drop(tx_first);
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -265,7 +231,6 @@ fn overlapping_streams_of_one_dialer_add_up() {
     );
 }
 
-/// A relay refuses an unknown name or a socket it does not know for that name.
 #[tokio::test]
 async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     use std::{
@@ -309,7 +274,6 @@ async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     let own: SocketAddr = "127.0.0.1:0".parse().expect("an address");
     let service = super::GossipService::new(state, own, own, "self");
 
-    // A name no member holds, then the held member's name at another address.
     for name in ["elsewhere", "member"] {
         let ask = GossipMessage {
             payload: Some(Payload::PingReq(PingReq {
@@ -332,9 +296,6 @@ async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
 
-/// A peer's table that names this node at a later version leaves the status
-/// and address of this node's own entry as they stand and raises its version
-/// one past the peer's; another member of the same table is still taken.
 #[test]
 fn a_peer_table_leaves_the_status_and_address_of_this_node_as_they_stand() {
     use std::{collections::BTreeMap, sync::Arc};
@@ -381,9 +342,6 @@ fn a_peer_table_leaves_the_status_and_address_of_this_node_as_they_stand() {
     assert!(table.contains_key("node-b"));
 }
 
-/// A node a peer suspected once answers with its own entry one version past
-/// the peer's, so the peer holds it `Alive` again, and its leave goes out
-/// above that version too, so the peer takes its `Leaving`.
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_suspected_this_node_takes_its_entry_and_its_leave() {
     use std::sync::Arc;
@@ -405,8 +363,6 @@ async fn a_peer_that_suspected_this_node_takes_its_entry_and_its_leave() {
         "node-b",
     );
 
-    // One failed probe: the peer holds node-a `Suspected` one version up, and
-    // node-a takes a table of the peer that says so.
     let suspected = NodeState {
         name: "node-a".to_string(),
         address: address.to_string(),
@@ -435,11 +391,6 @@ async fn a_peer_that_suspected_this_node_takes_its_entry_and_its_leave() {
     );
 }
 
-/// A member that missed a node's leave and then probed the stopped node
-/// holds it `Suspected` at the version the node wrote `Leaving` at. The
-/// two entries meet in either order, and the member holds `Leaving`. A
-/// member held `Alive` at that version keeps it: the leave takes the place
-/// of a suspicion alone.
 #[test]
 fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
     use std::{collections::BTreeMap, sync::Arc};
@@ -483,8 +434,6 @@ fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
     );
 }
 
-/// A peer's watch of pods takes no member's word from a reader at the
-/// address the word holds, whatever version the watch has reached.
 #[test]
 fn a_peers_watch_takes_no_members_word_at_its_address() {
     use std::{collections::BTreeMap, sync::Arc};
@@ -519,11 +468,6 @@ fn a_peers_watch_takes_no_members_word_at_its_address() {
     assert_eq!(reader.read()["r1"], word);
 }
 
-/// A gateway is one live member in a reader's table by its own word, and
-/// none once it is gone, whatever its name beside its pod's and whether a
-/// peer's watch of pods wrote its pod first: the member's own word replaces
-/// the watch's, and the watch never writes over its live word at its pod's
-/// address.
 #[test]
 fn a_gateway_is_one_member_by_its_own_word_whoever_wrote_it_first() {
     use std::{collections::HashSet, sync::Arc};
@@ -542,8 +486,6 @@ fn a_gateway_is_one_member_by_its_own_word_whoever_wrote_it_first() {
         version: 1,
         ..Default::default()
     };
-    // The watch's word for the gateway's pod `r1`, as `apply_router_event`
-    // writes it for a ready pod.
     let watch = |table: &ClusterState| {
         let address = "10.1.0.1:7100".to_string();
         write_member(
@@ -610,6 +552,5 @@ fn a_gateway_is_one_member_by_its_own_word_whoever_wrote_it_first() {
     }
 }
 
-/// The rule of `Write`, row by row, each writer through its own entry point.
 #[path = "membership_rule.rs"]
 mod membership_rule;

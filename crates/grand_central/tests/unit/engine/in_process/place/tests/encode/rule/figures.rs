@@ -1,18 +1,7 @@
-//! The cases of an encode request's rule under a scorer that orders a
-//! side of its pair by a figure it takes over that side's rows
-//! ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)):
-//! the pair's own hold stands ahead of its first decision
-//! ([`pair::Ahead`]), over the pair's two of the request's three lists,
-//! with the item it carries or with none.
-
 use super::*;
 
-/// What one encode request's rule is asked of, in order, over three
-/// prefills, three decodes and two encoders, under the encode document of
-/// the presets `encode`, `prefill` and `decode`: a request that carries one
-/// item where `item` says so, and one with its three lists alone else.
-/// Beside it, what a held call asks: every prefill and every decode in its
-/// list's order, then the pick's two workers. And the pick's two alone.
+/// Returns the workers the rule is asked of, in order, then what a held call asks (both lists in
+/// order, then the pick's two workers), then the pick's two alone.
 fn asked_under(presets: [&str; 3], item: bool) -> [Vec<WorkerId>; 3] {
     let [encode, prefill, decode] = presets;
     let mut document = PolicySpec::epd_presets(encode, prefill, decode).expect("the presets");
@@ -45,7 +34,6 @@ fn asked_under(presets: [&str; 3], item: bool) -> [Vec<WorkerId>; 3] {
     [asked.into_inner(), held, pick.map(id).to_vec()]
 }
 
-/// An encode request's rule is asked of its pair's lists ahead under a scorer that orders by rows.
 #[test]
 fn an_encode_requests_rule_is_asked_of_its_pairs_lists_ahead_under_a_scorer_that_orders_a_side_by_its_rows(
 ) {

@@ -1,6 +1,3 @@
-//! The shared, swappable snapshot of the compiled state, and the
-//! leadership predicate that gates status writes.
-
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -11,8 +8,6 @@ use tokio::sync::watch;
 
 use crate::compiler::CompiledGatewayState;
 
-/// The reading side of the compiled state: a lock-free load for the
-/// request path, and a version counter to wait on for changes.
 #[derive(Clone, Debug)]
 pub struct GatewaySnapshotHandle {
     current: Arc<ArcSwap<CompiledGatewayState>>,
@@ -20,12 +15,10 @@ pub struct GatewaySnapshotHandle {
 }
 
 impl GatewaySnapshotHandle {
-    /// The current state, without taking a lock.
     pub fn load(&self) -> Guard<Arc<CompiledGatewayState>> {
         self.current.load()
     }
 
-    /// The current state, as an owned reference.
     pub fn load_full(&self) -> Arc<CompiledGatewayState> {
         self.current.load_full()
     }
@@ -35,13 +28,11 @@ impl GatewaySnapshotHandle {
         *self.version.borrow()
     }
 
-    /// A receiver that wakes on each new version.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.version.clone()
     }
 }
 
-/// The writing side of the compiled state.
 #[derive(Debug)]
 pub struct GatewaySnapshotPublisher {
     current: Arc<ArcSwap<CompiledGatewayState>>,
@@ -49,7 +40,6 @@ pub struct GatewaySnapshotPublisher {
 }
 
 impl GatewaySnapshotPublisher {
-    /// Swap in a new state and wake the subscribers. Returns its version.
     pub fn publish(&self, state: impl Into<Arc<CompiledGatewayState>>) -> u64 {
         self.current.store(state.into());
         let mut version = 0;
@@ -61,7 +51,6 @@ impl GatewaySnapshotPublisher {
     }
 }
 
-/// A publisher and a handle sharing one empty state.
 pub fn snapshot_channel() -> (GatewaySnapshotPublisher, GatewaySnapshotHandle) {
     let current = Arc::new(ArcSwap::from_pointee(CompiledGatewayState::default()));
     let (tx, rx) = watch::channel(0);
@@ -77,14 +66,11 @@ pub fn snapshot_channel() -> (GatewaySnapshotPublisher, GatewaySnapshotHandle) {
     )
 }
 
-/// Whether this replica holds leadership and may write status. Every
-/// replica compiles and serves; only the leader writes.
+/// Whether this replica holds leadership and may write status; every replica compiles and serves.
 pub trait Leadership: Send + Sync {
-    /// Whether this replica is the leader now.
     fn is_leader(&self) -> bool;
 }
 
-/// A replica that always leads, for single-replica deployments.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AlwaysLeader;
 
@@ -106,7 +92,6 @@ impl Leadership for watch::Receiver<bool> {
     }
 }
 
-/// Leadership read from a closure, such as a lease elector's accessor.
 pub struct LeadershipFn<F>(pub F);
 
 impl<F: Fn() -> bool + Send + Sync> Leadership for LeadershipFn<F> {

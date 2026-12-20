@@ -5,7 +5,6 @@ use serde_json::Value;
 use super::ProviderError;
 use crate::sglang_fields::strip_sglang_fields;
 
-/// Default `transform_request` strips SGLang fields.
 pub trait Provider: Send + Sync {
     fn provider_type(&self) -> ProviderType;
 

@@ -525,13 +525,6 @@ fn test_image_generation_transform_embedded_openai_response() {
 
 #[test]
 fn test_image_generation_transform_text_block_top_level_fields() {
-    // MCP servers authored against the FastMCP SDK (and any server that
-    // returns a plain `dict` from its tool handler) emit a single text
-    // block whose JSON body has `result` / `revised_prompt` at the TOP
-    // level — there is no `openai_response` wrapper. This shape is
-    // equally valid per the MCP spec. The extractor must read those
-    // top-level fields the same way it reads direct-object and
-    // embedded-openai_response payloads.
     let result = json!([
         {
             "type": "text",
@@ -567,9 +560,6 @@ fn test_image_generation_transform_text_block_top_level_fields() {
 
 #[test]
 fn test_image_generation_transform_text_block_b64_json_alias() {
-    // Alias check: when a text-block payload uses `b64_json` (the OpenAI
-    // Images API field name) instead of `result`, the extractor must
-    // still pick it up.
     let result = json!([
         {
             "type": "text",
@@ -596,9 +586,6 @@ fn test_image_generation_transform_text_block_b64_json_alias() {
 
 #[test]
 fn test_image_generation_transform_fields_distributed_across_blocks() {
-    // MCP servers may split revised_prompt and image bytes across
-    // different text blocks. The extractor must accumulate fields
-    // from all blocks rather than returning early on the first hit.
     let result = json!([
         {
             "type": "text",
@@ -642,9 +629,6 @@ fn test_image_generation_transform_fields_distributed_across_blocks() {
 
 #[test]
 fn test_image_generation_transform_missing_image_data() {
-    // When the MCP server returns neither image nor prompt, the transformer
-    // still produces a well-formed ImageGenerationCall with an empty result.
-    // Per-router wiring owns surfacing an error status.
     let result = json!({});
 
     let transformed = ResponseTransformer::transform(
@@ -673,11 +657,6 @@ fn test_image_generation_transform_missing_image_data() {
     }
 }
 
-/// When the MCP tool result surfaces the OpenAI-side metadata
-/// (`action`, `background`, `output_format`, `quality`, `size`) on the
-/// direct object, the transformer forwards them verbatim onto the
-/// `image_generation_call` output item so cloud-passthrough fidelity is
-/// preserved and integration assertions can read them.
 #[test]
 fn test_image_generation_transform_forwards_metadata_direct_object() {
     let result = json!({
@@ -728,10 +707,6 @@ fn test_image_generation_transform_forwards_metadata_direct_object() {
     }
 }
 
-/// Metadata forwarding also works from a top-level text-block payload
-/// (the shape produced by FastMCP-style servers that return a plain
-/// `dict`). The extractor must pick metadata out of that payload the
-/// same way it already reads `result`/`revised_prompt`.
 #[test]
 fn test_image_generation_transform_forwards_metadata_from_text_block() {
     let result = json!([
@@ -778,10 +753,6 @@ fn test_image_generation_transform_forwards_metadata_from_text_block() {
     }
 }
 
-/// An MCP server that surfaces no metadata emits `None` for every
-/// optional field — the transformer must not invent defaults. Guards
-/// against an accidental `unwrap_or("")` that would pin an empty string
-/// on the wire and round-trip as `""` instead of being skipped entirely.
 #[test]
 fn test_image_generation_transform_metadata_absent_when_not_surfaced() {
     let result = json!({
@@ -864,7 +835,6 @@ fn test_compact_image_generation_output_is_noop_for_other_items() {
 
     compact_image_generation_output(&mut item);
 
-    // WebSearchCall must be unchanged — no panic, id still present.
     match item {
         ResponseOutputItem::WebSearchCall { id, .. } => assert_eq!(id, "ws_xyz"),
         _ => panic!("Expected WebSearchCall"),
@@ -931,12 +901,9 @@ fn transform_tool_output_falls_back_to_output_text_when_error_message_missing() 
 
 #[test]
 fn transform_tool_output_emits_hosted_completed_even_on_is_error() {
-    // Hosted-builtin variants always emit status=completed regardless of
-    // upstream is_error. Real OpenAI cloud doesn't emit Failed for soft
-    // failures (rate-limited search, no results, etc.) and many MCP
-    // servers set isError=true for those exact cases — propagating it
-    // would break clients that expect cloud-parity wire shape. The
-    // failure context lives in the item content, not in `status`.
+    // Hosted-builtin variants always emit status=completed regardless of upstream is_error,
+    // matching OpenAI cloud, which does not emit Failed for soft failures that many MCP servers
+    // flag with isError=true.
     for fmt in [
         ResponseFormat::WebSearchCall,
         ResponseFormat::CodeInterpreterCall,
@@ -963,13 +930,11 @@ fn test_compact_image_generation_outputs_json_strips_base64() {
             "revised_prompt": "cat",
             "status": "completed"
         }),
-        // Untouched: not an image_generation_call.
         serde_json::json!({
             "type": "mcp_call",
             "id": "mcp_1",
             "output": "raw text",
         }),
-        // Image item with no `result` field: must not panic.
         serde_json::json!({
             "type": "image_generation_call",
             "id": "ig_2",

@@ -1,13 +1,5 @@
-//! Hosts must publish each worker list again with a fresh `ListCell` after
-//! `InProcess::apply` (as the gateway does via `WorkerRegistry::publish_again`),
-//! because reusing one cell appends an entry per document that stays allocated
-//! and walked past until republished. All three modes publish a fresh list per
-//! turn and one caller keeps generations in order.
-//!
-//! `list` measures publication and the first decision. `validate` adds the
-//! next generation's validation. `apply` installs it, reads the registry and
-//! publishes the list again before deciding. Unchanged profiles keep their
-//! stages and receive no new worker joins.
+//! Hosts must publish each worker list again with a fresh `ListCell` after `InProcess::apply`,
+//! because reusing one cell appends an entry per document that stays allocated and walked past.
 
 use std::sync::{Arc, OnceLock};
 
@@ -69,8 +61,6 @@ pub(super) fn measured(
     let Some(&what) = STATED.get() else {
         return false;
     };
-    // The engine follows a registry of the run's workers, as a gateway's
-    // engine follows its own.
     let registry = Arc::new(WorkerRegistry::new());
     for worker in workers.iter() {
         registry
@@ -78,7 +68,6 @@ pub(super) fn measured(
             .expect("a free address");
     }
     host.engine.set_registry(registry as Arc<dyn Members>);
-    // The one caller takes the lock uncontended, and no turn copies the document.
     let next = Mutex::new(document.clone());
     let decide = |seed| {
         if what != Rebuilt::List {
@@ -93,7 +82,6 @@ pub(super) fn measured(
                     .expect("a generation above the standing one");
             }
         }
-        // A summary is built at a membership change, not at a republish of the same list.
         let fresh = Host {
             list: published_with(workers, host.list.summary().cloned()),
             ..*host

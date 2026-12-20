@@ -1,5 +1,3 @@
-//! Fan a proxied engine call out to every worker matching a selector.
-
 use std::{sync::Arc, time::Instant};
 
 use axum::{
@@ -29,7 +27,6 @@ pub(crate) struct FanoutQuery {
     selector: Option<String>,
 }
 
-/// DP-collapsed workers matching `selector`, sorted by base URL.
 pub fn resolve_targets(view: &dyn RlWorkerView, selector: &Selector) -> Vec<RlWorkerInfo> {
     collapse(view.list())
         .into_iter()
@@ -38,8 +35,6 @@ pub fn resolve_targets(view: &dyn RlWorkerView, selector: &Selector) -> Vec<RlWo
         .collect()
 }
 
-/// HTTP status of a fan-out envelope. Partial success is never reported
-/// as success.
 pub fn fanout_status(report: &RlFanoutResponse) -> StatusCode {
     if report.failed.is_empty() {
         StatusCode::OK
@@ -48,8 +43,7 @@ pub fn fanout_status(report: &RlFanoutResponse) -> StatusCode {
     }
 }
 
-/// Run `req` against every target with bounded concurrency on the current
-/// task (no spawn: a client disconnect cancels outstanding engine calls).
+/// Runs on the current task, not spawned, so a client disconnect cancels outstanding engine calls.
 pub async fn run_fanout(
     state: &RlState,
     targets: Vec<RlWorkerInfo>,
@@ -58,8 +52,7 @@ pub async fn run_fanout(
     run_fanout_with_selector(state, targets, req, None).await
 }
 
-/// [`run_fanout`] with an optional [`Selector`] re-evaluated against each live
-/// worker at concurrency-slot admission.
+/// The selector is re-evaluated against each live worker at concurrency-slot admission.
 pub async fn run_fanout_with_selector(
     state: &RlState,
     targets: Vec<RlWorkerInfo>,

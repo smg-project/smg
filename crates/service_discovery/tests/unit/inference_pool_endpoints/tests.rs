@@ -111,7 +111,6 @@ fn projects_ipv4_ipv6_and_fqdn_from_snapshot_and_slices() {
             vec![ep(&["Node-01.Rdma.Internal"], Some(true), None, None)],
             &[("http", 8000)],
         ),
-        // Different namespace must be excluded.
         make_slice(
             "s-other-ns",
             "other",
@@ -224,12 +223,10 @@ fn ports_are_selected_by_number_or_name_and_default_to_the_unnamed_port() {
         urls_of(&from_slices)
     };
 
-    // No name and no number: only the unnamed port, never the metrics port.
     let unnamed =
         InferencePoolSliceTarget::for_service(key("ml/llama"), "llama-svc", None, None).unwrap();
     assert_eq!(both(&unnamed), ["http://10.0.0.2:8000"]);
 
-    // Target port numbers select across names.
     let by_number = InferencePoolSliceTarget::for_service(key("ml/llama"), "llama-svc", None, None)
         .unwrap()
         .with_target_ports(&[8000, 8000])
@@ -240,7 +237,6 @@ fn ports_are_selected_by_number_or_name_and_default_to_the_unnamed_port() {
         ["http://10.0.0.1:8000", "http://10.0.0.2:8000"]
     );
 
-    // A name and a number must both match.
     let named =
         InferencePoolSliceTarget::for_service(key("ml/llama"), "llama-svc", Some("http"), None)
             .unwrap()
@@ -325,8 +321,6 @@ fn snapshot_skips_role_selector_targets_and_deleted_slices() {
     assert_eq!(from_slices[2].pool, key("ml/roles"));
     assert_eq!(from_slices[2].worker_type, WorkerType::Decode);
 
-    // Shadow reporting flags the later pools that collide with `ml/empty-role`
-    // on the same `(address, port)` before `DesiredState` deduplicates them.
     let shadowed = shadowed_inference_pool_slice_endpoints(&from_slices);
     assert_eq!(shadowed.len(), 2);
     assert_eq!(shadowed[0].endpoint.pool, key("ml/plain"));
@@ -334,7 +328,6 @@ fn snapshot_skips_role_selector_targets_and_deleted_slices() {
     assert_eq!(shadowed[1].endpoint.pool, key("ml/roles"));
     assert_eq!(shadowed[1].kept_by, key("ml/empty-role"));
 
-    // A slice being deleted drops out of both paths.
     let mut deleting = (*decode).clone();
     deleting.metadata.deletion_timestamp = Some(Time(Default::default()));
     store.apply(&deleting);
@@ -486,7 +479,6 @@ fn selector_source_maps_roles_ignores_terminating_slices_and_orders_deterministi
     )
     .unwrap();
 
-    // Out-of-order targets sort deterministically by pool key (`ml/alpha` before `ml/zeta`).
     let projected = project_endpoints_from_slices(&[zeta.clone(), alpha], &slices);
     assert_eq!(projected[0].pool, key("ml/alpha"));
     assert_eq!(projected[2].pool, key("ml/zeta"));
