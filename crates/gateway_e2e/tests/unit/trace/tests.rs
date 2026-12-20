@@ -1085,7 +1085,7 @@ async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_dec
         let mut distinct = Receipts::default();
         let outside_id = distinct.issue(outside, 0, None, false, None, None);
         let inside_id = distinct.issue("inside", 0, None, false, None, None);
-        let (_, out_findings) = check(
+        let (out_trace, out_findings) = check(
             &loaded,
             &distinct,
             &bed_out,
@@ -1094,6 +1094,11 @@ async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_dec
             &marks,
         )
         .await;
+        let locally = out_trace.unwrap().explained_locally;
+        assert!(
+            locally.contains(&outside_id) && locally.contains(&inside_id),
+            "{outside}: {locally:?}"
+        );
         assert_eq!(out_findings.len(), 1, "{outside}: {out_findings:?}");
         assert!(
             out_findings[0].contains("1 local decision(s)")
