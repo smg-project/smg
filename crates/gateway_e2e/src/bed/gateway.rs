@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::{
@@ -17,8 +17,8 @@ use tokio::{
 };
 
 use super::{
-    rows, tokenizer::TOKENIZER, topology::GatewayPlace, Bed, Program, Worker, HOST, POLL,
-    START_TIMEOUT,
+    rows, tokenizer::TOKENIZER, topology::GatewayPlace, try_again, Bed, Program, Worker, HOST,
+    POLL, START_TIMEOUT,
 };
 use crate::{
     cell::{self, HarnessFlag, SPEC_FILE},
@@ -37,6 +37,9 @@ const LOG_OVERRIDES: [&str; 3] = ["RUST_LOG", "FORCE_COLOR", "CLICOLOR_FORCE"];
 /// milliseconds. Short, because a cell waits for a report to be read.
 pub(crate) const LOAD_READ_MS: &str = "100";
 
+/// `HOSTNAME` exported to gateways under a controller so same-port restarts keep `$HOSTNAME-$port`.
+pub(super) const GATEWAY_HOST: &str = "gateway-e2e";
+
 /// One gateway of a bed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Gateway {
@@ -44,6 +47,8 @@ pub(super) struct Gateway {
     pub(super) url: String,
     /// The address of the gateway's metrics page.
     pub(super) metrics: String,
+    pub(super) ports: (u16, u16),
+    pub(super) alive: bool,
 }
 
 /// What a load report counts.
@@ -79,6 +84,7 @@ impl Bed {
             !urls.is_empty(),
             "the gateway starts with no worker: the bed tells its own gateway by the workers it lists"
         );
+        self.cell = Some(cell.clone());
         let (dir, client) = (self.dir.clone(), self.client.clone());
         let mut started = Vec::with_capacity(places.len());
         for place in places {
@@ -90,6 +96,8 @@ impl Bed {
                 name: place.name.clone(),
                 url: url.clone(),
                 metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+                ports: place.ports,
+                alive: true,
             });
             started.push((place.name.clone(), url));
         }
@@ -183,6 +191,84 @@ impl Bed {
             .collect()
     }
 
+    pub(crate) fn gateway_alive(&self, name: &str) -> Option<bool> {
+        self.gateways
+            .iter()
+            .find(|g| g.name == name)
+            .map(|g| g.alive)
+    }
+
+    pub async fn kill_gateway(&mut self, name: &str) -> Result<()> {
+        let idx = self.gateway_index(name)?;
+        let (at, running) = self.signal_program(name)?;
+        self.gateways[idx].alive = false;
+        self.reap_program(at, running).await?;
+        for i in 0..self.workers.len() {
+            let count = self.received(&self.client, &self.workers[i]).await?;
+            self.workers[i].prior_received_at_replace = count;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn start_gateway(&mut self, name: &str, new_ports: bool) -> Result<()> {
+        ensure!(
+            self.controller.is_some(),
+            "gateway restart needs a controller"
+        );
+        let idx = self.gateway_index(name)?;
+        let cell = self.cell.clone().context("the bed has no saved cell")?;
+        let urls: Vec<_> = self
+            .workers
+            .iter()
+            .filter(|w| w.listed && w.alive)
+            .map(|w| w.url.clone())
+            .collect();
+        let tokenizes = cell.workers.iter().any(cell::Worker::speaks_grpc);
+        let dir = self.dir.clone();
+        let client = self.client.clone();
+        let deadline = Instant::now() + START_TIMEOUT;
+        let mut tries = 1;
+        loop {
+            let ports = if new_ports {
+                let picked = self.ports.pick_more(2)?;
+                (picked[0], picked[1])
+            } else {
+                self.gateways[idx].ports
+            };
+            let cmd = self.launch(&self.paths.gateway, &cell, &dir, ports);
+            let url = format!("http://{HOST}:{}", ports.0);
+            self.spawn(name.to_string(), cmd, &dir).await?;
+            let up = self
+                .until_serves(&client, &url, &urls, tokenizes, None, deadline)
+                .await;
+            match up.and_then(|()| self.standing()) {
+                Ok(()) => {
+                    let g = &mut self.gateways[idx];
+                    (g.ports, g.url, g.metrics, g.alive) = (
+                        ports,
+                        url,
+                        format!("http://{HOST}:{}/metrics", ports.1),
+                        true,
+                    );
+                    return Ok(());
+                }
+                Err(err) if try_again(&err, tries, deadline) => {
+                    self.stop_program(name).await?;
+                    sleep(POLL).await;
+                    tries += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn gateway_index(&self, name: &str) -> Result<usize> {
+        self.gateways
+            .iter()
+            .position(|g| g.name == name)
+            .ok_or_else(|| anyhow!("the bed has no gateway `{name}`"))
+    }
+
     /// The leading controller replica's name, where the bed runs one.
     pub fn controller_name(&self) -> Option<&str> {
         self.controller
@@ -271,7 +357,9 @@ impl Bed {
         };
         let mut command = Command::new(program);
         command.arg("launch");
-        if self.controller.is_none() && debug_ring_logs(&cell.gateway.args) {
+        if self.controller.is_some() {
+            command.env("HOSTNAME", GATEWAY_HOST);
+        } else if debug_ring_logs(&cell.gateway.args) {
             for name in LOG_OVERRIDES {
                 command.env_remove(name);
             }

@@ -596,6 +596,15 @@ fn sent_by_gateway(cell: &Cell) -> BTreeMap<String, u64> {
     let mut counts: BTreeMap<String, u64> = gateways.iter().map(|name| (name.clone(), 0)).collect();
     let default = gateways.first().map(String::as_str);
     for step in &cell.script {
+        if let Step::Kill(crate::cell::Kill::Process(name))
+        | Step::Restart(name)
+        | Step::Replace(name) = step
+        {
+            if let Some(count) = counts.get_mut(name) {
+                *count = 0;
+            }
+            continue;
+        }
         let Step::Send(send) = step else { continue };
         if send.to.is_some() || !counted(send.path.as_deref().unwrap_or(CHAT)) {
             continue;

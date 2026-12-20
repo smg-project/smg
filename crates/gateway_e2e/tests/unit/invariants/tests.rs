@@ -3495,3 +3495,29 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
         "{findings:?}"
     );
 }
+
+#[test]
+fn a_restarted_or_replaced_gateway_counts_only_sends_after_its_last_start() {
+    let cell: Cell = serde_yaml::from_str(
+        "shows: Gateway restart resets metrics_add_up count.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1, g2]\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: before, via: g1, count: 2 }\n\
+           - send: { as: other, via: g2, count: 3 }\n\
+           - restart: g1\n\
+           - send: { as: mid, via: g1, count: 4 }\n\
+           - replace: g1\n\
+           - send: { as: after, via: g1, count: 1 }\n\
+         expect:\n\
+           - answers: { of: before, status: 200 }\n\
+           - answers: { of: other, status: 200 }\n\
+           - answers: { of: mid, status: 200 }\n\
+           - answers: { of: after, status: 200 }\n",
+    )
+    .unwrap();
+    let counts = sent_by_gateway(&cell);
+    assert_eq!(counts.get("g1"), Some(&1));
+    assert_eq!(counts.get("g2"), Some(&3));
+}

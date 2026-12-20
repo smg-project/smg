@@ -18,7 +18,10 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             name: "gateway".to_string(),
             url: "http://127.0.0.1:1".to_string(),
             metrics: "http://127.0.0.1:2/metrics".to_string(),
+            ports: (1, 2),
+            alive: true,
         }],
+        cell: None,
         controller: None,
         controller_place: None,
         workers: workers
@@ -82,6 +85,8 @@ pub(crate) fn add_gateway(bed: &mut Bed, name: &str, url: &str, metrics: &str) {
         name: name.to_string(),
         url: url.to_string(),
         metrics: metrics.to_string(),
+        ports: (0, 0),
+        alive: true,
     });
 }
 
@@ -113,6 +118,20 @@ pub(crate) async fn with_standing_controller(bed: &mut Bed, dir: &Path, readines
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     bed.start_controller(&place, deadline).await.unwrap();
+}
+
+pub(crate) async fn with_standing_gateway(bed: &mut Bed, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let program = dir.join("standing-gateway");
+    fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    bed.dir = dir.to_path_buf();
+    bed.paths.gateway = program.clone();
+    bed.gateways[0].alive = true;
+    bed.spawn("gateway".to_string(), Command::new(&program), dir)
+        .await
+        .unwrap();
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the

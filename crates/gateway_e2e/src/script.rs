@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use tokio::{select, task::JoinSet, time::sleep};
+use tokio::{select, sync::watch, task::JoinSet, time::sleep};
 
 use crate::{
     bed::Bed,
@@ -40,6 +40,8 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// When each request of each open send ended, from the script's start.
 pub(super) type OpenEnded = Arc<Mutex<BTreeMap<String, Vec<Option<Duration>>>>>;
+/// Per-gateway signals that hold open tasks across `SIGKILL` (`1`) and discard them once reaped (`2`).
+pub(super) type GatewayOpen = BTreeMap<String, Vec<watch::Sender<u8>>>;
 
 fn ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -220,6 +222,8 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
     // The requests that stay open, and how many requests the script sent
     // each worker itself, each of them counted by that worker.
     let started = Instant::now();
+    // Keep `gw_open` alive across `end_open` so normal runs never trip watcher signals early.
+    let mut gw_open = GatewayOpen::new();
     let mut open = JoinSet::new();
     let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::new()));
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
@@ -231,6 +235,7 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
         client,
         started,
         &mut open,
+        &mut gw_open,
         &open_ended,
         &mut own,
         &mut seen,
@@ -325,6 +330,7 @@ async fn run_steps<'a>(
     client: &Client,
     started: Instant,
     open: &mut JoinSet<Result<()>>,
+    gw_open: &mut GatewayOpen,
     open_ended: &OpenEnded,
     own: &mut BTreeMap<&'a str, u64>,
     seen: &mut Seen,
@@ -337,18 +343,29 @@ async fn run_steps<'a>(
         let at = || format!("step {} of the script", index + 1);
         match step {
             Step::Send(send) => {
+                let mut step_open = JoinSet::new();
                 let mut state = send::State {
                     started,
-                    open,
+                    open: &mut step_open,
                     open_ended,
                     own,
                     held: &mut held,
                     seen,
                     id_headers: &id_headers,
                 };
-                send::run(send, bed, client, &mut state)
+                beside_open(open, send::run(send, bed, client, &mut state))
                     .await
+                    .and_then(|ran| ran)
                     .with_context(at)?;
+                if !step_open.is_empty() {
+                    let via = send.via.as_ref().and_then(Option::as_deref);
+                    let gw = if send.to.is_some() {
+                        String::new()
+                    } else {
+                        via.map_or_else(|| bed.gateway_names().remove(0), str::to_string)
+                    };
+                    watch_open(gw, step_open, open, gw_open);
+                }
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::Mark(name) => {
@@ -372,6 +389,18 @@ async fn run_steps<'a>(
             Step::Leave(worker) => membership::leave(worker, bed, open)
                 .await
                 .with_context(at)?,
+            Step::Kill(Kill::Process(name)) | Step::Restart(name) | Step::Replace(name)
+                if bed.gateway_alive(name).is_some() =>
+            {
+                let start = match step {
+                    Step::Restart(_) => Some(false),
+                    Step::Replace(_) => Some(true),
+                    _ => None,
+                };
+                gateway_step(name, start, bed, open, gw_open, (own, seen))
+                    .await
+                    .with_context(at)?;
+            }
             Step::Restart(worker) => membership::restart(worker, bed, open)
                 .await
                 .with_context(at)?,
@@ -392,6 +421,67 @@ async fn run_steps<'a>(
         bed.all_alive().with_context(at)?;
     }
     Ok(())
+}
+
+fn watch_open(
+    gw: String,
+    mut set: JoinSet<Result<()>>,
+    open: &mut JoinSet<Result<()>>,
+    gw_open: &mut GatewayOpen,
+) {
+    let (tx, mut rx) = watch::channel(0u8);
+    gw_open.entry(gw).or_default().push(tx);
+    open.spawn(async move {
+        loop {
+            select! {
+                biased;
+                _ = rx.changed() => {
+                    let _ = rx.wait_for(|&s| s == 2).await;
+                    set.abort_all();
+                    while set.join_next().await.is_some() {}
+                    return Ok(());
+                }
+                done = set.join_next() => match done {
+                    Some(ended) => ended??,
+                    None => return Ok(()),
+                },
+            }
+        }
+    });
+}
+
+async fn gateway_step(
+    name: &str,
+    start: Option<bool>,
+    bed: &mut Bed,
+    open: &mut JoinSet<Result<()>>,
+    gw_open: &mut GatewayOpen,
+    (own, seen): (&BTreeMap<&str, u64>, &mut Seen),
+) -> Result<()> {
+    if start.is_none() || bed.gateway_alive(name) == Some(true) {
+        tokio::task::yield_now().await;
+        while let Some(done) = open.try_join_next() {
+            done??;
+        }
+        let txs = gw_open.remove(name).unwrap_or_default();
+        let notify = |v| {
+            for tx in &txs {
+                let _ = tx.send(v);
+            }
+        };
+        notify(1);
+        let killed = beside_open(open, bed.kill_gateway(name)).await;
+        notify(2);
+        killed??;
+        for w in &bed.workers {
+            let n = own.get(w.name.as_str()).copied().unwrap_or(0);
+            seen.own_before_replace.insert(w.name.clone(), n);
+        }
+    }
+    match start {
+        Some(new_ports) => beside_open(open, bed.start_gateway(name, new_ports)).await?,
+        None => Ok(()),
+    }
 }
 
 async fn finish_seen(

@@ -388,7 +388,8 @@ async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> 
         ..cell.clone()
     };
     let client = http::client().unwrap();
-    let (mut open, mut own, mut seen) = (JoinSet::new(), BTreeMap::new(), Seen::default());
+    let (mut open, mut gw_open) = (JoinSet::new(), GatewayOpen::new());
+    let (mut own, mut seen) = (BTreeMap::new(), Seen::default());
     let open_ended: OpenEnded = Arc::default();
     let started = Instant::now();
     run_steps(
@@ -397,6 +398,7 @@ async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> 
         &client,
         started,
         &mut open,
+        &mut gw_open,
         &open_ended,
         &mut own,
         &mut seen,
@@ -444,5 +446,96 @@ expect: [{ answers: { of: one, status: 200 } }]
     // A restart ends a frozen process too.
     run_some(&cell, 4..6, &mut bed).await.unwrap();
     assert!(pid().is_some_and(|third| third != second));
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn the_steps_of_a_gateways_name_kill_restart_and_replace_its_process() {
+    let cell: Cell = serde_yaml::from_str(
+        "shows: A cell.\n\
+         controller: { replicas: [lead] }\n\
+         workers: [{ name: idle }]\n\
+         script:\n\
+           - kill: gateway\n\
+           - restart: gateway\n\
+           - replace: gateway\n\
+           - send: { as: one }\n\
+         expect: [{ answers: { of: one, status: 200 } }]\n",
+    )
+    .unwrap();
+    let mut bed = bed_of(&[("idle", "http://127.0.0.1:7001")]);
+    let err = run_some(&cell, 0..1, &mut bed).await.unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("no running program `gateway`"),
+        "expected gateway kill path, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failures() {
+    use tokio::sync::oneshot;
+
+    use crate::bed::tests::with_standing_gateway;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[]);
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    // 1. A live open task on `gateway` is discarded cleanly on kill while `other` stays alive.
+    let mut open = JoinSet::new();
+    let mut gw_open = GatewayOpen::new();
+    let mut g1_set = JoinSet::new();
+    let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+    g1_set.spawn(async move {
+        let _guard = dropped_tx;
+        std::future::pending::<Result<()>>().await
+    });
+    watch_open("gateway".to_string(), g1_set, &mut open, &mut gw_open);
+
+    let mut g2_set = JoinSet::new();
+    let (fail_tx, fail_rx) = oneshot::channel::<()>();
+    g2_set.spawn(async move {
+        let _ = fail_rx.await;
+        Err(anyhow!("`other`: open request 1 ended with status 500"))
+    });
+    watch_open("g2".to_string(), g2_set, &mut open, &mut gw_open);
+
+    let (own, mut seen) = (BTreeMap::new(), Seen::default());
+    gateway_step(
+        "gateway",
+        None,
+        &mut bed,
+        &mut open,
+        &mut gw_open,
+        (&own, &mut seen),
+    )
+    .await
+    .unwrap();
+    assert!(dropped_rx.await.is_err());
+
+    let _ = fail_tx.send(());
+    let err = open::end_open(&mut open).await.unwrap_err();
+    assert!(format!("{err:#}").contains("`other`: open request 1 ended with status 500"));
+
+    // 2. An open request on `gateway` that already failed before kill must fail the kill step.
+    with_standing_gateway(&mut bed, root.path()).await;
+    let mut open = JoinSet::new();
+    let mut gw_open = GatewayOpen::new();
+    let mut failed_set = JoinSet::new();
+    failed_set.spawn(async { Err(anyhow!("`prior`: open request 1 ended with status 503")) });
+    watch_open("gateway".to_string(), failed_set, &mut open, &mut gw_open);
+    sleep(Duration::from_millis(20)).await;
+    let err = gateway_step(
+        "gateway",
+        None,
+        &mut bed,
+        &mut open,
+        &mut gw_open,
+        (&own, &mut seen),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("`prior`: open request 1 ended with status 503"));
     bed.stop().await;
 }

@@ -139,6 +139,8 @@ pub(crate) struct Program {
 pub struct Bed {
     /// The gateways, the default one first.
     gateways: Vec<Gateway>,
+    /// The cell's spec, kept for restarting or replacing a gateway.
+    cell: Option<cell::Cell>,
     /// The leading controller replica, where the cell states one.
     controller: Option<Controller>,
     /// That replica's ports, kept for its `restart`.
@@ -316,6 +318,7 @@ impl Bed {
     ) -> Self {
         Self {
             gateways: Vec::new(),
+            cell: None,
             controller: None,
             controller_place: None,
             workers: Vec::new(),

@@ -148,3 +148,104 @@ fn no_worker_bears_the_name_of_the_controller_replica() {
     // With no controller the name is the worker's own.
     parse(&named("")).unwrap();
 }
+
+#[test]
+fn a_script_kills_restarts_and_replaces_a_gateway_under_a_controller() {
+    let cell = |script: &str| {
+        format!(
+            "shows: A cell.\ncontroller: {{ replicas: [lead] }}\ngateways: [g1, g2]\n\
+             workers: [{{ name: a }}]\nscript: {script}\n\
+             expect: [{{ answers: {{ of: s, status: 200 }} }}]"
+        )
+    };
+    let whole = "[{ kill: g1 }, { send: { as: s, via: g2 } }, \
+                  { until: { metric: { of: lead, name: smg_policy_hosts, is: 1 } } }, \
+                  { until: { metric: { of: g2, name: smg_policy_hosts, is: 1 } } }, \
+                  { until: { ready: g2 } }, \
+                  { restart: g1 }, { restart: g1 }, { replace: g1 }, \
+                  { kill: g1 }, { replace: g1 }]";
+    parse(&cell(whole)).unwrap();
+    let default_gw = "[{ kill: gateway }, { restart: gateway }, { replace: gateway }, \
+                       { send: { as: s } }]";
+    parse(&under_a_controller(default_gw)).unwrap();
+}
+
+#[test]
+fn a_gateway_step_is_refused_from_a_state_it_cannot_leave() {
+    let cell = |script: &str| {
+        format!(
+            "shows: A cell.\ncontroller: {{ replicas: [lead] }}\ngateways: [g1, g2]\n\
+             workers: [{{ name: a }}, {{ name: b, joins: later }}]\nscript: {script}\n\
+             expect: [{{ answers: {{ of: s, status: 200 }} }}]"
+        )
+    };
+    let refuse = |script: &str| format!("{:#}", parse(&cell(script)).unwrap_err());
+    let cases = [
+        (
+            "[{ kill: g1 }, { kill: g1 }, { restart: g1 }, { join: b }, { send: { as: s } }]",
+            "step 2 of the script: the gateway `g1` is already stopped",
+        ),
+        (
+            "[{ kill: g1 }, { send: { as: s, via: g1 } }, { restart: g1 }, { join: b }]",
+            "step 2 of the script: the gateway `g1` is not running",
+        ),
+        (
+            "[{ kill: g1 }, { send: { as: s } }, { restart: g1 }, { join: b }]",
+            "step 2 of the script: the gateway `g1` is not running",
+        ),
+        (
+            "[{ kill: g1 }, { until: { metric: { of: g1, name: smg_policy_hosts, is: 1 } } }, { restart: g1 }, { join: b }, { send: { as: s } }]",
+            "step 2 of the script: the gateway `g1` is not running: its page cannot be read",
+        ),
+        (
+            "[{ kill: g1 }, { until: { metric: { of: each, name: smg_policy_hosts, is: 1 } } }, { restart: g1 }, { join: b }, { send: { as: s } }]",
+            "step 2 of the script: the gateway `g1` is not running: its page cannot be read",
+        ),
+        (
+            "[{ kill: g1 }, { until: { ready: g1 } }, { restart: g1 }, { join: b }, { send: { as: s } }]",
+            "step 2 of the script: the gateway `g1` is not running",
+        ),
+        (
+            "[{ kill: g1 }, { until: { ready: each } }, { restart: g1 }, { join: b }, { send: { as: s } }]",
+            "step 2 of the script: the gateway `g1` is not running",
+        ),
+        (
+            "[{ kill: g1 }, { join: b }, { restart: g1 }, { send: { as: s } }]",
+            "step 2 of the script: the gateway `g1` is not running: it cannot report a worker's change until it runs",
+        ),
+        (
+            "[{ kill: lead }, { restart: g1 }, { restart: lead }, { join: b }, { send: { as: s } }]",
+            "step 2 of the script: the controller replica is not running: a gateway cannot learn its workers until it runs",
+        ),
+        (
+            "[{ pause: lead }, { replace: g1 }, { resume: lead }, { join: b }, { send: { as: s } }]",
+            "step 2 of the script: the controller replica is not running: a gateway cannot learn its workers until it runs",
+        ),
+        (
+            "[{ kill: g1 }, { send: { as: s, via: g2 } }, { join: b }]",
+            "step 3 of the script: the gateway `g1` is not running: it cannot report a worker's change until it runs",
+        ),
+    ];
+    for (script, want) in cases {
+        assert_eq!(refuse(script), want, "{script}");
+    }
+    let ends = "[{ kill: g1 }, { send: { as: s, via: g2 } }]";
+    let no_later = format!(
+        "shows: A cell.\ncontroller: {{ replicas: [lead] }}\ngateways: [g1, g2]\n\
+         workers: [{{ name: a }}]\nscript: {ends}\n\
+         expect: [{{ answers: {{ of: s, status: 200 }} }}]"
+    );
+    assert_eq!(
+        format!("{:#}", parse(&no_later).unwrap_err()),
+        "the script ends with the gateway `g1` not running: the rules read its page"
+    );
+}
+
+#[test]
+fn no_worker_bears_the_name_of_a_gateway() {
+    let text = "shows: A cell.\ncontroller: { replicas: [lead] }\ngateways: [g1]\n\
+                workers: [{ name: g1 }]\nscript: [{ send: { as: s } }]\n\
+                expect: [{ answers: { of: s, status: 200 } }]";
+    let refused = format!("{:#}", parse(text).unwrap_err());
+    assert_eq!(refused, "a worker and a gateway are both named `g1`");
+}

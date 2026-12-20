@@ -61,7 +61,7 @@ Its `path` is the route the request matched, such as `/v1/responses/{response_id
 So the rule sums the rows of every route and status, apart from the routes the harness reads itself.
 Those are `/workers`, `/workers/{worker_id}` and `/readiness`, and a send on one of them is not counted either.
 A send that names a worker goes past the gateway and is not counted.
-The rows of each gateway sum to the requests the script sent that gateway.
+The rows of each gateway sum to the requests the script sent that gateway since its last start (`restart` or `replace`).
 A placed request, one held then placed, one refused and one shed each count once.
 The unit tests `answers_that_sum_to_one_less_than_the_sends_are_one_finding`, `an_answer_where_the_script_sent_nothing_is_a_finding` and `a_send_is_counted_under_whatever_label_its_route_takes` trip it.
 

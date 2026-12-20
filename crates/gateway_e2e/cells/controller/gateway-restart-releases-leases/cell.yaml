@@ -1,0 +1,112 @@
+shows: A gateway that restarts under the same name releases its leases right after Hello, dropping the worker's count back to what is in flight.
+
+not_under:
+  - file: not-under-no-overload-block.yaml
+    why: Without the overload block the veto falls back to the capped worker, so while-dead and capped-again are served instead of shed.
+
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Hold one request on g2 (stays in flight) and one on g1 (fills the cap of 2).
+  - send:
+      as: kept
+      via: g2
+      open: true
+      body: { model: mock-model, max_tokens: 160, messages: [{ role: user, content: hello }] }
+  - send:
+      as: gone
+      via: g1
+      open: true
+      body: { model: mock-model, max_tokens: 160, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Killing g1 alone leaves its lease counted through its 10 s grace period.
+  - kill: g1
+  - send:
+      as: while-dead
+      via: g2
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Restarting g1 on the same port keeps its name, so its first Hello releases its lease immediately.
+  - restart: g1
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+      within_ms: 5000
+  - send:
+      as: after
+      via: g1
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+  # One new open request fills the cap back to 2/2, proving g2's in-flight lease stayed counted.
+  - send:
+      as: refill
+      via: g1
+      open: true
+      body: { model: mock-model, max_tokens: 160, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  - send:
+      as: capped-again
+      via: g1
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: while-dead
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: capped-again
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - received: { a: 4 }
+  - metric:
+      of: g1
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 2
+  - metric:
+      of: g2
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 1
+  - metric:
+      of: each
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_sheds_total
+      labels: { reason: saturated, name: not-overloaded }
+      is: 2
