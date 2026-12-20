@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use super::*;
 
@@ -111,7 +114,18 @@ fn gc_tombstones_defers_purge_when_writer_arrives_before_metadata_removal() {
         let gc_engine = Arc::clone(&engine);
         let gc = std::thread::spawn(move || gc_engine.gc_tombstones(Duration::ZERO));
 
+        let deadline = Instant::now() + Duration::from_secs(5);
         while engine.key_locks.contains_key("k") {
+            if (gc.is_finished() || Instant::now() >= deadline)
+                && engine.key_locks.contains_key("k")
+            {
+                drop(meta_read);
+                let result = gc.join().expect("gc thread panicked");
+                panic!(
+                    "GC did not prune the count-1 key lock before metadata removal \
+                     (returned {result})"
+                );
+            }
             std::thread::yield_now();
         }
         std::thread::yield_now();
