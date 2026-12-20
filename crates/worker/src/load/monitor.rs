@@ -730,23 +730,26 @@ impl PushedFile {
         {
             return;
         }
-        let other_width_start = self
+        let prior_start = self
             .report
             .loads
             .iter()
             .zip(&self.samples)
             .filter(|(row, sample)| {
-                let verified = sample.verification.verified_width();
-                !row.is_placeholder && verified > 0 && verified != width
+                !row.is_placeholder
+                    && sample.pushed_width > 0
+                    && (sample.pushed_width != width
+                        || matches!(sample.verification, RankVerification::Unattested))
             })
-            .filter_map(|(_, sample)| sample.received)
+            .filter_map(|(row, sample)| sample.received.or(row.sampled_at))
             .min();
-        let cutoff = other_width_start.map_or(since, |start| since.min(start));
+        let cutoff = prior_start.map_or(since, |start| since.min(start));
         let is_live_sibling = |row: &SchedulerLoadSnapshot, sample: &RankSample| {
             row.dp_rank != dp_rank
                 && !row.is_placeholder
                 && !sample.verdict_excluded
-                && sample.verification.verified_width() == width
+                && !matches!(sample.verification, RankVerification::Unattested)
+                && sample.pushed_width == width
                 && sample.received.is_some_and(|at| at >= cutoff)
         };
         let keep_siblings = self
@@ -754,11 +757,7 @@ impl PushedFile {
             .loads
             .iter()
             .zip(&self.samples)
-            .filter(|(row, sample)| {
-                row.dp_rank != dp_rank
-                    && (sample.received.is_some_and(|at| at > received_at)
-                        || is_live_sibling(row, sample))
-            })
+            .filter(|(row, sample)| is_live_sibling(row, sample))
             .count()
             < width;
         let (mut pruned, mut pruned_attested) = (0_u64, 0_u64);
@@ -1528,8 +1527,15 @@ impl<G: Generation> WorkerMonitor<G> {
             .filter(|file| worker.as_ref().is_none_or(|w| file.pushed_by(w)));
         match (file, &worker) {
             (Some(file), _) => {
-                self.lay_polled(file, &mut load, None, (polled_at, polled_at), None)
-                    .pushed
+                let poll_started = load.sampled_at.unwrap_or(polled_at);
+                self.lay_polled(
+                    file,
+                    &mut load,
+                    None,
+                    (polled_at, poll_started, polled_at),
+                    None,
+                )
+                .pushed
             }
             (None, Some(worker)) => {
                 self.note_polled_width(worker, &load);
@@ -1544,7 +1550,7 @@ impl<G: Generation> WorkerMonitor<G> {
         file: &mut PushedFile,
         load: &mut WorkerLoadResponse,
         host: Option<&HostRanks>,
-        (asked, received): (Instant, Instant),
+        (asked, poll_started, received): (Instant, Instant, Instant),
         version: Option<(u64, u64)>,
     ) -> MergedPoll {
         let mut local = PolledRanks::default();
@@ -1649,7 +1655,7 @@ impl<G: Generation> WorkerMonitor<G> {
             && !stale_version
             && same_members
             && (width.complete || remapped)
-            && file.pruned_at.is_none_or(|at| asked > at)
+            && file.pruned_at.is_none_or(|at| poll_started > at)
         {
             file.restore_pruned_from_poll(load, received, version, polled_verified_width);
             file.pruned = 0;
@@ -1930,6 +1936,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
                 carries_capacity = ranks && load.has_absolute_token_data();
+                let poll_started = load.sampled_at.unwrap_or(asked);
                 let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
@@ -1939,7 +1946,7 @@ impl<G: Generation> WorkerMonitor<G> {
                                 file,
                                 load,
                                 host.as_ref(),
-                                (asked, sampled_at),
+                                (asked, poll_started, sampled_at),
                                 version,
                             );
                             if merged.pushed > 0 && merged.pushed == load.loads.len() {
@@ -10474,6 +10481,266 @@ mod native_loads_tests {
             mon.poll_mode_for(&w, t0 + Duration::from_secs(13), Duration::from_secs(10)),
             PollMode::Fallback
         );
+    }
+
+    #[tokio::test]
+    async fn placeholder_shrink_after_reconnect_retains_pre_placeholder_busy_sibling() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            vllm_grpc(b).overload(OverloadUpdate {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+        };
+
+        let shrink = reg_worker(&reg, "grpc://ph-reconn-shrink-sib.invalid:50051", ov_vllm);
+        for rank in 0..4 {
+            mon.apply_pushed_load(&shrink, rank, &engine_load(10, 0, 32, Some(4)), t0);
+        }
+        mon.flush_pushed();
+        mon.reset_pushed_verification(&shrink);
+        mon.apply_pushed_load(
+            &shrink,
+            1,
+            &engine_load(10, 10, 16, Some(2)),
+            t0 + Duration::from_secs(1),
+        );
+        assert!(shrink.is_overloaded());
+        mon.apply_pushed_load(
+            &shrink,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(2),
+        );
+        mon.apply_pushed_load(
+            &shrink,
+            0,
+            &engine_load(5, 0, 16, Some(2)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.flush_pushed();
+        let after = snapshot_of(&mon, &shrink);
+        assert_eq!(ranks_of(&after), [0, 1]);
+        assert!(shrink.is_overloaded());
+        assert_eq!(after.total_waiting_reqs(), 10);
+
+        let same_w = reg_worker(&reg, "grpc://ph-reconn-samew-sib.invalid:50051", ov_vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&same_w, rank, &engine_load(40, 0, 64, Some(2)), t0);
+        }
+        mon.flush_pushed();
+        mon.reset_pushed_verification(&same_w);
+        mon.apply_pushed_load(
+            &same_w,
+            1,
+            &engine_load(30, 10, 48, Some(2)),
+            t0 + Duration::from_secs(1),
+        );
+        assert!(same_w.is_overloaded());
+        mon.apply_pushed_load(
+            &same_w,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(2),
+        );
+        mon.apply_pushed_load(
+            &same_w,
+            0,
+            &engine_load(30, 0, 48, Some(2)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.flush_pushed();
+        let kept = snapshot_of(&mon, &same_w);
+        assert_eq!(ranks_of(&kept), [0, 1]);
+        assert!(same_w.is_overloaded());
+        assert_eq!(kept.total_waiting_reqs(), 10);
+    }
+
+    #[tokio::test]
+    async fn placeholder_remap_newer_different_width_push_does_not_evict_live_sibling() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            vllm_grpc(b).overload(OverloadUpdate {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+        };
+
+        let w = reg_worker(&reg, "grpc://ph-newer-other-width.invalid:50051", ov_vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w, rank, &engine_load(40, 0, 64, Some(2)), t0);
+        }
+        mon.flush_pushed();
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(1),
+        );
+        mon.apply_pushed_load(
+            &w,
+            1,
+            &engine_load(30, 10, 48, Some(2)),
+            t0 + Duration::from_secs(2),
+        );
+        assert!(w.is_overloaded());
+        mon.apply_pushed_load(
+            &w,
+            2,
+            &engine_load(20, 0, 48, Some(3)),
+            t0 + Duration::from_secs(4),
+        );
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(30, 0, 48, Some(2)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.flush_pushed();
+        let after = snapshot_of(&mon, &w);
+        assert_eq!(ranks_of(&after), [0, 1, 2]);
+        assert!(w.is_overloaded());
+        assert_eq!(after.total_waiting_reqs(), 10);
+    }
+
+    #[tokio::test]
+    async fn placeholder_shrink_empty_poll_on_overload_writer_retains_downgraded_sibling() {
+        struct Writer(Arc<WorkerRegistry>);
+        impl OverloadWriter for Writer {
+            fn version(&self) -> Option<(u64, u64)> {
+                Some((1, 1))
+            }
+            fn write(&self, w: &Arc<dyn Worker>, ov: bool, _: (u64, u64)) -> bool {
+                self.0.set_worker_overloaded(w, ov)
+            }
+        }
+        impl LoadConsumer for Writer {
+            fn needs_loads(&self) -> bool {
+                false
+            }
+            fn reconcile_in_flight(&self, _: &dyn Worker) {}
+            fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+                Some(self)
+            }
+        }
+
+        let reg = Arc::new(WorkerRegistry::new());
+        let mon = Arc::new(WorkerMonitor::new(
+            Arc::clone(&reg),
+            Arc::new(Writer(Arc::clone(&reg))),
+            1,
+            false,
+            false,
+        ));
+        let t0 = Instant::now();
+        let w = reg_worker(&reg, "grpc://ph-writer-empty-poll.invalid:50051", |b| {
+            vllm_grpc(b).overload(OverloadUpdate {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+        });
+        for rank in 0..4 {
+            mon.apply_pushed_load(&w, rank, &engine_load(10, 0, 32, Some(4)), t0);
+        }
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(1),
+        );
+        mon.apply_pushed_load(
+            &w,
+            1,
+            &engine_load(10, 10, 16, Some(2)),
+            t0 + Duration::from_secs(2),
+        );
+        mon.flush_pushed();
+        assert!(w.is_overloaded());
+
+        mon.reconcile_poll(
+            &mut [(Arc::clone(&w), Some(dp_poll(2, &[], 0)))],
+            t0 + Duration::from_secs(3),
+            Some((1, 1)),
+        );
+        assert!(w.is_overloaded());
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(5, 0, 16, Some(2)),
+            t0 + Duration::from_secs(4),
+        );
+        mon.flush_pushed();
+        let after = snapshot_of(&mon, &w);
+        assert_eq!(ranks_of(&after), [0, 1]);
+        assert!(w.is_overloaded());
+        assert_eq!(after.total_waiting_reqs(), 10);
+        assert_eq!(after.verified_dp_rank_count(), None);
+    }
+
+    #[tokio::test]
+    async fn placeholder_shrink_poll_sampled_after_prune_restores_quiet_busy_sibling() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            vllm_grpc(b).overload(OverloadUpdate {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+        };
+
+        let w = reg_worker(&reg, "grpc://ph-connect-delay-poll.invalid:50051", ov_vllm);
+        for rank in 0..4 {
+            mon.apply_pushed_load(&w, rank, &engine_load(10, 0, 32, Some(4)), t0);
+        }
+        mon.flush_pushed();
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(1),
+        );
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(5, 0, 16, Some(2)),
+            t0 + Duration::from_millis(2200),
+        );
+
+        let mut poll = dp_poll(2, &[0, 1], 1000);
+        poll.sampled_at = Some(t0 + Duration::from_millis(2500));
+        poll.loads[0].num_running_reqs = 5;
+        poll.loads[0].max_running_requests = 16;
+        poll.loads[1].num_running_reqs = 10;
+        poll.loads[1].num_waiting_reqs = 10;
+        poll.loads[1].max_running_requests = 16;
+        let run = mon.polls.lock().run;
+        assert!(mon.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(&w),
+            vec![PollAnswer::new(
+                t0 + Duration::from_secs(2),
+                None,
+                vec![(Arc::clone(&w), Some(poll))],
+            )],
+        ));
+        assert!(w.is_overloaded());
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(6, 0, 16, Some(2)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.flush_pushed();
+        let after = snapshot_of(&mon, &w);
+        assert_eq!(ranks_of(&after), [0, 1]);
+        assert_eq!(shape(&after), (2, 2, true));
+        assert!(w.is_overloaded());
+        assert_eq!(after.total_waiting_reqs(), 10);
     }
 }
 
