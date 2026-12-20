@@ -100,6 +100,7 @@ from smg_grpc_servicer.vllm.model_info import (
     model_facts,
     server_facts,
 )
+from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
 from smg_grpc_servicer.vllm.scheduler_loads import (
     build_loads_response,
     load_record_lookup,
@@ -119,6 +120,7 @@ from .mm_keys import (
 )
 
 install_launcher_switch()
+install_ready_capacity_hook()
 
 logger = init_logger(__name__)
 attach_vllm_logging()
