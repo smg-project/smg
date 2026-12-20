@@ -1439,10 +1439,36 @@ impl PolicyRegistry {
                 policies.push(Arc::clone(policy));
             }
         });
+        let adapter = self.mesh_tree_sync.read().clone();
+        if let Some(adapter) = adapter {
+            for url in worker_urls {
+                adapter.clear_local_worker(url, || {
+                    for cache_aware in policies.iter().filter_map(|p| as_cache_aware(p.as_ref())) {
+                        cache_aware.clear_worker_cache_local(url);
+                    }
+                });
+            }
+            return;
+        }
         for cache_aware in policies.iter().filter_map(|p| as_cache_aware(p.as_ref())) {
             for url in worker_urls {
                 cache_aware.clear_worker_cache(url);
             }
+        }
+    }
+
+    pub(crate) fn clear_worker_cache_local(&self, worker_url: &str) {
+        if !self.classic {
+            return;
+        }
+        let mut policies = Vec::new();
+        self.each_policy(|policy| {
+            if as_cache_aware(policy.as_ref()).is_some() {
+                policies.push(Arc::clone(policy));
+            }
+        });
+        for cache_aware in policies.iter().filter_map(|p| as_cache_aware(p.as_ref())) {
+            cache_aware.clear_worker_cache_local(worker_url);
         }
     }
 

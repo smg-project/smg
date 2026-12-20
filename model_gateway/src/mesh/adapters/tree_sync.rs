@@ -1,7 +1,8 @@
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -20,6 +21,7 @@ use uuid::Uuid;
 use crate::policies::{TreeHandle, TreeKind};
 
 const PREFIX: &str = "td:";
+pub(crate) const ALL_MODELS_CLEAR_KEY: &str = "\x1e";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
 pub(crate) const REPAIR_PAGE_PREFIX: &str = "tree:page:";
 pub(crate) const TENANT_DELTA_PREFIX: &str = PREFIX;
@@ -53,8 +55,8 @@ pub struct TreeDelta {
     pub tree_kind: TreeKind,
     pub node_hash: u64,
     pub worker_url: String,
-    /// Reserved for intra-batch ordering. Keep this slot for wire compatibility.
-    /// Producers may send zero while receivers only log the epoch.
+    /// Monotonic cache epoch: inserts carry `cleared_epoch + 1` (or 0 from legacy peers);
+    /// clears (`node_hash == GLOBAL_EVICTION_HASH`) carry the cleared epoch.
     pub epoch: u64,
 }
 
@@ -309,11 +311,124 @@ impl RepairProgress {
     }
 }
 
+thread_local! {
+    static CLEAR_GATE_READ_OWNER: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) struct EpochReadGuard<'a> {
+    restore: Option<usize>,
+    _guard: Option<parking_lot::RwLockReadGuard<'a, ()>>,
+}
+
+impl Drop for EpochReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.restore {
+            CLEAR_GATE_READ_OWNER.with(|owner| owner.set(prev));
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TenantEpochs {
+    has_clears: AtomicBool,
+    /// Lock order: `clear_gate` before `cleared`. Hot-path reads touch only `cleared`.
+    clear_gate: parking_lot::RwLock<()>,
+    cleared: parking_lot::RwLock<std::collections::HashMap<String, u64>>,
+}
+
+impl TenantEpochs {
+    pub(crate) fn has_clears(&self) -> bool {
+        self.has_clears.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn read_guard(&self) -> EpochReadGuard<'_> {
+        let addr = std::ptr::from_ref(self) as usize;
+        let prev = CLEAR_GATE_READ_OWNER.with(Cell::get);
+        let (restore, _guard) = if prev == addr {
+            (None, None)
+        } else {
+            let guard = self.clear_gate.read();
+            CLEAR_GATE_READ_OWNER.with(|owner| owner.set(addr));
+            (Some(prev), Some(guard))
+        };
+        EpochReadGuard { restore, _guard }
+    }
+
+    pub(crate) fn cleared_epoch(&self, worker_url: &str) -> u64 {
+        if self.has_clears() {
+            self.cleared.read().get(worker_url).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn live_epoch(&self, worker_url: &str) -> u64 {
+        self.cleared_epoch(worker_url).saturating_add(1)
+    }
+
+    pub(crate) fn is_stale(&self, worker_url: &str, epoch: u64) -> bool {
+        let cleared = self.cleared_epoch(worker_url);
+        cleared > 0 && epoch <= cleared
+    }
+
+    fn record_clear(&self, worker_url: &str, epoch: u64, clear: impl FnOnce()) {
+        clear();
+        self.cleared.write().insert(worker_url.to_string(), epoch);
+        self.has_clears.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn clear_local(&self, worker_url: &str, clear: impl FnOnce()) -> u64 {
+        let _gate = self.clear_gate.write();
+        let current = self.cleared.read().get(worker_url).copied().unwrap_or(0);
+        let next = current.saturating_add(1);
+        self.record_clear(worker_url, next, clear);
+        next
+    }
+
+    pub(crate) fn apply_remote_clear(
+        &self,
+        worker_url: &str,
+        remote_epoch: u64,
+        clear: impl FnOnce(),
+    ) -> bool {
+        let _gate = self.clear_gate.write();
+        if remote_epoch <= self.cleared.read().get(worker_url).copied().unwrap_or(0) {
+            return false;
+        }
+        self.record_clear(worker_url, remote_epoch, clear);
+        true
+    }
+
+    pub(crate) fn snapshot(&self) -> std::collections::HashMap<String, u64> {
+        if self.has_clears() {
+            self.cleared.read().clone()
+        } else {
+            std::collections::HashMap::new()
+        }
+    }
+
+    pub(crate) fn merge_from(&self, other: &Self) {
+        if !other.has_clears() {
+            return;
+        }
+        let _gate = self.clear_gate.write();
+        let src = other.cleared.read();
+        let mut dst = self.cleared.write();
+        for (url, &epoch) in src.iter() {
+            dst.entry(url.clone())
+                .and_modify(|e| *e = (*e).max(epoch))
+                .or_insert(epoch);
+        }
+        self.has_clears.store(true, Ordering::Release);
+    }
+}
+
 pub struct TreeSyncAdapter {
     tenant_deltas: Arc<StreamNamespace>,
     tree_repair_requests: Arc<StreamNamespace>,
     tree_repair_pages: Arc<StreamNamespace>,
     pending_deltas: DashMap<String, Vec<TreeDelta>>,
+    epochs: Arc<TenantEpochs>,
     tree: Arc<dyn TreeHandle>,
     peers: Arc<dyn PeerList>,
     /// At most one session per `(model_id, tree_kind)`. Further unknown hashes coalesce
@@ -398,6 +513,7 @@ impl TreeSyncAdapter {
             tree_repair_requests,
             tree_repair_pages,
             pending_deltas: DashMap::new(),
+            epochs: Arc::new(TenantEpochs::default()),
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
@@ -505,23 +621,61 @@ impl TreeSyncAdapter {
         });
     }
 
+    pub(crate) fn epochs(&self) -> &Arc<TenantEpochs> {
+        &self.epochs
+    }
+
     /// Pass a nonempty `model_id` and a nonzero `node_hash`; producers remap zero to one because
     /// [`kv_index::GLOBAL_EVICTION_HASH`] reserves zero.
-    pub fn on_local_insert(&self, model_id: &str, delta: TreeDelta) {
+    pub fn on_local_insert(&self, model_id: &str, mut delta: TreeDelta) {
         debug_assert!(
             !model_id.is_empty(),
             "TreeSyncAdapter::on_local_insert requires non-empty model_id",
         );
         debug_assert_ne!(
-            delta.node_hash, 0,
+            model_id, ALL_MODELS_CLEAR_KEY,
+            "TreeSyncAdapter::on_local_insert cannot use the global clear sentinel key",
+        );
+        debug_assert_ne!(
+            delta.node_hash,
+            kv_index::GLOBAL_EVICTION_HASH,
             "TreeDelta.node_hash must be non-zero (0 is reserved for GLOBAL_EVICTION_HASH)",
         );
-        if let Some(mut pending) = self.pending_deltas.get_mut(model_id) {
+        if delta.epoch == 0 {
+            delta.epoch = self.epochs.live_epoch(&delta.worker_url);
+        } else if self.epochs.is_stale(&delta.worker_url, delta.epoch) {
+            return;
+        }
+        self.enqueue_delta(model_id, delta);
+    }
+
+    /// Bumps the worker's cleared epoch and enqueues a clear delta for peers.
+    pub fn on_local_clear(&self, worker_url: &str) -> u64 {
+        self.clear_local_worker(worker_url, || {})
+    }
+
+    pub(crate) fn clear_local_worker(&self, worker_url: &str, clear_local: impl FnOnce()) -> u64 {
+        debug_assert!(!worker_url.is_empty(), "worker_url must not be empty");
+        let epoch = self.epochs.clear_local(worker_url, clear_local);
+        self.enqueue_delta(
+            ALL_MODELS_CLEAR_KEY,
+            TreeDelta {
+                tree_kind: TreeKind::String,
+                node_hash: kv_index::GLOBAL_EVICTION_HASH,
+                worker_url: worker_url.to_string(),
+                epoch,
+            },
+        );
+        epoch
+    }
+
+    fn enqueue_delta(&self, key: &str, delta: TreeDelta) {
+        if let Some(mut pending) = self.pending_deltas.get_mut(key) {
             pending.push(delta);
             return;
         }
         self.pending_deltas
-            .entry(model_id.to_string())
+            .entry(key.to_string())
             .or_default()
             .push(delta);
     }
@@ -534,14 +688,22 @@ impl TreeSyncAdapter {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn deliver_batch_for_test(&self, model_id: &str, fragments: &[Bytes]) {
+        self.handle_incoming_batch(model_id, fragments);
+    }
+
     /// Collect keys before removing buffers. Mutating a DashMap during iteration can deadlock.
     fn drain_pending_deltas(&self) -> Vec<(String, Bytes)> {
-        let model_ids: Vec<String> = self
+        let mut model_ids: Vec<String> = self
             .pending_deltas
             .iter()
             .filter(|e| !e.value().is_empty())
             .map(|e| e.key().clone())
             .collect();
+        if let Some(pos) = model_ids.iter().position(|k| k == ALL_MODELS_CLEAR_KEY) {
+            model_ids.swap(0, pos);
+        }
 
         let mut entries = Vec::with_capacity(model_ids.len());
         for model_id in model_ids {
@@ -575,12 +737,56 @@ impl TreeSyncAdapter {
             "remote tenant-delta batch received"
         );
         for delta in &batch {
-            if self.tree.apply_known_remote_insert(
-                model_id,
-                delta.tree_kind,
-                delta.node_hash,
-                &delta.worker_url,
-            ) {
+            if delta.node_hash == kv_index::GLOBAL_EVICTION_HASH {
+                if delta.epoch > 0 && !delta.worker_url.is_empty() {
+                    let applied =
+                        self.epochs
+                            .apply_remote_clear(&delta.worker_url, delta.epoch, || {
+                                self.tree.clear_worker(&delta.worker_url);
+                            });
+                    debug!(
+                        model_id,
+                        worker_url = %Endpoint::redacted_str(&delta.worker_url),
+                        epoch = delta.epoch,
+                        applied,
+                        "processed remote worker clear delta",
+                    );
+                }
+                continue;
+            }
+            if model_id == ALL_MODELS_CLEAR_KEY {
+                continue;
+            }
+            let implied = delta.epoch.saturating_sub(1);
+            if !delta.worker_url.is_empty()
+                && implied > self.epochs.cleared_epoch(&delta.worker_url)
+            {
+                self.epochs
+                    .apply_remote_clear(&delta.worker_url, implied, || {
+                        self.tree.clear_worker(&delta.worker_url);
+                    });
+            }
+            let applied = {
+                let _read = self.epochs.read_guard();
+                if self.epochs.is_stale(&delta.worker_url, delta.epoch) {
+                    trace!(
+                        model_id,
+                        kind = ?delta.tree_kind,
+                        hash = delta.node_hash,
+                        worker_url = %Endpoint::redacted_str(&delta.worker_url),
+                        epoch = delta.epoch,
+                        "dropping stale remote tenant delta",
+                    );
+                    continue;
+                }
+                self.tree.apply_known_remote_insert(
+                    model_id,
+                    delta.tree_kind,
+                    delta.node_hash,
+                    &delta.worker_url,
+                )
+            };
+            if applied {
                 trace!(
                     model_id,
                     kind = ?delta.tree_kind,
@@ -763,7 +969,7 @@ impl TreeSyncAdapter {
     /// The subscription supplies no authenticated sender. Check the live session ID for
     /// this model and tree kind to reject delayed pages from an earlier attempt.
     fn handle_incoming_repair_page(&self, fragments: &[Bytes]) {
-        let Some(page) = decode::<TreeRepairPage>(fragments, |err| {
+        let Some(mut page) = decode::<TreeRepairPage>(fragments, |err| {
             warn!(%err, "failed to decode TreeRepairPage");
         }) else {
             return;
@@ -804,7 +1010,24 @@ impl TreeSyncAdapter {
             return;
         }
 
-        let applied = self.tree.apply_repair_page(&page);
+        let applied = {
+            let _read = self.epochs.read_guard();
+            if self.epochs.has_clears() {
+                page.entries.retain_mut(|entry| {
+                    let tenants = match entry {
+                        RepairEntry::String { tenants, .. }
+                        | RepairEntry::Token { tenants, .. } => tenants,
+                    };
+                    tenants.retain(|(t, e)| !self.epochs.is_stale(t, *e));
+                    !tenants.is_empty()
+                });
+            }
+            if page.entries.is_empty() {
+                0
+            } else {
+                self.tree.apply_repair_page(&page)
+            }
+        };
         entry
             .applied
             .insert(page.page_index, page.next_cursor.clone());

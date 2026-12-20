@@ -45,7 +45,9 @@ use super::{
 };
 use crate::{
     config::CacheIndexKind,
-    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
+    mesh::adapters::tree_sync::{
+        RepairEntry, TenantEpochs, TreeDelta, TreeRepairPage, TreeSyncAdapter,
+    },
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
 };
@@ -372,6 +374,7 @@ pub struct CacheAwarePolicy {
     pool_table_building: AtomicBool,
     mesh_attached: AtomicBool,
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
+    tenant_epochs: ArcSwap<TenantEpochs>,
     placement_index: Arc<ModelPlacements>,
 }
 
@@ -504,6 +507,7 @@ impl CacheAwarePolicy {
             pool_table_building: AtomicBool::new(false),
             mesh_attached: AtomicBool::new(false),
             mesh_tree_sync: RwLock::new(None),
+            tenant_epochs: ArcSwap::from_pointee(TenantEpochs::default()),
             placement_index,
         }
     }
@@ -593,6 +597,17 @@ impl CacheAwarePolicy {
     pub fn set_mesh_tree_sync(&self, adapter: Option<Arc<TreeSyncAdapter>>) {
         let attached = adapter.is_some();
         let mut guard = self.mesh_tree_sync.write();
+        match &adapter {
+            Some(adapter) => {
+                let previous = self.tenant_epochs.swap(Arc::clone(adapter.epochs()));
+                adapter.epochs().merge_from(&previous);
+            }
+            None => {
+                let detached = Arc::new(TenantEpochs::default());
+                detached.merge_from(&self.tenant_epochs.load());
+                self.tenant_epochs.store(detached);
+            }
+        }
         *guard = adapter;
         // Store under the guard so no observer can see the adapter and the flag split.
         self.mesh_attached.store(attached, Ordering::Relaxed);
@@ -711,6 +726,17 @@ impl CacheAwarePolicy {
     }
 
     pub(crate) fn clear_worker_cache(&self, url: &str) {
+        let adapter = self.mesh_tree_sync.read().as_ref().map(Arc::clone);
+        if let Some(adapter) = adapter {
+            adapter.clear_local_worker(url, || self.clear_worker_cache_local(url));
+        } else {
+            self.tenant_epochs
+                .load()
+                .clear_local(url, || self.clear_worker_cache_local(url));
+        }
+    }
+
+    pub(crate) fn clear_worker_cache_local(&self, url: &str) {
         let tenant: TenantId = Arc::from(url);
         self.trees.remove_tenant(&tenant);
         self.placement_index.remove_worker(url);
@@ -837,6 +863,9 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// Returns the number of entries applied (mismatched variants are skipped); idempotent for the
     /// same page.
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize;
+
+    /// Purges `worker_url` from local trees without broadcasting back to peers.
+    fn clear_worker(&self, _worker_url: &str) {}
 }
 
 impl TreeHandle for CacheAwarePolicy {
@@ -867,24 +896,48 @@ impl TreeHandle for CacheAwarePolicy {
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
         let model_id = normalize_model_key(model_id);
+        let epochs = self.tenant_epochs.load();
+        let _read = epochs.read_guard();
+        let snapshot = epochs.snapshot();
+        let stamp = move |mut tenants: Vec<(TenantId, u64)>| {
+            for (tenant, epoch) in &mut tenants {
+                *epoch = snapshot
+                    .get(tenant.as_ref())
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+            }
+            tenants
+        };
         match tree_kind {
             TreeKind::String => {
                 let tree = self.trees.string_tree(model_id)?;
-                Some(Box::new(tree.iter_entries().map(|(path, tenants)| {
-                    RepairEntry::String { path, tenants }
+                Some(Box::new(tree.iter_entries().map(move |(path, tenants)| {
+                    RepairEntry::String {
+                        path,
+                        tenants: stamp(tenants),
+                    }
                 })))
             }
             TreeKind::Token => {
                 let tree = self.trees.token_tree(model_id)?;
-                Some(Box::new(tree.iter_entries().map(|(tokens, tenants)| {
-                    RepairEntry::Token { tokens, tenants }
-                })))
+                Some(Box::new(tree.iter_entries().map(
+                    move |(tokens, tenants)| RepairEntry::Token {
+                        tokens,
+                        tenants: stamp(tenants),
+                    },
+                )))
             }
         }
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
+        if page.entries.is_empty() {
+            return 0;
+        }
         let model_id = normalize_model_key(&page.model_id);
+        let epochs = self.tenant_epochs.load();
+        let _read = epochs.read_guard();
         let mut applied: usize = 0;
         match page.tree_kind {
             TreeKind::String => {
@@ -897,10 +950,16 @@ impl TreeHandle for CacheAwarePolicy {
                             // gateway named from its own request keeps that hash
                             // (a repair fills, it never displaces).
                             let path_hash = kv_index::hash_node_path(path);
-                            for (tenant, _epoch) in tenants {
-                                tree.insert_text_with_hash_unless_named(path, tenant, path_hash);
+                            let mut any = false;
+                            for (tenant, epoch) in tenants {
+                                if !epochs.is_stale(tenant, *epoch) {
+                                    tree.insert_text_with_hash_unless_named(
+                                        path, tenant, path_hash,
+                                    );
+                                    any = true;
+                                }
                             }
-                            applied += 1;
+                            applied += usize::from(any);
                         }
                         RepairEntry::Token { .. } => {
                             warn!(
@@ -923,12 +982,16 @@ impl TreeHandle for CacheAwarePolicy {
                             // keeps the hash this gateway recorded itself and the
                             // repair fills the rest.
                             let path_hash = kv_index::hash_token_path(tokens);
-                            for (tenant, _epoch) in tenants {
-                                tree.insert_tokens_with_hash_unless_named(
-                                    tokens, tenant, path_hash,
-                                );
+                            let mut any = false;
+                            for (tenant, epoch) in tenants {
+                                if !epochs.is_stale(tenant, *epoch) {
+                                    tree.insert_tokens_with_hash_unless_named(
+                                        tokens, tenant, path_hash,
+                                    );
+                                    any = true;
+                                }
                             }
-                            applied += 1;
+                            applied += usize::from(any);
                         }
                         RepairEntry::String { .. } => {
                             warn!(
@@ -943,6 +1006,10 @@ impl TreeHandle for CacheAwarePolicy {
             }
         }
         applied
+    }
+
+    fn clear_worker(&self, worker_url: &str) {
+        self.clear_worker_cache_local(worker_url);
     }
 }
 
@@ -3040,6 +3107,7 @@ impl CacheAwarePolicy {
             .then(|| kv_index::hash_token_path(&keyed[..aligned]));
 
         let mut selected_idx: Option<usize> = None;
+        let mut insert_epoch = 0u64;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched = result.matched_token_count.saturating_sub(marker_len);
             let input = result.input_token_count.saturating_sub(marker_len);
@@ -3071,7 +3139,13 @@ impl CacheAwarePolicy {
                     info,
                 )
             };
-            selected_idx.map(|idx| workers[idx].url())
+            selected_idx.map(|idx| {
+                let url = workers[idx].url();
+                if path_hash.is_some() {
+                    insert_epoch = self.tenant_epochs.load().live_epoch(url);
+                }
+                url
+            })
         });
 
         let matched_tokens = result.matched_token_count.saturating_sub(marker_len);
@@ -3100,7 +3174,7 @@ impl CacheAwarePolicy {
                     tree_kind: TreeKind::Token,
                     node_hash,
                     worker_url: workers[idx].url().to_string(),
-                    epoch: 0,
+                    epoch: insert_epoch,
                 },
             );
         }
@@ -3130,6 +3204,7 @@ impl CacheAwarePolicy {
         let input_bytes = body.len();
         let mut matched_bytes_out = 0usize;
         let mut selected_idx: Option<usize> = None;
+        let mut insert_epoch = 0u64;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched_chars = result.matched_char_count.saturating_sub(marker_len);
             let matched = if matched_chars == 0 {
@@ -3171,7 +3246,13 @@ impl CacheAwarePolicy {
                     info,
                 )
             };
-            selected_idx.map(|idx| workers[idx].url())
+            selected_idx.map(|idx| {
+                let url = workers[idx].url();
+                if path_hash.is_some() {
+                    insert_epoch = self.tenant_epochs.load().live_epoch(url);
+                }
+                url
+            })
         });
 
         let holds = self.log_tree_decision(
@@ -3199,7 +3280,7 @@ impl CacheAwarePolicy {
                     tree_kind: TreeKind::String,
                     node_hash,
                     worker_url: workers[idx].url().to_string(),
-                    epoch: 0,
+                    epoch: insert_epoch,
                 },
             );
         }

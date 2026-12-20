@@ -345,3 +345,250 @@ async fn bridge_dispatches_through_default_policy() {
     };
     assert_eq!(handle.apply_repair_page(&page), 0);
 }
+
+#[tokio::test]
+async fn local_flush_and_remove_worker_broadcast_clear_deltas_with_monotonic_epochs() {
+    use crate::mesh::TreeDelta;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+    let mesh = MeshKV::new("node-a".into());
+    let _adapters = MeshAdapters::start(
+        &mesh,
+        "node-a".into(),
+        Arc::new(WorkerRegistry::new()),
+        empty_cluster_state(),
+        policy_registry.clone(),
+    );
+
+    let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+        BasicWorkerBuilder::new("http://w1:8000")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    )];
+    let policy = policy_registry.get_policy_or_default(UNKNOWN_MODEL_ID);
+    let cache_aware = as_cache_aware(policy.as_ref()).expect("cache_aware policy");
+    cache_aware.init_workers(&workers);
+
+    let drain_deltas = |mesh: &MeshKV| -> Vec<(String, Vec<TreeDelta>)> {
+        mesh.collect_round_batch()
+            .drain_entries
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(TENANT_DELTA_PREFIX))
+            .map(|(k, bytes)| (k, bincode::deserialize(&bytes).unwrap()))
+            .collect()
+    };
+
+    let _ = policy.select_worker(
+        &workers,
+        &SelectWorkerInfo {
+            request_text: Some("pre-clear prompt on w1"),
+            ..Default::default()
+        },
+    );
+    let initial = drain_deltas(&mesh);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].1[0].epoch, 1);
+
+    policy_registry.clear_cache_for_workers(&["http://w1:8000".to_string()]);
+    let flush_batches = drain_deltas(&mesh);
+    let flush_clears: Vec<&TreeDelta> = flush_batches
+        .iter()
+        .flat_map(|(_, batch)| batch.iter())
+        .filter(|d| {
+            d.node_hash == kv_index::GLOBAL_EVICTION_HASH && d.worker_url == "http://w1:8000"
+        })
+        .collect();
+    assert_eq!(
+        flush_clears.len(),
+        1,
+        "flush_cache must broadcast a worker clear delta"
+    );
+    assert_eq!(flush_clears[0].epoch, 1);
+
+    let _ = policy.select_worker(
+        &workers,
+        &SelectWorkerInfo {
+            request_text: Some("post-clear prompt on w1"),
+            ..Default::default()
+        },
+    );
+    let post_flush = drain_deltas(&mesh);
+    assert_eq!(post_flush.len(), 1);
+    assert_eq!(post_flush[0].1[0].epoch, 2);
+
+    cache_aware.remove_worker_by_url("http://w1:8000");
+    let remove_batches = drain_deltas(&mesh);
+    let remove_clears: Vec<&TreeDelta> = remove_batches
+        .iter()
+        .flat_map(|(_, batch)| batch.iter())
+        .filter(|d| {
+            d.node_hash == kv_index::GLOBAL_EVICTION_HASH && d.worker_url == "http://w1:8000"
+        })
+        .collect();
+    assert_eq!(
+        remove_clears.len(),
+        1,
+        "remove_worker_by_url must broadcast a worker clear delta"
+    );
+    assert_eq!(remove_clears[0].epoch, 2);
+}
+
+#[tokio::test]
+async fn two_gateways_propagate_worker_clear_and_reject_stale_delta_and_repair() {
+    use crate::mesh::adapters::tree_sync::TreeRepairPage;
+
+    let setup = |name: &str| {
+        let registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+        let mesh = MeshKV::new(name.into());
+        let adapters = MeshAdapters::start(
+            &mesh,
+            name.into(),
+            Arc::new(WorkerRegistry::new()),
+            empty_cluster_state(),
+            registry.clone(),
+        );
+        (mesh, registry, adapters)
+    };
+    let (mesh_a, reg_a, adapters_a) = setup("node-a");
+    let (_mesh_b, reg_b, adapters_b) = setup("node-b");
+
+    let w1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w1:8000")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let w2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w2:8000")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let pol_a = reg_a.get_policy_or_default(UNKNOWN_MODEL_ID);
+    let pol_b = reg_b.get_policy_or_default(UNKNOWN_MODEL_ID);
+    let ca_a = as_cache_aware(pol_a.as_ref()).expect("cache_aware A");
+    let ca_b = as_cache_aware(pol_b.as_ref()).expect("cache_aware B");
+
+    let tokens_w1: Vec<u32> = (0..32).collect();
+    let tokens_w2: Vec<u32> = (1000..1032).collect();
+    for pol in [&pol_a, &pol_b] {
+        for (worker, text, toks) in [
+            (&w1, "alpha prefix on w1", &tokens_w1),
+            (&w2, "omega prefix on w2", &tokens_w2),
+        ] {
+            let slice = [Arc::clone(worker)];
+            pol.select_worker(
+                &slice,
+                &SelectWorkerInfo {
+                    request_text: Some(text),
+                    ..Default::default()
+                },
+            );
+            pol.select_worker(
+                &slice,
+                &SelectWorkerInfo {
+                    tokens: Some(toks),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let stale_a_deltas: Vec<(String, bytes::Bytes)> = mesh_a
+        .collect_round_batch()
+        .drain_entries
+        .into_iter()
+        .filter(|(k, _)| k.starts_with(TENANT_DELTA_PREFIX))
+        .collect();
+    let stale_b_string_page = TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: UNKNOWN_MODEL_ID.into(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: ca_b
+            .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::String)
+            .unwrap()
+            .collect(),
+        next_cursor: None,
+        is_last: true,
+    };
+    let stale_b_token_page = TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: UNKNOWN_MODEL_ID.into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: ca_b
+            .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::Token)
+            .unwrap()
+            .collect(),
+        next_cursor: None,
+        is_last: true,
+    };
+
+    reg_a.clear_cache_for_workers(&["http://w1:8000".to_string()]);
+    for (key, bytes) in mesh_a.collect_round_batch().drain_entries {
+        if let Some(model_id) = key.strip_prefix(TENANT_DELTA_PREFIX) {
+            adapters_b.tree().deliver_batch_for_test(model_id, &[bytes]);
+        }
+    }
+    assert_eq!(
+        ca_b.tree_tenants_for_test(UNKNOWN_MODEL_ID),
+        vec!["http://w2:8000"]
+    );
+    assert!(ca_b
+        .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::Token)
+        .unwrap()
+        .all(|e| match e {
+            RepairEntry::Token { tenants, .. } =>
+                tenants.iter().all(|(t, _)| t.as_ref() != "http://w1:8000"),
+            RepairEntry::String { .. } => true,
+        }));
+
+    for (key, bytes) in &stale_a_deltas {
+        if let Some(model_id) = key.strip_prefix(TENANT_DELTA_PREFIX) {
+            adapters_b
+                .tree()
+                .deliver_batch_for_test(model_id, std::slice::from_ref(bytes));
+        }
+    }
+    ca_a.apply_repair_page(&stale_b_string_page);
+    ca_a.apply_repair_page(&stale_b_token_page);
+    ca_b.apply_repair_page(&stale_b_string_page);
+    ca_b.apply_repair_page(&stale_b_token_page);
+    assert_eq!(
+        ca_a.tree_tenants_for_test(UNKNOWN_MODEL_ID),
+        vec!["http://w2:8000"]
+    );
+    assert_eq!(
+        ca_b.tree_tenants_for_test(UNKNOWN_MODEL_ID),
+        vec!["http://w2:8000"]
+    );
+
+    let w1_slice = [Arc::clone(&w1)];
+    pol_a.select_worker(
+        &w1_slice,
+        &SelectWorkerInfo {
+            request_text: Some("post-clear prompt on w1"),
+            ..Default::default()
+        },
+    );
+    let fresh_a_page = TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: UNKNOWN_MODEL_ID.into(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: ca_a
+            .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::String)
+            .unwrap()
+            .collect(),
+        next_cursor: None,
+        is_last: true,
+    };
+    ca_b.apply_repair_page(&fresh_a_page);
+    assert_eq!(
+        ca_b.tree_tenants_for_test(UNKNOWN_MODEL_ID),
+        vec!["http://w1:8000", "http://w2:8000"]
+    );
+    let _ = adapters_a;
+}

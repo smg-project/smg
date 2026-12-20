@@ -52,6 +52,7 @@ fn delta(hash: u64, worker: &str) -> TreeDelta {
 struct MockTreeHandle {
     known: DashMap<(String, TreeKind, u64), ()>,
     applied: parking_lot::Mutex<Vec<(String, TreeKind, u64, String)>>,
+    cleared: parking_lot::Mutex<Vec<String>>,
     streams: DashMap<(String, TreeKind), Vec<RepairEntry>>,
     applied_pages: parking_lot::Mutex<Vec<TreeRepairPage>>,
 }
@@ -64,6 +65,10 @@ impl MockTreeHandle {
 
     fn applied_calls(&self) -> Vec<(String, TreeKind, u64, String)> {
         self.applied.lock().clone()
+    }
+
+    fn cleared_workers(&self) -> Vec<String> {
+        self.cleared.lock().clone()
     }
 
     fn set_repair_stream(&self, model_id: &str, tree_kind: TreeKind, entries: Vec<RepairEntry>) {
@@ -118,6 +123,10 @@ impl TreeHandle for MockTreeHandle {
             .count();
         self.applied_pages.lock().push(page.clone());
         applied
+    }
+
+    fn clear_worker(&self, worker_url: &str) {
+        self.cleared.lock().push(worker_url.to_string());
     }
 }
 
@@ -1787,4 +1796,227 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
         "a walk replaced inside its skip pulls at most a page budget of entries"
     );
     assert!(drain_page_publishes(&mesh).is_empty());
+}
+
+#[tokio::test]
+async fn remote_clear_delta_rejects_stale_inserts_and_stale_repair_pages_and_allows_newer_epoch() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    tree.mark_known("model-1", TreeKind::String, 42);
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
+
+    let clear_batch = vec![TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: kv_index::GLOBAL_EVICTION_HASH,
+        worker_url: "http://w1".into(),
+        epoch: 1,
+    }];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&clear_batch).unwrap())],
+    );
+    assert!(
+        drain_repair_publishes(&mesh).is_empty(),
+        "clear delta must not trigger repair"
+    );
+
+    let mixed_batch = vec![
+        TreeDelta {
+            tree_kind: TreeKind::String,
+            node_hash: 42,
+            worker_url: "http://w1".into(),
+            epoch: 0,
+        },
+        TreeDelta {
+            tree_kind: TreeKind::String,
+            node_hash: 42,
+            worker_url: "http://w1".into(),
+            epoch: 1,
+        },
+        TreeDelta {
+            tree_kind: TreeKind::String,
+            node_hash: 99,
+            worker_url: "http://w1".into(),
+            epoch: 1,
+        },
+        TreeDelta {
+            tree_kind: TreeKind::String,
+            node_hash: 42,
+            worker_url: "http://w2".into(),
+            epoch: 1,
+        },
+    ];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&mixed_batch).unwrap())],
+    );
+    assert_eq!(
+        tree.applied_calls(),
+        vec![(
+            "model-1".to_string(),
+            TreeKind::String,
+            42,
+            "http://w2".to_string(),
+        )],
+        "stale deltas at or below cleared epoch must be rejected"
+    );
+    assert!(
+        drain_repair_publishes(&mesh).is_empty(),
+        "stale unknown-hash delta must not trigger repair"
+    );
+
+    let session = Uuid::now_v7();
+    seed_outstanding(&adapter, "model-1", TreeKind::String, session, "node-b");
+    let stale_page = make_page(
+        session,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![
+            string_entry("purged", &[("http://w1", 1)]),
+            string_entry("shared", &[("http://w1", 0), ("http://w2", 1)]),
+        ],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&stale_page)]);
+    let pages = applied_pages(&tree);
+    assert_eq!(pages.len(), 1);
+    assert_eq!(
+        pages[0].entries,
+        vec![string_entry("shared", &[("http://w2", 1)])],
+        "stale repair tenants must be stripped while non-stale tenants apply"
+    );
+
+    let newer_batch = vec![TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: 42,
+        worker_url: "http://w1".into(),
+        epoch: 2,
+    }];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&newer_batch).unwrap())],
+    );
+    assert_eq!(tree.applied_calls().len(), 2);
+    assert_eq!(tree.applied_calls()[1].3, "http://w1");
+
+    let session2 = Uuid::now_v7();
+    seed_outstanding(&adapter, "model-1", TreeKind::String, session2, "node-b");
+    let fresh_page = make_page(
+        session2,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![string_entry("post-clear", &[("http://w1", 2)])],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&fresh_page)]);
+    let pages = applied_pages(&tree);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        pages[1].entries,
+        vec![string_entry("post-clear", &[("http://w1", 2)])]
+    );
+    assert_eq!(tree.cleared_workers(), vec!["http://w1".to_string()]);
+}
+
+#[tokio::test]
+async fn duplicate_older_and_zero_clear_deltas_are_ignored() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
+
+    let clear = |epoch| TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: kv_index::GLOBAL_EVICTION_HASH,
+        worker_url: "http://w1".into(),
+        epoch,
+    };
+    let batch = vec![clear(0), clear(2), clear(2), clear(1)];
+    adapter.handle_incoming_batch(
+        ALL_MODELS_CLEAR_KEY,
+        &[Bytes::from(bincode::serialize(&batch).unwrap())],
+    );
+    assert_eq!(tree.cleared_workers(), vec!["http://w1".to_string()]);
+    assert_eq!(adapter.epochs.cleared_epoch("http://w1"), 2);
+}
+
+#[tokio::test]
+async fn higher_epoch_insert_clears_stale_worker_before_applying_and_suppresses_late_clear() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    tree.mark_known("model-1", TreeKind::String, 42);
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
+
+    let post_clear_insert = vec![TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: 42,
+        worker_url: "http://w1".into(),
+        epoch: 2,
+    }];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&post_clear_insert).unwrap())],
+    );
+    assert_eq!(tree.cleared_workers(), vec!["http://w1".to_string()]);
+    assert_eq!(tree.applied_calls().len(), 1);
+    assert_eq!(adapter.epochs.cleared_epoch("http://w1"), 1);
+
+    let late_clear = vec![TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: kv_index::GLOBAL_EVICTION_HASH,
+        worker_url: "http://w1".into(),
+        epoch: 1,
+    }];
+    adapter.handle_incoming_batch(
+        ALL_MODELS_CLEAR_KEY,
+        &[Bytes::from(bincode::serialize(&late_clear).unwrap())],
+    );
+    assert_eq!(tree.cleared_workers().len(), 1);
+
+    let stale_insert = vec![TreeDelta {
+        tree_kind: TreeKind::String,
+        node_hash: 42,
+        worker_url: "http://w1".into(),
+        epoch: 1,
+    }];
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(&stale_insert).unwrap())],
+    );
+    assert_eq!(tree.applied_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn worker_clear_drains_before_model_inserts_and_drops_stale_local_inserts() {
+    let mesh = MeshKV::new("node-a".into());
+    let adapter = adapter_with_empty_handle(&mesh);
+
+    adapter.on_local_insert("model-1", delta(1, "http://w1"));
+    assert_eq!(adapter.on_local_clear("http://w1"), 1);
+    adapter.on_local_insert("model-1", delta(2, "http://w1"));
+    adapter.on_local_insert(
+        "model-1",
+        TreeDelta {
+            tree_kind: TreeKind::String,
+            node_hash: 3,
+            worker_url: "http://w1".into(),
+            epoch: 2,
+        },
+    );
+
+    let entries = adapter.drain_pending_deltas();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, format!("{PREFIX}{ALL_MODELS_CLEAR_KEY}"));
+    let clears: Vec<TreeDelta> = bincode::deserialize(&entries[0].1).unwrap();
+    assert_eq!(clears.len(), 1);
+    assert_eq!(clears[0].node_hash, kv_index::GLOBAL_EVICTION_HASH);
+    assert_eq!(clears[0].epoch, 1);
+
+    assert_eq!(entries[1].0, "td:model-1");
+    let inserts: Vec<TreeDelta> = bincode::deserialize(&entries[1].1).unwrap();
+    let hashes: Vec<(u64, u64)> = inserts.iter().map(|d| (d.node_hash, d.epoch)).collect();
+    assert_eq!(hashes, vec![(1, 1), (3, 2)]);
 }

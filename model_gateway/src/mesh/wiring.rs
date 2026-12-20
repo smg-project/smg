@@ -236,6 +236,10 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         });
         total
     }
+
+    fn clear_worker(&self, worker_url: &str) {
+        self.registry.clear_worker_cache_local(worker_url);
+    }
 }
 
 #[cfg(test)]

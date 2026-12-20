@@ -7227,3 +7227,114 @@ async fn a_mixed_script_prompt_is_tagged_and_observed_in_bytes() {
         assert!(lines.contains(&bucket), "{bucket} in {lines:?}");
     }
 }
+
+#[test]
+fn apply_repair_page_rejects_entries_at_or_below_cleared_epoch_and_accepts_newer() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        block_size: 16,
+        ..Default::default()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    policy.init_workers(&workers);
+    let model = normalize_model_key(workers[0].model_id());
+
+    let string_tree = policy.trees.string_tree(model).unwrap();
+    let token_tree = policy.trees.token_tree(model).unwrap();
+    let tokens_w1: Vec<u32> = (0..32).collect();
+    let tokens_w2: Vec<u32> = (1000..1032).collect();
+    string_tree.insert_text("cached prompt on w1", "http://w1:8000");
+    string_tree.insert_text("cached prompt on w2", "http://w2:8000");
+    token_tree.insert_tokens(&tokens_w1, "http://w1:8000");
+    token_tree.insert_tokens(&tokens_w2, "http://w2:8000");
+
+    let pre_clear_strings: Vec<RepairEntry> = policy
+        .open_repair_stream(model, TreeKind::String)
+        .unwrap()
+        .collect();
+    let pre_clear_tokens: Vec<RepairEntry> = policy
+        .open_repair_stream(model, TreeKind::Token)
+        .unwrap()
+        .collect();
+
+    policy.remove_worker_by_url("http://w1:8000");
+    assert!(!string_tree
+        .get_tenant_char_count()
+        .contains_key("http://w1:8000"));
+    assert!(!token_tree
+        .get_tenant_token_counts()
+        .contains_key("http://w1:8000"));
+
+    let stale_string_page = TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: model.to_string(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: pre_clear_strings,
+        next_cursor: None,
+        is_last: true,
+    };
+    let stale_token_page = TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: model.to_string(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: pre_clear_tokens,
+        next_cursor: None,
+        is_last: true,
+    };
+    policy.apply_repair_page(&stale_string_page);
+    policy.apply_repair_page(&stale_token_page);
+
+    assert!(
+        !string_tree
+            .get_tenant_char_count()
+            .contains_key("http://w1:8000"),
+        "stale string repair must not resurrect purged worker"
+    );
+    assert!(
+        !token_tree
+            .get_tenant_token_counts()
+            .contains_key("http://w1:8000"),
+        "stale token repair must not resurrect purged worker"
+    );
+    assert!(string_tree
+        .get_tenant_char_count()
+        .contains_key("http://w2:8000"));
+    assert!(token_tree
+        .get_tenant_token_counts()
+        .contains_key("http://w2:8000"));
+
+    let fresh_string_page = TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: model.to_string(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: vec![RepairEntry::String {
+            path: "post-clear prompt on w1".to_string(),
+            tenants: vec![(Arc::from("http://w1:8000"), 2)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    let fresh_token_page = TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: model.to_string(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: tokens_w1.clone(),
+            tenants: vec![(Arc::from("http://w1:8000"), 2)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(policy.apply_repair_page(&fresh_string_page), 1);
+    assert_eq!(policy.apply_repair_page(&fresh_token_page), 1);
+    assert!(string_tree
+        .get_tenant_char_count()
+        .contains_key("http://w1:8000"));
+    assert!(token_tree
+        .get_tenant_token_counts()
+        .contains_key("http://w1:8000"));
+}
