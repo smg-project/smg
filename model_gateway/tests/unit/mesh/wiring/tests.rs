@@ -364,18 +364,15 @@ async fn flush_and_model_removal_publish_durable_tree_clear_crdt_watermarks() {
         "MeshAdapters::start must register the durable tree:clear: CRDT namespace"
     );
 
-    let origin = kv_index::hash_node_path("node-a");
-    let worker_key = format!("tree:clear:w:{origin:016x}:http://w1:8000");
-    let model_key = format!("tree:clear:m:{origin:016x}:retired-model\x1fhttp://w2:8000");
-
     policy_registry.clear_cache_for_workers(&["http://w1:8000".to_string()]);
     let round1 = mesh.collect_round_batch();
+    let is_worker_key = |k: &str| k.starts_with("tree:clear:w:") && k.ends_with(":http://w1:8000");
     assert!(
         round1
             .crdt_ops
             .operations()
             .iter()
-            .any(|op| op.key() == worker_key),
+            .any(|op| is_worker_key(op.key())),
         "flush_cache must publish durable worker clear watermark"
     );
     let round2 = mesh.collect_round_batch();
@@ -384,7 +381,7 @@ async fn flush_and_model_removal_publish_durable_tree_clear_crdt_watermarks() {
             .crdt_ops
             .operations()
             .iter()
-            .any(|op| op.key() == worker_key),
+            .any(|op| is_worker_key(op.key())),
         "CRDT clear watermark must persist across rounds"
     );
 
@@ -394,11 +391,10 @@ async fn flush_and_model_removal_publish_durable_tree_clear_crdt_watermarks() {
     );
     let round3 = mesh.collect_round_batch();
     assert!(
-        round3
-            .crdt_ops
-            .operations()
-            .iter()
-            .any(|op| op.key() == model_key),
+        round3.crdt_ops.operations().iter().any(|op| {
+            op.key().starts_with("tree:clear:m:")
+                && op.key().ends_with(":retired-model\x1fhttp://w2:8000")
+        }),
         "production worker removal must publish model-scoped clear watermark"
     );
 
@@ -421,13 +417,15 @@ async fn two_gateways_sync_model_removal_whole_flush_self_attach_and_restart_see
         );
         (mesh, registry, adapters)
     };
-    let (_mesh_a, reg_a, adapters_a) = setup("node-a");
-    let (_mesh_b, reg_b, adapters_b) = setup("node-b");
+    let (mesh_a, reg_a, adapters_a) = setup("node-a");
+    let (mesh_b, reg_b, adapters_b) = setup("node-b");
 
     let pol_a = reg_a.get_default_policy();
     let pol_b = reg_b.get_default_policy();
     let ca_a = as_cache_aware(pol_a.as_ref()).unwrap();
     let ca_b = as_cache_aware(pol_b.as_ref()).unwrap();
+    adapters_a.tree().note_tree_update();
+    adapters_b.tree().note_tree_update();
     let tokens: Vec<u32> = (0..32).collect();
     for ca in [ca_a, ca_b] {
         for model in ["retired-model", "active-model"] {
@@ -466,21 +464,15 @@ async fn two_gateways_sync_model_removal_whole_flush_self_attach_and_restart_see
         }
     }
 
-    let sync_clears = |src: &Arc<MeshAdapters>, dst: &Arc<MeshAdapters>| {
-        let src_ns = src.tree().clear_watermarks.get().unwrap();
-        let dst_ns = dst.tree().clear_watermarks.get().unwrap();
-        for key in src_ns.keys("") {
-            if let Some(bytes) = src_ns.get(&key) {
-                dst_ns.put(&key, bytes);
-            }
-        }
+    let sync_clears = |src: &MeshKV, dst: &MeshKV| {
+        dst.merge_crdt_log(&src.collect_round_batch().crdt_ops);
     };
 
     reg_a.remove_workers_from_cache_aware(
         "retired-model",
         &HashSet::from(["http://w1:8000".to_string()]),
     );
-    sync_clears(&adapters_a, &adapters_b);
+    sync_clears(&mesh_a, &mesh_b);
     for _ in 0..100 {
         if ca_b.tree_tenants_for_test("retired-model") == vec!["http://w2:8000"] {
             break;
@@ -498,7 +490,7 @@ async fn two_gateways_sync_model_removal_whole_flush_self_attach_and_restart_see
     );
 
     reg_a.clear_cache_for_workers(&["http://w1:8000".to_string()]);
-    sync_clears(&adapters_a, &adapters_b);
+    sync_clears(&mesh_a, &mesh_b);
     for _ in 0..100 {
         if ca_b.tree_tenants_for_test("active-model") == vec!["http://w2:8000"] {
             break;
@@ -513,8 +505,8 @@ async fn two_gateways_sync_model_removal_whole_flush_self_attach_and_restart_see
     let _ = reg_a.on_worker_added("unlabeled-after-flush", None);
     let _ = reg_b.on_worker_added("unlabeled-after-flush", None);
 
-    let (_mesh_c, _reg_c, adapters_c) = setup("node-c-restarted");
-    sync_clears(&adapters_a, &adapters_c);
+    let (mesh_c, _reg_c, adapters_c) = setup("node-c-restarted");
+    sync_clears(&mesh_a, &mesh_c);
     let expected = adapters_a
         .tree()
         .epochs
@@ -538,5 +530,58 @@ async fn two_gateways_sync_model_removal_whole_flush_self_attach_and_restart_see
             .lookup(None, "http://w1:8000", false),
         expected,
         "restarted gateway must seed TenantEpochs from synced tree:clear: CRDT watermarks"
+    );
+}
+
+#[tokio::test]
+async fn local_routing_does_not_block_while_clear_purge_runs() {
+    let registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+    let mesh = MeshKV::new("node-a".into());
+    let adapters = MeshAdapters::start(
+        &mesh,
+        "node-a".into(),
+        Arc::new(WorkerRegistry::new()),
+        empty_cluster_state(),
+        registry.clone(),
+    );
+    let policy = registry.get_default_policy();
+    let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+        BasicWorkerBuilder::new("http://w2:8000")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    )];
+
+    use std::sync::mpsc;
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let tree_adapter = Arc::clone(adapters.tree());
+    let clear_thread = std::thread::spawn(move || {
+        tree_adapter.clear_local_batch(None, &["http://w1:8000"], || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+    });
+    entered_rx.recv().unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let route_thread = std::thread::spawn(move || {
+        let picked = policy.select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some("concurrent routing during clear purge"),
+                ..Default::default()
+            },
+        );
+        let _ = done_tx.send(picked);
+    });
+    let result = done_rx.recv_timeout(Duration::from_millis(250));
+    let _ = release_tx.send(());
+    clear_thread.join().unwrap();
+    route_thread.join().unwrap();
+    assert!(
+        result.is_ok(),
+        "request routing must not stall behind a running clear purge"
     );
 }

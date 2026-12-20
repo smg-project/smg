@@ -3085,10 +3085,12 @@ impl CacheAwarePolicy {
         let path_hash = (self.mesh_attached() && aligned > 0)
             .then(|| kv_index::hash_token_path(&keyed[..aligned]));
         let mesh = path_hash.and_then(|_| self.mesh_tree_sync.read().clone());
+        if let Some(adapter) = &mesh {
+            adapter.note_tree_update();
+        }
 
         let mut selected_idx: Option<usize> = None;
         let mut insert_epoch = 0u64;
-        let _clear_read = mesh.as_ref().map(|a| a.epochs.read_guard());
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched = result.matched_token_count.saturating_sub(marker_len);
             let input = result.input_token_count.saturating_sub(marker_len);
@@ -3128,7 +3130,6 @@ impl CacheAwarePolicy {
                 url
             })
         });
-        drop(_clear_read);
 
         let matched_tokens = result.matched_token_count.saturating_sub(marker_len);
         let holds = self.log_tree_decision(
@@ -3188,7 +3189,9 @@ impl CacheAwarePolicy {
         let mut selected_idx: Option<usize> = None;
         let mut insert_epoch = 0u64;
         let mesh = path_hash.and_then(|_| self.mesh_tree_sync.read().clone());
-        let _clear_read = mesh.as_ref().map(|a| a.epochs.read_guard());
+        if let Some(adapter) = &mesh {
+            adapter.note_tree_update();
+        }
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched_chars = result.matched_char_count.saturating_sub(marker_len);
             let matched = if matched_chars == 0 {
@@ -3238,7 +3241,6 @@ impl CacheAwarePolicy {
                 url
             })
         });
-        drop(_clear_read);
 
         let holds = self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),

@@ -560,6 +560,11 @@ impl MeshKV {
     pub fn is_prefix_configured(&self, prefix: &str) -> bool {
         self.configured_prefixes.read().contains(prefix)
     }
+
+    /// Merges a peer's CRDT operation log into this store and notifies live subscribers.
+    pub fn merge_crdt_log(&self, log: &OperationLog) {
+        self.merge_crdt_ops(log.operations().to_vec());
+    }
 }
 
 #[cfg(test)]
