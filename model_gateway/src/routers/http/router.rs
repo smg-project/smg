@@ -2743,6 +2743,8 @@ pub(crate) fn take_handback(
     router: Option<&dyn RouterTrait>,
     caller: &TenantRequestMeta,
     model_id: &str,
+    route: &'static str,
+    is_stream: bool,
 ) -> Option<Response> {
     if router.is_some_and(|r| r.as_any().downcast_ref::<Router>().is_some()) {
         return None;
@@ -2750,7 +2752,8 @@ pub(crate) fn take_handback(
     let carried = caller.extension::<HandedBack>()?;
     let (outcome, wait) = carried.take_all();
     let canonical = registry.resolve_model_alias(model_id);
-    let same_model = carried.model.as_ref() == canonical.as_deref().unwrap_or(model_id);
+    let canonical = canonical.as_deref().unwrap_or(model_id);
+    let same_model = carried.model.as_ref() == canonical;
     let answer = match (same_model, outcome) {
         (true, Some(HandedBackOutcome::PutOut(answer))) => Some(answer),
         (true, Some(HandedBackOutcome::Refusal(SelectionRefusal::Ready(answer))))
@@ -2768,10 +2771,22 @@ pub(crate) fn take_handback(
         _ => None,
     };
     drop(wait);
-    answer.map(|mut answer| {
-        mark_non_retryable(&mut answer);
-        answer
-    })
+    let mut answer = answer?;
+    mark_non_retryable(&mut answer);
+    let outcome = RouteOutcome {
+        model_label: Cow::Borrowed(registry.metric_model_label(canonical)),
+        endpoint: route_to_endpoint(route),
+    };
+    Metrics::record_router_request(
+        metrics_labels::ROUTER_HTTP,
+        metrics_labels::BACKEND_REGULAR,
+        metrics_labels::CONNECTION_HTTP,
+        &outcome.model_label,
+        outcome.endpoint,
+        bool_to_static_str(is_stream),
+    );
+    outcome.answered_typed(&answer, Instant::now());
+    Some(answer)
 }
 
 #[derive(Clone)]

@@ -1109,6 +1109,20 @@ async fn a_carried_placement_is_consumed_once_and_does_not_repeat_on_retry() {
 #[derive(Debug)]
 struct CountingGrpcRouter {
     hits: Arc<AtomicUsize>,
+    gate: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+impl CountingGrpcRouter {
+    fn new(hits: Arc<AtomicUsize>) -> Self {
+        Self { hits, gate: None }
+    }
+
+    fn blocking(hits: Arc<AtomicUsize>, entered: Arc<Notify>, release: Arc<Notify>) -> Self {
+        Self {
+            hits,
+            gate: Some((entered, release)),
+        }
+    }
 }
 
 #[async_trait]
@@ -1129,6 +1143,10 @@ impl RouterTrait for CountingGrpcRouter {
         _model_id: &str,
     ) -> Response {
         self.hits.fetch_add(1, Ordering::SeqCst);
+        if let Some((entered, release)) = &self.gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         (
             StatusCode::OK,
             [(CONTENT_TYPE, "application/json")],
@@ -1143,6 +1161,7 @@ struct PreemptingIgwApp {
     ctx: Arc<AppContext>,
     engine: &'static smg_grand_central::engine::InProcess,
     registry: Arc<WorkerRegistry>,
+    gateway: Arc<Gateway>,
     entered_buffer: Arc<Notify>,
     grpc_hits: Arc<AtomicUsize>,
 }
@@ -1227,9 +1246,7 @@ async fn preempting_igw_app(http_url: &str, with_grpc_stub: bool) -> PreemptingI
     if with_grpc_stub {
         gateway.register_router(
             router_ids::GRPC_REGULAR,
-            Arc::new(CountingGrpcRouter {
-                hits: Arc::clone(&grpc_hits),
-            }),
+            Arc::new(CountingGrpcRouter::new(Arc::clone(&grpc_hits))),
         );
     }
 
@@ -1263,13 +1280,20 @@ async fn preempting_igw_app(http_url: &str, with_grpc_stub: bool) -> PreemptingI
                 }
             }),
         )
-        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+        .route_layer(
+            StreamBodyState::new(
+                Arc::clone(&gateway) as Arc<dyn RouterTrait>,
+                Arc::clone(&ctx),
+            )
+            .layer(),
+        );
 
     PreemptingIgwApp {
         app,
         ctx,
         engine,
         registry,
+        gateway,
         entered_buffer,
         grpc_hits,
     }
@@ -1717,6 +1741,7 @@ async fn igw_honors_deferred_preemption_when_model_switches_from_http_to_grpc_du
         registry,
         entered_buffer,
         grpc_hits,
+        ..
     } = preempting_igw_app(&url, true).await;
 
     let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
@@ -1841,6 +1866,7 @@ async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
         registry,
         entered_buffer,
         grpc_hits,
+        ..
     } = preempting_igw_app(&url, true).await;
 
     let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
@@ -1957,10 +1983,12 @@ async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
     high.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
+
+    use crate::routers::factory::router_ids;
 
     let http_url = "http://127.0.0.1:9";
     let PreemptingIgwApp {
@@ -1968,9 +1996,20 @@ async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
         ctx,
         engine,
         registry,
+        gateway,
         entered_buffer,
         grpc_hits,
-    } = preempting_igw_app(http_url, true).await;
+    } = preempting_igw_app(http_url, false).await;
+    let entered_grpc = Arc::new(Notify::new());
+    let release_grpc = Arc::new(Notify::new());
+    gateway.register_router(
+        router_ids::GRPC_REGULAR,
+        Arc::new(CountingGrpcRouter::blocking(
+            Arc::clone(&grpc_hits),
+            Arc::clone(&entered_grpc),
+            Arc::clone(&release_grpc),
+        )),
+    );
 
     let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
         .select_single(
@@ -2034,21 +2073,33 @@ async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
         .expect("low request must still be buffering after the router switch");
     drop(tx);
 
+    tokio::time::timeout(Duration::from_secs(5), entered_grpc.notified())
+        .await
+        .expect("low request must enter gRPC stub router");
+    assert_eq!(
+        engine_lines(engine),
+        [(0.0, 1.0)],
+        "HTTP booking must be released once wait.commit() succeeds before gRPC runs"
+    );
+    release_grpc.notify_one();
+
     let answer = tokio::time::timeout(Duration::from_secs(5), low)
         .await
         .expect("low completes")
         .expect("low task");
     assert_eq!(answer.status(), StatusCode::OK);
     assert_eq!(grpc_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        engine_lines(engine),
-        [(0.0, 1.0)],
-        "HTTP booking must be released once wait.commit() succeeds on switch to gRPC"
-    );
 }
 
-#[tokio::test(start_paused = true)]
-async fn igw_discards_stale_http_hold_timeout_when_model_switches_to_grpc() {
+async fn igw_grpc_switch_setup(
+    http_url: &str,
+) -> (
+    Arc<WorkerRegistry>,
+    Arc<AppContext>,
+    Arc<Router>,
+    Arc<Gateway>,
+    Arc<AtomicUsize>,
+) {
     use crate::{
         app_context::testing::app_context_for_tests,
         config::{RetryConfig, RouterConfig, RoutingMode},
@@ -2068,15 +2119,12 @@ async fn igw_discards_stale_http_hold_timeout_when_model_switches_to_grpc() {
         max_retries: 1,
         ..RetryConfig::default()
     };
-    let http_url = "http://127.0.0.1:9";
     let registry = Arc::new(WorkerRegistry::new());
     registry
         .register(Arc::new(worker_of(http_url, "m")))
         .expect("register m http worker");
     let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
-    holding_on(&http_router, WAIT_MS).await;
-
     let grpc_hits = Arc::new(AtomicUsize::new(0));
     let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
         .await
@@ -2087,10 +2135,16 @@ async fn igw_discards_stale_http_hold_timeout_when_model_switches_to_grpc() {
     );
     gateway.register_router(
         router_ids::GRPC_REGULAR,
-        Arc::new(CountingGrpcRouter {
-            hits: Arc::clone(&grpc_hits),
-        }),
+        Arc::new(CountingGrpcRouter::new(Arc::clone(&grpc_hits))),
     );
+    (registry, ctx, http_router, gateway, grpc_hits)
+}
+
+#[tokio::test(start_paused = true)]
+async fn igw_discards_stale_http_hold_timeout_when_model_switches_to_grpc() {
+    let http_url = "http://127.0.0.1:9";
+    let (registry, _ctx, http_router, gateway, grpc_hits) = igw_grpc_switch_setup(http_url).await;
+    holding_on(&http_router, WAIT_MS).await;
 
     let _ahead = place_ahead(&http_router);
     let mut req = streamed_chat();
@@ -2126,32 +2180,8 @@ async fn igw_discards_stale_http_hold_timeout_when_model_switches_to_grpc() {
 
 #[tokio::test]
 async fn igw_discards_stale_http_no_workers_refusal_when_model_switches_to_grpc() {
-    use crate::{
-        app_context::testing::app_context_for_tests,
-        config::{RetryConfig, RouterConfig, RoutingMode},
-        routers::{factory::router_ids, gateway::Gateway},
-        server::ServerConfig,
-    };
-
-    let mut router_config = RouterConfig::builder()
-        .mode(RoutingMode::Regular {
-            worker_urls: vec![],
-        })
-        .policy(PolicyConfig::RoundRobin)
-        .igw(true)
-        .worker_startup_timeout_secs(1)
-        .build_unchecked();
-    router_config.retry = RetryConfig {
-        max_retries: 1,
-        ..RetryConfig::default()
-    };
     let http_url = "http://127.0.0.1:9";
-    let registry = Arc::new(WorkerRegistry::new());
-    registry
-        .register(Arc::new(worker_of(http_url, "m")))
-        .expect("register m http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
-    let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
+    let (registry, _ctx, http_router, gateway, grpc_hits) = igw_grpc_switch_setup(http_url).await;
 
     let refusal = http_router.selection_refusal("m", "m", None, placement::SingleMiss::UNSAID);
     assert!(
@@ -2174,17 +2204,6 @@ async fn igw_discards_stale_http_no_workers_refusal_when_model_switches_to_grpc(
         .cloned()
         .expect("caller");
 
-    let grpc_hits = Arc::new(AtomicUsize::new(0));
-    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
-        .await
-        .expect("igw gateway");
-    gateway.register_router(
-        router_ids::GRPC_REGULAR,
-        Arc::new(CountingGrpcRouter {
-            hits: Arc::clone(&grpc_hits),
-        }),
-    );
-
     assert!(registry.remove_by_url(http_url).is_some());
     registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50055", "m")));
 
@@ -2197,32 +2216,8 @@ async fn igw_discards_stale_http_no_workers_refusal_when_model_switches_to_grpc(
 
 #[tokio::test]
 async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc() {
-    use crate::{
-        app_context::testing::app_context_for_tests,
-        config::{RetryConfig, RouterConfig, RoutingMode},
-        routers::{factory::router_ids, gateway::Gateway},
-        server::ServerConfig,
-    };
-
-    let mut router_config = RouterConfig::builder()
-        .mode(RoutingMode::Regular {
-            worker_urls: vec![],
-        })
-        .policy(PolicyConfig::RoundRobin)
-        .igw(true)
-        .worker_startup_timeout_secs(1)
-        .build_unchecked();
-    router_config.retry = RetryConfig {
-        max_retries: 1,
-        ..RetryConfig::default()
-    };
     let http_url = "http://127.0.0.1:9";
-    let registry = Arc::new(WorkerRegistry::new());
-    registry
-        .register(Arc::new(worker_of(http_url, "m")))
-        .expect("register m http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
-    let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
+    let (registry, _ctx, http_router, gateway, grpc_hits) = igw_grpc_switch_setup(http_url).await;
     holding_rpm_on(&http_router, 1).await;
 
     drop(place_ahead_for(&http_router, "auth:limited"));
@@ -2253,17 +2248,6 @@ async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc()
         "expected Ready(429 policy_rate_limit)"
     );
 
-    let grpc_hits = Arc::new(AtomicUsize::new(0));
-    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
-        .await
-        .expect("igw gateway");
-    gateway.register_router(
-        router_ids::GRPC_REGULAR,
-        Arc::new(CountingGrpcRouter {
-            hits: Arc::clone(&grpc_hits),
-        }),
-    );
-
     assert!(registry.remove_by_url(http_url).is_some());
     registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50056", "m")));
     registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50057", "other")));
@@ -2276,9 +2260,11 @@ async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc()
         .get::<TenantRequestMeta>()
         .cloned()
         .expect("caller");
-    let answer_m = gateway
-        .route_chat(None, &caller_m, Arc::new(asking("hello", false)), "m")
-        .await;
+    let (answer_m, rows) = with_rows(
+        "smg_router_",
+        gateway.route_chat(None, &caller_m, Arc::new(asking("hello", false)), "m"),
+    )
+    .await;
     assert_eq!(answer_m.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         extract_error_code_from_response(&answer_m),
@@ -2286,6 +2272,17 @@ async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc()
     );
     assert!(!is_retryable_response(&answer_m));
     assert_eq!(grpc_hits.load(Ordering::SeqCst), 0);
+    for family in [
+        "smg_router_requests_total{",
+        "smg_router_request_errors_total{",
+    ] {
+        let counted: Vec<&String> = rows.iter().filter(|row| row.starts_with(family)).collect();
+        assert!(
+            counted.len() == 1 && counted[0].contains(r#"model="m""#),
+            "{counted:?}"
+        );
+        assert!(counted[0].ends_with(" 1"), "{counted:?}");
+    }
 
     let mut req_other = streamed_chat();
     req_other.extensions_mut().insert(limited_caller);
