@@ -9,11 +9,11 @@
 //! noise.
 //! The drain of a part the transcription form does not read is pinned by
 //! the bytes it holds at its peak.
-//! Entry-check reads for each family, multi-turn structured requests,
-//! Responses content-part/reasoning and 128-part shapes, and Messages tool
-//! pairing (no allocation with at most one pending call a turn, one with many)
-//! are printed as `RESULT` lines and pinned. A separate executable, so it can
-//! declare the counting allocator the pins need.
+//! Entry-check reads for each family, multi-turn structured requests, and
+//! Responses content-part/reasoning and 128-part shapes are printed as
+//! `RESULT` lines and pinned at today's calls. Messages tool pairing is pinned
+//! at no allocation with at most one pending call a turn, and at one with many.
+//! A separate executable, so it can declare the counting allocator the pins need.
 
 #![expect(
     clippy::print_stderr,
