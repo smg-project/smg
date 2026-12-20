@@ -4384,22 +4384,29 @@ impl EngineConnection for FlushedEngine {
     }
 }
 
-/// The two rank workers of the ZMQ engine at `base`, with the one connection `engine`
-/// between them, as a registration builds them.
-fn zmq_rank_workers(base: &str, engine: &FlushedEngine) -> [Arc<dyn Worker>; 2] {
+fn shared_zmq_slot(engine: &FlushedEngine) -> Arc<EngineConnectionCache> {
     let connection: Arc<dyn EngineConnection> = Arc::new(engine.clone());
-    let shared = Arc::new(EngineConnectionCache::new(tokio::sync::OnceCell::from(
+    Arc::new(EngineConnectionCache::new(tokio::sync::OnceCell::from(
         connection,
-    )));
+    )))
+}
+
+fn zmq_rank_workers_on(base: &str, shared: &Arc<EngineConnectionCache>) -> [Arc<dyn Worker>; 2] {
     [0, 1].map(|rank| {
         Arc::new(
             BasicWorkerBuilder::new(base)
                 .connection_mode(ConnectionMode::Zmq)
                 .dp_config(rank, 2)
-                .shared_engine_connection(Arc::clone(&shared))
+                .shared_engine_connection(Arc::clone(shared))
                 .build(),
         ) as Arc<dyn Worker>
     })
+}
+
+/// The two rank workers of the ZMQ engine at `base`, with the one connection `engine`
+/// between them, as a registration builds them.
+fn zmq_rank_workers(base: &str, engine: &FlushedEngine) -> [Arc<dyn Worker>; 2] {
+    zmq_rank_workers_on(base, &shared_zmq_slot(engine))
 }
 
 /// A flush on the connection that the rank workers of a ZMQ engine share reaches every
@@ -4472,13 +4479,58 @@ async fn a_failed_flush_of_a_shared_connection_fails_each_rank_worker_once() {
     failed.sort();
     assert_eq!(failed[0].0, "ipc:///tmp/engine@0");
     assert_eq!(failed[1].0, "ipc:///tmp/engine@1");
-    assert_eq!(failed[0].1, failed[1].1, "one error for both");
-    assert!(
-        failed[0].1.contains("the flush timed out"),
-        "{}",
-        failed[0].1
-    );
+    for (worker, err) in &failed {
+        assert!(
+            err.starts_with(&format!("flush_cache failed for worker {worker}: ")),
+            "error for {worker} must name its own URL: {err}"
+        );
+        assert!(err.contains("the flush timed out"), "{err}");
+    }
     assert_eq!(shared.flushes(), 1);
+}
+
+#[tokio::test]
+async fn a_fleet_flush_during_zmq_rank_expansion_flushes_the_shared_connection_once() {
+    let engine = FlushedEngine::default();
+    let shared = shared_zmq_slot(&engine);
+    let source = Arc::new(
+        BasicWorkerBuilder::new("ipc:///tmp/engine")
+            .connection_mode(ConnectionMode::Zmq)
+            .shared_engine_connection(Arc::clone(&shared))
+            .build(),
+    );
+    let registry = WorkerRegistry::new();
+    registry.register(source).unwrap();
+    for worker in zmq_rank_workers_on("ipc:///tmp/engine", &shared) {
+        registry.register(worker).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+
+    assert_eq!(
+        engine.flushes(),
+        1,
+        "source and expanded ranks share one connection"
+    );
+    assert_eq!(
+        (
+            result.total_workers,
+            result.grpc_workers,
+            result.zmq_workers
+        ),
+        (3, 3, 0)
+    );
+    let all = [
+        "ipc:///tmp/engine",
+        "ipc:///tmp/engine@0",
+        "ipc:///tmp/engine@1",
+    ];
+    flushed.sort();
+    assert_eq!(flushed, all);
+    let mut named = result.successful;
+    named.sort();
+    assert_eq!(named, all);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
 
 #[tokio::test]

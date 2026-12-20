@@ -3902,7 +3902,7 @@ impl Drop for FetchClaims {
 /// The engine a worker's fetch asks, as [`polled_engines`] groups them: the
 /// address of a data-parallel engine for each of its rank workers, and a
 /// worker's own URL otherwise.
-pub(crate) fn engine_of(worker: &dyn Worker) -> (bool, &str) {
+fn engine_of(worker: &dyn Worker) -> (bool, &str) {
     match worker.dp_rank() {
         Some(_) => (true, worker.base_url()),
         None => (false, worker.url()),

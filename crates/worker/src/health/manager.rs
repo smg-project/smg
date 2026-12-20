@@ -37,7 +37,10 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    connection::{engine::NO_ENGINE_CONNECTOR, http_client::STALE_POOL_TLS_POLICY},
+    connection::{
+        engine::NO_ENGINE_CONNECTOR, engine_admin::admin_grpc_result,
+        http_client::STALE_POOL_TLS_POLICY,
+    },
     health::{
         liveness,
         port::{HealthSink, ProbeAnswer},
@@ -48,13 +51,12 @@ use crate::{
             WorkerType, WorkerTypeExt,
         },
         endpoint::{grpc_base_url, Endpoint},
-        error::WorkerResult,
+        error::{WorkerError, WorkerResult},
     },
     jobs::{WorkerJobAsker, WorkerJobs},
     labels::DISCOVERY_PROVIDER_LABEL,
     load::{
         metrics_aggregator::{self, MetricPack},
-        monitor::engine_of,
         state::LoadSnapshot,
     },
     metrics::writers::Metrics,
@@ -2101,22 +2103,27 @@ impl WorkerManager {
         // A ZMQ engine flushes only when its wire carries control calls; fan out only to
         // workers that can succeed, rather than reporting the others as failed.
         let mut workers = Vec::with_capacity(all_workers.len());
+        let mut zmq = HashMap::new();
+        let mut zmq_skipped = 0usize;
         for worker in all_workers {
-            if matches!(worker.connection_mode(), ConnectionMode::Zmq)
-                && !matches!(
-                    worker.engine_connection().await,
-                    Ok(Some(client)) if client.carries_admin_calls()
-                )
-            {
+            if matches!(worker.connection_mode(), ConnectionMode::Zmq) {
+                match worker.engine_connection().await {
+                    Ok(Some(client)) if client.carries_admin_calls() => {
+                        let names = (worker.redacted_url().to_string(), worker.url().to_string());
+                        let key = Arc::as_ptr(&client).cast::<()>().addr();
+                        zmq.entry(key).or_insert((client, Vec::new())).1.push(names);
+                    }
+                    _ => zmq_skipped += 1,
+                }
                 continue;
             }
             workers.push(worker);
         }
-        let zmq_skipped = total_workers - workers.len();
+        let eligible = total_workers - zmq_skipped;
         // The ZMQ engines that flush ride the gRPC pipeline's admin path.
         let grpc_workers = total_workers - http_workers - zmq_skipped;
 
-        if workers.is_empty() {
+        if eligible == 0 {
             let message = if zmq_skipped > 0 {
                 format!(
                     "No cache-flush-capable workers available \
@@ -2140,46 +2147,40 @@ impl WorkerManager {
 
         info!(
             "Flushing cache on {} workers ({} HTTP, {} gRPC, {} ZMQ skipped)",
-            workers.len(),
-            http_workers,
-            grpc_workers,
-            zmq_skipped
+            eligible, http_workers, grpc_workers, zmq_skipped
         );
 
-        // The rank workers of a ZMQ engine share its connection, and a flush on it reaches
-        // every rank: the first of them flushes, and its outcome is every rank's.
-        let engine = |worker: &dyn Worker| {
-            let (ranked, address) = match worker.connection_mode() {
-                ConnectionMode::Zmq => engine_of(worker),
-                ConnectionMode::Http | ConnectionMode::Grpc => (false, worker.url()),
-            };
-            (ranked, address.to_string())
-        };
-        let mut names: HashMap<(bool, String), Vec<(String, String)>> = HashMap::new();
-        let mut callers = Vec::with_capacity(workers.len());
-        for worker in workers {
-            let of_engine = names.entry(engine(worker.as_ref())).or_default();
-            of_engine.push((worker.redacted_url().to_string(), worker.url().to_string()));
-            if of_engine.len() == 1 {
-                callers.push(worker);
+        let http_grpc = Self::admin_fan_out(
+            workers,
+            |w| (w.redacted_url().to_string(), w.url().to_string()),
+            |w| async move { w.flush_cache().await },
+        );
+        // Workers sharing one ZMQ connection (ranks or expansion overlap) share one flush.
+        let zmq_flushes = stream::iter(
+            zmq.into_values()
+                .map(|(c, ranks)| async move { (ranks, c.flush_cache(0.0).await) })
+                .collect::<Vec<_>>(),
+        )
+        .buffer_unordered(MAX_CONCURRENT)
+        .collect::<Vec<_>>();
+        let ((mut ok_pairs, mut failed_pairs), zmq_outcomes) = tokio::join!(http_grpc, zmq_flushes);
+        for (ranks, outcome) in zmq_outcomes {
+            match admin_grpc_result("", "flush_cache", outcome) {
+                Ok(()) => ok_pairs.extend(ranks),
+                Err(WorkerError::OperationFailed { reason, .. }) => {
+                    for pair in ranks {
+                        let msg = format!("flush_cache failed for worker {}: {reason}", pair.0);
+                        failed_pairs.push((pair, msg));
+                    }
+                }
+                Err(e) => failed_pairs.extend(ranks.into_iter().map(|p| (p, e.to_string()))),
             }
         }
-
-        let (ok_names, failed_names) = Self::admin_fan_out(
-            callers,
-            |w| names.get(&engine(w)).cloned().unwrap_or_default(),
-            |w| async move { w.flush_cache().await },
-        )
-        .await;
         let (successful, successful_keys): (Vec<String>, Vec<String>) =
-            ok_names.into_iter().flatten().unzip();
-        let failed: Vec<(String, String)> = failed_names
+            ok_pairs.into_iter().unzip();
+        let failed: Vec<(String, String)> = failed_pairs
             .into_iter()
-            .flat_map(|(ranks, err)| {
-                ranks
-                    .into_iter()
-                    .map(move |(redacted, _raw)| (redacted, err.clone()))
-            })
+            .map(|((redacted, _raw), err)| (redacted, err))
             .collect();
 
         let mut message = if failed.is_empty() {
