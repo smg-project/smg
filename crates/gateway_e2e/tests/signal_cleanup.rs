@@ -913,6 +913,196 @@ fn sigterm_interrupts_blocked_mutant_report() -> Result<()> {
     assert_signal_interrupts_blocked_report("mutants", Some("break-v"), libc::SIGTERM, 143)
 }
 
+fn assert_single_signal_exits_with_full_stdout(
+    subcommand: &str,
+    mutant: Option<&str>,
+    signal: i32,
+    signal_name: &str,
+    expected_code: i32,
+) -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let cells = root.path().join("cells");
+    let cell = cells.join("signal/blocked-stop");
+    fs::create_dir_all(&cell)?;
+    let mutant_block = mutant.map_or_else(String::new, |name| {
+        format!(
+            "mutants:\n\
+             \x20 - name: {name}\n\
+             \x20   spec:\n\
+             \x20     apiVersion: v2\n"
+        )
+    });
+    fs::write(
+        cell.join("cell.yaml"),
+        format!(
+            "shows: Stop cleanly when stdout is full.\n\
+             workers:\n\
+             \x20 - name: a\n\
+             script:\n\
+             \x20 - send: {{ as: probe }}\n\
+             expect:\n\
+             \x20 - answers: {{ of: probe, status: 200 }}\n\
+             {mutant_block}"
+        ),
+    )?;
+    fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
+
+    let out = root.path().join("out");
+    let started_fifo = root.path().join("started");
+    ensure!(Command::new("mkfifo")
+        .arg(&started_fifo)
+        .status()?
+        .success());
+
+    let stand_in = root.path().join("stand-in");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\necho \"$$\" >> '{}'\nexec sleep 60\n",
+            started_fifo.display()
+        ),
+    )?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+
+    let started_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&started_fifo)?;
+    let (started_tx, started_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        if BufReader::new(started_file).read_line(&mut line).is_ok() {
+            let _ = started_tx.send(line);
+        }
+    });
+
+    let (mut pipe_read, mut pipe_write) = create_pipe()?;
+    let child_stdout = pipe_write.try_clone()?;
+
+    let mut guard = {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
+        command
+            .args([subcommand, "--jobs", "1", "--cells"])
+            .arg(&cells)
+            .arg("--out")
+            .arg(&out)
+            .arg("--gateway-bin")
+            .arg(&stand_in)
+            .arg("--mock-worker-bin")
+            .arg(&stand_in)
+            .stdout(Stdio::from(child_stdout))
+            .stderr(Stdio::piped());
+        ChildGuard::new(spawn_harness(&mut command)?)?
+    };
+    let mut harness_stderr = guard.harness.stderr.take().context("missing stderr")?;
+
+    let banner =
+        read_line_with_timeout(&mut pipe_read, guard.harness.id(), Duration::from_secs(15))?;
+    ensure!(
+        banner.contains("the run folder:"),
+        "unexpected banner: {banner:?}"
+    );
+
+    let worker_pid: i32 = started_rx
+        .recv_timeout(Duration::from_secs(15))
+        .context("stand-in worker never started")?
+        .trim()
+        .parse()?;
+    guard.pids.push(worker_pid);
+
+    let pid_file = match mutant {
+        Some(name) => out
+            .join("signal/blocked-stop")
+            .join(name)
+            .join("worker-a.pid"),
+        None => out.join("signal/blocked-stop/worker-a.pid"),
+    };
+    let pid_deadline = Instant::now() + Duration::from_secs(15);
+    while !pid_file.is_file() {
+        ensure!(
+            Instant::now() < pid_deadline,
+            "pid file {} was never written",
+            pid_file.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    ensure!(read_pid_file(&pid_file)? == worker_pid);
+    ensure!(
+        guard.owns_alive(worker_pid),
+        "stand-in worker {worker_pid} died before the signal"
+    );
+
+    fill_pipe_preserving_blocking(&mut pipe_write)?;
+    drop(pipe_write);
+
+    send_signal(guard.pgid, signal)?;
+    if let Err(error) = guard.wait_until_exited(Duration::from_secs(5)) {
+        let _ = guard.kill_group_and_reap();
+        let mut stderr = String::new();
+        let _ = harness_stderr.read_to_string(&mut stderr);
+        bail!("{error} (stderr: {stderr:?})");
+    }
+    ensure!(
+        !guard.owns_alive(worker_pid),
+        "{signal_name} left stand-in worker {worker_pid} running"
+    );
+    ensure!(
+        !pid_file.exists(),
+        "pid file {} remained after clean stop",
+        pid_file.display()
+    );
+
+    let status = guard.reap_clean()?;
+    drop(pipe_read);
+    let mut stderr = String::new();
+    harness_stderr.read_to_string(&mut stderr)?;
+    ensure!(
+        status.code() == Some(expected_code),
+        "unexpected exit status for stopped {subcommand} with full stdout: {status} (stderr: {stderr:?})"
+    );
+    ensure!(
+        stderr.contains(&format!("interrupted by {signal_name}")),
+        "stderr did not name {signal_name}: {stderr:?}"
+    );
+    ensure!(out.is_dir(), "run folder was not kept: {}", out.display());
+    Ok(())
+}
+
+#[test]
+fn sigint_with_full_stdout_exits_after_grace_for_run() -> Result<()> {
+    assert_single_signal_exits_with_full_stdout("run", None, libc::SIGINT, "SIGINT", 130)
+}
+
+#[test]
+fn sigterm_with_full_stdout_exits_after_grace_for_run() -> Result<()> {
+    assert_single_signal_exits_with_full_stdout("run", None, libc::SIGTERM, "SIGTERM", 143)
+}
+
+#[test]
+fn sigint_with_full_stdout_exits_after_grace_for_mutants() -> Result<()> {
+    assert_single_signal_exits_with_full_stdout(
+        "mutants",
+        Some("break-v"),
+        libc::SIGINT,
+        "SIGINT",
+        130,
+    )
+}
+
+#[test]
+fn sigterm_with_full_stdout_exits_after_grace_for_mutants() -> Result<()> {
+    assert_single_signal_exits_with_full_stdout(
+        "mutants",
+        Some("break-v"),
+        libc::SIGTERM,
+        "SIGTERM",
+        143,
+    )
+}
+
 #[test]
 fn run_fails_when_stdout_is_full() -> Result<()> {
     let dev_full = Path::new("/dev/full");
