@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 
-use super::{unanswered, Terms, Wait, Waiter, CLOSED, UNANSWERED};
+use super::{unanswered, Terms, Wait, Waiter, UNANSWERED};
 use crate::{
     engine::{
         decision::{Queue, ShedReason, ADMISSION, ADMISSION_CLOSED},
@@ -555,7 +555,7 @@ impl InProcess {
     pub(super) fn asked_closed(&self) -> usize {
         let now = Instant::now();
         let mut minted = Vec::new();
-        let closed: Vec<(u64, Arc<Waiter>, Link)> = {
+        let closed: Vec<(u64, Link)> = {
             let mut file = self.tickets.asked.file.lock();
             file.closed = true;
             let File { held, own, .. } = &mut *file;
@@ -563,18 +563,16 @@ impl InProcess {
                 uncount(own, ticket);
                 minted.extend(ticket.own.take());
             }
-            let waits = |(id, held): (&u64, &Held)| {
-                let waiting = held.waiter.read().is_none();
-                waiting.then(|| (*id, Arc::clone(&held.waiter), held.link.clone()))
-            };
+            let waits =
+                |(id, held): (&u64, &Held)| held.waiter.close().then(|| (*id, held.link.clone()));
             held.iter().filter_map(waits).collect()
         };
         let count = closed.len();
-        for (id, waiter, link) in closed {
-            let_go(&link, id);
-            waiter.end(CLOSED | u32::from(waiter.hint()) << 8);
+        for (id, link) in closed {
             if wired(id) {
-                link.queue_frame(wire::ticket_released(id, ReleaseReason::Abandoned));
+                link.lets_go_with(id, wire::ticket_released(id, ReleaseReason::Abandoned));
+            } else {
+                let_go(&link, id);
             }
         }
         if !minted.is_empty() {

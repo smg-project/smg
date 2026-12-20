@@ -484,6 +484,18 @@ impl Waiter {
         self.wake.notify_one();
     }
 
+    #[cfg(feature = "follower")]
+    fn close(&self) -> bool {
+        let word = CLOSED | u32::from(self.hint()) << 8;
+        let waited = self
+            .end
+            .compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire);
+        if waited.is_ok() {
+            self.wake.notify_one();
+        }
+        waited.is_ok()
+    }
+
     fn take(&self) {
         self.taken.store(true, Ordering::Release);
     }

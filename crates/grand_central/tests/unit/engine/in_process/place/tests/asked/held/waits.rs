@@ -171,3 +171,33 @@ async fn an_expired_ticket_leaves_ahead_of_a_late_retry_for_the_same_ticket() {
         "the late retry follows behind"
     );
 }
+
+/// Shutdown marks waiters closed under the file lock so concurrent cancellation sends no duplicate.
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_racing_shutdown_releases_the_ticket_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let engine = host.engine;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let fired = Arc::clone(&cancelled);
+    let _clear = Link::on_after_lets_go(move |id| {
+        assert_eq!(id, TICKET);
+        fired.store(true, Ordering::Relaxed);
+        engine.give_up(ticket, ReleaseReason::ClientGone);
+    });
+    host.engine.close_admission();
+    assert!(
+        cancelled.load(Ordering::Relaxed),
+        "cancellation ran during shutdown"
+    );
+    assert_eq!(
+        report(&mut peer).await,
+        given_up(TICKET, Reason::Abandoned),
+        "shutdown releases the ticket as abandoned"
+    );
+    assert!(silent(&mut peer), "no second release leaves");
+}
