@@ -1570,7 +1570,7 @@ expect:
 
 #[test]
 fn behind_a_held_send_expect_reads_no_gauge_that_moves_with_time() {
-    // A gauge can fall with no request: a budget refills, a report ages.
+    // A gauge can move with no request: a budget refills, a report comes.
     for name in [
         "smg_policy_admission_rate_limit_counters",
         "smg_policy_admission_load_limit_workers",

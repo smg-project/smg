@@ -253,18 +253,6 @@ fn six_role_limits_fit_and_a_seventh_is_refused() {
 }
 
 #[test]
-fn a_report_limit_is_taken_with_or_without_an_age() {
-    let mut document = holding(reports_only());
-    for age in [None, Some(1)] {
-        document.view.max_report_age_ms = age;
-        assert!(
-            taken_where_built(&document, &StageRegistry::builtin()),
-            "{age:?}"
-        );
-    }
-}
-
-#[test]
 fn a_load_limit_needs_an_age_limit_only_where_it_reads_a_signal() {
     let under = |signals: Value, admissions: Value| -> PolicySpec {
         let written = json!({
