@@ -1,5 +1,3 @@
-//! Unit tests of the bed's processes, mock workers, usage readings and lease checks.
-
 use std::{
     future::{ready, Future},
     io,

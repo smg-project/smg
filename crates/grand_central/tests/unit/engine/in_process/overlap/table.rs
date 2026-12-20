@@ -1,14 +1,10 @@
-//! A list normally reuses its table for one second without asking the host again. If an
-//! index number changes hands during lookup, neither named rows nor a pair side's column
-//! can use that lookup. The next decision refreshes the table to find the new owner.
+use smg_worker::test_support::without_runtime_state;
 
 use super::*;
 
 #[test]
 fn a_lists_table_stands_for_a_second() {
     let (affinity, host, _) = hosted(true);
-    // Without a string tree, text can use the token tree even with a nonempty index.
-    // This table also asks for the token tree if the host withholds an empty index.
     let index = host.index.as_ref().expect("the index");
     store(index, 3, &hashes_of(&prompt(9_000, 1)));
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
@@ -44,7 +40,6 @@ fn a_number_that_changed_hands_names_its_new_worker() {
 
 #[test]
 fn a_number_handed_on_under_a_lookup_names_nobody() {
-    /// Transfer worker 0's number to worker 1 during the first lookup.
     struct HandedOn {
         index: ChainIndex,
         handoff: Mutex<Option<(u32, ChainBlockMap, Vec<u64>)>>,
@@ -129,30 +124,26 @@ fn a_number_handed_on_under_a_lookup_names_nobody() {
     );
 }
 
-/// Warm-up catches new workers up to the cache-event index. The classic gateway policy
-/// only runs it on the event path, which requires a nonempty index (`event_index_for`).
 #[test]
 fn a_models_first_block_names_a_single_request_its_young_worker() {
     let (affinity, index, _tree) = lending_whenever();
-    let mut bed = Bed::new(affinity, warming_by(1), 7);
-    // Age the first seven workers past the one-second warm-up window.
-    thread::sleep(Duration::from_millis(1_100));
+    let mut bed = Bed::new(affinity, warming_by(3_600), 7);
+    // The first seven track no admission: at two hours in, they are past the
+    // hour's warm-up window, and the eighth, admitted now, is not.
+    let aged = bed.workers.drain(..).map(without_runtime_state).collect();
+    bed.workers = aged;
     bed.workers.push(ready_worker(&address(7), MODEL));
     bed.ids.push(WorkerId(8));
     let asked = prompt(50_000, 2);
     let warming = || {
-        let named = bed.decide(&request(&asked, 7, NOW), None);
+        let named = bed.decide(&request(&asked, 7, 7_200 * SECOND), None);
         named.map_or_else(Vec::new, |rows| rows.warming)
     };
     assert!(warming().is_empty(), "under an index that holds no block");
-    // As in the gateway, the host lends the index from the model's first enrolment.
-    // Even a first block from outside the list triggers refresh on the next decision.
     store(&index, 9, &hashes_of(&prompt(1_000, 8)));
     assert_eq!(warming(), [7], "from the model's first block");
 }
 
-/// If the host withholds an empty index and uses the default `holds_a_block`, switching
-/// can lag the first block's arrival or last block's removal by up to a second.
 #[test]
 fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
     /// The default `holds_a_block` stays true after the last block leaves.
@@ -225,7 +216,6 @@ fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
     let (number, mut map) = stored(&index, 2, &hashes_of(&hashes));
     assert_eq!(named_at(NOW + SECOND - 1), [(1, 0, 4)]);
     assert_eq!(named_at(NOW + SECOND), [(2, 4, 0)]);
-    // Until refresh, the empty index returns no holders and the tree stays unused.
     index.apply_cleared(number, &mut map);
     assert_eq!(named_at(NOW + 2 * SECOND - 1), []);
     assert_eq!(named_at(NOW + 2 * SECOND), [(1, 0, 4)]);

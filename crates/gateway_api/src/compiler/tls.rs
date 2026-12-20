@@ -1,10 +1,3 @@
-//! TLS material extraction and `BackendTLSPolicy` (`gateway.networking.k8s.io/v1`,
-//! GEP-713) compilation.
-//!
-//! Produces resolved PEM payloads and deterministic BLAKE3 digests for both
-//! listener / client TLS certificates (`CompiledTlsCertificate`) and per-backend
-//! TLS validation policies (`CompiledBackendTls`).
-
 use std::{
     cmp::Ordering,
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -29,8 +22,7 @@ use crate::{
     ObjectKey,
 };
 
-/// Maximum ancestor status entries allowed on a `BackendTLSPolicy` status
-/// (Gateway API `PolicyStatus.ancestors` `maxItems: 16`).
+/// Gateway API `PolicyStatus.ancestors` limit for `BackendTLSPolicy`.
 pub(crate) const MAX_POLICY_STATUS_ANCESTORS: usize = 16;
 
 const CERT_DIGEST_DOMAIN: &[u8] = b"smg-gateway-api/tls-cert/v1";
@@ -51,16 +43,11 @@ fn hex_digest(digest: &[u8; 32]) -> String {
     out
 }
 
-/// Resolved TLS certificate and private key PEM material from a Kubernetes
-/// `Secret` (`tls.crt` and `tls.key`), with a deterministic BLAKE3 digest for
-/// cache keying and rotation detection.
+/// A certificate chain and private key from a TLS Secret, for a listener or a Gateway client.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CompiledTlsCertificate {
-    /// PEM-encoded certificate chain (`tls.crt`).
     pub cert_pem: Vec<u8>,
-    /// PEM-encoded private key (`tls.key`).
     pub key_pem: Vec<u8>,
-    /// Deterministic BLAKE3 digest over `cert_pem` and `key_pem`.
     pub digest: [u8; 32],
 }
 
@@ -73,8 +60,6 @@ fn compute_cert_digest(cert_pem: &[u8], key_pem: &[u8]) -> [u8; 32] {
 }
 
 impl CompiledTlsCertificate {
-    /// Construct a compiled certificate from PEM payloads and compute its
-    /// BLAKE3 digest.
     pub fn new(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Self {
         let digest = compute_cert_digest(&cert_pem, &key_pem);
         Self {
@@ -95,15 +80,12 @@ impl fmt::Debug for CompiledTlsCertificate {
     }
 }
 
-/// Resolved frontend client-certificate validation CA bundle (GEP-91) with a
-/// deterministic BLAKE3 digest over the sorted unique parsed DER certificates
-/// for hot CA reload detection and cross-listener agreement checks.
+/// The CA certificates a listener checks client certificates against (GEP-91).
 #[derive(Clone)]
 pub struct CompiledClientValidation {
-    /// PEM-encoded CA certificate bundles resolved from `caCertificateRefs`,
-    /// sorted deterministically.
     pub ca_pems: Vec<Vec<u8>>,
-    /// Deterministic BLAKE3 digest over the canonical set of CA certificates.
+    /// BLAKE3 of sorted unique DER certificates. Hash all raw PEMs instead on empty input,
+    /// a decoding error or a bundle with no certificates.
     pub digest: [u8; 32],
 }
 
@@ -150,9 +132,7 @@ fn compute_client_validation_digest(sorted_ca_pems: &[Vec<u8>]) -> [u8; 32] {
             hash_bytes(&mut hasher, der);
         }
     } else {
-        // Fallback for invalid/empty PEM payloads (e.g. negative tests exercising
-        // fail-closed runtime validation): hash the raw sorted deduped PEMs with
-        // a distinct tag so they never collide with valid DER digests.
+        // A separate tag keeps the fallback digest distinct from a digest of parsed DER.
         hash_bytes(&mut hasher, b"raw-pem-fallback");
         hasher.update(&(sorted_ca_pems.len() as u64).to_le_bytes());
         for pem in sorted_ca_pems {
@@ -163,9 +143,6 @@ fn compute_client_validation_digest(sorted_ca_pems: &[Vec<u8>]) -> [u8; 32] {
 }
 
 impl CompiledClientValidation {
-    /// Construct a compiled frontend client validation bundle, sorting and
-    /// deduplicating `ca_pems` deterministically and computing its BLAKE3
-    /// digest.
     pub fn new(mut ca_pems: Vec<Vec<u8>>) -> Self {
         ca_pems.sort();
         ca_pems.dedup();
@@ -183,25 +160,18 @@ impl fmt::Debug for CompiledClientValidation {
     }
 }
 
-/// Identifies a backend target of a `BackendTLSPolicy` (`Service` or
-/// `InferencePool`, optionally scoped to a `section_name`).
+/// A `BackendTLSPolicy` target, optionally scoped to a named port.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BackendTlsTargetKey {
-    /// API group (`""` for core `Service`, `"inference.networking.k8s.io"` for
-    /// `InferencePool`).
+    /// `""` for a core `Service`, `"inference.networking.k8s.io"` for an `InferencePool`.
     pub group: String,
-    /// Kind (`"Service"` or `"InferencePool"`).
     pub kind: String,
-    /// Namespace of the target backend.
     pub namespace: String,
-    /// Name of the target backend.
     pub name: String,
-    /// Optional section (port) name.
     pub section_name: Option<String>,
 }
 
 impl BackendTlsTargetKey {
-    /// Key for a core Kubernetes `Service`.
     pub fn service(
         namespace: impl Into<String>,
         name: impl Into<String>,
@@ -216,7 +186,6 @@ impl BackendTlsTargetKey {
         }
     }
 
-    /// Key for an `InferencePool`.
     pub fn inference_pool(
         namespace: impl Into<String>,
         name: impl Into<String>,
@@ -232,36 +201,25 @@ impl BackendTlsTargetKey {
     }
 }
 
-/// A compiled Subject Alternative Name matcher from `BackendTLSPolicy`.
+/// A `BackendTLSPolicy` matcher for a DNS hostname or URI Subject Alternative Name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CompiledSubjectAltName {
-    /// DNS hostname SAN.
     Hostname(String),
-    /// URI SAN.
     Uri(String),
 }
 
-/// Resolved per-backend TLS verification policy (GEP-713) with optional
-/// Gateway-level mTLS client certificate (GEP-3155) and deterministic BLAKE3
-/// digest for connection-pool cache keying.
+/// Backend verification policy (GEP-713) with an optional Gateway mTLS identity.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CompiledBackendTls {
-    /// CA certificate PEM payloads resolved from `caCertificateRefs`.
     pub ca_certificates: Vec<Vec<u8>>,
-    /// Whether `wellKnownCACertificates: System` is enabled.
     pub use_well_known_roots: bool,
-    /// Server hostname for TLS SNI and default certificate verification.
     pub hostname: String,
-    /// Optional explicit Subject Alternative Name matchers.
     pub subject_alt_names: Vec<CompiledSubjectAltName>,
-    /// Optional Gateway-level client certificate (GEP-3155) for mTLS.
     pub client_certificate: Option<CompiledTlsCertificate>,
-    /// Deterministic BLAKE3 digest covering all TLS policy material.
     pub digest: [u8; 32],
 }
 
 impl CompiledBackendTls {
-    /// Build a compiled backend TLS config and compute its BLAKE3 digest.
     pub fn new(
         ca_certificates: Vec<Vec<u8>>,
         use_well_known_roots: bool,
@@ -288,8 +246,7 @@ impl CompiledBackendTls {
         }
     }
 
-    /// Return a copy of this policy with a Gateway-level client certificate
-    /// attached and its BLAKE3 digest recomputed.
+    /// A copy of this policy that presents `cert` as the Gateway client certificate.
     pub fn with_client_certificate(&self, cert: CompiledTlsCertificate) -> Self {
         Self::new(
             self.ca_certificates.clone(),
@@ -354,9 +311,8 @@ fn compute_backend_tls_digest(
     *hasher.finalize().as_bytes()
 }
 
-/// Extract a key's raw bytes from a `Secret` (`stringData` takes precedence
-/// over `data`, matching Kubernetes Secret write semantics; an explicit empty
-/// `stringData` entry overrides `data` and does not fall back to it).
+/// As on Kubernetes Secret writes, `stringData` overrides `data` even when empty.
+/// An empty value yields `None`.
 pub(crate) fn secret_bytes(secret: &Secret, key: &str) -> Option<Vec<u8>> {
     secret
         .string_data
@@ -373,8 +329,7 @@ pub(crate) fn secret_bytes(secret: &Secret, key: &str) -> Option<Vec<u8>> {
         .filter(|b| !b.is_empty())
 }
 
-/// Extract `ca.crt` bytes from a `ConfigMap` (`data`, falling back to
-/// `binaryData`).
+/// Look for `ca.crt` in `binaryData` only if absent from `data`.
 pub(crate) fn config_map_ca_bytes(cm: &ConfigMap) -> Option<Vec<u8>> {
     cm.data
         .as_ref()
@@ -389,9 +344,6 @@ pub(crate) fn config_map_ca_bytes(cm: &ConfigMap) -> Option<Vec<u8>> {
         .filter(|b| !b.is_empty())
 }
 
-/// Parse `pem` into X.509 certificates and validate every decoded DER
-/// certificate with `rustls::RootCertStore` (rejecting empty inputs, malformed
-/// PEM framing, or non-X.509 base64 payloads).
 pub(crate) fn parse_and_validate_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
     let mut certs = Vec::new();
     let mut store = RootCertStore::empty();
@@ -408,10 +360,6 @@ pub(crate) fn parse_and_validate_certs(pem: &[u8]) -> Result<Vec<CertificateDer<
     Ok(certs)
 }
 
-/// Extract and cryptographically validate `tls.crt` and `tls.key` from a
-/// Kubernetes TLS `Secret`: verifies every decoded X.509 certificate, parses
-/// the private key DER with `ring`, and verifies the private key matches the
-/// leaf certificate.
 pub(crate) fn extract_tls_certificate(
     secret: &Secret,
     key: &ObjectKey,
@@ -434,7 +382,6 @@ pub(crate) fn extract_tls_certificate(
     Ok(CompiledTlsCertificate::new(cert_pem, key_pem))
 }
 
-/// Index `Secret`s by namespace/name.
 pub(crate) fn index_secrets(secrets: &[Arc<Secret>]) -> BTreeMap<ObjectKey, Arc<Secret>> {
     secrets
         .iter()
@@ -445,7 +392,6 @@ pub(crate) fn index_secrets(secrets: &[Arc<Secret>]) -> BTreeMap<ObjectKey, Arc<
         .collect()
 }
 
-/// Index `ConfigMap`s by namespace/name.
 pub(crate) fn index_config_maps(
     config_maps: &[Arc<ConfigMap>],
 ) -> BTreeMap<ObjectKey, Arc<ConfigMap>> {
@@ -458,36 +404,19 @@ pub(crate) fn index_config_maps(
         .collect()
 }
 
-/// Effective backend TLS resolution for a target backend reached through a
-/// Gateway.
-///
-/// Distinguishes "no TLS policy configured" ([`Self::Plaintext`]) from a
-/// broken policy or unresolved Gateway `clientCertificateRef`
-/// ([`Self::Invalid`]) so data planes fail closed (HTTP 5xx) instead of
-/// silently downgrading to plaintext or one-way TLS.
+/// How a Gateway reaches a backend target: in plaintext, over a TLS policy, or not at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendTlsResolution {
-    /// No `BackendTLSPolicy` targets this backend.
     Plaintext,
-    /// A valid `BackendTLSPolicy` (with optional resolved Gateway client
-    /// certificate) applies. Shared with the compiled snapshot, so a lookup
-    /// copies no PEM material.
     Configured(Arc<CompiledBackendTls>),
-    /// A `BackendTLSPolicy` or Gateway `clientCertificateRef` was configured
-    /// but failed to resolve — must fail closed.
+    /// Fail closed with HTTP 5xx. Never downgrade to plaintext or one-way TLS.
     Invalid(String),
 }
 
 type BackendIdentity = (String, String, String, String);
 
-/// Result of compiling all `BackendTLSPolicy` resources.
 pub(crate) struct BackendTlsCompileResult {
-    /// Per-target compiled policy (`Ok`) or fail-closed rejection reason
-    /// (`Err`) when the policy that owns the target (the oldest naming it) is
-    /// invalid or lost one of its targets to an older policy.
     pub policies: BTreeMap<BackendTlsTargetKey, Result<Arc<CompiledBackendTls>, String>>,
-    /// Per-(Gateway, target) fail-closed rejection reasons for Gateways beyond
-    /// the Gateway API `PolicyStatus.ancestors` 16-entry limit.
     pub overflowed_gateways: BTreeMap<(ObjectKey, BackendTlsTargetKey), String>,
     pub statuses: BTreeMap<ObjectKey, Vec<PolicyAncestorStatus>>,
 }
@@ -496,19 +425,13 @@ struct PolicyValidationError {
     condition_type: &'static str,
     reason: &'static str,
     message: String,
-    /// For a `ResolvedRefs` error: whether no CA certificate ref resolved
-    /// (`Accepted: False / NoValidCACertificate`); otherwise the policy stays
-    /// `Accepted` while traffic to its targets still fails closed.
+    /// Partial CA resolution keeps `Accepted` true but still blocks traffic.
     no_valid_ca: bool,
 }
 
-/// Which object kinds a `caCertificateRef` can resolve against, so a ref to an
-/// unwatched kind reports the disabled watch instead of a missing object.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CaRefSources {
-    /// Whether `Secret`s are watched.
     pub secrets_watched: bool,
-    /// Whether `ConfigMap`s are watched.
     pub config_maps_watched: bool,
 }
 
@@ -651,10 +574,7 @@ fn validate_policy(
         }
     }
 
-    // Check every ref so the status names all bad ones, and tell "some refs
-    // are bad" (`ResolvedRefs: False`) from "none resolved" (`Accepted:
-    // False / NoValidCACertificate`). Either way the policy compiles to an
-    // error, so its targets fail closed rather than trust a partial CA set.
+    // Report every bad CA ref in `ResolvedRefs`. Never trust a partial CA set.
     let mut ca_certificates = Vec::new();
     let mut ref_errors = Vec::new();
     let mut bad_kind = false;
@@ -739,8 +659,8 @@ fn policy_order(a: &BackendTLSPolicy, b: &BackendTLSPolicy) -> Ordering {
     .then_with(|| a.metadata.name.cmp(&b.metadata.name))
 }
 
-/// Compile all `BackendTLSPolicy` resources with GEP-713 oldest-wins conflict
-/// resolution and per-ancestor status computation.
+/// The oldest policy naming a target owns it even if invalid (GEP-713). A policy that loses any
+/// target to an older one applies to none; those it owns fail closed.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn compile_backend_tls_policies(
     policies: &[Arc<BackendTLSPolicy>],
@@ -755,9 +675,6 @@ pub(crate) fn compile_backend_tls_policies(
     let mut ordered: Vec<&Arc<BackendTLSPolicy>> = policies.iter().collect();
     ordered.sort_by(|a, b| policy_order(a, b));
 
-    // Policies are visited oldest first, and the first to name a target owns
-    // it whether it is valid or not (GEP-713), so deleting an older policy's
-    // CA material never hands its targets to a newer policy.
     let mut compiled_map: BTreeMap<BackendTlsTargetKey, Result<Arc<CompiledBackendTls>, String>> =
         BTreeMap::new();
     let mut overflowed_gateways: BTreeMap<(ObjectKey, BackendTlsTargetKey), String> =
@@ -769,7 +686,6 @@ pub(crate) fn compile_backend_tls_policies(
         let policy_key = ObjectKey::new(&namespace, policy.name_any());
         let generation = policy.metadata.generation;
 
-        // Collect all Gateway ancestors that route to any target named by this policy.
         let mut ancestors: BTreeSet<ObjectKey> = BTreeSet::new();
         for target in &policy.spec.target_refs {
             let ident = (
@@ -791,9 +707,6 @@ pub(crate) fn compile_backend_tls_policies(
                     .find(|target| compiled_map.contains_key(*target))
                     .cloned();
                 if let Some(conflict) = conflicted_target {
-                    // A policy that lost one target is not applied to any:
-                    // the targets it does not share fail closed rather than
-                    // fall back to plaintext.
                     let reason = format!("BackendTLSPolicy {policy_key} is Conflicted");
                     for target in targets {
                         if let Entry::Vacant(slot) = compiled_map.entry(target.clone()) {
@@ -849,8 +762,6 @@ pub(crate) fn compile_backend_tls_policies(
                 }
             }
             Err(err) => {
-                // Record rejected targets fail-closed unless an older policy
-                // already owns them.
                 let targets = valid_target_refs(policy, &namespace);
                 let owned_by_older = targets
                     .iter()
@@ -952,10 +863,8 @@ pub(crate) fn compile_backend_tls_policies(
         };
 
         if !ancestors.is_empty() {
-            // Order ancestors oldest-Gateway-first (matching `compile()`'s
-            // port-conflict order) so creating a newer Gateway with an
-            // alphabetically earlier name cannot displace an older serving
-            // Gateway from the 16 ancestor slots.
+            // Match `compile`'s oldest-first port conflict order so a newer Gateway that sorts
+            // earlier by name cannot take an older serving Gateway's ancestor slot.
             let mut ordered_ancestors: Vec<ObjectKey> = ancestors.into_iter().collect();
             ordered_ancestors.sort_by(|a, b| {
                 gateway_order

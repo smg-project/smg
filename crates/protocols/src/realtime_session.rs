@@ -1,5 +1,4 @@
-// OpenAI Realtime Session API types
-// https://platform.openai.com/docs/api-reference/realtime
+// OpenAI Realtime Session API types: https://platform.openai.com/docs/api-reference/realtime
 
 use std::collections::HashMap;
 
@@ -11,10 +10,6 @@ use crate::{
     common::{Redacted, ResponsePrompt, ToolReference},
     validated::Normalizable,
 };
-
-// ============================================================================
-// Session Configuration
-// ============================================================================
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
@@ -48,10 +43,6 @@ fn validate_session_create_request(
     Ok(())
 }
 
-// ============================================================================
-// Session Object
-// ============================================================================
-
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RealtimeSessionCreateResponse {
@@ -71,10 +62,6 @@ pub struct RealtimeSessionCreateResponse {
     pub tracing: Option<RealtimeTracingConfig>,
     pub truncation: Option<RealtimeTruncation>,
 }
-
-// ============================================================================
-// Transcription Session Configuration
-// ============================================================================
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
@@ -103,10 +90,6 @@ fn validate_transcription_session_create_request(
     Ok(())
 }
 
-// ============================================================================
-// Transcription Session Object from Create Response
-// ============================================================================
-
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RealtimeTranscriptionSessionCreateResponse {
@@ -118,10 +101,6 @@ pub struct RealtimeTranscriptionSessionCreateResponse {
     pub expires_at: Option<i64>,
     pub include: Option<Vec<RealtimeIncludeOption>>,
 }
-
-// ============================================================================
-// Audio Formats
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -138,10 +117,6 @@ pub enum RealtimeAudioFormats {
     Pcma,
 }
 
-// ============================================================================
-// Audio Transcription
-// ============================================================================
-
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioTranscription {
@@ -149,10 +124,6 @@ pub struct AudioTranscription {
     pub model: Option<String>,
     pub prompt: Option<String>,
 }
-
-// ============================================================================
-// Noise Reduction
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,12 +138,8 @@ pub struct NoiseReduction {
     pub r#type: NoiseReductionType,
 }
 
-// ============================================================================
-// Turn Detection
-// ============================================================================
-/// Used only for `semantic_vad` mode. The eagerness of the model to respond.
-/// `low` will wait longer for the user to continue speaking, `high` will respond more quickly.
-/// `auto` is the default and is equivalent to `medium`. `low`, `medium`, and `high` have max timeouts of 8s, 4s, and 2s respectively.
+/// For `semantic_vad` only; `auto` (the default) equals `medium`. Max timeouts: `low` 8s, `medium`
+/// 4s, `high` 2s.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticVadEagerness {
@@ -204,7 +171,6 @@ pub enum TurnDetection {
     },
 }
 
-/// Turn detection for transcription sessions. Only `server_vad` is currently supported.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -217,26 +183,12 @@ pub enum RealtimeTranscriptionSessionTurnDetection {
     },
 }
 
-// ============================================================================
-// Voice
-// ============================================================================
-
-/// Built-in voice name (e.g. "alloy", "ash") or custom voice reference.
-///
-/// Variant order matters for `#[serde(untagged)]`: a bare JSON string (e.g. `"alloy"`)
-/// always deserializes as `BuiltIn`. A JSON object `{"id": "..."}` fails `BuiltIn`
-/// and falls through to `Custom`. The two forms are structurally distinct (string vs
-/// object) per the OpenAI spec, so there is no ambiguity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Voice {
     VoiceIDsShared(String),
     Custom { id: String },
 }
-
-// ============================================================================
-// Output Modality
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -253,10 +205,6 @@ fn audio() -> Option<Vec<OutputModality>> {
     Some(vec![OutputModality::Audio])
 }
 
-// ============================================================================
-// Tracing
-// ============================================================================
-
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TracingConfig {
@@ -265,24 +213,18 @@ pub struct TracingConfig {
     pub workflow_name: Option<String>,
 }
 
-/// The tracing mode. Always `"auto"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TracingMode {
     #[serde(rename = "auto")]
     Auto,
 }
 
-/// Either the string `"auto"` or a granular tracing configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RealtimeTracingConfig {
     Mode(TracingMode),
     Config(TracingConfig),
 }
-
-// ============================================================================
-// Connector ID
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -300,10 +242,6 @@ pub enum ConnectorId {
     ConnectorOutlookemail,
     ConnectorSharepoint,
 }
-
-// ============================================================================
-// Tools
-// ============================================================================
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,14 +266,6 @@ pub enum RealtimeToolsConfig {
     },
 }
 
-// ============================================================================
-// MCP Tool Filter
-// ============================================================================
-
-/// List of allowed tool names or a filter object.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `List` first
-/// (JSON array). A JSON object falls through to `Filter`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum McpAllowedTools {
@@ -343,7 +273,6 @@ pub enum McpAllowedTools {
     Filter(McpToolFilter),
 }
 
-/// A filter object to specify which tools are allowed.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolFilter {
@@ -351,10 +280,6 @@ pub struct McpToolFilter {
     pub tool_names: Option<Vec<String>>,
 }
 
-/// Approval policy for MCP tools: a filter object or `"always"`/`"never"`.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `Setting` first
-/// (plain string). A JSON object falls through to `Filter`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum McpToolApproval {
@@ -362,7 +287,6 @@ pub enum McpToolApproval {
     Filter(McpToolApprovalFilter),
 }
 
-/// Single approval policy for all tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpToolApprovalSetting {
@@ -370,7 +294,6 @@ pub enum McpToolApprovalSetting {
     Never,
 }
 
-/// Granular approval filter specifying which tools always/never require approval.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolApprovalFilter {
@@ -378,15 +301,6 @@ pub struct McpToolApprovalFilter {
     pub never: Option<McpToolFilter>,
 }
 
-// ============================================================================
-// Tool Choice
-// ============================================================================
-
-/// `"none"`, `"auto"`, `"required"`, or a specific function/MCP tool reference.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `Options` first
-/// (plain string). A JSON object fails and falls through to `Reference`.
-/// Reuses [`ToolReference`] from `common` for the tagged object forms.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RealtimeToolChoiceConfig {
@@ -394,7 +308,6 @@ pub enum RealtimeToolChoiceConfig {
     Reference(ToolReference),
 }
 
-/// Controls which (if any) tool is called by the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolChoiceOptions {
@@ -403,20 +316,10 @@ pub enum ToolChoiceOptions {
     Required,
 }
 
-// ============================================================================
-// Max Output Tokens
-// ============================================================================
-
 /// Integer token limit (1–4096) or `"inf"` for the maximum available tokens.
-/// Defaults to `"inf"`.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `Integer` first.
-/// A JSON number succeeds immediately; the string `"inf"` fails `Integer` and
-/// falls through to `Inf`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MaxOutputTokens {
-    /// An integer between 1 and 4096.
     Integer(u32),
     Inf(InfMarker),
 }
@@ -427,16 +330,11 @@ impl Default for MaxOutputTokens {
     }
 }
 
-/// The literal string `"inf"`. Used by [`MaxOutputTokens::Inf`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum InfMarker {
     #[serde(rename = "inf")]
     Inf,
 }
-
-// ============================================================================
-// Truncation
-// ============================================================================
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,7 +342,6 @@ pub struct TruncationTokenLimits {
     pub post_instructions: Option<u32>,
 }
 
-/// The retention ratio truncation type. Always `"retention_ratio"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RetentionRatioTruncationType {
     #[serde(rename = "retention_ratio")]
@@ -460,7 +357,6 @@ pub struct RetentionRatioTruncation {
     pub token_limits: Option<TruncationTokenLimits>,
 }
 
-/// The truncation mode.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TruncationMode {
@@ -469,17 +365,12 @@ pub enum TruncationMode {
     Disabled,
 }
 
-/// `"auto"`, `"disabled"`, or a retention ratio configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RealtimeTruncation {
     Mode(TruncationMode),
     RetentionRatio(RetentionRatioTruncation),
 }
-
-// ============================================================================
-// Client Secret
-// ============================================================================
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
@@ -509,10 +400,6 @@ pub struct RealtimeSessionClientSecret {
     pub expires_at: i64,
     pub value: Redacted,
 }
-
-// ============================================================================
-// Audio Configuration
-// ============================================================================
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -559,32 +446,18 @@ pub struct RealtimeTranscriptionSessionResponseAudioConfigInput {
     pub turn_detection: Option<RealtimeTranscriptionSessionTurnDetection>,
 }
 
-// ============================================================================
-// Include Options
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RealtimeIncludeOption {
     #[serde(rename = "item.input_audio_transcription.logprobs")]
     InputAudioTranscriptionLogprobs,
 }
 
-// ============================================================================
-// Session Type
-// ============================================================================
-
-/// The type of session. Always `"realtime"` for the Realtime API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RealtimeSessionType {
     #[serde(rename = "realtime")]
     Realtime,
 }
 
-// ============================================================================
-// TranscriptionSession Type
-// ============================================================================
-
-/// The type of session. Always `"transcription"` for the Realtime API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RealtimeTranscriptionSessionType {
     #[serde(rename = "transcription")]

@@ -99,8 +99,8 @@ jobs:
           # source build's row carries the repository and the ref, so the table and this plan are
           # the only places that decide which engine is built from source.
           engines='{
-            "vllm": {"release_bases": ["vllm/vllm-openai:v0.31.0", "vllm/vllm-openai:v0.27.1", "vllm/vllm-openai:v0.26.0"]},
-            "sglang": {"release_bases": ["lmsysorg/sglang:v0.5.21"]},
+            "vllm": {"release_bases": ["vllm/vllm-openai:v0.35.0", "vllm/vllm-openai:v0.31.0", "vllm/vllm-openai:v0.27.1", "vllm/vllm-openai:v0.26.0"]},
+            "sglang": {"release_bases": ["lmsysorg/sglang:v0.5.23", "lmsysorg/sglang:v0.5.21"]},
             "trtllm": {"release_bases": ["nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc24", "nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc23", "nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc22"], "source_build": true},
             "tokenspeed": {"release_bases": [""]}
           }'

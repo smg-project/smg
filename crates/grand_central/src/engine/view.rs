@@ -9,6 +9,8 @@
 
 use std::sync::atomic::AtomicU64;
 
+use rustc_hash::FxHashMap;
+
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
 
@@ -194,8 +196,24 @@ pub enum SignalSource {
     Scrape,
     /// A gateway relaying a host-local worker's reports.
     Relay,
-    /// The poll a servicer falls back to when its stream stops.
+    /// A polled load answer: an engine's native load route, gRPC or ZMQ
+    /// `GetLoads`, or a host's `LoadSource` (and for a streaming worker, the
+    /// fallback poll when its stream goes quiet).
     Poll,
+}
+
+/// The signal source of a worker load report.
+#[cfg(any(feature = "in-process", feature = "worker-host"))]
+impl From<smg_worker::worker::LoadReportSource> for SignalSource {
+    fn from(source: smg_worker::worker::LoadReportSource) -> Self {
+        use smg_worker::worker::LoadReportSource;
+        match source {
+            LoadReportSource::None => Self::None,
+            LoadReportSource::Events => Self::Events,
+            LoadReportSource::Scrape => Self::Scrape,
+            LoadReportSource::Poll => Self::Poll,
+        }
+    }
 }
 
 /// The pool's overload regime, as the host reads it per decision.
@@ -329,9 +347,8 @@ pub fn permille(ratio: f64) -> u16 {
 /// floor of one, the one conversion every threshold stated as a ratio
 /// takes. At no permille a host's load monitor reads every worker with a
 /// report as over the threshold, an idle one too, so a valid threshold
-/// that would round to none is held as one. A worker's registration is
-/// its one caller.
-#[cfg(feature = "worker-host")]
+/// that would round to none is held as one. A worker's registration and
+/// the gateway's overload threshold as a load limit take it.
 pub(crate) fn threshold_permille(usage: f64) -> u16 {
     permille(usage).max(1)
 }
@@ -349,6 +366,8 @@ pub struct LoadRow {
     pub running: u32,
     /// Requests queued on the engine.
     pub queued: u32,
+    /// Whether these queue values cover every serving rank (host-only).
+    pub(crate) queue_complete: bool,
     /// Token-work of the queue, when the engine reports it (`0` when it
     /// reports a depth alone).
     pub waiting_uncached_tokens: u32,
@@ -379,6 +398,19 @@ pub struct LoadRow {
 }
 
 impl LoadRow {
+    /// Backend queue work only where the report covers the worker, not where a partial
+    /// report merely happened to contain an idle rank.
+    pub(crate) fn complete_queue_tokens(&self) -> Option<u32> {
+        self.queue_complete.then_some(self.waiting_uncached_tokens)
+    }
+
+    pub(crate) fn queue_idle(&self) -> bool {
+        self.queue_complete
+            && self.running == 0
+            && self.queued == 0
+            && self.waiting_uncached_tokens == 0
+    }
+
     /// KV-cache usage as a ratio, `0.0` to `1.0`.
     pub fn kv_usage(&self) -> f32 {
         f32::from(self.kv_usage_permille) / 1000.0
@@ -594,6 +626,8 @@ pub struct AffinityRows<'a> {
     /// leaves `None`, which reads as the mean of the rows a stage is
     /// handed, and a debug build asserts that it did.
     pub mean_in_flight: Option<f32>,
+    /// Whether the same draw contained a verified idle peer before named rows joined.
+    pub(crate) drawn_idle_peer: bool,
     /// The match the holders were named from, where a tree or a placement
     /// map a host lends named them ([`TreeMatch`]): every holder holds
     /// that match. `None` from any other naming, whose holders say what
@@ -828,7 +862,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 107 bytes, and the row is
+/// what every decision reads. Its fields take 111 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -902,6 +936,8 @@ pub struct Candidate {
     /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
+    /// Position in the worker snapshot borrowed by this decision.
+    pub(crate) decode_slot: Option<std::num::NonZeroU32>,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -976,6 +1012,11 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// A reporting decode worker needs a verified KV measurement.
+    pub(crate) fn decode_comparable(&self) -> bool {
+        self.role != Role::Decode || self.decode_slot.is_some()
+    }
+
     /// A record of a worker that can be sent to, for a caller that makes
     /// records by hand: its status is ready and no other health bit is set,
     /// both admission bits are open, and it is an engine of its own
@@ -1123,8 +1164,6 @@ pub struct Header<'a> {
 
 /// The mean of the in-flight counts of `rows` of `candidates`; zero over no
 /// row.
-// Forced into its callers: out of line the walk cost an affinity pass a call
-// and one instruction a row more than the loop that stood inside the pass.
 #[inline(always)]
 pub(crate) fn mean_in_flight(
     facts: &RequestFacts<'_>,
@@ -1210,6 +1249,17 @@ impl SessionCountedUnder {
             self.name(&side(Phase::Decode), decode),
         ]
     }
+}
+
+/// The worker page type fixes the stride at the borrow site.
+pub(crate) const DECODE_PAGE: usize = 256;
+
+/// Worker-owned pages borrowed once for the decision. The slot on each
+/// candidate is already joined to its report, including after narrowing.
+#[derive(Debug)]
+pub(crate) struct DecodeKv<'a> {
+    pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
+    pub covered: bool,
 }
 
 /// One request as a decision sees it. Borrowed from the host for the
@@ -1475,6 +1525,8 @@ pub struct RequestFacts<'a> {
     /// prompt. A count of blocks, since it fills the two bytes the facts
     /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
+    /// Worker-owned measurements for the decode side of a PD placement.
+    pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.
@@ -1992,6 +2044,10 @@ pub struct PoolFacts<'a> {
     /// such a picker finds its rotation by the pool's name, with
     /// [`Self::reach`] in it. In-process only.
     pub word: Option<&'a AtomicU64>,
+    /// Id-to-row index borrowed from the list's prebuilt map. When present with
+    /// length equal to the candidates slice handed beside it, `map[&id] == i`
+    /// iff `candidates[i].id == id`; `None` when duplicate ids exist.
+    pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 
 #[cfg(test)]

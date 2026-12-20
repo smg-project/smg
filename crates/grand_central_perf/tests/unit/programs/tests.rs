@@ -1,6 +1,7 @@
 use std::{cell::Cell, fs::Permissions, os::unix::fs::symlink};
 
 use super::*;
+use crate::run::spawn_past_busy_file;
 
 const MESSAGES: &str = r#"{"reason":"compiler-artifact","package_id":"p","target":{"kind":["lib"],"name":"in_process"},"executable":null}
 {"reason":"compiler-artifact","package_id":"p","target":{"kind":["bench"],"name":"decision"},"executable":"/t/release/deps/decision-1"}
@@ -35,7 +36,6 @@ fn a_side_reads_its_own_table_and_the_harness_own_where_it_has_none() {
     assert!(side.table.cell("only").is_some());
     assert!(side.text().ends_with("(0123abc)"));
 
-    // A program is held where its file runs.
     assert!(!side.holds("engine"));
     fs::write(side.program("engine"), "#!/bin/sh\n").unwrap();
     assert!(!side.holds("engine"));
@@ -48,8 +48,6 @@ fn a_side_reads_its_own_table_and_the_harness_own_where_it_has_none() {
     assert!(Side::open("pr", dir.path()).is_err());
 }
 
-/// A small repository at `dir`: one package with one bench target that prints a result
-/// line, a cell table that names it, and one commit.
 fn repository(dir: &Path) {
     let write = |path: &str, text: &str| {
         let path = dir.join(path);
@@ -96,9 +94,19 @@ fn repository(dir: &Path) {
     git(dir, &[&identity[..], &commit[..]].concat()).unwrap();
 }
 
-/// The two modes that build a side, on a repository of one small bench: the head from
-/// the checkout as it stands, the base from a worktree of a revision, each with its
-/// tree's table and its commit, and each program its own tree's.
+/// What a program prints. A build copied it a moment ago, and a child of another test may
+/// still hold the copy open for writing, so it is started as a run starts one.
+fn printed(program: &Path) -> String {
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, _) = spawn_past_busy_file(&mut command).unwrap();
+    let said = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&said.stdout).into_owned()
+}
+
 #[test]
 fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     let dir = tempfile::tempdir().unwrap();
@@ -106,12 +114,8 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     repository(&repo);
     let commit = git(&repo, &["rev-parse", "HEAD"]).unwrap();
     assert_eq!(standing(&repo), commit);
-    let says = |side: &Side| {
-        let said = Command::new(side.program("engine")).output().unwrap();
-        String::from_utf8_lossy(&said.stdout).into_owned()
-    };
+    let says = |side: &Side| printed(&side.program("engine"));
 
-    // The checkout moves on from its commit: its bench says another line.
     let moved = "fn main() {\n    println!(\"cell=small decisions=8\");\n}\n";
     fs::write(repo.join("benches/engine.rs"), moved).unwrap();
     assert_eq!(standing(&repo), format!("{commit} with changes"));
@@ -124,10 +128,7 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     assert!(side.table.cell("only").is_some());
     assert_eq!(says(&side), "cell=small decisions=8\n");
 
-    // The base is the revision's tree, whatever the checkout holds. Its worktree stands
-    // beside the checkout, so cargo reads no configuration of the checkout for it: one
-    // that cargo cannot read, which fails every build under the checkout, fails none
-    // of the base.
+    // Invalid checkout configuration would break the base build in a nested worktree.
     fs::create_dir(repo.join(".cargo")).unwrap();
     fs::write(repo.join(".cargo/config.toml"), "[build\n").unwrap();
     let base = dir.path().join("base");
@@ -138,7 +139,6 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     assert_eq!(side.commit, commit);
     assert!(side.table.cell("only").is_some());
     assert_eq!(says(&side), "cell=small decisions=7\n");
-    // The worktree the base was built in is gone, and its record with it.
     let beside = beside_checkout(&repo).unwrap();
     assert!(beside.ends_with("repo.grand-central-perf-base"));
     assert!(!beside.starts_with(&repo) && !beside.exists());
@@ -149,9 +149,6 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     let error = build_base(&repo, "no-such-revision", &base, Some(&target)).unwrap_err();
     assert!(format!("{error:#}").contains("git rev-parse"), "{error:#}");
 
-    // A second `base` is refused while a first holds the checkout's one worktree place,
-    // from whatever folder of the checkout it is run: the lock is the checkout's, as
-    // the place is, so no `base` removes the worktree that another builds in.
     let place = repo.join("target/grand-central-perf/base.lock");
     let _held = lock(&place, "the case holds the place").unwrap();
     for from in [repo.clone(), repo.join("benches")] {
@@ -163,14 +160,6 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     }
 }
 
-/// A build is whole or it is not there, and a side that is open keeps its build. A
-/// build that fails behind its first program leaves the side as it was. A build that
-/// ends whole is what a later open reads, while a side opened before it runs its own
-/// program still: one opened by the side's folder, and one opened by the build's own.
-/// A build that no open side holds goes with the next build, and no other folder does:
-/// not one named as a build might be, nor one among the builds that the harness did
-/// not make. A program bears any name a table takes: no file of the harness's stands
-/// under one.
 #[test]
 fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     let dir = tempfile::tempdir().unwrap();
@@ -180,30 +169,23 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     let target = dir.path().join("target");
     let build = |label: &str| build_side(&repo, Some(&target), &out, label);
     let open = || Side::open("pr", &out).unwrap();
-    let says = |side: &Side, program: &str| {
-        let said = Command::new(side.program(program)).output().unwrap();
-        String::from_utf8_lossy(&said.stdout).into_owned()
-    };
+    let says = |side: &Side, program: &str| printed(&side.program(program));
     let builds = || {
         let folders = fs::read_dir(out.join(BUILDS)).unwrap().flatten();
         folders
             .filter(|entry| entry.path().join(HELD).exists())
             .count()
     };
-    // Two folders that are not the harness's stand in the side's folder.
     let others = [out.join("build-logs"), out.join(BUILDS).join("kept")];
     for other in &others {
         fs::create_dir_all(other).unwrap();
         fs::write(other.join("a file"), "kept\n").unwrap();
     }
-    // What a build that ended early left: a build's folder with no commit. It is no
-    // side to open, and it goes with the next whole build.
     let left = out.join(BUILDS).join("left");
     fs::create_dir(&left).unwrap();
     fs::write(left.join(HELD), "").unwrap();
     let error = Side::open("pr", &left).unwrap_err();
     assert!(format!("{error:#}").contains("is not whole"), "{error:#}");
-    // Two programs more, named as files of a build's folder were.
     let table_file = repo.join(table::IN_TREE);
     let alike = ["held", "current"].map(|name| {
         format!(
@@ -223,13 +205,10 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
             "{program}"
         );
     }
-    // The build's own folder, given by its path, is that build, and is held too.
     let direct = Side::open("pr", &first.dir).unwrap();
     assert_eq!((direct.commit.as_str(), &direct.dir), ("first", &first.dir));
 
-    // The tree moves on: its bench says another line, its table other sizes, and one
-    // more program of the table has no bench. The programs ahead of it build, it fails,
-    // and the side is the first build still: its commit, its table, its program.
+    // `zz` sorts last so the build fails after staging the other programs.
     let bench = repo.join("benches/engine.rs");
     let moved = fs::read_to_string(&bench).unwrap().replace("=7", "=8");
     fs::write(&bench, moved).unwrap();
@@ -248,8 +227,6 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     assert_eq!(says(&still, "engine"), "cell=small decisions=7\n");
     assert_eq!(builds(), 1);
 
-    // A whole build is what a later open reads. The sides opened before it run their
-    // own program still: the build they hold stays.
     fs::write(&table_file, resized).unwrap();
     build("third").unwrap();
     let third = open();
@@ -260,8 +237,6 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     assert_eq!(says(&first, "engine"), "cell=small decisions=7\n");
     assert_eq!(builds(), 2);
 
-    // A build that no open side holds goes with the next build. The first is held by
-    // the side of its own folder still, and stays.
     drop((first, still, third));
     build("fourth").unwrap();
     assert_eq!((open().commit.as_str(), builds()), ("fourth", 2));
@@ -269,17 +244,12 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     drop(direct);
     build("fifth").unwrap();
     assert_eq!((open().commit.as_str(), builds()), ("fifth", 1));
-    // Each build took a number over every one that stood: none that was named came again.
     assert!(open().dir.ends_with("3"), "{}", open().dir.display());
-    // No folder but a build's own went.
     for other in &others {
         assert_eq!(fs::read_to_string(other.join("a file")).unwrap(), "kept\n");
     }
 }
 
-/// A build's lock keeps the build only while its file stands at its path. A file that
-/// was opened ahead of the build's removal and locked behind it holds nothing: neither
-/// where no file stands there now, nor where a later build's does.
 #[test]
 fn a_lock_on_a_file_that_left_its_folder_keeps_no_build() {
     let dir = tempfile::tempdir().unwrap();
@@ -305,10 +275,6 @@ fn a_lock_on_a_file_that_left_its_folder_keeps_no_build() {
     assert!(locked(opened(), &path, false).unwrap().is_some());
 }
 
-/// A build holds its folder alone from the folder's making until the side names it.
-/// Given by its own path meanwhile, the folder is no side, whatever stands in it: its
-/// commit too, the last file ahead of the name. Let go, a folder with its commit is a
-/// side: what a build that was stopped behind that file left.
 #[test]
 fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -322,7 +288,6 @@ fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
     assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
 }
 
-/// A copy of the builder's descriptor, as a forked child holds until its exec, keeps no lock.
 #[test]
 fn a_builds_folder_is_a_side_once_its_builder_let_go_while_a_copy_of_its_descriptor_stands() {
     let dir = tempfile::tempdir().unwrap();
@@ -333,7 +298,6 @@ fn a_builds_folder_is_a_side_once_its_builder_let_go_while_a_copy_of_its_descrip
     assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
 }
 
-/// Each way a lock is taken lets it go when dropped, while a copy of its descriptor stands.
 #[test]
 fn no_copy_of_a_descriptor_keeps_a_lock_that_was_let_go() {
     type Row = (&'static str, fn(&Path) -> (PathBuf, File));
@@ -372,7 +336,6 @@ fn no_copy_of_a_descriptor_keeps_a_lock_that_was_let_go() {
     }
 }
 
-/// A build whose lock file cannot be opened says why, and is not taken for one replaced.
 #[test]
 fn a_build_whose_lock_file_cannot_be_opened_says_so() {
     let dir = tempfile::tempdir().unwrap();
@@ -387,7 +350,6 @@ fn a_build_whose_lock_file_cannot_be_opened_says_so() {
     );
 }
 
-/// A lock that fails is the system's error, not a lock that another holds.
 #[test]
 fn a_lock_that_fails_returns_the_systems_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -422,19 +384,78 @@ fn a_build_reports_a_failed_unlock_after_publication() -> Result<()> {
     Ok(())
 }
 
-/// A build whose name cannot be written leaves nothing of itself: the folder it made
-/// goes under the lock that it held from the start, and the side stands as it was.
 #[test]
 fn a_build_that_cannot_be_named_leaves_no_folder() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     repository(&repo);
     let out = dir.path().join("head");
-    // A folder stands where the side's name goes: no file is renamed onto it.
     fs::create_dir_all(out.join(CURRENT).join("kept")).unwrap();
     let target = dir.path().join("target");
     let error = build_side(&repo, Some(&target), &out, "first").unwrap_err();
     assert!(format!("{error:#}").contains("naming"), "{error:#}");
     assert_eq!(fs::read_dir(out.join(BUILDS)).unwrap().count(), 0);
     assert!(out.join(CURRENT).join("kept").is_dir());
+}
+
+#[test]
+fn build_and_base_disable_incremental_compilation_even_when_repo_enables_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    repository(&repo);
+    fs::create_dir_all(repo.join(".cargo")).unwrap();
+    fs::write(
+        repo.join(".cargo/config.toml"),
+        "[build]\nincremental = true\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-env-changed=CARGO_INCREMENTAL\");\n    \
+         println!(\"cargo:rustc-env=SEEN_CARGO_INCREMENTAL={}\", \
+         std::env::var(\"CARGO_INCREMENTAL\").unwrap_or_default());\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("benches/engine.rs"),
+        "fn main() {\n    println!(\"incremental={}\", env!(\"SEEN_CARGO_INCREMENTAL\"));\n}\n",
+    )
+    .unwrap();
+    git(
+        &repo,
+        &["add", ".cargo/config.toml", "build.rs", "benches/engine.rs"],
+    )
+    .unwrap();
+    let identity = [
+        "-c",
+        "user.name=a test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ];
+    let commit = [
+        "commit",
+        "-q",
+        "--no-verify",
+        "-m",
+        "record CARGO_INCREMENTAL",
+    ];
+    git(&repo, &[&identity[..], &commit[..]].concat()).unwrap();
+
+    let says = |side: &Side| printed(&side.program("engine"));
+
+    let head = dir.path().join("head");
+    let head_target = dir.path().join("head-target");
+    build_side(&repo, Some(&head_target), &head, &standing(&repo)).unwrap();
+    let side = Side::open("pr", &head).unwrap();
+    assert_eq!(says(&side), "incremental=0\n");
+
+    let base = dir.path().join("base");
+    let base_target = dir.path().join("base-target");
+    build_base(&repo, "HEAD", &base, Some(&base_target)).unwrap();
+    let side = Side::open("base", &base).unwrap();
+    assert_eq!(says(&side), "incremental=0\n");
 }

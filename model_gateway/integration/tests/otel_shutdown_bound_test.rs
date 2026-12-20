@@ -1,7 +1,3 @@
-//! The tracer's shutdown waits no longer than its bound. A collector that
-//! accepts the connection and never answers holds the export; the shutdown
-//! returns at `OTEL_SHUTDOWN_TIMEOUT`, the tracer off, so a stop or a
-//! refused start-up with such a collector costs the bound once and no more.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -18,8 +14,6 @@ use smg::observability::otel_trace::{self, OTEL_SHUTDOWN_TIMEOUT};
 use tracing::info_span;
 use tracing_subscriber::prelude::*;
 
-/// The tracer is process-wide and initialised once: this binary runs the one
-/// shutdown that needs it.
 #[test]
 fn the_shutdown_wait_is_bounded_when_the_collector_never_answers() {
     // A listener nobody accepts from: the handshake completes in the kernel
@@ -32,8 +26,8 @@ fn the_shutdown_wait_is_bounded_when_the_collector_never_answers() {
         .block_on(async { otel_trace::otel_tracing_init(true, Some(&endpoint)) })
         .expect("the tracer initialises against a bound listener");
 
-    // One span queued, so the shutdown has an export to wait for.
     let layer = otel_trace::get_otel_layer().expect("the layer follows the tracer");
+    // One span queued, so the shutdown has an export to wait for.
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
         info_span!(target: "smg::otel-trace", "unanswered").in_scope(|| {});
     });

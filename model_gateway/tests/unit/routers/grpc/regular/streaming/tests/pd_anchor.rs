@@ -1,20 +1,6 @@
-//! Through a prefill/decode pair the stream task starts only once the decode
-//! side exists (for sequential dispatch after the prefill side completed, with
-//! the first decode chunk already buffered), so a clock the task starts itself
-//! reads the prefill time away. Every streaming route therefore anchors its
-//! time to first token and its generation duration at the prefill dispatch,
-//! as the chat stream does, and records the PD first-token pair at the first
-//! decode token: the chat, Messages, completions (single and batched) and
-//! generate streams.
-//! Each case drives the route's `PrefillDecode` arm over scripted sides whose
-//! dispatch instants lie a known time before the stream, under a thread-local
-//! Prometheus recorder, and reads the rendered families.
-//!
-//! The request's wait ahead of that dispatch is recorded with the route's
-//! time to first token. Each case's entry point runs under an entry stamp
-//! taken a known time before the dispatch, as the edge runs a request; the
-//! body is read outside it, as the connection reads it. A collected answer
-//! records the same wait with no first token.
+//! Through a prefill/decode pair the stream task starts only after the decode side exists, so a
+//! clock the task starts itself reads the prefill time away; routes anchor time to first token and
+//! generation duration at the prefill dispatch.
 use std::{future::Future, time::Duration};
 
 use openai_protocol::{
@@ -39,17 +25,10 @@ use crate::{
 };
 
 const MODEL: &str = "pd-anchor-test";
-/// How long before the stream task the prefill side was dispatched.
 const PREFILL_OFFSET: Duration = Duration::from_millis(300);
-/// How long before the stream task the decode side was dispatched.
 const DECODE_OFFSET: Duration = Duration::from_millis(100);
-/// How long before its dispatch a case's request came in at the edge.
 const DISPATCH_WAIT: Duration = Duration::from_millis(40);
 
-/// The instant a case's stream clocks start at: the one worker's dispatch,
-/// or the prefill dispatch of a pair. Read off the result's own fields, not
-/// through the gateway's helper for it; a batch's case names its earliest
-/// member itself.
 fn dispatched_at(result: &ExecutionResult) -> Instant {
     match result {
         ExecutionResult::Single { dispatch_start, .. } => *dispatch_start,
@@ -60,9 +39,6 @@ fn dispatched_at(result: &ExecutionResult) -> Instant {
     }
 }
 
-/// The entry stamp of a request that came in `DISPATCH_WAIT` before the
-/// dispatch at `dispatched`: the stamp is taken off the dispatch instant
-/// itself, so the wait is `DISPATCH_WAIT` to the nanosecond.
 fn entered_before(dispatched: Instant) -> RequestStarted {
     let entered = dispatched
         .checked_sub(DISPATCH_WAIT)
@@ -70,8 +46,6 @@ fn entered_before(dispatched: Instant) -> RequestStarted {
     RequestStarted::at(entered)
 }
 
-/// A route's entry point run under an entry stamp, as the edge runs a
-/// request's handler.
 trait Entered: Future + Sized {
     fn entered(self, at: RequestStarted) -> impl Future<Output = Self::Output> {
         at.scope(self)
@@ -86,11 +60,10 @@ fn dispatch() -> context::DispatchMetadata {
         model: MODEL.to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     }
 }
 
-/// The dispatch instants of a pair whose prefill side was sent
-/// `prefill_offset` ago and whose decode side `DECODE_OFFSET` ago.
 fn pd_timing(prefill_offset: Duration) -> context::PdTiming {
     let now = Instant::now();
     let before = |offset: Duration| {
@@ -104,8 +77,6 @@ fn pd_timing(prefill_offset: Duration) -> context::PdTiming {
     }
 }
 
-/// A disaggregated execution result: a prefill side that completed, a decode
-/// side streaming `decode_frames`, dispatched `prefill_offset` ago.
 async fn pd_result(
     decode_frames: Vec<proto::GenerateResponse>,
     prefill_offset: Duration,
@@ -122,8 +93,6 @@ async fn pd_result(
     (result, vec![prefill_server, decode_server])
 }
 
-/// The decode side's frames for the character tokenizer: one chunk, then the
-/// completion.
 fn text_frames() -> Vec<proto::GenerateResponse> {
     vec![chunk(0, "hi"), complete(0, "stop")]
 }
@@ -133,7 +102,6 @@ fn chat_request() -> ChatCompletionRequest {
         .expect("chat request")
 }
 
-/// A completion request over `prompt` (one string, or one per batched pair).
 fn completion_spec(prompt: Value) -> CompletionResponseSpec {
     let request: CompletionRequest =
         serde_json::from_value(json!({"model": MODEL, "prompt": prompt, "stream": true}))
@@ -141,7 +109,6 @@ fn completion_spec(prompt: Value) -> CompletionResponseSpec {
     CompletionResponseSpec::new(&request, Vec::new())
 }
 
-/// A generate request over one text, streamed.
 fn generate_spec() -> GenerateResponseSpec {
     let request: GenerateRequest =
         serde_json::from_value(json!({"model": MODEL, "text": "test", "stream": true}))
@@ -153,8 +120,6 @@ fn source(endpoint: &'static str) -> utils::StreamSource {
     utils::StreamSource::new(None, &dispatch(), endpoint)
 }
 
-/// A route's SSE response read to its end, so that its stream task has
-/// recorded its metrics.
 async fn read_to_end(response: Response) {
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -168,10 +133,6 @@ async fn read_to_end(response: Response) {
     );
 }
 
-/// Run `case` on a current-thread runtime under a thread-local recorder and
-/// return the rendered `/metrics` text: the route's stream task runs on this
-/// thread, so its records land in the recorder. `case` returns the scripted
-/// sides' servers, stopped afterwards.
 fn render_after<F, Fut>(case: F) -> String
 where
     F: FnOnce() -> Fut,
@@ -185,8 +146,6 @@ where
     })
 }
 
-/// Print one route's readings: the measured anchors are the evidence this
-/// suite produces, next to its pass/fail.
 #[expect(
     clippy::print_stderr,
     reason = "the measured anchors are the evidence this suite produces"
@@ -195,7 +154,6 @@ fn report(route: &str, readings: &str) {
     eprintln!("pd anchor ({route}): {readings}");
 }
 
-/// The `_sum` or `_count` sample of `family` whose labels contain `label`.
 fn sample(rendered: &str, family: &str, field: &str, label: &str) -> Option<f64> {
     let prefix = format!("{family}_{field}{{");
     rendered
@@ -205,7 +163,6 @@ fn sample(rendered: &str, family: &str, field: &str, label: &str) -> Option<f64>
         .and_then(|value| value.parse().ok())
 }
 
-/// The label set of `family`'s `_count` line that carries `label`.
 fn count_labels<'a>(rendered: &'a str, family: &str, label: &str) -> Option<&'a str> {
     let prefix = format!("{family}_count{{");
     rendered
@@ -215,12 +172,6 @@ fn count_labels<'a>(rendered: &'a str, family: &str, label: &str) -> Option<&'a 
         .and_then(|rest| rest.split('}').next())
 }
 
-/// The route's stream metrics anchor at dispatch: one record, a
-/// TTFT of at least the dispatch offset (a clock the task started itself
-/// would read milliseconds) and a generation duration on the same base.
-/// The request's wait ahead of that dispatch is recorded with the TTFT:
-/// once, under the TTFT's labels, and it is the time from the entry stamp to
-/// the dispatch.
 fn assert_stream_anchor(rendered: &str, route: &str, endpoint: &'static str) {
     let label = format!("endpoint=\"{endpoint}\"");
     let count = sample(rendered, "smg_router_ttft_seconds", "count", &label);
@@ -271,10 +222,6 @@ fn assert_stream_anchor(rendered: &str, route: &str, endpoint: &'static str) {
     );
 }
 
-/// The PD first-token pair was recorded `records` times against the dispatch
-/// instants: the end-to-end values add up to at least `prefill_offsets`, the
-/// decode phases to at least their offsets, and each end-to-end value exceeds
-/// its decode phase.
 fn assert_pd_pair(rendered: &str, route: &str, records: f64, prefill_offsets: Duration) {
     let label = "runtime=\"test\"";
     let count = |family: &str| sample(rendered, family, "count", label);
@@ -314,7 +261,6 @@ fn assert_pd_pair(rendered: &str, route: &str, records: f64, prefill_offsets: Du
     );
 }
 
-/// The chat stream: the reference the other routes are held to.
 #[test]
 fn a_pd_chat_stream_anchors_at_the_prefill_dispatch() {
     let rendered = render_after(|| async {
@@ -393,9 +339,6 @@ fn a_pd_completion_stream_anchors_at_the_prefill_dispatch() {
     assert_pd_pair(&rendered, "completions", 1.0, PREFILL_OFFSET);
 }
 
-/// A batched completion fans out into one pair per prompt; the request's
-/// metrics anchor at the earliest prefill dispatch of them, and each pair
-/// records its own PD first-token pair.
 #[test]
 fn a_batched_pd_completion_stream_anchors_at_its_earliest_prefill_dispatch() {
     let later = PREFILL_OFFSET - Duration::from_millis(100);
@@ -435,10 +378,6 @@ fn a_batched_pd_completion_stream_anchors_at_its_earliest_prefill_dispatch() {
     );
 }
 
-/// The generate stream of a pair (the one that carries the prefill side's
-/// input logprobs) derives its anchor from the pair's prefill dispatch once
-/// at its start; a stream anchored at its own start would read the
-/// prefill time away.
 #[test]
 fn a_pd_generate_stream_anchors_at_the_prefill_dispatch() {
     let rendered = render_after(|| async {
@@ -463,7 +402,6 @@ fn a_pd_generate_stream_anchors_at_the_prefill_dispatch() {
     assert_pd_pair(&rendered, "generate", 1.0, PREFILL_OFFSET);
 }
 
-/// The earliest dispatch belongs to the second prompt, not the first one.
 #[test]
 fn a_batched_single_completion_stream_anchors_at_its_earliest_dispatch() {
     let rendered = render_after(|| async {
@@ -504,8 +442,6 @@ fn a_batched_single_completion_stream_anchors_at_its_earliest_dispatch() {
     );
 }
 
-/// A single dispatch's result: one stream of `frames`, dispatched
-/// `PREFILL_OFFSET` ago.
 async fn single_result(
     frames: Vec<proto::GenerateResponse>,
 ) -> (ExecutionResult, Vec<JoinHandle<()>>) {
@@ -517,8 +453,6 @@ async fn single_result(
     (result, vec![server])
 }
 
-/// One worker's chat stream records the request's wait ahead of its dispatch
-/// with its TTFT, as a pair's does.
 #[test]
 fn a_single_chat_stream_records_its_dispatch_wait_with_its_ttft() {
     let rendered = render_after(|| async {
@@ -598,9 +532,6 @@ fn a_single_generate_stream_records_its_dispatch_wait_with_its_ttft() {
     );
 }
 
-/// A stream whose entry point runs outside any entry stamp, as a pipeline run
-/// bare does, has no entry to count from: it records its TTFT and no dispatch
-/// wait.
 #[test]
 fn a_stream_outside_an_entry_stamp_records_its_ttft_and_no_dispatch_wait() {
     let rendered = render_after(|| async {
@@ -633,11 +564,6 @@ fn a_stream_outside_an_entry_stamp_records_its_ttft_and_no_dispatch_wait() {
     );
 }
 
-/// The stamp is read where the stream's entry point runs, not where its
-/// first token is recorded: a body read under a later stamp of its own
-/// changes nothing. The wait stays the time from the entry point's stamp to
-/// the dispatch; one read at the record would count from the later stamp and
-/// read zero.
 #[test]
 fn the_dispatch_wait_is_read_at_the_stream_s_entry_not_where_it_is_recorded() {
     let rendered = render_after(|| async {
@@ -662,8 +588,6 @@ fn the_dispatch_wait_is_read_at_the_stream_s_entry_not_where_it_is_recorded() {
     assert_stream_anchor(&rendered, "single chat", metrics_labels::ENDPOINT_CHAT);
 }
 
-/// The collected chat answer of `result`, built by the non-streaming
-/// processor.
 async fn collected_chat(result: ExecutionResult) {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
@@ -680,12 +604,6 @@ async fn collected_chat(result: ExecutionResult) {
         .unwrap_or_else(|response| panic!("{}", response.status()));
 }
 
-/// A collected chat answer's records: one generation duration anchored at
-/// the dispatch and no first token. Its dispatch wait needs none: it is
-/// recorded once, under the generation record's labels, and it is the time
-/// from the entry stamp to the dispatch. A wait counted to a pair's decode
-/// dispatch reads `PREFILL_OFFSET - DECODE_OFFSET` more, and one counted to
-/// where the answer is built at least `PREFILL_OFFSET` more.
 fn assert_collected_anchor(rendered: &str, route: &str) {
     let label = format!("endpoint=\"{}\"", metrics_labels::ENDPOINT_CHAT);
     let generation_family = "smg_router_generation_duration_seconds";
@@ -725,8 +643,6 @@ fn assert_collected_anchor(rendered: &str, route: &str) {
     );
 }
 
-/// One worker's collected chat answer records the request's wait ahead of its
-/// dispatch, though it has no first token to record it with.
 #[test]
 fn a_collected_chat_answer_records_its_dispatch_wait_and_no_ttft() {
     let rendered = render_after(|| async {
@@ -738,9 +654,6 @@ fn a_collected_chat_answer_records_its_dispatch_wait_and_no_ttft() {
     assert_collected_anchor(&rendered, "single collected chat");
 }
 
-/// A pair's collected chat answer records the wait ahead of its prefill
-/// dispatch: the decode side was dispatched later, and the answer is built
-/// later still.
 #[test]
 fn a_pd_collected_chat_answer_records_its_wait_ahead_of_the_prefill_dispatch() {
     let rendered = render_after(|| async {
@@ -752,9 +665,6 @@ fn a_pd_collected_chat_answer_records_its_wait_ahead_of_the_prefill_dispatch() {
     assert_collected_anchor(&rendered, "collected chat");
 }
 
-/// A collected answer built outside any entry stamp, as a pipeline run bare
-/// builds it, has no entry to count from: it records its generation and no
-/// dispatch wait.
 #[test]
 fn a_collected_answer_outside_an_entry_stamp_records_no_dispatch_wait() {
     let rendered = render_after(|| async {
@@ -780,19 +690,12 @@ fn a_collected_answer_outside_an_entry_stamp_records_no_dispatch_wait() {
     );
 }
 
-/// How long before its dispatch a case's request body had been read whole.
 const WAIT_AFTER_BODY: Duration = Duration::from_millis(15);
 
-/// The stamp of [`entered_before`] whose body's read waited for the client
-/// until `WAIT_AFTER_BODY` before the dispatch: the upload wait is the rest
-/// of the dispatch wait, to the nanosecond.
 fn entered_and_read_before(dispatched: Instant) -> RequestStarted {
     entered_before(dispatched).with_upload_wait(DISPATCH_WAIT - WAIT_AFTER_BODY)
 }
 
-/// The chat answer's two waits: each family holds one record under one
-/// label set, the dispatch wait from the entry stamp and that wait less
-/// the upload wait, `after_body`.
 fn assert_both_waits(rendered: &str, route: &str, after_body: Duration) {
     let label = format!("endpoint=\"{}\"", metrics_labels::ENDPOINT_CHAT);
     for (family, expected) in [
@@ -817,7 +720,6 @@ fn assert_both_waits(rendered: &str, route: &str, after_body: Duration) {
     );
 }
 
-/// A chat stream of `result` read to its end under the stamp `entered`.
 async fn streamed_chat(result: ExecutionResult, entered: RequestStarted) {
     let response = Arc::new(processor())
         .process_streaming_response(
@@ -835,10 +737,6 @@ async fn streamed_chat(result: ExecutionResult, entered: RequestStarted) {
     read_to_end(response).await;
 }
 
-/// A streamed answer whose request's body waited for the client records
-/// both waits: the dispatch wait from the entry stamp, as before, and
-/// beside it the wait without the upload, shorter by what the read of the
-/// body waited.
 #[test]
 fn a_stream_records_its_wait_after_the_body_beside_its_dispatch_wait() {
     let rendered = render_after(|| async {
@@ -850,7 +748,6 @@ fn a_stream_records_its_wait_after_the_body_beside_its_dispatch_wait() {
     assert_both_waits(&rendered, "single chat", WAIT_AFTER_BODY);
 }
 
-/// A collected answer records the two waits as a streamed one does.
 #[test]
 fn a_collected_answer_records_its_wait_after_the_body_beside_its_dispatch_wait() {
     let rendered = render_after(|| async {
@@ -862,9 +759,6 @@ fn a_collected_answer_records_its_wait_after_the_body_beside_its_dispatch_wait()
     assert_both_waits(&rendered, "single collected chat", WAIT_AFTER_BODY);
 }
 
-/// Under a stamp no reader added an upload wait to (a request with no body
-/// or a body that came whole, a later turn of a tool loop), the wait
-/// without the upload reads what the dispatch wait reads.
 #[test]
 fn a_stamp_with_no_upload_wait_reads_the_same_in_both_waits() {
     let rendered = render_after(|| async {

@@ -1,7 +1,3 @@
-//! The cells: a fresh gateway per cell, the client's window, the gateway's counters
-//! over it, the per-request arithmetic, the results file and the outputs of a run; the
-//! `mem` soak and the bed smoke beside them.
-
 use std::{
     collections::BTreeMap,
     fs,
@@ -15,8 +11,9 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use crate::results::{Results, SideResults};
 use crate::{
-    bed::{enqueue, script_counts, Bed, BedConfig, ScriptCounts},
+    bed::{enqueue, Bed, BedConfig, ScriptCounts},
     counters::{parse_jemalloc, settled_snapshot, snapshot, PerfStat, Snapshot},
     gate, hms, loadavg, now_seconds,
     paths::{answers, interleaved_order, PathSpec},
@@ -25,15 +22,11 @@ use crate::{
     SIDES,
 };
 
-/// What every mode shares: the run directory, the bed, the binaries per side, the
-/// paths and the cell parameters.
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub out: PathBuf,
     pub bed: BedConfig,
     pub binaries: BTreeMap<String, PathBuf>,
-    /// The base's own gateway flags, where it runs under other flags than the
-    /// head (`--base-gw-args`): one binary measured under two settings.
     pub base_gw_args: Option<String>,
     pub paths: Vec<PathSpec>,
     pub requests: u64,
@@ -79,8 +72,6 @@ impl Settings {
             .ok_or_else(|| anyhow!("no gateway binary for the {side} side"))
     }
 
-    /// The gateway flags `side` runs under: the base's own where it has any,
-    /// else the bed's.
     pub fn gw_args(&self, side: &str) -> &str {
         match (side, &self.base_gw_args) {
             ("base", Some(flags)) => flags,
@@ -88,57 +79,18 @@ impl Settings {
         }
     }
 
-    /// A bed for `side`: its binary under its gateway flags.
     pub fn side_bed(&self, side: &str, run_dir: &Path, jemalloc_stats: bool) -> Result<Bed> {
         let mut cfg = self.bed.clone();
         cfg.gw_args = self.gw_args(side).to_string();
         Ok(Bed::new(&cfg, self.binary(side)?, run_dir, jemalloc_stats))
     }
 
-    /// What a setup line says where the two sides ran under different gateway
-    /// flags: nothing where they ran under the same.
     pub fn flags_text(&self) -> String {
         let (base, head) = (self.gw_args("base"), self.gw_args("pr"));
         if base == head {
             String::new()
         } else {
             format!("; gateway flags before `{base}`, after `{head}`")
-        }
-    }
-}
-
-/// One side of `results.json`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SideResults {
-    pub binary: String,
-    pub runs: Vec<BTreeMap<String, f64>>,
-    pub seconds: Vec<f64>,
-}
-
-/// `results.json`: the shape `scripts/bench_gate.py compare` reads. Per side one run per
-/// repeat, each run a map of `<path>/<metric>` to its per-request value; `unit` is ""
-/// (the ids carry their units) where a criterion file has none (nanoseconds).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Results {
-    pub base: SideResults,
-    pub bench_args: Vec<String>,
-    pub filter: Option<String>,
-    pub note: String,
-    pub order: Vec<String>,
-    pub pr: SideResults,
-    pub repeats: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-}
-
-impl Results {
-    pub fn side(&self, side: &str) -> &SideResults {
-        if side == "base" {
-            &self.base
-        } else {
-            &self.pr
         }
     }
 }
@@ -152,15 +104,12 @@ pub struct CellRecord {
     pub path: String,
     pub label: String,
     pub binary: String,
-    /// The extra gateway flags the cell's gateway ran under.
     pub gw_args: String,
     pub dir: String,
     pub sent: u64,
     pub ok: u64,
     pub failed: u64,
     pub skipped: u64,
-    /// Requests still open when the client's drain ran out, cut off before their
-    /// last frame: a warning, as failed requests are.
     pub unfinished: u64,
     pub statuses: Value,
     pub errors: Value,
@@ -197,7 +146,6 @@ fn number(v: &Value, path: &[&str]) -> Option<f64> {
     cur.as_f64()
 }
 
-/// One run of the load client.
 pub struct ClientRun<'a> {
     pub spec: &'a PathSpec,
     pub rate: f64,
@@ -208,7 +156,6 @@ pub struct ClientRun<'a> {
     pub threads: u32,
 }
 
-/// Runs `stress_load` for the window and reads its summary (with `client_rc` added).
 pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result<Value> {
     let mut cmd = if settings.bed.gen_cores.is_empty() {
         Command::new(&settings.bed.load_bin)
@@ -263,7 +210,6 @@ pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result
     Ok(summary)
 }
 
-/// What a cell measured, before the record is built.
 struct Measured {
     summary: Value,
     s0: Snapshot,
@@ -272,8 +218,6 @@ struct Measured {
     script: Option<ScriptCounts>,
 }
 
-/// The window of a cell: `requests / rate` seconds, at least one (ceil, as the client
-/// sends `rate x duration`).
 pub fn window_seconds(requests: u64, rate: f64) -> u64 {
     let r = (rate as u64).max(1);
     requests.div_ceil(r).max(1)
@@ -331,7 +275,7 @@ fn measure(
     // The memory after the window is the gated figure: it is read once the purge this
     // snapshot's scrape starts has ended.
     let s1 = settled_snapshot(bed)?;
-    let script = spec.map(|_| script_counts(bed));
+    let script = spec.map(|_| bed.script_counts());
     Ok(Measured {
         summary,
         s0,
@@ -341,9 +285,6 @@ fn measure(
     })
 }
 
-/// One fresh gateway of `side`'s binary: a window of requests of `spec` (or an idle
-/// window), the gateway's counters over it. Returns the cell record (also written as
-/// cell.json under the cell's directory).
 pub fn cell(
     settings: &Settings,
     side: &str,
@@ -397,10 +338,6 @@ pub fn cell(
     Ok(record)
 }
 
-/// The record's fields from what was measured, and its warnings: failed requests,
-/// requests the client's drain cut off, script misses (answers served by the engine
-/// simulator), unreadable script counters and a lost allocator print mean the cell did
-/// not measure what it should.
 fn fill_record(record: &mut CellRecord, loaded: bool, m: &Measured, gateway_log: &str) {
     let s = &m.summary;
     record.sent = count(s, "sent");
@@ -457,16 +394,9 @@ fn fill_record(record: &mut CellRecord, loaded: bool, m: &Measured, gateway_log:
     record.warnings = bad;
 }
 
-/// The per-request numbers of one loaded cell, divided by the requests sent. The
-/// counters read over the window (perf's, CPU time) lose the idle cell's per-second
-/// rate times the window. The allocator's counters are the process's exit totals, so
-/// the idle cell's totals are subtracted whole: that removes the start-up share and
-/// the idle allocations over the idle cell's life; what stays beside the requests'
-/// own allocations is the idle rate times the difference of the two cells' lives
-/// (seconds of a rate of a few allocations per second, spread over the requests), the
-/// same on both sides of an A/B, so the comparison is unbiased and the absolute
-/// values carry it. Instructions and allocation counts are load-independent; cycles
-/// and CPU time are not.
+/// The allocator's counters are exit totals, so the idle cell's totals are subtracted whole; what
+/// stays beside the requests' own is the idle rate times the difference of the cells' lives, equal
+/// on both sides of an A/B.
 pub fn per_request(c: &CellRecord, idle: Option<&CellRecord>) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
     if c.sent == 0 {
@@ -484,13 +414,8 @@ pub fn per_request(c: &CellRecord, idle: Option<&CellRecord>) -> BTreeMap<String
     let kb = |key: &str| c.status_1.get(key).copied().unwrap_or(0) as f64 / 1024.0;
     out.insert("rss_mb_after_window".to_string(), kb("VmRSS"));
     out.insert("hwm_mb".to_string(), kb("VmHWM"));
-    // The anonymous and the file part of the resident set, where the kernel reports them
-    // (the whole set is these two and shared memory). The anonymous part is what the
-    // gateway allocated. The file part is the file pages the kernel has mapped, mostly
-    // the gateway's own binary (and its shared libraries): a fault maps the cached
-    // neighbours inside the 64 KB window around it, so the part follows how much of the
-    // measured file is cached and where the linker put the code that runs, and two
-    // copies of one binary read apart. The gate judges the anonymous part.
+    // The gate judges the anonymous part; the file part follows how much of the binary is cached
+    // and where the linker put the code, so two copies of one binary read apart.
     for (field, metric) in [
         ("RssAnon", "rss_anon_mb_after_window"),
         ("RssFile", "rss_file_mb_after_window"),
@@ -535,8 +460,6 @@ pub fn per_request(c: &CellRecord, idle: Option<&CellRecord>) -> BTreeMap<String
     out
 }
 
-/// results.json from the cells: per side one run per repeat (the `r<i>` labels), each
-/// run a map of `<path>/<metric>` to its per-request value.
 pub fn results_from_cells(
     cells: &[CellRecord],
     repeats: usize,
@@ -594,7 +517,6 @@ pub fn results_from_cells(
     }
 }
 
-/// The setup column's text.
 pub fn setup_text(settings: &Settings, mode: &str) -> String {
     let cores = if settings.bed.gw_cores.is_empty() {
         String::new()
@@ -615,9 +537,6 @@ pub fn setup_text(settings: &Settings, mode: &str) -> String {
     )
 }
 
-/// Writes cells.json, results.json, numbers.md and gate.md, prints the tables (and
-/// appends them to `$GITHUB_STEP_SUMMARY`), and returns the exit code: the gate's, or 2
-/// when a cell carries a warning (the tables stay on disk for a read, the run fails).
 pub fn write_outputs(
     out: &Path,
     cells: &[Value],
@@ -691,12 +610,12 @@ pub fn write_outputs(
             "gateway-perf: {} cell warning(s); the run did not measure what it should",
             warnings.len()
         );
+        // 2, never the gate's 1: the gateway-perf workflow reads 2 as a run that measured nothing.
         return Ok(2);
     }
     Ok(rc)
 }
 
-/// `cpu` and `alloc`: the interleaved base/head cells over the paths.
 pub fn run_cells(settings: &Settings, mode: &str, gates: Option<&Path>) -> Result<i32> {
     let mut cells = Vec::new();
     for side in SIDES {
@@ -726,7 +645,6 @@ pub fn run_cells(settings: &Settings, mode: &str, gates: Option<&Path>) -> Resul
     )
 }
 
-/// One row of a soak: the snapshot after a window.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SoakRow {
     pub after: String,
@@ -753,14 +671,12 @@ impl SoakRow {
     }
 }
 
-/// What a soak measured: the rows after every window, the client summaries, the script counts.
 pub struct SoakMeasured {
     pub rows: Vec<SoakRow>,
     pub summaries: Vec<Value>,
     pub script: ScriptCounts,
 }
 
-/// The record of a soak (`soak.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SoakRecord {
     pub side: String,
@@ -774,7 +690,6 @@ pub struct SoakRecord {
     pub sent: u64,
     pub ok: u64,
     pub failed: u64,
-    /// Requests still open when the client's drain ran out, summed over the windows.
     #[serde(default)]
     pub unfinished: u64,
     pub client_rc: i64,
@@ -782,10 +697,6 @@ pub struct SoakRecord {
     pub warnings: Vec<String>,
 }
 
-/// The soak's record from its rows and its client summaries: RSS after the first and
-/// the last window, the growth per 10,000 requests, the peak after the burst and the
-/// allocator's live bytes; the request counts and the warnings as a cell's, so a soak
-/// with failed requests, requests cut off at the drain or script misses fails the run.
 pub fn soak_record(
     side: &str,
     spec: &PathSpec,
@@ -875,7 +786,6 @@ fn soak_windows(
     let seconds = window_seconds(settings.requests, rate);
     let mut rows = Vec::new();
     let mut summaries = Vec::new();
-    // Every row is a memory read after idle seconds, as a cell's read after its window is.
     let row = |after: String| -> Result<SoakRow> {
         Ok(SoakRow {
             after,
@@ -944,12 +854,10 @@ fn soak_windows(
     Ok(SoakMeasured {
         rows,
         summaries,
-        script: script_counts(bed),
+        script: bed.script_counts(),
     })
 }
 
-/// One gateway, `windows` windows of requests, RSS/HWM and the allocator gauges after
-/// every window, then one window at `burst` x the rate for the peak.
 pub fn mem_soak(
     settings: &Settings,
     side: &str,
@@ -1004,7 +912,6 @@ pub fn mem_soak(
     Ok(record)
 }
 
-/// `mem`: the soaks per side, interleaved, and their results file.
 pub fn run_mem(
     settings: &Settings,
     windows: usize,
@@ -1065,8 +972,6 @@ pub fn run_mem(
     write_outputs(&settings.out, &values, &results, gates, &setup)
 }
 
-/// `bed smoke`: the bed up, one request per path with the first response shown, the
-/// script counts, the bed down. Returns 0 when every path answered from the script.
 pub fn smoke(settings: &Settings, paths: &[PathSpec]) -> Result<i32> {
     let mut bed = settings.side_bed("pr", &settings.out.join("bed"), true)?;
     let info = bed.up()?.clone();
@@ -1108,7 +1013,7 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
                 threads: 2,
             },
         )?;
-        let counts = script_counts(bed);
+        let counts = bed.script_counts();
         let first = fs::read_to_string(sdir.join("client.err"))
             .unwrap_or_default()
             .lines()
@@ -1145,12 +1050,10 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
     Ok(rc)
 }
 
-/// The record that `bed up` prints and `bed down` needs: the same bed object.
 pub fn bed_for(settings: &Settings, jemalloc_stats: bool) -> Result<Bed> {
     settings.side_bed("pr", &settings.out.join("bed"), jemalloc_stats)
 }
 
-/// The log line of a sleep-free timestamp (for the `live` mode's steps).
 pub fn elapsed_since(t: f64) -> f64 {
     now_seconds() - t
 }

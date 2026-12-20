@@ -122,7 +122,7 @@ So a folded send can count for longer than it would alone.
 The far bound is 49,152 folded sends, counted for each rank of a worker by itself: a worker of one rank has one count.
 A rank that holds them folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
-A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages reads the tally.
+A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages or a bound admission load limit reads the tally.
 Of the built-in stages, these read it:
 
 - `least-load`
@@ -141,7 +141,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `priority` | The header that states a request's priority, its values and its default. | A header name as for `headers`, with at most 64 values. | See [Tenants](#tenants) |
 | `block_size` | The fallback block size, in tokens. | Above zero. | Unset |
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
-| `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 256 |
+| `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 4096 |
 | `max_report_age_ms` | A limit on a load report's age, in milliseconds. | 1 to 3599999. | Unset |
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
@@ -219,7 +219,7 @@ Other readers follow their own rules:
 
 - A host-registered stage that reads `row.load` itself sees the report at any age.
 
-- Overload verdicts can still reflect older reports.
+- Load limits on `load.` metrics respect `max_report_age_ms`, while a standalone controller's worker thresholds can still reflect older reports.
 
 - Plugins interpret report age themselves.
 
@@ -507,10 +507,13 @@ It counts the Ready router pods under that selector that are not terminating, el
 Its `/readiness` then answers 503 until a first count is in force, where an admission that a binding names follows the count.
 Any other gateway states none, so it is one host alone under its own spec: one with neither a mesh nor a router selector, or one under a controller's address.
 
+The gateway cases [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half) measure a rate limit across two such gateways under `auto` and a numbered share.
+
 Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
 A gateway with no count yet reads not ready there, where an admission that a binding names follows the count.
 Its `/readiness` answers 503 until its controller's first count, 12 seconds behind a new leader's take while its session holds.
-No gateway case measures that part yet: [What works where](what-works-where.md) has the row.
+The gateway case [`controller/two-gateways-alone-share-auto`](../../gateway_e2e/cells/controller/two-gateways-alone-share-auto) measures the part, half a budget at each of two gateways, and not that wait: [What works where](what-works-where.md) has the row.
+No gateway case measures a load limit's part there yet.
 
 Under `enforce` the engine holds a request of a held band that finds no worker with capacity.
 A pool on its road has none, or a ticket of its model waits ahead.
@@ -607,7 +610,7 @@ admissions:                          # at most 16
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
           preemptible: never         # never | before_first_byte | always: how far a put-out reaches into the queue's own requests
       refusal:                       # how a full queue's refusal and a wait that ran out are answered
-        status: 503                  # 400 to 599
+        status: 429                  # 400 to 599
         headers: {}                  # at most 64, each added to the answer as written
 ```
 
@@ -707,8 +710,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - With only reports or signals, leave out `scheduler`.
 
-- A load limit that reads a `load.` name needs `view.max_report_age_ms`.
-  One that reads a signal needs that signal's `max_age_ms`.
+- A `load.` metric reads the latest record at any age unless you set `view.max_report_age_ms`.
+  A load limit that reads a signal needs that signal's `max_age_ms`.
 
 - A load limit whose `limit` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
 
@@ -1056,7 +1059,7 @@ An entry that states neither only lists its tenant.
 A request's priority band is a signed 32-bit number.
 The engine keeps a priority table under a spec that states a priority or reads one.
 A spec states one where an entry of `tenants` writes `priority` or `max_priority`, or where `view.priority` differs from its defaults.
-A spec reads one where a binding uses `match.priority` or names an admission that states a load limit.
+A spec reads one where a binding uses `match.priority`, an admission queues requests, or a load-limited spec runs a plugin or a host-added stage, or on a gateway with `--grand-central-address`.
 Under any other spec a request keeps the number its host states.
 
 With the table, the engine takes the first number stated in this order.
@@ -1287,7 +1290,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   Its call is decided by the depth that the pair's first call read, whatever the pair's own prefill stored since.
   A pair placed under a spec with no such match keeps the depth zero, as a ticket does.
 
-- The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 256 by default.
+- The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 4,096 by default.
   What a worker holds past that depth counts as uncached, so a longer warm prompt reads as nearly whole.
 
 - A spec that states the field at a depth of 256 blocks or fewer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
@@ -1791,12 +1794,13 @@ The second binding takes none of them.
 
 ### Overload
 
-A binding's `overload` block switches the default overload thresholds on or off.
-It also says what a decision does when the overload veto refuses every usable worker.
+A binding's `overload` block switches a standalone controller's default overload thresholds on or off.
+A gateway drops thresholds at local registration and judges overload by its spec's load limits.
+The block also says what a decision does when the overload veto refuses every usable worker.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | Whether the host's default thresholds veto a worker. The switch does not touch a worker's own thresholds. |
+| `enabled` | `true` | Controls a standalone controller's default thresholds. The gateway ignores it for load decisions and names every supplied switch in one startup warning. |
 | `shed_when_all_vetoed` | `false` | `true` sheds a request where the overload veto refuses every usable worker. `has-capacity` with `refuse_when_all_overloaded` says the same on the profile. |
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
@@ -1822,15 +1826,16 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 
 **Where a worker's thresholds come from.**
 
-- A worker's registration states its thresholds.
+- A gateway warns and drops a worker's own thresholds on local registration and update.
+  With protection on, it writes each configured threshold as a load limit for every role.
 
-- A threshold the registration leaves out takes its program's default.
-  That is 8 queued requests and 0.8 usage, in a gateway or a standalone controller that sets no others.
+- At a standalone controller, a worker's registration states its thresholds.
+
+- A threshold the registration leaves out takes the controller's default.
+  That is 8 queued requests and 0.8 usage where it sets no others.
 
 - A worker of the `external` runtime takes no default when it registers.
-  A standalone controller judges it by its registration's thresholds alone, and a gateway registers it with no threshold.
-
-- A gateway's update of a worker's properties builds the worker again with the gateway's default, an external worker too.
+  A standalone controller judges it by its registration's thresholds alone.
 
 **What the load monitor judges.**
 
@@ -1843,18 +1848,15 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 - A worker whose default moves reads not overloaded until a load report judges it again.
 
 **One switch for a process.**
-A host builds its workers with one default set of thresholds, so a spec's bindings say the switch once.
+A standalone controller builds its workers with one default set of thresholds, so a spec's bindings say the switch once.
 
 | Host | What it reads | What it refuses |
 |---|---|---|
-| A gateway that runs the spec in its own process | The switch and the shed word, from the spec it starts with. | At its start, a spec whose bindings differ on either word. |
+| A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
 | A gateway under a controller | The shed word, from each spec its controller pushes. The switch has no reader there. | No pushed spec. Where the bindings differ on the shed word, its routes steer. |
 | A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
-- With `enabled: false` a gateway builds its workers with no default threshold, whatever its two threshold options say.
-
-- A gateway whose two thresholds are both set to none has no default threshold.
-  Its start refuses a spec whose block is on, which would switch nothing on, and takes one whose bindings switch the block off.
+- A gateway refuses either threshold flag beside a supplied spec.
 
 - A controller refuses bindings that differ at its start, at an apply, a dry run and a rollback, and where a standby is told a spec by its leader.
 
@@ -2011,6 +2013,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 - A session table is full at 4,194,304 keys.
 
 - A full table records no new key: the rule places each request of such a key with no pin.
+  Each keyed decision turned away at lookup raises `smg_policy_session_table_full_total`, whether placed or shed.
   The keys the table holds keep their pins.
 
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.

@@ -1,9 +1,7 @@
-//! Kimi/Moonshot contract rules (Kimi-Vendor-Verifier).
-//!
-//! The sampling and thinking rules are K3's alone; other Kimi and Moonshot
-//! models keep OpenAI's ranges. The stream usage default is Kimi-wide, as the
-//! verifier expects. Only requests entering through `ValidatedJson` reach
-//! these rules; the Responses conversion builds its chat request without them.
+//! Kimi/Moonshot contract rules (Kimi-Vendor-Verifier); sampling and thinking rules are K3-only.
+//! Only requests entering through `ValidatedJson` reach them, not the Responses conversion.
+
+mod endless;
 
 use std::collections::HashSet;
 
@@ -16,21 +14,16 @@ use crate::{
 /// Tool names longer than this are rejected (KVV pins 257).
 const MAX_TOOL_NAME_LEN: usize = 256;
 
-/// Sampling defaults the K3 serving requirements fix to the official values;
-/// applied when the client omits the field so a self-hosted engine does not
-/// substitute its own. `max_tokens` is left to the engine: the manual's
-/// documented default is inconsistent (262144 vs 32768).
+/// Applied when the client omits a field so a self-hosted engine does not use its own; `max_tokens`
+/// is left to the engine as the manual's default is ambiguous.
 const DEFAULT_TEMPERATURE: f32 = TEMPERATURES[2];
 const DEFAULT_TOP_P: f32 = TOP_P;
 
-/// Sampling values the verifier requires accepted (KVV tests/params
-/// IMMUTABLE_PARAMS, thinking and non-thinking sets combined); anything else
-/// must be rejected. The official API pins temperature to 1.0 alone, but the
+/// Values the verifier requires accepted; the official API pins temperature to 1.0 alone, but the
 /// verifier asserts 0.0 and 0.6 accepted too.
 const TEMPERATURES: [f32; 3] = [0.0, 0.6, 1.0];
 const TOP_P: f32 = 0.95;
 
-/// `thinking.effort` levels the K3 renderer accepts.
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
@@ -55,15 +48,11 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     if is_k3(&req.model) {
         validate_sampling(req)?;
         validate_thinking(req)?;
+        endless::validate_strict_tools(req)?;
     }
     validate_message_tools(req)
 }
 
-/// K3 dynamic tools: the tools declared on system and developer messages, in
-/// message order. They stand next to the request-level `tools` everywhere a
-/// tool name is resolved after validation (the response spec, tool-call
-/// parsing, the `tool_choice` constraint). Malformed declarations are
-/// [`validate_message_tools`]'s business and are skipped here.
 pub(super) fn dynamic_tools(req: &ChatCompletionRequest) -> impl Iterator<Item = &Tool> {
     req.messages.iter().flat_map(|message| match message {
         ChatMessage::System { ext, .. } => ext
@@ -80,8 +69,6 @@ pub(super) fn dynamic_tools(req: &ChatCompletionRequest) -> impl Iterator<Item =
     })
 }
 
-/// K3 dynamic tools (KVV test_dynamic_tools): rejected on user/assistant; on system
-/// and developer they must be unique `function` tools with identifier names and empty content.
 fn validate_message_tools(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     // Request-level names only seed the duplicate set; their shape is not judged.
     let mut seen: HashSet<&str> = req
@@ -167,7 +154,6 @@ fn has_content(content: &MessageContent) -> bool {
     }
 }
 
-/// `[A-Za-z_][A-Za-z0-9_]*`, at most [`MAX_TOOL_NAME_LEN`] bytes.
 fn is_valid_tool_name(name: &str) -> bool {
     let mut chars = name.chars();
     name.len() <= MAX_TOOL_NAME_LEN
@@ -184,7 +170,6 @@ fn on_role(code: &'static str, role: &str, rule: &str) -> validator::ValidationE
     )
 }
 
-/// Whether a model id names Kimi K3, the only Kimi model with pinned sampling and thinking rules.
 fn is_k3_name(model: &str) -> bool {
     model.split('/').any(|segment| {
         super::starts_with_ignore_ascii_case(segment, "kimi-k3")
@@ -192,14 +177,11 @@ fn is_k3_name(model: &str) -> bool {
     })
 }
 
-/// Whether `model` is served as Kimi K3: by a name that carries its contract
-/// (an opaque alias of a K3 served model is K3), else by its own name.
+/// An opaque alias of a K3 served model is K3.
 fn is_k3(model: &str) -> bool {
     super::served_under(model, is_k3_name)
 }
 
-/// Immutable sampling parameters: the contract fixes them, so any other value
-/// is a 400 rather than a silently different sampling regime.
 fn validate_sampling(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if let Some(t) = req.temperature {
         if !TEMPERATURES.iter().any(|allowed| approx_eq(t, *allowed)) {
@@ -233,7 +215,6 @@ fn validate_sampling(req: &ChatCompletionRequest) -> Result<(), validator::Valid
     Ok(())
 }
 
-/// K3 takes `effort` in low/high/max and no `adaptive`; `keep` is left to the renderer.
 fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     let Some(thinking) = &req.thinking else {
         return Ok(());

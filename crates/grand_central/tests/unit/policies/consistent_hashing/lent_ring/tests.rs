@@ -1,8 +1,5 @@
 use super::{Head, LentRing};
 
-/// A ring for the crate's cases, of the addresses it holds in the order
-/// stated: a walk starts as many workers along that order as its position
-/// says, and goes round once.
 #[derive(Debug)]
 pub(crate) struct InOrder(pub(crate) Vec<String>);
 
@@ -11,9 +8,8 @@ impl LentRing for InOrder {
         crate::engine::fingerprint(key.as_bytes())
     }
 
-    // Another recipe than a key's text has: the fingerprint of the head's
-    // bytes turned half round, so a case that asks the one place for the
-    // other reads another number.
+    // The head position uses another recipe than a key's: the fingerprint of the head's bytes
+    // rotated by 32 bits, so a case that mixes the two reads a different number.
     fn head_position(&self, head: Head<'_>) -> Option<u64> {
         let bytes = match head {
             Head::Tokens(ids) => ids.iter().flat_map(|id| id.to_ne_bytes()).collect(),

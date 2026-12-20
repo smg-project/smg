@@ -1,10 +1,5 @@
-//! gRPC client for the TokenSpeed EPD encode service.
-//!
-//! The gateway calls `encode()` to hand a vision-tower-only worker the
-//! preprocessed multimodal tensors for one request; the worker runs the tower
-//! and ships the embedding to the paired prefill worker over Mooncake (keyed by
-//! `bootstrap_room`). The response only confirms the request was accepted — the
-//! embedding transfer happens out of band.
+//! The `encode()` response only confirms the request was accepted; the embedding transfer to the
+//! prefill worker happens out of band.
 
 use std::{
     collections::HashMap,
@@ -48,10 +43,8 @@ struct KeyedPool {
     channels: Vec<Arc<Shared>>,
 }
 
-/// How many independent HTTP/2 connections to keep per encode endpoint.
 const ENCODE_CONNS_PER_ENDPOINT: usize = 4;
 
-/// Round-robin cursor over an endpoint's connection pool.
 static ENCODE_CONN_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
 #[expect(
@@ -81,8 +74,8 @@ impl TokenSpeedEncoderClient {
         Self::connect_cached_with(endpoint, &EngineDial::default()).await
     }
 
-    /// [`Self::connect_cached`] over a pool whose every call sends the
-    /// worker's API key of `dial`.
+    /// [`Self::connect_cached`] with `dial`'s API key sent on every call; a different key replaces
+    /// the endpoint's cached pool.
     #[expect(
         clippy::unused_async,
         reason = "a published signature: the body no longer waits"
@@ -118,10 +111,7 @@ impl TokenSpeedEncoderClient {
         Ok(client)
     }
 
-    /// Drops `endpoint`'s cached pool, for a worker that left: its
-    /// connections close once the calls in flight on them end. Nothing else
-    /// removes an entry, so a pool outlived its worker until the process
-    /// ended.
+    /// Nothing else removes an entry; its connections close once the calls in flight on them end.
     pub fn forget_cached(endpoint: &str) {
         channel_cache()
             .lock()
@@ -139,9 +129,8 @@ impl TokenSpeedEncoderClient {
         }
     }
 
-    /// Trigger the vision tower on a request's multimodal inputs. Returns once
-    /// the worker has accepted (enqueued) the request; the embedding then ships
-    /// to the prefill peer asynchronously over Mooncake.
+    /// Returns once the worker has accepted (enqueued) the request; the embedding then ships to the
+    /// prefill peer asynchronously over Mooncake.
     pub async fn encode(
         &self,
         req: tokenspeed_encoder_proto::EncodeRequest,

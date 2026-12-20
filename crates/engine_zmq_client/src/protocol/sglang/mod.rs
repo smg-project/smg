@@ -1,33 +1,5 @@
-//! SGLang wire protocol.
-//!
-//! SGLang's scheduler speaks to its Python tokenizer manager in `msgspec`
-//! structs declared `array_like=True`: each rides the wire as a positional
-//! msgpack array whose element 0 is the class-name tag string, followed by
-//! the fields in declaration order (`python/sglang/srt/managers/io_struct.py`).
-//! Field order is the wire contract. The request here is the scheduler's own
-//! [`request::TokenizedGenerateReqInput`]; the encoder emits the shortest valid prefix
-//! (the required fields), since `msgspec` fills missing trailing fields from
-//! their defaults, and the engine normalizes the nested
-//! [`sampling::SamplingParams`] itself (sent as its API prefix for the same
-//! reason). The plugin declares each struct's field order in its ready
-//! response, and [`SglangProtocol::check_layouts`] compares the prefixes the
-//! encoders fill against it once, at connect time: a release that moved a
-//! field inside a prefix is named there, not refused request by request.
-//!
-//! The scheduler joins SMG's transport through the SGLang plugin that ships
-//! in `smg_grpc_servicer.sglang` (no SGLang change): it dials the handshake,
-//! decodes `[type_byte, payload]` requests (`ADD = 0x00`, `ABORT = 0x01`, the
-//! abort payload a plain msgpack `list[str]` of request ids; an ADD may carry
-//! one more frame, the request's metadata map, see [`request::RequestMeta`])
-//! and answers with that plugin's [`output::BatchTokenIDSlimOutput`]: the
-//! token columns a frontend that detokenizes itself needs, plus a
-//! scheduler-load tail.
-//!
-//! The positional-array helpers (`next_field`, `expect_tag`, `drain_trailing`)
-//! are shared with the TokenSpeed dialect, whose structs follow the same
-//! `msgspec` convention; the slim-output decoder
-//! (`output::decode_slim_batch`) with the TensorRT-LLM dialect, whose
-//! engine-side shim answers with the same records.
+//! SGLang wire protocol: scheduler `msgspec` structs declared `array_like=True` ride as positional
+//! msgpack arrays (element 0 the class tag), so field order is the wire contract.
 
 pub mod multimodal;
 pub mod output;
@@ -63,33 +35,22 @@ use crate::{
     },
 };
 
-/// The SGLang engine protocol: drives [`SglangRequest`]s (generation and
-/// embedding) and control calls over the shared ZMQ transport and decodes the
-/// plugin's tagged slim outputs back.
+/// The SGLang engine protocol: drives [`SglangRequest`]s (generation and embedding) and control
+/// calls over the shared ZMQ transport and decodes the plugin's tagged slim outputs back.
 pub struct SglangProtocol;
 
-/// What this wire reads off a scheduler's handshake and needs for its
-/// requests: whether the plugin in the scheduler resolves a tensor sent as an
-/// auxiliary frame of the request's message
-/// ([`EngineCoreReadyResponse::tensor_aux_frames`]), and the field order of
-/// the release's generate request. The slim outputs carry no optional columns.
+/// What this wire reads off a scheduler's handshake for its requests: whether the plugin resolves
+/// tensors sent as auxiliary frames, and the generate request's field order in its release.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SglangLayout {
-    /// A tensor of [`crate::codec::tensor::TENSOR_AUX_MIN_BYTES`] or more
-    /// leaves the payload as an auxiliary frame; false (a plugin that declares
-    /// nothing) keeps every tensor inline, as SGLang's own encoder writes it.
+    /// A tensor of [`crate::codec::tensor::TENSOR_AUX_MIN_BYTES`] or more leaves the payload as an
+    /// auxiliary frame; false (a plugin that declares nothing) keeps every tensor inline.
     pub tensor_aux_frames: bool,
-    /// The release's generate request, from the order the plugin declares,
-    /// else from the version it reports.
     pub generate: GenerateLayout,
 }
 
-/// Whether the scheduler takes the encode dispatch's failure notice: its
-/// plugin declares [`ENCODER_DISPATCH_ERROR_REQ_TAG`] (SGLang 0.5.20 and
-/// later). One that does not, whether it declares other structs (0.5.19) or
-/// none (a plugin older than the declared layouts, which decodes generate and
-/// embedding requests only), has no way to learn that its encoders failed a
-/// request it waits on.
+/// True when the plugin declares [`ENCODER_DISPATCH_ERROR_REQ_TAG`] (SGLang 0.5.20+); otherwise the
+/// scheduler cannot learn its encoders failed a request it waits on.
 pub fn takes_dispatch_notices(ready: &EngineCoreReadyResponse) -> bool {
     ready
         .positional_layouts
@@ -115,12 +76,9 @@ impl EngineProtocol for SglangProtocol {
 
     fn reported_every_step(request: &Self::Request) -> bool {
         match request {
-            // The scheduler's `stream_output_generation` sends a request
-            // that does not stream every `DEFAULT_FORCE_STREAM_INTERVAL`
-            // (50) decoded tokens and at its end, and a streaming one every
-            // `stream_interval` tokens: the request's own, else the server's
-            // `--stream-interval` (1 unless raised). Only a streaming request
-            // at an interval of one is reported every step.
+            // The scheduler reports a non-streaming request every 50 tokens and a streaming one
+            // every `stream_interval` (else the server's, default 1); only interval one reports
+            // every step.
             SglangRequest::Generate(request) => {
                 request.stream
                     && request
@@ -128,22 +86,19 @@ impl EngineProtocol for SglangProtocol {
                         .stream_interval
                         .is_none_or(|interval| interval <= 1)
             }
-            // One forward, one output: nothing to report in between.
             SglangRequest::Embed(_) => true,
         }
     }
 
+    // Keep the default immutable wire id. SGLang aborts by prefix and
+    // managed cancellation and external encoders also address the original id.
     fn request_id(request: &Self::Request) -> &str {
         request.rid()
     }
 
     fn data_parallel_rank(request: &Self::Request) -> Option<u32> {
-        // Rank routing is by ZMQ identity: each scheduler rank dials in with
-        // its rank as its engine index, so a request routed to a rank goes
-        // out on that engine's socket, the dispatch the engine's own
-        // data-parallel controller does for its frontend; the request's
-        // `routed_dp_rank` slot carries the same value. Unrouted, the
-        // connector picks a rank by load.
+        // Rank routing is by ZMQ identity, as the `routed_dp_rank` field of
+        // `TokenizedGenerateReqInput` describes. Unrouted, the connector picks a rank by load.
         match request {
             SglangRequest::Generate(request) => request.routed_dp_rank,
             SglangRequest::Embed(_) => None,
@@ -154,11 +109,15 @@ impl EngineProtocol for SglangProtocol {
         Ok(())
     }
 
+    fn load_stats_cache_window() -> std::time::Duration {
+        // Covers SGLang's 50 ms `LOAD_TAIL_REFRESH_S` cached load tail so a
+        // cached snapshot cannot prematurely reconcile a fresh local abort.
+        std::time::Duration::from_millis(60)
+    }
+
     fn check_layouts(ready: &EngineCoreReadyResponse) -> Result<()> {
-        // The plugin declares the scheduler's `__struct_fields__` of the three
-        // structs this wire encodes (a tagged struct's tag, element 0, is not
-        // a field); the prefixes are the slots the encoders fill. The
-        // generate request's depends on the release.
+        // A tagged struct's tag (element 0) is not one of its declared fields; the prefixes are the
+        // slots the encoders fill.
         let generate = GenerateLayout::of(ready)?;
         check_prefix(
             TOKENIZED_GENERATE_REQ_INPUT_TAG,
@@ -175,9 +134,6 @@ impl EngineProtocol for SglangProtocol {
             &SAMPLING_WIRE_FIELDS,
             &ready.positional_layouts,
         )?;
-        // The multimodal payload's structs: the processor output's prefix through
-        // `im_token_id`, the data item whole; a plugin that declares them has
-        // them compared too.
         check_prefix(
             MULTIMODAL_PROCESSOR_OUTPUT_NAME,
             &VIDEO_PROCESSOR_OUTPUT_WIRE_FIELDS,
@@ -188,8 +144,6 @@ impl EngineProtocol for SglangProtocol {
             &DATA_ITEM_WIRE_FIELDS,
             &ready.positional_layouts,
         )?;
-        // The encode dispatch's failure notice, every slot of which is
-        // written ([`crate::Client::notify`] carries it under the ADD frame).
         check_prefix(
             ENCODER_DISPATCH_ERROR_REQ_TAG,
             &ENCODER_DISPATCH_ERROR_WIRE_FIELDS,
@@ -206,12 +160,8 @@ impl EngineProtocol for SglangProtocol {
     }
 
     fn encode_add(request: &Self::Request, layout: &SglangLayout) -> Result<(Vec<u8>, Vec<Bytes>)> {
-        // A scheduler whose plugin resolves auxiliary frames is sent the
-        // request's large tensors (`mm_inputs`) as frames behind the payload,
-        // through the typed-tensor wires' routine: the tensor's slot carries
-        // its frame's one-based index, the frame shares the tensor's storage.
-        // Any other scheduler is sent every tensor inline, as SGLang's own
-        // encoder writes them.
+        // With aux frames, a tensor's slot carries its frame's one-based index and the frame shares
+        // the tensor's storage; otherwise tensors go inline as SGLang's encoder writes them.
         let capacity = add_request_capacity(request.input_ids().len());
         let encode = |request: &SglangRequest| {
             encode_msgpack_with_capacity(
@@ -227,12 +177,8 @@ impl EngineProtocol for SglangProtocol {
         } else {
             (encode(request)?, Vec::new())
         };
-        // The request's metadata (the caller's trace context) rides as the
-        // LAST frame, behind the tensor frames: the positional array is the
-        // scheduler's own struct, and the plugin reads the metadata at the
-        // end of the message whenever more than the payload follows the type
-        // byte, so it is written, empty, when tensor frames follow and there
-        // is nothing to carry.
+        // The metadata frame rides LAST; the plugin reads it whenever more than the payload follows
+        // the type byte, so with tensor frames it is written even when it has nothing to carry.
         let meta = match request {
             SglangRequest::Generate(request) => RequestMeta::for_request(request),
             SglangRequest::Embed(_) => None,
@@ -252,7 +198,6 @@ impl EngineProtocol for SglangProtocol {
     }
 
     fn encode_start_wave(_wave: u64) -> Result<Option<(Bytes, Vec<u8>)>> {
-        // No wave protocol: SGLang's ranks run independently.
         Ok(None)
     }
 
@@ -261,9 +206,6 @@ impl EngineProtocol for SglangProtocol {
         method: &str,
         args: &[OpaqueValue],
     ) -> Result<Option<(Bytes, Vec<u8>)>> {
-        // `[engine, CONTROL, (call_id, method, args)]`: the plugin builds the
-        // scheduler's own control request (`FlushCacheReqInput`,
-        // `ProfileReq`) from it and answers under the call id.
         Ok(Some((
             SglangRequestType::Control.to_frame(),
             encode_msgpack(&(call_id, method, args))?,
@@ -315,11 +257,6 @@ mod tests {
         }
     }
 
-    /// Which requests the engine reports every step, for the silence count:
-    /// a streaming generation at an interval of one (the request's own, or
-    /// the server's default when unset) and an embedding; a generation that
-    /// does not stream, or streams every so many tokens, is reported at
-    /// intervals. Every prompt counts as pending prefill.
     #[test]
     fn a_streaming_generation_at_interval_one_or_an_embedding_is_reported_every_step() {
         use crate::protocol::sglang::{
@@ -460,8 +397,6 @@ mod tests {
         assert!(batch.load.is_some());
     }
 
-    /// The handshake check against the field order each recorded release
-    /// declares, and against releases that moved a field inside a prefix.
     #[test]
     fn check_layouts_accepts_the_recorded_releases_and_names_a_moved_field() {
         use std::collections::BTreeMap;
@@ -514,7 +449,6 @@ mod tests {
             ),
             "{error}"
         );
-        // A release that inserted a request field before `lora_id`.
         let mut generate = request::GENERATE_FIELDS_0_5_22.to_vec();
         generate.insert(21, "session_rank");
         let error = SglangProtocol::check_layouts(&ready(
@@ -533,10 +467,6 @@ mod tests {
         );
     }
 
-    /// The multimodal structs at the handshake: the processor output is
-    /// compared as the prefix this side sends (a field a release adds after
-    /// `video_token_id` passes), the data item whole; a field moved or inserted
-    /// inside what is sent is refused by name.
     #[test]
     fn check_layouts_reads_the_multimodal_structs_as_sent() {
         use std::collections::BTreeMap;
@@ -553,14 +483,12 @@ mod tests {
         let output = multimodal::PROCESSOR_OUTPUT_FIELDS_0_5_22;
         let item = multimodal::DATA_ITEM_FIELDS_0_5_22;
         assert!(SglangProtocol::check_layouts(&ready(&output, &item)).is_ok());
-        // A release that adds a token id after `video_token_id`: past the prefix.
         let mut appended = output.to_vec();
         appended.insert(9, "video_start_id");
         assert!(SglangProtocol::check_layouts(&ready(&appended, &item)).is_ok());
         let mut moved_video = output.to_vec();
         moved_video.swap(8, 9);
         assert!(SglangProtocol::check_layouts(&ready(&moved_video, &item)).is_err());
-        // A release that put a field before `input_ids`: inside the prefix.
         let mut inserted = output.to_vec();
         inserted.insert(1, "input_embeds");
         let error = SglangProtocol::check_layouts(&ready(&inserted, &item))
@@ -573,7 +501,6 @@ mod tests {
             ),
             "{error}"
         );
-        // A release that moved the item's feature.
         let mut moved = item.to_vec();
         moved.swap(5, 6);
         let error = SglangProtocol::check_layouts(&ready(&output, &moved))
@@ -597,7 +524,6 @@ mod tests {
         assert_eq!(decoded, vec!["req-1".to_string()]);
     }
 
-    /// Construct a native multimodal request to verify positional MessagePack compatibility.
     fn media_request(feature_bytes: usize) -> TokenizedGenerateReqInput {
         use crate::protocol::sglang::multimodal::{
             SglangWireMmInputs, SglangWireMmItem, SglangWireModality, SglangWireTensor,
@@ -631,12 +557,6 @@ mod tests {
         }
     }
 
-    /// On a scheduler whose plugin resolves auxiliary frames, a tensor of the
-    /// frame bar or more leaves the payload as a frame behind it, sharing the
-    /// request's bytes, addressed one-based from its slot; the small tensors
-    /// stay inline; the metadata frame comes LAST, empty when the request
-    /// carries no trace context, the context otherwise; the request itself
-    /// is untouched.
     #[test]
     fn large_tensors_ride_as_frames_behind_the_payload_with_the_metadata_last() {
         use crate::{
@@ -690,7 +610,6 @@ mod tests {
             "the request is untouched"
         );
 
-        // With a trace context the metadata frame carries it, still last.
         let traced = TokenizedGenerateReqInput {
             trace_headers: Some(std::collections::BTreeMap::from([(
                 "traceparent".to_string(),
@@ -705,8 +624,6 @@ mod tests {
         let meta: RequestMeta = decode_msgpack(&aux[1]).unwrap();
         assert_eq!(meta.trace_headers.unwrap()["traceparent"], "00-aa-bb-01");
 
-        // Under the bar every tensor stays inline and nothing follows the
-        // payload: the one-frame message of a text request.
         let small = media_request(TENSOR_AUX_MIN_BYTES - 1);
         let (payload, aux) =
             SglangProtocol::encode_add(&SglangRequest::Generate(small.clone()), &resolving)
@@ -715,9 +632,6 @@ mod tests {
         assert_eq!(payload, encode_msgpack(&small).unwrap());
     }
 
-    /// A scheduler that declares nothing (an older plugin) is sent every
-    /// tensor inline, as SGLang's own encoder writes it, whatever its size;
-    /// the metadata frame rides as before, only with a trace context.
     #[test]
     fn a_scheduler_that_declares_no_frames_is_sent_every_tensor_inline() {
         use crate::codec::tensor::TENSOR_AUX_MIN_BYTES;
@@ -747,14 +661,12 @@ mod tests {
         );
     }
 
-    /// Golden bytes from SGLang's msgspec encoder (`msgspec.msgpack.Encoder(
-    /// enc_hook=sglang.srt.utils.msgpack_utils.enc_hook)`), one per release,
-    /// for [`partitioned_request`].
+    /// Golden bytes from SGLang's `msgspec.msgpack.Encoder(enc_hook=msgpack_utils.enc_hook)`, one
+    /// per release, for [`partitioned_request`].
     const GOLDEN_0_5_19: &str = "dc002db9546f6b656e697a656447656e6572617465526571496e707574a27231c0c0c71e0100000002a171010000000000000002000000000000000300000000000000c0c0c0dc001f0891a3454e44c0c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c091a3454e44c00000c2c2ff00c0c3c2c2c3c200c2c0c0a56c6f726137c0c0a168094dc0c001c0c0c3c0a2656bc2c2c2c0c0c0c0c0a473616c74";
     const GOLDEN_0_5_20: &str = "dc002db9546f6b656e697a656447656e6572617465526571496e707574a27231c0c0c71e0100000002a171010000000000000002000000000000000300000000000000c0c0c0dc00200891a3454e44c0c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c091a3454e44c00000c2c2c2ff00c0c3c2c2c3c200c2c0c0a56c6f726137c0c0a168094dc0c001c0c0c3c0a2656bc2c2c2c0c0c0c0c0a473616c74";
     const GOLDEN_0_5_21: &str = "dc0031b9546f6b656e697a656447656e6572617465526571496e707574a27231c0c0c71e0100000002a171010000000000000002000000000000000300000000000000c0c0c0dc00200891a3454e44c0c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c091a3454e44c00000c2c2c2ff00c0c3c2c2c3c200c2c0c0a56c6f726137c0c0a168094dc0c001c0c0c3c0a2656bc2c2c2c0c0c0c0c0c0a473616c74c0c2a873656c6563746564";
 
-    /// The extended request with a cache partition the golden bytes encode.
     fn partitioned_request() -> TokenizedGenerateReqInput {
         TokenizedGenerateReqInput {
             rid: "r1".into(),
@@ -782,8 +694,6 @@ mod tests {
         }
     }
 
-    /// The ready response of a release's plugin: its version and its
-    /// generate request's field order (none declared when empty).
     fn release_ready(version: &str, generate: &[&str]) -> EngineCoreReadyResponse {
         EngineCoreReadyResponse {
             vllm_version: format!("sglang-{version}"),
@@ -799,11 +709,6 @@ mod tests {
         }
     }
 
-    /// Declares what a plugin of SGLang 0.5.19 or later declares besides the
-    /// generate request, so the handshake compares every struct this wire
-    /// sends: the release's own embedding order, and the part of 0.5.21's
-    /// other orders that 0.5.19 and 0.5.20 share (26 sampling slots, 9
-    /// processor output slots, the whole data item).
     fn declare_the_other_structs(ready: &mut EngineCoreReadyResponse, embedding: &[&str]) {
         use crate::protocol::sglang::{
             multimodal::recorded as multimodal, sampling::recorded as sampling,
@@ -829,10 +734,6 @@ mod tests {
         ]);
     }
 
-    /// SMG's array equals the release's own through `cache_salt`, element by
-    /// element: the token ids (element 4) are the release's array extension
-    /// there, and the sampling params (element 8) are compared through the
-    /// prefix SMG sends.
     fn assert_same_request(ours: &[u8], golden: &str) {
         let ours: Vec<rmpv::Value> = decode_msgpack(ours).unwrap();
         let golden: Vec<rmpv::Value> = decode_msgpack(&crate::codec::hex(golden)).unwrap();
@@ -854,7 +755,6 @@ mod tests {
         }
     }
 
-    /// SGLang 0.5.20 is sent a cache partition as its own encoder writes it.
     #[test]
     fn a_cache_partition_for_0_5_20_is_the_releases_own_array() {
         let ready = EngineCoreReadyResponse {
@@ -869,8 +769,6 @@ mod tests {
         assert_same_request(&payload, GOLDEN_0_5_20);
     }
 
-    /// Each release from 0.5.19 to 0.5.23 passes the handshake check, and a
-    /// cache partition reaches the slot that release reads `cache_salt` from.
     #[test]
     fn each_supported_release_is_sent_the_cache_partition_at_its_own_slots() {
         use crate::protocol::sglang::request::recorded;
@@ -921,8 +819,6 @@ mod tests {
         }
     }
 
-    /// A release suffix is ignored, and the other forms are the same bytes
-    /// on every release.
     #[test]
     fn a_release_suffix_is_ignored_and_the_shorter_forms_do_not_move() {
         for version in ["0.5.20.post1", "0.5.20rc1"] {
@@ -945,9 +841,6 @@ mod tests {
         assert_eq!(encode("0.5.19"), encode("0.5.21"));
     }
 
-    /// A plugin that declares no generate order is placed by its version: a
-    /// release before 0.5.19, or a version that is not one, is refused at
-    /// connect with the supported releases named.
     #[test]
     fn a_release_before_0_5_19_is_refused_at_connect() {
         for reported in [
@@ -968,8 +861,6 @@ mod tests {
         }
     }
 
-    /// A declared order that a release newer than it fits wins over the
-    /// version: 0.5.24 reporting 0.5.19's order is sent 0.5.19's layout.
     #[test]
     fn a_declared_order_wins_over_a_recognized_release() {
         use crate::protocol::sglang::request::recorded;
@@ -981,9 +872,6 @@ mod tests {
         );
     }
 
-    /// A release after 0.5.23 is sent the current layout and checked by the
-    /// order its plugin declares: it connects while that order keeps SMG's
-    /// slots, and is refused by name once a field moved.
     #[test]
     fn a_later_release_is_checked_by_its_declared_order() {
         use crate::protocol::sglang::request::recorded;
@@ -1006,11 +894,6 @@ mod tests {
         }
     }
 
-    /// A version that cannot be placed (`sglang-unknown`, the plugin's word
-    /// when the release has no version module; `0.0.0.dev0`, a source build's)
-    /// connects by the order the plugin declares, so a 0.5.20 scheduler reads
-    /// its salt. With no order declared it is refused; an order that fits
-    /// neither layout is refused by name.
     #[test]
     fn an_unplaced_version_is_placed_by_the_declared_order() {
         use crate::protocol::sglang::request::recorded;
@@ -1046,9 +929,6 @@ mod tests {
         }
     }
 
-    /// A plugin that declares its structs without the encode dispatch's
-    /// failure notice (SGLang 0.5.19), or declares nothing, does not take it;
-    /// one that declares it does.
     #[test]
     fn the_dispatch_notice_is_taken_where_the_plugin_declares_it() {
         use crate::protocol::sglang::request::recorded;

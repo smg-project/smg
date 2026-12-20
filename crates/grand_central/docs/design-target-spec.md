@@ -1,6 +1,7 @@
 # Grand Central: the target design of the policy spec
 
-**This page states the target design of the policy spec, which is not built yet; [What changes against main](#what-changes-against-main) lists each difference.**
+**Main reads this target spec but for the keys and names below; [What changes against main](#what-changes-against-main) lists the changes, and main has made some already.**
+**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, `rate_limits[].tenants`, `queues[].limit_percent`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
 
 Section 17 of [the design](design.md), on a page of its own.
 [The full spec in one file](full-spec.md) shows every key of the target spec at once.
@@ -463,7 +464,8 @@ A worker that registers a threshold of 4 is overloaded at 4, flag or no flag.
 A profile whose `has-capacity` writes a limit of 3 on `load.queued` makes that 3, and none of the other three numbers is read.
 
 For each worker the two limits built in read its registration first, then the gateway's two flags, then 8 queued requests and a KV usage of 800 thousandths.
-The two flags are `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, and a gateway refuses neither beside a spec.
+The two flags are `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, and a gateway refuses either beside a spec **[built]**.
+Without a spec the gateway writes them as load limits of each role, and builds its workers with no threshold **[built]**.
 A limit on a load that a spec writes takes their place for its requests.
 
 | The filter in the profile | The binding's admission, for the profile's role | The limits that the filter reads |
@@ -1045,7 +1047,8 @@ The spec that a gateway builds from its flags writes the decode cap so, and a sp
 The decode limit gives up one thing against today's gate.
 A request of several sub-requests counts once, where today it takes one place for each.
 
-A gateway that runs a spec refuses five flags, as it already refuses the routing flags:
+A gateway that runs a spec refuses five flags, as it already refuses the routing flags.
+Beside `--policy-spec` a gateway refuses the first three **[built]**:
 
 | Flag | What it does today | What a spec writes |
 |---|---|---|
@@ -1113,8 +1116,8 @@ The interfaces that a gateway or a plugin builds on stay.
 | A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |
 | Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with a mesh or `--router-selector`: under `auto` any other takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
 | Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
-| A request that is sent anyway, where every worker is overloaded | The engine picks the worker with the fewest requests in flight, by a rule of its own. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
-| A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. A request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
+| A request that is sent anyway, where every worker is overloaded | Past the overload veto the profile's scorers and picker choose; fewest requests in flight remains past the liveness veto, for a sessions rule, or under an assignment picker. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
+| A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. Beside `--policy-spec` the gateway refuses the prefill line's three. The decode line stands, so a request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
 | A decode worker's free places | Each decode worker states its own number, and a request takes one place for each sub-request. | A load limit on `candidate.in_flight`, against the worker's own number by `load.max_running`. A request counts once. |
 | The metric that load limits must name | A `sent.` name, once for the admission. | A `sent.` name or `candidate.in_flight`, once for each role that writes limits. |
 | A binding | It has settings: `overload`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |

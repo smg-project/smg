@@ -1,7 +1,3 @@
-//! The journal against the store: every journaled entry tells its event
-//! once, in the store's order, and a cut with the tail after it is the next
-//! cut, under writers on other threads.
-
 use std::{
     collections::BTreeMap,
     sync::{
@@ -24,7 +20,6 @@ use crate::{
     },
 };
 
-/// A store with its log, `events` retained.
 fn journaled(events: usize) -> (MemoryStore, Arc<Log>) {
     let log = Arc::new(Log::new(events));
     let journal: Arc<dyn Journal> = Arc::clone(&log) as _;
@@ -42,9 +37,6 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
     }
 }
 
-/// A batch read after `from` ascends from it. A walk that reads from the
-/// place of its last entry checks each batch: a read that handed the place
-/// back would never come back empty, and the walk would append without end.
 pub(super) fn ascends(from: Position, batch: &[Entry]) {
     let mut last = from.seq;
     for entry in batch {
@@ -57,8 +49,6 @@ pub(super) fn ascends(from: Position, batch: &[Entry]) {
     }
 }
 
-/// Every entry of the log, each batch read from the place of the last
-/// entry before it.
 fn all(log: &Log) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut out = Vec::new();
@@ -80,8 +70,6 @@ fn revision(store: &MemoryStore, id: WorkerId) -> u64 {
     store.row(id).expect("the row").revision
 }
 
-/// A membership event's change, the row it left in the table and its
-/// epoch.
 fn member(entry: &Entry) -> (MembershipChange, &WorkerRow, u64) {
     match &entry.event {
         Event::Member {
@@ -94,8 +82,6 @@ fn member(entry: &Entry) -> (MembershipChange, &WorkerRow, u64) {
     }
 }
 
-/// A status event: the change it tells, the models its row serves and its
-/// epoch. It holds no row.
 fn status(entry: &Entry) -> (MembershipChange, &[String], u64) {
     match &entry.event {
         Event::Status {
@@ -119,11 +105,13 @@ fn status(entry: &Entry) -> (MembershipChange, &[String], u64) {
     }
 }
 
-/// The row a membership event's write took out of the table.
 fn left(entry: &Entry) -> Option<&WorkerRow> {
     match &entry.event {
         Event::Member { left, .. } => left.as_deref(),
-        Event::Status { .. } | Event::Term | Event::Generation { .. } => None,
+        Event::Status { .. }
+        | Event::Term
+        | Event::Generation { .. }
+        | Event::RateLimits { .. } => None,
     }
 }
 
@@ -146,7 +134,6 @@ fn every_journaled_entry_tells_one_event_in_the_stores_order() {
     store.set_term(5);
     let replaced = store.row(a).expect("the row");
     let b = store.upsert(facts(KEY, 2)).id();
-    // A status write: one the row holds already tells nothing.
     for status in [
         WorkerStatus::Ready,
         WorkerStatus::NotReady,
@@ -176,7 +163,6 @@ fn every_journaled_entry_tells_one_event_in_the_stores_order() {
         ]
     );
     assert_eq!(log.head(), at(10, 5));
-    // Each term starts with its own position: the store took it.
     assert_eq!(entries[0].event, Event::Term);
     assert_eq!(entries[5].event, Event::Term);
 
@@ -187,7 +173,6 @@ fn every_journaled_entry_tells_one_event_in_the_stores_order() {
         (a, WorkerStatus::Pending, 1, 1)
     );
 
-    // A status tells no row: the change, and the models its row serves.
     let (change, models, epoch) = status(&entries[2]);
     assert_eq!(
         change,
@@ -272,12 +257,10 @@ fn a_write_the_store_refused_and_an_entry_off_the_journal_tell_nothing() {
     assert_eq!(store.set_status(a, WorkerStatus::Ready, stale), None);
     assert_eq!(store.remove(a, stale), None);
     assert_eq!(store.patch(a, WorkerPatch::default(), stale), None);
-    // The status already stands.
     assert_eq!(
         store.set_status(a, WorkerStatus::Pending, revision(&store, a)),
         None
     );
-    // A gateway's own fact: its veto.
     store.gateway_veto(GatewayId(1), a, Some(now + Duration::from_secs(5)));
     assert_eq!(
         log.head(),
@@ -286,14 +269,10 @@ fn a_write_the_store_refused_and_an_entry_off_the_journal_tell_nothing() {
     );
 }
 
-/// The listener of the watched kinds is told once the store has let its
-/// locks go, by every path a journaled write takes: what the listener
-/// wakes stands in no writer's way, and in no reservation's. A write the
-/// store refused and a term that did not rise tell it nothing.
+/// The listener is told only after the store has released its locks, on every journaled write path.
 #[test]
 fn a_watched_write_is_told_once_the_store_let_its_locks_go() {
     const KEY: &str = "http://a:8000";
-    // Whether the store's locks were free, at each telling.
     let told = Arc::new(Mutex::new(Vec::new()));
     let written: Arc<OnceLock<Weak<MemoryStore>>> = Arc::default();
     let log = {
@@ -306,8 +285,6 @@ fn a_watched_write_is_told_once_the_store_let_its_locks_go() {
     };
     let store = Arc::new(MemoryStore::journaled(Arc::new(log)));
     assert!(written.set(Arc::downgrade(&store)).is_ok());
-    // The paths told while a lock was held: every one is named, not the
-    // first alone.
     let (mut seen, mut held) = (0, Vec::new());
     let mut tells = |path: &'static str, want: usize| {
         let told = told.lock();
@@ -336,7 +313,6 @@ fn a_watched_write_is_told_once_the_store_let_its_locks_go() {
     tells("a status", 1);
     let b = store.upsert(facts(KEY, 2)).id();
     tells("a replacement", 1);
-    // A status the row holds already tells nothing.
     store.set_status(b, WorkerStatus::Ready, revision(&store, b));
     tells("a status that stands", 0);
     store.set_status(b, WorkerStatus::NotReady, revision(&store, b));
@@ -365,7 +341,6 @@ fn the_stores_term_reaches_its_journal_and_never_falls() {
     assert_eq!(log.head(), Position { seq: 2, term: 3 });
 }
 
-/// A journal that keeps the terms it is told.
 #[derive(Default)]
 struct Told {
     terms: Mutex<Vec<u64>>,
@@ -415,7 +390,6 @@ impl Journal for Told {
     }
 
     fn led(&self) -> Option<u64> {
-        // It keeps no log, so it tracks no take.
         None
     }
 
@@ -446,7 +420,6 @@ fn a_store_with_no_journal_cuts_at_the_start_and_a_journaled_one_at_its_head() {
     store.set_term(4);
     store.upsert(facts("http://b:8000", 1));
     store.upsert(facts("http://a:8000", 1));
-    // The cut stands at the last journaled write.
     let cut = store.checkpoint();
     assert_eq!(cut.at, log.head());
     assert_eq!(cut.at, Position { seq: 3, term: 4 });
@@ -455,8 +428,6 @@ fn a_store_with_no_journal_cuts_at_the_start_and_a_journaled_one_at_its_head() {
     assert_eq!(keys, ["http://a:8000", "http://b:8000"], "rows by key");
 }
 
-/// What a standby holds after a cut and the events it applied since: the
-/// rows.
 #[derive(Debug, PartialEq)]
 struct Twin {
     rows: BTreeMap<WorkerId, WorkerRow>,
@@ -487,8 +458,6 @@ impl Twin {
                     self.rows.insert(other.id(), row.clone());
                 }
             },
-            // A status tells no row: the row the twin holds takes the
-            // status, and serves the models the event names.
             Event::Status {
                 id,
                 from,
@@ -503,12 +472,11 @@ impl Twin {
                 row.status = *to;
                 row.overloaded = *overloaded;
             }
-            Event::Term | Event::Generation { .. } => {}
+            Event::Term | Event::Generation { .. } | Event::RateLimits { .. } => {}
         }
     }
 }
 
-/// A small deterministic sequence.
 struct Lcg(u64);
 
 impl Lcg {
@@ -527,9 +495,6 @@ fn key(index: usize) -> String {
     format!("http://w{index}:8000")
 }
 
-/// Registers, flips, refreshes, replaces and removes workers over a few
-/// keys. `lives[k]` names the incarnation key `k` is about to get, before
-/// the write that makes it.
 fn churn(store: &MemoryStore, lives: &[AtomicU64], rounds: u32) {
     let mut draw = Lcg(7);
     for _ in 0..rounds {
@@ -574,9 +539,6 @@ fn a_cut_and_the_tail_after_it_are_the_next_cut_under_writers() {
     let (store, log) = journaled(1 << 17);
     let lives: Vec<AtomicU64> = (0..KEYS).map(|_| AtomicU64::new(0)).collect();
     let mut cuts = vec![store.checkpoint()];
-    // The writer's work in legs. While a leg runs, a cut is taken each time
-    // the log has moved past the last one, a bounded number of them, and one
-    // more behind the leg.
     for _ in 0..LEGS {
         thread::scope(|scope| {
             let writer = scope.spawn(|| churn(&store, &lives, ROUNDS));
@@ -615,7 +577,6 @@ fn a_cut_and_the_tail_after_it_are_the_next_cut_under_writers() {
             after.len(),
             to.at
         );
-        // The cut's place is a place of the log: the tail is read from it.
         assert_eq!(log.read(to.at, 1, &mut out), Ok(()), "{:?}", to.at);
         assert_eq!(
             out.first().map(|entry| entry.at.seq),
@@ -623,9 +584,6 @@ fn a_cut_and_the_tail_after_it_are_the_next_cut_under_writers() {
         );
     }
 
-    // The case is held to what it claims, by its legs and not by the
-    // scheduler: every leg wrote membership events, every place of the log
-    // is one of them, and a cut stands behind each leg.
     assert_eq!(u64::from(members), log.head().seq);
     assert!(members >= LEGS * ROUNDS / 2, "{members} membership events");
     assert!(moved >= LEGS, "{moved} cuts with a tail, of {}", cuts.len());
@@ -635,10 +593,6 @@ fn a_cut_and_the_tail_after_it_are_the_next_cut_under_writers() {
 fn a_reader_of_a_restarted_store_starts_at_its_cut_and_reads_on() {
     let (store, log) = journaled(64);
     let mut out = Vec::new();
-    // The log restarts at a leader's place, as a restore of the store has
-    // it, and the store writes on under no term. A reader starts from a
-    // cut, which stands at the store's own write, and reads what followed:
-    // the cut with that tail is the next cut.
     log.restart(Position { seq: 2, term: 2 })
         .expect("a place the log takes");
     store.upsert(facts("http://a:8000", 1));
@@ -655,8 +609,6 @@ fn a_reader_of_a_restarted_store_starts_at_its_cut_and_reads_on() {
     let next = store.checkpoint();
     assert_eq!(out.last().map(|entry| entry.at), Some(next.at));
     assert_eq!(twin, Twin::of(&next));
-    // A restart below those numbers: the first reader's place is gone for
-    // good, and the cut after the next write stands past it.
     log.restart(Position { seq: 2, term: 3 })
         .expect("a place the log takes");
     store.upsert(facts("http://c:8000", 1));
@@ -667,16 +619,12 @@ fn a_reader_of_a_restarted_store_starts_at_its_cut_and_reads_on() {
     assert!(out.is_empty());
 }
 
-/// One of a leader's entries applied to a standby's store under the guard
-/// of its position, the way the standby's applier does.
 fn follows(standby: &MemoryStore, log: &Log, entry: &Entry) {
     let adopting = log.adopt(entry.at).expect("the next position");
     applies(standby, entry);
     assert!(adopting.landed(), "{entry:?}");
 }
 
-/// One of a leader's entries told to a standby's store by the door for a
-/// followed write of its kind, at the entry's place.
 fn applies(standby: &MemoryStore, entry: &Entry) {
     match &entry.event {
         Event::Member {
@@ -703,7 +651,7 @@ fn applies(standby: &MemoryStore, entry: &Entry) {
             standby.follow(entry.at, *epoch, change, None);
         }
         Event::Term => standby.follow_term(entry.at),
-        Event::Generation { generation } => {
+        Event::Generation { generation } | Event::RateLimits { generation, .. } => {
             standby.follow_generation_place(entry.at, *generation);
         }
     }
@@ -722,15 +670,12 @@ fn told(
     }
 }
 
-/// The leader's writes of a few rounds of membership churn.
 fn rounds(leader: &MemoryStore, lives: &[AtomicU64], count: u64) {
     for _ in 0..count {
         churn(leader, lives, 5);
     }
 }
 
-/// A standby's tables are the leader's: the place, the epoch and every row
-/// under its key.
 fn twins(standby: &MemoryStore, leader: &MemoryStore) {
     let (ours, theirs) = (standby.checkpoint(), leader.checkpoint());
     assert_eq!((ours.at, ours.epoch), (theirs.at, theirs.epoch));
@@ -742,10 +687,8 @@ fn twins(standby: &MemoryStore, leader: &MemoryStore) {
     assert_eq!(pool(standby), pool(leader));
 }
 
-/// The workers on file that the store's standing world lists, by id. A
-/// world lists its members for a controller alone: in any other build
-/// these are the workers on file. A world holds no row of a worker, and
-/// the rows of record are compared whole by the checkpoint.
+/// A world lists its members only for a controller; in any other build these are the workers on
+/// file.
 fn pool(store: &MemoryStore) -> Vec<WorkerId> {
     let on_file = store.checkpoint().rows;
     let mut ids: Vec<WorkerId> = on_file.iter().map(|row| row.id).collect();
@@ -761,8 +704,6 @@ fn a_standby_that_follows_holds_the_leaders_tables_and_its_log() {
     let (standby, followed) = journaled(4_096);
     leader.set_term(3);
     let lives: Vec<AtomicU64> = (0..KEYS).map(|_| AtomicU64::new(0)).collect();
-    // Each read finds the change before it the last one the standby
-    // followed: none leans on a later write to be shown.
     let mut told = 0;
     let mut reads = |leader: &MemoryStore| {
         let entries = all(&led);
@@ -778,7 +719,6 @@ fn a_standby_that_follows_holds_the_leaders_tables_and_its_log() {
     let revision = leader.row(wide).expect("the row").revision;
     leader.set_status(wide, WorkerStatus::Ready, revision);
     reads(&leader);
-    // A width change, which the stream tells as a relabel.
     let wider = WorkerFacts {
         dp_size: 2,
         ..facts("http://wide:8000", 1)
@@ -788,12 +728,10 @@ fn a_standby_that_follows_holds_the_leaders_tables_and_its_log() {
         MembershipChange::Resized { .. }
     ));
     reads(&leader);
-    // The worker leaves: its row and its key leave the standby.
     let left = leader.by_key("http://wide:8000").expect("the row");
     assert!(leader.remove(left.id, left.revision).is_some());
     reads(&leader);
     assert!(standby.by_key("http://wide:8000").is_none());
-    // It comes back under its key, which the removal freed.
     assert!(matches!(
         leader.upsert(facts("http://wide:8000", 1)),
         MembershipChange::Registered { .. }
@@ -813,7 +751,6 @@ fn a_restore_and_the_tail_after_it_are_the_leaders_tables() {
     leader.set_term(3);
     let lives: Vec<AtomicU64> = (0..KEYS).map(|_| AtomicU64::new(0)).collect();
     rounds(&leader, &lives, 20);
-    // The standby held a row of its own, written under no term.
     let (standby, followed) = journaled(4_096);
     standby.upsert(facts("http://stale:8000", 1));
     let cut = leader.checkpoint();
@@ -830,16 +767,11 @@ fn a_restore_and_the_tail_after_it_are_the_leaders_tables() {
     twins(&standby, &leader);
 }
 
-/// A standby's two doors tell the journal's listener as a leader's writes
-/// do, once the store has let its locks go: a restore restarts the journal
-/// inside its locks, and a followed write is journaled under the membership
-/// lock.
 #[test]
 fn a_restore_and_a_followed_write_are_told_once_the_store_let_its_locks_go() {
     let (leader, led) = journaled(64);
     leader.set_term(3);
     leader.upsert(facts("http://a:8000", 1));
-    // Whether the standby's locks were free, at each telling.
     let told = Arc::new(Mutex::new(Vec::new()));
     let written: Arc<OnceLock<Weak<MemoryStore>>> = Arc::default();
     let followed = {
@@ -864,11 +796,6 @@ fn a_restore_and_a_followed_write_are_told_once_the_store_let_its_locks_go() {
     assert_eq!(*told.lock(), [true, true], "a followed registration");
 }
 
-/// A replica restored from a leader's cut serves its log in three shapes:
-/// before its first follow, leading alone under a term it took, and alone
-/// under no term. In each a reader that stood at the replica's own write
-/// before the restore is lost for good, and a reader that starts again
-/// from a cut reads on: the cut with the tail after it is the next cut.
 #[test]
 fn a_reader_of_a_restored_replica_recovers_at_a_cut_in_every_shape_it_serves_in() {
     for shape in [
@@ -879,15 +806,12 @@ fn a_reader_of_a_restored_replica_recovers_at_a_cut_in_every_shape_it_serves_in(
         let (leader, led) = journaled(64);
         leader.set_term(3);
         leader.upsert(facts("http://a:8000", 1));
-        // Three writes of the replica's own, under no term: a reader
-        // stands at the last.
         let (replica, log) = journaled(64);
         for key in ["http://x:8000", "http://y:8000", "http://z:8000"] {
             replica.upsert(facts(key, 1));
         }
         let stale = replica.checkpoint().at;
         assert_eq!(stale, Position { seq: 3, term: 0 }, "{shape}");
-        // The restore stands at the leader's second position.
         assert!(replica.restore_from(leader.checkpoint()), "{shape}");
         match shape {
             "before its first follow" => {}
@@ -907,8 +831,6 @@ fn a_reader_of_a_restored_replica_recovers_at_a_cut_in_every_shape_it_serves_in(
         let cut = replica.checkpoint();
         assert_eq!(log.read(cut.at, 64, &mut out), Ok(()), "{shape}");
         assert!(out.is_empty(), "{shape}");
-        // One more write in the replica's shape: the leader's, followed, or
-        // its own.
         if shape == "before its first follow" {
             leader.upsert(facts("http://b:8000", 1));
             let entries = all(&led);
@@ -933,7 +855,6 @@ fn a_reader_of_a_restored_replica_recovers_at_a_cut_in_every_shape_it_serves_in(
 
 #[test]
 fn a_restore_the_journal_refuses_changes_nothing() {
-    // The store leads term 3 with a row of its own.
     let (store, log) = journaled(64);
     store.set_term(3);
     store.upsert(facts("http://own:8000", 1));
@@ -952,14 +873,12 @@ fn a_restore_the_journal_refuses_changes_nothing() {
         assert!(!store.restore_from(other.checkpoint()), "term {term}");
         assert_eq!((held(&store), all(&log)), before, "term {term}");
     }
-    // A store under no term takes no cut under no term: no leader wrote it.
     let (fresh, fresh_log) = journaled(64);
     let (other, _) = journaled(64);
     other.upsert(facts("http://theirs:8000", 1));
     assert!(!fresh.restore_from(other.checkpoint()));
     assert!(fresh.by_key("http://theirs:8000").is_none());
     assert!(all(&fresh_log).is_empty());
-    // A term above its own is a leader's.
     let (leader, _) = journaled(64);
     leader.set_term(4);
     leader.upsert(facts("http://theirs:8000", 1));
@@ -970,8 +889,6 @@ fn a_restore_the_journal_refuses_changes_nothing() {
 
 #[test]
 fn a_restore_never_lowers_the_stores_term() {
-    // A store with no journal has no log to refuse a cut under a term below
-    // its own.
     let store = MemoryStore::new();
     store.set_term(5);
     let (leader, _) = journaled(64);
@@ -988,14 +905,11 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
     let (leader, _led) = journaled(64);
     leader.set_term(1);
     let kept = leader.upsert(facts("http://kept:8000", 1)).id();
-    // The store held the row that stays and one of its own, each with what
-    // lives as long as a row.
     let (store, _log) = journaled(64);
     let gone = store.upsert(facts("http://gone:8000", 1)).id();
     store.upsert(facts("http://kept:8000", 1));
     let now = Instant::now();
     store.gateway_veto(ASKER, kept, Some(now + Duration::from_secs(3_600)));
-    // Whether the published world hands the asker a held veto on the row.
     let held = |store: &MemoryStore| {
         let world = store.snapshot();
         let listed = [(kept, 0)];
@@ -1007,7 +921,6 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
     assert!(store.row(gone).is_none());
     assert!(!store.vetoed(ASKER, kept, now), "the veto in the table");
     assert!(!held(&store), "the veto in the world");
-    // And the key that left is free: its next registration is a first one.
     assert_eq!(
         store.upsert(facts("http://gone:8000", 1)),
         MembershipChange::Registered { id: gone }
@@ -1017,7 +930,6 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
 #[test]
 fn a_cut_beside_restores_is_one_restore_whole() {
     const RESTORES: usize = 2_000;
-    // Two cuts of one leader, a few writes apart.
     let (leader, _led) = journaled(4_096);
     leader.set_term(1);
     let lives: Vec<AtomicU64> = (0..KEYS).map(|_| AtomicU64::new(0)).collect();
@@ -1037,7 +949,6 @@ fn a_cut_beside_restores_is_one_restore_whole() {
                 assert!(standby.restore_from(cut.clone()));
             }
         });
-        // The place, the epoch and the tables of a cut are one restore's.
         loop {
             let seen = whole(&standby.checkpoint());
             assert!(
@@ -1222,21 +1133,12 @@ fn a_change_that_does_not_fit_the_tables_is_not_applied_and_takes_no_place() {
         drop(adopting);
         assert_eq!(stands(&standby), before, "{misfit}");
     }
-    // The change that fits takes the place.
     let adopting = followed.adopt(at).expect("the next position");
     standby.follow(at, next, Registered { id: b }, Some(other));
     assert!(adopting.landed());
     assert_eq!(standby.epoch(), next);
 }
 
-/// A change over a member that comes to the store's handed entry with no
-/// row before is not written: that entry reads no row of the table in
-/// its place. Each of the four kinds, at a store that tells a log: the
-/// epoch, the log's head and the member stand, and the change takes no
-/// place. A handed row that is not the member's is none either: by its
-/// revision, or by a key that names another member or none. With the
-/// member's row the change lands, and the store keeps no row of what the
-/// handed entry laid: its two words alone.
 #[test]
 fn a_change_over_a_member_that_comes_with_no_row_before_is_not_written() {
     use MembershipChange::{Relabelled, Removed, Replaced, StatusChanged};
@@ -1340,13 +1242,6 @@ fn a_change_over_a_member_that_comes_with_no_row_before_is_not_written() {
     assert_eq!(words, Some(laid), "its revision and its status stand");
 }
 
-/// The store keeps no row of a member the handed entry wrote: its writer
-/// holds the row. A change over such a member that comes by the bare
-/// entry, with no row before, is not written: each of the three kinds,
-/// and a status too at a store that tells a log, whose entry would name
-/// the row's models. The epoch, the log's head and the status the store
-/// holds stand, and the change takes no place. The handed entry still
-/// writes the member.
 #[test]
 fn a_bare_change_over_a_member_the_handed_entry_wrote_is_not_written() {
     use MembershipChange::{Registered, Relabelled, Removed, Replaced, StatusChanged};
@@ -1424,8 +1319,6 @@ fn a_bare_change_over_a_member_the_handed_entry_wrote_is_not_written() {
     assert_eq!(standby.revision_and_status(a), Some((2, from)));
 }
 
-/// At a store that tells no log, a status of such a member by the bare
-/// entry is written: no entry names the row's models there.
 #[test]
 fn a_bare_status_of_a_member_the_handed_entry_wrote_lands_where_no_log_is_told() {
     let store = MemoryStore::new();
@@ -1454,12 +1347,6 @@ fn a_bare_status_of_a_member_the_handed_entry_wrote_lands_where_no_log_is_told()
     assert_eq!(store.revision_and_status(a), Some((1, to)));
 }
 
-/// A replica that takes the lead tells a status by its holder's door. Of
-/// a member the handed entry wrote the store kept no row, so a status
-/// that comes with no models is not written where the store tells a log:
-/// no row names the models its entry would tell. The answer is the stale
-/// one, and the epoch, the log and the status the store holds stand. The
-/// same status with its models handed is told and written.
 #[cfg(feature = "worker-host")]
 #[test]
 fn a_told_status_with_no_models_of_a_member_the_handed_entry_wrote_is_not_written() {
@@ -1585,14 +1472,12 @@ fn a_followed_row_keeps_the_maker_its_leader_wrote() {
     assert_eq!((held.revision, held.maker), (2, found));
 }
 
-/// A document that validates, under the generation `number`.
 fn generation(number: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = number;
     AppliedSpec::validate(&document).expect("a preset validates")
 }
 
-/// The generations a log holds, each at its place.
 fn generations(log: &Log) -> Vec<(Position, u64)> {
     all(log)
         .iter()
@@ -1606,17 +1491,14 @@ fn generations(log: &Log) -> Vec<(Position, u64)> {
 #[test]
 fn a_generation_takes_a_place_under_a_term_and_a_take_tells_the_standing_one() {
     let at = |seq, term| Position { seq, term };
-    // A store that runs no document tells none at its take.
     let (unbound, log) = journaled(16);
     unbound.set_term(1);
     assert_eq!(generations(&log), []);
     assert_eq!(log.head(), at(1, 1));
 
     let (store, log) = journaled(16);
-    // Applied before any take: the log is told, and keeps no place for it.
     store.apply(generation(3)).expect("above the unbound one");
     assert_eq!(log.head(), Position::default());
-    // The take tells the term's start, then the generation that stands.
     store.set_term(1);
     let start = Entry {
         at: at(1, 1),
@@ -1624,18 +1506,14 @@ fn a_generation_takes_a_place_under_a_term_and_a_take_tells_the_standing_one() {
     };
     assert_eq!(all(&log)[0], start);
     assert_eq!(generations(&log), [(at(2, 1), 3)]);
-    // An apply under the term takes the next place, among the membership
-    // writes, and it is one of the watched kinds.
     store.upsert(facts("grpc://a:9000", 1));
     store.apply(generation(4)).expect("above the standing one");
     assert_eq!(generations(&log), [(at(2, 1), 3), (at(4, 1), 4)]);
     assert_eq!(log.head(), at(4, 1));
-    // A generation the store refuses tells nothing.
     store
         .apply(generation(4))
         .expect_err("not above the standing one");
     assert_eq!(log.head(), at(4, 1));
-    // The next take tells the standing one again, under its own term.
     store.set_term(2);
     assert_eq!(generations(&log).last(), Some(&(at(6, 2), 4)));
 }
@@ -1665,8 +1543,6 @@ fn a_standby_follows_a_generation_at_its_leaders_place() {
     assert_eq!(standby.snapshot().spec().generation(), 5);
     assert_eq!(log.followed(), Some(1), "it leads nothing by it");
 
-    // A generation the store refuses tells nothing: its guard does not
-    // land, and the standby starts again from a snapshot.
     let next = Position {
         seq: log.head().seq + 1,
         term: 1,
@@ -1676,7 +1552,6 @@ fn a_standby_follows_a_generation_at_its_leaders_place() {
         .follow_generation(next, generation(5))
         .expect_err("not above its own");
     assert!(!adopting.landed());
-    // An event that changes nothing journals its place alone.
     let adopting = log.adopt(next).expect("the next position");
     standby.follow_generation_place(next, 5);
     assert!(adopting.landed());

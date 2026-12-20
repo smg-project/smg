@@ -24,19 +24,23 @@
 //! config through the worker's sampling defaults, the engine's length
 //! default), bounds the budget by its own window, serves `n` choices and
 //! honours a value the client wrote; the gateway's window check reads the
-//! input alone, and `thinking.type` keeps the pair the vendor's API
-//! documents. The thinking toggle resolves as the library resolves it, and
+//! input alone. `thinking.type: adaptive` reads as `enabled` here too, as the
+//! vendor's API reads it (measured 2026-12-16). The thinking toggle resolves
+//! as the library resolves it, and
 //! the effort spellings as the vendor's API documents them for both versions:
 //! `minimal` is `low`, `medium` and `xhigh` are `high`, `ultra` is `max`, and
 //! every level keeps thinking on (see `normalize_chat` and
 //! `alias_effort_for_upstream`;
 //! <https://api-docs.deepseek.com/api/create-chat-completion/>).
+//!
+//! The prompt lists only the tools a `tool_choice` lets the model call, as the
+//! vendor's API renders it (see `prompt_tools`).
 
 use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ThinkingType},
-    common::invalid,
+    common::{invalid, Tool, ToolChoice, ToolChoiceValue},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -74,11 +78,20 @@ fn vendor_alias(effort: &str) -> Option<&'static str> {
 }
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
+    // The vendor's API reads `adaptive` as `enabled` (measured 2026-12-16 on
+    // both versions: each effort renders `enabled`'s prompt, and `none` keeps
+    // thinking on), so the request reads as `enabled` from here on.
+    if let Some(thinking) = req.thinking.as_mut() {
+        if thinking.r#type == Some(ThinkingType::Adaptive) {
+            thinking.r#type = Some(ThinkingType::Enabled);
+        }
+    }
     for effort in super::effort_fields(req) {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
         }
     }
+    drop_forced_choice_without_tools(req);
     // Native V4 and V4.1 renderers have different defaults and effort
     // precedence. Resolve the provider contract once and pass the same
     // highest-priority toggle to rendering, parser arming and validation.
@@ -86,6 +99,59 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     let kwargs = req.chat_template_kwargs.get_or_insert_default();
     if kwargs.get("thinking").is_none_or(Value::is_null) {
         kwargs.insert("thinking".into(), Value::Bool(enabled));
+    }
+}
+
+/// DeepSeek's API reads a forced tool choice as `auto` on a request without
+/// tools: there is no tool to call, and it renders the prompt without the
+/// choice. The choice is dropped here, so the request validates and renders
+/// that prompt. With thinking off, `tool_choice: "required"` on `[user "q"]`
+/// counts 5 prompt tokens on deepseek-flash and deepseek-v4-pro, the count of
+/// the prompt without it (measured 2026-12-15). A named function counts 5 as
+/// well with thinking off, and 31 on deepseek-flash with thinking on, again
+/// the count without the choice (measured 2026-12-16). The vendor's own
+/// request conversion resolves a choice over no tools to `auto`
+/// (deepseek-recipe 0.2.3, `convert_tools`).
+///
+/// A forced choice is `required` or a named choice of type `function`.
+/// `normalize` migrates the deprecated fields before the profile's rewrites,
+/// so the rule reads `tool_choice` and `tools` alone. By then a
+/// `function_call` sent without a `tool_choice` is the choice it names, and
+/// `functions` sent without `tools` are the tools. The API has no
+/// `function_call` field and serves the plain prompt for one naming a
+/// function (5 tokens on deepseek-flash with thinking off, measured
+/// 2026-12-16). `none` and `auto` stay as sent. A choice of another type
+/// stays too, and validation refuses it without tools: an allowed-tools
+/// choice, which the API does not have either (a 422 on deepseek-flash,
+/// measured 2026-12-16), or an allowed-tools object carrying a `function`
+/// member, which reads as a named choice of type `allowed_tools`.
+///
+/// The migration leaves a `function_call` sent beside a `tool_choice` as
+/// sent, so the rule clears it with the choice. Kept, it would take the
+/// dropped choice's place when the request is normalized again, as a worker
+/// that runs SMG does with the body the HTTP router forwards.
+///
+/// An empty `tools` list lists no tool: with thinking off, `required` beside
+/// one counts 5 on deepseek-flash as well. Under every other profile, core
+/// validation refuses a forced choice without tools
+/// (`tool_choice_requires_tools`).
+#[expect(
+    deprecated,
+    reason = "a function_call sent beside the dropped tool_choice is cleared with it"
+)]
+fn drop_forced_choice_without_tools(req: &mut ChatCompletionRequest) {
+    let forced = match &req.tool_choice {
+        Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
+        Some(ToolChoice::Function { tool_type, .. }) => tool_type == "function",
+        Some(
+            ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
+            | ToolChoice::AllowedTools { .. },
+        )
+        | None => false,
+    };
+    if forced && req.tools.as_deref().is_none_or(<[Tool]>::is_empty) {
+        req.tool_choice = None;
+        req.function_call = None;
     }
 }
 
@@ -101,6 +167,23 @@ pub(super) fn alias_effort_for_upstream(req: &mut ChatCompletionRequest) {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
         }
+    }
+}
+
+/// The tools the vendor's prompt lists under `choice`: none under `none` and
+/// the named tool alone under a named choice; an `allowed_tools` choice keeps
+/// its subset, as the gateway narrows it for every model; `None` (every
+/// declared tool) under `auto` and `required`. Measured
+/// on both versions, on `/chat/completions` (2026-12-15) and on the Anthropic
+/// endpoint's `/v1/messages` (2026-12-16): a request with two tools under
+/// `none` counts the prompt tokens of the same request without tools, and one
+/// naming either tool counts those of the request that declares that tool
+/// alone. With thinking off the API also opens the named call in the prompt;
+/// here the output constraint forces the call instead.
+pub(super) fn prompt_tools(declared: &[Tool], choice: &ToolChoice) -> Option<Vec<Tool>> {
+    match choice {
+        ToolChoice::Value(ToolChoiceValue::None) => Some(Vec::new()),
+        choice => choice.narrow_tools(declared),
     }
 }
 
@@ -131,16 +214,6 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
                 ));
             }
         }
-    }
-    if req
-        .thinking
-        .as_ref()
-        .is_some_and(|thinking| thinking.r#type == Some(ThinkingType::Adaptive))
-    {
-        return Err(invalid(
-            "thinking_type_not_supported",
-            "thinking.type must be enabled or disabled for DeepSeek V4",
-        ));
     }
     // Both versions take the names alone, as the vendor's API does: it
     // refuses an integer (a 400 for a JSON number, a 422 for a digit string,

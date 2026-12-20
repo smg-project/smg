@@ -61,8 +61,6 @@ fn batch(seq: u64, rank: Option<i32>, events: Vec<KvCacheEvent>) -> common::KvEv
     }
 }
 
-/// `(rank, tier, hash, parent)` per block of every stored event, in
-/// emission order.
 fn emitted(chunks: &[common::KvEventBatch]) -> Vec<(Option<i32>, i32, i64, Option<i64>)> {
     let mut out = Vec::new();
     for chunk in chunks {
@@ -88,8 +86,6 @@ fn chunks_of(state: &LiveState, through: u64) -> Vec<common::KvEventBatch> {
     SnapshotChunks::at(state.snapshot(), through, 2.0, 0).collect()
 }
 
-/// A store's tail as the replay hands it out: `(hashes, group_mask)` per
-/// stored event of the chunks, in emission order.
 fn replayed_masks(chunks: &[common::KvEventBatch]) -> Vec<(Vec<i64>, Option<u64>)> {
     let mut out = Vec::new();
     for chunk in chunks {
@@ -116,8 +112,6 @@ fn a_snapshot_replays_each_stores_group_mask() {
         event
     };
     let mut state = LiveState::new();
-    // A chain whose boundaries three groups hold, one the first group
-    // alone, then a publisher that names no mask at all.
     state.apply(&batch(1, Some(0), vec![masked(None, &[1, 2], 0b111)]));
     state.apply(&batch(2, Some(0), vec![masked(Some(2), &[3], 0b001)]));
     state.apply(&batch(3, Some(0), vec![stored(Some(3), &[4], device)]));
@@ -145,14 +139,12 @@ fn stores_add_copies_removals_take_them_and_a_clear_empties_the_rank() {
     state.apply(&batch(4, Some(0), vec![stored(Some(1), &[2], device)]));
     assert_eq!((state.entries(), state.blocks()), (4, 5));
     assert_eq!(state.copies(Some(0), device, 2), 2);
-    // One removal per copy; the block stays until the last one.
     state.apply(&batch(5, Some(0), vec![removed(&[2], device)]));
     assert_eq!(state.copies(Some(0), device, 2), 1);
     state.apply(&batch(6, Some(0), vec![removed(&[2, 99], device)]));
     assert_eq!(state.copies(Some(0), device, 2), 0);
     assert_eq!(state.counts().removed_unknown, 1);
     assert_eq!((state.entries(), state.blocks()), (3, 3));
-    // The host tier is a copy of its own.
     state.apply(&batch(
         7,
         Some(0),
@@ -163,7 +155,6 @@ fn stores_add_copies_removals_take_them_and_a_clear_empties_the_rank() {
     state.apply(&batch(8, Some(0), vec![removed(&[1], device)]));
     assert_eq!(state.copies(Some(0), device, 1), 0);
     assert_eq!(state.copies(Some(0), KvCacheTier::Host, 1), 1);
-    // Clearing rank 0 leaves rank 1 alone.
     state.apply(&batch(9, Some(0), vec![cleared()]));
     assert_eq!((state.entries(), state.blocks(), state.ranks()), (1, 1, 1));
     assert_eq!(state.copies(Some(1), device, 1), 1);
@@ -189,8 +180,6 @@ fn copies_are_capped_like_the_gateway_counts_them() {
     assert_eq!(emitted(&chunks).len(), COPIES_CAP as usize);
 }
 
-/// A store of a cache group other than main attention, as the relay
-/// forwards it: the group's hashes and fields, no tokens.
 fn group_stored(group: u32, kind: &str, window: Option<u32>, hashes: &[i64]) -> KvCacheEvent {
     KvCacheEvent {
         event_id: 1,
@@ -226,12 +215,6 @@ fn group_removed(group: u32, hashes: &[i64]) -> KvCacheEvent {
     }
 }
 
-/// A hybrid model's window and state groups publish their blocks under
-/// the main group's hashes: each group's block is an entry on the
-/// group's own lane, not a second copy of the main one, its removal
-/// takes only its own entry, and a snapshot replays one group-lane
-/// entry first, the main lane, and the other group lanes after it, each
-/// as stores of their own.
 #[test]
 fn group_lanes_are_kept_apart_from_the_main_lane_and_one_entry_leads_it() {
     let device = KvCacheTier::Device;
@@ -254,8 +237,6 @@ fn group_lanes_are_kept_apart_from_the_main_lane_and_one_entry_leads_it() {
         0,
         "a main-attention group's blocks are on the main lane"
     );
-    // The window moves on: its removal names its group and leaves the
-    // main lane's copy and the state group's entry alone.
     state.apply(&batch(2, Some(0), vec![group_removed(1, &[2])]));
     assert_eq!(state.copies(Some(0), device, 2), 1);
     assert_eq!(state.group_copies(Some(0), device, 1, 2), 0);
@@ -307,12 +288,9 @@ fn group_lanes_are_kept_apart_from_the_main_lane_and_one_entry_leads_it() {
         ],
         "one group entry leads and the other follows, hashes only, the removed block gone"
     );
-    // The main lane's removal leaves the group lanes' entries alone.
     state.apply(&batch(3, Some(0), vec![removed(&[3], device)]));
     assert_eq!(state.copies(Some(0), device, 3), 0);
     assert_eq!(state.group_copies(Some(0), device, 2, 3), 1);
-    // A clear empties every lane and keeps the groups: the next store of
-    // group 2 without a kind still lands on its lane.
     state.apply(&batch(4, Some(0), vec![cleared()]));
     assert_eq!((state.entries(), state.blocks()), (0, 0));
     let mut kindless = group_stored(2, "mamba", None, &[9]);
@@ -324,9 +302,6 @@ fn group_lanes_are_kept_apart_from_the_main_lane_and_one_entry_leads_it() {
     assert_eq!(state.copies(Some(0), device, 9), 0);
 }
 
-/// Two ranks of one engine, the first holding main blocks alone: the
-/// snapshot puts the rank with a group entry first, so a gateway that
-/// pools the ranks in one view has the view before any main lane.
 #[test]
 fn a_rank_with_a_group_entry_leads_a_snapshot_of_several_ranks() {
     let device = KvCacheTier::Device;
@@ -379,7 +354,6 @@ fn a_rank_with_a_group_entry_leads_a_snapshot_of_several_ranks() {
 fn a_snapshot_lists_the_live_set_parents_first_with_the_store_fields() {
     let device = KvCacheTier::Device;
     let mut state = LiveState::new();
-    // A child stored before its (re-stored) parent must still follow it.
     state.apply(&batch(1, Some(0), vec![stored(None, &[1, 2, 3], device)]));
     state.apply(&batch(2, Some(0), vec![removed(&[1], device)]));
     state.apply(&batch(3, Some(0), vec![stored(Some(3), &[4], device)]));
@@ -414,8 +388,6 @@ fn a_snapshot_lists_the_live_set_parents_first_with_the_store_fields() {
             );
         }
     }
-    // Block 1's chain was broken by the removal: 2 keeps naming 1 as its
-    // parent, 1 is live again, so 1 comes first and the run 2, 3 follows.
     assert_eq!(order[0].2, 1);
     assert_eq!(
         &order[1..3],
@@ -429,8 +401,6 @@ fn a_snapshot_lists_the_live_set_parents_first_with_the_store_fields() {
             _ => None,
         })
         .collect();
-    // Every block chains from the one emitted before it under one tail:
-    // the five come as one run, the way an engine stores a prompt.
     assert_eq!(stores.len(), 1, "{stores:#?}");
     let first = &stores[0];
     assert_eq!(first.parent_block_hash, None);
@@ -451,7 +421,6 @@ fn chunks_are_cut_per_rank_and_stamped_up_to_the_cut() {
     state.apply(&batch(2, Some(1), vec![stored(None, &[1, 2], device)]));
     let chunks = chunks_of(&state, 40);
     assert_eq!(chunks.len(), 3, "rank 0 takes two chunks, rank 1 one");
-    // Each rank's chunks end at its own cut (both ranks stand at 40 here).
     assert_eq!(
         chunks
             .iter()
@@ -468,7 +437,6 @@ fn chunks_are_cut_per_rank_and_stamped_up_to_the_cut() {
             index == 0
         );
     }
-    // The split run continues from the first chunk's last block.
     let second = emitted(&chunks[1..2]);
     assert_eq!(
         second[0],
@@ -496,7 +464,6 @@ fn few_sequences_behind_a_large_state_mean_larger_chunks() {
         None,
         vec![stored(None, &[-1], KvCacheTier::Device)],
     ));
-    // Two sequences exist (0 and 1): at most two chunks, stamped 0 and 1.
     let chunks = chunks_of(&state, 1);
     assert_eq!(chunks.len(), 2);
     assert_eq!(
@@ -509,8 +476,6 @@ fn few_sequences_behind_a_large_state_mean_larger_chunks() {
     assert_eq!(emitted(&chunks).len(), 4 * CHUNK_BLOCKS + 1);
 }
 
-/// A block of `tokens` token ids, spread over a vocabulary so they
-/// encode as an engine's would.
 fn wide_block(hash: i64, tokens: usize) -> KvBlock {
     KvBlock {
         block_hash: hash,
@@ -543,7 +508,6 @@ fn stored_wide(parent: Option<i64>, hashes: &[i64], tokens: usize) -> KvCacheEve
     }
 }
 
-/// The block entries of a chunk's stores, as they are framed on the wire.
 fn entry_bytes(chunk: &common::KvEventBatch) -> usize {
     chunk
         .events
@@ -579,7 +543,6 @@ fn large_blocks_are_cut_by_bytes_and_reassemble() {
     const BLOCKS: i64 = 3_000;
     const TOKENS: usize = 1_152;
     let mut state = LiveState::new();
-    // Thirty prompts of a hundred blocks each, as an engine stores them.
     for prompt in 0..BLOCKS / 100 {
         let hashes: Vec<i64> = (prompt * 100 + 1..=prompt * 100 + 100).collect();
         state.apply(&batch(
@@ -591,8 +554,6 @@ fn large_blocks_are_cut_by_bytes_and_reassemble() {
     assert_eq!(state.blocks(), BLOCKS as u64);
     let chunks = chunks_of(&state, 10_000);
 
-    // The block bound alone would make two chunks of about 4.8 MB; the
-    // bytes make more, each under the cap plus its framing.
     let total: usize = chunks.iter().map(entry_bytes).sum();
     assert!(chunks.len() > 2, "{} chunks", chunks.len());
     assert!(
@@ -627,7 +588,6 @@ fn large_blocks_are_cut_by_bytes_and_reassemble() {
         );
     }
 
-    // Every block comes back once, under its parent, with its tokens.
     let order = emitted(&chunks);
     assert_eq!(order.len(), BLOCKS as usize);
     let mut hashes: Vec<i64> = order.iter().map(|entry| entry.2).collect();
@@ -666,8 +626,6 @@ fn the_byte_bound_yields_to_the_stamping_rule_like_the_block_bound() {
     let hashes: Vec<i64> = (1..=3_000).collect();
     state.apply(&batch(0, None, vec![stored_wide(None, &hashes, 1_152)]));
     state.apply(&batch(1, None, vec![stored_wide(None, &[-1], 1_152)]));
-    // Two sequences exist (0 and 1): at most two chunks, stamped 0 and 1,
-    // however many bytes they take.
     let chunks = chunks_of(&state, 1);
     assert_eq!(chunks.len(), 2);
     assert_eq!(
@@ -698,7 +656,6 @@ fn an_empty_state_snapshots_as_one_clear() {
         })
     );
     assert_eq!(chunks[0].dp_rank, None);
-    // A record that starts late says so on every chunk.
     let late: Vec<common::KvEventBatch> =
         SnapshotChunks::at(state.snapshot(), 12, 2.0, 7).collect();
     assert_eq!(
@@ -707,10 +664,6 @@ fn an_empty_state_snapshots_as_one_clear() {
     );
 }
 
-/// A relay whose rank 1 relayed (and freed) everything while rank 0 has
-/// not spoken yet cuts an empty state at rank 1's cursor: the clear chunk
-/// names rank 1, so the stamp moves rank 1's cursor at the gateway and
-/// rank 0's first live batch is taken as its first.
 #[test]
 fn an_empty_states_clear_chunk_names_the_first_cuts_rank() {
     let cuts = BTreeMap::from([(
@@ -772,12 +725,172 @@ fn a_snapshot_of_a_large_state_is_one_brief_pass() {
     );
     assert_eq!(blocks, 676_096);
     assert_eq!(count as usize, 676_096_usize.div_ceil(CHUNK_BLOCKS));
-    // Brief by the clock, or by this host's own pace: a loaded host
-    // stretches the build above and the collect alike, so a collect past
-    // the second is slow by its own work only when it also outlasts the
-    // build of the state it walks.
     assert!(
         collected.as_millis() < 1_000 || collected < built,
         "collecting under the lock took {collected:?}; building the state took {built:?}"
     );
+}
+
+type SnapshotView = BTreeMap<Option<i32>, Vec<(i32, u32, i64, u32)>>;
+
+fn snapshot_view(snapshot: Snapshot) -> (SnapshotView, u64) {
+    let ranks = snapshot
+        .ranks
+        .into_iter()
+        .map(|(rank, entries)| {
+            let mut view: Vec<_> = entries
+                .iter()
+                .map(|entry| {
+                    let block = &entry.block;
+                    (block.tier, block.lane, block.hash, entry.copies)
+                })
+                .collect();
+            view.sort_unstable();
+            (rank, view)
+        })
+        .collect();
+    (ranks, snapshot.blocks)
+}
+
+#[test]
+fn a_stepped_snapshot_is_the_state_at_its_cut_whatever_lands_meanwhile() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=300).collect();
+    for rank in [Some(0), Some(1), Some(2)] {
+        state.apply(&batch(1, rank, vec![stored(None, &chain, device)]));
+        state.apply(&batch(2, rank, vec![stored(Some(4), &[5, 6, 7], device)]));
+    }
+    state.apply(&batch(
+        3,
+        Some(0),
+        vec![stored(None, &[900, 901], KvCacheTier::External)],
+    ));
+    let at_cut = snapshot_view(state.snapshot());
+    let mut copy = state.begin_snapshot();
+    let mut step = 0i64;
+    loop {
+        let events = match step {
+            0 => vec![removed(&(250..270).collect::<Vec<_>>(), device)],
+            1 => vec![stored(None, &(1_000..1_030).collect::<Vec<_>>(), device)],
+            2 => vec![removed(&[1, 2, 3, 5], device), stored(None, &[6], device)],
+            3 => vec![stored(None, &[902], KvCacheTier::External)],
+            _ => vec![
+                removed(&[step + 20], device),
+                stored(None, &[2_000 + step], device),
+            ],
+        };
+        state.apply(&batch(10 + step as u64, Some(0), events));
+        if step == 4 {
+            state.apply(&batch(10, Some(1), vec![cleared()]));
+            state.apply(&batch(11, Some(1), vec![stored(None, &[77], device)]));
+        }
+        if step == 6 {
+            state.apply(&batch(10, Some(2), vec![removed(&chain[100..], device)]));
+        }
+        if state.copy_snapshot(&mut copy, 37).0 {
+            break;
+        }
+        step += 1;
+    }
+    assert!(step > 10, "the copy took {step} steps");
+    assert_eq!(snapshot_view(copy.finish()), at_cut);
+    assert_eq!(state.copies_in_flight(), 0);
+    assert!(state.detached.is_empty());
+    assert_eq!(
+        state.copies(Some(1), device, 77),
+        1,
+        "rank 1 after its clear"
+    );
+    assert_eq!(state.copies(Some(0), device, 260), 0);
+}
+
+#[test]
+fn an_abandoned_stepped_snapshot_releases_what_the_state_kept_for_it() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=100).collect();
+    for rank in [Some(0), Some(1)] {
+        state.apply(&batch(1, rank, vec![stored(None, &chain, device)]));
+    }
+    let mut copy = state.begin_snapshot();
+    assert!(!state.copy_snapshot(&mut copy, 10).0);
+    state.apply(&batch(2, Some(0), vec![removed(&chain[50..], device)]));
+    state.apply(&batch(2, Some(1), vec![cleared()]));
+    assert_eq!(state.copies_in_flight(), 2);
+    drop(state.abandon_snapshot(&copy));
+    assert_eq!(state.copies_in_flight(), 0);
+    assert!(state.detached.is_empty());
+    assert_eq!(state.entries(), 50);
+}
+
+#[test]
+fn a_slot_freed_before_the_cut_and_reused_mid_copy_is_copied_as_at_the_cut() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=100).collect();
+    state.apply(&batch(1, Some(0), vec![stored(None, &chain, device)]));
+    state.apply(&batch(2, Some(0), vec![removed(&[90], device)]));
+    let at_cut = snapshot_view(state.snapshot());
+    let mut copy = state.begin_snapshot();
+    assert!(!state.copy_snapshot(&mut copy, 10).0);
+    state.apply(&batch(3, Some(0), vec![stored(None, &[1_000], device)]));
+    assert!(state.copy_snapshot(&mut copy, 1_000).0);
+    assert_eq!(snapshot_view(copy.finish()), at_cut);
+    assert_eq!(state.copies(Some(0), device, 1_000), 1);
+}
+
+#[test]
+fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=200).collect();
+    for rank in [Some(0), Some(1)] {
+        state.apply(&batch(1, rank, vec![stored(None, &chain, device)]));
+    }
+    let first_cut = snapshot_view(state.snapshot());
+    let mut first = state.begin_snapshot();
+    assert!(!state.copy_snapshot(&mut first, 30).0);
+    state.apply(&batch(
+        2,
+        Some(0),
+        vec![
+            removed(&chain[..40], device),
+            stored(None, &[1_000, 1_001], device),
+        ],
+    ));
+    state.apply(&batch(2, Some(1), vec![removed(&chain[150..], device)]));
+    let second_cut = snapshot_view(state.snapshot());
+    let mut second = state.begin_snapshot();
+    let abandoned = state.begin_snapshot();
+    let (mut first_done, mut second_done) = (false, false);
+    let mut step = 0i64;
+    while !(first_done && second_done) {
+        let rank = if step % 2 == 0 { Some(0) } else { Some(1) };
+        state.apply(&batch(
+            3 + step as u64,
+            Some(0),
+            vec![removed(&[50 + step], device)],
+        ));
+        state.apply(&batch(
+            3 + step as u64,
+            rank,
+            vec![stored(None, &[2_000 + step], device)],
+        ));
+        if step == 2 {
+            drop(state.abandon_snapshot(&abandoned));
+        }
+        if step == 3 {
+            state.apply(&batch(20, Some(1), vec![cleared()]));
+            state.apply(&batch(21, Some(1), vec![stored(None, &[77], device)]));
+        }
+        first_done = first_done || state.copy_snapshot(&mut first, 23).0;
+        second_done = second_done || state.copy_snapshot(&mut second, 31).0;
+        step += 1;
+    }
+    assert!(step > 5, "the copies took {step} steps");
+    assert_eq!(snapshot_view(first.finish()), first_cut);
+    assert_eq!(snapshot_view(second.finish()), second_cut);
+    assert_eq!(state.copies_in_flight(), 0);
+    assert!(state.detached.is_empty());
 }

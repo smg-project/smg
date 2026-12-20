@@ -1,5 +1,3 @@
-//! Unified worker activation step.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,18 +13,14 @@ use wfaas::{
 
 use crate::workflow::data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode};
 
-/// Final step in any worker registration workflow: flip Pending → Ready.
+/// Marks a registration's workers Ready, except a ZMQ worker, which stays Pending until its
+/// backend handshake completes.
 pub struct ActivateWorkersStep;
 
-/// The step's id in the registration DAGs.
 pub(crate) const ACTIVATE_WORKERS_STEP: &str = "activate_workers";
 
-/// Decide the activation transition for a worker, or `None` to leave it as-is.
-///
-/// ZMQ workers stay Pending until their backend handshake completes (promotion
-/// is event-driven, with the health poll as a fallback): flipping them Ready
-/// here would route requests at a socket the engine has not yet dialed. Every
-/// other transport activates optimistically and lets the health loop reconcile.
+/// ZMQ workers stay Pending until their backend handshake completes: Ready now would route to a
+/// socket the engine has not dialed.
 fn activation_status(worker: &Arc<dyn Worker>) -> Option<WorkerStatus> {
     if *worker.connection_mode() == ConnectionMode::Zmq {
         return None;
@@ -34,10 +28,8 @@ fn activation_status(worker: &Arc<dyn Worker>) -> Option<WorkerStatus> {
     (worker.status() != WorkerStatus::Ready).then_some(WorkerStatus::Ready)
 }
 
-/// Whether `held`, the worker under the URL, is the worker this workflow
-/// `registered` or a successor of it. A replacement adopts the runtime state
-/// of the worker it replaces, so the two share one; a worker registered
-/// under the URL once a removal took the first has a state of its own.
+/// A replacement adopts the replaced worker's runtime state, so the two share one; a worker
+/// registered after a removal has its own.
 fn registered_or_successor(held: &Arc<dyn Worker>, registered: &Arc<dyn Worker>) -> bool {
     Arc::ptr_eq(held, registered)
         || matches!(
@@ -56,18 +48,11 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
             .get_actual_workers()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
 
-        // The transition goes through the registry so it is published as a
-        // `StatusChanged` event: the capacity tracker recomputes the backend
-        // capacity on it (a worker flipped Ready directly was counted only
-        // if the tracker's recompute for the `Registered` event happened to
-        // run after the flip, so a second worker's slots were often never
-        // added), and so does every other subscriber.
         let registry = &app_context.worker_registry;
         let mut activated = 0;
         for worker in workers {
-            // A PUT's replacement shares the status of the worker it
-            // replaced: a removal's Draining mark behind the PUT's write
-            // stands and fails the step, decided under the worker's lock.
+            // A PUT's replacement shares the replaced worker's status, so a removal's Draining
+            // mark written behind the PUT stands and fails the step (decided under the lock).
             if let WorkerRegistrationMode::ReplaceById { worker_id, .. } =
                 context.data.registration_mode()
             {
@@ -78,9 +63,8 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
                     let leaving = mine && held.status() == WorkerStatus::Draining;
                     (leaving, status.filter(|_| mine && !leaving))
                 };
-                // The revision is only the call's precondition (`ptr_eq` is
-                // the identity test), and a mesh publication can raise it in
-                // place behind the read: it is read once more.
+                // The revision is only a precondition (`ptr_eq` is the identity test); a mesh
+                // publication can raise it in place behind the read, so it is read once more.
                 let outcome = registry
                     .apply_if_revision(&worker_id, worker.revision(), decide)
                     .or_else(|| registry.apply_if_revision(&worker_id, worker.revision(), decide));
@@ -97,8 +81,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
                         })
                     }
                     Some((false, Some(_))) => activated += 1,
-                    // Nothing to write, or superseded since: the status is
-                    // its successor's.
                     Some((false, None)) => {}
                     None => debug!(
                         worker_id = %worker_id.as_str(),
@@ -109,17 +91,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
                 continue;
             }
             if let Some(status) = activation_status(worker) {
-                // Through the registry, by the id that stands under the URL,
-                // where the worker there is this workflow's or a successor
-                // that shares its runtime state (an upsert that raced it, an
-                // update's rebuild): tested under the worker's lock. A worker
-                // registered under the URL once a removal took this one is
-                // another registration's and is left as it is. A worker a
-                // removal drains stays so, decided under the same lock: that
-                // mark was written behind this registration. A worker the
-                // registry no longer holds was removed. The revision is only
-                // the call's precondition and a mesh publication can raise it
-                // in place: it is read once more.
                 let activate = || {
                     let id = registry.get_id_by_url(worker.url())?;
                     let held = registry.get(&id)?;

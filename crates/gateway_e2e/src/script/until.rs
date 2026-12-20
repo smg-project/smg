@@ -1,6 +1,3 @@
-//! The `until` step: a wait until the gateway reads a worker's load report,
-//! or until a series of its metrics page holds a value.
-
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -14,11 +11,10 @@ use super::{beside_open, fill, held_so_far, page_beside, EVER_HELD, POLL};
 use crate::{
     bed::{Bed, Load},
     cell::{Condition, LoadRead, ReportRead, Until},
+    http,
     metrics::{self, Metric},
 };
 
-/// Waits for the step's condition. A wait for a metric takes from `held`
-/// the count of requests held that a held send left there.
 pub(super) async fn run(
     until: &Until,
     held: &mut Option<(f64, u64)>,
@@ -34,6 +30,7 @@ pub(super) async fn run(
             let rise = held.take();
             until_metric(want, until.within_ms, rise, bed, client, open).await
         }
+        Condition::Ready(of) => until_ready(of, until.within_ms, bed, client, open).await,
         Condition::ReportRead(ReportRead::Every) => {
             bail!("`report_read: every` is not supported yet")
         }
@@ -41,8 +38,6 @@ pub(super) async fn run(
     }
 }
 
-/// Waits until the gateway's last read of a worker's load report is the
-/// one the step names.
 async fn until_reads(
     want: &LoadRead,
     within_ms: u64,
@@ -82,11 +77,6 @@ async fn until_reads(
     }
 }
 
-/// Waits until a series of the gateway's metrics page holds the value the
-/// step names. Behind a held send it first waits for [`EVER_HELD`] to rise
-/// by the send's requests from what it read before them (`rise`), and reads
-/// the series on later pages alone. An open request that has failed fails
-/// the step at once.
 async fn until_metric(
     want: &Metric,
     within_ms: u64,
@@ -95,30 +85,68 @@ async fn until_metric(
     client: &Client,
     open: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
+    let of = match &want.of {
+        None => None,
+        Some(None) => bail!("{}", metrics::null_of()),
+        Some(Some(of)) => Some(of.as_str()),
+    };
+    let each = of == Some(metrics::EACH_GATEWAY);
+    if each && rise.is_some() {
+        bail!(
+            "a held send waits for one gateway's page, not `{}`",
+            metrics::EACH_GATEWAY
+        );
+    }
     let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
     let mut last = None;
     let reads = async {
         loop {
-            let page = page_beside(open, client, bed).await?;
-            // A page renders the held gauge before the counts, so the page
-            // that first counts the requests held may show them in no queue
-            // yet: the condition is read on later pages alone.
-            if let Some((before, held)) = rise {
-                let now = held_so_far(&page);
-                if now >= before + held as f64 {
-                    rise = None;
-                    last = None;
-                    continue;
+            if each {
+                let gateways = bed.gateway_names();
+                if gateways.is_empty() {
+                    bail!("the bed has no gateway");
                 }
-                last = Some(format!(
-                    "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
-                     requests of the step before, and {now} now"
-                ));
-            } else {
-                last = metrics::series(want, &page, &|text| fill(text, None, bed));
+                let mut mismatch = None;
+                for name in &gateways {
+                    let page = page_beside(open, client, bed, Some(name)).await?;
+                    if let Some(finding) =
+                        metrics::series(want, &page, &|text| fill(text, None, bed))
+                    {
+                        mismatch = Some(format!("`{name}`: {finding}"));
+                        break;
+                    }
+                }
+                last = mismatch;
                 if last.is_none() && Instant::now() < deadline {
                     return Ok::<(), anyhow::Error>(());
+                }
+            } else {
+                let page = page_beside(open, client, bed, of).await?;
+                // A page renders the held gauge before the counts, so the page that first counts
+                // the requests held may show them in no queue yet: the condition is read on later
+                // pages alone.
+                if let Some((before, held)) = rise {
+                    let now = held_so_far(&page);
+                    if now >= before + held as f64 {
+                        rise = None;
+                        last = None;
+                        continue;
+                    }
+                    last = Some(format!(
+                        "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
+                         requests of the step before, and {now} now"
+                    ));
+                } else {
+                    last = metrics::series(want, &page, &|text| fill(text, None, bed)).map(
+                        |finding| match of {
+                            Some(name) => format!("`{name}`: {finding}"),
+                            None => finding,
+                        },
+                    );
+                    if last.is_none() && Instant::now() < deadline {
+                        return Ok::<(), anyhow::Error>(());
+                    }
                 }
             }
             bed.all_alive()?;
@@ -134,7 +162,47 @@ async fn until_metric(
     }
 }
 
-/// Whether a load is the one a step waits for.
+async fn until_ready(
+    of: &str,
+    within_ms: u64,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+) -> Result<()> {
+    let gateways = match of {
+        metrics::EACH_GATEWAY => bed.gateway_names(),
+        name => vec![name.to_string()],
+    };
+    let (mut asked, mut last) = (of, None);
+    let reads = async {
+        loop {
+            for name in &gateways {
+                asked = name;
+                let readiness = format!("{}/readiness", bed.gateway(Some(name))?);
+                match beside_open(open, http::get_text(client, &readiness)).await? {
+                    Ok(_) => last = last.take().filter(|(unready, _)| *unready != name),
+                    Err(error) => {
+                        last = Some((name, format!("{error:#}")));
+                        break;
+                    }
+                }
+            }
+            if last.is_none() {
+                return Ok::<(), anyhow::Error>(());
+            }
+            bed.all_alive()?;
+            beside_open(open, sleep(POLL)).await?;
+        }
+    };
+    match timeout(Duration::from_millis(within_ms), reads).await {
+        Ok(read) => read,
+        Err(_) => match last {
+            Some((name, error)) => bail!("within {within_ms} ms `{name}` was not ready: {error}"),
+            None => bail!("within {within_ms} ms `{asked}` did not answer its readiness route"),
+        },
+    }
+}
+
 fn holds(want: &LoadRead, load: Load) -> bool {
     want.running.is_none_or(|bound| bound.holds(load.running))
         && want.waiting.is_none_or(|bound| bound.holds(load.waiting))

@@ -1,16 +1,3 @@
-//! The gRPC plugin's cost per decision: a profile bound to one plugin served
-//! in the bench's own process over a Unix socket, so a cell is the host's
-//! side of a round trip plus a plugin that answers at once: the frame built
-//! and sent, the wait, the answer read. Bound as the three stages (asked at
-//! the open) and as the picker alone (asked at the pick with the combined
-//! scores), at 8, 64 and 512 candidates; a decision the open breaker
-//! bypasses; one lifecycle event the plugin hears and one it does not; the
-//! same profile out of built-in stages as the floor; and a request that
-//! carries a prompt's block hashes, to a plugin whose row declares them and
-//! to one whose row does not. Ids: `policy_grpc/decide/<binding>/<n>`,
-//! `policy_grpc/bypassed/<n>`, `policy_grpc/observe`, `policy_grpc/unheard`,
-//! `policy_grpc/native/<n>` and `policy_grpc/prompt/<row>/<hashes>`. A
-//! closing check is asked of the cells that ran: a filter times a cell alone.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a plugin that fails to load is a bug the tests catch"
@@ -50,15 +37,11 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// A prompt's block hashes: the view's default cap and the contract's most.
-const HASHES: [usize; 2] = [256, 8_190];
+const HASHES: [usize; 2] = [4_096, 8_190];
 
-/// A budget of one second per decision, which the plugin states as its own
-/// frame too: no honest round trip meets it, so every cell is an answered
-/// decision.
+/// Without an explicit plugin budget, the frame defaults to 100 ms.
 const BUDGET_MICROS: u32 = 1_000_000;
 
-/// A served plugin that keeps none of the frames and events it is sent.
 fn serve() -> TestPlugin {
     let served = TestPlugin::serve();
     served.script(|s| s.forget = true);
@@ -74,17 +57,12 @@ fn spec(served: &TestPlugin, name: &str) -> GrpcPluginSpec {
         },
     );
     spec.connect_micros = 5_000_000;
-    // A plugin that states no budget is cut at the default frame, a tenth
-    // of a decision's budget here.
     spec.budget_micros = BUDGET_MICROS;
     spec.max_candidates = 512;
-    // Every kind of event, as the `observe` cell tells one.
     spec.observes = EventSet::ALL;
     spec
 }
 
-/// One profile that binds the plugin as `stages` and runs the built-in
-/// stage elsewhere.
 fn plugin_engine(plugin: &Arc<Plugin>, stages: u32) -> Engine {
     let bound = plugin.bind();
     let filter: Box<dyn Filter> = if stages & FILTER != 0 {
@@ -108,7 +86,6 @@ fn plugin_engine(plugin: &Arc<Plugin>, stages: u32) -> Engine {
     engine_of(profile)
 }
 
-/// The same shape out of built-in stages.
 fn native_engine() -> Engine {
     let mut profile = Profile::of("native".into(), Box::new(Best));
     profile.filters = vec![Box::new(Healthy)];
@@ -148,9 +125,8 @@ fn decide(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_grpc/decide");
     for (binding, stages) in [("all", ALL), ("pick", PICK)] {
         let served = serve();
-        // A stall of the host reads as a slow plugin and opens the breaker;
-        // without a cool-down no measured decision takes the fallback for
-        // it, and the check below fails the run if one did.
+        // A host stall can look like a slow plugin and trip the breaker. Zero cooldown
+        // keeps later decisions from bypassing the plugin for that stall.
         let mut spec = spec(&served, binding);
         spec.breaker.cooldown_micros = 0;
         let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
@@ -178,10 +154,6 @@ fn decide(c: &mut Criterion) {
     group.finish();
 }
 
-/// The plugin answered every frame of its cells and no decision took a
-/// fallback: a run that timed anything else fails here. `ran` is whether a
-/// cell of the plugin ran: under a filter or a listing none may, and the
-/// plugin was then asked nothing.
 fn assert_answered(row: &str, plugin: &Plugin, ran: bool) {
     let stats = plugin.stats();
     assert_eq!(
@@ -199,10 +171,6 @@ fn assert_answered(row: &str, plugin: &Plugin, ran: bool) {
     assert!(!ran || stats.answered > 0, "{row}: {stats:?}");
 }
 
-/// A request that carries a prompt's block hashes, at 64 candidates, bound
-/// as the three stages. A plugin whose row declares the hashes is sent
-/// them; one whose row declares none is sent none, so its cell is the
-/// decision's without a prompt, whatever the prompt's length.
 fn prompt(c: &mut Criterion) {
     let runtime = Runtime::new(&OpenDecisions::new()).expect("a runtime");
     let n = 64;
@@ -239,8 +207,6 @@ fn prompt(c: &mut Criterion) {
     group.finish();
 }
 
-/// What a decision costs while the plugin's breaker is open: the open's
-/// look, no frame, the fallbacks.
 fn bypassed(c: &mut Criterion) {
     let runtime = Runtime::new(&OpenDecisions::new()).expect("a runtime");
     let served = serve();
@@ -295,9 +261,6 @@ fn bypassed(c: &mut Criterion) {
     group.finish();
 }
 
-/// One lifecycle event handed to the `Observe` queue of a plugin whose row
-/// lists its kind, and one told where the row lists no kind: nothing is
-/// handed, and the plugin has no such stream.
 fn observe(c: &mut Criterion) {
     let runtime = Runtime::new(&OpenDecisions::new()).expect("a runtime");
     let served = serve();

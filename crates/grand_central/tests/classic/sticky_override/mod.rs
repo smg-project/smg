@@ -1,8 +1,5 @@
-//! The sticky override applies to keyed requests whose policy doesn't handle stickiness.
-//! The gateway follows a routable pin until its worker has two requests in flight for that key.
-//! For a new key or a capped pin it asks the policy (`delegate`) or uses the map's assignment
-//! mode. A capped pin moves only to a different worker below the cap for that key.
-//! As in the recording, only explicit steps change worker counts and availability in replay.
+//! The sticky override applies to keyed requests whose policy doesn't handle stickiness. The
+//! gateway follows a routable pin until its worker has two requests in flight for that key.
 
 use std::collections::BTreeMap;
 
@@ -23,18 +20,56 @@ use crate::{Outcome, Recorded, Replayed};
 
 pub const POLICY: &str = "sticky_override";
 
-/// The spec names this header. `Bed` takes keys directly from the row.
 const HEADER: &str = "x-smg-routing-key";
 
-/// `keys` counts distinct routing keys with requests in flight on this worker.
+pub(super) fn replay_settings() -> RoutingSettings {
+    RoutingSettings {
+        worker_overload_protection: false,
+        ..RoutingSettings::default()
+    }
+}
+
+#[test]
+fn a_delegated_key_keeps_its_placement_when_the_loads_change() {
+    use std::{fs, path::Path};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
+    for (sheet, case) in [
+        (
+            "sticky_override",
+            "sticky-delegate-a-new-key-is-the-policy-s-pick-and-stays-past-the-load",
+        ),
+        (
+            "pair_sticky",
+            "sticky-pair-delegate-a-key-keeps-its-pair-past-the-loads",
+        ),
+        (
+            "sticky_families",
+            "sticky-families-delegate-a-key-keeps-its-worker-and-its-pair-past-the-loads",
+        ),
+        (
+            "encode_pair",
+            "sticky-a-key-keeps-its-pair-past-the-loads-with-items-and-without",
+        ),
+    ] {
+        let text = fs::read_to_string(dir.join(format!("{sheet}.json"))).expect(sheet);
+        let mut recorded: serde_json::Value = serde_json::from_str(&text).expect(sheet);
+        recorded["rows"]
+            .as_array_mut()
+            .expect(sheet)
+            .retain(|row| row["name"] == case);
+        let (count, defects) = crate::replay_sheet(&recorded.to_string(), sheet);
+        assert_eq!(count, 1, "{case}");
+        assert!(defects.is_empty(), "{case}: {defects:#?}");
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct WorkerState {
     in_flight: u32,
     keys: u16,
 }
 
-/// `Loads` sets each worker's total in flight. `Held` sets the counts used for one key's cap
-/// on each worker. Counts persist until a step updates the same total or key.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
@@ -49,7 +84,6 @@ enum Step {
 pub struct Row {
     name: String,
     policy: String,
-    /// The gateway configuration and the spec share these assignment names.
     assignment: Assignment,
     workers: Vec<WorkerState>,
     steps: Vec<Step>,
@@ -57,7 +91,6 @@ pub struct Row {
 }
 
 impl Row {
-    /// Use the gateway's default idle time and sweep interval with the row's assignment.
     fn spec(&self) -> Result<PolicySpec, String> {
         self.spec_at(14_400, 60)
     }
@@ -70,14 +103,13 @@ impl Row {
         self.document(true, max_idle_secs, eviction_interval_secs)
     }
 
-    /// Where sheets lack coverage, compare `delegate` picks with the policy alone.
     fn alone(&self) -> Result<PolicySpec, String> {
         self.document(false, 14_400, 60)
     }
 
-    /// Round robin starts at worker zero in the recorder's fresh registry. The engine
-    /// claims its own start. Rotate pins too, since each new key here takes a turn.
-    /// This comparison requires interchangeable workers with no changes to counts or availability.
+    /// Round robin starts at worker zero in the recorder's fresh registry, while the engine claims
+    /// its own start, so picks are rotated to compare; this needs interchangeable workers and only
+    /// pick steps.
     fn turned_to(&self, picked: Vec<usize>, recorded: &[usize]) -> Vec<usize> {
         if self.policy != "round_robin" {
             return picked;
@@ -99,7 +131,6 @@ impl Row {
             .collect()
     }
 
-    /// Use the gateway's flag defaults for the policy and preserve any refusal from the settings.
     fn document(
         &self,
         overridden: bool,
@@ -159,7 +190,7 @@ impl Row {
                 max_idle_secs,
                 assignment_mode: self.assignment,
             },
-            ..RoutingSettings::default()
+            ..replay_settings()
         };
         settings.policy_document().map_err(|err| err.to_string())
     }
@@ -168,9 +199,7 @@ impl Row {
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
-    /// Initial active key counts per worker, separate from `held`.
     keys: Vec<u16>,
-    /// In-flight requests per worker for each key tracked by name.
     held: BTreeMap<String, Vec<u16>>,
     scratch: Scratch,
     /// The host's clock, microseconds: each request has its own instant.
@@ -264,7 +293,6 @@ impl Bed {
     }
 }
 
-/// `draw` offsets the seeds for each run. Sequences use zero.
 fn run(row: &Row, draw: u64) -> Result<Vec<usize>, String> {
     let mut bed = Bed::new(row)?;
     Ok(row
@@ -336,11 +364,9 @@ fn a_key_used_after_its_idle_time_and_before_the_sweep_keeps_its_worker() {
         steps: Vec::new(),
         outcome: Outcome::Sequence(Vec::new()),
     };
-    // A key is idle after a minute, and the sweep runs every hour.
     let spec = row.spec_at(60, 3_600).expect("the settings' document");
     let mut bed = Bed::under(&row, &spec).expect("an engine");
     let first = bed.pick(Some("k1"), "m", 1);
-    // The loads turn: a key placed anew would take the other worker.
     bed.pool[0].in_flight = 9;
     bed.pool[1].in_flight = 0;
     bed.clock += 61_000_000;
@@ -399,8 +425,6 @@ fn a_key_goes_where_its_policy_sends_it_and_then_follows_its_pin() {
     }
 }
 
-/// The gateway buckets only paired prefill. The engine draws outside prefill, so both
-/// policies draw a healthy worker for a single request.
 #[test]
 fn bucket_draws_for_a_key_and_then_follows_its_pin() {
     let row = Row {
@@ -704,14 +728,8 @@ pub const INLINE: &str = r#"{
   ]
 }"#;
 
-/// Guards report dispatches on gateway worker objects. Policy stages hear no dispatch
-/// for a request placed by the override rule. [`Bed`] reports every dispatch directly.
 mod sends;
 
-/// Replay rows containing keyless requests through
-/// [`InProcess::place`](smg_grand_central::engine::InProcess::place) with the configured header.
-/// A keyless request must return without a key. A one-pick policy can answer it before
-/// building the request and owes no events, just as with the override off.
 #[cfg(feature = "in-process")]
 pub mod through_the_one_call {
     use std::sync::Arc;
@@ -781,7 +799,6 @@ pub mod through_the_one_call {
     }
 
     impl Host {
-        /// Finish any events immediately so only the row's steps leave requests in flight.
         fn placed(&self, members: LentList<'_>, key: Option<&str>) -> Result<usize, String> {
             let keyed = key.map(|key| [(HEADER, key)]);
             let headers: &dyn HeaderRead = keyed.as_ref().map_or(&(), |keyed| keyed);
@@ -820,12 +837,9 @@ pub mod through_the_one_call {
             self.steps.iter().any(keyless)
         }
 
-        /// The final request of a counts row here is keyless. Each repeat is the policy's own
-        /// draw on the same engine, regardless of earlier pins.
         fn through(&self) -> Result<Outcome, String> {
             let spec = AppliedSpec::validate(&self.spec()?).map_err(|err| err.to_string())?;
             let host = Host {
-                // An engine as its host holds it: for the life of the process.
                 engine: Box::leak(Box::new(InProcess::new(spec))),
                 list: fleet(&self.workers),
                 one_pick: matches!(&*self.policy, "round_robin" | "random" | "passthrough"),
@@ -861,7 +875,6 @@ pub mod through_the_one_call {
         }
     }
 
-    /// Returns the number of rows containing a keyless request and their replay failures.
     pub fn replay(text: &str) -> (usize, Vec<String>) {
         let sheet: Sheet = serde_json::from_str(text).expect("a sheet of these rows");
         let keyless = |row: &&Row| row.asks_with_no_key();

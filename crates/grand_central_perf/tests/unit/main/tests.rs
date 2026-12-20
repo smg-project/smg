@@ -32,11 +32,10 @@ fn a_run_takes_its_lists_by_commas() {
         "2-5",
     ]);
     assert_eq!(cmd.cells, ["plain", "turn-fifo"]);
-    assert_eq!(cmd.sizes, [8, 512]);
+    assert_eq!(expand_sizes(&cmd.sizes), [8, 512]);
     assert_eq!(cmd.counts, [2000, 6000]);
     assert_eq!(cmd.counters, Counters::Off);
     assert_eq!(cmd.cores.as_deref(), Some("2-5"));
-    // A run that names no repeats takes its gate file's.
     assert_eq!(cmd.repeats, None);
     assert_eq!(run_of(&["--repeats", "5"]).repeats, Some(5));
     let counted = run_of(&[
@@ -46,10 +45,12 @@ fn a_run_takes_its_lists_by_commas() {
         "2000,6000",
         "--counted-repeats",
         "1",
+        "--confirm-counted",
     ]);
     assert_eq!(counted.counters, Counters::Valgrind);
     assert_eq!(counted.counted_counts, [2000, 6000]);
     assert_eq!(counted.counted_repeats, Some(1));
+    assert!(counted.confirm_counted);
     let failing = run_of(&[
         "--fail-on",
         "allocation_calls_per_decision,valgrind_instructions_per_decision",
@@ -80,6 +81,7 @@ fn a_report_gives_a_finished_runs_code_again() {
             out: dir.path().to_path_buf(),
             gates: None,
             bars: None,
+            growth: None,
             fail_on: Vec::new(),
         };
         run_report(&cmd).unwrap()
@@ -90,13 +92,11 @@ fn a_report_gives_a_finished_runs_code_again() {
         ..CellRecord::default()
     };
     assert_eq!(report(std::slice::from_ref(&sound)), 0);
-    // A run that failed by a cell's warning fails again where it is printed again.
     let warned = CellRecord {
         warnings: vec!["the long run ended before its memory was read".to_string()],
         ..sound
     };
     assert_eq!(report(std::slice::from_ref(&warned)), 2);
-    // A folder that takes no `results.txt` still gives the pages and the run's code.
     let lines = dir.path().join(RESULT_LINES_FILE);
     fs::remove_file(&lines).unwrap();
     fs::create_dir(&lines).unwrap();
@@ -131,7 +131,6 @@ fn a_run_refuses_lengths_and_sizes_that_cannot_count() {
     assert!(refused(&["--counted-repeats", "0"]));
     // A metric no table is made for would never fail the run.
     assert!(refused(&["--fail-on", "allocations_per_decision"]));
-    // One length, or two the wrong way round, is refused before a folder is opened.
     for switch in ["--counts", "--counted-counts"] {
         for counts in ["2000", "6000,2000", "2000,2000", "0,2000", "1,2,3"] {
             let error = run_settings(&run_of(&[switch, counts])).unwrap_err();
@@ -181,4 +180,27 @@ fn a_folder_is_the_one_given_or_the_harness_own_under_the_checkout() {
         folder(Some(&PathBuf::from("/given")), repo, "head"),
         Path::new("/given")
     );
+}
+
+#[test]
+fn a_run_takes_the_full_five_size_preset() {
+    let preset = run_of(&["--sizes", "full", "--growth", "/g"]);
+    assert_eq!(expand_sizes(&preset.sizes), [8, 16, 64, 256, 512]);
+    assert_eq!(preset.growth, Some(PathBuf::from("/g")));
+    let explicit = run_of(&["--sizes", "8,16,64,256,512"]);
+    assert_eq!(expand_sizes(&explicit.sizes), [8, 16, 64, 256, 512]);
+    let line = ["grand-central-perf", "run", "--sizes", "nope"];
+    assert!(Cli::try_parse_from(line).is_err());
+    let report = [
+        "grand-central-perf",
+        "report",
+        "--out",
+        "/o",
+        "--growth",
+        "/g",
+    ];
+    let Cmd::Report(cmd) = Cli::try_parse_from(report).unwrap().command else {
+        panic!("not a report");
+    };
+    assert_eq!(cmd.growth, Some(PathBuf::from("/g")));
 }

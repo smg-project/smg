@@ -1,7 +1,3 @@
-//! The step a take hands its term to, ahead of the fence's stamp: the old
-//! leader's late snapshot, a step that unwinds, and a term the store's log
-//! did not start.
-
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use tokio::time::timeout;
@@ -29,10 +25,7 @@ use crate::{
     tracking::lease::{Dispatch, LeaseId, ReleaseReason, Said as LeaseEvent},
 };
 
-/// A standby whose store followed the start of `term`, and a candidate over
-/// a lease its holder of term 1 released: the take writes term 2, and its
-/// fence opens at once where the log starts that term. The renew deadline
-/// is two minutes, past every case's own time.
+/// The renew deadline is two minutes, past every case's own time.
 fn standby_following(term: u64) -> (Arc<MemoryStore>, Arc<Log>, MemoryLease, Elector) {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     let at = Position { seq: 1, term };
@@ -59,7 +52,6 @@ fn candidate_after_release(term: u64, settings: ElectionSettings) -> (MemoryLeas
     (lease, elector)
 }
 
-/// A leader's cut under `term`, one write past the standby's head.
 fn cut_under(term: u64) -> StoreCheckpoint {
     StoreCheckpoint {
         at: Position { seq: 2, term },
@@ -68,8 +60,6 @@ fn cut_under(term: u64) -> StoreCheckpoint {
     }
 }
 
-/// The policy door of `store` under `elector`'s fence, its start's
-/// document deferred to the first lead.
 fn deferring(store: &Arc<MemoryStore>, elector: &Elector) -> Arc<Generations> {
     let door = Arc::new(Generations::validating(
         Arc::clone(store),
@@ -88,9 +78,9 @@ fn the_take_raises_the_stores_term_before_the_fence_shows_it() {
     let fence = elector.fence();
     let now = Instant::now();
     let mut shown = None;
-    let tick = elector.tick_taking(now, |term| {
+    let tick = elector.tick_taking(now, |term, synced| {
         shown = Some(fence.leader_term(now));
-        super::super::taken(&store, term)
+        super::super::taken(&store, term, synced)
     });
     assert_eq!(tick.expect("the take"), TickOutcome::Acquired { term: 2 });
     assert_eq!(shown, Some(None), "the step ran behind the stamp");
@@ -115,7 +105,8 @@ fn one_step(store: &Arc<MemoryStore>, elector: &mut Elector) -> ElectionObservat
     let (standing, _) = watch::channel(ElectionObservation::default());
     let (stop, words) = mpsc::channel();
     stop.send(Word::Stop).expect("stop after one step");
-    let seen = run_loop(elector, store, &standing, &words);
+    let failed = StepFailures::default();
+    let seen = run_loop(elector, store, &standing, &words, &failed);
     assert_eq!(*standing.borrow(), seen, "each step publishes its read");
     seen
 }
@@ -136,7 +127,7 @@ async fn retake(store: &Arc<MemoryStore>, candidate: Elector) {
 #[tokio::test]
 async fn a_candidate_releases_old_leases_before_it_takes_the_shared_lease() {
     let (store, log, _) = journaled_at(&LeasePlace::File(PathBuf::new()), 0, 2);
-    assert!(super::super::taken(&store, 1));
+    assert!(super::super::taken(&store, 1, true));
     let gateway = GatewayId(1);
     let (expired, due) = issue(&store, 1, Instant::now());
     assert_eq!(store.expire(due).len(), 1);
@@ -188,7 +179,7 @@ async fn a_candidate_releases_old_leases_before_it_takes_the_shared_lease() {
 #[tokio::test]
 async fn a_slow_release_cannot_delay_successor_discovery_or_stop() {
     let (store, _, _) = journaled_at(&LeasePlace::File(PathBuf::new()), 0, 1);
-    assert!(super::super::taken(&store, 1));
+    assert!(super::super::taken(&store, 1, true));
     issue(&store, 1, Instant::now());
     let (entered, releasing) = mpsc::channel();
     let (resume, paused) = mpsc::channel::<()>();
@@ -255,7 +246,7 @@ async fn a_lone_leader_waits_for_the_hello_batch_and_keeps_its_leases() {
 #[test]
 fn a_candidate_can_stop_without_taking_the_lease_while_a_decider_works() {
     let (store, _, _) = journaled_at(&LeasePlace::File(PathBuf::new()), 0, 1);
-    assert!(super::super::taken(&store, 1));
+    assert!(super::super::taken(&store, 1, true));
     let work = store.at_work();
     issue(&store, 1, Instant::now());
     let (mut shared, mut next) = candidate_after_release(2, unhurried());
@@ -285,14 +276,13 @@ fn a_candidate_can_stop_without_taking_the_lease_while_a_decider_works() {
 #[tokio::test]
 async fn a_candidate_waits_until_the_snapshot_hands_off_its_last_release() {
     let (store, _, _) = journaled_at(&LeasePlace::File(PathBuf::new()), 0, 2);
-    assert!(super::super::taken(&store, 1));
+    assert!(super::super::taken(&store, 1, true));
     let now = Instant::now();
     issue(&store, 1, now);
     let (held, work) = {
         let _slot = DecisionSlot::new(1).enter();
         (issue(&store, 2, now).0, store.at_work())
     };
-    // The snapshot drops both file locks, then waits for room in the second ring.
     let other = Hand::new(GatewayId(2));
     let release = LeaseEvent::Released(None, ReleaseReason::ClientGone);
     for _ in 0..MemoryStore::HANDOVER {
@@ -328,8 +318,6 @@ fn the_old_leaders_snapshot_does_not_replace_the_document_a_take_applied() {
     let (store, log, _lease, mut elector) = standby_following(1);
     let objects = WorkerObjects::new(Arc::clone(&store)).holder();
     let door = deferring(&store, &elector);
-    // The old leader runs another document, under a number above the one
-    // the take applies the standby's own under.
     let leader = Generations::new(Arc::new(MemoryStore::new()), stock());
     for document in [LEAST_LOAD, RANDOM] {
         leader
@@ -343,7 +331,7 @@ fn the_old_leaders_snapshot_does_not_replace_the_document_a_take_applied() {
     let taking = Arc::clone(&door);
     elector.at_take(move || {
         taking.at_take();
-        let restored = follower.restore(cut_under(1), Some(&told));
+        let restored = follower.restore(cut_under(1), Some(&told), Default::default());
         seen.lock().get_or_insert(restored);
     });
     let (standing, _stood) = watch::channel(ElectionObservation::default());
@@ -360,10 +348,10 @@ fn the_old_leaders_snapshot_does_not_replace_the_document_a_take_applied() {
 fn a_take_whose_step_unwinds_is_released_by_the_election() {
     let (_store, _log, mut lease, mut elector) = standby_following(1);
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        elector.tick_taking(Instant::now(), |_| panic!("the take's step unwinds"))
+        elector.tick_taking(Instant::now(), |_, _| panic!("the take's step unwinds"))
     }));
     assert!(unwound.is_err());
-    give_up(&mut elector);
+    give_up(&mut elector, &StepFailures::default());
     let record = lease.read().expect("a read").expect("a record");
     assert_eq!((record.is_released(), record.term), (true, 2));
 }
@@ -376,16 +364,16 @@ fn a_take_whose_term_the_log_followed_shows_no_lead_and_applies_no_document() {
     elector.at_take(move || taking.at_take());
     let fence = elector.fence();
     let now = Instant::now();
-    let tick = elector.tick_taking(now, |term| super::super::taken(&store, term));
+    let tick = elector.tick_taking(now, |term, synced| {
+        super::super::taken(&store, term, synced)
+    });
     assert_eq!(tick.expect("the take"), TickOutcome::Acquired { term: 2 });
     assert_eq!((fence.term(), fence.leader_term(now)), (2, None));
     assert_eq!(door.generation(), 0, "the start's document was applied");
-    // A renewal of the take leaves the fence closed too.
     let later = now + unhurried().renew_period;
-    let tick = elector.tick_taking(later, |_| panic!("a renewal is no take"));
+    let tick = elector.tick_taking(later, |_, _| panic!("a renewal is no take"));
     assert_eq!(tick.expect("a renewal"), TickOutcome::Renewed { term: 2 });
     assert_eq!((fence.term(), fence.leader_term(later)), (2, None));
-    // The store follows term 2 still: its leader's cut lands.
     assert_eq!(store.followed(), Some(2));
     assert!(store.restore_from(cut_under(2)));
 }

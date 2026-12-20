@@ -128,13 +128,15 @@ PACKAGES = (
 
 MIRRORS = (
     Mirror("smg-python", "bindings/python/Cargo.toml", "cargo"),
-    Mirror("smg-golang", "bindings/golang/Cargo.toml", "cargo"),
     Mirror("smg pyproject", "bindings/python/pyproject.toml", "pyproject"),
     # smg.__version__ as the installed package reports it; `make bump-version` writes it, this check reads it
     Mirror("smg version.py", "bindings/python/src/smg/version.py", "python"),
     Mirror("helm chart", "deploy/helm/smg/Chart.yaml", "helm"),
     Mirror("engine-docker", ".github/workflows/release-engine-docker.yml", "workflow"),
 )
+# Mirrors only older release lines hold (the Go SDK of release/1.16 and 1.17): a version-only
+# bump may rewrite them, and nothing here reads or writes them.
+RETIRED_MIRRORS = (Mirror("smg-golang", "bindings/golang/Cargo.toml", "cargo"),)
 
 
 class Fatal(Exception):

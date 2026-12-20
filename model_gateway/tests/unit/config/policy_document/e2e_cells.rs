@@ -1,13 +1,9 @@
-//! Every end-to-end cell's spec starts this gateway. A cell's own check
-//! reads its spec file as bytes, so a spec the gateway refuses would fail
-//! only when the cell runs, at the gateway's start, before any of its
-//! answers is checked.
-
 use std::path::{Path, PathBuf};
+
+use serde_yaml::Value;
 
 use super::*;
 
-/// The folders under `root` that hold a `spec.yaml`.
 fn cell_specs(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut open = vec![root.to_path_buf()];
@@ -25,9 +21,17 @@ fn cell_specs(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The start's own check of the spec file at `path`, over the settings the
-/// cell's gateway runs with: Grand Central on, and the tenant header
-/// trusted where the cell's `cell.yaml` asks for it.
+fn reads_the_overloaded_gauge(node: &Value) -> bool {
+    match node {
+        Value::Mapping(fields) => {
+            fields.get("name").and_then(Value::as_str) == Some("smg_workers_overloaded")
+                || fields.values().any(reads_the_overloaded_gauge)
+        }
+        Value::Sequence(items) => items.iter().any(reads_the_overloaded_gauge),
+        _ => false,
+    }
+}
+
 fn started(path: &Path) -> Result<(), String> {
     let cell = std::fs::read_to_string(path.with_file_name("cell.yaml")).unwrap_or_default();
     let config = RouterConfig::builder()
@@ -56,4 +60,48 @@ fn every_end_to_end_cell_spec_starts_the_gateway() {
         .filter_map(|path| started(path).err().map(|why| format!("{path:?}: {why}")))
         .collect();
     assert!(refused.is_empty(), "{refused:#?}");
+}
+
+/// Every cell runs under Grand Central with its own spec, where no worker
+/// turns overloaded, so the gauge's model series is never written, not even 0.
+#[test]
+fn no_cell_reads_the_overloaded_gauge() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/gateway_e2e/cells");
+    let reading: Vec<PathBuf> = cell_specs(&root)
+        .into_iter()
+        .map(|spec| spec.with_file_name("cell.yaml"))
+        .filter(|cell| {
+            let text = std::fs::read_to_string(cell).expect("a readable cell");
+            let script: Value = serde_yaml::from_str(&text).expect("a cell in YAML");
+            reads_the_overloaded_gauge(&script)
+        })
+        .collect();
+    assert!(reading.is_empty(), "{reading:#?}");
+}
+
+#[test]
+fn a_read_of_the_overloaded_gauge_is_found_whatever_value_it_expects() {
+    let found = |text: &str| {
+        reads_the_overloaded_gauge(&serde_yaml::from_str::<Value>(text).expect("a script in YAML"))
+    };
+    for (script, reads) in [
+        (
+            "- until: { metric: { name: smg_workers_overloaded, is: 1 } }",
+            true,
+        ),
+        (
+            "- until: { metric: { name: smg_workers_overloaded, is: 0 } }",
+            true,
+        ),
+        (
+            "expect: [{ metric: { name: smg_workers_overloaded, labels: { model: m } } }]",
+            true,
+        ),
+        (
+            "- until: { metric: { name: smg_policy_admission_load_limit_use_ratio, is: 0 } }",
+            false,
+        ),
+    ] {
+        assert_eq!(found(script), reads, "{script}");
+    }
 }

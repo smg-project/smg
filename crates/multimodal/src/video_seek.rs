@@ -1,43 +1,20 @@
-//! Sampling a long clip by seeking to its picks.
-//!
-//! The media connector pins the exact source frames a family's rule picks
-//! and has the decoder run through the stream from its first frame to the
-//! last pick, keeping only those: a clip then costs its whole length however
-//! few frames the model takes from it, and half an hour of video is tens of
-//! thousands of decoded frames for a few dozen picks.
-//!
-//! This module plans the decode the other way round. Each pick is decoded
-//! from the random-access frame (keyframe) before it, in one decoder run per
-//! keyframe that owns picks, so the work is the picks' own neighbourhoods.
-//! The plan is built from the stream's packet listing as the probe tool
-//! prints it without decoding anything (presentation timestamps and keyframe
-//! flags), and it is used only where it clearly beats the run through the
-//! stream. The picks are named to the decoder by their exact presentation
-//! timestamps, and each run ends right after its last pick: a seek that lands
-//! anywhere but where the plan says leaves a pick missing, which costs the run
-//! its own segment and no more, and which the caller sees as a short decode
-//! and answers with the sequential decode, never with a wrong frame.
+//! Plans one decoder run per keyframe that owns picks, used only where it clearly beats the
+//! sequential decode; a seek that misses a pick leaves it out, and the caller falls back to the
+//! sequential decode.
 
 /// What one decoder run costs besides the frames it decodes (starting the
 /// process, reading the container's tables, seeking), in source frames.
 pub(crate) const RUN_OVERHEAD_FRAMES: usize = 64;
 
-/// Plans with more runs than this are not made: the sequential decode is
-/// the right tool for a sampling that dense.
 pub(crate) const MAX_SEGMENTS: usize = 1024;
 
 /// A time base finer than this makes the microsecond seek position of a
 /// frame ambiguous between two ticks; such streams keep the sequential decode.
 const MAX_TIME_BASE_DEN: u64 = 500_000;
 
-/// The frames of a video stream in presentation order, read off the probe
-/// tool's packet listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FrameTable {
-    /// Presentation timestamp in ticks of `time_base` and the keyframe flag,
-    /// one entry per frame the decoder outputs, ascending.
     frames: Vec<(i64, bool)>,
-    /// The stream time base as `num / den` seconds per tick.
     time_base: (u64, u64),
     /// The container's start time in microseconds, which the decoder tool
     /// measures its seek position from.
@@ -45,14 +22,8 @@ pub(crate) struct FrameTable {
 }
 
 impl FrameTable {
-    /// The table from the probe tool's CSV listing of
-    /// `packet=pts,flags:stream=time_base:format=start_time` (section names
-    /// kept), or `None` when the listing does not describe a stream this
-    /// module can plan for: a packet without a timestamp, a corrupt packet,
-    /// two frames at one timestamp, no time base or a finer one than the
-    /// seek position resolves, or a first frame that is no keyframe. Packets
-    /// the demuxer flags for discard (edit list lead-in) are not frames the
-    /// decoder outputs and are left out.
+    /// Packets the demuxer flags for discard (edit list lead-in) are not frames the decoder outputs
+    /// and are left out.
     pub(crate) fn parse(listing: &[u8]) -> Option<Self> {
         let listing = std::str::from_utf8(listing).ok()?;
         let mut frames = Vec::new();
@@ -116,15 +87,27 @@ impl FrameTable {
         })
     }
 
-    /// Frames the decoder outputs.
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
     }
 
-    /// The seek position of the frame at `index`, in seconds from the
-    /// container's start with six decimals, as the decoder tool's input seek
-    /// option reads it: the frame's own timestamp to the nearest microsecond,
-    /// which the tool resolves back to the frame's own tick.
+    fn keyframes_before<'a>(
+        &'a self,
+        picks: &'a [usize],
+    ) -> impl Iterator<Item = (usize, usize, i64)> + 'a {
+        let mut keyframe = 0usize;
+        let mut cursor = 0usize;
+        picks.iter().map(move |&pick| {
+            while cursor <= pick {
+                if self.frames[cursor].1 {
+                    keyframe = cursor;
+                }
+                cursor += 1;
+            }
+            (pick, keyframe, self.frames[pick].0)
+        })
+    }
+
     fn seek_seconds(&self, index: usize) -> String {
         let (num, den) = self.time_base;
         let ticks = i128::from(self.frames[index].0);
@@ -143,36 +126,25 @@ impl FrameTable {
     }
 }
 
-/// One decoder run of a [`SeekPlan`]: from a keyframe through the picks it owns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SeekSegment {
-    /// Where the decoder starts, as its input seek option takes it.
     pub(crate) seek_seconds: String,
-    /// The picks' presentation timestamps, ascending.
     pub(crate) pts: Vec<i64>,
-    /// Source frames the decoder runs through: the keyframe to the last pick.
     pub(crate) decoded_frames: usize,
 }
 
 impl SeekSegment {
-    /// The run's frame filter: the stream trimmed right after the last pick,
-    /// then the picks named by timestamp. The trim ends the filter graph, and
-    /// with it the run, as soon as the decoder is past the last pick, so a
-    /// pick the seek missed costs the run its segment and no more; the
-    /// `select` alone would have the decoder run to the end of the stream
-    /// looking for it.
+    /// The trim ends the run once the decoder is past the last pick; `select` alone would run to
+    /// the end of the stream looking for a pick the seek missed.
     pub(crate) fn frame_filter(&self) -> String {
         format!("trim=end_pts={},{}", self.end_pts(), self.select_filter())
     }
 
-    /// The first timestamp past the last pick, in the stream's ticks: where
-    /// the run ends.
     pub(crate) fn end_pts(&self) -> i64 {
         self.pts.last().map_or(0, |pts| pts.saturating_add(1))
     }
 
-    /// The frame filter naming the picks by timestamp; `\,` keeps the
-    /// filtergraph parser from splitting the expression.
+    /// `\,` keeps the filtergraph parser from splitting the expression.
     pub(crate) fn select_filter(&self) -> String {
         let terms: Vec<String> = self
             .pts
@@ -183,19 +155,13 @@ impl SeekSegment {
     }
 }
 
-/// The decoder runs that produce a selection's distinct frames by seeking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SeekPlan {
     pub(crate) segments: Vec<SeekSegment>,
-    /// The last pick's index: the frames the sequential decode runs through, less one.
     last_pick: usize,
 }
 
 impl SeekPlan {
-    /// The plan for `picks` (distinct source indices, ascending) over a
-    /// stream of `total_frames` that `table` lists, or `None` when the table
-    /// is not that stream (another frame count), a pick is past its end, or
-    /// the sampling is too dense for a plan.
     pub(crate) fn build(table: &FrameTable, total_frames: usize, picks: &[usize]) -> Option<Self> {
         if table.len() != total_frames || picks.is_empty() {
             return None;
@@ -206,18 +172,7 @@ impl SeekPlan {
         }
         let mut segments: Vec<SeekSegment> = Vec::new();
         let mut segment_keyframe = None;
-        let mut keyframe = 0usize;
-        let mut cursor = 0usize;
-        for &pick in picks {
-            // The picks ascend, so the keyframe before each is found by
-            // walking on from the last one looked at.
-            while cursor <= pick {
-                if table.frames[cursor].1 {
-                    keyframe = cursor;
-                }
-                cursor += 1;
-            }
-            let pts = table.frames[pick].0;
+        for (pick, keyframe, pts) in table.keyframes_before(picks) {
             match segments.last_mut() {
                 Some(segment) if segment_keyframe == Some(keyframe) => {
                     segment.pts.push(pts);
@@ -242,7 +197,6 @@ impl SeekPlan {
         })
     }
 
-    /// Source frames the plan's runs decode in all.
     pub(crate) fn decoded_frames(&self) -> usize {
         self.segments
             .iter()
@@ -250,20 +204,16 @@ impl SeekPlan {
             .sum()
     }
 
-    /// Source frames the sequential decode runs through for the same picks.
     pub(crate) fn sequential_frames(&self) -> usize {
         self.last_pick + 1
     }
 
-    /// The plan's work in source frames, each run's fixed cost counted as
-    /// [`RUN_OVERHEAD_FRAMES`].
     pub(crate) fn cost(&self) -> usize {
         self.decoded_frames()
             .saturating_add(self.segments.len().saturating_mul(RUN_OVERHEAD_FRAMES))
     }
 
-    /// `true` when the plan is at most half the work of the sequential
-    /// decode: a clear win, not a trade of one cost for another.
+    /// `true` when the plan is at most half the work of the sequential decode.
     pub(crate) fn pays_off(&self) -> bool {
         self.cost().saturating_mul(2) <= self.sequential_frames()
     }
@@ -273,14 +223,9 @@ impl SeekPlan {
 mod tests {
     use super::*;
 
-    /// A listing of `total` frames at 30 fps in a 1/15360 time base with a
-    /// keyframe every `gop` frames, in decode order with the B-frame
-    /// reordering the encoder of the test clips writes.
     fn listing(total: usize, gop: usize, start_time: &str) -> String {
         let mut lines = vec![format!("format,{start_time}")];
         let mut pts: Vec<usize> = (0..total).collect();
-        // Decode order: each keyframe first, then the frames behind it with
-        // pairs swapped, as a one-B-frame pattern would be listed.
         for chunk in pts.chunks_mut(gop) {
             let rest = &mut chunk[1..];
             for pair in rest.chunks_mut(2) {
@@ -316,7 +261,6 @@ mod tests {
         );
         assert_eq!(table.seek_seconds(0), "0.000000");
         assert_eq!(table.seek_seconds(48), "1.600000");
-        // Frame 1 sits at 512 / 15360 s = 33333.33 us, rounded to the nearest.
         assert_eq!(table.seek_seconds(1), "0.033333");
     }
 
@@ -345,31 +289,23 @@ mod tests {
     fn listings_the_plan_cannot_trust_are_declined() {
         let good = listing(96, 48, "0.000000");
         assert!(FrameTable::parse(good.as_bytes()).is_some());
-        // A packet without a timestamp.
         assert!(FrameTable::parse(good.replace("packet,512,", "packet,N/A,").as_bytes()).is_none());
-        // A corrupt packet.
         assert!(FrameTable::parse(good.replace("512,___", "512,__C").as_bytes()).is_none());
-        // Two frames at one timestamp.
         assert!(
             FrameTable::parse(good.replace("packet,1024,", "packet,512,").as_bytes()).is_none()
         );
-        // No time base, or one too fine for a microsecond position.
         assert!(FrameTable::parse(good.replace("stream,1/15360", "").as_bytes()).is_none());
         assert!(
             FrameTable::parse(good.replace("stream,1/15360", "stream,1/600000").as_bytes())
                 .is_none()
         );
-        // A stream listed twice with one time base is one stream; with two it is declined.
         let twice = format!("{good}\nstream,1/15360");
         assert!(FrameTable::parse(twice.as_bytes()).is_some());
         let disagreeing = format!("{good}\nstream,1/90000");
         assert!(FrameTable::parse(disagreeing.as_bytes()).is_none());
-        // A first frame that is no keyframe.
         assert!(
             FrameTable::parse(good.replace("packet,0,K__", "packet,0,___").as_bytes()).is_none()
         );
-        // Discarded lead-in packets are not frames; a trailing comma and an
-        // unknown start time (as a transport stream lists them) are fine.
         let with_lead_in = format!("packet,-1024,_D_,\npacket,-512,_D_,\n{good}")
             .replace("format,0.000000", "format,N/A");
         let table = FrameTable::parse(with_lead_in.as_bytes()).expect("a table");
@@ -406,14 +342,11 @@ mod tests {
         assert_eq!(plan.decoded_frames(), 38 + 2 + 6 + 11 + 24);
         assert_eq!(plan.sequential_frames(), 600);
         assert_eq!(plan.cost(), 81 + 5 * RUN_OVERHEAD_FRAMES);
-        // Five runs for a 20-second clip: not worth it; the stream is short.
         assert!(!plan.pays_off());
         assert_eq!(
             plan.segments[1].select_filter(),
             r"select='eq(pts\,24576)+eq(pts\,25088)'"
         );
-        // The run ends right after its last pick: a pick the seek missed
-        // costs the run its segment, not the rest of the stream.
         assert_eq!(plan.segments[1].end_pts(), 25089);
         assert_eq!(
             plan.segments[1].frame_filter(),
@@ -422,9 +355,6 @@ mod tests {
         assert_eq!(plan.segments[0].end_pts(), 37 * 512 + 1);
     }
 
-    /// Half an hour at 30 fps with a keyframe every 250 frames, sampled by
-    /// the loader's rule at a budget of 32: each pick is its own run, the
-    /// work is the picks' neighbourhoods, and the plan is a clear win.
     #[test]
     fn a_long_clip_sampled_sparsely_is_a_clear_win() {
         let total = 54_000;
@@ -437,7 +367,6 @@ mod tests {
         assert!(decoded <= 32 * 250, "{decoded}");
         assert!(plan.cost() * 2 <= total, "{}", plan.cost());
         assert!(plan.pays_off());
-        // The last pick is the last frame, 249 frames behind its keyframe.
         let last = plan.segments.last().expect("a run");
         assert_eq!(last.decoded_frames, 250);
         assert_eq!(last.seek_seconds, "1791.666667");
@@ -447,8 +376,6 @@ mod tests {
     #[test]
     fn a_plan_that_is_no_clear_win_does_not_pay_off() {
         let table = FrameTable::parse(listing(600, 48, "0.000000").as_bytes()).expect("a table");
-        // Every keyframe owns a pick near its end: nearly the whole stream is
-        // decoded anyway, plus a run per keyframe.
         let picks: Vec<usize> = (0..600)
             .step_by(48)
             .map(|key| (key + 47).min(599))
@@ -457,8 +384,6 @@ mod tests {
         assert_eq!(plan.segments.len(), 13);
         assert_eq!(plan.decoded_frames(), 12 * 48 + 24);
         assert!(!plan.pays_off());
-        // One pick: the first keyframe's run is the whole plan, and it is
-        // only half the cost of the stream when the stream is long enough.
         let plan = SeekPlan::build(&table, 600, &[599]).expect("a plan");
         assert_eq!(plan.decoded_frames(), 24);
         assert!(plan.pays_off());

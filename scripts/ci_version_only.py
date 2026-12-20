@@ -79,10 +79,10 @@ class Verdict:
 
 
 def carriers(crv) -> dict[str, str]:
-    """Path -> kind of every file a bump may rewrite: the checker's crates, packages and mirrors,
-    the root manifest (its pins of the workspace crates) and the lock file."""
+    """Path -> kind of every file a bump may rewrite: the checker's crates, packages and mirrors
+    (retired ones included), the root manifest (its pins of the workspace crates) and the lock file."""
     kinds = {component.version_file: "toml" for component in (*crv.CRATES, *crv.PACKAGES)}
-    for mirror in crv.MIRRORS:
+    for mirror in (*crv.MIRRORS, *crv.RETIRED_MIRRORS):
         kinds[mirror.file] = "toml" if mirror.kind in ("cargo", "pyproject") else mirror.kind
     kinds[ROOT_MANIFEST] = "workspace"
     kinds[LOCK] = "lock"

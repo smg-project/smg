@@ -1,9 +1,15 @@
 # Two models, each bound with a sessions rule of its own over round-robin
-# among its workers under the overload thresholds. Each rule reads the key
-# from its own header, so a model that took the other's rule reads no key.
+# among its workers under the load limit of 8 waiting requests. Each rule
+# reads the key from its own header, so a model that took the other's rule
+# reads no key.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id, x-thread-id]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter: [healthy, not-overloaded]
@@ -17,6 +23,8 @@ bindings:
   - match: { model: mock-model }
     profile: default
     sessions: first_model
+    admission: worker_load
   - match: { model: other-model }
     profile: default
     sessions: second_model
+    admission: worker_load

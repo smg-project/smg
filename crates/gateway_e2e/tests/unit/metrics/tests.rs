@@ -65,7 +65,6 @@ fn a_series_sums_the_samples_that_carry_every_label_named() {
         Some(1.0)
     );
     assert_eq!(sum("smg_policy_spec_generation", &[]), Some(1.0));
-    // No sample: a label no sample carries, a value no sample has, a name the page lacks.
     assert_eq!(sum("smg_worker_requests_total", &[("zone", "a")]), None);
     assert_eq!(
         sum("smg_worker_requests_total", &[("model", "other")]),
@@ -77,12 +76,7 @@ fn a_series_sums_the_samples_that_carry_every_label_named() {
 #[test]
 fn a_matching_sample_cannot_satisfy_an_unsupported_metric() {
     let page = parse("jobs 1\n");
-    for (word, value) in [
-        ("of", "gateway"),
-        ("since", "start"),
-        ("until", "end"),
-        ("rose", "10"),
-    ] {
+    for (word, value) in [("since", "start"), ("until", "end"), ("rose", "10")] {
         for value in [value, "null"] {
             let text = format!("{{ name: jobs, is: 1, {word}: {value} }}");
             let want = serde_yaml::from_str(&text).unwrap();
@@ -93,9 +87,12 @@ fn a_matching_sample_cannot_satisfy_an_unsupported_metric() {
             );
         }
     }
+    let missing: Metric = serde_yaml::from_str("{ name: jobs, is: 1, of: null }").unwrap();
+    assert_eq!(series(&missing, &page, &str::to_string), Some(null_of()));
+    let named: Metric = serde_yaml::from_str("{ name: jobs, is: 1, of: g2 }").unwrap();
+    assert_eq!(series(&named, &page, &str::to_string), None);
 }
 
-/// A label's value is the text the file holds, whatever a number it would read as.
 #[test]
 fn a_label_value_out_of_quotes_reads_as_the_text_written() {
     let labels = |written: &str| {
@@ -121,7 +118,6 @@ fn a_label_value_out_of_quotes_reads_as_the_text_written() {
     }
 }
 
-/// The text format lets a tab stand between a sample's name and its value.
 #[test]
 fn a_tab_after_a_samples_name_reads_as_a_space_does() {
     let samples = parse("jobs\t3\njobs{queue=\"a\"}\t4\n");

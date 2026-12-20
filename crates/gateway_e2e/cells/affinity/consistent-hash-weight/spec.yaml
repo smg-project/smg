@@ -1,0 +1,17 @@
+# Consistent-hash scores rank 0 at 1.0 and rank 1 at 1 - 1/MAX_TARGETS, so
+# weight 40 outweighs least-load at weight 1 and keeps keys on the busy owner.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-session-id
+profiles:
+  weighted:
+    filter: [healthy]
+    score:
+      - consistent-hash: { weight: 40 }
+      - least-load: { weight: 1 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: weighted

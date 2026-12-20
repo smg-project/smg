@@ -1,45 +1,15 @@
-//! Inkling: a turn of messages, each opened by `<|message_model|>` and closed by `<|end_message|>`,
-//! and what a message is comes after its opener: `<|content_thinking|>` makes it the thought,
-//! `<|content_text|>` the answer, and a tool's name followed by `<|content_invoke_tool_json|>` a
-//! call, written as one JSON object `{"name": …, "args": {…}}`. The template writes an empty
-//! answer (`<|content_text|><|end_message|>`) before the calls when the turn has none, and every
-//! message of a turn in its own `<|message_model|>`. The generation prompt is `<|message_model|>`
-//! alone, whatever the request says: the template has no thinking switch (a system message carries
-//! the `reasoning_effort`), so the output starts where a message's kind is said, and the model
-//! writes the thought or not. With no prompt to replay, the output may supply the first opener
-//! itself. Everything the markers do not frame is the message's text. A kind
-//! said again inside a message's body is the kind, as the family's own parsers read it (the
-//! blocks are self-describing and may repeat in any order): `<|content_text|>` in the answer
-//! starts the answer's text over and in the thought starts the answer, `<|content_thinking|>` in
-//! the answer or in the thought opens a thought; none is the body's text, and none closes the
-//! message, which `<|end_message|>` closes wherever its kind was said again: the tag derivation
-//! tells a kind said again from a close (`Format::is_kind_switch`), so the answer tag and a
-//! forced call's tag end the thought at the message's close the model writes, and the thought's
-//! text under them still writes no kind marker. An engine that holds a JSON answer's grammar back
-//! until its own reasoning parser has seen the model's `<|content_text|>` lets the model write
-//! both there ([`Format::answer_grammar`]: the tag admits the thought and the marker before the
-//! schema for an engine that starts at the first token, and cannot tell the two starts apart).
-//! Recorded as `inkling` (thinkingmachines/Inkling); Inkling-Small and Inkling-NVFP4 ship the
-//! same template byte for byte and read with it. Inkling 2 writes the same messages from a
-//! template that opens no turn for the model, and reads with `inkling2`, which is these rows,
-//! the unopened row for that start and the opener read as framing inside a body.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Inkling: messages opened by `<|message_model|>` and closed by `<|end_message|>`, kind given
+//! after the opener; a kind said again in a body switches the kind and does not close the message.
 
 use crate::format::{CallSyntax, Emits, Format};
 
 /// The marker between a call's name and its object.
 pub const INVOKE_JSON: &str = "<|content_invoke_tool_json|>";
 
-/// The Inkling table.
 pub fn inkling() -> Format {
     rows(Format::new("inkling")).accepts_written_opener("message")
 }
 
-/// The family's rows on `format`: Inkling's terminals, states, transitions, call syntax and turn
-/// opener, which the tables of its two generations share: `inkling`, and `inkling2`, whose
-/// template opens no turn for the model and which adds the unopened row for it and the opener
-/// said again inside a body.
 pub(crate) fn rows(format: Format) -> Format {
     format
         .terminal("thinking", "<|content_thinking|>")
@@ -57,10 +27,8 @@ pub(crate) fn rows(format: Format) -> Format {
         .transition("reasoning", "end_message", "ended")
         .transition("content", "end_message", "ended")
         .transition("ended", "message", "header")
-        // The kind said again inside a body: the answer's marker starts its text over or, in the
-        // thought, starts the answer; the thought's opens a thought from either body. Framing, as
-        // from the header; the message closes where it did (the tag derivation reads these rows
-        // as no close: `Format::is_kind_switch`).
+        // The kind said again inside a body is framing, as from the header; the message closes
+        // where it did (the tag derivation reads these rows as no close: `Format::is_kind_switch`).
         .transition("content", "text", "content")
         .transition("content", "thinking", "reasoning")
         .transition("reasoning", "thinking", "reasoning")
@@ -84,10 +52,8 @@ mod tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the turn's first message opened, and nothing more.
     const PROMPT: &str = "<|message_model|>";
 
-    /// A recorded output: the thought, an empty answer, one call.
     const OUTPUT: &str = concat!(
         "<|content_thinking|>The user asks about Paris.<|end_message|><|message_model|>",
         "<|content_text|><|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>",
@@ -205,7 +171,6 @@ mod tests {
         assert_eq!(names(&events), ["get_weather", "get_stock_price"]);
         assert_eq!(arguments_of(&events, 0), "{\"city\":\"Paris\"}");
         assert_eq!(arguments_of(&events, 1), "{\"ticker\":\"AAPL\"}");
-        // The names before the markers are the template's framing.
         assert!(events.contains(&dropped("get_weather<|content_invoke_tool_json|>")));
         assert_eq!(malformed_count(&events), 0);
         assert!(matches!(
@@ -257,8 +222,6 @@ mod tests {
         assert_eq!(malformed_count(&events), 0);
     }
 
-    /// An output recorded from a request that declared no tools, as the gateway reads it then
-    /// (`Format::without_calls`): the thought in its message, the answer in the next.
     const RECORDED_THOUGHT_AND_ANSWER: &str = concat!(
         "<|content_thinking|>We need solve math problem. Shop sells pens at 3 for 2 dollars. ",
         "So price per pen = 2/3 dollars. 18 pens cost 18 * 2/3 = 12 dollars. Alternatively ",
@@ -266,14 +229,12 @@ mod tests {
         "<|message_model|><|content_text|>12<|end_message|>"
     );
 
-    /// The thought of [`RECORDED_THOUGHT_AND_ANSWER`].
     const RECORDED_THOUGHT: &str = concat!(
         "We need solve math problem. Shop sells pens at 3 for 2 dollars. So price per pen = 2/3 ",
         "dollars. 18 pens cost 18 * 2/3 = 12 dollars. Alternatively 18/3=6 groups, each 2 ",
         "dollars => 12. Answer: 12."
     );
 
-    /// Another recorded output of a request without tools, with a longer answer.
     const RECORDED_REWRITE: &str = concat!(
         "<|content_thinking|>The user wants to rewrite \"The meeting was postponed by the ",
         "manager\" in the active voice.\n\nOriginal: The meeting was postponed by the manager.\n",
@@ -283,8 +244,7 @@ mod tests {
         "<|content_text|>The manager postponed the meeting.<|end_message|>"
     );
 
-    /// A recorded output of a request without tools whose answer a JSON object was asked for:
-    /// the engine's grammar wrote the text marker again after the model's own.
+    /// The engine's grammar wrote the text marker again after the model's own.
     const RECORDED_JSON_ANSWER: &str = concat!(
         "<|content_thinking|>The user asks: \"Give the facts about Tokyo.\" The system ",
         "instruction says: \"Answer with a JSON object with the keys city, country and ",
@@ -305,7 +265,6 @@ mod tests {
         "\"Tokyo\", \"country\": \"Japan\", \"population\": \"13.9 million\"}<|end_message|>",
     );
 
-    /// One turn through the table as a request without tools reads it.
     fn run_without_tools(pieces: &[&str]) -> Vec<Event<'static>> {
         drive(
             &mut Engine::new(inkling().without_calls(), Declared::default()),
@@ -314,7 +273,6 @@ mod tests {
         )
     }
 
-    /// `text` one character at a time.
     fn characters(text: &str) -> Vec<String> {
         text.chars().map(String::from).collect()
     }
@@ -360,8 +318,6 @@ mod tests {
 
     #[test]
     fn without_tools_a_recorded_json_answer_carries_no_message_framing() {
-        // The second text marker stands inside the answer and says its kind again: framing,
-        // dropped as the message's is, and the answer is the bare JSON.
         for pieces in [
             vec![RECORDED_JSON_ANSWER.to_string()],
             characters(RECORDED_JSON_ANSWER),
@@ -404,10 +360,6 @@ mod tests {
 
     #[test]
     fn a_text_handed_on_without_its_thought_reads_its_answer_and_calls_as_recorded() {
-        // Recorded turns, each read twice with no prompt, as two readers in a row read a whole
-        // text: the first takes the thought and hands on its content, the second reads the
-        // answer and the calls of what it was handed. Inkling's prompt opens the turn; Inkling 2
-        // opens it itself, by the marker its table reads again inside a thought.
         let call = |name: &str, args: &str| {
             format!(
                 "<|message_model|>{name}<|content_invoke_tool_json|>{{\"name\":\"{name}\",\"args\":{args}}}<|end_message|>"
@@ -433,7 +385,6 @@ mod tests {
                 String::new(),
                 vec![paris, rome, ("get_stock_price", "{\"ticker\":\"MSFT\"}")],
             ),
-            // A thought first: it alone is taken out, with the marker that opens it.
             ("The user asks about Paris.", String::new(), vec![paris]),
         ];
         let malformed = |events: &[Event]| {
@@ -488,9 +439,6 @@ mod tests {
                 assert!(!malformed(&events), "{table}: {events:?}");
             }
         }
-        // The opener Inkling 2 reads again inside a thought is framing of the thought and goes
-        // with it: the text handed on holds the message's own opener and its close alone, and
-        // the second reader meets one empty message.
         let again = "<|message_model|><|content_thinking|>one<|message_model|>two<|end_message|>";
         let first = inkling2().without_calls_as_written();
         let prompt = first.unprompted(again);
@@ -519,11 +467,6 @@ mod tests {
     }
 }
 
-/// The JSON answer of a request without tools, from the outputs live cells recorded: what the
-/// table reads back of the answer tag's output ([`Format::answer_grammar`]) on an engine that
-/// starts the grammar at the first token, and on one that starts it after its own reasoning
-/// parser has seen the model's `<|content_text|>`, where the tag's optional thought and marker
-/// are open to the model once more and it writes the kind again.
 #[cfg(test)]
 mod answer_tests {
     use super::*;
@@ -534,10 +477,8 @@ mod answer_tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the turn's first message opened, and nothing more.
     const PROMPT: &str = "<|message_model|>";
 
-    /// The thought of a recorded JSON-schema answer (a bug-report triage), as the model wrote it.
     const TRIAGE_THOUGHT: &str = concat!(
         "The user wants me to triage a bug report: \"A typo in the footer: ",
         "Copyrigth.\"\n\nTriage means assessing severity, priority, category, and action ", // codespell:ignore copyrigth
@@ -549,13 +490,11 @@ mod answer_tests {
         "Maybe suggested fix\n\nKeep it concise and professional."
     );
 
-    /// The answer the schema shaped, as recorded.
     const TRIAGE_JSON: &str = concat!(
         "{\"severity\": \"low\", \"summary\": \"Typo in footer: 'Copyrigth' should be ", // codespell:ignore copyrigth
         "'Copyright'\", \"needs_followup\": true, \"owner\": \"frontend/content\"}"
     );
 
-    /// The thought of a recorded `json_object` answer (facts about a city), as the model wrote it.
     const CITY_THOUGHT: &str = concat!(
         "The user asks: \"Give the facts about Nairobi.\" The system instruction says: \"Answer ",
         "with a JSON object with the keys city, country and population.\"\n\nSo I need to ",
@@ -586,13 +525,9 @@ mod answer_tests {
         "4397073\n}\n\nThis is clean."
     );
 
-    /// The object the request asked for, as recorded.
     const CITY_JSON: &str =
         "{\n  \"city\": \"Nairobi\",\n  \"country\": \"Kenya\",\n  \"population\": 4397073\n}";
 
-    /// A recorded output of a request without tools, on an engine that started the grammar after
-    /// its reasoning parser had seen the model's text marker: the first thought, as the model
-    /// wrote it before the grammar started.
     const FIRST_THOUGHT: &str = concat!(
         "The user wants me to triage a bug report: \"A typo in the footer: Copyrigth.\"\n\nTriage ", // codespell:ignore copyrigth
         "means assessing severity/priority and categorizing the issue. I should consider:\n- What ",
@@ -603,8 +538,6 @@ mod answer_tests {
         "maintenance/release, quick win).\n\nKeep it concise and practical.",
     );
 
-    /// The second thought of that output: the tag's optional thought, which the model wrote where
-    /// the grammar started, inside the answer's message.
     const SECOND_THOUGHT: &str = concat!(
         "\nThe user asks to \"triage\" a very brief bug report: \"A typo in the footer: Copyrigth.\" ", // codespell:ignore copyrigth
         "I need to assess severity, priority, category, and recommended action.\n\nKey points:\n- ",
@@ -624,16 +557,11 @@ mod answer_tests {
         "still low.\n\nKeep it short.\n",
     );
 
-    /// The answer the schema shaped after the second thought, as recorded.
     const SECOND_THOUGHT_JSON: &str = concat!(
         "{\"severity\": \"low\", \"summary\": \"Cosmetic typo in footer text ('Copyrigth' → 'Copyright'). ", // codespell:ignore copyrigth
         "No functional impact.\", \"needs_followup\": false, \"owner\": \"UI/Content team\"}",
     );
 
-    /// A recorded output: the thought's message, then the answer's with the text marker written
-    /// twice. An engine that started the grammar after the model's own marker had it forced by
-    /// the tag's `begin` before the tag left the marker to the engine, and since then may have
-    /// the model write the optional marker again where the grammar starts.
     fn recorded(thought: &str, json: &str) -> String {
         format!(
             "<|content_thinking|>{thought}<|end_message|><|message_model|><|content_text|>\
@@ -641,10 +569,6 @@ mod answer_tests {
         )
     }
 
-    /// A recorded output: the thought's message, then the answer's opened and, where an engine
-    /// that starts the grammar after its reasoning parser hands over, the tag's optional thought
-    /// written as a second one, closed and the next message opened, with or without the optional
-    /// text marker, then the JSON and the message's close.
     fn recorded_with_a_second_thought(
         thought: &str,
         second: &str,
@@ -659,7 +583,6 @@ mod answer_tests {
         )
     }
 
-    /// The `Dropped { Wrapper }` events among `events` carrying `text`.
     fn dropped_count(events: &[Event], text: &str) -> usize {
         let dropped = Event::Dropped {
             text: Text::uncounted(text),
@@ -668,7 +591,6 @@ mod answer_tests {
         events.iter().filter(|event| **event == dropped).count()
     }
 
-    /// `output` whole, and one character at a time.
     fn chunkings(output: &str) -> [Vec<String>; 2] {
         [
             vec![output.to_string()],
@@ -676,7 +598,6 @@ mod answer_tests {
         ]
     }
 
-    /// `output` in two pieces, cut at every character boundary.
     fn cuts(output: &str) -> Vec<Vec<String>> {
         output
             .char_indices()
@@ -694,7 +615,6 @@ mod answer_tests {
         )
     }
 
-    /// The `Malformed` events, as (reason, bytes) pairs.
     fn malformed<'a>(events: &'a [Event<'_>]) -> Vec<(MalformedReason, &'a str)> {
         events
             .iter()
@@ -707,10 +627,6 @@ mod answer_tests {
 
     #[test]
     fn a_text_marker_written_twice_says_the_answers_kind_again_and_the_answer_reads_bare() {
-        // The second marker stands inside the answer and starts its text over: framing, dropped
-        // as the first is, with no malformed run; the answer is the bare JSON, whole and one
-        // character at a time, with the table and with the variant a request without tools reads
-        // with.
         for (thought, json) in [(TRIAGE_THOUGHT, TRIAGE_JSON), (CITY_THOUGHT, CITY_JSON)] {
             let output = recorded(thought, json);
             for format in [inkling(), inkling().without_calls()] {
@@ -732,13 +648,6 @@ mod answer_tests {
 
     #[test]
     fn a_second_thought_written_in_the_answer_is_a_thought_and_the_answer_reads_bare() {
-        // The thought's opener inside the answer opens a thought: its text is reasoning after the
-        // first thought's, its close and the next message's opener are framing, and so is the
-        // text marker the tag owes after the thought; the answer is the bare JSON, whole and one
-        // character at a time, with the table and with its no-tools variant. Without that
-        // marker, which the tag no longer admits, the JSON stands in the next message's header:
-        // the no-tools variant, whose header is content, still reads it as the answer; the table
-        // reads a call's name without a call, as the message says no kind.
         for opener in [true, false] {
             let output = recorded_with_a_second_thought(
                 FIRST_THOUGHT,
@@ -789,9 +698,6 @@ mod answer_tests {
 
     #[test]
     fn whitespace_before_a_text_marker_written_again_is_the_templates() {
-        // The whitespace the answer's stay holds before its first text ends with the stay the
-        // marker ends: the template's spacing, dropped, whole and one character at a time; the
-        // answer's text starts over after the marker.
         let output = "<|content_text|>\n<|content_text|>{}<|end_message|>";
         for pieces in chunkings(output) {
             let events = run(inkling(), &pieces);
@@ -810,10 +716,6 @@ mod answer_tests {
 
     #[test]
     fn a_kind_said_again_after_text_moves_the_body_as_the_familys_parsers_do() {
-        // The kind markers move between the bodies wherever they stand, as the family's own
-        // parsers read them: a thought opened inside the answer's text, a thought's opener
-        // inside a thought, the answer's marker inside a thought; none is the body's text. The
-        // message's opener inside a body has no row and stays out of place, counted as before.
         let output = "<|content_text|>Hi <|content_thinking|>more<|end_message|><|message_model|>\
                       <|content_text|>there<|end_message|>";
         for pieces in chunkings(output) {
@@ -857,12 +759,6 @@ mod answer_tests {
 
     #[test]
     fn the_answers_marker_inside_a_thought_starts_the_answer_as_the_familys_parsers_read_it() {
-        // The family's parsers switch to the answer at `<|content_text|>` wherever it stands, the
-        // thought included: the marker is framing, dropped, the text before it is the thought's,
-        // the text after it the answer's, the message closes where it did, and nothing is
-        // malformed; whole, one character at a time, and cut in two at every character, with the
-        // table and with its no-tools variant. Before the row, such an answer was the thought's
-        // text, with empty content and no malformed run.
         for (thought, json) in [("plan", "{\"a\":1}"), (TRIAGE_THOUGHT, TRIAGE_JSON)] {
             let output =
                 format!("<|content_thinking|>{thought}<|content_text|>{json}<|end_message|>");
@@ -887,10 +783,6 @@ mod answer_tests {
 
     #[test]
     fn the_kinds_may_repeat_in_any_order_inside_one_message() {
-        // Thought, answer, thought, answer, each kind said where it starts, in one message: the
-        // thoughts are one reasoning in two spans, the answers one content, every marker is
-        // framing, the message's close ends it, and nothing is malformed; whole and one
-        // character at a time, with the table and with its no-tools variant.
         let output = "<|content_thinking|>one<|content_text|>two<|content_thinking|>three\
                       <|content_text|>four<|end_message|>";
         for format in [inkling(), inkling().without_calls()] {
@@ -920,10 +812,6 @@ mod answer_tests {
 
     #[test]
     fn without_the_thought_the_kind_markers_stay_dropped() {
-        // The variant for a request that keeps the reasoning in the content shows the thought's
-        // text as content and none of the four markers, with and without tools: the kind markers
-        // frame the messages as much as a call, and their rows between the bodies change nothing
-        // of that.
         let recorded = recorded_with_a_second_thought(
             FIRST_THOUGHT,
             SECOND_THOUGHT,
@@ -956,9 +844,6 @@ mod answer_tests {
 
     #[test]
     fn without_tools_a_marker_in_the_header_is_no_marker_out_of_place() {
-        // The header is a state the no-tools variant made content: a marker with no row out of
-        // it is its text and adds no count of its own; the table feeds it to the call's header,
-        // which says what it is.
         let output = "<|message_model|><|content_text|>Hi<|end_message|>";
         for pieces in chunkings(output) {
             let events = run(inkling().without_calls(), &pieces);
@@ -974,9 +859,6 @@ mod answer_tests {
 
     #[test]
     fn the_answer_the_tag_leaves_the_model_reads_as_the_bare_answer() {
-        // What the tag admits once the marker is the engine's to write or to have consumed: the
-        // thought first or not, one text marker, the JSON, the message's close; each reads as the
-        // bare answer, whole and one character at a time.
         let thought =
             format!("<|content_thinking|>{TRIAGE_THOUGHT}<|end_message|><|message_model|>");
         for (output, json) in [
@@ -1003,10 +885,6 @@ mod answer_tests {
     }
 }
 
-/// A JSON answer (a `json_object` or `json_schema` response format), read with
-/// [`Engine::reads_json_answer`]: a marker's spelling inside one of the answer's strings is the
-/// answer's text, as the family's own parsers read it in their JSON mode, and a frame outside the
-/// strings still reads. The cases are the family's parsers' own, rendered through the table.
 #[cfg(test)]
 mod json_answer_tests {
     use super::*;
@@ -1018,10 +896,8 @@ mod json_answer_tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the turn's first message opened, and nothing more.
     const PROMPT: &str = "<|message_model|>";
 
-    /// Every spelling the table reads as a marker, the ignored one and the call's own included.
     const SPELLINGS: [&str; 6] = [
         "<|message_model|>",
         "<|content_thinking|>",
@@ -1031,7 +907,6 @@ mod json_answer_tests {
         INVOKE_JSON,
     ];
 
-    /// One turn through `format` as a JSON answer, from the prompt.
     fn read(format: &Format, pieces: &[&str]) -> Vec<Event<'static>> {
         drive(
             &mut Engine::new(format.clone(), Declared::default()).reads_json_answer(),
@@ -1040,8 +915,6 @@ mod json_answer_tests {
         )
     }
 
-    /// `output` read whole, one character at a time and at every two-way cut, with every byte in
-    /// one event and nothing malformed; what the table said.
     fn read_at_every_cut(format: &Format, output: &str) -> Said {
         let events = read(format, &[output]);
         assert_eq!(bytes(&events), output);
@@ -1049,7 +922,6 @@ mod json_answer_tests {
         the_same_at_every_cut(|pieces| read(format, pieces), output)
     }
 
-    /// The table, and the variant a request without tools reads with.
     fn tables() -> [Format; 2] {
         [inkling(), inkling().without_calls()]
     }
@@ -1069,9 +941,6 @@ mod json_answer_tests {
 
     #[test]
     fn without_the_option_the_spellings_move_the_table_as_before() {
-        // The table alone reads the quoted spellings as its markers: the thought's opener starts a
-        // thought inside the answer, and the quoted close ends the message early. The option is
-        // what a JSON answer needs, and nothing else changes.
         let output = r#"<|content_text|>{"literal":"<|content_thinking|>quoted<|end_message|>"}<|end_message|>"#;
         let events = drive(
             &mut Engine::new(inkling(), Declared::default()),
@@ -1085,10 +954,6 @@ mod json_answer_tests {
 
     #[test]
     fn every_spelling_survives_as_a_key_and_in_a_value_with_escapes_at_every_cut() {
-        // After a thought that holds an unmatched quote (a thought is not JSON: its close still
-        // moves), the answer spells every marker as a key and inside a value between an escaped
-        // quote, a doubled backslash and text outside ASCII, and the turn's end token follows the
-        // message's close outside the strings, dropped as ever.
         for spelling in SPELLINGS {
             let payload = format!(r#"{{"{spelling}":"α\"{spelling}\\\\終"}}"#);
             let output = format!(
@@ -1114,9 +979,6 @@ mod json_answer_tests {
 
     #[test]
     fn scalars_lists_and_strings_the_end_leaves_open_read_as_written() {
-        // A JSON answer that is a list, a bare string, a number, a word, and strings the stream's
-        // end leaves open (a cut spelling held by the scanner, an escaped quote before a close):
-        // every byte is the answer's text, at the end as in the middle.
         for payload in [
             r#"["<|message_model|>","<|end_message|>"]"#,
             r#""<|content_thinking|>""#,
@@ -1138,9 +1000,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_quoted_call_frame_starts_no_call_and_a_frame_outside_the_strings_does() {
-        // Tools offered: the answer's value spells a whole call frame, the tool's name, the call
-        // marker, the object and the message's close; none of it is a call or a close. The real
-        // frame in the next message is the call, as under any other answer.
         let quoted = concat!(
             "{\"note\":\"get_weather<|content_invoke_tool_json|>",
             "{\\\"name\\\":\\\"get_weather\\\",\\\"args\\\":{}}<|end_message|>\"}"
@@ -1161,8 +1020,6 @@ mod json_answer_tests {
             )]
         );
         assert!(matches!(said.finish, Some((FinishReason::Stop, 1))));
-        // Without tools the same output is the answer and then the frame as content between the
-        // dropped framing, as a request without tools reads a call the model writes anyway.
         let said = read_at_every_cut(&inkling().without_calls(), &output);
         assert_eq!(
             said.content,
@@ -1176,11 +1033,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_quoted_close_inside_a_calls_arguments_is_the_arguments_text() {
-        // The group's recorded case: the answer quotes the close, and the real call that follows
-        // quotes it again inside its arguments, after an escaped quote. The family's parser keeps
-        // the arguments whole under its JSON mode (a named-JSON call is one JSON value), and so
-        // does the table under the option; the table alone ends the call at the quoted close and
-        // reads the rest as content.
         let answer = "{\"note\":\"<|end_message|>\"}";
         let frame = concat!(
             "<|message_model|>get_weather<|content_invoke_tool_json|>",
@@ -1212,10 +1064,6 @@ mod json_answer_tests {
 
     #[test]
     fn an_unmatched_quote_in_a_kept_thought_moves_nothing() {
-        // A request that keeps the reasoning in the content: the thought is content for the
-        // client but still a thought for the quote state (the variant remade its state), so its
-        // odd quote opens no string, and the answer and the real call after it read as under any
-        // JSON answer; without tools the frame is content between the dropped framing.
         let frame = concat!(
             "<|message_model|>get_weather<|content_invoke_tool_json|>",
             "{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"}}<|end_message|>"
@@ -1242,9 +1090,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_stray_quote_after_the_calls_object_reads_as_without_the_option() {
-        // Bytes after the call's object closed are no JSON value: a stray quote among them is the
-        // surplus's text (one malformed run, as without the option), the close still ends the
-        // call, and the next message reads as before.
         let output = concat!(
             "<|content_text|>{\"a\":1}<|end_message|>",
             "<|message_model|>get_weather<|content_invoke_tool_json|>",
@@ -1270,9 +1115,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_quote_in_a_malformed_header_moves_nothing() {
-        // The tool's name before the marker is no JSON: a quote the model writes in a header that
-        // never comes to its marker is the header's text, the close still ends the malformed
-        // message, and the answer in the next message is content, as without the option.
         let output = concat!(
             "say \"hi<|end_message|>",
             "<|message_model|><|content_text|>{\"a\":1}<|end_message|>"
@@ -1296,9 +1138,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_quote_in_a_calls_header_that_reaches_its_marker_moves_nothing() {
-        // A quote in the name before the marker is the header's, not a string's: the object
-        // after the marker reads with its own quotes, its close ends the call, and the next
-        // message is content, as without the option.
         let output = concat!(
             "get\"weather<|content_invoke_tool_json|>",
             "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>",
@@ -1323,10 +1162,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_quote_after_a_lists_close_or_where_the_list_should_be_moves_nothing() {
-        // A table whose calls are one JSON list between markers: the text after the `]`, the text
-        // where the list should be (with or without a `[` before it) and text between two calls are
-        // no JSON value, so a quote in any of them is that text's, the closing marker ends the
-        // region, and the content after it reads as without the option, whole and at every cut.
         let table = crate::formats::llama_nemotron();
         let prompt = "<|start_header_id|>assistant<|end_header_id|>\n\n";
         for output in [
@@ -1366,11 +1201,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_quoted_close_inside_a_list_calls_arguments_is_the_arguments_text() {
-        // A table whose calls are one JSON list between markers: the engine hands the option to
-        // the list's assembler when it opens the call, so the closing marker's spelling inside an
-        // argument string is the string's text, the call reads whole and the text after the real
-        // close is content, whole and at every cut; the table alone ends the region at the quoted
-        // close. The case pins that hand-over: without it the list reads as without the option.
         let table = crate::formats::llama_nemotron();
         let prompt = "<|start_header_id|>assistant<|end_header_id|>\n\n";
         let output = concat!(
@@ -1410,9 +1240,6 @@ mod json_answer_tests {
 
     #[test]
     fn outside_the_strings_the_rows_move_as_before() {
-        // The answer's kind said again before the JSON (an engine that starts the grammar after
-        // the model's own marker), the template's whitespace before it, a thought's opener inside
-        // the answer before any string opens: the rows read them as without the option.
         let output =
             "<|content_text|>\n<|content_text|>{\"a\":\"<|content_text|>\"}<|end_message|>";
         for format in tables() {
@@ -1440,9 +1267,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_thought_is_not_json_and_its_quote_moves_nothing() {
-        // The quote state is the content's: a quote in the thought leaves the thought's markers
-        // their rows (the answer's marker inside the thought starts the answer), and the answer's
-        // own quote state starts fresh at the row into the content.
         let output = "<|content_thinking|>say \"hi<|content_text|>{\"a\":\"<|end_message|>\"}<|end_message|>";
         for format in tables() {
             let said = read_at_every_cut(&format, output);
@@ -1453,8 +1277,6 @@ mod json_answer_tests {
 
     #[test]
     fn the_variant_without_the_thought_reads_the_quoted_spellings_too() {
-        // A request that keeps the reasoning in the content and asks for a JSON answer: the
-        // thought's text is content and the four markers stay dropped, the quoted ones text.
         let output = "<|content_thinking|>plan<|end_message|><|message_model|>\
                       <|content_text|>{\"a\":\"<|content_thinking|>\"}<|end_message|>";
         for format in [
@@ -1469,10 +1291,6 @@ mod json_answer_tests {
 
     #[test]
     fn a_text_handed_on_keeps_a_spelling_quoted_in_a_calls_arguments() {
-        // Two readers in a row under the option: the first takes the thought and hands on its
-        // content, the second reads the call. A spelling quoted inside the call's arguments is
-        // the arguments' text for both, as for the table: the first reader opens no thought at a
-        // quoted opener and ends no message at a quoted close.
         let answer = |format: Format, pieces: &[&str]| {
             let prompt = format.unprompted(&pieces.concat());
             drive(
@@ -1483,7 +1301,6 @@ mod json_answer_tests {
         };
         for (format, opener) in [(inkling as fn() -> Format, ""), (inkling2, PROMPT)] {
             for spelling in SPELLINGS {
-                // The spelling stands in the second call of the turn: each call is read anew.
                 let args = format!("{{\"city\":\"{spelling}Paris\"}}");
                 let output = format!(
                     "{opener}<|content_text|>{{}}<|end_message|><|message_model|>get_time{INVOKE_JSON}{{\"name\":\"get_time\",\"args\":{{}}}}<|end_message|><|message_model|>get_weather{INVOKE_JSON}{{\"name\":\"get_weather\",\"args\":{args}}}<|end_message|>"
@@ -1507,9 +1324,6 @@ mod json_answer_tests {
                 );
                 assert_eq!(malformed(&events), [], "{spelling}: {events:?}");
             }
-            // The quote state follows the bytes of the value alone, as in the table: a quote in
-            // the name ahead of the marker, in a header that never reaches it or behind the
-            // object moves nothing, and the first reader still takes the next message's thought.
             let object = "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}";
             for call in [
                 format!("get\"weather{INVOKE_JSON}{object}"),

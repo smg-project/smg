@@ -1,8 +1,3 @@
-//! The informational RPCs: `HealthCheck` (the Python servicer's one-token
-//! probe of the scheduler), `GetModelInfo`, `GetServerInfo`, `GetLoads`.
-//! Metadata comes from the launcher's config (what the Python servicer reads
-//! off TokenSpeed's `ModelConfig` and `ServerArgs`) and from the handshake.
-
 use std::{sync::Arc, time::Duration};
 
 use engine_zmq_adapter::ZmqEngineClient;
@@ -20,23 +15,16 @@ use crate::{
     servicer::{proto_token_ids, RequestOrigin},
 };
 
-/// What `HealthCheck` says of a scheduler that answered the probe, or
-/// pushed anything while it was out (the Python servicer's words).
+/// What `HealthCheck` says of a scheduler that answered the probe, or pushed anything
+/// while it was out (the Python servicer's words).
 const PASSED: &str = "Health check passed";
 
-/// `HealthCheck`: unhealthy with the engine link down or the drain
-/// announced, as every wire; else the Python servicer's deep probe, a
-/// one-token request through [`generate::generate`], healthy once the
-/// scheduler pushed anything since the probe started or answered it,
-/// unhealthy the moment the probe fails, unhealthy at the servicer's bound
-/// with neither ([`health_probe::run`]). A disaggregated role (prefill,
-/// decode, encode) answers shallow, as the Python servicer does: its
-/// requests pair with a peer, so a lone probe would not reach the scheduler.
+/// A disaggregated role answers shallow, as the Python servicer does: its requests pair with a
+/// peer, so a lone probe would not reach the scheduler.
 pub(super) async fn health_check(state: &Arc<State>) -> ts::HealthCheckResponse {
     health_check_with(state, state.health_probe_timeout).await
 }
 
-/// [`health_check`] with the probe's bound given.
 pub(super) async fn health_check_with(
     state: &Arc<State>,
     timeout: Duration,
@@ -73,12 +61,7 @@ pub(super) async fn health_check_with(
     }
 }
 
-/// The probe, as the Python servicer sends it: one token from the prompt
-/// `[0]` at temperature zero under a `HEALTH_CHECK_` id, resolved at its
-/// first output. It is the servicer's own, counted neither as a client's
-/// request nor as load ([`RequestOrigin::HealthProbe`]). Dropping it before
-/// the output aborts the request on the scheduler, as a client's stream
-/// does.
+/// Dropping the probe before its output aborts the request on the scheduler.
 async fn probe(state: &Arc<State>) -> Result<(), Status> {
     let request = ts::GenerateRequest {
         request_id: health_probe::probe_request_id(),
@@ -104,8 +87,6 @@ async fn probe(state: &Arc<State>) -> Result<(), Status> {
     }
 }
 
-/// `GetModelInfo`: the launcher's config, with the handshake's context length
-/// as the fallback for a launcher that reported none.
 pub(super) fn model_info(state: &State) -> ts::GetModelInfoResponse {
     let model = &state.model;
     let max_context_length = state.shared.context_window(model.max_context_length);
@@ -136,9 +117,6 @@ pub(super) fn model_info(state: &State) -> ts::GetModelInfoResponse {
     }
 }
 
-/// `GetServerInfo`: the launcher's `server_args` (the Router's label source)
-/// and a `scheduler_info` of the handshake's capacity figures over the
-/// launcher's entries, as the Python servicer reports them.
 pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
     let model = &state.model;
     let ready = state.shared.ready();
@@ -190,20 +168,11 @@ pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
     }
 }
 
-/// `GetLoads`: the per-rank load piggybacked on engine output, in the gRPC
-/// response shape the Python servicer derives from the scheduler's load
-/// replies, including resident and pending uncached tokens when reported.
-/// The servicer estimates queued work only when the engine omits it, and
-/// supplies the throughput and hit rate from its own bookkeeping.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     if state.encode_role.is_some() {
-        // An encode worker has no scheduler: its engine runs the vision
-        // tower alone, with no running batch, no waiting queue and no KV
-        // cache, and its encode path feeds no load figure. The answer is
-        // the Python servicer's: no rank, an empty aggregate; the load
-        // record the relay and the records-only stream read from here is
-        // then none, so nothing is pushed for the role either.
+        // An encode worker has no scheduler, so it answers as the Python servicer does: no rank, an
+        // empty aggregate.
         return Ok(ts::GetLoadsResponse {
             timestamp: chrono::Utc::now().to_rfc3339(),
             version: "tokenspeed".to_string(),
@@ -215,8 +184,15 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     }
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let mut snapshot = client.get_loads_by_rank();
+    let now = std::time::Instant::now();
+    for load in &mut snapshot.loads {
+        if let Some(sampled_at) = load.sampled_at {
+            load.rebase_prefill_work(sampled_at, now);
+        }
+    }
     let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
-        client.get_loads_by_rank(),
+        snapshot,
         capacity.max_total_num_tokens,
         ranks,
         dp_rank,
@@ -241,12 +217,8 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     })
 }
 
-/// One rank's entry of [`loads`], built as that answer builds it and read
-/// alone: no timestamp, no version, no vector of the other ranks and this
-/// rank's estimate only, for the record the relay attaches to every batch
-/// and tick. `None` names the answer's first entry, rank 0 (a connected
-/// engine makes it a rank); a rank past the connected ones has no entry, and
-/// an encode worker has none at all (it answers `GetLoads` with no rank).
+/// `None` names rank 0; a rank past the connected ones has no entry, and an encode worker has none
+/// at all.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
@@ -290,10 +262,12 @@ fn reported_entry(
         max_running_requests: capacity.max_running_requests,
         token_usage: figures.usage,
         utilization: figures.usage,
-        // The direct TokenSpeed wire reports active pages, excluding
-        // retained cache (unlike the Python legacy GetLoad projection).
-        active_token_usage: Some(figures.usage),
+        // The direct TokenSpeed wire reports active pages, excluding retained cache, unlike the
+        // Python legacy GetLoad projection.
+        active_token_usage: Some(load.active_token_usage.unwrap_or(figures.usage)),
         num_resident_tokens: load.num_resident_tokens,
+        estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+        estimated_prefill_token_rate: load.estimated_prefill_token_rate,
         // The shared snapshot maps absence to zero; read the wire's presence here.
         num_waiting_uncached_tokens: client
             .engine_load_by_rank(load.dp_rank as u32)
@@ -308,8 +282,6 @@ fn reported_entry(
     }
 }
 
-/// A connected rank no load tail has reported yet: a zero-filled entry with
-/// the servicer's own figures for the rank (see [`rank_entries`]).
 fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     ts::SchedulerLoad {

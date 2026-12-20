@@ -1,5 +1,3 @@
-//! The pages behind a gateway's hello: what a leader restores of them, and a stream that owes them.
-
 use std::{sync::mpsc::channel, thread};
 
 use tonic::codegen::tokio_stream::StreamExt as _;
@@ -7,8 +5,6 @@ use tonic::codegen::tokio_stream::StreamExt as _;
 use super::*;
 use crate::service::controller::hello_pages::tests::counted;
 
-/// A `Hello` of the gateway on protocol 3 that counts `leases` on its
-/// pages.
 fn counting(leases: u32) -> proto::GatewayFrame {
     let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
         panic!("a Hello");
@@ -20,22 +16,15 @@ fn counting(leases: u32) -> proto::GatewayFrame {
     frame(0, Some(Frame::Hello(counts)))
 }
 
-/// One page of `leases` behind such a `Hello`, under the floor `floor`.
 fn paged(floor: u64, leases: Vec<proto::LeaseAssertion>, last: bool) -> proto::GatewayFrame {
     frame(floor, Some(Frame::HelloPage(page(leases, last))))
 }
 
-/// A leader that issued none of a gateway's leases learns them from the
-/// pages behind its `Hello`. The `Welcome` waits for the last page and
-/// counts what stands. A dispatched lease is on file, booked on its
-/// worker, and a later frame finds it; one that waited is filed by its
-/// own `Dispatched`.
 #[tokio::test]
 async fn a_new_leader_restores_the_leases_its_gateways_pages_list_ahead_of_its_welcome() {
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
-    // The store's term is the led one: the listed ids are of a term
-    // before it, an earlier leader's.
+    // The store's term is the led one: the listed ids are of a term before it, an earlier leader's.
     bed.store.set_term(1);
     let gateway = told(GATEWAY).gateway();
     let objects = Arc::clone(&bed.shared.objects);
@@ -375,11 +364,6 @@ async fn a_new_term_after_the_last_restore_batch_prevents_the_old_welcome() {
     aborted_before_welcome(session).await;
 }
 
-/// A leader that took none of a gateway's decisions learns its session
-/// pins from the pages too, behind the leases. The `Welcome` counts the
-/// pins that stand, and the session table holds each key on its page's
-/// worker. A pin on a worker this replica does not list is read and not
-/// restored.
 #[tokio::test]
 async fn a_new_leader_restores_the_pins_its_gateways_pages_list_behind_the_leases() {
     let mut bed = bed(PATIENT).await;
@@ -439,14 +423,6 @@ async fn a_new_leader_restores_the_pins_its_gateways_pages_list_behind_the_lease
     assert_eq!(pinned(43), Some([served, WorkerId(0)]));
 }
 
-/// A controller that starts anew numbers its workers anew: no page of the
-/// run before names a worker it lists by that worker's id. Each row of a
-/// page states the fingerprint of its worker's registration key beside
-/// the id, and the controller reads the row on the worker it registered
-/// under that key. The `Welcome` counts the lease and the pin, the lease
-/// books that worker, and the session's key is pinned on it. A row that
-/// states no key, as a gateway of a build before the field does, names a
-/// worker this controller does not list.
 #[tokio::test]
 async fn a_controller_started_anew_restores_a_lease_and_a_pin_by_their_workers_key() {
     let mut bed = bed(PATIENT).await;
@@ -464,7 +440,6 @@ async fn a_controller_started_anew_restores_a_lease_and_a_pin_by_their_workers_k
         Role::Single,
         WireModes::HTTP,
     );
-    // The id the run before gave the worker, and its key's fingerprint.
     let key = "http://a:8000";
     let (was, worker_key) = (identity(key, 77), fingerprint(key.as_bytes()));
     assert!(was != served && !bed.store.holds(was));
@@ -521,11 +496,6 @@ async fn a_controller_started_anew_restores_a_lease_and_a_pin_by_their_workers_k
     assert_eq!(pins(42), None, "it states no key");
 }
 
-/// A stream that is let go once its pages are restored, ahead of its
-/// `Welcome`, leaves those leases on file: its gateway's dial read no
-/// welcome inside its wait. The gateway's next hello pages the same leases.
-/// Its `Welcome` counts them as held, and each still books its worker
-/// once.
 #[tokio::test]
 async fn a_stream_let_go_ahead_of_its_welcome_leaves_its_restored_leases_for_the_next_hello() {
     let mut bed = bed(PATIENT).await;
@@ -586,10 +556,6 @@ async fn a_stream_let_go_ahead_of_its_welcome_leaves_its_restored_leases_for_the
     assert_eq!(MemoryStore::live(&bed.store, gateway), 2);
 }
 
-/// What ends a stream that owes its pages: a frame of another kind, a
-/// wait past the deadline, a `Hello` that counts past the bound, a page
-/// that reads wrong and a floor above the term on a page. None makes a
-/// session, and none restores a lease.
 #[tokio::test]
 async fn a_stream_that_owes_its_pages_is_ended_by_name_and_restores_nothing() {
     let mut bed = bed_with(PATIENT, None, Some(Duration::from_secs(1))).await;
@@ -653,9 +619,8 @@ async fn a_stream_that_owes_its_pages_is_ended_by_name_and_restores_nothing() {
             session.send(frame).await;
         }
         assert_eq!(session.status().await, (code, why.to_owned()));
-        // The page that reads wrong alone is refused in words that begin
-        // with the page's name: a link tells a refusal of its pages from
-        // one behind them by that word.
+        // The page that reads wrong alone is refused in words that begin with the page's name: a
+        // link tells a refusal of its pages from one behind them by that word.
         let named = why.starts_with(PAGE_NAMED);
         assert_eq!(named, code == Code::InvalidArgument, "{why}");
         assert!(!bed.present(Instant::now()), "{why}");
@@ -663,9 +628,6 @@ async fn a_stream_that_owes_its_pages_is_ended_by_name_and_restores_nothing() {
     }
 }
 
-/// A stream that waits for its pages reads the election's steps, as one
-/// that waits for its `Hello` does: it ends at the step that finds the
-/// fence closed.
 #[tokio::test]
 async fn a_stream_that_waits_for_its_pages_ends_at_the_step_that_finds_the_fence_closed() {
     let mut bed = bed(PATIENT).await;
@@ -686,12 +648,6 @@ async fn a_stream_that_waits_for_its_pages_ends_at_the_step_that_finds_the_fence
     );
 }
 
-/// The pages of a `Hello` come within six of its deadlines in all. A
-/// stream that hands one page inside each deadline is read on until that
-/// time ends. The wait for its next page ends there, short of that page's
-/// own deadline, and no gateway is welcomed. A page may list one pin
-/// alone, so without the bound a stream could owe its pages for as long
-/// as it counted pins.
 #[tokio::test(start_paused = true)]
 async fn a_stream_that_drips_its_pages_is_ended_by_their_whole_wait() {
     let mut bed = bed(PATIENT).await;
@@ -741,10 +697,6 @@ async fn a_stream_that_drips_its_pages_is_ended_by_their_whole_wait() {
     assert!(!bed.present(Instant::now()));
 }
 
-/// A session of the protocol before owes no page, whatever its `Hello`
-/// counts: it is welcomed at once, with no lease restored, as a controller
-/// of that protocol answers. A page it sends behind its `Welcome` ends it,
-/// as that controller ends it.
 #[tokio::test]
 async fn a_session_of_the_protocol_before_is_asked_for_no_page() {
     let mut bed = bed(PATIENT).await;
@@ -771,9 +723,6 @@ async fn a_session_of_the_protocol_before_is_asked_for_no_page() {
     assert_eq!(session.status().await.0, Code::Unimplemented);
 }
 
-/// A `Hello` of the gateway on `protocol` alone that counts neither a
-/// lease nor a pin, and says `resume` where `whole` says so: its `Hello`
-/// and pages state all that the gateway holds.
 fn counting_nothing(whole: bool, protocol: u32) -> proto::GatewayFrame {
     let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
         panic!("a Hello");
@@ -787,23 +736,8 @@ fn counting_nothing(whole: bool, protocol: u32) -> proto::GatewayFrame {
     frame(0, Some(Frame::Hello(states)))
 }
 
-/// A gateway whose process started again says `Hello` under its name
-/// inside its grace period. It holds nothing, so its `Hello` counts
-/// nothing, and it says that the `Hello` states all it holds (`resume`).
-/// The leader releases the dispatched lease that the process before left
-/// on file: behind the `Welcome`, which restores none, the worker's load
-/// and the gateway's live leases read nothing.
-///
-/// The same `Hello` without the word releases nothing. A gateway of a
-/// build before the word sends it so, and so does one that cut its list
-/// short: the controller cannot tell either from a gateway that holds
-/// nothing. Nor does the word release a thing on a session of the
-/// protocol before: such a session counts no lease, so its `Hello` states
-/// nothing of what its gateway holds.
 #[tokio::test]
 async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_left() {
-    // The word, the session's protocol, and what the worker's load and the
-    // gateway's live leases read behind the second `Welcome`.
     let forms = [
         (false, PROTOCOL_VERSION, (1, 1)),
         (true, PROTOCOL_VERSION, (0, 0)),
@@ -831,7 +765,6 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
         let load = || objects.object_of(served).expect("its object").load();
         let live = || MemoryStore::live(&bed.store, gateway);
 
-        // The gateway's first process: one request in flight on the worker.
         let mut first = open(bed.addr).await;
         first.send(counting(1)).await;
         first.send(paged(0, vec![said(1)], true)).await;
@@ -842,7 +775,6 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
         );
         assert_eq!((load(), live()), (1, 1));
 
-        // That process is gone, and a new one says Hello: it holds nothing.
         drop(first);
         let mut second = open(bed.addr).await;
         second.send(counting_nothing(whole, protocol)).await;
@@ -856,22 +788,60 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
     }
 }
 
-/// A gateway that keeps running holds a pin and no lease, and its leader
-/// still holds a pair of it whose end the gateway's link never reported.
-/// The gateway's next `Hello` counts the pin, and its page lists it alone.
-/// Where the `Hello` says that it and its pages state all it holds
-/// (`resume`), the pages' silence on pairs reads as none: the leader
-/// releases each dispatched side of the pair, and behind the `Welcome`
-/// both workers' loads and the gateway's live leases read nothing.
-///
-/// The same `Hello` without the word leaves the pair whole: a gateway of
-/// an older build lists none of the pairs it holds.
+#[tokio::test]
+async fn a_lease_no_hello_lists_is_freed_by_its_end_behind_the_welcome() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let load = || objects.object_of(served).expect("its object").load();
+    let live = || MemoryStore::live(&bed.store, gateway);
+    let said = proto::LeaseAssertion {
+        worker_id: served.0,
+        dispatched: true,
+        ..single(1)
+    };
+
+    let mut first = open(bed.addr).await;
+    first.send(counting(1)).await;
+    first.send(paged(0, vec![said], true)).await;
+    let answer = first.frame().await;
+    assert!(
+        matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+        "{answer:?}"
+    );
+    drop(first);
+
+    let mut second = open(bed.addr).await;
+    second.send(counting_nothing(false, PROTOCOL_VERSION)).await;
+    let answer = second.frame().await;
+    assert!(
+        matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+        "{answer:?}"
+    );
+    assert_eq!((load(), live()), (1, 1), "the Hello keeps the lease");
+    second
+        .send(frame(1, Some(Frame::Completed(a_completed(1, served)))))
+        .await;
+    // A second Hello is refused by name: the end before it was read.
+    second.send(hello(GATEWAY)).await;
+    assert_eq!(second.status().await.0, Code::FailedPrecondition);
+    assert_eq!((load(), live()), (0, 0), "its end frees it");
+}
+
 #[tokio::test]
 async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() {
     use crate::service::controller::hello_pages::tests::{pin_page, sided};
 
-    // The word, and what each worker's load and the gateway's live leases
-    // read behind the second `Welcome`.
     for (whole, left) in [(false, (1, 1, 1)), (true, (0, 0, 0))] {
         let mut bed = bed(PATIENT).await;
         bed.leads(1);
@@ -889,7 +859,6 @@ async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() 
         let load = |of: WorkerId| objects.object_of(of).expect("its object").load();
         let live = || MemoryStore::live(&bed.store, gateway);
 
-        // The gateway's session lists a pair in flight on both workers.
         let mut first = open(bed.addr).await;
         first.send(counting(2)).await;
         let pair = vec![
@@ -904,7 +873,6 @@ async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() 
         );
         assert_eq!((load(prefill), load(decode), live()), (1, 1, 1));
 
-        // Its next Hello counts a pin and no lease: the pair's end was lost.
         drop(first);
         let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
             panic!("a Hello");
@@ -943,4 +911,79 @@ async fn a_replaced_session_writes_no_lease_frame() {
         .expect("a second seat");
     assert_eq!(current.if_seated(|| 1).await, Some(1));
     assert_eq!(previous.if_seated(|| 1).await, None);
+}
+
+#[tokio::test]
+async fn a_welcome_counts_the_listed_leases_and_pins_restored_and_not_restored() {
+    use crate::{
+        service::controller::{decision_slots::DecideStats, metrics::LoadTotals, readiness::State},
+        store::StoreStats,
+    };
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let running = AppliedSpec::validate(&keyed_document(600, 60)).expect("a valid document");
+    bed.store.apply(running).expect("above the unbound start");
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let metrics = bed.shared.metrics();
+    let counted = || {
+        let scrape = metrics.render(
+            || State::Leader,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        [
+            ("leases", "restored"),
+            ("leases", "not_restored"),
+            ("pins", "restored"),
+            ("pins", "not_restored"),
+        ]
+        .map(|(listed, result)| {
+            let series = format!("smg_grand_central_hello_{listed}_total{{result=\"{result}\"}} ");
+            let line = scrape.lines().find(|line| line.starts_with(&series))?;
+            line.rsplit(' ').next()?.parse::<u64>().ok()
+        })
+    };
+    assert_eq!(counted(), [Some(0); 4], "the series stand before a Hello");
+
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: 2,
+        pin_count: 3,
+        ..said
+    };
+    let on = |worker: u64, id: u64| proto::LeaseAssertion {
+        worker_id: worker,
+        dispatched: true,
+        ..single(id)
+    };
+    let listed = proto::HelloPage {
+        pins: vec![
+            pin(41, served.0, 30),
+            pin(42, served.0 + 1, 30),
+            pin(43, served.0, 5),
+        ],
+        ..page(vec![on(served.0, 1), on(served.0 + 1, 2)], true)
+    };
+    let mut session = open(bed.addr).await;
+    session.send(frame(0, Some(Frame::Hello(counts)))).await;
+    session.send(frame(0, Some(Frame::HelloPage(listed)))).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (1, 2));
+    assert_eq!(counted(), [Some(1), Some(1), Some(2), Some(1)]);
 }

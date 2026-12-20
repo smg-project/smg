@@ -1,7 +1,3 @@
-//! Partition detection and handling
-//!
-//! Detects network partitions and handles state isolation and recovery
-
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -13,14 +9,12 @@ use tracing::warn;
 
 use super::service::gossip::{NodeState, NodeStatus};
 
-/// Partition detection configuration
+/// Settings for partition detection: how long a node may go unseen before it counts as
+/// unreachable, and how many reachable nodes make a quorum.
 #[derive(Debug, Clone)]
 pub struct PartitionConfig {
-    /// Timeout for considering a node unreachable (seconds)
     pub unreachable_timeout: Duration,
-    /// Minimum cluster size to consider a partition
     pub min_cluster_size: usize,
-    /// Quorum threshold (minimum nodes needed for quorum)
     pub quorum_threshold: usize,
 }
 
@@ -34,18 +28,13 @@ impl Default for PartitionConfig {
     }
 }
 
-/// Partition state
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionState {
-    /// Normal operation, no partition detected
     Normal,
-    /// Partition detected, but we have quorum
     PartitionedWithQuorum,
-    /// Partition detected, we don't have quorum
     PartitionedWithoutQuorum,
 }
 
-/// Partition detector
 #[derive(Debug)]
 pub struct PartitionDetector {
     config: PartitionConfig,
@@ -62,18 +51,18 @@ impl PartitionDetector {
         }
     }
 
-    /// Update last seen time for a node
+    /// Update last seen time for a node.
     pub fn update_last_seen(&self, node_name: &str) {
         let mut last_seen = self.last_seen.write();
         last_seen.insert(node_name.to_string(), Instant::now());
     }
 
-    /// Detect partition based on current cluster state
+    /// Classify the partition from the `Alive` nodes of `cluster_state` and when each was last
+    /// seen, and keep the result as the current state.
     pub fn detect_partition(&self, cluster_state: &BTreeMap<String, NodeState>) -> PartitionState {
         let now = Instant::now();
         let last_seen = self.last_seen.read();
 
-        // Count the alive nodes, the reachable among them and the unreachable
         let mut alive_count = 0;
         let mut reachable_count = 0;
         let mut unreachable_count = 0;
@@ -91,7 +80,6 @@ impl PartitionDetector {
             }
         }
 
-        // Determine partition state
         let state = if unreachable_count == 0 {
             PartitionState::Normal
         } else if reachable_count >= self.config.quorum_threshold {
@@ -100,7 +88,6 @@ impl PartitionDetector {
             PartitionState::PartitionedWithoutQuorum
         };
 
-        // Update current state
         *self.current_state.write() = state.clone();
 
         if state != PartitionState::Normal {
@@ -113,17 +100,15 @@ impl PartitionDetector {
         state
     }
 
-    /// Get current partition state
     pub fn current_state(&self) -> PartitionState {
         self.current_state.read().clone()
     }
 
-    /// Check if we have quorum
+    /// Whether `reachable_count` reaches the configured quorum threshold.
     pub fn has_quorum(&self, reachable_count: usize) -> bool {
         reachable_count >= self.config.quorum_threshold
     }
 
-    /// Get unreachable nodes
     pub fn get_unreachable_nodes(
         &self,
         cluster_state: &BTreeMap<String, NodeState>,
@@ -140,9 +125,7 @@ impl PartitionDetector {
             .collect()
     }
 
-    /// How long an alive node has gone unseen past the timeout: `None` while
-    /// it is reachable, that is seen within the timeout or not seen yet (a
-    /// new node).
+    /// `None` while the node is reachable: seen within the timeout or not seen yet (a new node).
     fn unreachable_for(
         &self,
         last_seen: &BTreeMap<String, Instant>,
@@ -153,7 +136,7 @@ impl PartitionDetector {
         (unseen >= self.config.unreachable_timeout).then_some(unseen)
     }
 
-    /// Check if we should continue serving (have quorum)
+    /// Whether the last detected state is normal or partitioned with a quorum.
     pub fn should_serve(&self) -> bool {
         let state = self.current_state.read();
         matches!(

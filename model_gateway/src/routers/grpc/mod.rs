@@ -1,5 +1,3 @@
-//! gRPC router implementations
-
 use axum::response::Response;
 use openai_protocol::chat::ChatCompletionRequest;
 
@@ -13,7 +11,6 @@ pub(crate) mod mode;
 pub(crate) mod multimodal;
 pub(crate) mod pipeline;
 pub(crate) mod proto_wrapper;
-/// Benchmark entry point for `dispatch_tickets`.
 #[cfg(any(test, feature = "test-util"))]
 pub use proto_wrapper::dispatch_ticket_life;
 pub(crate) mod regular;
@@ -29,25 +26,21 @@ pub(crate) mod testing;
 #[cfg(any(test, feature = "test-util"))]
 pub mod tokenizer_cache;
 pub mod utils;
-/// Benchmark entry points for `stream_state_machines`, `forced_call_stream` and
-/// `symphony_messages_stream`.
 #[cfg(any(test, feature = "test-util"))]
 pub use regular::streaming::bench::{EngineScript, ForcedChat, StreamBench};
 pub(crate) mod wire;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/worker_identity_tests/mod.rs"]
 mod worker_identity_tests;
-/// `policy_selection` benchmarks the stage's own placements here.
 #[cfg(any(test, feature = "test-util"))]
 pub use common::stages::SelectionBench;
 pub mod zmq_client; // ZMQ backend adapter behind the vLLM client surface
+mod zmq_loads;
 
 pub use multimodal::worker as worker_media;
 pub use proto_wrapper::{MultimodalData, TensorBytes};
 
 /// Python and serving use Symphony's Harmony rule for checkpoint `config.json` and worker cards.
-/// It matches architecture `GptOssForCausalLM`, Hugging Face model type `gpt_oss`, or
-/// `gpt-oss` anywhere in the ID (ASCII case insensitive).
 pub fn is_harmony_card(architectures: &[String], hf_model_type: Option<&str>, id: &str) -> bool {
     symphony::formats::table_for_card(architectures, hf_model_type, id)
         == Some(symphony::formats::Table::GptOss)
@@ -60,7 +53,6 @@ fn validate_text_only_output(request: &ChatCompletionRequest) -> Result<(), Box<
     }
 }
 
-/// Return the code and message for non-text output, which the gRPC backend cannot produce.
 /// Python chat rendering uses this check to reject the same requests as serving.
 pub fn text_only_output_refusal(request: &ChatCompletionRequest) -> Option<(&'static str, String)> {
     if request.return_audio == Some(true) {
@@ -90,13 +82,11 @@ pub fn text_only_output_refusal(request: &ChatCompletionRequest) -> Option<(&'st
 #[derive(Debug)]
 pub struct ProcessedMessages {
     pub text: String,
-    /// Rendered prompt tokens the provider does not bill.
     pub unbilled_prompt_tokens: u32,
     /// True if the prompt continues the final assistant message. A template that cannot
     /// continue it appends its text after the generation prompt instead.
     pub continued_final_message: bool,
-    /// The renderer added a generation header after the last turn. False for a continued
-    /// message or when the renderer honored a request to omit the header.
+    /// False for a continued message or when the renderer honored a request to omit the header.
     pub generation_prompt: bool,
 }
 

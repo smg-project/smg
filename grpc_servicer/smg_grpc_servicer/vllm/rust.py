@@ -292,6 +292,7 @@ def default_kv_events_config(
         ranks=int(getattr(args, "data_parallel_size", None) or 1),
         unless=unless,
         exclude=exclude,
+        replay=True,
     )
 
 
@@ -313,16 +314,23 @@ def engine_handshake_ports(args: argparse.Namespace) -> tuple[int, ...]:
     return (int(port) if port else DEFAULT_DATA_PARALLEL_RPC_PORT,)
 
 
-def _zmq_publisher_config(endpoint: str) -> Any:
-    """vLLM's configuration of its ZMQ KV event publisher at ``endpoint``: the
-    typed form once ``vllm.config`` is importable, else as the launcher's
-    parser takes it."""
+def _zmq_publisher_config(endpoint: str, replay_endpoint: str | None = None) -> Any:
+    """vLLM's configuration of its ZMQ KV event publisher at ``endpoint`` and
+    optional replay ROUTER at ``replay_endpoint``: the typed form once
+    ``vllm.config`` is importable, else as the launcher's parser takes it."""
+    kwargs: dict[str, Any] = {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": endpoint,
+    }
+    if replay_endpoint:
+        kwargs["replay_endpoint"] = replay_endpoint
     try:
         from vllm.config import KVEventsConfig
 
-        return KVEventsConfig(enable_kv_cache_events=True, publisher="zmq", endpoint=endpoint)
+        return KVEventsConfig(**kwargs)
     except ImportError:  # the launcher's parser hands the config over as JSON too
-        return {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": endpoint}
+        return kwargs
 
 
 def smg_media_options(

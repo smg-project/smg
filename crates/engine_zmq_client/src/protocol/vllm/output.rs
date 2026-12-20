@@ -1,12 +1,5 @@
 // Ported from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): protocol/output.rs.
-//
-// The semantic classification into RequestBatch / Utility / DpControl is
-// preserved; `utility_output` is typed (`UtilityOutput`) so replies route to
-// their callers.
-
-//! The engine's per-step outputs: request batches with each request's tokens, events and finish
-//! reason, utility replies routed to their callers, and data-parallel control messages.
 
 use std::collections::BTreeSet;
 
@@ -33,8 +26,7 @@ use crate::{
     },
 };
 
-/// The stop reason associated with a finished output. Python models this as
-/// `stop_reason: int | str | None`; narrowed here into a tagged enum.
+/// The stop token id or stop string that ended a finished output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StopReason {
@@ -42,21 +34,15 @@ pub enum StopReason {
     Text(String),
 }
 
-/// Reason a request finished. Mirrors Python `FinishReason` (integer-encoded).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
 #[repr(u8)]
 pub enum EngineCoreFinishReason {
-    /// A stop string was emitted.
     Stop = 0,
-    /// `max_tokens` or `max_model_len` was reached.
     Length = 1,
-    /// The request was aborted by the client.
     Abort = 2,
-    /// A request-level error occurred. The engine calls it retryable; from
-    /// 0.33 on it may name a cause that says whether this one is
-    /// ([`EngineCoreOutput::error`]).
+    /// The engine calls it retryable; from vLLM 0.33 on it may name a cause in
+    /// [`EngineCoreOutput::error`] that says whether this one is.
     Error = 3,
-    /// A repetitive token pattern was detected.
     Repetition = 4,
 }
 
@@ -76,31 +62,16 @@ pub struct EngineCoreEvent {
     pub timestamp: f64,
 }
 
-/// Engine-core output for a single request. Mirrors Python `EngineCoreOutput`
-/// (`array_like` — field order is the wire contract).
-///
-/// Logprobs and the pooling tensor are resolved out of their wire form (aux
-/// frames, raw views) by [`decode_engine_core_outputs`], so this type only
-/// ever carries decoded [`Logprobs`] and a resolved [`PoolingOutput`].
-///
-/// The payloads most outputs do not carry (the pooled tensor, the transfer
-/// parameters, the opaque trace, routing and sampling values, the
-/// speculative-decoding counters) ride boxed: an output is moved several
-/// times between the wire and its request's stream, and the per-request
-/// output channel stores 32 of them per block, so the inline size is what
-/// every token batch pays.
+/// Rare payloads ride boxed because the output channel stores 32 outputs per block, so inline
+/// size is paid by every token batch.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EngineCoreOutput {
     /// Local metadata copied from the enclosing batch; never serialized.
     pub batch_timestamp: Option<f64>,
-    /// The request's id, a view of the frame it was decoded within.
     pub request_id: FrameStr,
     pub new_token_ids: Vec<u32>,
-    /// Decoded sample logprobs for the newly generated positions.
     pub new_logprobs: Option<Logprobs>,
-    /// Decoded prompt logprobs for the scored prompt positions.
     pub new_prompt_logprobs_tensors: Option<Logprobs>,
-    /// The pooled tensor of a pooling request, set on its finishing output.
     pub pooling_output: Option<Box<PoolingOutput>>,
     pub finish_reason: Option<EngineCoreFinishReason>,
     pub stop_reason: Option<StopReason>,
@@ -108,31 +79,18 @@ pub struct EngineCoreOutput {
     pub kv_transfer_params: Option<Box<serde_json::Value>>,
     pub ec_transfer_params: Option<Box<serde_json::Value>>,
     pub trace_headers: Option<Box<OpaqueValue>>,
-    /// Breakdown of the scheduled prefill computation, set on the first output
-    /// of a newly scheduled prefill and elided for subsequent decode outputs.
     pub prefill_stats: Option<PrefillStats>,
     pub routed_experts: Option<Box<OpaqueValue>>,
     /// Number of NaNs seen in logits. Values above zero indicate corruption.
     pub num_nans_in_logits: u32,
-    /// Multimodal hashes the engine's receiver cache missed, so the frontend
-    /// resends those inputs.
     pub mm_cache_miss_hashes: Option<Vec<String>>,
-    /// Updated sampling mask (untyped for now).
     pub new_sampling_mask: Option<Box<OpaqueValue>>,
-    /// Per-request speculative-decoding counters, on the final output only
-    /// (vLLM `--per-request-spec-decode-metrics`).
     pub spec_decode_metrics: Option<Box<SpecDecodeMetrics>>,
-    /// The cause the engine names on an output it ends with
-    /// [`EngineCoreFinishReason::Error`] (vLLM 0.33 on); `None` where it
-    /// names none.
     pub error: Option<Box<RequestError>>,
 }
 
-/// vLLM's `RequestSpecDecodeMetrics` (a dataclass, so a msgpack map): the
-/// histogram of accepted draft tokens per verify step and the drafted total.
-/// Informational, so the wire decodes it leniently (see
-/// `WireEngineCoreOutput`): the per-step detail is optional, and a shape
-/// this struct does not know drops the metrics rather than the batch.
+/// A request's speculative-decoding counts as vLLM's `RequestSpecDecodeMetrics` map sends them:
+/// the accepted-token histogram, the drafted totals and the per-step counts.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpecDecodeMetrics {
@@ -144,26 +102,20 @@ pub struct SpecDecodeMetrics {
     pub per_step_drafted: Option<Vec<u32>>,
 }
 
-/// The cause an engine names on an output it ends with
-/// [`EngineCoreFinishReason::Error`]: vLLM's `RequestError` (a dataclass, so
-/// a msgpack map), sent from 0.33 on. The wire decodes it leniently, like
-/// [`SpecDecodeMetrics`]; a map that lacks the code or the message is not
-/// this cause and reads as absent.
+/// The cause an engine names on an output it ends with [`EngineCoreFinishReason::Error`]: vLLM's
+/// `RequestError` (a dataclass, so a msgpack map), sent from 0.33 on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestError {
-    /// The engine's class of the failure (`validation_error`,
-    /// `engine_paused`).
     code: String,
     message: String,
-    /// Whether the engine marks the request as one to send again; `false`
-    /// where the map has no mark, as the engine's own default is.
+    /// `false` where the map has no mark, as the engine's own default is.
     #[serde(default)]
     retryable: bool,
 }
 
 impl RequestError {
-    /// The engine's class of the failure: `validation_error` for a request
-    /// the engine refused (a constraint it could not compile), or another.
+    /// The engine's class of the failure: `validation_error` for a request the engine refused (a
+    /// constraint it could not compile), or another.
     pub fn code(&self) -> &str {
         &self.code
     }
@@ -174,10 +126,8 @@ impl RequestError {
     }
 }
 
-/// Decode an informational column without failing the frame: an explicit
-/// nil, a renamed or retyped field in a newer vLLM, or any other mismatch
-/// yields `None` for this output; nothing downstream needs the column to
-/// serve the request.
+/// Decode an informational column without failing the frame: a nil or any mismatch yields `None`
+/// for this output.
 fn lenient<'de, D, T>(deserializer: D) -> std::result::Result<Option<Box<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -188,8 +138,8 @@ where
 }
 
 impl SpecDecodeMetrics {
-    /// Accepted draft tokens over the request, as the Python servicer sums
-    /// them (`sum(j * n for j, n in enumerate(histogram))`).
+    /// Accepted draft tokens over the request, as the Python servicer sums them (`sum(j * n for j,
+    /// n in enumerate(histogram))`).
     pub fn accepted_tokens(&self) -> u64 {
         self.histogram
             .iter()
@@ -238,8 +188,6 @@ impl Serialize for EngineCoreOutput {
     }
 }
 
-/// Encode decoded logprobs back into their wire arrays (send path only: the
-/// mock engine and tests).
 fn wire_logprobs<E: serde::ser::Error>(
     logprobs: Option<&Logprobs>,
 ) -> std::result::Result<Option<WireLogprobs>, E> {
@@ -249,9 +197,7 @@ fn wire_logprobs<E: serde::ser::Error>(
         .map_err(serde::ser::Error::custom)
 }
 
-/// Raw Python/msgpack per-request output. Logprobs arrive here in wire form
-/// (inline raw views or aux-frame indices) and are resolved before the public
-/// [`EngineCoreOutput`] is built.
+/// Mirrors Python `EngineCoreOutput` (`array_like`); `WireEngineCoreOutputRef` writes this order.
 #[derive(Debug, Clone, PartialEq, Deserialize_tuple, DefaultFromSerde)]
 struct WireEngineCoreOutput {
     request_id: FrameStr,
@@ -280,28 +226,20 @@ struct WireEngineCoreOutput {
     routed_experts: Option<Box<OpaqueValue>>,
     #[serde(default)]
     num_nans_in_logits: u32,
-    /// Multimodal hashes the engine's receiver cache missed, so the frontend
-    /// resends those inputs.
     #[serde(default)]
     mm_cache_miss_hashes: Option<Vec<String>>,
-    /// Updated sampling mask (untyped for now).
     #[serde(default)]
     new_sampling_mask: Option<Box<OpaqueValue>>,
     #[serde(default, deserialize_with = "lenient")]
     spec_decode_metrics: Option<Box<SpecDecodeMetrics>>,
-    /// The engine's `prompt_token_id_logprobs` tensor: not read.
     #[serde(default)]
     prompt_token_id_logprobs: IgnoredAny,
-    /// The cause of an error finish, sent from 0.33 on: see [`RequestError`].
     #[serde(default, deserialize_with = "lenient")]
     error: Option<Box<RequestError>>,
 }
 
 impl WireEngineCoreOutput {
-    /// Resolve the wire-format logprobs using the aux frames.
     fn resolve(self, frames: &[Bytes]) -> Result<EngineCoreOutput> {
-        // A vLLM release from 0.33 on names the cause of an error finish in
-        // this column: it goes to the log and rides the output.
         if let Some(error) = &self.error {
             tracing::warn!(
                 request_id = self.request_id.as_str(),
@@ -344,8 +282,6 @@ impl WireEngineCoreOutput {
     }
 }
 
-/// Borrowed send-side view of [`WireEngineCoreOutput`]; keeps the wire field
-/// order without cloning the output being encoded.
 #[derive(Serialize_tuple)]
 struct WireEngineCoreOutputRef<'a> {
     request_id: &'a str,
@@ -370,39 +306,29 @@ struct WireEngineCoreOutputRef<'a> {
     error: Option<&'a RequestError>,
 }
 
-/// Raw Python/msgpack engine-core output envelope. Mirrors Python
-/// `EngineCoreOutputs` (`array_like`).
+/// Mirrors Python `EngineCoreOutputs` (`array_like`).
 #[derive(Debug, Clone, PartialEq, Deserialize_tuple, DefaultFromSerde)]
 struct WireEngineCoreOutputs {
     #[serde(default)]
     engine_index: u32,
-    /// Outputs grouped for this client in the current engine tick.
     #[serde(default, deserialize_with = "deserialize_tolerant_seq")]
     outputs: Vec<WireEngineCoreOutput>,
     #[serde(default)]
     scheduler_stats: Option<WireSchedulerStats>,
     #[serde(default)]
     timestamp: f64,
-    /// A utility RPC reply, tolerant of fields a newer engine appends.
     #[serde(default)]
     utility_output: Option<TrailingTolerant<UtilityOutput>>,
     #[serde(default)]
     finished_requests: Option<BTreeSet<String>>,
-    /// In DP mode, signals that the current wave finished and engines are paused.
     #[serde(default)]
     wave_complete: Option<u64>,
-    /// In DP mode, signals that a request arrived for an old wave and the next
-    /// wave needs to start in other engines.
     #[serde(default)]
     start_wave: Option<u64>,
 }
 
-/// The scheduler stats map as the engine sends it, as far as this client reads
-/// it: the load fields, which ride the batch unboxed as [`SchedulerStats`], and
-/// the connector's KV-transfer samples when the engine runs a KV connector
-/// (absent or nil otherwise), which ride boxed beside them. The rest of the map
-/// (cache hit counts, eviction samples, speculative-decoding, graph and
-/// performance stats) is skipped.
+/// The scheduler stats map as far as it is read; its KV-transfer samples are absent or nil when
+/// the engine runs no KV connector.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct WireSchedulerStats {
     num_running_reqs: u64,
@@ -484,19 +410,15 @@ pub struct RequestBatchOutputs {
     pub finished_requests: Option<BTreeSet<String>>,
 }
 
-/// The value a utility method returned, in vLLM's `UtilityResult` wire form
-/// `[type_info, value]`: `type_info` is `nil` unless the engine runs with
-/// `VLLM_ALLOW_INSECURE_SERIALIZATION` (pickled custom types, not decoded
-/// here).
+/// `type_info` is nil unless the engine runs with `VLLM_ALLOW_INSECURE_SERIALIZATION` (pickled
+/// custom types, not decoded here).
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub struct UtilityResult {
     pub type_info: OpaqueValue,
     pub value: OpaqueValue,
 }
 
-/// An engine's answer to a [`UtilityCall`](super::request::UtilityCall).
-/// Mirrors Python `UtilityOutput` (`array_like`): a set `failure_message`
-/// means the method raised and `result` is `None`.
+/// A set `failure_message` means the method raised and `result` is `None`.
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub struct UtilityOutput {
     pub call_id: i64,
@@ -526,8 +448,8 @@ impl UtilityOutput {
         }
     }
 
-    /// The call's outcome as vLLM's client resolves it: the failure message
-    /// when set, else the returned value.
+    /// The call's outcome: the failure message as `Err` when set, else the returned value, else an
+    /// `Err` saying the reply carried neither.
     pub fn into_outcome(self) -> std::result::Result<OpaqueValue, String> {
         match (self.failure_message, self.result) {
             (Some(message), _) => Err(message),
@@ -555,9 +477,8 @@ pub struct DpControlOutput {
     pub control: DpControlMessage,
 }
 
-/// Semantic engine-core output families. Python uses one product-shaped wire
-/// struct; the Rust protocol exposes the finite semantic families while keeping
-/// the same msgpack shape.
+/// One decoded engine-core output message: a request batch, a utility reply or a data-parallel
+/// control notice.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineCoreOutputs {
     RequestBatch(RequestBatchOutputs),
@@ -566,7 +487,6 @@ pub enum EngineCoreOutputs {
 }
 
 impl EngineCoreOutputs {
-    /// The request batch, if this is a `RequestBatch` variant.
     pub fn as_request_batch(&self) -> Option<&RequestBatchOutputs> {
         match self {
             Self::RequestBatch(batch) => Some(batch),
@@ -602,8 +522,6 @@ impl From<DpControlOutput> for EngineCoreOutputs {
 }
 
 impl WireEngineCoreOutputs {
-    /// Classify into the semantic enum, resolving per-request wire logprobs
-    /// against the aux `frames`.
     fn into_semantic(self, frames: &[Bytes]) -> Result<EngineCoreOutputs> {
         let Self {
             engine_index,
@@ -632,10 +550,8 @@ impl WireEngineCoreOutputs {
             start_wave,
         ) {
             (true, None, None, None) => {
-                // Resolved into a vector sized to the batch: a fallible
-                // `collect` cannot trust the iterator's length and starts at
-                // the allocator's minimum capacity (four outputs, about
-                // 1 KiB) for every message, most of which carry one output.
+                // A fallible `collect` cannot trust the iterator's length and starts at four
+                // outputs, while most messages carry one; size the vector to the batch.
                 let mut resolved = Vec::with_capacity(outputs.len());
                 for output in outputs {
                     resolved.push(output.resolve(frames)?);
@@ -676,8 +592,6 @@ impl WireEngineCoreOutputs {
     }
 }
 
-/// Borrowed send-side view of [`WireEngineCoreOutputs`]; keeps the wire field
-/// order without cloning the batch being encoded.
 #[derive(Serialize_tuple)]
 struct WireEngineCoreOutputsRef<'a> {
     engine_index: u32,
@@ -743,19 +657,14 @@ impl Serialize for EngineCoreOutputs {
     }
 }
 
-/// Decode one ordinary or multipart engine-core output message into the typed
-/// public protocol shape. Frame 0 is the primary msgpack; `frames[1..]` are the
-/// ordered aux tensor frames.
+/// Frame 0 is the primary msgpack; `frames[1..]` are the ordered aux tensor frames.
 pub fn decode_engine_core_outputs(frames: &[Bytes]) -> Result<EngineCoreOutputs> {
     let first_frame = frames.first().ok_or_else(|| Error::ExtValueDecode {
         message: "missing output frame".to_string(),
     })?;
 
-    // Decoded through `TrailingTolerant` so an envelope a newer engine grew
-    // past this struct still yields the fields this client knows; within the
-    // frame's scope, so an inline array is a slice of it, not a copy: the
-    // logprobs columns are read into their vectors below, before the frame
-    // drops, and a pooled tensor takes bytes of its own (`PoolingOutput::resolve`).
+    // `TrailingTolerant` skips fields a newer engine appended. Inline arrays decode as slices of
+    // the frame, so logprobs are read out and a pooled tensor takes its own bytes: none pins it.
     let wire = decode_within_frame(first_frame, || {
         decode_msgpack::<TrailingTolerant<WireEngineCoreOutputs>>(first_frame)
     })?;
@@ -773,14 +682,10 @@ mod tests {
         protocol::vllm::logprobs::{PositionLogprobs, TokenLogprob},
     };
 
-    /// vLLM's own `MsgpackEncoder` bytes (vLLM 0.30.1rc1) for
-    /// `EngineCoreOutputs(outputs=[EngineCoreOutput(request_id="emb-1",
-    /// new_token_ids=[], pooling_output=tensor([0.25, -1.5, 3.0]),
-    /// finish_reason=STOP)], finished_requests={"emb-1"})`: an 18-field
-    /// output (two past this struct) with the tensor inline as a raw-view ext.
+    /// Written by vLLM 0.30.1rc1's own `MsgpackEncoder`, not this crate's: an 18-field output
+    /// with the tensor inline as a raw-view ext.
     const VLLM_POOLING_OUTPUTS_INLINE: &str = "980091dc0012a5656d622d3190c0c093a7666c6f617433329103c70c030000803e0000c0bf0000404000c0c0c0c0c0c0c000c0c0c0c0c0cb415e4c4313f62b42c091a5656d622d31c0c0";
-    /// The same for `emb-2` with a 96-float tensor: over vLLM's 256-byte
-    /// inline threshold, so the primary frame carries aux index 1 instead.
+    /// Over vLLM's 256-byte inline threshold, so the primary frame carries aux index 1 instead.
     const VLLM_POOLING_OUTPUTS_AUX: &str = "980091dc0012a5656d622d3290c0c093a7666c6f6174333291600100c0c0c0c0c0c0c000c0c0c0c0c0cb415e4c4313f6c03dc091a5656d622d32c0c0";
 
     #[test]
@@ -797,14 +702,11 @@ mod tests {
         let output = &batch.outputs[0];
         assert_eq!(output.request_id, "emb-1");
         assert!(output.new_token_ids.is_empty());
-        // Pooling finishes as STOP on the tick that produced the output.
         assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Stop));
         let pooled = output.pooling_output.as_ref().expect("pooling output");
         assert_eq!(pooled.dtype(), "float32");
         assert_eq!(pooled.shape(), &[3]);
         assert_eq!(pooled.to_vector().unwrap(), vec![0.25, -1.5, 3.0]);
-        // The pooled tensor outlives the decode: its bytes are its own, not a
-        // slice that would pin the step's frame.
         let view = pooled.as_wire().data.as_raw_view().expect("inline view");
         assert!(
             !lies_within(&frame, view),
@@ -831,7 +733,6 @@ mod tests {
             .as_ref()
             .expect("pooling output");
         assert_eq!(pooled.shape(), &[96]);
-        // Zero-copy: the resolved payload aliases the aux frame.
         assert_eq!(
             pooled.as_wire().data.as_raw_view().unwrap().as_ptr(),
             aux.as_ptr()
@@ -865,9 +766,6 @@ mod tests {
         vec![Bytes::from(encode_msgpack(outputs).unwrap())]
     }
 
-    /// `spec_decode_metrics` is informational: the per-step lists may be nil,
-    /// unknown keys are ignored, and a retyped field drops the metrics for
-    /// that output without failing the batch.
     #[test]
     fn spec_decode_metrics_decode_leniently() {
         use rmpv::Value;
@@ -893,7 +791,6 @@ mod tests {
             Some(&metrics)
         );
 
-        // Rewrite the encoded metrics map (the output array's one map).
         type MapEdit = dyn Fn(&mut Vec<(Value, Value)>);
         let re_encode = |edit: &MapEdit| {
             let mut value = decode_value(&encoded_frame(&outputs)[0]).unwrap();
@@ -996,7 +893,6 @@ mod tests {
 
     #[test]
     fn decode_resolves_logprobs_from_aux_frames() {
-        // Aux frames carry the three logprob arrays; frame 0 is the primary.
         let token_ids = Bytes::from(
             [7_i64, 8]
                 .into_iter()
@@ -1090,10 +986,6 @@ mod tests {
         );
     }
 
-    /// Golden replies from vLLM's own encoder (`vllm.v1.serial_utils.MsgpackEncoder`,
-    /// vLLM 0.30.1rc1): `EngineCoreOutputs(engine_index=1, timestamp=1.5,
-    /// utility_output=UtilityOutput(0x0123456789ABCDEF, result=UtilityResult(True)))`,
-    /// then the failure and `UtilityResult(None)` shapes.
     #[test]
     fn decode_utility_replies_as_vllm_encodes_them() {
         let call_id = 0x0123_4567_89AB_CDEF;
@@ -1195,7 +1087,6 @@ mod tests {
         assert!(error.to_string().contains("invalid wire shape"), "{error}");
     }
 
-    /// The positional array a value encodes to.
     fn wire_array<T: Serialize + std::fmt::Debug>(value: &T) -> Vec<rmpv::Value> {
         match decode_value(&encode_msgpack(value).unwrap()).unwrap() {
             rmpv::Value::Array(array) => array,
@@ -1211,8 +1102,6 @@ mod tests {
 
     #[test]
     fn decode_tolerates_wire_arrays_longer_than_the_struct() {
-        // A newer engine appends fields to both the envelope and each output;
-        // the elements this client knows must still decode.
         let mut output = wire_array(&EngineCoreOutput {
             request_id: "req-1".into(),
             new_token_ids: vec![7],
@@ -1237,13 +1126,6 @@ mod tests {
         );
     }
 
-    /// `EngineCoreOutput("req-1", [], finish_reason=FinishReason.ERROR,
-    /// error=RequestError(code="validation_error", message=...))` as a vLLM
-    /// 0.33 or 0.34 engine writes it: the positions this client knew, a nil
-    /// for `prompt_token_id_logprobs`, and the error as a map of its three
-    /// fields (a dataclass). The cause is read; a column of another shape,
-    /// a map that lacks the code or the message among them, reads as absent
-    /// and the output still decodes.
     #[test]
     fn the_cause_an_engine_names_on_an_error_finish_is_read() {
         let decode = |error: rmpv::Value| {
@@ -1393,10 +1275,6 @@ mod tests {
         );
     }
 
-    /// A connector-equipped engine's `kv_connector_stats` ride beside the
-    /// load, as the connector keyed them; an engine without a connector (nil
-    /// or absent) and a report without a sample yield none. The send side
-    /// writes what the decode side reads.
     #[test]
     fn the_connectors_kv_transfer_samples_ride_beside_the_load() {
         use rmpv::Value;
@@ -1500,10 +1378,6 @@ mod tests {
         );
     }
 
-    /// The per-request output channel stores outputs 32 to a block and every
-    /// token batch is moved several times on its way to its stream, so the
-    /// payloads most outputs do not carry stay boxed: an output's inline size
-    /// is what every token batch pays.
     #[test]
     fn an_output_keeps_its_rare_payloads_boxed() {
         let inline = size_of::<EngineCoreOutput>();

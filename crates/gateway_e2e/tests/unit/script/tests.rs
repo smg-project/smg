@@ -3,7 +3,10 @@ use std::sync::mpsc;
 use serde_json::json;
 
 use super::*;
-use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+use crate::bed::tests::{
+    bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, with_standing_controller,
+    writing,
+};
 
 pub(super) fn bed() -> Bed {
     bed_of(&[
@@ -23,9 +26,7 @@ fn a_placeholder_is_filled_with_a_workers_address_or_a_requests_number() {
             "http://127.0.0.1:7001 and http://127.0.0.1:7002",
         ),
         ("${idle}", None, "http://127.0.0.1:7001"),
-        // A request's number fills a request's own text alone.
         ("key-${n}", None, "key-${n}"),
-        // A name that is no worker's, and a placeholder that never closes, stay as written.
         ("${gone} ${n}", Some(3), "${gone} 3"),
         ("open ${idle", Some(3), "open ${idle"),
         ("no placeholder", Some(3), "no placeholder"),
@@ -59,7 +60,6 @@ fn an_answer_says_its_code_and_itself_in_short() {
 fn the_gateways_share_of_a_workers_count_leaves_out_the_scripts_own_requests() {
     assert_eq!(gateways_share("busy", 26, 6).unwrap(), 20);
     assert_eq!(gateways_share("busy", 6, 6).unwrap(), 0);
-    // A count below the script's own is no share: it would hide requests.
     let fewer = format!("{:#}", gateways_share("busy", 5, 6).unwrap_err());
     assert_eq!(
         fewer,
@@ -67,8 +67,6 @@ fn the_gateways_share_of_a_workers_count_leaves_out_the_scripts_own_requests() {
     );
 }
 
-/// A server that takes one request, hands its head and body to the test,
-/// and answers it with no body.
 fn taking_one() -> (String, mpsc::Receiver<String>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -78,7 +76,6 @@ fn taking_one() -> (String, mpsc::Receiver<String>) {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = Vec::new();
         let mut part = [0_u8; 4096];
-        // The head, then as much body as it states.
         while !whole(&request) {
             let read = stream.read(&mut part).unwrap();
             request.extend_from_slice(&part[..read]);
@@ -90,7 +87,6 @@ fn taking_one() -> (String, mpsc::Receiver<String>) {
     (address, taken)
 }
 
-/// Whether a request's bytes hold its head and the body its head states.
 fn whole(request: &[u8]) -> bool {
     let text = String::from_utf8_lossy(request);
     let Some((head, body)) = text.split_once("\r\n\r\n") else {
@@ -133,7 +129,7 @@ async fn a_stated_load_goes_to_the_workers_admin_api_and_a_refusal_fails_it() {
     let mut bed = bed();
     let load = json!({ "num_waiting_reqs": 8 });
     let client = http::client().unwrap();
-    with_admin(&mut bed, "busy", &serving(|_| json!({})), "http:7002");
+    with_admin(&mut bed, "busy", &idle_admin("http:7002", 0), "http:7002");
     let busy = bed.worker("busy").unwrap().clone();
     bed.state_load(&client, &busy, &load).await.unwrap();
     let refusing = writing(|_| {
@@ -168,8 +164,6 @@ async fn a_held_send_waits_for_the_count_of_requests_ever_held_to_pass_its_own()
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
-    // One request is held already and eight were ever held. The held send's
-    // request is counted from the fifth read of the page on, once it has arrived.
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let arrived = Arc::new(AtomicBool::new(false));
@@ -204,11 +198,236 @@ expect:
     .unwrap();
     let client = http::client().unwrap();
     run(&cell, &mut bed, &client).await.unwrap();
-    // The baseline, four reads short of the rise, a fresh read for the
-    // gauge, and the script's end.
+    // The baseline, four reads short of the rise, a fresh read for the gauge, and the script's end.
     assert!(
         reads.load(Ordering::SeqCst) >= 7,
         "{} reads",
         reads.load(Ordering::SeqCst)
     );
+}
+
+#[tokio::test]
+async fn failing_receipt_collection_queries_each_worker_once() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let mut bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+    ]);
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let count_a = Arc::clone(&hits_a);
+    let count_b = Arc::clone(&hits_b);
+    let admin_a = writing(move |read| {
+        count_a.fetch_add(1, Ordering::SeqCst);
+        let body = if read == 0 {
+            json!({ "workers": [{ "worker": "http:7001", "requests": 1 }] })
+        } else {
+            json!({
+                "records": [{
+                    "seq": 1, "arrived_unix_ns": 100, "worker": "http:7001",
+                    "role": null, "request_id": "", "x_request_id": "e2e-1-one"
+                }],
+                "next": 1
+            })
+        }
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let admin_b = writing(move |read| {
+        count_b.fetch_add(1, Ordering::SeqCst);
+        if read == 0 {
+            let body = json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }).to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_string()
+        }
+    });
+    with_admin(&mut bed, "a", &admin_a, "http:7001");
+    with_admin(&mut bed, "b", &admin_b, "http:7002");
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    let cell = crate::cell::parse(
+        "
+shows: Receipt failure does not re-query workers.
+workers: [{ name: a }, { name: b }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (seen, ran) = run_to_end(&cell, &mut bed, &client).await;
+    assert!(ran.is_err());
+    assert_eq!(seen.receipts.workers_of("e2e-1-one"), ["a"]);
+    // One call each for `/admin/ops/all` in `finish_seen`, and one call each for `/admin/received`.
+    assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn generated_id_skips_later_sends_explicit_x_request_id() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 2);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    let cell = crate::cell::parse(
+        "
+shows: Later send explicitly uses the first generated id name.
+workers: [{ name: a }]
+script:
+  - send: { as: first }
+  - send: { as: second, headers: { x-request-id: e2e-1-first } }
+expect:
+  - answers: { of: first, status: 200 }
+  - answers: { of: second, status: 200 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (seen, ran) = run_to_end(&cell, &mut bed, &client).await;
+    ran.unwrap();
+    let first_id = &seen.answers["first"][0].id;
+    let second_id = &seen.answers["second"][0].id;
+    assert_eq!(second_id, "e2e-1-first");
+    assert_ne!(first_id, second_id);
+}
+
+#[tokio::test]
+async fn step_error_attaches_receipt_collection_failure_as_context() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let failing_admin = writing(|_| {
+        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string()
+    });
+    with_admin(&mut bed, "a", &failing_admin, "http:7001");
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    let cell = crate::cell::parse(
+        "
+shows: Script error preserves receipt collection error.
+workers: [{ name: a }]
+script:
+  - until: { metric: { name: smg_policy_admission_held, is: 99 }, within_ms: 50 }
+expect:
+  - received: { a: 0 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (_, ran) = run_to_end(&cell, &mut bed, &client).await;
+    let err = format!("{:#}", ran.unwrap_err());
+    assert!(err.contains("step 1"), "{err}");
+    assert!(
+        err.contains("receipts") && err.contains("500"),
+        "missing receipt collection error: {err}"
+    );
+}
+
+#[test]
+fn seen_serializes_marks_and_open_ended_in_milliseconds() {
+    let empty = serde_json::to_value(Seen::default()).unwrap();
+    assert!(empty.get("marks_ms").is_none(), "{empty}");
+    assert!(empty.get("open_ended_ms").is_none(), "{empty}");
+
+    let seen = Seen {
+        marks: BTreeMap::from([("start".to_string(), Duration::from_millis(250))]),
+        open_ended: BTreeMap::from([
+            (
+                "ahead".to_string(),
+                vec![Some(Duration::from_millis(6000)), None],
+            ),
+            ("held".to_string(), vec![None]),
+        ]),
+        ..Seen::default()
+    };
+    let serialized = serde_json::to_value(&seen).unwrap();
+    assert_eq!(serialized["marks_ms"], json!({ "start": 250 }));
+    assert_eq!(
+        serialized["open_ended_ms"],
+        json!({ "ahead": [6000, null], "held": [null] })
+    );
+}
+
+async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> Result<()> {
+    let cell = Cell {
+        script: cell.script[steps].to_vec(),
+        ..cell.clone()
+    };
+    let client = http::client().unwrap();
+    let (mut open, mut own, mut seen) = (JoinSet::new(), BTreeMap::new(), Seen::default());
+    let open_ended: OpenEnded = Arc::default();
+    let started = Instant::now();
+    run_steps(
+        &cell,
+        bed,
+        &client,
+        started,
+        &mut open,
+        &open_ended,
+        &mut own,
+        &mut seen,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_steps_of_the_controllers_name_reach_the_controllers_process() {
+    let root = tempfile::tempdir().unwrap();
+    let ready = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+    let readiness = writing(move |_| ready.to_string());
+    let mut bed = bed();
+    with_standing_controller(&mut bed, root.path(), &readiness).await;
+    let cell = crate::cell::parse(
+        "
+shows: A cell.
+controller: { replicas: [lead] }
+workers: [{ name: idle }, { name: busy }]
+script:
+  - pause: lead
+  - resume: lead
+  - kill: lead
+  - restart: lead
+  - pause: lead
+  - restart: lead
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let pid_file = root.path().join("lead.pid");
+    let pid = || std::fs::read_to_string(&pid_file).ok();
+    let first = pid().unwrap();
+    run_some(&cell, 0..2, &mut bed).await.unwrap();
+    assert_eq!(pid(), Some(first.clone()));
+    run_some(&cell, 2..3, &mut bed).await.unwrap();
+    assert_eq!(pid(), None);
+    run_some(&cell, 3..4, &mut bed).await.unwrap();
+    let second = pid().unwrap();
+    assert_ne!(second, first);
+    run_some(&cell, 4..6, &mut bed).await.unwrap();
+    assert!(pid().is_some_and(|third| third != second));
+    bed.stop().await;
 }

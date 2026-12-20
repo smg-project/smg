@@ -1,8 +1,3 @@
-//! The `Generate` RPC: the one request path. Takes the string stops the
-//! token-only scheduler cannot match, submits per-choice engine streams,
-//! matches the stops on the decoded output, and merges the choices into one
-//! response stream that the `Abort` RPC can end.
-
 use std::{sync::Arc, time::Instant};
 
 use engine_zmq_adapter::{
@@ -21,15 +16,11 @@ use crate::{
     BoxStream,
 };
 
-/// Handle one `Generate` request against the connected scheduler. `origin`
-/// says whose request it is, which decides what is counted
-/// ([`RequestOrigin`]).
 pub(super) async fn generate(
     state: &Arc<State>,
     mut req: ts::GenerateRequest,
     origin: RequestOrigin,
 ) -> Result<BoxStream<ts::GenerateResponse>, Status> {
-    // The request's arrival, the instant its latencies are measured from.
     let arrival = Instant::now();
     let client = state.shared.engine()?;
     if req.request_id.is_empty() {
@@ -49,9 +40,8 @@ pub(super) async fn generate(
         .sampling_params
         .as_ref()
         .map_or((false, 0), |sp| (sp.skip_special_tokens, sp.min_new_tokens));
-    // String stops leave the engine request (single-token ones become stop
-    // ids) and come back as this servicer's own obligation; the scheduler
-    // stops at EOS itself.
+    // String stops leave the engine request (single-token ones become stop ids) and are matched
+    // here; the scheduler stops at EOS itself.
     let tokenizer = state.tokenizer();
     let stops = req
         .sampling_params
@@ -69,12 +59,7 @@ pub(super) async fn generate(
     let subs = client
         .generate_tokenspeed_streams_for_model(req, state.model.grid_tensors())
         .await?;
-    // A client's request is in the load tracker's view (in flight on the
-    // rank its first choice went to, the choice that reports the prompt,
-    // from here until the engine's first output or the stream's end, each
-    // choice's prefill sampled on the servicer's clock from here to its
-    // first output: this wire carries no engine timing) and in the request
-    // metrics; the servicer's own health probe is in neither.
+    // Prefill is sampled on the servicer's clock because this wire carries no engine timing.
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
@@ -107,8 +92,6 @@ pub(super) async fn generate(
     };
     let mut choices = Choices::new();
     for sub in subs {
-        // Each choice decodes its own text: the matcher is per sequence, over
-        // the request's one build of its stops.
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
         // Each choice's engine request went to its own rank (an unpinned
         // fan-out is placed per choice): its tokens are credited there.
@@ -142,8 +125,6 @@ pub(super) async fn generate(
     ))
 }
 
-/// What this wire makes of a choice's items: the TokenSpeed-proto response
-/// under the request's id.
 struct TokenSpeedShape;
 
 impl Shape for TokenSpeedShape {

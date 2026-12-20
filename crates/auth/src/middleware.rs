@@ -1,8 +1,3 @@
-//! Control plane authentication middleware.
-//!
-//! Provides middleware for authenticating and authorizing access to control plane APIs.
-//! Supports both JWT/OIDC tokens and API keys.
-
 use std::sync::Arc;
 
 use axum::{
@@ -21,28 +16,20 @@ use crate::{
     RequestId,
 };
 
-/// Authenticated principal information.
 #[derive(Debug, Clone)]
 pub struct Principal {
-    /// Subject identifier (user ID, email, or API key ID)
     pub id: String,
 
-    /// Display name if available
     pub name: Option<String>,
 
-    /// Authentication method used
     pub auth_method: AuthMethod,
 
-    /// Assigned role
     pub role: Role,
 }
 
-/// Authentication method used to authenticate the principal.
 #[derive(Debug, Clone)]
 pub enum AuthMethod {
-    /// JWT/OIDC token from external IDP
     Jwt { issuer: String },
-    /// API key for service accounts
     ApiKey { key_id: String },
 }
 
@@ -56,7 +43,6 @@ impl std::fmt::Display for AuthMethod {
 }
 
 impl AuthMethod {
-    /// The method's name in the audit lines and logs: `jwt` or `api_key`.
     fn kind(&self) -> &'static str {
         match self {
             AuthMethod::Jwt { .. } => "jwt",
@@ -76,39 +62,25 @@ impl<B> PrincipalExt for http::Request<B> {
     }
 }
 
-/// State for the control plane authentication middleware.
 #[derive(Clone)]
 pub struct ControlPlaneAuthState {
-    /// Authentication configuration, as the start read it.
     pub config: ControlPlaneAuthConfig,
 
-    /// The API keys in force: the configuration's at start, the key file's
-    /// after a reload.
     pub keys: ApiKeySet,
 
-    /// JWT validator (if JWT auth is configured)
     pub jwt_validator: Option<Arc<JwtValidator>>,
 
-    /// Audit logger
     pub audit_logger: AuditLogger,
 
-    /// The paths whose reads the `admin` role alone may make: a view that
-    /// shows what the `user` role's reads do not. The gate refuses a user
-    /// there like any other control-plane 403, denial line included.
     pub admin_only_reads: &'static [&'static str],
 
-    /// What a recorded mutation's task takes for its lifetime, when the
-    /// gateway hands one out: its in-flight count, so a shutdown drains the
-    /// task of a client that left as it drains a waiting one.
     pub mutation_hold: Option<Arc<dyn Fn() -> MutationHold + Send + Sync>>,
 }
 
-/// A hold a recorded mutation's task owns until its outcome line is written:
-/// whatever the gateway's shutdown drain waits on, released by its drop.
+/// A guard whose drop releases whatever the gateway waits on during shutdown.
 pub type MutationHold = Box<dyn std::any::Any + Send>;
 
 impl ControlPlaneAuthState {
-    /// Create a new control plane auth state.
     pub fn new(config: ControlPlaneAuthConfig, jwt_validator: Option<Arc<JwtValidator>>) -> Self {
         let audit_logger = AuditLogger::new(config.audit_enabled);
         let keys = ApiKeySet::new(config.api_keys.clone());
@@ -122,18 +94,14 @@ impl ControlPlaneAuthState {
         }
     }
 
-    /// The same state with `paths` as the reads the `admin` role alone may
-    /// make; the gateway names them where it attaches the layer.
+    /// Set the paths where even GET and HEAD require `Admin` when attaching the layer.
     #[must_use]
     pub fn with_admin_only_reads(mut self, paths: &'static [&'static str]) -> Self {
         self.admin_only_reads = paths;
         self
     }
 
-    /// The same state handing every recorded mutation's task a hold from
-    /// `take` for its lifetime; the gateway passes its in-flight count where
-    /// it attaches the layer, so the shutdown drain waits for a mutation
-    /// whose client left until its outcome line is written.
+    /// Supply a guard on the in-flight count so shutdown waits even if the client disconnects.
     #[must_use]
     pub fn with_mutation_hold(
         mut self,
@@ -143,12 +111,10 @@ impl ControlPlaneAuthState {
         self
     }
 
-    /// Whether a read of `path` needs the `admin` role.
     fn is_admin_only_read(&self, path: &str) -> bool {
         self.admin_only_reads.contains(&path)
     }
 
-    /// Create from config, initializing JWT validator if needed.
     pub async fn from_config(
         config: ControlPlaneAuthConfig,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -163,13 +129,8 @@ impl ControlPlaneAuthState {
         Ok(Self::new(config, jwt_validator))
     }
 
-    /// Try to initialize control plane auth from config.
-    ///
-    /// Returns `None` only when authentication is absent or disabled.
-    /// If JWT initialization fails, configured authentication remains required:
-    /// JWT credentials are unavailable, but explicit control-plane API keys
-    /// still work. JWT initialization is not retried; restart after correcting
-    /// the configuration or restoring the identity provider.
+    /// If JWT initialization fails, authentication stays mandatory and API keys still work; it is
+    /// not retried.
     pub async fn try_init(config: Option<&ControlPlaneAuthConfig>) -> Option<Self> {
         let config = config.filter(|c| c.is_enabled())?;
 
@@ -200,26 +161,19 @@ impl ControlPlaneAuthState {
         }
     }
 
-    /// Check if authentication is required.
     pub fn is_auth_required(&self) -> bool {
         self.config.is_enabled()
     }
 }
 
-/// Whether `method` reads: the `user` role may use it, and no outcome line
-/// follows its handler.
 fn is_read(method: &str) -> bool {
     matches!(method, "GET" | "HEAD")
 }
 
-/// Whether `role` may perform `method` on a control plane route: `admin`
-/// every method, `user` the read-only ones (GET and HEAD) unless the route
-/// is one of the admin-only reads (`admin_only`).
 fn role_allows(role: Role, method: &str, admin_only: bool) -> bool {
     role.is_admin() || (is_read(method) && !admin_only)
 }
 
-/// Log successful authentication.
 fn log_auth_success(
     principal: &Principal,
     auth_method: &str,
@@ -243,11 +197,7 @@ fn log_auth_success(
     audit_logger.log_success(&ctx, None);
 }
 
-/// The token of a `Bearer` credential in an `Authorization` header value.
-///
-/// The scheme is matched case-insensitively (RFC 7235: authentication scheme
-/// names are case-insensitive), followed by one or more spaces and a
-/// non-empty token. Returns `None` for any other scheme or an empty token.
+/// Accepts a case-insensitive `Bearer` scheme (RFC 7235) followed by one or more spaces.
 pub fn bearer_token(header_value: &str) -> Option<&str> {
     let (scheme, rest) = header_value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -257,12 +207,9 @@ pub fn bearer_token(header_value: &str) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-/// The request's audit facts, held apart from the request so they survive
-/// its move into the handler.
 struct Attempt {
     method: String,
     path: String,
-    /// The path is one of the reads the `admin` role alone may make.
     admin_only: bool,
     request_id: Option<String>,
 }
@@ -278,8 +225,6 @@ impl Attempt {
         }
     }
 
-    /// The role check: `None` when `role` may make this request, else
-    /// the 403 with the denial line written.
     fn refuse_by_role(
         &self,
         principal_id: &str,
@@ -310,8 +255,6 @@ impl Attempt {
         )
     }
 
-    /// Refuse the request: the audit line with `reason`, then a 401 whose
-    /// challenge names this listener's realm and whose body says `detail`.
     fn unauthorized(&self, audit_logger: &AuditLogger, reason: &str, detail: &str) -> Response {
         audit_logger.log_auth_failure(&self.method, &self.path, reason, self.request_id.as_deref());
         (
@@ -322,18 +265,8 @@ impl Attempt {
             .into_response()
     }
 
-    /// Admit `principal`, whichever credential proved it: the role check (a
-    /// 403 for a method the role may not use, or for a read kept to the
-    /// `admin` role), the admission line, the extension the handlers read,
-    /// the request itself and, for a request that is not a read, the outcome
-    /// line with the status the handler answered and the resource it named.
-    ///
-    /// A recorded mutation and its outcome line run as one spawned task, so a
-    /// client that leaves before the answer drops the wait and not the
-    /// record. The record owns the hold `take_hold` gives (the gateway's
-    /// in-flight count) and releases it after the line, so a shutdown drains
-    /// the task as it drains a waiting client's request. A task that ends
-    /// without an answer is recorded and answered as a 500.
+    /// Run each audited mutation and its [`OutcomeRecord`] in one task so a client
+    /// disconnect stops only the wait. Return 500 if joining the task fails.
     async fn admit(
         &self,
         audit_logger: &AuditLogger,
@@ -399,8 +332,6 @@ impl Attempt {
     }
 }
 
-/// What the outcome line of a recorded mutation says besides the status and
-/// the resource.
 struct OutcomeFacts {
     principal_id: String,
     kind: &'static str,
@@ -425,19 +356,12 @@ impl OutcomeFacts {
     }
 }
 
-/// The outcome line the task that runs a recorded mutation owes: written with
-/// the handler's answer, or at 500 with no resource when the handler
-/// panicked (the record is dropped on the unwind, whichever frame drops it).
-/// A record the runtime drops with the mutation in flight writes nothing: no
-/// client was answered a 500 and the handler's blocking work may still
-/// complete, so the admission line stands alone. The task owns it, so a
-/// client that leaves cannot skip it.
+/// If the runtime drops the record in flight without a panic, only admission is logged: no 500
+/// went to the client and blocking work may still complete.
 struct OutcomeRecord {
     facts: OutcomeFacts,
     written: bool,
-    /// The gateway's hold on its in-flight count, kept for its drop: a field
-    /// drops after `Drop::drop` has run, so the hold goes after the line,
-    /// whichever way the record goes.
+    /// Fields drop after `Drop::drop`, so any hold outlives the outcome log even on panic.
     _hold: Option<MutationHold>,
 }
 
@@ -464,27 +388,13 @@ impl Drop for OutcomeRecord {
     }
 }
 
-/// Control plane authentication middleware.
-///
-/// This middleware:
-/// 1. Extracts the Bearer token from the Authorization header
-/// 2. Attempts JWT validation first (if configured)
-/// 3. Falls back to API key validation (if configured)
-/// 4. Checks the principal's role against the request: `admin` for every
-///    method, `user` for the read-only ones (GET, HEAD) that are not kept
-///    to the `admin` role ([`ControlPlaneAuthState::with_admin_only_reads`])
-/// 5. Writes the admission audit line and, after the handler of a request
-///    that is not a read, the outcome line with its status and resource
-///
-/// Returns 401 Unauthorized if authentication fails.
-/// Returns 403 Forbidden if the principal's role does not allow the method,
-/// or the read is one kept to the `admin` role.
+/// Without configured authentication, pass requests through unchanged. If JWT validation fails on a
+/// token with three dot-separated parts, return 401 instead of trying API keys.
 pub async fn control_plane_auth_middleware(
     State(auth_state): State<ControlPlaneAuthState>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    // If no authentication is configured, allow through (backward compatibility)
     if !auth_state.is_auth_required() {
         return next.run(request).await;
     }
@@ -492,7 +402,6 @@ pub async fn control_plane_auth_middleware(
     let attempt = Attempt::of(&request, &auth_state);
     let audit_logger = &auth_state.audit_logger;
 
-    // Extract Bearer token from Authorization header
     let token = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -505,7 +414,6 @@ pub async fn control_plane_auth_middleware(
         return attempt.unauthorized(audit_logger, reason, reason);
     };
 
-    // Try JWT validation first
     if let Some(jwt_validator) = &auth_state.jwt_validator {
         match jwt_validator.validate(token).await {
             Ok(validated_token) => {
@@ -528,7 +436,6 @@ pub async fn control_plane_auth_middleware(
                     .await;
             }
             Err(e) => {
-                // 3 dot-separated parts => almost certainly a JWT; fail fast instead of trying API key.
                 if token.split('.').count() == 3 {
                     warn!("Invalid JWT provided: {}. Not falling back to API key.", e);
                     let reason = format!("Invalid JWT: {e}");
@@ -539,7 +446,6 @@ pub async fn control_plane_auth_middleware(
         }
     }
 
-    // Try API key validation
     if let Some(api_key_entry) = auth_state.keys.find(token) {
         let principal = Principal {
             id: api_key_entry.id.clone(),
@@ -560,7 +466,6 @@ pub async fn control_plane_auth_middleware(
             .await;
     }
 
-    // Authentication failed
     debug!("Control plane authentication failed: invalid token");
     attempt.unauthorized(
         audit_logger,

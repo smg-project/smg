@@ -393,8 +393,8 @@ Each refusal that prints "is not in this build" has an item here.
 - A worker's count of failed probes kept across a change of leader.
   A new leader counts from nothing, and no word on a standby's stream carries the count yet.
 
-- A rate limit's counts kept across a change of leader.
-  A new leader does not have the old leader's counts.
+- An exact rate limit across a change of leader.
+  A standby keeps the sampled spending and can miss charges made since the last sample.
 
 - A spec store with more than one controller.
   A standby gets its documents from a file only.

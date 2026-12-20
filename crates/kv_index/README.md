@@ -33,8 +33,11 @@ worker that holds it) and, per run, a coverage bitset with one bit per worker sl
 partial holders, `(worker, cutoff)` entries for workers that hold a prefix of the run. A worker is
 in the bitset or in the table, never both. A tail eviction lowers a cutoff or turns a full holder
 into a partial one; a prefix join adds a partial entry; a decode that extends a prefix to the end
-of the run promotes the worker back to the bitset. None of those split the run, so a popular
-prompt prefix stays one run however many workers hold different lengths of it.
+of the run promotes the worker back to the bitset. None of those splits the run by itself. Past
+16 partial holders a run is split at their median cutoff (where the arena and the run slab have
+room for the split), and the holders at or past the cut hold the prefix whole. So the table a
+lookup reads stays small, and a prompt head a whole fleet shares becomes a run of its own, whose
+holders are coverage bits.
 
 **Children at any offset.** A chain that diverges from a run becomes a child keyed by the offset
 and the next block hash in the run's child table (an open-addressing table in the arena, so the
@@ -42,9 +45,10 @@ root with tens of thousands of children inserts in constant time). The run itsel
 the divergence. This is what keeps the index's shape stable under the engines' churn: a request's
 decode blocks are private content stored under the prompt's last block, they diverge from the
 prompt chain at the prompt's end, and they die when the engine evicts them; as children they come
-and go without leaving a boundary in the prompt chain. Splits remain for the two cases that need
+and go without leaving a boundary in the prompt chain. Splits remain for the three cases that need
 one: a hole (a worker evicted a block in the middle of a chain it otherwise keeps, so the coverage
-genuinely changes at that position) and a store whose parent sits inside a run (a stale parent).
+genuinely changes at that position), a store whose parent sits inside a run (a stale parent), and
+a run past 16 partial holders (above).
 
 **Holes are exact.** Because coverage is uniform within a run, a worker that evicts a middle block
 stops covering the piece that holds it and nothing else; a lookup stops there for that worker and
@@ -144,11 +148,35 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   a clear, stores parent-first with the original fields, consecutive sequence numbers ending at
   the relay's cursor, cut atomically under the lock that admits batches; live events continue from
   the next sequence with no gap and no duplicate. A fresh gateway in front of warm engines starts
-  with their whole resident cache.
+  with their whole resident cache. Only the cut is taken in the subscribe call: the copy runs on
+  the blocking pool in steps of 16k slots, each a short hold of that lock, and a slot changed before
+  its step is copied as it stood at the cut. Subscribers from zero that come while a snapshot is
+  built or served share it, and get each rank's window since its cut after its chunks; a restart
+  since the cut, a window that no longer reaches back to it, a rank whose unknown count changed
+  since it (the chunks' `unknown_before` would be stale) or a failed build starts a snapshot of
+  their own.
 - **Slow joiner.** A ZMQ subscriber sees nothing published before it joined, so the relay asks the
   engine's replay for everything from zero at start, after a detected publisher restart, and when
   a subscription from zero finds it holding nothing; what the replay no longer has is marked in the
-  snapshot and the gateway keeps the rank degraded until the next resync.
+  snapshot and the gateway keeps the rank degraded until the next resync. The replay is asked a
+  page at a time, each page from after the last batch the pages before brought, and each page is
+  relayed as it comes: a vLLM replay ROUTER on ZMQ's default 1,000-message send high-water mark
+  (vLLM before v0.33) drops what the mark does not hold of its one-burst answer, end marker
+  included. An end marker on a page under the mark ends the replay; one replay, every page's waits
+  included, takes at most four replay timeouts and 64 pages, and a gap's replay stops at the gap's
+  end. A start replay cut short (a page failed or went silent, the budget ran out, or a page
+  started past where the one before stopped because the engine's buffer rolled between them) is
+  not resumed, since a later page could come from a restarted engine: the rest is filled as the
+  gap before the next live batch. A roll is not marked lost at once, since the live socket may
+  still hold the batches it skipped; the page that showed the roll is dropped and asked again by
+  that gap's fill, so what the engine evicts in between becomes holes. Until the next live batch,
+  an engine that went idle shows a window whose missing tail is not marked. When the replay
+  reached back to the publisher's first batch, the window reads as whole from it, and a subscriber
+  from zero gets that prefix from the history, without the tail and without a degraded mark; when
+  it did not, the subscriber gets a snapshot that marks what lies before the replay's start as
+  unknown, but not the tail. A live batch the replay already brought is a duplicate only if its
+  payload matches the replayed one byte for byte; any other payload under that sequence, the
+  counter back at 0 or 1 and the sequence the replay ended on included, is a restart.
 - **Publisher restarts** are read by rules that hold on every wire (the sequence goes backwards on
   the socket, the engine's startup clear arrives under a passed sequence, the counter is back at 0
   or 1 under a larger cursor); each ends live streams with `DATA_LOSS` and starts a new incarnation.
@@ -229,10 +257,21 @@ allocator: whole 8 MiB chunks, kept once taken), `smg_kv_index_slab_bytes`, `smg
 child table or hash array would outgrow an arena chunk, or the arena or the run slab is at its
 end);
 `smg_kv_event_batches_total{disposition}`, `smg_kv_event_gaps_total{outcome}`,
-`smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds`, `smg_kv_event_degraded_ranks`,
+`smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds` (omitting relay snapshot chunks), `smg_kv_event_degraded_ranks`,
 `smg_kv_event_subscriptions_total`; `smg_worker_stalled{reason}`,
 `smg_worker_stall_transitions_total`, `smg_worker_overload_fallback_total`,
-`smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{branch}`.
+`smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{selection,branch}`
+and `smg_cache_aware_match_ratio{selection}` (`selection` is the selection policy that decided,
+`cache-aware-default`, or `engine` for a placement of the policy engine);
+`smg_selection_decisions_total{selection,outcome}` (each prefill or single-worker pick of a
+tree or event decision, by its outcome against the deepest prefix a worker the decision read holds,
+as the tree or the index held it, not counting what the selection's accounting only predicts:
+`miss`, `deepest_holder`, `shallower_holder`, `non_holder`, or `not_deepest` where the decision
+gathered only the deepest holders, or a sample of them, so the pick's own prefix is unknown; it
+counts picks, a pick a later pass of the same request replaces included) and, on the gRPC router,
+`smg_selection_time_to_first_token_seconds{model,selection,outcome}` (the streamed answer's first
+token under the class of the pick its prompt went to: a single worker's, or a pair's prefill's; a
+decode pick records neither; `model` as `smg_router_ttft_seconds` labels the answer).
 
 ## Routing evidence per request
 
@@ -276,7 +315,9 @@ capture on, and they are independent of each other. A request header asks for it
     as a classic one: a pair's side is under that side's policy, and an entry whose profile the
     engine does not name, as one with no worker, is under the policy the settings name. Under a
     supplied policy document `policy` is the profile's own name, and empty where the engine names
-    none: the settings name nothing that runs there.
+    none: the settings name nothing that runs there. Custom profile names beyond 1,024 distinct
+    names per process or longer than 256 bytes collapse to `other`, sharing that label with a
+    profile literally named `other`.
   - The last entry is not always the response's `x-smg-routed-worker-id`. Under a document that
     picks a pair's decode behind its prefill, that decode may be decided again after the record is
     written: the record holds the prefill's entry alone. A decode the engine booked with its

@@ -1,5 +1,3 @@
-//! Comprehensive integration tests for OpenAI backend functionality
-
 use std::{
     collections::HashMap,
     sync::{
@@ -51,7 +49,6 @@ use crate::common::{
     test_app::{create_test_app_context, register_external_worker},
 };
 
-/// Helper function to create a minimal chat completion request for testing
 #[expect(clippy::unwrap_used, reason = "test helper with known-valid input")]
 fn create_minimal_chat_request() -> ChatCompletionRequest {
     let val = json!({
@@ -64,7 +61,6 @@ fn create_minimal_chat_request() -> ChatCompletionRequest {
     serde_json::from_value(val).unwrap()
 }
 
-/// Helper function to create a minimal completion request for testing
 fn create_minimal_completion_request() -> CompletionRequest {
     CompletionRequest {
         model: "gpt-3.5-turbo".to_string(),
@@ -109,11 +105,9 @@ fn test_tenant_meta() -> smg::middleware::TenantRequestMeta {
     RouteRequestMeta::new(TenantKey::from("test-tenant"))
 }
 
-/// Test basic OpenAI router creation and configuration
 #[tokio::test]
 async fn test_openai_router_creation() {
     let ctx = create_test_app_context().await;
-    // Register an external worker before creating the router
     register_external_worker(&ctx, "https://api.openai.com", None);
     let router = ExternalRouterAdapter::mount(smg_external_router::known::OPENAI, &ctx).await;
 
@@ -124,7 +118,6 @@ async fn test_openai_router_creation() {
     assert!(!router.is_pd_mode());
 }
 
-/// Test server info endpoint
 #[tokio::test]
 async fn test_openai_router_server_info() {
     let ctx = create_test_app_context().await;
@@ -147,14 +140,11 @@ async fn test_openai_router_server_info() {
     assert!(body_str.contains("openai"));
 }
 
-/// Test the models endpoint: a bearer token triggers upstream fan-out to the
-/// mock server.
 #[tokio::test]
 async fn test_openai_router_models() {
     let mock_server = MockOpenAIServer::new().await;
     let ctx = create_test_app_context().await;
     register_external_worker(&ctx, &mock_server.base_url(), None);
-    // Send a bearer token to trigger BYOK fan-out to the mock upstream.
     let req = Request::builder()
         .method(Method::GET)
         .uri("/models")
@@ -230,7 +220,6 @@ async fn test_openai_router_responses_with_mock() {
     register_external_worker(&ctx, &base_url, Some(vec!["gpt-4o-mini"]));
     let router = OpenAIRouter::new(&external_context(&ctx)).await.unwrap();
 
-    // Get storage from context (router uses this, not a separate storage)
     let storage = ctx.response_storage.clone();
 
     let request1 = ResponsesRequest {
@@ -280,7 +269,6 @@ async fn test_openai_router_responses_with_mock() {
         .await
         .unwrap()
         .expect("first response missing");
-    // Input is now stored as a JSON array of items
     assert!(stored1.input.is_array());
     let input_items = stored1.input.as_array().unwrap();
     assert_eq!(input_items.len(), 1);
@@ -288,7 +276,6 @@ async fn test_openai_router_responses_with_mock() {
     assert_eq!(input_items[0]["role"], "user");
     assert_eq!(input_items[0]["content"][0]["text"], "Say hi");
 
-    // Output is now stored in raw_response["output"] as a JSON array of items
     let output_val = &stored1.raw_response["output"];
     assert!(output_val.is_array());
     let output_items = output_val.as_array().unwrap();
@@ -304,7 +291,6 @@ async fn test_openai_router_responses_with_mock() {
         .expect("second response missing");
     assert_eq!(stored2.previous_response_id.unwrap().0, resp1_id);
 
-    // Output is now stored in raw_response["output"] as a JSON array
     let output_val2 = &stored2.raw_response["output"];
     assert!(output_val2.is_array());
     let output_items2 = output_val2.as_array().unwrap();
@@ -487,7 +473,6 @@ async fn test_openai_router_responses_streaming_with_mock() {
     register_external_worker(&ctx, &base_url, Some(vec!["gpt-5-nano"]));
     let router = OpenAIRouter::new(&external_context(&ctx)).await.unwrap();
 
-    // Get storage from context and seed a previous response
     let storage = ctx.response_storage.clone();
     let mut previous = StoredResponse::new(None);
     previous.id = ResponseId::from("resp_prev_chain");
@@ -531,7 +516,6 @@ async fn test_openai_router_responses_streaming_with_mock() {
     assert!(body_text.contains("response.completed"));
     assert!(body_text.contains("Once upon a streamed unicorn adventure."));
 
-    // Wait for the storage task to persist the streaming response.
     let target_id = ResponseId::from("resp_stream_123");
     let stored = loop {
         if let Some(resp) = storage.get_response(&target_id).await.unwrap() {
@@ -540,7 +524,6 @@ async fn test_openai_router_responses_streaming_with_mock() {
         sleep(Duration::from_millis(10)).await;
     };
 
-    // Input is now stored as a JSON array of items
     assert!(stored.input.is_array());
     let input_items = stored.input.as_array().unwrap();
     assert_eq!(input_items.len(), 1);
@@ -551,7 +534,6 @@ async fn test_openai_router_responses_streaming_with_mock() {
         "Tell me a bedtime story."
     );
 
-    // Output is now stored in raw_response["output"] as a JSON array of items
     let output_val = &stored.raw_response["output"];
     assert!(output_val.is_array());
     let output_items = output_val.as_array().unwrap();
@@ -584,7 +566,6 @@ async fn test_openai_router_responses_streaming_with_mock() {
     server.abort();
 }
 
-/// Test router factory with OpenAI routing mode
 #[tokio::test]
 async fn test_router_factory_openai_mode() {
     let routing_mode = RoutingMode::OpenAI {
@@ -605,7 +586,6 @@ async fn test_router_factory_openai_mode() {
     assert_eq!(router.router_type(), "openai");
 }
 
-/// Test that unsupported endpoints return proper error codes
 #[tokio::test]
 async fn test_unsupported_endpoints() {
     let ctx = create_test_app_context().await;
@@ -628,6 +608,7 @@ async fn test_unsupported_endpoints() {
         top_logprobs_num: None,
         token_ids_logprob: None,
         return_text_in_logprobs: false,
+        return_prompt_token_ids: false,
         stream: false,
         log_metrics: true,
         return_hidden_states: false,
@@ -677,19 +658,15 @@ async fn test_unsupported_endpoints() {
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
 }
 
-/// Test chat completion with mock OpenAI server
 #[tokio::test]
 async fn test_openai_router_chat_completion_with_mock() {
-    // Start a mock OpenAI server
     let mock_server = MockOpenAIServer::new().await;
     let base_url = mock_server.base_url();
 
     let ctx = create_test_app_context().await;
-    // Register the mock server worker and create router
     register_external_worker(&ctx, &base_url, None);
     let router = OpenAIRouter::new(&external_context(&ctx)).await.unwrap();
 
-    // Create a minimal chat completion request
     let mut chat_request = create_minimal_chat_request();
     chat_request.messages = vec![ChatMessage::User {
         ext: Default::default(),
@@ -698,7 +675,6 @@ async fn test_openai_router_chat_completion_with_mock() {
     }];
     chat_request.temperature = Some(0.7);
 
-    // Route the request
     let tenant_meta = test_tenant_meta();
     let response = router
         .route_chat(
@@ -709,7 +685,6 @@ async fn test_openai_router_chat_completion_with_mock() {
         )
         .await;
 
-    // Should get a successful response from mock server
     assert_eq!(response.status(), StatusCode::OK);
 
     let (_, body) = response.into_parts();
@@ -722,19 +697,15 @@ async fn test_openai_router_chat_completion_with_mock() {
     assert!(!chat_response["choices"].as_array().unwrap().is_empty());
 }
 
-/// Test full E2E flow with Axum server
 #[tokio::test]
 async fn test_openai_e2e_with_server() {
-    // Start mock OpenAI server
     let mock_server = MockOpenAIServer::new().await;
     let base_url = mock_server.base_url();
 
     let ctx = create_test_app_context().await;
-    // Register the mock server worker and create router
     register_external_worker(&ctx, &base_url, None);
     let router = OpenAIRouter::new(&external_context(&ctx)).await.unwrap();
 
-    // Create Axum app with chat completions endpoint
     let app = Router::new().route(
         "/v1/chat/completions",
         post({
@@ -763,7 +734,6 @@ async fn test_openai_e2e_with_server() {
         }),
     );
 
-    // Make a request to the server
     let request = Request::builder()
         .method(Method::POST)
         .uri("/v1/chat/completions")
@@ -796,7 +766,6 @@ async fn test_openai_e2e_with_server() {
     assert!(!response_json["choices"].as_array().unwrap().is_empty());
 }
 
-/// Test streaming chat completions pass-through with mock server
 #[tokio::test]
 async fn test_openai_router_chat_streaming_with_mock() {
     let mock_server = MockOpenAIServer::new().await;
@@ -805,7 +774,6 @@ async fn test_openai_router_chat_streaming_with_mock() {
     register_external_worker(&ctx, &base_url, None);
     let router = OpenAIRouter::new(&external_context(&ctx)).await.unwrap();
 
-    // Build a streaming chat request
     let val = json!({
         "model": "gpt-3.5-turbo",
         "messages": [
@@ -827,7 +795,6 @@ async fn test_openai_router_chat_streaming_with_mock() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    // Should be SSE
     let headers = response.headers();
     let ct = headers
         .get("content-type")
@@ -837,7 +804,6 @@ async fn test_openai_router_chat_streaming_with_mock() {
         .to_ascii_lowercase();
     assert!(ct.contains("text/event-stream"));
 
-    // Read entire stream body and assert chunks + DONE
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
@@ -846,7 +812,6 @@ async fn test_openai_router_chat_streaming_with_mock() {
     assert!(text.contains("[DONE]"));
 }
 
-/// A streaming request must keep the content type of an upstream JSON error.
 #[tokio::test]
 async fn test_openai_router_chat_streaming_preserves_json_error_content_type() {
     for status in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
@@ -915,20 +880,17 @@ async fn assert_streaming_json_error_content_type(status: StatusCode) {
     server.abort();
 }
 
-/// Test circuit breaker functionality
 #[tokio::test]
 async fn test_openai_router_circuit_breaker() {
     let ctx = create_test_app_context().await;
-    // A loopback port that refuses connections, held for the whole test.
-    // Every attempt fails at connect, with no resolver and no proxy involved,
-    // whatever the environment.
+    // A loopback port that refuses connections, held for the whole test, so every attempt fails at
+    // connect whatever the environment.
     let refused = RefusedAddress::reserve();
     register_external_worker(&ctx, &refused.http_url(), None);
     let router = OpenAIRouter::new(&external_context(&ctx)).await.unwrap();
 
     let chat_request = create_minimal_chat_request();
 
-    // First few requests should fail and record failures
     for _ in 0..3 {
         let tenant_meta = test_tenant_meta();
         let response = router
@@ -939,7 +901,6 @@ async fn test_openai_router_circuit_breaker() {
                 &chat_request.model,
             )
             .await;
-        // Should get either an error or circuit breaker response
         assert!(
             response.status() == StatusCode::INTERNAL_SERVER_ERROR
                 || response.status() == StatusCode::SERVICE_UNAVAILABLE
@@ -947,15 +908,9 @@ async fn test_openai_router_circuit_breaker() {
     }
 }
 
-/// Test that /v1/models returns models from registered workers' ModelCards
-///
-/// With the new worker-based design, models are returned from the WorkerRegistry
-/// and don't require calling external APIs. Auth headers are used for routing
-/// requests to workers, not for the models endpoint.
 #[tokio::test]
 async fn test_openai_router_models_from_registry() {
     let ctx = create_test_app_context().await;
-    // Register a non-external worker so the registry path returns it.
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://localhost:8000")
             .worker_type(WorkerType::Regular)
@@ -971,7 +926,6 @@ async fn test_openai_router_models_from_registry() {
     );
     ctx.worker_registry.register(worker);
 
-    // No bearer token → registry path returns local workers' models.
     let req = Request::builder()
         .method(Method::GET)
         .uri("/models")
@@ -1031,9 +985,8 @@ fn oracle_config_validation_accepts_dsn_only() {
     config.validate().expect("dsn-based config should validate");
 }
 
-/// The store-call bound is refused at zero by the validator, as the pool wait
-/// is: a configuration built outside the CLI (the Python bindings, a config
-/// by hand) is refused before the storage factory sees it.
+/// The store-call bound is refused at zero by the validator, so a configuration built outside the
+/// CLI is refused before the storage factory sees it.
 #[test]
 fn oracle_config_validation_refuses_a_zero_store_call_bound() {
     let config = RouterConfig::builder()

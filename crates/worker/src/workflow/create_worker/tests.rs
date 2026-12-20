@@ -1,5 +1,3 @@
-//! Cases for building a local registration's workers.
-
 use wfaas::WorkflowInstanceId;
 
 use super::*;
@@ -7,7 +5,7 @@ use crate::{
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::BasicWorker,
     jobs::WorkerJobAsker,
-    settings::RetryConfig,
+    settings::{RegistrationSettings, RetryConfig},
     test_support::{labels_of, BasicWorkerBuilder, ScriptedConnector, WorkerRegistry},
     worker::{OverloadUpdate, ProviderType, ResilienceUpdate, WorkerModels},
     workflow::{
@@ -80,7 +78,7 @@ async fn a_host_with_no_gateway_type_creates_a_worker() {
 
 #[tokio::test]
 async fn the_creation_reads_its_bounds_from_the_settings() {
-    let settings = crate::settings::RegistrationSettings {
+    let settings = RegistrationSettings {
         model_path: Some("/models/local".to_string()),
         model_aliases: labels_of(&[("m", "/models/local")]),
         retry: RetryConfig {
@@ -93,10 +91,10 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
             ..CircuitBreakerConfig::default()
         },
         circuit_breaker_enabled: false,
-        overload_defaults: OverloadThresholds {
+        overload_defaults: Some(OverloadThresholds {
             waiting_requests: Some(7),
             token_usage: Some(0.5),
-        },
+        }),
         health: HealthCheckConfig {
             timeout_secs: 13,
             ..HealthCheckConfig::default()
@@ -132,12 +130,86 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
     assert_eq!(metadata.health_config, settings.health);
     assert_eq!(metadata.zmq_startup_timeout, Duration::from_secs(29));
     assert_eq!(metadata.zmq_request_timeout, Some(Duration::from_secs(37)));
-    assert_eq!(metadata.overload, settings.overload_defaults);
+    assert_eq!(Some(metadata.overload), settings.overload_defaults);
     assert_eq!(worker.resilience().retry, settings.retry);
     assert!(!worker.resilience().retry_enabled);
     assert!(!worker.resilience().circuit_breaker_enabled);
     let worker = worker.as_any().downcast_ref::<BasicWorker>().unwrap();
     assert_eq!(worker.circuit_breaker_config(), settings.circuit_breaker);
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_registration_warns_once_per_dropped_overload_block_across_ranks() {
+    for (name, defaults, waiting_requests, token_usage) in [
+        ("queue", None, Some(4), None),
+        ("usage", None, None, Some(0.5)),
+        ("both", None, Some(4), Some(0.5)),
+        ("empty", None, None, None),
+        (
+            "classic",
+            Some(OverloadThresholds::default()),
+            Some(4),
+            Some(0.5),
+        ),
+    ] {
+        let settings = RegistrationSettings {
+            overload_defaults: defaults,
+            ..registration_settings()
+        };
+        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+        let mut spec = WorkerSpec::new(format!("http://user:secret@{name}:8000"));
+        let overrides = OverloadUpdate {
+            waiting_requests,
+            token_usage,
+        };
+        spec.overload = overrides;
+        let mut data = local_data(spec, ConnectionMode::Http, host);
+        data.discovered_labels = labels_of(&[("served_model_name", "m"), ("dp_size", "2")]);
+        data.dp_info = dp_info_from_labels(&data.discovered_labels).expect("two ranks");
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let step = CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect("create");
+        assert_eq!(step, StepResult::Success);
+        let workers = ctx.data.actual_workers.as_ref().expect("built workers");
+        assert_eq!(workers.len(), 2);
+        let expected = if defaults.is_some() {
+            overrides
+        } else {
+            OverloadUpdate::default()
+        };
+        for worker in workers {
+            let metadata = worker.metadata();
+            assert_eq!(metadata.spec.overload, expected, "{name}");
+            assert_eq!(
+                metadata.overload,
+                OverloadThresholds::resolve(&expected, defaults.unwrap_or_default()),
+                "{name}"
+            );
+        }
+    }
+    logs_assert(|lines: &[&str]| {
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("ignoring worker overload"))
+            .collect();
+        let names = ["queue", "usage", "both"];
+        let correct = names.iter().zip(&warnings).all(|(name, line)| {
+            line.contains("WARN")
+                && line.contains(&format!("http://***@{name}:8000"))
+                && line.contains("load_limits")
+                && !line.contains("secret")
+        });
+        if warnings.len() == names.len() && correct {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected one masked warning per dropped block, got {warnings:?}"
+            ))
+        }
+    });
 }
 
 #[tokio::test]
@@ -242,8 +314,6 @@ async fn api_registered_worker_keeps_the_fields_the_spec_accepted() {
     assert_eq!(spec.load_monitor_interval_secs, Some(3));
     assert_eq!(spec.resilience.max_retries, Some(7));
     assert_eq!(worker.resilience().retry.max_retries, 7);
-    // Resolved by this step rather than copied: the KV transfer keys
-    // leave the labels for their own fields, and no DP placement is set.
     assert_eq!(spec.kv_role.as_deref(), Some("kv_consumer"));
     assert!(!spec.labels.contains_key("kv_role"));
     assert_eq!(spec.labels["tier"], "gold");
@@ -251,10 +321,6 @@ async fn api_registered_worker_keeps_the_fields_the_spec_accepted() {
     assert_eq!(spec.dp_size, None);
 }
 
-/// What a registration records as engine-discovered is the engine's
-/// report minus every key the operator's config sets, whatever value the
-/// config carries: a config label equal to the engine's value is still
-/// the operator's, so a later refresh does not rewrite it as the engine's.
 #[tokio::test]
 async fn a_config_label_equal_to_the_engines_value_is_not_recorded_as_discovered() {
     let mut spec = WorkerSpec::new("http://worker:8000");
@@ -286,8 +352,6 @@ async fn a_config_label_equal_to_the_engines_value_is_not_recorded_as_discovered
     );
 }
 
-/// A registration of one model under the DP label, as a local HTTP worker
-/// before the engine's report is set on it.
 fn ranked_local_http_data() -> Data {
     let mut spec = WorkerSpec::new("http://worker:8000");
     spec.models = WorkerModels::Single(Box::new(ModelCard::new("m")));
@@ -295,10 +359,6 @@ fn ranked_local_http_data() -> Data {
     local_data(spec, ConnectionMode::Http, ordinary_host())
 }
 
-/// On a registration of several ranks the engine's report is mapped to the
-/// rank's space before the config's keys leave it: a DP label the config also
-/// names still sizes the window share the record carries, so a later
-/// refresh reads that share, not the whole engine window, as the engine's.
 #[tokio::test]
 async fn a_dp_label_the_config_also_sets_still_sizes_the_recorded_window_share() {
     let mut data = ranked_local_http_data();
@@ -329,10 +389,6 @@ async fn a_dp_label_the_config_also_sets_still_sizes_the_recorded_window_share()
     }
 }
 
-/// The width the worker's labels use sizes the record too when only the
-/// config names it: an operator's DP flag over an engine that reports no
-/// such label still leaves the engine's share, not its whole window, in
-/// the record, so a refresh reads the share as the engine's.
 #[tokio::test]
 async fn a_dp_flag_only_the_config_sets_sizes_the_recorded_window_share_too() {
     let mut data = ranked_local_http_data();
@@ -359,10 +415,6 @@ async fn a_dp_flag_only_the_config_sets_sizes_the_recorded_window_share_too() {
     }
 }
 
-/// The dedicated `kv_role` field follows the same precedence as the
-/// connector and engine id: it wins over the legacy label, and an empty
-/// value falls back to the label. A `POST /workers` carrying a top-level
-/// `kv_role` and no label used to lose the role here.
 #[test]
 fn dedicated_kv_role_wins_over_the_label() {
     let mut spec = WorkerSpec::new("http://worker:8080");
@@ -382,9 +434,6 @@ fn dedicated_kv_role_wins_over_the_label() {
     assert_eq!(role.as_deref(), Some("kv_consumer"));
 }
 
-/// A registration refused for a worker whose address carries userinfo
-/// names the address through the mask: the credential is in no refusal
-/// text (the job log prints the refusal beside the masked worker).
 #[tokio::test]
 async fn a_refusal_names_the_workers_address_through_the_mask() {
     let mut spec = WorkerSpec::new("http://user:secret@worker:8000");
@@ -408,10 +457,6 @@ async fn a_refusal_names_the_workers_address_through_the_mask() {
     );
 }
 
-/// A registration says once that a worker a gateway-shaped grammar reaches
-/// names no `constrained_decoding_start`: one line for the address, however
-/// many rank workers stand for it, and none for a worker whose spec sets the
-/// label by hand.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_registration_warns_once_of_a_worker_that_names_no_grammar_start() {
@@ -455,10 +500,6 @@ async fn a_registration_warns_once_of_a_worker_that_names_no_grammar_start() {
     });
 }
 
-/// A registration whose read of the engine failed says nothing of the grammar
-/// start: the engine has named nothing yet, and the label refresh of the
-/// worker's first transition into service reads it again. A label set by hand
-/// meanwhile would stand over the start the engine names then.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_registration_whose_read_failed_owes_no_grammar_start_warning() {
@@ -466,7 +507,6 @@ async fn a_registration_whose_read_failed_owes_no_grammar_start_warning() {
 
     let mut spec = WorkerSpec::new("worker-c:9000");
     spec.models = WorkerModels::Single(Box::new(ModelCard::new("m")));
-    // No engine answers this host's connector: the read fails.
     let mut data = local_data(spec, ConnectionMode::Grpc, ordinary_host());
     data.detected_runtime_type = Some(RuntimeType::Vllm.to_string());
     let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
@@ -484,12 +524,8 @@ async fn a_registration_whose_read_failed_owes_no_grammar_start_warning() {
     assert!(!logs_contain("names no constrained_decoding_start label"));
 }
 
-/// Only a worker a gateway-shaped grammar reaches owes the warning: one on the
-/// gRPC pipeline, of a role that generates tokens, on a runtime whose request
-/// carries a constraint, whose label names no start a gateway reads.
 #[test]
 fn only_a_worker_a_grammar_reaches_owes_the_grammar_start_warning() {
-    // The report of an engine that answered and named no start.
     let answered = labels_of(&[("served_model_name", "m")]);
     let warned =
         |mode: ConnectionMode, runtime: RuntimeType, role: WorkerType, labels: &[(&str, &str)]| {
@@ -516,7 +552,6 @@ fn only_a_worker_a_grammar_reaches_owes_the_grammar_start_warning() {
     ] {
         assert!(warned(grpc, runtime, regular, &[]), "{runtime}");
     }
-    // A value a gateway does not read names no start either.
     assert!(warned(grpc, vllm, regular, &[(start, "later")]));
 
     assert!(!warned(grpc, vllm, regular, &[(start, "first_token")]));
@@ -526,9 +561,8 @@ fn only_a_worker_a_grammar_reaches_owes_the_grammar_start_warning() {
     assert!(!warned(grpc, vllm, WorkerType::Encode, &[]));
     assert!(!warned(grpc, RuntimeType::Mlx, regular, &[]));
 
-    // A gRPC read that failed left no report: the engine named nothing yet. A
-    // ZMQ worker is never read at a registration, so an empty report says
-    // nothing of its engine.
+    // A gRPC read that failed left no report: the engine named nothing yet. A ZMQ worker is never
+    // read at a registration, so an empty report says nothing of its engine.
     let unread = HashMap::new();
     let warned_unread = |mode: ConnectionMode| {
         unnamed_grammar_start_warning("grpc://worker:9000", mode, vllm, regular, &unread, &unread)
@@ -538,7 +572,6 @@ fn only_a_worker_a_grammar_reaches_owes_the_grammar_start_warning() {
     assert!(warned_unread(ConnectionMode::Zmq));
 }
 
-/// The failure of creation for a worker that reports these labels.
 async fn failure_of_a_worker_reporting(labels: &[(&str, &str)]) -> String {
     let mut data = local_data(
         WorkerSpec::new("http://worker:8000"),
@@ -554,10 +587,6 @@ async fn failure_of_a_worker_reporting(labels: &[(&str, &str)]) -> String {
         .to_string()
 }
 
-/// A `constrained_decoding` value the worker reports with a control
-/// character in it is refused in a sentence that names the label and
-/// does not repeat the value. A value on one line that names no policy
-/// is refused by name, as before.
 #[tokio::test]
 async fn a_reported_decoding_policy_with_a_control_character_fails_the_registration() {
     assert_eq!(
@@ -580,10 +609,6 @@ async fn a_reported_decoding_policy_with_a_control_character_fails_the_registrat
     );
 }
 
-/// An empty label value is no KV field, as an empty spec value is: a
-/// registration carrying `kv_connector: ""` or `kv_role: ""` leaves the
-/// field unset for a later report to fill, instead of holding `Some("")`
-/// that nothing fills.
 #[test]
 fn an_empty_kv_label_value_is_no_field() {
     let spec = WorkerSpec::new("http://worker:8080");
@@ -639,7 +664,6 @@ fn dp_expansion_pins_only_multi_rank_widths() {
         vec![Some((0, 3)), Some((1, 3)), Some((2, 3))]
     );
 
-    // A single rank keeps the engine's own scheduling.
     assert_eq!(dp_rank_expansion(Some(1)), vec![None]);
     assert_eq!(dp_rank_expansion(None), vec![None]);
 }
@@ -678,8 +702,6 @@ fn normalize_url_adds_scheme_for_bare_urls() {
 
 #[test]
 fn degenerate_overload_overrides_are_rejected_at_registration() {
-    // Silent acceptance would strand the worker permanently vetoed; the
-    // ConfigValidator rules apply to spec blocks too.
     let mut spec = WorkerSpec::new("http://worker:8080");
     spec.overload.waiting_requests = Some(0);
     let err =
@@ -695,7 +717,6 @@ fn degenerate_overload_overrides_are_rejected_at_registration() {
         assert!(err.contains("(0.0, 1.0]"), "{err}");
     }
 
-    // The excluded ends' valid neighbors and an empty block pass.
     let mut spec = WorkerSpec::new("http://worker:8080");
     spec.overload.waiting_requests = Some(1);
     spec.overload.token_usage = Some(1.0);
@@ -713,7 +734,6 @@ fn zmq_handshake_override_is_rejected_off_the_zmq_path() {
             .expect_err("non-ZMQ workers must reject the handshake override");
         assert!(err.contains("zmq_handshake_address"), "{err}");
     }
-    // On the ZMQ path the override is legitimate; unset is always fine.
     assert!(validate_zmq_handshake_override(&spec, ConnectionMode::Zmq).is_ok());
     assert!(validate_zmq_handshake_override(&WorkerSpec::new("x"), ConnectionMode::Http).is_ok());
 }
@@ -727,9 +747,6 @@ fn alias_map(entries: &[(&str, &str)]) -> HashMap<String, String> {
 
 #[test]
 fn model_alias_map_attaches_matching_aliases_to_discovered_card() {
-    // The service-discovery path supplies no user card, so the card is
-    // built from the discovered model ID alone; the router-level alias
-    // map is the only way it can gain aliases.
     let spec = WorkerSpec::new("http://worker:8080");
     let aliases = alias_map(&[
         ("GLM-5.2-Coding", "GLM-5.2"),
@@ -744,8 +761,6 @@ fn model_alias_map_attaches_matching_aliases_to_discovered_card() {
 
 #[test]
 fn service_discovery_keeps_served_model_name_canonical() {
-    // Service discovery supplies an empty model list. Metadata discovery
-    // supplies the backend's served_model_name.
     let spec = WorkerSpec::new("http://worker:8080");
     let labels = HashMap::from([
         ("served_model_name".to_string(), "GLM-5.2".to_string()),
@@ -785,9 +800,6 @@ fn model_alias_map_is_case_sensitive_and_skips_self_reference() {
     assert!(card.aliases.is_empty());
 }
 
-/// The ZMQ link's request bound resolves as the HTTP worker client's
-/// does: the worker's own `http_pool.timeout_secs` when set, else the
-/// router's `request_timeout_secs`.
 #[test]
 fn zmq_request_timeout_takes_the_workers_pool_timeout_over_the_routers() {
     let mut spec = WorkerSpec::new("ipc:///tmp/smg-zmq/bound.ipc");
@@ -854,8 +866,6 @@ fn zmq_disaggregated_workers_are_rejected_as_a_create_worker_failure() {
         }
     }
 
-    // Every runtime with a ZMQ link serves regular workers. One supports
-    // disaggregation on that link. The other transports serve every role.
     for runtime in [RuntimeType::Vllm, RuntimeType::TokenSpeed] {
         validate_zmq_worker_type(
             ConnectionMode::Zmq,
@@ -882,9 +892,6 @@ fn zmq_disaggregated_workers_are_rejected_as_a_create_worker_failure() {
     }
 }
 
-/// A ZMQ engine group given a count becomes one worker per rank, as a gRPC
-/// engine does, on a host whose settings name nothing of it, and the rank
-/// workers hold one connection slot: the group's engines dial one socket set.
 #[tokio::test]
 async fn a_zmq_group_given_a_count_becomes_rank_workers_sharing_one_connection() {
     let mut spec = WorkerSpec::new("ipc:///tmp/smg-zmq/ts0.ipc");
@@ -927,8 +934,6 @@ async fn a_zmq_group_given_a_count_becomes_rank_workers_sharing_one_connection()
     }
 }
 
-/// An explicit ZMQ width still connects all the group's engines when the
-/// routing policy sees one worker. Without a width the link awaits the group's declaration.
 #[tokio::test]
 async fn a_grouped_zmq_role_preserves_its_handshake_count() {
     for count in [None, Some(1), Some(4)] {
@@ -956,8 +961,6 @@ async fn a_grouped_zmq_role_preserves_its_handshake_count() {
     }
 }
 
-/// The rank workers of a group register at `{base}@{rank}`: a second
-/// create-only registration of the group finds them there and is refused.
 #[tokio::test]
 async fn create_only_refuses_a_group_whose_rank_workers_are_registered() {
     let base = "ipc:///tmp/smg-zmq/ts0.ipc";
@@ -997,11 +1000,6 @@ async fn create_only_refuses_a_group_whose_rank_workers_are_registered() {
     assert!(second.data.actual_workers.is_none());
 }
 
-/// A registration that read no shape, where the address's rank workers
-/// stand: a server info that failed to read leaves none, and the rank
-/// workers are at `{base}@{rank}`, where the base address finds no worker.
-/// A create is refused as a duplicate and any other registration by name.
-/// Neither builds a plain worker beside the ranks.
 #[tokio::test]
 async fn a_registration_with_no_shape_builds_no_plain_worker_beside_standing_ranks() {
     let base = "http://worker:8000";
@@ -1047,11 +1045,6 @@ async fn a_registration_with_no_shape_builds_no_plain_worker_beside_standing_ran
     assert!(upsert.data.actual_workers.is_none());
 }
 
-/// A registration over what stands replaces every worker of the address or
-/// changes nothing. One that reads two ranks where a plain worker stands
-/// (its first server info failed to read) is refused by name, and so is one
-/// that reads two ranks where four stand: each would leave a worker beside
-/// its own. One that reads four where two stand replaces both and adds two.
 #[tokio::test]
 async fn a_registration_over_what_stands_leaves_no_worker_beside_its_own() {
     let base = "http://worker:8000";
@@ -1115,12 +1108,6 @@ async fn a_registration_over_what_stands_leaves_no_worker_beside_its_own() {
     }
 }
 
-/// What this node registered is held by its address, the registry step's
-/// own key, and not by the rank a worker states. Two workers built from the
-/// address alone stand at `{base}@{rank}` and state no rank. An upsert that
-/// reads the same two ranks replaces both. A registration that reads no
-/// ranks is refused, since its plain worker would stand beside them, and
-/// the refusal counts them as rank workers.
 #[tokio::test]
 async fn standing_workers_are_held_by_their_addresses_not_their_stated_ranks() {
     let base = "http://worker:8000";
@@ -1131,7 +1118,6 @@ async fn standing_workers_are_held_by_their_addresses_not_their_stated_ranks() {
             .model(ModelCard::new("m"))
             .build();
         assert_eq!(imported.dp_rank(), None, "built from the address alone");
-        // Registered here: this node owns them.
         host.worker_registry().register(Arc::new(imported)).unwrap();
     }
     let upsert = |read: Option<usize>| {
@@ -1179,11 +1165,6 @@ async fn standing_workers_are_held_by_their_addresses_not_their_stated_ranks() {
     assert!(no_size.data.actual_workers.is_none());
 }
 
-/// A worker that stands under another spelling of the address is one the
-/// registry step would not replace: an upsert under the other spelling is
-/// refused, and the refusal names the worker that would stay. The two
-/// spellings differ in the form of an IPv6 address, or in the host's letter
-/// case alone.
 #[tokio::test]
 async fn an_upsert_under_another_spelling_of_a_standing_address_is_refused() {
     for (stands, asked) in [
@@ -1293,8 +1274,6 @@ async fn a_peers_imported_workers_hold_no_registration_back() {
 
 #[test]
 fn model_alias_map_does_not_duplicate_user_provided_alias() {
-    // POST /workers can already carry aliases in the spec; the router map
-    // must merge, not duplicate, so repeated registration stays stable.
     let mut spec = WorkerSpec::new("http://worker:8080");
     let card_with_alias = ModelCard::new("GLM-5.2").with_alias("GLM-5.2-Coding");
     spec.models = vec![card_with_alias].into();
@@ -1313,7 +1292,6 @@ fn model_alias_map_does_not_duplicate_user_provided_alias() {
     assert_eq!(card.aliases.len(), 2);
 }
 
-/// The rank's labels when every label was discovered (none set by hand).
 fn discovered(
     engine: &HashMap<String, String>,
     dp: Option<(usize, usize)>,
@@ -1321,13 +1299,6 @@ fn discovered(
     labels_for_rank(engine, dp, &HashMap::new())
 }
 
-/// A window the operator set by hand on the worker is the worker's only
-/// window, whichever name the operator used: the merge drops a
-/// discovered window under the other name (the reader prefers
-/// `max_num_seqs`, which would otherwise override the operator's
-/// figure), on an attention-DP engine, a plain data-parallel one and an
-/// unexpanded worker alike; the other labels merge as before, the
-/// operator's on top.
 #[test]
 fn a_window_the_operator_set_by_hand_is_the_workers_only_window() {
     let by_hand = labels_of(&[("max_running_requests", "512"), ("served_model_name", "m")]);
@@ -1364,9 +1335,6 @@ fn a_window_the_operator_set_by_hand_is_the_workers_only_window() {
     );
     assert_eq!(merged.get("max_num_seqs").map(String::as_str), Some("256"));
 
-    // The context window is a family of its own under the same rule: a
-    // limit set by hand drops the engine's figure under the names the
-    // reader prefers to it, and leaves the running window alone.
     let by_hand = labels_of(&[("max_model_len", "2048")]);
     let engine = labels_of(&[
         ("max_context_length", "131072"),
@@ -1379,13 +1347,6 @@ fn a_window_the_operator_set_by_hand_is_the_workers_only_window() {
     );
 }
 
-/// An engine that splits its running window across its attention-DP
-/// workers advertises the whole engine's window; each of its rank
-/// workers gets its share, whichever way the engine's release spells
-/// the split; the other labels ride along. Replicas of attention-DP
-/// groups (`dp_size` next to a resolved `attn_dp_size`) each run the
-/// whole window: the share is by the attention-DP width, not by the
-/// dp-aware width of every rank.
 #[test]
 fn an_attention_dp_engines_window_is_each_ranks_share() {
     let engine = labels_of(&[
@@ -1419,10 +1380,6 @@ fn an_attention_dp_engines_window_is_each_ranks_share() {
     );
 }
 
-/// Plain data parallelism runs the whole flag on every rank, an engine
-/// whose figure is per rank already keeps it, and a worker that stands
-/// for the whole engine (no expansion, or a width of one) keeps the
-/// whole window.
 #[test]
 fn a_per_rank_window_and_an_unexpanded_worker_keep_their_labels() {
     let replicas = labels_of(&[("max_running_requests", "2048"), ("dp_size", "8")]);
@@ -1437,8 +1394,6 @@ fn a_per_rank_window_and_an_unexpanded_worker_keep_their_labels() {
     assert_eq!(discovered(&attention, Some((0, 1))), attention);
 }
 
-/// A configured or discovered `constrained_decoding` label must name a
-/// policy; anything else fails the registration with the reason.
 #[test]
 fn a_constrained_decoding_label_must_name_a_policy() {
     let mut labels = HashMap::new();
@@ -1461,8 +1416,6 @@ fn a_constrained_decoding_label_must_name_a_policy() {
 
 #[test]
 fn a_card_keeps_its_own_aliases_and_takes_each_alias_of_the_map_once() {
-    // The card comes with two aliases, one of them also in the map. The map
-    // adds its other alias of the model behind them and none twice.
     let mut own = ModelCard::new("m");
     own.aliases = vec!["second".to_string(), "first".to_string()];
     let mut spec = WorkerSpec::new("http://worker:8080");
@@ -1477,4 +1430,67 @@ fn a_card_keeps_its_own_aliases_and_takes_each_alias_of_the_map_once() {
     let card = build_model_card("m", &spec, &HashMap::new(), &aliases);
 
     assert_eq!(card.aliases, ["second", "first", "third"]);
+}
+
+#[tokio::test]
+async fn prefill_and_encode_adopt_discovered_bootstrap_port_unless_configured() {
+    for (worker_type, configured, discovered, expected) in [
+        (WorkerType::Prefill, None, Some("8999"), Some(8999)),
+        (WorkerType::Encode, None, Some("9001"), Some(9001)),
+        (WorkerType::Prefill, Some(9100), Some("8999"), Some(9100)),
+        (WorkerType::Prefill, None, Some("0"), None),
+        (WorkerType::Decode, None, Some("8999"), None),
+        (WorkerType::Regular, None, Some("8999"), None),
+    ] {
+        let host = ordinary_host();
+        let mut spec = WorkerSpec::new("http://worker-p:8000");
+        spec.worker_type = worker_type;
+        spec.bootstrap_port = configured;
+        let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+        let mut labels = vec![("served_model_name", "m")];
+        if let Some(port) = discovered {
+            labels.push(("disaggregation_bootstrap_port", port));
+        }
+        data.discovered_labels = labels_of(&labels);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let workers = ctx.data.actual_workers.as_ref().unwrap();
+        assert_eq!(
+            workers[0].bootstrap_port(),
+            expected,
+            "worker_type={worker_type:?} configured={configured:?} discovered={discovered:?}"
+        );
+        assert_eq!(
+            workers[0].metadata().spec.bootstrap_port,
+            configured,
+            "discovered port must not overwrite configured spec.bootstrap_port"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
+    for bad in ["0", "70000", "abc", "8999\n"] {
+        let host = ordinary_host();
+        let mut spec = WorkerSpec::new("http://worker-p:8000");
+        spec.worker_type = WorkerType::Prefill;
+        spec.labels = labels_of(&[("disaggregation_bootstrap_port", bad)]);
+        let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+        data.discovered_labels = labels_of(&[
+            ("served_model_name", "m"),
+            ("disaggregation_bootstrap_port", "8999"),
+        ]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let err = CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("malformed operator bootstrap_port label must fail");
+        assert!(
+            err.to_string().contains("disaggregation_bootstrap_port"),
+            "unexpected error for {bad:?}: {err}"
+        );
+    }
 }

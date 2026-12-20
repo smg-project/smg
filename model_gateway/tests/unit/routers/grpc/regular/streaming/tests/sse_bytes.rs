@@ -1,11 +1,4 @@
-//! The exact SSE bytes of chat and completion streams, pinned per scenario.
-//!
-//! Each scenario drives `process_streaming_chunks` (chat) or
-//! `process_completion_streaming_chunks` (completions) over scripted engine
-//! frames and compares the concatenated SSE events, byte for byte, with
-//! `fixtures/<scenario>.sse`. The fixtures hold the bytes the plain
-//! serialization of whole chunk structs produced, so any change to the wire
-//! format of a streamed chunk, intended or not, fails here. Set
+//! Pins the exact SSE bytes of chat and completion streams against `fixtures/<scenario>.sse`; set
 //! `SMG_RECORD_SSE_FIXTURES=1` to rewrite the fixtures from the current code.
 
 use std::{fs, path::PathBuf};
@@ -38,8 +31,6 @@ struct Scenario {
     weight_version: Option<&'static str>,
     stop: Option<&'static str>,
     frames: Vec<proto::GenerateResponse>,
-    /// A substring the scenario's bytes must carry, so the scenario keeps
-    /// exercising the path it was written for.
     must_contain: &'static str,
 }
 
@@ -201,6 +192,7 @@ async fn stream_bytes(scenario: &Scenario) -> Vec<u8> {
         model: request.model.clone(),
         created: 1_700_000_000,
         weight_version: scenario.weight_version.map(str::to_string),
+        selection: None,
     };
     let stop = scenario
         .stop
@@ -251,8 +243,6 @@ async fn stream_bytes(scenario: &Scenario) -> Vec<u8> {
     bytes
 }
 
-/// Compare (or, under `SMG_RECORD_SSE_FIXTURES`, record) the bytes of one
-/// scenario against `fixtures/<name>.sse`.
 pub(super) fn assert_recorded_bytes(name: &str, must_contain: &str, actual: &[u8]) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/unit/routers/grpc/regular/streaming/tests/fixtures");
@@ -289,7 +279,6 @@ struct CompletionScenario {
     request: Value,
     weight_version: Option<&'static str>,
     stop: Option<&'static str>,
-    /// The prompt's text, echoed into the first chunk when the request asks.
     prompt_text: &'static str,
     frames: Vec<proto::GenerateResponse>,
     must_contain: &'static str,
@@ -345,6 +334,7 @@ async fn completion_stream_bytes(scenario: &CompletionScenario) -> Vec<u8> {
         model: request.model.clone(),
         created: 1_700_000_000,
         weight_version: scenario.weight_version.map(str::to_string),
+        selection: None,
     };
     let stop = scenario
         .stop
@@ -384,9 +374,6 @@ async fn completion_stream_bytes_match_the_recorded_fixtures() {
     }
 }
 
-/// Read `rx` to its end: the `before` frames of the messages ready before
-/// the gate first (the reader parks at the gate only after they all left),
-/// then `gate` opens and the rest are read as they come.
 async fn frames_through_the_gate(
     mut rx: SseReceiver,
     before: usize,
@@ -403,14 +390,6 @@ async fn frames_through_the_gate(
     frames
 }
 
-/// The frame carrying the first token leaves on its own as soon as the
-/// message is processed, whatever the engine has ready behind it (the role
-/// chunk shares it: both are written before the engine is polled again).
-/// After it, the messages the engine has ready at one poll leave as one
-/// frame, and a message the reader had to wait for leaves as soon as it is
-/// processed, with what came with it: the second message, ready with the
-/// first, leaves alone once the first frame is out; the two after the gate
-/// share a frame; the finish chunk, written after the read, is its own.
 #[tokio::test]
 async fn ready_engine_messages_share_a_frame_after_the_first_token() {
     let (gate, gated) = oneshot::channel();
@@ -433,6 +412,7 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token() {
         model: request.model.clone(),
         created: 1_700_000_000,
         weight_version: None,
+        selection: None,
     };
     let processor = processor();
     let reading = async {
@@ -478,12 +458,6 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token() {
     );
 }
 
-/// As the chat stream packs its frames: the chunk carrying the first token
-/// leaves on its own as soon as its message is processed; after it, the
-/// chunks of the messages the engine has ready at one poll leave as one
-/// frame: the second token, ready with the first, leaves alone once the
-/// first frame is out (the loop does not wait for more); the two after the
-/// gate share a frame with the finish the Complete behind them writes.
 #[tokio::test]
 async fn ready_engine_chunks_share_a_frame_after_the_first_token_on_the_completion_stream() {
     let (gate, gated) = oneshot::channel();
@@ -509,6 +483,7 @@ async fn ready_engine_chunks_share_a_frame_after_the_first_token_on_the_completi
         model: "fixture-model".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     };
     let processor = processor();
     let reading = async {
@@ -556,8 +531,6 @@ async fn ready_engine_chunks_share_a_frame_after_the_first_token_on_the_completi
     );
 }
 
-/// The content deltas of the events in `frame`, in order; the opening
-/// chunk's empty content is no delta.
 fn contents_of(frame: &[u8]) -> Vec<String> {
     std::str::from_utf8(frame)
         .expect("UTF-8 SSE")
@@ -573,9 +546,6 @@ fn contents_of(frame: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The frames until `deltas` content deltas have arrived (the engine quiet
-/// behind them), then the gate opened and the frames after it: the two
-/// lists.
 async fn frames_until_the_deltas_then_the_rest(
     mut rx: SseReceiver,
     deltas: usize,
@@ -596,17 +566,8 @@ async fn frames_until_the_deltas_then_the_rest(
     (before, after)
 }
 
-/// The room one event may add past the bound: a chat chunk event of a
-/// delta of up to three characters is under 200 bytes.
 const ONE_EVENT_ROOM: usize = 512;
 
-/// A burst of ready engine messages behind the first token leaves in frames
-/// bounded by `CHUNK_FLUSH_BYTES`: the frame being written goes out once it
-/// holds the bound, so a burst past it leaves as more than one frame, each
-/// at most the bound plus the event that crossed it, the deltas in order,
-/// before the engine's next message is read; the finish behind the gate is
-/// its own frame. `generate_frames` pins the same bound on the generate
-/// stream.
 #[tokio::test]
 async fn a_burst_past_the_flush_bound_leaves_in_bounded_frames_on_the_chat_stream() {
     const BURST: usize = 200;
@@ -625,6 +586,7 @@ async fn a_burst_past_the_flush_bound_leaves_in_bounded_frames_on_the_chat_strea
         model: request.model.clone(),
         created: 1_700_000_000,
         weight_version: None,
+        selection: None,
     };
     let processor = processor();
     let reading = async {

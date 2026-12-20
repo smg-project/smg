@@ -1,25 +1,12 @@
-//! Per-request context and hook data bridge for storage hooks.
-//!
-//! Uses tokio task-local storage so that per-request data (e.g. tenant ID,
-//! conversation store ID from HTTP headers) can reach hooks without threading
-//! it through every storage method signature.
-//!
-//! Also provides a task-local [`ExtraColumns`] bridge so that hooked storage
-//! wrappers can pass hook-provided extra column values to backends without
-//! changing any storage trait signatures.
+//! Task locals carry request data to hooks and hook values to backends without
+//! adding parameters to storage traits.
 
 use std::collections::HashMap;
 
-use crate::hooks::ExtraColumns;
+use serde_json::Value;
 
-// ────────────────────────────────────────────────────────────────────────────
-// Types
-// ────────────────────────────────────────────────────────────────────────────
-
-/// Per-request context passed to storage hooks.
-///
-/// Populated by the gateway layer (from HTTP headers, middleware output, etc.)
-/// before each storage operation. Hooks access it via [`current_request_context`].
+/// String values about the current request, such as HTTP headers, that the gateway sets for storage
+/// operations to read.
 #[derive(Debug, Clone, Default)]
 pub struct RequestContext {
     data: HashMap<String, String>,
@@ -30,40 +17,32 @@ impl RequestContext {
         Self::default()
     }
 
-    /// Create a context pre-populated with the given key-value pairs.
     pub fn with_data(data: HashMap<String, String>) -> Self {
         Self { data }
     }
 
-    /// Get a value by key.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.data.get(key).map(String::as_str)
     }
 
-    /// Set a key-value pair.
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
         self.data.insert(key.into(), value.into());
     }
 
-    /// Borrow the underlying data map.
     pub fn data(&self) -> &HashMap<String, String> {
         &self.data
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Task-local storage
-// ────────────────────────────────────────────────────────────────────────────
+/// Values that hooks supply for schema-defined extra columns on writes, keyed by column name.
+pub type ExtraColumns = HashMap<String, Value>;
 
 tokio::task_local! {
     static REQUEST_CONTEXT: RequestContext;
     static HOOK_EXTRA_COLUMNS: ExtraColumns;
 }
 
-/// Run an async block with the given [`RequestContext`] available via task-local.
-///
-/// Called by the gateway HTTP handler before invoking storage operations.
-/// The context is available inside `f` via [`current_request_context`].
+/// Run `f` with `ctx` as the request context of this task.
 pub async fn with_request_context<F, T>(ctx: RequestContext, f: F) -> T
 where
     F: std::future::Future<Output = T>,
@@ -71,17 +50,12 @@ where
     REQUEST_CONTEXT.scope(ctx, f).await
 }
 
-/// Read the current request context, if one is set for this task.
-///
-/// Returns `None` when called outside a [`with_request_context`] scope.
+/// Returns `None` outside a [`with_request_context`] scope.
 pub fn current_request_context() -> Option<RequestContext> {
     REQUEST_CONTEXT.try_with(|ctx| ctx.clone()).ok()
 }
 
-/// Run an async block with the given [`ExtraColumns`] available via task-local.
-///
-/// Called by `HookedStorage` wrappers to make hook-provided
-/// extra column values visible to the inner backend during write operations.
+/// Run `f` with `extra` as the extra column values for the backend writes it makes.
 pub async fn with_extra_columns<F, T>(extra: ExtraColumns, f: F) -> T
 where
     F: std::future::Future<Output = T>,
@@ -89,17 +63,10 @@ where
     HOOK_EXTRA_COLUMNS.scope(extra, f).await
 }
 
-/// Read the current hook extra columns, if set for this task.
-///
-/// Backends call this during INSERT to pick up values provided by hooks.
-/// Returns `None` when called outside a [`with_extra_columns`] scope.
+/// Returns `None` outside a [`with_extra_columns`] scope.
 pub fn current_extra_columns() -> Option<ExtraColumns> {
     HOOK_EXTRA_COLUMNS.try_with(|ec| ec.clone()).ok()
 }
-
-// ────────────────────────────────────────────────────────────────────────────
-// Tests
-// ────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "../tests/unit/context/tests.rs"]

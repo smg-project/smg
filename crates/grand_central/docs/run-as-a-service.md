@@ -94,7 +94,7 @@ A request for a model that still has no worker once the list has settled is refu
 
 The list has settled once workers have registered again, none still waits for its health checks, and nothing has changed for 5 seconds.
 A worker that discovery registered waits for none: it is ready when its registration ends.
-A worker that a call registered waits for two passed checks, about a minute by default.
+A worker that a call registered is probed at once and is ready as soon as that check passes.
 After 120 seconds the list counts as settled in any case.
 
 ## 3. Point a gateway at the controller
@@ -368,13 +368,19 @@ A budget for one kind of token works there too, for each request that the contro
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
-So set `share` to one over the number of gateways.
+Under `auto`, the default, a gateway that runs the controller's spec divides each budget by the controller's last count of gateways.
+Until a gateway's first count its part is 0, and its `/readiness` answers 503: [The controller does not answer](what-breaks-when-a-part-fails.md#the-controller-does-not-answer) has the rest.
+Where the spec writes a number, set it to one over the number of gateways.
 
 A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.
 Each budget's bucket starts full: `burst_s` seconds of its amount, a minute's by default, so one minute can spend up to twice its amount.
-So with no `burst_s` written one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
+With no `burst_s` written, one minute can take four budgets.
 Requests over one gateway's part can raise it: each gateway passes one of up to the limit's amount.
+
+When both replicas support it, [replication](guarantees.md#replication) copies rate-limit spending about once a second.
+A promoted standby keeps the last spending it received, with the usual refill.
+A burst after the last copy can pass again, adding up to one more bucket.
 
 The controller and the gateway can both charge a request when the answer arrives after the gateway's wait expires.
 
@@ -409,7 +415,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 
 | What | Today |
 |---|---|
-| Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
 | Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding, and beside `override: allowed`. It takes the field on a `single` binding whose `override` is `locked`. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |

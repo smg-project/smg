@@ -1,9 +1,3 @@
-//! What a cell's run saw, held against the cell's expected answers.
-//!
-//! Each expectation that does not hold gives one finding: a sentence that
-//! names the send or the worker, what was expected and what was seen. A cell
-//! passes when its run gives no finding.
-
 mod answers;
 mod received;
 
@@ -11,22 +5,19 @@ use std::collections::BTreeMap;
 
 use self::{answers::answers, received::received};
 use crate::{
-    cell::{Entry, Expectation},
-    metrics,
+    cell::{Cell, Expectation},
+    metrics::{self, Metric, Sample},
     script::{Answer, Seen},
 };
 
-/// The findings of a run: empty where every expectation holds. `fill` fills
-/// the placeholders of a label's value.
-pub fn check(expected: &[Entry], seen: &Seen, fill: &dyn Fn(&str) -> String) -> Vec<String> {
+pub fn check(cell: &Cell, seen: &Seen, fill: &dyn Fn(&str) -> String) -> Vec<String> {
     let mut findings = Vec::new();
-    // A request that got no answer fails the cell whatever the entries of
-    // its send expect. It is named once, here: the entries read the answers
-    // that came.
+    // A request that got no answer fails the cell whatever its send's entries expect; it is named
+    // once here, and the entries read the answers that came.
     for (of, got) in &seen.answers {
         findings.extend(broken(of, got, "did not come", |answer| !answer.came()));
     }
-    for entry in expected {
+    for entry in &cell.expect {
         if let Some(word) = entry.unsupported() {
             findings.push(format!("{word} is not supported yet"));
             continue;
@@ -37,28 +28,62 @@ pub fn check(expected: &[Entry], seen: &Seen, fill: &dyn Fn(&str) -> String) -> 
                     let of_status = |answer: &&Answer| want.only.is_none_or(|s| s == answer.status);
                     let got: Vec<Answer> = got.iter().filter(of_status).cloned().collect();
                     match want.only {
-                        // Each rule would hold of no answer.
                         Some(only) if got.is_empty() => findings.push(format!(
                             "`{}`: no answer carries status {only}, which the entry reads alone",
                             want.of
                         )),
-                        _ => answers(want, &got, &mut findings),
+                        _ => answers(want, &got, &cell.workers, seen, &mut findings),
                     }
                 }
                 None => findings.push(format!("`{}`: the send did not run", want.of)),
             },
             Expectation::Received(counts) => received(&counts.counts, seen, &mut findings),
-            Expectation::Metric(want) => {
-                findings.extend(metrics::series(want, &seen.metrics, fill));
-            }
+            Expectation::Metric(want) => check_metric(want, seen, fill, &mut findings),
             Expectation::Peak(_) => findings.push("`peak` is not supported yet".to_string()),
         }
     }
     findings
 }
 
-/// One finding for a rule that some answers of a send break: how many break
-/// it, and the first of them.
+fn check_metric(
+    want: &Metric,
+    seen: &Seen,
+    fill: &dyn Fn(&str) -> String,
+    findings: &mut Vec<String>,
+) {
+    match &want.of {
+        None => findings.extend(metrics::series(want, &seen.metrics, fill)),
+        Some(None) => findings.push(metrics::null_of()),
+        Some(Some(of)) if of == metrics::EACH_GATEWAY => {
+            if seen.gateways.is_empty() {
+                findings.extend(metrics::series(want, &seen.metrics, fill));
+            } else {
+                for name in &seen.gateways {
+                    check_page(want, name, seen.page(name), fill, findings);
+                }
+            }
+        }
+        Some(Some(name)) => check_page(want, name, seen.page(name), fill, findings),
+    }
+}
+
+fn check_page(
+    want: &Metric,
+    name: &str,
+    page: Option<&[Sample]>,
+    fill: &dyn Fn(&str) -> String,
+    findings: &mut Vec<String>,
+) {
+    match page {
+        Some(page) => {
+            if let Some(finding) = metrics::series(want, page, fill) {
+                findings.push(format!("`{name}`: {finding}"));
+            }
+        }
+        None => findings.push(format!("`{name}`: no metrics page was read")),
+    }
+}
+
 fn broken(
     of: &str,
     got: &[Answer],
@@ -76,7 +101,6 @@ fn broken(
     ))
 }
 
-/// How often each value stands in `values`.
 fn tally<T: Ord>(values: impl Iterator<Item = T>) -> BTreeMap<T, u64> {
     let mut counts = BTreeMap::new();
     for value in values {
@@ -87,4 +111,4 @@ fn tally<T: Ord>(values: impl Iterator<Item = T>) -> BTreeMap<T, u64> {
 
 #[cfg(test)]
 #[path = "../tests/unit/expect/tests.rs"]
-pub(crate) mod tests;
+mod tests;

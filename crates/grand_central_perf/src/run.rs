@@ -13,7 +13,7 @@ use std::{
     fs::{self, File},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -28,6 +28,10 @@ pub const SAMPLE_EVERY: Duration = Duration::from_micros(500);
 
 /// The event `perf stat` counts: user instructions alone, so no counter is shared.
 pub const PERF_EVENT: &str = "instructions:u";
+
+/// How often a start that finds its program file busy is tried again, and the pause between.
+const BUSY_TRIES: u32 = 100;
+const BUSY_PAUSE: Duration = Duration::from_millis(10);
 
 /// How a run counts instructions (`--counters`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -351,19 +355,43 @@ fn ended(
     Ok(found)
 }
 
+/// Starts `command` and gives the moment of the try that started it. A file written a moment
+/// ago can still be open for writing in a child that another thread forked and that is not yet
+/// its own program: only the "text file busy" this gives is tried again, [`BUSY_TRIES`] times.
+pub(crate) fn spawn_past_busy_file(command: &mut Command) -> io::Result<(Child, Instant)> {
+    spawn_past_busy_file_with(command, BUSY_TRIES, || thread::sleep(BUSY_PAUSE))
+}
+
+fn spawn_past_busy_file_with(
+    command: &mut Command,
+    mut tries: u32,
+    mut pause: impl FnMut(),
+) -> io::Result<(Child, Instant)> {
+    loop {
+        let began = Instant::now();
+        match command.spawn() {
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy && tries > 0 => {
+                tries -= 1;
+                pause();
+            }
+            started => return started.map(|child| (child, began)),
+        }
+    }
+}
+
 /// One plain run of a program's line, pinned to `cores` where given, its memory read
 /// while it runs.
 pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Path) -> Result<Ran> {
     let words = argv(&[], cores, program, line);
     let (out, err) = streams(scratch)?;
-    let started = Instant::now();
-    let mut child = Command::new(&words[0])
+    let mut command = Command::new(&words[0]);
+    command
         .args(&words[1..])
         .stdin(Stdio::null())
         .stdout(File::create(&out)?)
-        .stderr(File::create(&err)?)
-        .spawn()
-        .with_context(|| format!("starting {}", words[0]))?;
+        .stderr(File::create(&err)?);
+    let (mut child, started) =
+        spawn_past_busy_file(&mut command).with_context(|| format!("starting {}", words[0]))?;
     // The pinning tool becomes the program in one process: the number is the program's.
     // A read ahead of that sees the tool, whose memory is under a program's: the largest
     // reads are the program's.
@@ -404,7 +432,6 @@ pub fn instructions_of(text: &str) -> Option<f64> {
 /// An older valgrind spaces the line as `I   refs`.
 pub fn valgrind_instructions_of(text: &str) -> Option<f64> {
     text.lines().find_map(|line| {
-        // A log line opens with the process's number between two `==`.
         let said = line.splitn(3, "==").nth(2).unwrap_or(line).trim_start();
         let count = said.strip_prefix('I')?.trim_start().strip_prefix("refs:")?;
         count
@@ -427,7 +454,6 @@ pub fn counted(
 ) -> Result<(f64, Ran)> {
     let (out, err) = streams(scratch)?;
     let count_file = scratch.join(counter.file());
-    // The file of the run before this one goes first: no count is read twice.
     match fs::remove_file(&count_file) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
             return Err(err).with_context(|| format!("clearing {}", count_file.display()));
