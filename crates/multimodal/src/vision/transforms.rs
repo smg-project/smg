@@ -14140,6 +14140,11 @@ mod tests {
         }
         #[cfg(target_arch = "x86_64")]
         assert!(tested >= 200, "expected >= 200 tested ratios, got {tested}");
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(
+            tested, 0,
+            "off x86-64 ClipBicubic::torch_aa* returns None, got {tested}"
+        );
     }
 
     #[test]
