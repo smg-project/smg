@@ -1,7 +1,5 @@
-//! Keeper retry timing against a scripted replica on a real socket.
-//! When the runtime goes idle waiting for the kernel, Tokio can advance paused time straight
-//! to the dial timeout. `ClockHeld` lets time advance automatically through logged waits
-//! so the interval between dials measures the keeper's delay.
+//! When the runtime goes idle waiting for the kernel, Tokio can advance paused time straight to the
+//! dial timeout. `ClockHeld` lets time advance automatically only through logged waits.
 
 use std::{
     collections::VecDeque,
@@ -47,13 +45,10 @@ use crate::{
     store::MemoryStore,
 };
 
-/// Paused-time deadline well beyond any keeper wait, so a missing dial fails the test.
 const LONG: Duration = Duration::from_secs(600);
 
-/// Bound a hold in real time so `LONG` can still expire if the keeper stalls.
 const LET_GO: Duration = Duration::from_secs(60);
 
-/// A retry warning gives `delay` in the poll that starts that wait.
 #[derive(Clone, Default)]
 struct Said(Arc<AtomicU64>);
 
@@ -74,7 +69,6 @@ impl tracing::Subscriber for Said {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        /// The line's `delay`, kept as a count of nanoseconds and one.
         struct Delay<'a>(&'a AtomicU64);
 
         impl tracing::field::Visit for Delay<'_> {
@@ -91,7 +85,6 @@ impl tracing::Subscriber for Said {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// Converts a logged duration, including fractional units such as `1.398s`, to nanoseconds.
 fn spoken(wait: &str) -> u64 {
     let unit = wait.trim_start_matches(|digit: char| digit.is_ascii_digit() || digit == '.');
     let nanos: u64 = match unit {
@@ -112,7 +105,6 @@ fn spoken(wait: &str) -> u64 {
     read
 }
 
-/// A running blocking task prevents automatic clock advances until drop or `LET_GO`.
 struct Hold {
     _held: blocking::Sender<()>,
 }
@@ -127,9 +119,6 @@ impl Hold {
     }
 }
 
-/// Hold the clock during dials and live sessions except during waits recorded by `Said`.
-/// A poll before the deadline must leave time free to advance. Resume the hold on the
-/// first poll after the wait unless another wait starts or the task ends.
 struct ClockHeld<F> {
     run: Pin<Box<F>>,
     said: Said,
@@ -158,10 +147,8 @@ impl<F: Future<Output = ()>> Future for ClockHeld<F> {
     }
 }
 
-/// Collects retry warnings from keepers on the test thread.
 struct Hearing {
     said: Said,
-    /// Keep a second subscriber for the same reason as `reads_pushes::logged`.
     _beside: tracing::Dispatch,
     _heard: tracing::subscriber::DefaultGuard,
 }
@@ -178,7 +165,6 @@ impl Hearing {
         }
     }
 
-    /// Match `LinkKeeper::start` but wrap the keeper loop in `ClockHeld`.
     fn keeping(&self, settings: WorkerFollowerSettings) -> LinkKeeper {
         let store = Arc::new(MemoryStore::new());
         let (objects, call, _) = owner(&store);
@@ -202,7 +188,6 @@ impl Hearing {
     }
 }
 
-/// Wait for the first snapshot so the initial calls finish before advancing time by hand.
 async fn settled(keeper: &LinkKeeper) {
     let mut taken = keeper.first_snapshot.clone();
     let stands = time::timeout(LONG, taken.wait_for(|taken| *taken)).await;
@@ -212,9 +197,7 @@ async fn settled(keeper: &LinkKeeper) {
 
 #[derive(Clone, Copy)]
 enum Dial {
-    /// It welcomes the session and tells its first watch a snapshot.
     Welcomes,
-    /// It answers the hello that it does not lead, and names nobody.
     Refuses,
     /// Drop each accepted connection to simulate an unreachable replica without risking
     /// another process taking the port on rebind.
@@ -231,11 +214,8 @@ fn names_nobody() -> proto::ControllerFrame {
     }
 }
 
-/// What a replica played by hand answers a watch, by the watch's turn.
 type Watch = fn(usize) -> axum::response::Response;
 
-/// By default the first watch supplies a snapshot to reset the retry delay.
-/// Later watches stay open without events.
 fn first_places(watch: usize) -> axum::response::Response {
     match watch {
         0 => grpc([snapshot(7, true)], ""),
@@ -265,13 +245,12 @@ fn leads_no_longer() -> axum::response::Response {
         .unwrap()
 }
 
-/// Group accepts at one paused instant into one dial, timed by the first accept. A channel
-/// reconnects for its pending call if the connection ends. In these tests a keeper does not
-/// dial the same address twice at one instant.
+/// Group accepts at one paused instant into one dial, timed by the first accept, because a channel
+/// reconnects for its pending call if the connection ends; no keeper here dials one address twice
+/// at one instant.
 struct Replica {
     address: SocketAddr,
     dials: mpsc::UnboundedReceiver<Instant>,
-    /// The name each dial stated at its `Leader` ask, with that instant.
     names: mpsc::UnboundedReceiver<(String, Instant)>,
     sessions: mpsc::UnboundedReceiver<Frames>,
     watches: mpsc::UnboundedReceiver<Instant>,
@@ -279,7 +258,6 @@ struct Replica {
 }
 
 impl Replica {
-    /// Serve until drop. `dial` selects the response by dial index.
     async fn start(dial: fn(usize) -> Dial) -> Self {
         Self::taking(dial, first_places, None).await
     }
@@ -288,12 +266,9 @@ impl Replica {
         Self::taking(dial, watch, None).await
     }
 
-    /// Simulate a slow kernel by signaling once per millisecond of wall time. The runtime
-    /// can go idle between signals.
     async fn late(dial: fn(usize) -> Dial) -> Self {
         let (say, word) = mpsc::channel(1);
         std::thread::spawn(move || {
-            // The thread ends where the replica that hears it is dropped.
             while !matches!(say.try_send(()), Err(TrySendError::Closed(()))) {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -301,7 +276,6 @@ impl Replica {
         Self::taking(dial, first_places, Some(word)).await
     }
 
-    /// When `word` is present, poll once per signal without waiting for a connection.
     async fn taking(
         dial: fn(usize) -> Dial,
         watch: Watch,
@@ -374,7 +348,6 @@ impl Replica {
                             opened.send(frames).unwrap();
                             response
                         }
-                        // A nonleader sends its frame before the final status.
                         Dial::Refuses | Dial::Dead => grpc([names_nobody()], "9"),
                     };
                 }
@@ -430,11 +403,8 @@ impl Replica {
     }
 }
 
-/// With doubling alone, the fourth retry follows waits of 250 ms, 500 ms, 1 s and 2 s.
 const DOUBLED_FOURTH: Duration = Duration::from_millis(3_750);
 
-/// Advance the settled session past the initial quick period by hand while `ClockHeld`
-/// holds the clock. Return the instant the replica denies leadership without a redirect.
 async fn told_after_a_minute(hearing: &Hearing, replica: &mut Replica) -> (LinkKeeper, Instant) {
     let keeper = hearing.keeping(settings(replica.address));
     replica.dial().await;
@@ -474,8 +444,6 @@ async fn a_controller_that_starts_again_in_place_is_dialed_a_second_apart() {
     keeper.stop().await;
 }
 
-/// If the replica recovers after the early fourth retry but by 3.75 s, ordinary doubling
-/// would reach it at 3.75 s. The fifth retry can lag by the delay from `part_of`.
 #[tokio::test(start_paused = true)]
 async fn a_welcome_can_come_the_gateways_part_later_than_the_doubling_met_it() {
     let hearing = Hearing::start();
@@ -497,7 +465,6 @@ async fn a_welcome_can_come_the_gateways_part_later_than_the_doubling_met_it() {
     keeper.stop().await;
 }
 
-/// The 30-second cutoff applies when a wait starts, even if the next dial falls outside it.
 #[tokio::test(start_paused = true)]
 async fn a_controller_that_stays_away_is_dialed_less_often_behind_thirty_seconds() {
     let hearing = Hearing::start();
@@ -544,7 +511,6 @@ async fn a_dial_handed_over_late_is_stamped_at_its_own_instant() {
     keeper.stop().await;
 }
 
-/// Only the first shortened wait per quick period adds the delay `part_of` derives from the name.
 #[tokio::test(start_paused = true)]
 async fn two_gateways_of_two_names_dial_at_two_instants_from_their_fourth_dial() {
     let hearing = Hearing::start();
@@ -667,7 +633,6 @@ async fn a_named_leader_is_dialed_at_once_behind_a_session_that_stood() {
     let frame = http_body::Frame::data(framed([not_leader(leader.address)]));
     session.send(Ok(frame)).unwrap();
     assert_eq!(leader.dial().await, word, "at once");
-    // A clean end names nobody.
     let led = leader.session().await;
     led.send(Ok(ending("0"))).unwrap();
     let again = seed.dial().await.duration_since(word);
@@ -675,8 +640,6 @@ async fn a_named_leader_is_dialed_at_once_behind_a_session_that_stood() {
     keeper.stop().await;
 }
 
-/// Only a session lasting at least five seconds from welcome restarts quick retries on exit.
-/// Doubling resumes from the capped wait without the gateway's extra fraction.
 #[test]
 fn a_session_that_ends_at_once_starts_no_quick_time() {
     let start = Instant::now();
@@ -696,7 +659,6 @@ fn a_session_that_ends_at_once_starts_no_quick_time() {
     assert_eq!(doubling, [2, 4, 5].map(Duration::from_secs));
 }
 
-/// Enough failed dials to exhaust the initial quick period and reach the five-second maximum.
 const AWAY: usize = 40;
 
 async fn welcomed_behind_an_absence(hearing: &Hearing, replica: &mut Replica) -> LinkKeeper {
@@ -710,7 +672,6 @@ async fn welcomed_behind_an_absence(hearing: &Hearing, replica: &mut Replica) ->
     keeper
 }
 
-/// The watch's `WATCH_LEAD_LOST` abort restarts quick retries even at maximum backoff.
 #[tokio::test(start_paused = true)]
 async fn a_watch_ended_by_a_controller_that_no_longer_leads_is_asked_again_a_second_behind() {
     let hearing = Hearing::start();
@@ -743,7 +704,6 @@ async fn a_watch_ended_by_a_controller_that_no_longer_leads_is_asked_again_a_sec
     keeper.stop().await;
 }
 
-/// The 30 seconds start when the watch reports lost leadership. Later refusals do not reset them.
 #[tokio::test(start_paused = true)]
 async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
     let hearing = Hearing::start();
@@ -757,7 +717,6 @@ async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
         },
         |watch| match watch {
             0 => leads_no_longer(),
-            // A watch refused while nobody leads.
             _ => grpc::<proto::WorkerEvent>([], "14"),
         },
     )

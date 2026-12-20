@@ -1,5 +1,3 @@
-//! Named signals can contribute to a load limit's sum, set its capacity, or do both.
-
 use smg_worker::worker::NamedValue;
 
 use super::*;
@@ -7,7 +5,6 @@ use crate::load::signals::SignalColumn;
 
 const HELD_AGE: Duration = Duration::from_secs(2);
 
-/// Column indices follow name order, including `ahead`, which no limit here uses.
 /// Ages are in milliseconds.
 fn columns() -> [SignalColumn; 3] {
     let held_age = u32::try_from(HELD_AGE.as_millis()).ok();
@@ -18,7 +15,6 @@ fn columns() -> [SignalColumn; 3] {
     ]
 }
 
-/// `held` weights the signal when supplied. Each worker's capacity defaults to `bound`.
 /// `of_room` takes a percentage of positive `room` after clamping it to 1e-12 through 1e12.
 fn reading(
     terms: &[(CostTerm, f64)],
@@ -42,7 +38,6 @@ fn naming(rules: Vec<LoadLimitRule>, workers: usize) -> Room {
     room
 }
 
-/// One value a report states by name, in tokens, with no age of its own.
 fn stated(name: &str, value: f64) -> NamedValue {
     NamedValue {
         name: name.into(),
@@ -52,7 +47,6 @@ fn stated(name: &str, value: f64) -> NamedValue {
     }
 }
 
-/// Each listed worker has one waiting request at the sample instant.
 fn stating(room: &Room, reports: &[(usize, Vec<NamedValue>)], at: Instant) -> Arc<LoadSnapshot> {
     let reports = reports.iter().map(|(worker, values)| {
         let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
@@ -144,7 +138,6 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
         told(&room),
         [(32.0, 200.0, 2), (2.0, 15.0, 2), (32.0, 15.0, 2)]
     );
-    // Worker 0 falls below the third rule's reopen mark, half its limit.
     let last = later + Duration::from_secs(1);
     let fallen = [(0, values(4.0, 16.0)), (1, values(6.0, 4.0))];
     room.admitted
@@ -156,7 +149,6 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
     assert!(!room.overloaded(0) && room.overloaded(1));
 }
 
-/// A worker that states less than nothing takes nothing from what the others hold.
 #[test]
 fn a_signals_value_under_zero_reads_as_zero_in_a_load_limits_sum() {
     let rules = vec![reading(&[(QUEUED, 1.0)], Some(0.5), 100.0, None)];
@@ -172,7 +164,6 @@ fn a_signals_value_under_zero_reads_as_zero_in_a_load_limits_sum() {
     assert_eq!(told(&room), [(42.0, 200.0, 2)]);
 }
 
-/// The queue-only limit counts the worker while its report is fresh, even after the signal expires.
 #[test]
 fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() {
     let rules = vec![
@@ -222,8 +213,6 @@ fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() 
     );
 }
 
-/// Pass a nonpositive `room`. To agree with `has-room`, the limit must exclude that worker
-/// from both sums. With no positive capacity left, the limit has no room.
 fn counts_no_worker_whose_capacity_reads(none: f64) {
     let room = naming(vec![reading(&[(QUEUED, 1.0)], None, 0.5, Some(50))], 2);
     let start = Instant::now();
@@ -259,7 +248,6 @@ fn a_worker_whose_capacity_reads_under_zero_is_not_counted() {
     counts_no_worker_whose_capacity_reads(-4.0);
 }
 
-/// If a limit names a signal, each worker gets a cell for every signal in the spec.
 #[test]
 fn an_engine_whose_load_limits_name_no_signal_makes_no_cell() {
     let cells = |room: &Room| {
@@ -280,7 +268,6 @@ fn an_engine_whose_load_limits_name_no_signal_makes_no_cell() {
     assert_eq!(cells(&named), (vec![columns().len()], vec![(30.0, 4.0, 1)]));
 }
 
-/// A replacement at the same address inherits neither the old report nor its signal value.
 #[test]
 fn a_worker_registered_again_at_its_address_begins_with_no_value() {
     let room = naming(vec![reading(&[], Some(1.0), 100.0, None)], 1);
@@ -367,7 +354,6 @@ fn two_far_apart_limits_restated_small_hold_each_worker_to_its_own() {
     assert_eq!(judged(), Some(Judged::WouldHold), "each at its own");
 }
 
-/// One send over each limit, on a worker the engine holds no record of.
 #[test]
 fn a_worker_with_no_record_is_vetoed_only_by_limits_that_read_no_report() {
     const SENT: CostTerm = CostTerm::SentRequests;

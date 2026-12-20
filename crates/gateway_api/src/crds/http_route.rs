@@ -1,5 +1,3 @@
-//! `HTTPRoute` (`gateway.networking.k8s.io/v1`).
-
 use kube::CustomResource;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +19,6 @@ use super::common::{ParentReference, RouteParentStatus};
 pub struct HTTPRouteSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_refs: Option<Vec<ParentReference>>,
-    /// The hostnames the Route serves; those of its listeners when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostnames: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,7 +28,6 @@ pub struct HTTPRouteSpec {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRouteRule {
-    /// The name of the rule, unique within the Route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Any match suffices. When unset, the rule matches the path prefix `/`.
@@ -64,7 +60,6 @@ pub struct HTTPRouteMatch {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum PathMatchType {
     Exact,
-    /// The path starts with the value, element by element.
     #[default]
     PathPrefix,
     RegularExpression,
@@ -75,10 +70,8 @@ pub enum PathMatchType {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPPathMatch {
-    /// How to compare; `PathPrefix` when unset.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<PathMatchType>,
-    /// The value to compare with; `/` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }
@@ -95,7 +88,6 @@ pub enum StringMatchType {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPHeaderMatch {
-    /// How to compare; `Exact` when unset.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<StringMatchType>,
     /// The header name, compared case-insensitively.
@@ -106,7 +98,6 @@ pub struct HTTPHeaderMatch {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPQueryParamMatch {
-    /// How to compare; `Exact` when unset.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<StringMatchType>,
     /// The parameter name, compared case-sensitively.
@@ -120,25 +111,20 @@ pub enum HTTPRouteFilterType {
     ResponseHeaderModifier,
     RequestMirror,
     RequestRedirect,
-    /// Rewrite the request's host or path.
     #[serde(rename = "URLRewrite")]
     UrlRewrite,
-    /// An implementation-specific filter.
     ExtensionRef,
     #[serde(rename = "CORS")]
     Cors,
-    /// Ask an external service to authorize the request.
     ExternalAuth,
     #[serde(other)]
     Unknown,
 }
 
-/// Filters apply to requests matching a rule or sent to one backend. `ExtensionRef`, `CORS`
-/// and `ExternalAuth` retain their JSON settings.
+/// A filter applied to requests that match a rule or go to one backend.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRouteFilter {
-    /// The kind of filter; the field of the same name holds its settings.
     #[serde(rename = "type")]
     pub type_: HTTPRouteFilterType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,10 +152,8 @@ pub struct HTTPRouteFilter {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPHeaderFilter {
-    /// Headers to set, replacing any value present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<Vec<HTTPHeader>>,
-    /// Headers to add beside any value present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add: Option<Vec<HTTPHeader>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,7 +170,6 @@ pub struct HTTPHeader {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRequestRedirectFilter {
-    /// The scheme of the redirect target: `http` or `https`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,7 +186,6 @@ pub struct HTTPRequestRedirectFilter {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPURLRewriteFilter {
-    /// The hostname to send to the backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,7 +195,6 @@ pub struct HTTPURLRewriteFilter {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum HTTPPathModifierType {
     ReplaceFullPath,
-    /// Replace the part of the path the prefix match matched.
     ReplacePrefixMatch,
     #[serde(other)]
     Unknown,
@@ -222,7 +203,6 @@ pub enum HTTPPathModifierType {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPPathModifier {
-    /// The kind of change; the field of the same name holds its value.
     #[serde(rename = "type")]
     pub type_: HTTPPathModifierType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,7 +214,6 @@ pub struct HTTPPathModifier {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPBackendRef {
-    /// Group of the referent; the core group when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Kind of the referent; `Service` when unset.
@@ -250,13 +229,11 @@ pub struct HTTPBackendRef {
     /// The share of requests the backend takes; 1 when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<i32>,
-    /// Filters applied only to requests sent to this backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filters: Option<Vec<HTTPRouteFilter>>,
 }
 
-/// `RequestMirror` uses the same group, kind and namespace defaults as [`HTTPBackendRef`]
-/// and the same Service port requirement. Mirrors have no weight or filters.
+/// The backend a `RequestMirror` filter copies requests to, defaulted like an [`HTTPBackendRef`].
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendObjectReference {
@@ -297,10 +274,8 @@ pub struct HTTPRequestMirrorFilter {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRouteTimeouts {
-    /// The time the gateway gives the whole request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
-    /// The time the gateway gives one request to a backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_request: Option<String>,
 }
@@ -313,7 +288,6 @@ pub struct HTTPRouteRetry {
     /// values are rejected by the compiler, not by decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codes: Option<Vec<i32>>,
-    /// Minimum backoff duration between retries (Gateway API duration string).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backoff: Option<String>,
     /// Maximum number of retry attempts (upstream `*int` with no minimum;
@@ -325,7 +299,6 @@ pub struct HTTPRouteRetry {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRouteStatus {
-    /// One entry per parent and controller.
     #[serde(default)]
     pub parents: Vec<RouteParentStatus>,
 }

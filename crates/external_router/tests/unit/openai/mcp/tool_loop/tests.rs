@@ -30,10 +30,6 @@ fn test_tool(name: &str) -> Tool {
     Tool::new(name.to_string(), "internal", schema)
 }
 
-/// A call left over the tool-call allowance is rendered in its own
-/// format: an `mcp_call` that failed with the not-executed error and the
-/// id an executed call would have had, or the hosted item type the stream
-/// announces for the tool, `failed`, with that format's id.
 #[test]
 fn a_not_executed_call_item_keeps_the_format_the_stream_announced() {
     let plain = not_executed_tool_call_item(
@@ -299,15 +295,8 @@ fn extract_openai_response_output_items_ignores_null_openai_response() {
     assert!(extracted.is_empty());
 }
 
-// ========================================================================
-// Streaming emission ordering invariant.
-//
-// `send_tool_call_completion_events` MUST emit
-// `response.<tool>.completed` BEFORE `response.output_item.done` so the
-// umbrella event terminates the item's sub-events per spec (see
-// `.claude/_audit/openai-responses-api-spec.md` §streaming, events
-// L1054-L1072).
-// ========================================================================
+// `send_tool_call_completion_events` must emit `response.<tool>.completed` before
+// `response.output_item.done` so the umbrella event terminates the item's sub-events per spec.
 
 fn drain_channel(rx: &mut mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>) -> Vec<String> {
     let mut events = Vec::new();
@@ -319,9 +308,6 @@ fn drain_channel(rx: &mut mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>) 
 }
 
 fn event_type_from_sse_block(block: &str) -> String {
-    // SSE block shape: `event: <name>\ndata: {...}\n\n`. We parse only
-    // the leading `event: …` line to get the wire type without pulling
-    // serde_json into this tiny assertion helper.
     for line in block.lines() {
         if let Some(rest) = line.strip_prefix("event: ") {
             return rest.trim().to_string();
@@ -332,10 +318,6 @@ fn event_type_from_sse_block(block: &str) -> String {
 
 #[tokio::test]
 async fn image_generation_completion_events_fire_before_output_item_done() {
-    // Gap B lock test: after the tool executes, the completion
-    // emitter must push `response.image_generation_call.completed`
-    // onto the wire BEFORE `response.output_item.done`. If a future
-    // refactor reverses the order this asserts and fails loudly.
     let call = super::FunctionCallInProgress {
         call_id: "call_img".to_string(),
         name: "image_generation".to_string(),
@@ -392,9 +374,6 @@ async fn image_generation_completion_events_fire_before_output_item_done() {
 
 #[tokio::test]
 async fn web_search_completion_events_fire_before_output_item_done() {
-    // Same ordering contract for the pre-existing web_search_call path,
-    // so the invariant applies uniformly across every hosted-tool
-    // ResponseFormat we emit.
     let call = super::FunctionCallInProgress {
         call_id: "call_ws".to_string(),
         name: "web_search".to_string(),
@@ -446,13 +425,6 @@ async fn web_search_completion_events_fire_before_output_item_done() {
 
 #[tokio::test]
 async fn code_interpreter_completion_events_fire_before_output_item_done() {
-    // The suppression gate in `tool_handler.rs` drops the upstream
-    // umbrella `output_item.done` for every tool-call item type. This
-    // test locks the downstream half of the contract for
-    // `code_interpreter_call` — the tool loop's completion emitter
-    // must push `response.code_interpreter_call.completed` BEFORE
-    // `response.output_item.done` so the gate's suppression lines up
-    // with a correctly-ordered wire sequence.
     let call = super::FunctionCallInProgress {
         call_id: "call_ci".to_string(),
         name: "code_interpreter".to_string(),
@@ -505,9 +477,6 @@ async fn code_interpreter_completion_events_fire_before_output_item_done() {
              before `response.output_item.done` (index {done_idx}); full sequence: {types:?}"
     );
 
-    // No duplicate `output_item.done` — the tool loop emits exactly
-    // one umbrella (the upstream copy is dropped by the suppression
-    // gate in `tool_handler.rs`).
     let done_count = types
         .iter()
         .filter(|t| *t == "response.output_item.done")
@@ -520,9 +489,6 @@ async fn code_interpreter_completion_events_fire_before_output_item_done() {
 
 #[tokio::test]
 async fn file_search_completion_events_fire_before_output_item_done() {
-    // Lock the ordering contract for the hosted `file_search_call`
-    // format so the gate's suppression covers every tool-call item
-    // type listed in `TOOL_CALL_ITEM_TYPES`.
     let call = super::FunctionCallInProgress {
         call_id: "call_fs".to_string(),
         name: "file_search".to_string(),
@@ -575,9 +541,6 @@ async fn file_search_completion_events_fire_before_output_item_done() {
              before `response.output_item.done` (index {done_idx}); full sequence: {types:?}"
     );
 
-    // No duplicate `output_item.done` — the tool loop emits exactly
-    // one umbrella (the upstream copy is dropped by the suppression
-    // gate in `tool_handler.rs`).
     let done_count = types
         .iter()
         .filter(|t| *t == "response.output_item.done")
@@ -590,10 +553,8 @@ async fn file_search_completion_events_fire_before_output_item_done() {
 
 #[test]
 fn approval_request_item_id_source_uses_single_underscore() {
-    // Regression: `normalize_tool_item_id_with_prefix` appends `_`
-    // internally, so the prefix argument must be the bare token. A
-    // prior version passed `"mcpr_"` here and emitted `mcpr__...` ids,
-    // breaking the approval wire format.
+    // `normalize_tool_item_id_with_prefix` appends `_` internally, so the prefix argument must be
+    // the bare token; passing `"mcpr_"` would emit `mcpr__...` ids.
     assert_eq!(super::approval_request_item_id_source("fc_abc"), "mcpr_abc");
     assert_eq!(
         super::approval_request_item_id_source("call_xyz"),
@@ -718,10 +679,6 @@ async fn prepare_defaults_missing_tool_choice_to_auto() {
     assert_eq!(payload["tool_choice"], json!("auto"));
 }
 
-/// The resumed payload keeps the base payload's keys where they were:
-/// `input` is taken out in place and filled again, not removed and
-/// appended (the crate's maps keep insertion order on the wire); the
-/// loop's own `store` follows them.
 #[test]
 fn resume_payload_keeps_the_base_keys_in_place() {
     let base = json!({"model": "test-model", "input": "hi", "stream": false, "metadata": {}});
@@ -755,9 +712,6 @@ fn resume_payload_forces_auto_tool_choice() {
     );
 }
 
-/// The payload the loop started from carries the history the request
-/// continues (a stored turn's function call and the client's answer to
-/// it); the resume payload keeps it in front of the calls this loop ran.
 #[test]
 fn resume_payload_keeps_the_loaded_history_in_front_of_the_loops_calls() {
     let loaded_input = json!([
@@ -802,10 +756,6 @@ fn resume_payload_keeps_the_loaded_history_in_front_of_the_loops_calls() {
     assert_eq!(resumed["store"], json!(false));
 }
 
-/// The argument preparation both loops share: a payload that is not an
-/// object becomes `{}` before the hosted-tool merge, the request's `user`
-/// is forwarded for a hosted format and left out for a plain MCP tool,
-/// and an object payload under a plain MCP tool goes through untouched.
 #[test]
 fn prepared_arguments_coerce_merge_and_forward_the_user() {
     let hosted = super::prepared_arguments("42", ResponseFormat::WebSearchCall, &[], Some("u-1"))
@@ -833,8 +783,6 @@ fn prepared_arguments_coerce_merge_and_forward_the_user() {
     assert!(super::prepared_arguments("not json", ResponseFormat::Passthrough, &[], None).is_err());
 }
 
-/// The `output` of the one `function_call_output` item a loop recorded
-/// for the model's next round.
 fn function_call_output(state: &ToolLoopState) -> String {
     let item = state
         .conversation_history
@@ -847,9 +795,6 @@ fn function_call_output(state: &ToolLoopState) -> String {
         .to_string()
 }
 
-/// A call whose arguments are not JSON is counted as an errored call in
-/// both loops (the streaming one counted nothing before), and both loops
-/// word the error on the call's item the same way.
 #[tokio::test]
 async fn a_call_with_non_json_arguments_is_counted_and_worded_alike_in_both_loops() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -929,12 +874,6 @@ async fn a_call_with_non_json_arguments_is_counted_and_worded_alike_in_both_loop
     );
 }
 
-/// The sub-event a dispatched call closes under, read from its item: an
-/// `mcp_call` that failed closes under `response.mcp_call.failed`, the
-/// event a call past the allowance closes under; an `mcp_call` that
-/// completed, and a hosted-format call whatever its status (the API has
-/// no failed sub-event for those item types), close under the format's
-/// completed event. The item's `response.output_item.done` follows each.
 #[tokio::test]
 async fn a_dispatched_call_closes_under_the_sub_event_its_item_reads() {
     for (item_type, status, format, sub_event) in [
@@ -992,11 +931,6 @@ async fn a_dispatched_call_closes_under_the_sub_event_its_item_reads() {
     }
 }
 
-/// A streamed call the session cannot run is closed on the wire as a
-/// call that failed: `response.mcp_call.failed`, then the item's
-/// `response.output_item.done`, in sequence, under the id the stream
-/// announced for the call; the loop's state records the call with its
-/// error output and its errored-call metric counts it once.
 #[tokio::test]
 async fn a_streamed_call_is_closed_on_the_wire_under_its_announced_id_and_recorded() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -1081,11 +1015,6 @@ async fn a_streamed_call_is_closed_on_the_wire_under_its_announced_id_and_record
     );
 }
 
-/// The list item's third event names the listing's outcome as the gRPC
-/// stream does: `response.mcp_list_tools.failed` for an item carrying
-/// the listing's `error`, `completed` for one without; the event's `type`
-/// and its SSE `event:` line are one kind, the payload carries the
-/// item's id and no error (the done item does).
 #[tokio::test]
 async fn a_failed_listings_item_is_announced_as_failed() {
     for (error, kind) in [
@@ -1141,11 +1070,6 @@ async fn a_failed_listings_item_is_announced_as_failed() {
     }
 }
 
-/// The loop announces only what a client may see: an internal server's
-/// `mcp_list_tools` item is left out of the kept items, so the stream's
-/// start, the completed event and the stored record agree; a visible
-/// server keeps its item when an internal builtin-routed binding shares
-/// its label (the predicate the other renders use, not the label-wide one).
 #[tokio::test]
 async fn an_internal_servers_list_tools_item_is_not_announced() {
     let server = |name: &str, port: u16, internal: bool| McpServerConfig {
@@ -1200,13 +1124,11 @@ async fn an_internal_servers_list_tools_item_is_not_announced() {
         vec![
             binding("wiki", "wiki-server"),
             binding("ledger", "ledger-server"),
-            // An internal builtin-routed binding under the visible server's label.
             binding("wiki", "search-server"),
         ],
         "test-request",
     );
     assert!(session.is_internal_non_builtin_server_label("ledger"));
-    // The label-wide predicate would drop the visible server's item.
     assert!(session.is_internal_server_label("wiki"));
     assert!(!session.is_internal_non_builtin_server_label("wiki"));
 
@@ -1223,9 +1145,6 @@ async fn an_internal_servers_list_tools_item_is_not_announced() {
     );
 }
 
-/// Turn N appends only the calls recorded since turn N-1: the cursor
-/// advances with every resume, so a call never rides upstream twice and
-/// a turn with nothing new appends nothing.
 #[test]
 fn a_resume_appends_only_the_calls_recorded_since_the_last_turn() {
     let mut state = ToolLoopState::new(Vec::new());
@@ -1289,11 +1208,6 @@ fn a_resume_appends_only_the_calls_recorded_since_the_last_turn() {
     );
 }
 
-/// The resume payload of a request of ten input items, one tool and four
-/// history items: its allocation calls are pinned. The payload the loop
-/// sent is edited in place (the four items are copied behind its input),
-/// where a copy of the whole payload, its tools included, was made per
-/// turn. The count is printed for the Numbers table.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -1328,11 +1242,8 @@ fn a_resume_payload_appends_the_new_history_in_place() {
     );
 }
 
-/// Allocation calls of the resume payload above, today.
 const PINNED_RESUME_CALLS: usize = 38;
 
-/// A tool whose JSON Schema is about a kilobyte: eight string arguments
-/// with a sentence of description each.
 fn kilobyte_tool(name: &str) -> Tool {
     let mut properties = serde_json::Map::new();
     for field in [
@@ -1353,11 +1264,6 @@ fn kilobyte_tool(name: &str) -> Tool {
     Tool::new(name.to_string(), "a tool of a kilobyte of schema", schema)
 }
 
-/// The model's tool list and the `mcp_list_tools` item of a session of
-/// 30 tools with 1 KB schemas: their allocation calls are pinned. Each
-/// schema is copied once into each (the copy the payload owns), where
-/// `json!` and the typed item's serialisation copied it twice. The count
-/// is printed for the Numbers table.
 #[tokio::test]
 #[expect(
     clippy::print_stderr,
@@ -1405,12 +1311,6 @@ async fn the_tool_descriptors_copy_each_schema_once() {
     );
 }
 
-/// A session reads the orchestrator's maps by key. A walk of one of them
-/// allocates once per shard, four times at the least and more with every
-/// core of the host. No read here has room for one: the tool listing of a
-/// server without tools allocates nothing, and a session makes only its
-/// own calls, 4 when the request binds no server and 12 when it binds
-/// one.
 #[tokio::test]
 async fn a_session_walks_no_sharded_map() {
     let orchestrator = McpOrchestrator::new(McpConfig::default())
@@ -1445,11 +1345,6 @@ async fn a_session_walks_no_sharded_map() {
     );
 }
 
-/// A session that may route a builtin tool asks for the server of each builtin type, four
-/// lookups. The servers here are configured and not connected (the SSE transport is refused
-/// at connect), so each lookup reads the index, finds nothing and answers from the
-/// configured list. None walks the server map, where even an empty walk allocates once per
-/// shard, so the session's allocation calls are the same on a host of any width.
 #[tokio::test]
 async fn a_session_that_routes_a_builtin_tool_walks_no_sharded_map() {
     let server = |name: &str, port: u16| McpServerConfig {
@@ -1504,11 +1399,8 @@ async fn a_session_that_routes_a_builtin_tool_walks_no_sharded_map() {
     );
 }
 
-/// Steady-state allocation calls of the tool descriptors, excluding RNG setup.
 const PINNED_DESCRIPTOR_CALLS: usize = 4642;
 
-/// The JSON list-tools item is the typed item serialised, byte for byte
-/// (its id aside: each build draws one).
 #[tokio::test]
 async fn the_json_list_tools_item_is_the_typed_one() {
     let (orchestrator, bindings) = function_tool_session().await;
@@ -1529,8 +1421,6 @@ async fn the_json_list_tools_item_is_the_typed_one() {
     );
 }
 
-/// A round nothing answers fails without the request URL in its text. The
-/// HTTP client's own error text ends with it, its query kept.
 #[tokio::test]
 async fn a_round_nothing_answers_goes_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
@@ -1552,9 +1442,6 @@ async fn a_round_nothing_answers_goes_without_the_clients_url() {
     assert!(!text.contains(&refused.addr().to_string()), "{text}");
 }
 
-/// A round answered with no JSON fails without the request URL in its
-/// text. The HTTP client's text of a failed body read ends with it, its
-/// query kept.
 #[tokio::test]
 async fn a_round_answered_with_no_json_goes_without_the_clients_url() {
     let addr = answering(200, "not json", false).await;
@@ -1576,11 +1463,6 @@ async fn a_round_answered_with_no_json_goes_without_the_clients_url() {
     assert!(!text.contains("s3cret"), "{text}");
 }
 
-/// What the non-streamed loop answers where the request declares the function
-/// `request_function` itself and the upstream's first answer is
-/// `first_answer` (the session exposes `ask_wiki`): the upstream rounds it
-/// asked and the answer's items as `type/name`, the `mcp_list_tools` items
-/// left out. Every later round of the stub upstream answers a message.
 async fn rounds_and_items_of_a_loop_with_a_request_function(
     request_function: &str,
     first_answer: &'static str,
@@ -1588,8 +1470,6 @@ async fn rounds_and_items_of_a_loop_with_a_request_function(
     rounds_and_items_of_a_loop_with_request_functions(&[request_function], first_answer).await
 }
 
-/// [`rounds_and_items_of_a_loop_with_a_request_function`] for a request that
-/// declares every function of `request_functions`.
 async fn rounds_and_items_of_a_loop_with_request_functions(
     request_functions: &[&str],
     first_answer: &'static str,
@@ -1682,10 +1562,6 @@ async fn rounds_and_items_of_a_loop_with_request_functions(
     (asked.load(Ordering::SeqCst), items)
 }
 
-/// A call for a function the request declares itself is the client's to run:
-/// the loop does not send it to the session and does not ask the upstream
-/// again; the client reads its own `function_call` item, as the upstream
-/// wrote it.
 #[tokio::test]
 async fn a_call_for_a_function_the_request_declares_is_left_to_the_client() {
     const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"app_fn","arguments":"{}","status":"completed"}]}"#;
@@ -1694,10 +1570,6 @@ async fn a_call_for_a_function_the_request_declares_is_left_to_the_client() {
     assert_eq!(items, ["function_call/app_fn"]);
 }
 
-/// A round that holds a call of the session and a call for a function the
-/// request declares runs the session's call and ends there: the client reads
-/// the server call the loop ran and its own `function_call` item, and the
-/// upstream is not asked again while that call waits for the client.
 #[tokio::test]
 async fn a_round_with_a_session_call_and_a_request_function_call_ends_there() {
     const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ask_wiki","arguments":"{}","status":"completed"},{"type":"function_call","id":"fc_2","call_id":"call_2","name":"app_fn","arguments":"{}","status":"completed"}]}"#;
@@ -1706,9 +1578,6 @@ async fn a_round_with_a_session_call_and_a_request_function_call_ends_there() {
     assert_eq!(items, ["mcp_call/ask_wiki", "function_call/app_fn"]);
 }
 
-/// A function the request declares under the name of a tool the session
-/// exposes is the session's to run, as before: the loop runs the call and
-/// asks the upstream again.
 #[tokio::test]
 async fn a_request_function_named_as_a_session_tool_is_run_by_the_session() {
     const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ask_wiki","arguments":"{}","status":"completed"}]}"#;
@@ -1718,10 +1587,6 @@ async fn a_request_function_named_as_a_session_tool_is_run_by_the_session() {
     assert_eq!(items, ["mcp_call/ask_wiki", "message/-"]);
 }
 
-/// A round may hold a call for a function the request declares under the
-/// name of a session tool beside a call the client runs: the session runs
-/// the first, whose `function_call` item does not stay beside the item that
-/// renders it; the client's call stays.
 #[tokio::test]
 async fn a_session_call_under_a_declared_name_does_not_stay_beside_a_client_call() {
     const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ask_wiki","arguments":"{}","status":"completed"},{"type":"function_call","id":"fc_2","call_id":"call_2","name":"app_fn","arguments":"{}","status":"completed"}]}"#;

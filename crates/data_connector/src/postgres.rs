@@ -1,7 +1,3 @@
-//! Bind and decode native `json`/`jsonb` as `serde_json::Value`. Postgres infers parameter
-//! types from target columns and `tokio-postgres` rejects `String` for JSON. Use `try_get`
-//! so JSON decoding errors from malformed data or schema drift do not panic the request task.
-
 use std::{str::FromStr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -12,21 +8,19 @@ use tokio_postgres::{error::SqlState, types::ToSql, IsolationLevel, NoTls, Row, 
 
 use crate::{
     common::{
-        bound_count, build_response_select_base, describe_error, extra_column_defs,
-        resolve_extra_column_values,
+        bound_count, build_response_select_base, extra_column_defs, resolve_extra_column_values,
     },
     config::PostgresConfig,
     context::current_extra_columns,
     core::{
-        id_held_by_another_record, make_item_id, sql_string_list, unmoved_store_outcome,
-        ConditionalStore, Conversation, ConversationId, ConversationItem, ConversationItemId,
-        ConversationItemResult, ConversationItemStorage, ConversationItemStorageError,
-        ConversationMetadata, ConversationResult, ConversationStorage, ConversationStorageError,
-        ListParams, NewConversation, NewConversationItem, ResponseId, ResponseResult,
-        ResponseStorage, ResponseStorageError, SortOrder, StoredResponse,
-        TERMINAL_RESPONSE_STATUSES,
+        describe_error, id_held_by_another_record, make_item_id, sql_string_list,
+        unmoved_store_outcome, ConditionalStore, Conversation, ConversationId, ConversationItem,
+        ConversationItemId, ConversationItemResult, ConversationItemStorage,
+        ConversationItemStorageError, ConversationMetadata, ConversationResult,
+        ConversationStorage, ConversationStorageError, ListParams, NewConversation,
+        NewConversationItem, ResponseId, ResponseResult, ResponseStorage, ResponseStorageError,
+        SortOrder, StoreContactError, StoredResponse, TERMINAL_RESPONSE_STATUSES,
     },
-    factory::StoreContactError,
     postgres_migrations::POSTGRES_HISTORY_MIGRATIONS,
     schema::{SchemaConfig, TableConfig},
     versioning::{
@@ -71,7 +65,6 @@ impl PostgresStore {
         Ok(Self { pool, schema })
     }
 
-    /// The startup deadline covers both connecting and getting a reply.
     pub(crate) async fn contact(&self, bound: Duration) -> Result<(), StoreContactError> {
         let round_trip = async {
             let client = self.pool.get().await.map_err(|e| describe_error(&e))?;
@@ -88,14 +81,6 @@ impl PostgresStore {
         }
     }
 
-    /// Serialize schema setup per database with one transaction under the advisory lock.
-    /// After creating the versions table, reject newer schemas unless the configured version
-    /// permits them. Check before touching history tables.
-    /// If the responses table was absent, create missing tables at the latest version and stamp
-    /// all migrations without requiring `auto_migrate`. Otherwise migrations above both the
-    /// recorded and configured versions require `auto_migrate`. Build links and safety indexes
-    /// last so migrations can acquire locks and add columns first. An operator-declared current
-    /// schema missing the safety column can start without its index.
     pub(crate) async fn bootstrap(&self) -> Result<(), String> {
         let mut client = self.pool.get().await.map_err(|e| {
             format!(
@@ -103,9 +88,8 @@ impl PostgresStore {
                 describe_error(&e)
             )
         })?;
-        // READ COMMITTED takes the version snapshot after the lock wait. REPEATABLE READ
-        // could retain the pre-wait snapshot, miss a concurrent bootstrap's committed
-        // versions and cause a refusal or duplicate migration.
+        // READ COMMITTED takes the version snapshot after the lock wait; REPEATABLE READ could keep
+        // the pre-wait snapshot and miss a concurrent bootstrap's committed versions.
         let mut tx = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -163,9 +147,8 @@ impl PostgresStore {
                 schema_version = POSTGRES_HISTORY_MIGRATIONS.last().map_or(0, |m| m.version),
                 "fresh database: history tables created at the latest schema version"
             );
-            // Build this index only on a new, empty table. On a populated table the share lock
-            // would block other gateways' writes and delay schema lock waiters. Operators can
-            // build it concurrently on existing tables. Without it the sweep scans.
+            // Build this index only on a new, empty table: on a populated table its share lock
+            // blocks other gateways' writes and delays schema lock waiters.
             if let Some(index_ddl) = PostgresResponseStorage::unstored_index_ddl(schema) {
                 let index = tx.savepoint("unstored_index").await.map_err(|e| {
                     format!(
@@ -205,9 +188,8 @@ impl PostgresStore {
             .await?;
         }
 
-        // Check the catalog first. Even IF NOT EXISTS takes a share lock before discovering
-        // an existing index. If it waits behind a write or concurrent drop, later writes
-        // queue behind it.
+        // Check the catalog first: even IF NOT EXISTS takes a share lock before finding an existing
+        // index, and later writes queue behind it.
         let links_index = PostgresConversationItemStorage::links_index_name(schema);
         if !postgres_index_exists(&tx, &links_index).await? {
             tx.batch_execute(&PostgresConversationItemStorage::index_ddl(schema))
@@ -258,10 +240,8 @@ impl PostgresStore {
         self.drop_legacy_unstored_index(&client).await
     }
 
-    /// Drop the `::jsonb` index if present, valid or not. Its cast can reject writes
-    /// containing `\u0000`. Run CONCURRENTLY after commit, outside a transaction block,
-    /// to wait for active transactions without queuing reads or writes behind the
-    /// ACCESS EXCLUSIVE lock of a plain drop.
+    /// Run CONCURRENTLY after commit, outside a transaction block, to avoid the ACCESS EXCLUSIVE
+    /// lock of a plain drop; the `::jsonb` cast can reject writes containing `\u0000`.
     async fn drop_legacy_unstored_index(
         &self,
         client: &tokio_postgres::Client,
@@ -298,7 +278,6 @@ impl PostgresStore {
     }
 }
 
-/// `to_regclass` resolves indexes as well as tables. Include the owner when configured.
 async fn postgres_index_exists(
     tx: &tokio_postgres::Transaction<'_>,
     index: &str,
@@ -324,10 +303,9 @@ impl Clone for PostgresStore {
     }
 }
 
-/// Caching per connection saves a parse round trip, but fast recycling checks only that
-/// the connection is open. A result type change during migration (`0A000` from plan
-/// revalidation only) or server deallocation (`26000`) can leave a stale cache entry.
-/// Other `0A000` errors must pass through.
+/// Fast recycling checks only that the connection is open, so migration (`0A000` from plan
+/// revalidation only) or deallocation (`26000`) leaves stale cached statements; other `0A000`
+/// errors pass through.
 fn is_stale_statement(error: &tokio_postgres::Error) -> bool {
     error
         .as_db_error()
@@ -342,8 +320,6 @@ fn is_stale_statement_state(code: &SqlState, routine: Option<&str>) -> bool {
         || (*code == SqlState::FEATURE_NOT_SUPPORTED && routine == Some(CACHED_PLAN_REVALIDATION))
 }
 
-/// Outside a transaction, prepare again and retry once on a stale statement. The server
-/// closes the old statement when its last handle drops.
 async fn fresh_statement(
     client: &ClientWrapper,
     sql: &str,
@@ -471,7 +447,6 @@ impl PostgresConversationStorage {
         columns
     }
 
-    /// The conversation a row read with [`Self::row_columns`] holds.
     fn conversation_from_row(
         s: &TableConfig,
         row: &Row,
@@ -592,7 +567,6 @@ impl ConversationStorage for PostgresConversationStorage {
         let table = s.qualified_table(self.store.schema.owner.as_deref());
         let col_id = s.col("id");
         let col_meta = s.col("metadata");
-        // RETURNING includes creation time and tenant when configured. No row means no match.
         let sql = format!(
             "UPDATE {table} SET {col_meta} = $1 WHERE {col_id} = $2 RETURNING {}",
             Self::row_columns(s).join(", ")
@@ -1069,7 +1043,8 @@ pub(super) struct PostgresResponseStorage {
 }
 
 impl PostgresResponseStorage {
-    /// Choose the [`StorePath`] once, after schema bootstrap.
+    /// Call after schema bootstrap: builds the response store and chooses once whether it writes by
+    /// upsert, which needs a unique index on `id`, or by a locked merge.
     pub async fn new(store: PostgresStore) -> Result<Self, ResponseStorageError> {
         let schema = &store.schema;
         let s = &schema.responses;
@@ -1124,7 +1099,6 @@ impl PostgresResponseStorage {
         )
     }
 
-    /// Skip the index if the schema omits the safety identifier added by migration v1.
     pub(crate) fn index_ddl(schema: &SchemaConfig) -> Option<String> {
         let s = &schema.responses;
         if s.is_skipped("safety_identifier") {
@@ -1141,8 +1115,6 @@ impl PostgresResponseStorage {
         qualified_index(schema, SAFETY_INDEX)
     }
 
-    /// Index only unstored records by status. Use [`nul_safe_json_text`] so the index
-    /// accepts escaped NULs in model or client text.
     pub(crate) fn unstored_index_ddl(schema: &SchemaConfig) -> Option<String> {
         let s = &schema.responses;
         if s.is_skipped("raw_response") {
@@ -1157,10 +1129,8 @@ impl PostgresResponseStorage {
         ))
     }
 
-    /// Match the `store` and `status` expressions in [`Self::unstored_index_ddl`] so the
-    /// planner can use the index. Delete terminal unstored records ending before `$1` in epoch
-    /// seconds. Use `completed_at` with `created_at` as a fallback when available. Skip the
-    /// sweep without `raw_response`.
+    /// Match the `store` and `status` expressions in [`Self::unstored_index_ddl`] so the planner
+    /// can use the index; `$1` is in epoch seconds.
     pub(crate) fn unstored_sweep_sql(schema: &SchemaConfig) -> Option<String> {
         let s = &schema.responses;
         if s.is_skipped("raw_response") {
@@ -1271,8 +1241,7 @@ impl PostgresResponseStorage {
     }
 }
 
-/// Bind the caller at `$param` to match [`crate::tenant_scope_allows`]. Omitting the
-/// tenant column removes the scope filter entirely.
+/// Bind the caller at `$param` to match [`crate::tenant_scope_allows`].
 fn tenant_scope_sql(s: &TableConfig, param: usize) -> Option<String> {
     if s.is_skipped("tenant") {
         return None;
@@ -1281,8 +1250,6 @@ fn tenant_scope_sql(s: &TableConfig, param: usize) -> Option<String> {
     Some(format!(" AND ({col} IS NULL OR {col} = ${param})"))
 }
 
-/// Bind the output item ID at `$1`. Apply [`nul_safe_json_document`] before casting
-/// each scanned document to `jsonb`. Without `raw_response` there is nothing to search.
 fn find_by_output_item_sql(schema: &SchemaConfig, select_base: &str) -> Option<String> {
     let s = &schema.responses;
     if s.is_skipped("raw_response") {
@@ -1300,21 +1267,12 @@ fn find_by_output_item_sql(schema: &SchemaConfig, select_base: &str) -> Option<S
     ))
 }
 
-/// Both paths support replacing a queued response under its polling ID. The default table's
-/// primary key permits an upsert. Configured tables without a usable unique ID index need
-/// the locked merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StorePath {
-    /// The unique index arbitrates conflicts without an advisory lock. A cached
-    /// statement takes one round trip.
     Upsert,
-    /// Four round trips when cached (begin, lock, merge, commit). The transaction's
-    /// advisory lock serializes merges for one ID across gateways sharing the database.
     LockedMerge,
 }
 
-/// For `ON CONFLICT (id)`, seek a valid immediate unique index on ID alone, without predicate or
-/// expression. For table `$1`, try `$2` as given and in lowercase for unquoted column names.
 const UNIQUE_ID_INDEX_SQL: &str = "SELECT EXISTS (\
     SELECT 1 FROM pg_catalog.pg_index i \
     JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] \
@@ -1368,7 +1326,6 @@ fn param_placeholders(n: usize) -> String {
         .join(", ")
 }
 
-/// Bind values in column order.
 fn insert_sql(table: &str, col_names: &[&str]) -> String {
     format!(
         "INSERT INTO {table} ({}) VALUES ({})",
@@ -1377,8 +1334,7 @@ fn insert_sql(table: &str, col_names: &[&str]) -> String {
     )
 }
 
-/// Omitting a conflict target supports tables without a unique ID index. A zero count
-/// means a uniqueness conflict, possibly on a different column.
+/// A zero count means a uniqueness conflict, possibly on a different column.
 fn insert_if_absent_sql(table: &str, col_names: &[&str]) -> String {
     format!("{} ON CONFLICT DO NOTHING", insert_sql(table, col_names))
 }
@@ -1392,8 +1348,6 @@ fn link_table(schema: &SchemaConfig) -> (String, &str, &str) {
     )
 }
 
-/// The first two columns form the conversation and item key. To move an existing link
-/// under [`ConversationItemStorage::link_item`], update its stamp. Extras update too.
 fn link_sql(table: &str, col_names: &[&str]) -> String {
     let placeholders = param_placeholders(col_names.len());
     let columns = col_names.join(", ");
@@ -1424,7 +1378,6 @@ const SAFETY_INDEX: &str = "responses_safety_idx";
 const UNSTORED_INDEX: &str = "responses_unstored_text_idx";
 const LEGACY_UNSTORED_INDEX: &str = "responses_unstored_idx";
 
-/// Use the same owner-qualified name for `to_regclass` and `DROP INDEX`.
 fn qualified_index(schema: &SchemaConfig, index: &str) -> String {
     match schema.owner.as_deref() {
         Some(owner) => format!("{owner}.{index}"),
@@ -1432,11 +1385,8 @@ fn qualified_index(schema: &SchemaConfig, index: &str) -> String {
     }
 }
 
-/// `::jsonb` and JSON `->>` can fail on `\u0000` anywhere in a document. The index checks
-/// each write and the lookup each scanned row. Substituting `\u0020` preserves length and
-/// keeps literal backslash sequences valid. Dollar-quote both escapes so index, sweep and
-/// lookup agree even with `standard_conforming_strings = off`, where plain literals can
-/// reject the pattern at parse time and turn the replacement into a space.
+/// `::jsonb` and `->>` can fail on `\u0000`; substituting `\u0020` keeps length. Dollar-quote both
+/// escapes so index, sweep and lookup agree even with `standard_conforming_strings = off`.
 fn nul_safe_json_document(col_raw: &str) -> String {
     format!("replace({col_raw}::text, $$\\u0000$$, $$\\u0020$$)")
 }
@@ -1445,15 +1395,12 @@ fn nul_safe_json_text(col_raw: &str, field: &str) -> String {
     format!("{}::json->>'{field}'", nul_safe_json_document(col_raw))
 }
 
-/// When present, the tenant column requires an exact match, including NULL to NULL.
 fn same_tenant_sql(col_names: &[&str], tenant: Option<&str>) -> Option<String> {
     let tenant = tenant?;
     let param = col_names.iter().position(|col| *col == tenant)? + 1;
     Some(format!("{tenant} IS NOT DISTINCT FROM ${param}"))
 }
 
-/// Put ID first. On conflict replace all other columns unless a tenant check fails.
-/// With only an ID, leave the existing row unchanged.
 fn upsert_sql(table: &str, col_names: &[&str], tenant: Option<&str>) -> String {
     let placeholders = param_placeholders(col_names.len());
     let id_col = col_names.first().copied().unwrap_or("id");
@@ -1478,9 +1425,7 @@ fn upsert_sql(table: &str, col_names: &[&str], tenant: Option<&str>) -> String {
     )
 }
 
-/// Hold the ID advisory lock first. Update matching rows subject to [`same_tenant_sql`]
-/// and insert only if the ID is absent, even when the tenant guard blocks every update.
-/// Return one row per write. Assigning ID to itself keeps SET nonempty and types every
+/// Hold the ID advisory lock first; assigning ID to itself keeps SET nonempty and types every
 /// parameter reused by the INSERT.
 fn locked_merge_sql(table: &str, col_names: &[&str], tenant: Option<&str>) -> String {
     let placeholders = param_placeholders(col_names.len());
@@ -1503,7 +1448,6 @@ fn locked_merge_sql(table: &str, col_names: &[&str], tenant: Option<&str>) -> St
     )
 }
 
-/// Align parameters with columns, ID first, then unskipped fields and hook or default extras.
 #[expect(
     clippy::ref_option,
     reason = "the previous id is pushed as a `&dyn ToSql` that lives as long as the caller's `Option<String>`"
@@ -1564,13 +1508,10 @@ fn open_predicate(col_raw: &str) -> String {
     )
 }
 
-/// Skipping `raw_response` removes the status check but leaves any tenant guard intact.
 fn open_predicate_for(s: &TableConfig) -> Option<String> {
     (!s.is_skipped("raw_response")).then(|| open_predicate(s.col("raw_response")))
 }
 
-/// Postgres evaluates the predicate on the current row under lock. With a status check,
-/// a concurrent close that wins the lock prevents this update.
 fn update_if_open_sql(table: &str, col_names: &[&str], open: Option<&str>) -> String {
     let id_col = col_names.first().copied().unwrap_or("id");
     let assignments: Vec<String> = col_names
@@ -1585,7 +1526,6 @@ fn update_if_open_sql(table: &str, col_names: &[&str], open: Option<&str>) -> St
     )
 }
 
-/// A locally computed integer key allows the simple query protocol without preparation.
 fn lock_sql(key: i64) -> String {
     format!("SELECT pg_advisory_xact_lock({key})")
 }
@@ -1706,7 +1646,6 @@ impl ResponseStorage for PostgresResponseStorage {
     ) -> ResponseResult<ConditionalStore> {
         let s = &self.store.schema.responses;
         if s.is_skipped("raw_response") {
-            // No object column: nothing a transition could move.
             return Ok(ConditionalStore::Stored);
         }
         let table = s.qualified_table(self.store.schema.owner.as_deref());

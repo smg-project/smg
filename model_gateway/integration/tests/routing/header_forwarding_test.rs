@@ -1,7 +1,3 @@
-//! Header forwarding integration tests
-//!
-//! Tests for header propagation through the router to workers.
-
 use axum::{
     body::{to_bytes, Body},
     extract::Request,
@@ -20,7 +16,6 @@ use crate::common::{
 mod header_forwarding_tests {
     use super::*;
 
-    /// Test that X-Request-Id header is forwarded
     #[tokio::test]
     async fn test_request_id_forwarding() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -51,7 +46,6 @@ mod header_forwarding_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Response should have the same request ID
         let response_id = resp.headers().get("x-request-id");
         assert!(response_id.is_some(), "Response should have x-request-id");
         assert_eq!(
@@ -63,7 +57,6 @@ mod header_forwarding_tests {
         ctx.shutdown().await;
     }
 
-    /// Test custom request ID headers
     #[tokio::test]
     async fn test_custom_request_id_headers() {
         let mut config = RouterConfig::builder()
@@ -115,7 +108,6 @@ mod header_forwarding_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Response should use the custom header as request ID
         let response_id = resp.headers().get("x-request-id");
         assert!(response_id.is_some());
         assert_eq!(
@@ -127,7 +119,6 @@ mod header_forwarding_tests {
         ctx.shutdown().await;
     }
 
-    /// Test correlation ID header forwarding
     #[tokio::test]
     async fn test_correlation_id_forwarding() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -158,7 +149,6 @@ mod header_forwarding_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Response should preserve the correlation ID as request ID
         let response_id = resp.headers().get("x-request-id");
         assert!(response_id.is_some());
         assert_eq!(
@@ -170,7 +160,6 @@ mod header_forwarding_tests {
         ctx.shutdown().await;
     }
 
-    /// Test that request ID is generated when not provided
     #[tokio::test]
     async fn test_auto_generated_request_id() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -199,7 +188,6 @@ mod header_forwarding_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Response should have an auto-generated request ID
         let response_id = resp.headers().get("x-request-id");
         assert!(
             response_id.is_some(),
@@ -208,7 +196,6 @@ mod header_forwarding_tests {
 
         let id_value = response_id.unwrap().to_str().unwrap();
         assert!(!id_value.is_empty(), "Request ID should not be empty");
-        // For generate endpoint, ID should have 'gnt-' prefix
         assert!(
             id_value.starts_with("gnt-"),
             "Generate endpoint should have gnt- prefix, got: {id_value}"
@@ -217,7 +204,6 @@ mod header_forwarding_tests {
         ctx.shutdown().await;
     }
 
-    /// Test chat completions request ID format
     #[tokio::test]
     async fn test_chat_completions_request_id_format() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -247,7 +233,6 @@ mod header_forwarding_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Response should have chatcmpl- prefix for chat completions
         let response_id = resp.headers().get("x-request-id");
         assert!(response_id.is_some());
 
@@ -260,7 +245,6 @@ mod header_forwarding_tests {
         ctx.shutdown().await;
     }
 
-    /// Test multiple header priorities
     #[tokio::test]
     async fn test_header_priority() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -281,7 +265,6 @@ mod header_forwarding_tests {
             "stream": false
         });
 
-        // When x-request-id is provided, it should take priority
         let req = Request::builder()
             .method("POST")
             .uri("/generate")
@@ -305,8 +288,6 @@ mod header_forwarding_tests {
         ctx.shutdown().await;
     }
 
-    /// The routed worker's header (the worker's address) reaches the client,
-    /// streaming or not, only under `--debug-headers`.
     #[tokio::test]
     async fn test_routed_worker_id_for_streaming_and_non_streaming_responses() {
         for debug_headers in [false, true] {

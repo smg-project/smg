@@ -1,6 +1,3 @@
-//! End-to-end tests of the controller binary with a directory-backed spec store.
-//! Even dry runs require a leader. On timeout, report the last answer if any
-//! and distinguish a missing reply from an unmet condition.
 #![cfg(unix)]
 #![expect(
     clippy::expect_used,
@@ -56,15 +53,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_smg-grand-central");
 
 const LOCK: &str = ".lock";
 
-/// What a start writes once when it finds its directory held.
 const WAITS: &str = "spec store held by another controller: waiting for it to stop";
 
-/// `LEAST_LOAD` under a weight the validator refuses.
 fn unweighed() -> String {
     LEAST_LOAD.replace("[least-load]", "[{ least-load: { weight: -1.0 } }]")
 }
 
-/// The replica holds its own lease in process and trusts stated gateway and control identities.
 fn start(id: &str, dir: &Path) -> Replica {
     let flags = [
         OsStr::new("--identity-as-told"),
@@ -85,8 +79,6 @@ fn as_gateway<T>(frames: mpsc::Receiver<T>) -> Request<ReceiverStream<T>> {
     request
 }
 
-/// Keep the gateway's session open after `Welcome` while asking on its decide stream.
-/// Each wait on the controller has its own `ROOM` timeout.
 async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
     let dial = GrandCentralClient::connect(format!("http://{}", replica.gateway));
     let mut client = inside("the gateway listener's connection", dial)
@@ -212,17 +204,14 @@ fn refused(flags: &[&OsStr]) -> (Option<i32>, String) {
     (output.status.code(), log)
 }
 
-/// Restart must load the newest valid generation on disk before serving any call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     let dir = tempfile::tempdir().expect("a directory");
     let mut replica = start("store-0", dir.path());
-    // An empty directory is a valid spec source even before the first apply.
     let ready = page(&replica, "/readiness", None).await;
     assert!(ready.contains(r#""status":"ready""#), "{ready}");
     let nothing = read(&replica, 0).await.expect_err("nothing stands");
     assert_eq!(nothing.code(), Code::NotFound, "{nothing:?}");
-    // Without a spec, an unspecified `Busy` leaves the decision to the gateway.
     match decide(&replica).await {
         Some(decide_answer::Answer::Busy(told)) => {
             assert_eq!(told.reason(), busy::Reason::Unspecified, "{told:?}");
@@ -272,7 +261,6 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert_eq!(kept, LEAST_LOAD.as_bytes());
     page(&replica, "/metrics", Some("smg_policy_spec_generation 1")).await;
 
-    // When supplied, the expected digest must match the running spec at apply time.
     let second = apply_over(&replica, ApplyMode::Enforce, RANDOM, &first.digest)
         .await
         .expect("a verdict");
@@ -290,7 +278,6 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
         )
     );
 
-    // An explicit generation on a store apply must be the next number.
     let numbered = format!("generation: 41\n{LEAST_LOAD}");
     for (document, field) in [
         (unweighed(), "profiles.default.score[0]"),
@@ -333,7 +320,6 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     let three = BTreeSet::from([name(1), name(2), name(3)]);
     assert_eq!(on_file(dir.path()), three);
 
-    // A successful rollback copies the chosen spec into the next generation.
     let back = rollback(&again, 2).await.expect("a verdict");
     assert!(back.accepted && !back.read_only, "{back:?}");
     assert_eq!((back.generation, &back.digest), (4, &second.digest));
@@ -350,7 +336,6 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert_eq!(gone.code(), Code::NotFound, "{gone:?}");
     let four = BTreeSet::from([name(1), name(2), name(3), name(4)]);
     assert_eq!(on_file(dir.path()), four);
-    // The snapshot must include generations from both runs and list the current one separately.
     let told = status(&again).await.expect("the leader's status");
     assert_eq!(
         (told.generation, &told.digest, told.source.as_str()),
@@ -359,7 +344,6 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert_eq!(told.retained, [1, 2, 3]);
 }
 
-/// A generation rejected at startup stays on disk. The next apply skips its number.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_runs_the_newest_stored_generation_that_validates() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -479,7 +463,6 @@ bindings:
       percent: 5
 ";
 
-/// Client frames supply tenants. Leases let a later decode follow the pair's first decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile_and_of_a_pair() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -513,7 +496,6 @@ fn a_start_that_names_no_spec_source_is_refused_naming_both_flags() {
     );
 }
 
-/// With no valid fallback, a stored generation that fails validation prevents startup.
 #[test]
 fn a_start_a_spec_store_refuses_exits_naming_why() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -563,7 +545,6 @@ fn a_start_a_spec_store_refuses_exits_naming_why() {
     );
 }
 
-/// The holder and waiter must log the same resolved directory path.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_through_a_link_names_the_directory_it_holds() {

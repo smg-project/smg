@@ -17,10 +17,6 @@ fn current_timestamp() -> i64 {
         .as_secs() as i64
 }
 
-// ============================================================================
-// Rerank API
-// ============================================================================
-
 /// A request to the rerank route: the query, the documents to rank against it,
 /// the model, how many of the best to return and whether to return the
 /// documents' text.
@@ -48,7 +44,6 @@ pub struct RerankRequest {
     #[serde(default = "default_true")]
     pub return_documents: bool,
 
-    // Engine-specific extensions
     /// Request ID for tracking; absent from the body when unset, so the
     /// forwarded bytes carry no `rid` key to strip.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,10 +318,6 @@ impl GenerationRequest for RerankRequest {
 impl super::validated::Normalizable for RerankRequest {
     // Use default no-op normalization
 }
-
-// ============================================================================
-// Validation Functions
-// ============================================================================
 
 #[inline]
 fn is_blank(text: &str) -> bool {

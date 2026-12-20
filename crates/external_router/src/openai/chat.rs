@@ -1,5 +1,3 @@
-//! Chat completion routing for the OpenAI router.
-
 use std::{sync::Arc, time::Instant};
 
 use axum::{
@@ -60,7 +58,6 @@ async fn send_attempt(
     req.send().await.map_err(reqwest::Error::without_url)
 }
 
-/// Relay successful responses with the upstream content type or `text/event-stream`.
 /// A stream error aborts the body without sending the error text as data.
 fn relayed_body(resp: reqwest::Response, status: StatusCode) -> Response {
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
@@ -95,8 +92,6 @@ fn relayed_body(resp: reqwest::Response, status: StatusCode) -> Response {
     response
 }
 
-/// A read failure on a successful response gives 500 unless the request itself times out
-/// mid-body, which gives a final 504 (see [`request_timeout_response`]).
 async fn buffered_body(resp: reqwest::Response, status: StatusCode) -> Response {
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
     match resp.bytes().await.map_err(reqwest::Error::without_url) {
@@ -219,7 +214,6 @@ pub(super) async fn route_chat(
 
     let url = format!("{}/v1/chat/completions", worker.url());
 
-    // Retries share the payload directly because this route never reads it from the context.
     let payload_json = Arc::new(payload);
     let headers_cloned = Arc::new(ctx.headers().cloned());
     let worker_api_key = Arc::new(worker.api_key().cloned());

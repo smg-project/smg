@@ -1,8 +1,3 @@
-//! Worker `policy` labels for single requests. Where the engine places every request,
-//! [`PolicyLabels`] applies a spec instead of building per-model policy objects.
-//! As in the classic registry, the first registration decides regardless of role.
-//! The host reports refusals and successful applies through [`PolicyLabelHost`].
-
 use std::{collections::BTreeMap, fmt};
 
 use parking_lot::Mutex;
@@ -18,10 +13,7 @@ use crate::{
 
 /// [`PolicyLabels`] invokes these callbacks under its lock.
 pub trait PolicyLabelHost {
-    /// Build the document and its checked form for `generation`. `labels` maps exact
-    /// model IDs to preset names. `added` is the registering model and preset, or
-    /// `None` after a model loses its last worker. Return `None` and report why if
-    /// there is no builder or if building or checking fails.
+    /// Return `None` and report why if there is no builder or if building or checking fails.
     fn respec(
         &self,
         labels: &BTreeMap<String, String>,
@@ -29,33 +21,25 @@ pub trait PolicyLabelHost {
         added: Option<(&str, &str)>,
     ) -> Option<(PolicySpec, AppliedSpec)>;
 
-    /// Put the data lent to the engine under `document` before applying its checked
-    /// `spec`. Return the previous document, if any, for [`Self::stale`].
+    /// Put the data lent to the engine under `document` before applying its checked `spec`, and
+    /// return the previous document, if any, for [`Self::stale`].
     fn before_apply(&self, document: PolicySpec, spec: &AppliedSpec) -> Option<PolicySpec>;
 
-    /// The engine accepted `generation` with `labels` model labels. Republish worker
-    /// lists with empty cells because existing cells can hold the previous spec's value.
+    /// The engine accepted `generation` with `labels` model labels.
     fn applied(&self, generation: u64, labels: usize);
 
     /// On refusal, restore what the host lends the engine to its previous state.
-    /// `followed` is exactly what [`Self::before_apply`] returned, including `None`.
     fn stale(&self, followed: Option<PolicySpec>, refusal: &dyn fmt::Display);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Decided {
-    /// `None` for a missing or unrecognized label.
     preset: Option<&'static str>,
-    /// Include the label in each rebuild while it stands. Missing, unknown and refused
-    /// labels stay out, as do labels for which the host built no spec.
     stands: bool,
 }
 
-/// Keep each model's first decision through its last worker. Hold the table lock
-/// through build and apply so competing registrations see the decision in turn.
-/// Take this lock before the engine's apply lock. Under its lock the engine calls
-/// back into the host only for worker reads. Callers must hold no guard a
-/// [`PolicyLabelHost`] callback takes.
+/// Take this lock before the engine's apply lock. Callers must hold no guard a [`PolicyLabelHost`]
+/// callback takes.
 #[derive(Debug, Default)]
 pub struct PolicyLabels<H> {
     decided: Mutex<BTreeMap<String, Decided>>,
@@ -78,11 +62,8 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
         &self.host
     }
 
-    /// Decide `model` even for a missing or unknown `hint`. Try to apply a recognized
-    /// preset alongside all standing labels. The settings' own preset also goes to the
-    /// builder and retains its options. Refusal leaves registration and the active spec
-    /// intact. No retry for that label until [`Self::unserved`]. On `true` a new spec
-    /// took effect and the caller must refresh its copy.
+    /// On `true` a new spec took effect and the caller must refresh its copy. A refused label gets
+    /// no retry until [`Self::unserved`].
     pub fn registered(&self, engine: &InProcess, model: &str, hint: Option<&str>) -> bool {
         let mut decided = self.decided.lock();
         if decided.contains_key(model) {
@@ -97,8 +78,7 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
         applied
     }
 
-    /// Call when the last worker leaves. Forget the decision and try to remove any
-    /// standing label from the spec. Return whether a new spec took effect.
+    /// Call when the last worker leaves; return whether a new spec took effect.
     pub fn unserved(&self, engine: &InProcess, model: &str) -> bool {
         let mut decided = self.decided.lock();
         match decided.remove(model) {
@@ -107,14 +87,7 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
         }
     }
 
-    /// Does `hint` name the policy placing `model`'s single requests? Return `false`
-    /// for an unknown preset or if the spec binds no single request for this model.
-    ///
-    /// For a `supplied` spec, compare the preset with the placing profile's name alone.
-    /// For settings, match the standing preset or, absent one, the settings' policy
-    /// `own`. A standing label normally gives the model a profile named for the preset
-    /// and model. `own` needs no such name check. If no binding can name the ID alone,
-    /// the main profile already places that model under `own`.
+    /// Does `hint` name the policy placing `model`'s single requests?
     pub fn places(
         &self,
         engine: &InProcess,
@@ -146,11 +119,8 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
         }
     }
 
-    /// Return whether the labels stand and whether a spec took effect. Both are false
-    /// if the host produces no spec or the apply fails. An unchanged digest preserves
-    /// stage state. A table built between `before_apply` and rollback can read the
-    /// host's data under the proposed document and keep it until the next build,
-    /// even after a refused apply.
+    /// Return whether the labels stand and whether a spec took effect; both are false if the host
+    /// produces no spec or the apply fails.
     fn put_in_force(
         &self,
         engine: &InProcess,
@@ -196,8 +166,6 @@ impl InProcess {
     }
 }
 
-/// Match the classic registry's spelling rules. Lowercase the label and accept the
-/// preset name with all underscores present or all omitted.
 fn policy_named(hint: &str) -> Option<&'static str> {
     let hint = hint.to_lowercase();
     PRESETS

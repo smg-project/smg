@@ -1,6 +1,3 @@
-//! Only the matching `epd` binding's canary can take a request. Model-wide encode reads
-//! include each possible binding's canary needs and whether a stage may refuse by late report.
-
 use super::{
     by_request::{place_of, RefusesFirstDecode},
     canary::{RefusesFirst, CARRIED},
@@ -13,9 +10,7 @@ use crate::stages::StageRegistry;
 const BY_HEADER: &str = r#""header":{"name":"x-canary"}"#;
 const EVERY: &str = r#""percent":100"#;
 
-/// `long` applies at 4,096 prompt tokens or more, `rest` below that. An empty string
-/// omits that binding's canary. Only the first binding tests size, so reversing the
-/// order must also reverse the bounds.
+/// Only the first binding tests size, so reversing the order must also reverse the bounds.
 fn canaried(long: &str, rest: &str, long_first: bool) -> PolicySpec {
     let mut stated = document();
     for (name, own, refuses) in [
@@ -66,7 +61,6 @@ fn built(spec: &PolicySpec) -> Engine {
         .expect("the document validates")
 }
 
-/// On either side the base profile picks row 0 and the copy that refuses it picks row 1.
 fn two_of_each() -> Bed {
     let mut bed = Bed::new();
     bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 3)];
@@ -75,7 +69,6 @@ fn two_of_each() -> Bed {
     bed
 }
 
-/// Canary choice, prefill profile index, decode position and the single item's encoder position.
 fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u16, u32, u32) {
     let pick = decision.pick().expect("a pair");
     let pair = pick.targets.first().and_then(|target| target.pair);
@@ -92,14 +85,12 @@ fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u16, u32, u32) {
     )
 }
 
-/// A canary that replaces only prefill leaves item placement to its binding's encode profile.
 #[test]
 fn an_encode_request_is_asked_the_canary_of_the_binding_it_takes() {
     let encodes = format!(r#""profile":{{"encode":"next-encode"}},{BY_HEADER}"#);
     let prefills = format!(r#""profile":{{"prefill":"next-prefill"}},{EVERY}"#);
     let bed = two_of_each();
     let (facts, pool) = bed.asked();
-    // (prompt tokens, header present) → (canary took the pair, prefill profile, encoder row).
     let beside_none = [
         ((4096, true), (true, "prefill", 1)),
         ((4096, false), (false, "prefill", 0)),
@@ -133,7 +124,6 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_it_takes() {
     }
 }
 
-/// A caller holding the pair passes its canary choice. The decode does not ask the canary again.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
@@ -164,7 +154,6 @@ fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
                 let called =
                     engine.decode_again(&sized(again), &pool, bed.pools(), held, &cx, &mut scratch);
                 let pick = called.pick().expect("a decode");
-                // The later request selects the binding. Here only the long binding has a canary.
                 let canarys = under && again == 4096;
                 let profile = if canarys { "next-decode" } else { "decode" };
                 let at = place_of(&spec, profile);
@@ -178,7 +167,6 @@ fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
     }
 }
 
-/// Without a held pair, a keyless decode needs the first decision's seed even for a 100% share.
 #[test]
 fn a_call_that_holds_no_pair_asks_the_canary_of_the_epd_binding_its_request_finds() {
     let every = format!(r#""profile":{{"decode":"next-decode"}},{EVERY}"#);
