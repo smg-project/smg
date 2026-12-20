@@ -58,8 +58,12 @@ impl TimingModel {
             (Some(table), pass) if table.len() >= 2 => {
                 let (pass_intercept_ms, pass_ms_per_token) = pass.unwrap_or_else(|| {
                     let n = table.len();
-                    let slope =
-                        (table[n - 1].1 - table[n - 2].1) / (table[n - 1].0 - table[n - 2].0);
+                    let dx = table[n - 1].0 - table[n - 2].0;
+                    let slope = if dx > 0.0 {
+                        (table[n - 1].1 - table[n - 2].1) / dx
+                    } else {
+                        0.0
+                    };
                     (table[0].1, slope.max(0.0))
                 });
                 Self::Calibrated {
@@ -217,7 +221,7 @@ impl Calibration {
             }
             Ok(out)
         };
-        let prefill_table = Self::table_of(v);
+        let prefill_table = Self::table_of(v)?;
         let decode_table = Self::decode_table_of(v)?;
         if decode_table.is_some() && prefill_table.is_none() {
             return Err(
@@ -322,12 +326,14 @@ impl Calibration {
         Ok(Some(points))
     }
 
-    fn table_of(v: &serde_json::Value) -> Option<Vec<(f64, f64)>> {
+    fn table_of(v: &serde_json::Value) -> Result<Option<Vec<(f64, f64)>>, String> {
         let mut points: Vec<(f64, f64)> = Vec::new();
+        let key;
         if let Some(rows) = v
             .get("prefill_table_ms")
             .and_then(serde_json::Value::as_array)
         {
+            key = "prefill_table_ms";
             for row in rows {
                 if let (Some(t), Some(ms)) = (
                     row.get(0).and_then(serde_json::Value::as_f64),
@@ -340,6 +346,7 @@ impl Calibration {
             .get("prefill_points")
             .and_then(serde_json::Value::as_array)
         {
+            key = "prefill_points";
             for row in rows {
                 let ms = ["ms", "prefill_ms", "median_ms"]
                     .iter()
@@ -354,21 +361,29 @@ impl Calibration {
             .get("prefill_points_ms")
             .and_then(serde_json::Value::as_object)
         {
+            key = "prefill_points_ms";
             for (tokens, entry) in map {
                 let ms = entry
                     .get("median_ms")
                     .and_then(serde_json::Value::as_f64)
                     .or_else(|| entry.as_f64());
-                if let (Ok(t), Some(ms)) = (tokens.parse::<f64>(), ms) {
+                if let (Some(t), Some(ms)) =
+                    (tokens.parse::<f64>().ok().filter(|t| t.is_finite()), ms)
+                {
                     points.push((t, ms));
                 }
             }
+        } else {
+            return Ok(None);
         }
         if points.len() < 2 {
-            return None;
+            return Ok(None);
         }
-        points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        Some(points)
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(dup) = points.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(format!("{key} has repeated token count {}", dup[0].0 + 0.0));
+        }
+        Ok(Some(points))
     }
 }
 
@@ -4642,6 +4657,68 @@ mod tests {
         assert!(matches!(
             TimingModel::fitted(&c),
             TimingModel::Calibrated { .. }
+        ));
+    }
+
+    #[test]
+    fn calibration_prefill_table_rejects_repeated_token_counts() {
+        let repeated = [
+            (
+                r#"{"prefill_table_ms": [[1, 20], [4096, 100], [4096, 104]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "4096",
+            ),
+            (
+                r#"{"prefill_table_ms": [[16, 10], [16, 11]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "16",
+            ),
+            (
+                r#"{"prefill_points": [{"tokens": 1, "ms": 20}, {"tokens": 512, "ms": 50}, {"tokens": 512, "median_ms": 55}], "decode_ms": [5, 20, -4]}"#,
+                "prefill_points",
+                "512",
+            ),
+            (
+                r#"{"prefill_points_ms": {"1": 20, "1024": {"median_ms": 70}, "1024.0": {"median_ms": 75}}, "decode_ms": [5, 20, -4]}"#,
+                "prefill_points_ms",
+                "1024",
+            ),
+        ];
+        for (raw, key, count) in repeated {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let err = Calibration::from_value(&v).expect_err(raw);
+            assert!(
+                err.contains(key) && err.contains(count),
+                "expected key {key} and count {count} in error for {raw}: {err}"
+            );
+        }
+
+        let valid = [
+            r#"{"prefill_table_ms": [[4096, 100], [1, 20]], "decode_ms": [5, 20, -4]}"#,
+            r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}], "decode_ms": [5, 20, -4]}"#,
+            r#"{"prefill_points_ms": {"1024": {"median_ms": 70}, "1": 20}, "decode_ms": [5, 20, -4]}"#,
+        ];
+        for raw in valid {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let c = Calibration::from_value(&v).expect(raw);
+            assert!(matches!(
+                TimingModel::fitted(&c),
+                TimingModel::Calibrated {
+                    pass_ms_per_token,
+                    ..
+                } if pass_ms_per_token.is_finite()
+            ));
+        }
+
+        let skipped: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], ["bad", 30]], "prefill_ms": [20, 0.01, 0], "decode_ms": [5, 20, -4]}"#,
+        )
+        .unwrap();
+        let fallback = Calibration::from_value(&skipped).unwrap();
+        assert_eq!(fallback.prefill_table, None);
+        assert!(matches!(
+            TimingModel::fitted(&fallback),
+            TimingModel::Polynomial { .. }
         ));
     }
 
