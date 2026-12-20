@@ -2001,7 +2001,8 @@ fn try_lock_lease_retries_while_file_lease_lock_is_held() {
         .write(None, &record)
         .expect("FileLease creates its lock file");
 
-    let lock_path = lease_lock_path(&lease_path).expect("lock path");
+    let lock_path = dir.path().join("lease.lock");
+    assert_eq!(lease_lock_path(&lease_path).expect("lock path"), lock_path);
     let held = OpenOptions::new()
         .write(true)
         .open(&lock_path)
@@ -2223,18 +2224,17 @@ async fn drain_leases_fails_if_session_closes_or_rejects_even_behind_a_frame() {
         }
         let _keep_open = (!close_sender).then_some(tx);
         let mut stream = ReceiverStream::new(rx);
-        let err = drain_leases_on_live_session(&mut stream, async || {
+        let result = drain_leases_on_live_session(&mut stream, async || {
             Ok(if still_held {
                 vec![lease_row()]
             } else {
                 vec![]
             })
         })
-        .await
-        .expect_err("expected drain failure");
+        .await;
         assert!(
-            err.contains(expected_err),
-            "{label}: expected {expected_err:?}, got {err:?}"
+            result.as_ref().is_err_and(|err| err.contains(expected_err)),
+            "{label}: expected {expected_err:?}, got {result:?}"
         );
     }
 }
@@ -2290,13 +2290,10 @@ async fn fenced_session_end_requires_not_leader_before_aborted() {
         let result = expect_fenced_session_end(&mut stream).await;
         match expected_err {
             None => assert!(result.is_ok(), "{label}: {result:?}"),
-            Some(substr) => {
-                let err = result.expect_err("expected fenced session failure");
-                assert!(
-                    err.contains(substr),
-                    "{label}: expected {substr:?}, got {err:?}"
-                );
-            }
+            Some(substr) => assert!(
+                result.as_ref().is_err_and(|err| err.contains(substr)),
+                "{label}: expected {substr:?}, got {result:?}"
+            ),
         }
     }
 }
