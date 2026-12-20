@@ -2,9 +2,6 @@ use std::{thread, time::Duration};
 
 use super::*;
 
-/// Flatten a fragmented assembly result into a contiguous Vec<u8>
-/// for test assertions only. Production callers handle fragments
-/// directly (zero-copy fan-out).
 fn flatten(bs: &[Bytes]) -> Vec<u8> {
     bs.iter().flat_map(|b| b.iter().copied()).collect()
 }
@@ -76,17 +73,14 @@ fn test_generation_reset_discards_older_partials() {
 #[test]
 fn test_delayed_older_generation_chunk_is_dropped() {
     let asm = ChunkAssembler::new();
-    // gen=6 starts and records one chunk.
     assert!(asm
         .receive_chunk("peer", "k", 6, 0, 2, Bytes::from_static(b"new-0"))
         .is_none());
 
-    // A delayed gen=5 chunk arrives — must NOT reset the gen=6 state.
     assert!(asm
         .receive_chunk("peer", "k", 5, 0, 3, Bytes::from_static(b"stale-0"))
         .is_none());
 
-    // Completing gen=6 must still yield the gen=6 payload.
     let out = asm
         .receive_chunk("peer", "k", 6, 1, 2, Bytes::from_static(b"new-1"))
         .unwrap();
@@ -122,9 +116,8 @@ fn test_gc_keeps_recent_partials() {
 
 #[test]
 fn test_gc_skips_complete_assemblies() {
-    // A complete assembly sitting in the map (before its owning
-    // receive_chunk extracts it) must not be removed by gc even if
-    // the timeout would otherwise apply.
+    // A complete assembly sitting in the map (before its owning receive_chunk extracts it) must not
+    // be removed by gc even if the timeout would otherwise apply.
     let asm = ChunkAssembler::new();
     let old = Instant::now() - Duration::from_secs(60);
     let k: AssemblyKey = ("peer".into(), "complete".into());
@@ -150,9 +143,8 @@ fn test_gc_skips_complete_assemblies() {
 
 #[test]
 fn test_gc_rechecks_timeout_at_remove() {
-    // Exercise the real collect→remove race window by driving the
-    // two phases manually. Overwrite the entry between phases; the
-    // remove_if timeout re-check must spare the fresh state.
+    // Exercise the real collect→remove race window by driving the two phases manually. Overwrite
+    // the entry between phases; the remove_if timeout re-check must spare the fresh state.
     let asm = ChunkAssembler::new();
     let timeout = Duration::from_secs(1);
     let k: AssemblyKey = ("peer".into(), "k".into());
@@ -168,12 +160,9 @@ fn test_gc_rechecks_timeout_at_remove() {
         },
     );
 
-    // Phase 1: collect sees the expired entry.
     let expired = asm.collect_expired(timeout);
     assert_eq!(expired, vec![k.clone()]);
 
-    // Race: a concurrent receive_chunk resets the entry to a fresh
-    // generation before gc's remove phase fires.
     asm.assemblies.insert(
         k.clone(),
         AssemblyState {
@@ -185,9 +174,6 @@ fn test_gc_rechecks_timeout_at_remove() {
         },
     );
 
-    // Phase 2: remove_stale re-checks the timeout predicate; the
-    // fresh entry's created_at is <1s ago, so the predicate fails
-    // and the fresh state is spared.
     asm.remove_stale(&expired, timeout);
 
     let survived = asm.assemblies.get(&k).expect("fresh entry must survive");
@@ -212,11 +198,9 @@ fn test_malformed_chunk_is_dropped() {
 #[test]
 fn test_oversized_total_chunks_is_rejected() {
     let asm = ChunkAssembler::new();
-    // total = u32::MAX would trigger multi-GB allocation if admitted.
     assert!(asm
         .receive_chunk("peer", "k", 1, 0, u32::MAX, Bytes::from_static(b"x"))
         .is_none());
-    // Just past the cap is also rejected.
     assert!(asm
         .receive_chunk(
             "peer",
@@ -237,7 +221,6 @@ fn test_oversized_total_chunks_is_rejected() {
 #[test]
 fn test_bounds_evict_oldest_when_too_many_concurrent() {
     let asm = ChunkAssembler::with_limits(3, usize::MAX);
-    // 4 partials against a cap of 3 — oldest must be evicted.
     for i in 0..4 {
         assert!(asm
             .receive_chunk(
@@ -260,8 +243,6 @@ fn test_bounds_evict_oldest_when_too_many_concurrent() {
 
 #[test]
 fn test_bounds_evict_largest_when_over_byte_cap() {
-    // Use payloads large enough that per-assembly vec overhead
-    // (~25 bytes × total_chunks) is negligible relative to payload.
     let cap = 10_000;
     let asm = ChunkAssembler::with_limits(usize::MAX, cap);
     assert!(asm
@@ -288,9 +269,6 @@ fn test_bounds_evict_largest_when_over_byte_cap() {
 
 #[test]
 fn test_enforce_bounds_skips_complete_assemblies() {
-    // cap=1, one complete + two partials. Real incomplete=2 > 1,
-    // so enforce_bounds must evict one. The complete must not be
-    // picked even though it is the oldest by created_at.
     let asm = ChunkAssembler::with_limits(1, usize::MAX);
     let k_complete: AssemblyKey = ("peer".into(), "complete".into());
     let k_partial_a: AssemblyKey = ("peer".into(), "partial_a".into());
@@ -347,11 +325,6 @@ fn test_enforce_bounds_skips_complete_assemblies() {
 
 #[test]
 fn test_enforce_bounds_cap_counts_only_incomplete() {
-    // Transient complete-but-unextracted entries must not push the
-    // incomplete population over cap. Here the cap is 1, and we
-    // preload a complete entry + a partial. enforce_bounds should
-    // see 1 incomplete (<=1), not 2 total, and leave the partial
-    // alone.
     let asm = ChunkAssembler::with_limits(1, usize::MAX);
     let k_complete: AssemblyKey = ("peer".into(), "complete".into());
     let k_partial: AssemblyKey = ("peer".into(), "partial".into());
@@ -379,8 +352,6 @@ fn test_enforce_bounds_cap_counts_only_incomplete() {
         },
     );
 
-    // Build the initial state manually so we can observe the
-    // filter-based count without triggering a receive.
     let incomplete_count = asm
         .assemblies
         .iter()
@@ -388,8 +359,6 @@ fn test_enforce_bounds_cap_counts_only_incomplete() {
         .count();
     assert_eq!(incomplete_count, 1, "only 'partial' is incomplete");
 
-    // Call enforce_bounds directly (via a no-op receive path).
-    // With the fix: incomplete=1 <= cap=1, so no eviction.
     asm.enforce_bounds();
 
     assert!(
@@ -404,15 +373,11 @@ fn test_enforce_bounds_cap_counts_only_incomplete() {
 
 #[test]
 fn test_enforce_bounds_spares_newer_generation_replacement() {
-    // Simulate the race: enforce_bounds selects key "k" with
-    // generation 5, but before the remove_if fires, another thread
-    // resets "k" to generation 6. The generation-gated predicate
-    // must spare the replacement. We emulate the race in-process
-    // by splitting selection from removal via the private helper.
+    // Emulate the race in-process: enforce_bounds selects key "k" at generation 5, then another
+    // thread resets it to generation 6; the generation-gated remove_if must spare the replacement.
     let asm = ChunkAssembler::with_limits(1, usize::MAX);
     let k: AssemblyKey = ("peer".into(), "k".into());
 
-    // Insert a stale generation-5 partial as the eviction target.
     asm.assemblies.insert(
         k.clone(),
         AssemblyState {
@@ -424,12 +389,10 @@ fn test_enforce_bounds_spares_newer_generation_replacement() {
         },
     );
 
-    // Enforcement picks this key + generation.
     let (picked_key, gen) = asm.oldest_incomplete().expect("have an incomplete");
     assert_eq!(picked_key, k);
     assert_eq!(gen, 5);
 
-    // Racing thread replaces the state with a fresh generation-6.
     asm.assemblies.insert(
         k.clone(),
         AssemblyState {
@@ -441,7 +404,6 @@ fn test_enforce_bounds_spares_newer_generation_replacement() {
         },
     );
 
-    // The delayed remove_if must NOT evict the generation-6 state.
     asm.assemblies.remove_if(&picked_key, |_, state| {
         state.generation == gen && !state.is_complete()
     });
@@ -458,9 +420,6 @@ fn test_enforce_bounds_spares_newer_generation_replacement() {
 
 #[test]
 fn test_bounds_not_enforced_on_completion() {
-    // If receive_chunk completes an assembly, the entry leaves the
-    // map before bounds are checked — the just-completed value must
-    // still be returned regardless of size.
     let asm = ChunkAssembler::with_limits(usize::MAX, 10);
     let out = asm
         .receive_chunk("peer", "k", 1, 0, 1, Bytes::from(vec![0u8; 500]))
@@ -497,8 +456,6 @@ fn test_multiple_keys_independent() {
 #[test]
 fn test_drop_pending_removes_only_matching_entry() {
     let asm = ChunkAssembler::new();
-    // Start a multi-chunk assembly for (peer, "k") and an unrelated
-    // one for (peer, "other") + (other_peer, "k").
     assert!(asm
         .receive_chunk("peer", "k", 1, 0, 2, Bytes::from_static(b"aa"))
         .is_none());
@@ -517,7 +474,6 @@ fn test_drop_pending_removes_only_matching_entry() {
         "only (peer, k) should be gone; other entries spared"
     );
 
-    // Completing the spared entries still works.
     let out = asm
         .receive_chunk("peer", "other", 1, 1, 2, Bytes::from_static(b"22"))
         .unwrap();
@@ -531,10 +487,6 @@ fn test_drop_pending_on_missing_key_is_noop() {
     assert_eq!(asm.in_flight(), 0);
 }
 
-/// The bytes an assembly holds are the payloads of its filled slots and
-/// the overhead of all its slots: after first fills, after a repeat that
-/// changes the length of a slot, and after a newer generation starts the
-/// assembly again.
 #[test]
 fn the_bytes_an_assembly_holds_follow_every_fill() {
     let asm = ChunkAssembler::new();
@@ -566,8 +518,6 @@ fn the_bytes_an_assembly_holds_follow_every_fill() {
     assert_eq!(payload_held(), 2, "a newer generation starts from nothing");
 }
 
-/// One more piece costs the byte accounting one slot read, whether the
-/// partial assemblies hold few slots or as many as they may.
 #[test]
 fn a_piece_reads_one_slot_whatever_the_partial_assemblies_hold() {
     let reads = [16, MAX_TOTAL_CHUNKS].map(|total| {

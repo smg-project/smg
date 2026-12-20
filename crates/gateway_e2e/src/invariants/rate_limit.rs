@@ -1,7 +1,3 @@
-//! Rule "admitted work never passes a rate limit in any window": checked once
-//! per cell from the rate-limit counters over the script's span and from every
-//! sliding window of routed answers' monotonic `[sent_at, ended_at]` intervals.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
@@ -13,7 +9,7 @@ use serde_json::Value;
 
 use super::{bound_admissions, counted, CHAT};
 use crate::{
-    cell::{request_id_headers, Cell, Loaded, SendStep, Step},
+    cell::{request_id_headers, Cell, Kill, Loaded, SendStep, Step},
     metrics::{self, Sample},
     receipts::{is_acceptable_inbound_id, REQUEST_ID_HEADER},
     script::{send::request_body, Seen, SpecEdit},
@@ -146,7 +142,6 @@ struct WindowExcess {
     window: Duration,
 }
 
-/// Maximum requests a policy token bucket can admit inside `window_secs`.
 pub(crate) fn max_admitted(rpm: u64, share: f64, burst_s: u64, window_secs: f64) -> u64 {
     let whole = (rpm as f64) * share * LIMIT_SLACK;
     let bucket = if burst_s >= 60 {
@@ -164,9 +159,6 @@ fn max_admitted_gateway(capacity: u64, rate_per_sec: u64, window_secs: f64) -> u
         .floor() as u64
 }
 
-/// Checks policy and gateway request rate limits for a loaded cell, using the
-/// startup spec for standalone request-ID restatement and per-edit intervals
-/// across any accepted `spec` steps.
 pub(crate) fn check_loaded(
     cell: &Loaded,
     seen: &Seen,
@@ -195,8 +187,6 @@ pub(crate) fn check_loaded(
     )
 }
 
-/// Checks policy and gateway request rate limits against the metrics page(s)
-/// and every sliding window of routed answers for a single spec.
 #[cfg(test)]
 pub(crate) fn check(
     cell: &Cell,
@@ -252,7 +242,9 @@ fn check_with_specs(
         }
         let all_steps = 0..cell.script.len();
         let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
-        let (combined, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
+        let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
+        let routed = |steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill);
+        let by_process: Vec<_> = steps_by_process(cell).into_iter().map(routed).collect();
         for limit in &policy_limits {
             check_policy_limit(
                 limit,
@@ -260,7 +252,7 @@ fn check_with_specs(
                 window,
                 controller,
                 &traffic,
-                &combined,
+                &by_process,
                 &by_gateway,
                 &mut findings,
             );
@@ -612,7 +604,6 @@ fn check_unchanged_run(
     run_end: usize,
     findings: &mut Vec<String>,
 ) {
-    // Check cross-edit counter deltas over every spanning sub-range of the unchanged run.
     for l in run_start..run_end {
         for r in (l + 1)..=run_end {
             let Some(passed) = passed_delta(intervals, limit, l, r) else {
@@ -739,8 +730,8 @@ fn check_pooled_windows(
 
 fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
     /// Matches the four kind amounts of `AdmissionRateLimit::amounts` in
-    /// `crates/grand_central/src/document/spec.rs`: stating any one makes
-    /// `Limit::with_kinds` set the `by_kind` that `Limit::succeed` compares.
+    /// `crates/grand_central/src/document/spec.rs`: stating any one makes `Limit::with_kinds` set
+    /// the `by_kind` that `Limit::succeed` compares.
     const KIND_FIELDS: [&str; 4] = [
         "output_tokens_per_minute",
         "uncached_tokens_per_minute",
@@ -853,7 +844,7 @@ fn check_policy_limit(
     window: Duration,
     controller: Option<(&str, &[Sample])>,
     traffic: &ScriptTraffic,
-    combined: &Routed,
+    by_process: &[(Routed, BTreeMap<String, Routed>)],
     by_gateway: &BTreeMap<String, Routed>,
     findings: &mut Vec<String>,
 ) {
@@ -913,11 +904,21 @@ fn check_policy_limit(
             }
             if limit.all_bindings {
                 if all_gw_zero {
-                    check_policy_windows(limit, None, ctl_page, 1.0, combined, "", findings);
-                } else if reported_zero_admissions(ctl_page, limit) {
+                    // Each process decided what was sent under it; only the last has left a page.
+                    for (back, (routed, _)) in by_process[1..].iter().rev().enumerate() {
+                        let page = if back == 0 { ctl_page } else { &[] };
+                        check_policy_windows(limit, None, page, 1.0, routed, "", findings);
+                    }
+                }
+                // With no controller a gateway decides alone, as under one that passed none.
+                let alone = !all_gw_zero
+                    && by_process.len() == 2
+                    && reported_zero_admissions(ctl_page, limit);
+                let own = if alone { by_gateway } else { &by_process[0].1 };
+                if !own.is_empty() {
                     for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
                         if let Some(share) = gw_share {
-                            let routed = by_gateway.get(gw_name).unwrap_or(&empty);
+                            let routed = own.get(gw_name).unwrap_or(&empty);
                             check_policy_windows(
                                 limit, None, gw_page, share, routed, &prefix, findings,
                             );
@@ -957,6 +958,23 @@ fn check_policy_limit(
             }
         }
     }
+}
+
+fn steps_by_process(cell: &Cell) -> Vec<Vec<usize>> {
+    let (leader, mut by, mut under) = (cell.leader(), vec![Vec::new(); 2], 1);
+    for (index, step) in cell.script.iter().enumerate() {
+        match step {
+            Step::Kill(Kill::Process(name)) if leader == Some(name.as_str()) => under = 0,
+            Step::Restart(name) if leader == Some(name.as_str()) => {
+                by.push(Vec::new());
+                under = by.len() - 1;
+            }
+            Step::Pause(name) if leader == Some(name.as_str()) => under = 0,
+            Step::Resume(name) if leader == Some(name.as_str()) => under = by.len() - 1,
+            _ => by[under].push(index),
+        }
+    }
+    by
 }
 
 fn push_unique(findings: &mut Vec<String>, message: String) {
@@ -1257,7 +1275,7 @@ fn script_traffic(
 
 fn routed_intervals(
     cell: &Cell,
-    steps: Range<usize>,
+    steps: impl IntoIterator<Item = usize>,
     seen: &Seen,
     tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
@@ -1355,8 +1373,6 @@ fn inbound_id_tenant(value: Option<EffectiveHeader>, step_index: usize, number: 
     }
 }
 
-/// Resolves the HTTP/1 header value the gateway observes, including defaults
-/// added by `script::send`, `reqwest` and `hyper`, with HTTP/1 OWS stripped.
 fn effective_header(
     send: &SendStep,
     step_index: usize,

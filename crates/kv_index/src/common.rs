@@ -6,10 +6,7 @@ use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use rustc_hash::FxBuildHasher;
 
-/// Interned tenant identifier for efficient comparison and storage.
-///
-/// Using `Arc<str>` allows O(1) cloning and pointer-based equality checks
-/// for frequently accessed tenant identifiers.
+/// Interned tenant identifier: `Arc<str>` gives O(1) cloning and pointer-based equality checks.
 pub type TenantId = Arc<str>;
 
 /// The tenant string intern pool both trees share: one `Arc<str>` per tenant
@@ -39,11 +36,10 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// Ensure `tenant` holds a row in `rows`, leaving a row that stands untouched:
-/// read first, and take the write-locked entry with its clone of the handle
-/// only when the row is missing. Every insert of both trees ensures the two
-/// root rows of its tenant, so a tenant that holds them costs two shared reads
-/// and no write to the map or to the count of the handle.
+/// Ensure `tenant` holds a row in `rows`, leaving an existing row untouched: read first, and take
+/// the write-locked entry (with its clone of the handle) only when the row is missing. Every
+/// insert of both trees ensures its tenant's two root rows, so a tenant that holds them costs two
+/// shared reads and no write to the map or to the handle's count.
 #[inline]
 pub(super) fn ensure_tenant_row<V: Default>(
     rows: &DashMap<TenantId, V, FxBuildHasher>,
@@ -56,10 +52,7 @@ pub(super) fn ensure_tenant_row<V: Default>(
     }
 }
 
-/// Trait for prefix match results.
-///
-/// This trait provides a common interface for accessing match results
-/// from both string-based and token-based radix trees.
+/// Prefix match results of both the string-based and the token-based radix tree.
 pub trait MatchResult {
     /// Get the tenant that owns the matched prefix.
     fn tenant(&self) -> &TenantId;
@@ -70,9 +63,7 @@ pub trait MatchResult {
     /// Get the total number of units in the input.
     fn input_count(&self) -> usize;
 
-    /// Calculate the cache hit ratio (matched / input).
-    ///
-    /// Returns 0.0 if input is empty, otherwise returns a value in [0.0, 1.0].
+    /// Cache hit ratio (matched / input): 0.0 if the input is empty, otherwise in [0.0, 1.0].
     fn hit_ratio(&self) -> f64 {
         let input = self.input_count();
         if input == 0 {
@@ -83,7 +74,6 @@ pub trait MatchResult {
     }
 }
 
-/// Candidate cap for a match result's `matched_tenants`: enough for
-/// pressure selection to discriminate, small enough to bound the per-match
-/// allocation.
+/// Candidate cap for a match result's `matched_tenants`: enough for pressure selection to
+/// discriminate, small enough to bound the per-match allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;

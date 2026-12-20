@@ -1,7 +1,3 @@
-//! The gateway's cases over the worker's load monitor: they read the gateway
-//! beside it (the gateway's own connector, polling an engine on the wire, and
-//! the gateway's rank policy), so they stay with the gateway.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -25,8 +21,6 @@ use crate::{
     },
 };
 
-/// One canned gRPC engine of two ranks: its port, a monitor that has polled
-/// nothing, the two rank workers registered beside it, and their group.
 async fn one_engine_of_two_ranks() -> (
     u16,
     Arc<WorkerMonitor>,

@@ -1,7 +1,3 @@
-//! For these keyed requests on a lent ring, the first ask normally names just the owner.
-//! A miss triggers another decision with four targets. A spec with a shadow gets four on
-//! every ask. Placement must agree with the first usable worker in a walk of four.
-
 use std::cell::Cell;
 
 use super::*;
@@ -9,10 +5,8 @@ use crate::engine::records::RECORDS_WRITTEN;
 
 const KEYS: [&str; 6] = ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"];
 
-/// The order the cases' ring names the list's sixteen workers in.
 const ORDER: [usize; 16] = [6, 1, 12, 4, 0, 15, 7, 2, 9, 5, 14, 3, 11, 8, 13, 10];
 
-/// Sixteen ready workers and their caller's ring of them, in [`ORDER`].
 fn ringed() -> (Arc<[Arc<dyn Worker>]>, Lent) {
     let list = pool(16);
     let named = ORDER.iter().map(|&at| list[at].url().to_owned());
@@ -20,7 +14,6 @@ fn ringed() -> (Arc<[Arc<dyn Worker>]>, Lent) {
     (list, ring)
 }
 
-/// List indices in ring order, starting at the key.
 fn reached_by(ring: &Lent, key: &str, count: usize) -> Vec<u32> {
     let from = (ring.position(key) % 16) as usize;
     let around = ORDER.iter().cycle().skip(from).take(count);
@@ -31,7 +24,6 @@ fn reached(ring: &Lent, key: &str) -> Vec<u32> {
     reached_by(ring, key, 4)
 }
 
-/// `spent` counts prior asks without marking any worker as missed.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
         spent: Cell::new(spent),
@@ -40,7 +32,6 @@ fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -
     named_by(engine, request, &call)
 }
 
-/// The next decision's target positions, best first.
 fn named_by(engine: &'static InProcess, request: &PlaceRequest<'_>, call: &Call) -> Vec<u32> {
     let made = Made::asked(engine.loaded(), request, call);
     let mut whole = None;
@@ -94,7 +85,6 @@ fn a_keyed_requests_first_ask_is_named_its_rings_first_worker_alone() {
     }
 }
 
-/// `healthy` filters at decision time. The call skips workers with open circuits or route refusals.
 #[test]
 fn a_keyed_request_ends_where_the_rings_walk_ends_behind_a_first_worker_it_cannot_send_to() {
     let engine = hosted(preset("consistent_hashing"));
@@ -130,7 +120,6 @@ fn a_keyed_request_ends_where_the_rings_walk_ends_behind_a_first_worker_it_canno
     }
 }
 
-/// Without `healthy`, the walk can name unready workers the call cannot use.
 fn unfiltered() -> &'static InProcess {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = 1;
@@ -142,14 +131,12 @@ fn unfiltered() -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// How many rows of the list `ask` reads.
 fn rows_read(ask: impl FnOnce()) -> u32 {
     RECORDS_WRITTEN.with(|written| written.set(0));
     ask();
     RECORDS_WRITTEN.with(Cell::get)
 }
 
-/// With `healthy`, losing readiness between decision and send can still cost a second decision.
 #[test]
 fn a_first_worker_the_call_cannot_send_to_costs_one_decision_more() {
     let engine = unfiltered();
@@ -199,8 +186,6 @@ fn a_first_worker_the_call_cannot_send_to_costs_one_decision_more() {
     }
 }
 
-/// Zero-based rank from the key, or `None` for `NoWorkers`. The first `down` workers are
-/// unready. `ruled` adds a route rule that accepts every worker.
 fn rank_placed(engine: &'static InProcess, key: &str, down: usize, ruled: bool) -> Option<usize> {
     let (list, ring) = ringed();
     let members = PublishedList::new(Arc::clone(&list));
@@ -242,7 +227,7 @@ fn a_keyed_request_behind_nine_workers_it_cannot_send_to_is_placed_on_the_tenth(
     }
 }
 
-/// Without `healthy`, the owner alone leaves three asks of four. A rule limits the reach to 12.
+/// The owner-only first ask is free, leaving three asks of four. A rule limits the reach to 12.
 #[test]
 fn a_keyed_requests_call_reaches_thirteen_workers_and_no_more() {
     let engine = unfiltered();
@@ -260,7 +245,6 @@ fn a_keyed_requests_call_reaches_thirteen_workers_and_no_more() {
     }
 }
 
-/// Only a first ask marked `alone` can be free. Four misses mean a full decision spent an ask.
 #[test]
 fn a_first_ask_named_one_target_alone_is_none_of_the_calls_three() {
     fn miss<'a>(call: &mut Call, asks: &Cell<usize>) -> Result<Placement<'a>, Unplaced> {

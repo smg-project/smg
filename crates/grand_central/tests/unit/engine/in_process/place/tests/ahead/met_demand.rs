@@ -1,18 +1,11 @@
-//! For an otherwise plain first attempt under an `AHEAD` preset, list records
-//! showing that every worker meets the demand let placement proceed as without it.
-//! A key still governs placement. If a worker fails the demand, only the built-in
-//! rotation can pick directly among those that meet it (see [`super::unmet_demand`]).
-
 use super::*;
 use crate::{
     document::{MANUAL_SESSION_HEADER, PRESETS},
     engine::demands::References,
 };
 
-/// The runtime required by `over` when `held` is true.
 pub(super) const HELD: u32 = 7;
 
-/// Presets that ask for a place, draw or key first on a plain single request.
 const AHEAD: [&str; 5] = [
     "round_robin",
     "random",
@@ -42,7 +35,6 @@ pub(super) fn stating(
     stating_facts(size, |at, facts| facts.demands.runtime = runtime_at(at))
 }
 
-/// The two callbacks set facts that satisfy and fail the named demand, respectively.
 pub(super) type Kind = (
     &'static str,
     Demands,
@@ -50,7 +42,6 @@ pub(super) type Kind = (
     fn(&mut FixedFacts),
 );
 
-/// Decision order after runtime. Empty facts fail all these demands except the window.
 /// An unstated window accepts any size, so the failing case sets one smaller than the input.
 pub(super) fn kinds() -> [Kind; 6] {
     let none = Demands::default();
@@ -158,8 +149,6 @@ fn a_met_demand_lands_where_its_decision_landed_it() {
     }
 }
 
-/// On an untouched list the first decision builds the records. Preloading them
-/// lets even the first held request use one pick here.
 #[test]
 fn a_met_demand_is_asked_no_decision_once_the_records_stand() {
     let (engine, budgets) = by_turn(EventSet::NONE, false);
@@ -260,14 +249,12 @@ fn a_ruled_request_keeps_its_demand() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// Make each pinned worker busy so a request that ignores its key would pick an idle one.
 #[test]
 fn a_keyed_request_whose_demand_is_met_follows_its_key() {
     let engine = hosted(preset("manual"));
     assert_eq!(first_under(engine), SingleFirst::Key);
     let (list, members) = stating(8, |_| HELD);
     let lent = members.lent();
-    // The list's records stand ahead of its first request.
     let _ = engine.members_of(lent);
     let keys = ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"];
     for (at, key) in keys.into_iter().enumerate() {
@@ -298,8 +285,6 @@ fn a_keyed_request_whose_demand_is_met_follows_its_key() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// Even with records showing a match, either a tried ID or a nonzero attempt
-/// requires a whole decision under the host's `ByTurn` picker.
 #[test]
 fn a_retry_whose_demand_is_met_is_decided_as_it_was() {
     for name in AHEAD {
@@ -340,8 +325,6 @@ fn a_retry_whose_demand_is_met_is_decided_as_it_was() {
     assert_eq!(word.load(atomic::Ordering::Relaxed), 0, "no pick alone");
 }
 
-/// Without any demand, either a tried ID or a nonzero attempt alone still
-/// bypasses `place_ahead`'s plain single pick and takes a whole decision.
 #[test]
 fn a_tried_worker_or_nonzero_attempt_alone_is_decided_without_demand() {
     let (engine, budgets) = by_turn(EventSet::NONE, false);

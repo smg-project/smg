@@ -1,7 +1,3 @@
-//! A retry's reselection files its attempt under its own pick: the failed
-//! attempt's tag is forgotten first, and a cache-aware reselection tags the
-//! worker it chose.
-
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
@@ -17,7 +13,6 @@ use crate::{
 
 const MODEL: &str = "tagged-model";
 
-/// A regular stage under `policy` over `urls`, and the workers it reads.
 fn stage_over(policy: PolicyConfig, urls: &[&str]) -> (WorkerSelectionStage, Vec<Arc<dyn Worker>>) {
     let registry = Arc::new(WorkerRegistry::new());
     let workers: Vec<Arc<dyn Worker>> = urls
@@ -52,8 +47,6 @@ fn selected(ctx: &DispatchContext) -> Arc<dyn Worker> {
     }
 }
 
-/// The failed attempt's tag is not the retry's, even where the retry lands
-/// on the same worker by a policy that notes no pick of its own.
 #[tokio::test]
 async fn a_reselection_forgets_the_failed_attempts_pick() {
     let (stage, workers) = stage_over(PolicyConfig::RoundRobin, &["grpc://127.0.0.1:9410"]);
@@ -80,8 +73,6 @@ async fn a_reselection_forgets_the_failed_attempts_pick() {
     );
 }
 
-/// A cache-aware reselection tags the worker it chose, so the retry's
-/// stream is filed under the retry's own pick.
 #[tokio::test]
 async fn a_cache_aware_reselection_tags_its_own_pick() {
     let (stage, workers) = stage_over(
@@ -104,7 +95,6 @@ async fn a_cache_aware_reselection_tags_its_own_pick() {
         selection_tag::class_for(selected(&ctx).as_ref())
     })
     .await;
-    // Nothing is cached yet: the retry's pick is a miss, not the stale class.
     assert_eq!(
         tagged,
         Some(PickClass {

@@ -1,7 +1,3 @@
-//! `GET /config` on the production route table: mounted only with
-//! control-plane authentication, read by the `admin` role alone, and its
-//! answer names the configured keys by fingerprint, never by value.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -38,8 +34,6 @@ fn control_plane_auth() -> ControlPlaneAuthState {
     )
 }
 
-/// A gateway with a shared serving key and one tenant key: the secrets the
-/// view must not show.
 fn keyed_config(port: u16) -> RouterConfig {
     let mut config = TestRouterConfig::round_robin(port);
     config.api_key = Some(SHARED_KEY.to_string());

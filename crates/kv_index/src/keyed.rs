@@ -19,6 +19,17 @@ pub(crate) fn finalize(mut x: u64) -> u64 {
     x ^ (x >> 33)
 }
 
+/// The inverse of [`finalize`]: its steps in reverse order, each multiplier replaced by its
+/// inverse modulo 2^64. The step `x ^= x >> 33` undoes itself, as 33 is over half the word.
+#[inline]
+pub(crate) fn unfinalize(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0x9CB4_B2F8_1293_37DB);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0x4F74_430C_22A5_4005);
+    x ^ (x >> 33)
+}
+
 /// The hash of the group view's maps: one word drawn for each map, and each word of a key mixed
 /// in by [`finalize`].
 #[derive(Clone, Copy)]

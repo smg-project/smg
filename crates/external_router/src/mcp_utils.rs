@@ -18,13 +18,10 @@ use crate::{
     worker::redacted_url,
 };
 
-/// Default maximum tool loop iterations (safety limit).
 pub const DEFAULT_MAX_ITERATIONS: usize = 10;
 
-/// No allowlist or a filter with neither field returns `None` (no restriction).
-/// Lists and `tool_names` select names, including an empty list for no tools.
-/// Any explicit `read_only` value overrides the names and exposes no tools. Without
-/// `readOnlyHint` filtering, using just the names could expose tools the caller excluded.
+/// `None` means no restriction. Any explicit `read_only` exposes no tools: without `readOnlyHint`
+/// filtering, the names alone could expose tools the caller excluded.
 pub fn project_allowed_tools(value: Option<&McpAllowedTools>) -> Option<Vec<String>> {
     value.and_then(|at| match at {
         McpAllowedTools::List(names) => Some(names.clone()),
@@ -36,8 +33,6 @@ pub fn project_allowed_tools(value: Option<&McpAllowedTools>) -> Option<Vec<Stri
     })
 }
 
-/// Routers convert their protocol-specific server descriptions to this input for
-/// [`connect_mcp_servers`].
 pub struct McpServerInput {
     pub label: String,
     pub url: Option<String>,
@@ -46,8 +41,6 @@ pub struct McpServerInput {
     pub allowed_tools: Option<Vec<String>>,
 }
 
-/// Return successful bindings. Try dynamic HTTP(S) URLs over SSE or Streamable HTTP.
-/// For absent or blank URLs, bind a connected static server by label or warn and skip it.
 pub async fn connect_mcp_servers(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -149,7 +142,6 @@ pub async fn connect_mcp_servers(
     mcp_servers
 }
 
-/// A built-in tool's configured MCP target and output format.
 #[derive(Debug, Clone)]
 pub struct BuiltinToolRouting {
     pub builtin_type: BuiltinToolType,
@@ -158,7 +150,6 @@ pub struct BuiltinToolRouting {
     pub response_format: ResponseFormat,
 }
 
-/// Return routes only for requested built-ins with a configured MCP server.
 pub fn collect_builtin_routing(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -183,7 +174,6 @@ pub fn collect_builtin_routing(
                 "Found MCP server for built-in tool type"
             );
 
-            // Server registration populates the gateway registry with configured formats.
             let response_format = format_registry.lookup_by_names(&server_name, &tool_name);
 
             routing.push(BuiltinToolRouting {
@@ -210,14 +200,12 @@ pub fn extract_builtin_types(tools: &[ResponseTool]) -> Vec<BuiltinToolType> {
         .collect()
 }
 
-/// Check for explicit MCP tools or routable built-in types. Use [`extract_builtin_types`]
-/// to keep this check in sync with routing as built-in types change.
+/// Uses [`extract_builtin_types`] to keep this check in sync with routing as built-in types change.
 pub fn request_uses_mcp_routing(tools: &[ResponseTool]) -> bool {
     tools.iter().any(|t| matches!(t, ResponseTool::Mcp(_)))
         || !extract_builtin_types(tools).is_empty()
 }
 
-/// Function names the request declares itself; a namespace member is `namespace.name`.
 pub fn collect_user_function_names(request: &ResponsesRequest) -> HashSet<String> {
     request
         .tools
@@ -242,8 +230,7 @@ pub fn collect_user_function_names(request: &ResponsesRequest) -> HashSet<String
         .collect()
 }
 
-/// Add static built-in servers to the bindings from [`connect_mcp_servers`].
-/// Return `None` if neither source provides a binding.
+/// Returns `None` if neither source provides a binding.
 pub async fn ensure_mcp_servers(
     orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -285,7 +272,6 @@ pub async fn ensure_mcp_servers(
     }
 }
 
-/// Apply [`project_allowed_tools`] and resolve Responses tools via [`ensure_mcp_servers`].
 pub async fn ensure_request_mcp_client(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -310,10 +296,8 @@ pub async fn ensure_request_mcp_client(
     ensure_mcp_servers(mcp_orchestrator, format_registry, &inputs, &builtin_types).await
 }
 
-/// One rule for the HTTP and gRPC Responses routes. A gateway-managed tool (`mcp`, or a
-/// built-in with a configured server) must allow the `direct` caller, else 400. If no server
-/// binds and a tool is `mcp`, fail before forwarding (424 `connect_mcp_server_failed`).
-/// With no binding and no `mcp` tool, return `Ok(None)`: built-ins pass through to the model.
+/// A gateway-managed tool must allow the `direct` caller, else 400; no binding with an `mcp` tool
+/// fails before forwarding (424). `Ok(None)`: built-ins pass through to the model.
 pub async fn ensure_request_mcp_routing(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -379,11 +363,7 @@ fn inject_user_into_hosted_args(
     args_map.insert("user".to_string(), json!(user_value));
 }
 
-/// Routers should apply hosted overrides and forward `user` here to keep gateway policy
-/// out of the MCP crate. Caller overrides win over matching model arguments.
-/// For attribution and quotas, a nonempty request `user` fills a missing or null `user`.
-/// Leave non-object arguments and `Passthrough` tools alone. Caller-defined schemas
-/// may reject an extra `user` field.
+/// Leave `Passthrough` tools alone: caller-defined schemas may reject an extra `user` field.
 pub fn prepare_hosted_dispatch_args(
     arguments: &mut Value,
     response_format: ResponseFormat,

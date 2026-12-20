@@ -24,20 +24,15 @@ fn stating(runs: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(|(at, report)| (url(at), report)).collect()
 }
 
-/// The cases' load limit: what each worker reports as running, and what
-/// this host sent it since. `limit` requests a worker.
 fn running_and_sent_of(limit: u32) -> Value {
     let metrics = json!([{ "name": "sent.requests" }, { "name": "load.running" }]);
     json!({ "single": [{ "limit": limit, "metrics": metrics }] })
 }
 
-/// The cases' load limit: what each worker reports as running, and what
-/// this host sent it since. Two requests a worker.
 fn running_and_sent() -> Value {
     running_and_sent_of(2)
 }
 
-/// `document` whose reports stay fresh for a minute.
 fn fresh(mut document: PolicySpec) -> PolicySpec {
     document.view.max_report_age_ms = Some(60_000);
     document
@@ -61,12 +56,10 @@ fn holding_limit(number: u64, limit: u32) -> PolicySpec {
 /// the push among them.
 #[tokio::test(start_paused = true)]
 async fn a_request_right_behind_a_pushed_spec_is_judged_on_the_last_report() {
-    // Two workers of two requests each: the load limit's ceiling is four.
     let document = |number| fresh(holding(stock("round_robin"), number, running_and_sent(), 8));
     let engine = hosted(&document(1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // The last report before the push: one request runs, on the first worker.
     let (feed, channel) = monitor(&stating(&[1, 0]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
@@ -93,7 +86,6 @@ async fn a_request_right_behind_a_pushed_spec_is_judged_on_the_last_report() {
         (vec![3.0], 0),
         "the report's one, the send from before the push and this one"
     );
-    // The ceiling is that report's workers': one more fits, and the next waits.
     let last = place().expect("the fourth part");
     let waits = place().map(|_| ());
     assert!(
@@ -104,13 +96,6 @@ async fn a_request_right_behind_a_pushed_spec_is_judged_on_the_last_report() {
     task.abort();
 }
 
-/// Behind a spec that read no load report the same holds. The task kept
-/// the newest snapshot of the host's channel under that spec too, though
-/// no decision of it read one. So a request right behind the push that
-/// turns a load limit on finds the report published before the push, with
-/// no upkeep between the two. The load limit reads the report's figure
-/// beside the request's own send, and hands out the room that report
-/// leaves.
 #[tokio::test(start_paused = true)]
 async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_report() {
     let mut plain = stock("round_robin");
@@ -118,7 +103,6 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
     let engine = hosted(&plain);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // The last report before the push: one request runs, on the first worker.
     let (feed, channel) = monitor(&stating(&[1, 0]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
@@ -127,7 +111,6 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
         engine.place(&request)
     };
 
-    // Two workers of two requests each: the load limit's ceiling is four.
     let later = fresh(holding(stock("round_robin"), 2, running_and_sent(), 8));
     engine
         .apply(validated(&later))
@@ -139,7 +122,6 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
         (vec![2.0], 0),
         "the report's one and this send"
     );
-    // The ceiling is that report's workers': two more fit, and the next waits.
     let more = [place(), place()].map(|placed| placed.expect("a part the report leaves"));
     let waits = place().map(|_| ());
     assert!(
@@ -259,8 +241,6 @@ fn a_waiting_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
     }
 }
 
-/// A local cancellation racing a policy push must retry under the new spec instead of
-/// stranding the departed ticket in order.
 #[test]
 fn a_local_give_up_racing_a_policy_push_removes_the_ticket_under_the_new_spec() {
     use smg_worker::load::state::LoadSnapshot;
@@ -314,7 +294,6 @@ fn a_local_give_up_racing_a_policy_push_removes_the_ticket_under_the_new_spec() 
     );
 }
 
-/// Closing admission between `for_ticket` and `admit` preserves the pre-close aged reservation.
 #[test]
 fn closing_admission_after_for_ticket_preserves_an_aged_turns_reserved_headroom() {
     use smg_worker::load::state::LoadSnapshot;
@@ -418,8 +397,6 @@ fn closing_admission_after_for_ticket_preserves_an_aged_turns_reserved_headroom(
     }
 }
 
-/// A sized single retry inspects its returning ticket ahead of holder filtering and verdicts
-/// so a late aged turn runs one decision pass instead of repeating candidate scans.
 #[test]
 fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
     use smg_worker::load::state::LoadSnapshot;
@@ -529,8 +506,6 @@ fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
     );
 }
 
-/// A sized single retry swept aged ahead of holder filtering preserves its placement-map head
-/// so `sent.uncached_tokens` credits the cached prefix in one decision pass.
 #[test]
 fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     use smg_worker::load::state::LoadSnapshot;
@@ -539,7 +514,7 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
         decision::{Decision, Overlap},
         framework::admission::{booked::Key, Part, FIRST},
         in_process::{
-            single::tests::{hashed_document, lending_map_of},
+            single::tests::placement_map::{hashed_document, lending_map_of},
             tickets::tests::at_the_file,
         },
     };
@@ -670,10 +645,6 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     );
 }
 
-/// Because `prepare_ticket` leaves granted turns on file until the admission step, a row-wise
-/// filter panic during full KV sample testing (`overlap.rs:name_kept`, ahead of `SteppedBy`)
-/// preserves the ticket and its paid status across unwind without extra unwind bookkeeping,
-/// and unretried tickets still expire at `DISPATCH_TTL`.
 #[test]
 fn a_panicking_filter_on_a_full_kv_sample_preserves_the_tickets_paid_status() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -689,7 +660,9 @@ fn a_panicking_filter_on_a_full_kv_sample_preserves_the_tickets_paid_status() {
         engine::{
             decision::Decision,
             framework::Filter,
-            in_process::{overlap, single::tests::hashed_document, HashSeeds, InProcess},
+            in_process::{
+                overlap, single::tests::placement_map::hashed_document, HashSeeds, InProcess,
+            },
             view::{Candidate, Constraints, RequestFacts},
         },
         stages::StageRegistry,

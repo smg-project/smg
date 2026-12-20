@@ -1,14 +1,8 @@
-//! Qwen2.5: each tool call between `<tool_call>` and `</tool_call>` as a JSON object, everything
-//! else content. The template has no thought, so `<think>` and `</think>` are text where the model
-//! writes them, which is what sets this table apart from [`qwen3()`](crate::formats::qwen3()): one
-//! family, two tables, and the engine between them unchanged.
-//!
-//! Qwen2.5-Instruct, Qwen2.5-VL and Qwen2.5-Omni share the table; bellwether records them as
-//! `qwen2.5-*`.
+//! Qwen2.5: the template has no thought, so `<think>` and `</think>` are text where the model
+//! writes them.
 
 use crate::format::{CallSyntax, Emits, Format};
 
-/// The Qwen2.5 table.
 pub fn qwen2_5() -> Format {
     Format::new("qwen2.5")
         .terminal("call_open", "<tool_call>")
@@ -71,10 +65,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// Text after the call's object, before `</tool_call>`: the chat message's content and the
-    /// stream's deltas are the model's words with the spaces between them, whole, at every cut
-    /// and one character at a time alike; the call keeps its arguments, and the newline after the
-    /// object and the one before the marker are the template's.
     #[test]
     fn text_after_the_calls_object_reaches_the_client_as_the_model_wrote_it() {
         let output = concat!(

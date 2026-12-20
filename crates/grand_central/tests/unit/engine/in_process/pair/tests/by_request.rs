@@ -1,8 +1,3 @@
-//! The request's binding governs a pair's first decision, whether the engine decides it
-//! whole, through a guard or by draws. A later decode call uses its own request's binding,
-//! falling back to the model's first pair binding if none matches. The bindings here share
-//! a decode profile, but their shadows and whether rows can rest may differ.
-
 use std::collections::BTreeMap;
 
 use super::{
@@ -15,7 +10,6 @@ use crate::{
     engine::{decision::Overlap, in_process::with_shadow::tests::Rule},
 };
 
-/// The fewest token ids of a prompt the document's first binding takes.
 const LONG: u32 = 4_096;
 
 /// Trace IDs follow the alphabetical order of `decode`, `long` and `prefill`.
@@ -27,7 +21,6 @@ const PREFILL: u16 = 2;
 
 const UNMASKED: [[&[u32]; 2]; 2] = [[&[], &[]], [&[], &[]]];
 
-/// Both prefill profiles copy the same preset. The trace identifies which binding ran.
 fn by_size(prefill: &str, decode: &str, prefills: usize, decodes: usize) -> Host {
     host_of(
         pairs_by_size(prefill, prefill, decode, LONG),
@@ -239,7 +232,6 @@ fn the_guards_decode_call_runs_the_one_decode_profile_whatever_its_request_state
     }
 }
 
-/// Two records per side distinguish the draws from the whole pass for these lists.
 #[test]
 fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
     use crate::engine::records::RECORDS_WRITTEN;
@@ -265,7 +257,6 @@ fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
                 "{tokens} token ids, seed {seed}: the pair is decided by its draws"
             );
             assert_eq!(ran(&drawn), prefill, "{tokens} token ids, seed {seed}");
-            // Listing every prefill forces a whole pass without narrowing the choice.
             let whole = decide([Some(&every_prefill[..]), None]);
             assert_eq!(
                 format!("{drawn:?}"),
@@ -276,8 +267,6 @@ fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
     }
 }
 
-/// Only the long binding scores prefills by load. It forces a full read for the pair
-/// and a read of the decode workers when asked again. The short binding can rest.
 fn rests_by_size() -> [PolicySpec; 2] {
     let stock = PolicySpec::pair_presets("round_robin", "round_robin").expect("the presets");
     let sized = pairs_by_size("least_load", "round_robin", "round_robin", LONG);
@@ -314,7 +303,6 @@ fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
     }
 }
 
-/// Reuse on the second call requires no intervening worker state publication in the process.
 #[test]
 fn a_decode_asked_again_under_a_match_rests_by_the_binding_its_request_takes() {
     let [_, sized] = rests_by_size();
@@ -341,8 +329,6 @@ fn a_decode_asked_again_under_a_match_rests_by_the_binding_its_request_takes() {
     assert_eq!(read, [[0, 0], [0, 1]]);
 }
 
-/// `named` selects shadows in binding order. With no `rest` bounds, the second binding
-/// takes every remaining request. Shadows pick row 1 so their choices differ from live picks.
 fn shadowed_by_size(named: [bool; 2], rest: Option<Bounds<u32>>) -> (Host, Seen) {
     let next = [Some(Rule::Place(1)); 2];
     shadowing((2, 2), [Rule::Place(0); 2], next, |document| {
@@ -361,7 +347,6 @@ fn shadowed_by_size(named: [bool; 2], rest: Option<Bounds<u32>>) -> (Host, Seen)
     })
 }
 
-/// Each shadow runs once under its binding's index when matched. Live picks decide the pair.
 #[test]
 fn a_pair_under_a_match_asks_the_shadows_of_the_binding_its_request_takes() {
     let classes = every(2, 2);
@@ -402,7 +387,6 @@ fn a_pair_under_a_match_counts_its_shadows_under_its_own_binding() {
     assert_eq!(seen.asks(), [3, 3]);
 }
 
-/// Even on fallback, a decode call asks only the selected binding's decode shadow, if any.
 #[test]
 fn a_decode_call_under_a_match_asks_the_shadow_of_the_binding_its_own_request_takes() {
     // A 1,000-token call falls between the two bindings.
