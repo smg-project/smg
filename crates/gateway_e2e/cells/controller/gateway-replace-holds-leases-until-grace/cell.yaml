@@ -1,4 +1,4 @@
-shows: A gateway replaced under a new name leaves its old leases counted through the grace period, then drops them back to what is in flight.
+shows: A gateway replaced under a new name keeps its old leases counted after Hello, then drops them back to what is in flight once the grace period ends.
 
 not_under:
   - file: not-under-no-overload-block.yaml

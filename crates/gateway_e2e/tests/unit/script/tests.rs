@@ -521,7 +521,6 @@ fn spawn_gw_open(
     gw_open: &mut GatewayOpen,
     work: impl Future<Output = Result<()>> + Send + 'static,
 ) {
-    use std::sync::atomic::Ordering;
     let entry = gw_open
         .entry(gw.to_string())
         .or_insert_with(|| GatewayOpenState {
@@ -531,17 +530,10 @@ fn spawn_gw_open(
         });
     entry.sends.push(send.to_string());
     let killing = Arc::clone(&entry.killing);
-    let mut reaped = entry.reaped.subscribe();
+    let reaped = entry.reaped.subscribe();
     open.spawn(async move {
-        tokio::select! {
-            biased;
-            res = work => match res {
-                Ok(()) => Ok(()),
-                Err(err) if is_cut(&err) && killing.load(Ordering::Acquire) => Ok(()),
-                Err(err) => Err(err),
-            },
-            Ok(_) = reaped.wait_for(|&done| done) => Ok(()),
-        }
+        send::until_killed(work, killing, reaped).await?;
+        Ok(())
     });
 }
 
@@ -638,6 +630,18 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
     let _ = tx.send(());
     let err = open::end_open(&mut open).await.unwrap_err();
     assert!(format!("{err:#}").contains("status 502"));
+
+    // 4. A non-cut error (status 500) arriving even after killing is true must never be suppressed.
+    let killing = Arc::new(AtomicBool::new(true));
+    let (_reaped_tx, reaped_rx) = watch::channel(false);
+    let err = send::until_killed(
+        async { Err(anyhow!("`late-err`: open request 1 ended with status 500")) },
+        killing,
+        reaped_rx,
+    )
+    .await
+    .expect_err("non-cut HTTP status error must never be suppressed after killing is set");
+    assert!(format!("{err:#}").contains("status 500"), "{err:#}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -939,7 +943,7 @@ async fn gateway_kill_rejects_gateway_that_already_exited() {
 }
 
 #[tokio::test]
-async fn gateway_kill_does_not_suppress_cut_between_watcher_acks() {
+async fn gateway_kill_does_not_suppress_cut_before_kill_starts() {
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -1033,4 +1037,76 @@ async fn gateway_kill_does_not_suppress_cut_between_watcher_acks() {
         .expect_err("pre-kill stream cut via send::run must never be suppressed");
     assert!(format!("{err:#}").contains("its answer cut"), "{err:#}");
     bed.stop().await;
+}
+
+#[tokio::test]
+async fn delayed_open_success_does_not_overwrite_earlier_kill_timestamp() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    let (finish_tx, finish_rx) = mpsc::channel::<()>();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = finish_rx.recv();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let counter = Arc::new(AtomicU64::new(0));
+    let c = Arc::clone(&counter);
+    let counting_admin = serving(move |_| {
+        let n = c.fetch_add(1, Ordering::SeqCst);
+        json!({ "workers": [{ "worker": "http:7001", "requests": u64::from(n > 0) }], "records": [], "next": 0 })
+    });
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &counting_admin, "http:7001");
+    *gateway_of(&mut bed) = gw_addr;
+
+    let send_step: crate::cell::SendStep =
+        serde_yaml::from_str("{ as: gone, open: true, body: { model: m, messages: [] } }").unwrap();
+    let mut open = JoinSet::new();
+    let open_ended: OpenEnded = Arc::default();
+    let (mut own, mut held, mut seen) = (BTreeMap::new(), None, Seen::default());
+    let killing = Arc::new(AtomicBool::new(false));
+    let (reaped_tx, reaped_rx) = watch::channel(false);
+    let mut state = send::State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: Some((Arc::clone(&killing), reaped_rx)),
+    };
+    send::run(&send_step, &mut bed, &http::client().unwrap(), &mut state)
+        .await
+        .unwrap();
+
+    // Simulate gateway_step recording the earlier kill time before a buffered 200 finishes.
+    let kill_at = Duration::from_millis(5);
+    open_ended.lock().unwrap().get_mut("gone").unwrap()[0] = Some(kill_at);
+    sleep(Duration::from_millis(30)).await;
+    let _ = finish_tx.send(());
+    open::end_open(&mut open).await.unwrap();
+    drop(reaped_tx);
+
+    assert_eq!(
+        open_ended.lock().unwrap()["gone"][0],
+        Some(kill_at),
+        "delayed 200 completion overwrote earlier kill timestamp"
+    );
 }

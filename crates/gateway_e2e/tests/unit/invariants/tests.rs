@@ -3970,3 +3970,116 @@ fn restarted_gateway_and_stopped_policy_lifetimes_use_own_windows() {
         "expected stopped-lifetime policy metric violation over 0.1 s, got: {findings:?}"
     );
 }
+
+#[test]
+fn implicit_host_tenant_splits_across_replace_and_keeps_same_across_restart() {
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "by": "tenant",
+                    "requests_per_minute": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let make_cell = |step: &str| {
+        cell::parse(&format!(
+            "shows: Host tenant splits on replace and stays same on restart.\n\
+             controller: {{ replicas: [lead] }}\n\
+             gateways: [g1, g2]\n\
+             gateway: {{ args: [--trust-tenant-header, --tenant-header-name, host] }}\n\
+             workers: [{{ name: a }}]\n\
+             script:\n\
+               - send: {{ as: before, via: g1 }}\n\
+               - send: {{ as: local-g2, via: g2 }}\n\
+               - {step}: g1\n\
+               - send: {{ as: after, via: g1 }}\n\
+             expect:\n\
+               - answers: {{ of: before, status: 200 }}\n\
+               - answers: {{ of: local-g2, status: 200 }}\n\
+               - answers: {{ of: after, status: 200 }}\n"
+        ))
+        .unwrap()
+    };
+    let mut seen = Seen::default();
+    seen.answers.insert(
+        "before".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(10),
+            ended_at: Duration::from_millis(20),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "local-g2".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(25),
+            ended_at: Duration::from_millis(30),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "after".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(50),
+            ended_at: Duration::from_millis(60),
+            ..script::Answer::default()
+        }],
+    );
+    seen.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 2,
+        stopped_at: Duration::from_millis(35),
+        page: rl_rows("ten", "0", 0.0).to_vec(),
+        ..script::StoppedGateway::default()
+    });
+    seen.gateway_started_at
+        .insert("g1".to_string(), vec![(2, Duration::from_millis(40))]);
+    let fill = |text: &str, _: u32| text.to_string();
+    let g1_zero = rl_rows("ten", "0", 0.0);
+    let g2_local = rl_rows("ten", "0", 1.0);
+    let ctl_two = rl_rows("ten", "0", 2.0);
+
+    // Replace picks fresh ports -> distinct Host tenants -> 1 each is valid.
+    let replace_findings = rate_limit::check(
+        &make_cell("replace"),
+        &spec,
+        &seen,
+        &[("g1", &g1_zero), ("g2", &g2_local)],
+        Duration::from_secs(1),
+        Some(("lead", &ctl_two)),
+        &fill,
+    );
+    assert!(
+        replace_findings.is_empty(),
+        "replace assigns new Host port, so two 1-RPM admissions must pass: {replace_findings:?}"
+    );
+
+    // Same-port restart keeps the same Host tenant -> 2 in 50 ms must fail.
+    let restart_findings = rate_limit::check(
+        &make_cell("restart"),
+        &spec,
+        &seen,
+        &[("g1", &g1_zero), ("g2", &g2_local)],
+        Duration::from_secs(1),
+        Some(("lead", &ctl_two)),
+        &fill,
+    );
+    assert!(
+        restart_findings
+            .iter()
+            .any(|f| f.contains("for tenant `default-host:g1`")),
+        "same-port restart must keep default-host:g1 merged: {restart_findings:?}"
+    );
+}

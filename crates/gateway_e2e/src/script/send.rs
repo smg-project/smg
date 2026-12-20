@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -46,6 +47,22 @@ pub(super) struct State<'a, 'b> {
     pub(super) kill: Option<(Arc<AtomicBool>, watch::Receiver<bool>)>,
 }
 
+pub(super) async fn until_killed(
+    work: impl Future<Output = Result<()>>,
+    killing: Arc<AtomicBool>,
+    mut reaped: watch::Receiver<bool>,
+) -> Result<bool> {
+    select! {
+        biased;
+        res = work => match res {
+            Ok(()) => Ok(true),
+            Err(err) if is_cut(&err) && killing.load(Ordering::Acquire) => Ok(false),
+            Err(err) => Err(err),
+        },
+        Ok(_) = reaped.wait_for(|&done| done) => Ok(false),
+    }
+}
+
 pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
@@ -84,16 +101,13 @@ pub(super) async fn run<'a>(
             let kill = state.kill.clone();
             state.open.spawn(async move {
                 let finished = match kill {
-                    Some((killing, mut reaped)) => select! {
-                        biased;
-                        res = held_open(name.clone(), number, request) => match res {
-                            Ok(()) => Ok(true),
-                            Err(err) if is_cut(&err) && killing.load(Ordering::Acquire) => Ok(false),
-                            Err(err) => Err(err),
-                        },
-                        Ok(_) = reaped.wait_for(|&done| done) => Ok(false),
-                    },
-                    None => held_open(name.clone(), number, request).await.map(|()| true),
+                    Some((killing, reaped)) => {
+                        until_killed(held_open(name.clone(), number, request), killing, reaped)
+                            .await
+                    }
+                    None => held_open(name.clone(), number, request)
+                        .await
+                        .map(|()| true),
                 }?;
                 if finished {
                     let at = started.elapsed();
@@ -103,7 +117,7 @@ pub(super) async fn run<'a>(
                         .get_mut(&name)
                         .and_then(|slots| slots.get_mut(number))
                     {
-                        *slot = Some(at);
+                        *slot = Some(slot.map_or(at, |prev| prev.min(at)));
                     }
                 }
                 Ok(())

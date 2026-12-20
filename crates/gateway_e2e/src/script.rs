@@ -193,7 +193,6 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
 
 pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, Result<()>) {
     let started = Instant::now();
-    // Keep `gw_open` alive across `end_open` so normal runs never trip watcher signals early.
     let mut gw_open = GatewayOpen::new();
     let mut open = JoinSet::new();
     let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::new()));
@@ -439,7 +438,7 @@ async fn gateway_step(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for send in state.sends {
                     for s in ends.get_mut(&send).into_iter().flatten() {
-                        s.get_or_insert(at);
+                        *s = Some(s.map_or(at, |prev| prev.min(at)));
                     }
                 }
             }

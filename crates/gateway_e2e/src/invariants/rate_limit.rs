@@ -29,10 +29,12 @@ struct TenantConfig<'a> {
     restates_request_id: bool,
     request_id_headers: Vec<String>,
     sent_ids: HashMap<(&'a str, u32), &'a str>,
+    replaced_steps: BTreeMap<&'a str, Vec<usize>>,
 }
 
 impl<'a> TenantConfig<'a> {
-    fn new(args: &'a [String], spec: &Value, seen: &'a Seen) -> Self {
+    fn new(cell: &'a Cell, spec: &Value, seen: &'a Seen) -> Self {
+        let args = &cell.gateway.args;
         let sent_ids = seen
             .receipts
             .sent
@@ -40,12 +42,25 @@ impl<'a> TenantConfig<'a> {
             .filter(|sent| sent.to.is_none())
             .map(|sent| ((sent.send.as_str(), sent.number), sent.id.as_str()))
             .collect();
+        let mut replaced_steps: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        for (index, step) in cell.script.iter().enumerate() {
+            if let Step::Replace(name) = step {
+                replaced_steps.entry(name.as_str()).or_default().push(index);
+            }
+        }
         Self {
             header: trusted_tenant_header(args),
             restates_request_id: spec_restates_request_id(spec),
             request_id_headers: request_id_headers(args),
             sent_ids,
+            replaced_steps,
         }
+    }
+
+    fn host_gen(&self, gw: &str, step_index: usize) -> usize {
+        self.replaced_steps
+            .get(gw)
+            .map_or(0, |steps| steps.partition_point(|&s| s < step_index))
     }
 }
 
@@ -234,7 +249,7 @@ fn check_with_specs(
         })
         .collect();
     let gw_limit = gateway_rate_limit(&cell.gateway.args);
-    let tenant_cfg = TenantConfig::new(&cell.gateway.args, initial_spec, seen);
+    let tenant_cfg = TenantConfig::new(cell, initial_spec, seen);
     if accepted_edits.is_empty() {
         let policy_limits = policy_rate_limits(initial_spec);
         if policy_limits.is_empty() && gw_limit.is_none() {
@@ -1499,7 +1514,7 @@ fn request_tenant(
         return "ip".to_string();
     };
     let first_id = cfg.request_id_headers.iter().find_map(|name| {
-        effective_header(send, step_index, name, via, number, &cfg.sent_ids, fill)
+        effective_header(send, step_index, name, via, number, cfg, fill)
             .map(|value| (name.as_str(), value))
     });
     if header.eq_ignore_ascii_case(OWN_REQUEST_ID_HEADER) && cfg.restates_request_id {
@@ -1508,7 +1523,7 @@ fn request_tenant(
     if let Some((_, value)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
         return inbound_id_tenant(Some(value), step_index, number);
     }
-    match effective_header(send, step_index, header, via, number, &cfg.sent_ids, fill) {
+    match effective_header(send, step_index, header, via, number, cfg, fill) {
         Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
         Some(EffectiveHeader::GeneratedRequestId(step, num)) => format!("generated:{step}:{num}"),
         // Mirrors `extract_trusted_tenant_id` in `model_gateway/src/middleware/tenant_resolution.rs`:
@@ -1541,7 +1556,7 @@ fn effective_header(
     header: &str,
     via: Option<&str>,
     number: u32,
-    sent_ids: &HashMap<(&str, u32), &str>,
+    cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> Option<EffectiveHeader> {
     if header.eq_ignore_ascii_case("content-length")
@@ -1554,7 +1569,7 @@ fn effective_header(
         return Some(EffectiveHeader::Value(trim_http_ows(&filled).to_string()));
     }
     if header.eq_ignore_ascii_case(REQUEST_ID_HEADER) {
-        return Some(match sent_ids.get(&(send.name.as_str(), number)) {
+        return Some(match cfg.sent_ids.get(&(send.name.as_str(), number)) {
             Some(&id) => EffectiveHeader::Value(trim_http_ows(id).to_string()),
             None => EffectiveHeader::GeneratedRequestId(step_index, number),
         });
@@ -1570,9 +1585,14 @@ fn effective_header(
         return Some(EffectiveHeader::Value(len.to_string()));
     }
     if header.eq_ignore_ascii_case("host") {
-        return Some(EffectiveHeader::DefaultHost(
-            via.unwrap_or_default().to_string(),
-        ));
+        let gw = via.unwrap_or_default();
+        let gen = cfg.host_gen(gw, step_index);
+        let key = if gen == 0 {
+            gw.to_string()
+        } else {
+            format!("{gw}:{gen}")
+        };
+        return Some(EffectiveHeader::DefaultHost(key));
     }
     None
 }
