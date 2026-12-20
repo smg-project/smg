@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -11,18 +11,17 @@ use dashmap::{mapref::entry::Entry as MapEntry, DashMap};
 use tracing::debug;
 
 use super::{
-    op_log::{changes, OpLogKeeper},
+    op_log::{changes, values_before, OpLogKeeper},
     NamespaceCrdtEngine,
 };
 use crate::crdt_kv::{
-    epoch_max_wins::{self as ratelimit, EpochCount, RateLimitState, RateLimitVersion},
+    epoch_max_wins::{self as ratelimit, RateLimitState, RateLimitVersion},
     operation::{CrdtChange, Operation},
     replica::{LamportClock, ReplicaId},
 };
 
 struct ShardEntry {
     state: RateLimitState,
-    wire_version: RateLimitVersion,
     tombstoned_at: Option<Instant>,
 }
 
@@ -45,11 +44,6 @@ impl RateLimitEngine {
         }
     }
 
-    fn append_op(&self, op: Operation) {
-        self.log
-            .append(op, || self.entries.len(), Self::epoch_max_wins_fold);
-    }
-
     fn epoch_max_wins_fold(ops: &[Operation]) -> Option<Operation> {
         ratelimit::compact_operations(ops.iter())
     }
@@ -58,17 +52,6 @@ impl RateLimitEngine {
         self.entries
             .get(key)
             .and_then(|entry| entry.state.encode_live())
-    }
-
-    fn prior_key_state(&self, key: &str) -> PriorKeyState {
-        self.entries
-            .get(key)
-            .map(|entry| PriorKeyState {
-                encoded: entry.state.encode_live(),
-                value: entry.state.current_value(),
-                version: Some(entry.wire_version),
-            })
-            .unwrap_or_default()
     }
 
     /// Decode under the entry lock so malformed puts serialize with valid writes to the same key.
@@ -96,14 +79,6 @@ impl RateLimitEngine {
                 };
                 let changed = merged != entry.state;
                 let new_is_live = matches!(&merged, RateLimitState::Live(_));
-                let next_wire = match &merged {
-                    RateLimitState::Live(_) => {
-                        let base = entry.wire_version.max(version);
-                        merged.newest_version().map_or(base, |v| base.max(v))
-                    }
-                    RateLimitState::Tombstone(v) => *v,
-                };
-                entry.wire_version = next_wire;
                 if changed {
                     update_entry(entry, merged);
                 }
@@ -123,12 +98,8 @@ impl RateLimitEngine {
                 };
                 let new_is_live = matches!(&incoming, RateLimitState::Live(_));
                 let tombstoned_at = (!new_is_live).then(Instant::now);
-                let wire_version = incoming
-                    .newest_version()
-                    .map_or(version, |v| v.max(version));
                 vacant.insert(ShardEntry {
                     state: incoming,
-                    wire_version,
                     tombstoned_at,
                 });
                 MergeOutcome {
@@ -155,9 +126,6 @@ impl RateLimitEngine {
                 };
                 let changed = merged != entry.state;
                 let new_is_live = matches!(&merged, RateLimitState::Live(_));
-                if let RateLimitState::Tombstone(v) = &merged {
-                    entry.wire_version = *v;
-                }
                 if changed {
                     update_entry(entry, merged);
                 }
@@ -170,7 +138,6 @@ impl RateLimitEngine {
             MapEntry::Vacant(vacant) => {
                 vacant.insert(ShardEntry {
                     state: incoming,
-                    wire_version: version,
                     tombstoned_at: Some(Instant::now()),
                 });
                 MergeOutcome {
@@ -187,13 +154,6 @@ struct MergeOutcome {
     changed: bool,
     prior_live: Option<Vec<u8>>,
     new_is_live: bool,
-}
-
-#[derive(Default)]
-struct PriorKeyState {
-    encoded: Option<Vec<u8>>,
-    value: Option<EpochCount>,
-    version: Option<RateLimitVersion>,
 }
 
 /// Give each new winning tombstone its full GC grace period. A late dominated
@@ -221,6 +181,7 @@ fn tombstone_version_of(state: &RateLimitState) -> Option<RateLimitVersion> {
 
 impl NamespaceCrdtEngine for RateLimitEngine {
     fn put_local(&self, key: &str, value: Vec<u8>) -> Option<Vec<u8>> {
+        let mut log = self.log.write();
         let timestamp = self.clock.tick();
         let version = RateLimitVersion::new(timestamp, self.replica_id);
 
@@ -228,7 +189,12 @@ impl NamespaceCrdtEngine for RateLimitEngine {
 
         if outcome.changed {
             let op = Operation::insert(key.to_string(), value, timestamp, self.replica_id);
-            self.append_op(op);
+            self.log.append_locked(
+                &mut log,
+                op,
+                || self.entries.len(),
+                Self::epoch_max_wins_fold,
+            );
             self.generation.fetch_add(1, Ordering::Release);
             debug!(
                 "RateLimitEngine insert: key={}, timestamp={}, replica={}",
@@ -244,6 +210,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
     }
 
     fn delete_local(&self, key: &str) -> Option<Vec<u8>> {
+        let mut log = self.log.write();
         let timestamp = self.clock.tick();
         let version = RateLimitVersion::new(timestamp, self.replica_id);
         debug!(
@@ -253,7 +220,12 @@ impl NamespaceCrdtEngine for RateLimitEngine {
         let outcome = self.merge_remove(key, version);
         if outcome.changed {
             let op = Operation::remove(key.to_string(), timestamp, self.replica_id);
-            self.append_op(op);
+            self.log.append_locked(
+                &mut log,
+                op,
+                || self.entries.len(),
+                Self::epoch_max_wins_fold,
+            );
             self.generation.fetch_add(1, Ordering::Release);
         }
         // Only Live -> Tombstone displaces a shard. A lower-version remove can
@@ -311,57 +283,64 @@ impl NamespaceCrdtEngine for RateLimitEngine {
         // a raw payload with the same ID.
         ops.sort_by_key(|op| (op.timestamp(), op.replica_id()));
 
-        let mut prior: HashMap<String, PriorKeyState> = HashMap::new();
-        for op in &ops {
-            if !prior.contains_key(op.key()) {
-                prior.insert(op.key().to_string(), self.prior_key_state(op.key()));
+        let mut log = self.log.write();
+        let touched: HashSet<&str> = ops.iter().map(Operation::key).collect();
+        let mut existing_by_key: HashMap<&str, Vec<&Operation>> = HashMap::new();
+        for op in log.operations() {
+            if touched.contains(op.key()) {
+                existing_by_key.entry(op.key()).or_default().push(op);
             }
         }
+        let prior: HashMap<String, (RateLimitState, RateLimitVersion)> = existing_by_key
+            .into_iter()
+            .filter_map(|(key, key_ops)| {
+                ratelimit::compact_state(key_ops).map(|s| (key.to_string(), s))
+            })
+            .collect();
 
-        for op in &ops {
-            self.clock.update(op.timestamp());
-            let version = RateLimitVersion::new(op.timestamp(), op.replica_id());
-            let changed = match op {
-                Operation::Insert { key, value, .. } => {
-                    self.merge_insert(key, value, version).changed
+        // Advance only the wire op version when a lower-version remote op changes the canonical
+        // shard or tombstone state so relays forward past peer watermarks without altering
+        // logical point or tombstone timestamps.
+        self.log.merge_batch_locked(&mut log, &ops, |key_ops| {
+            let key = key_ops.first()?.key();
+            let (after_state, mut wire_version) = ratelimit::compact_state(key_ops.iter())?;
+            if let Some((before_state, before_ver)) = prior.get(key) {
+                if after_state != *before_state && wire_version <= *before_ver {
+                    let timestamp = self.clock.update(before_ver.timestamp);
+                    wire_version = RateLimitVersion::new(timestamp, self.replica_id);
                 }
-                Operation::Remove { key, .. } => self.merge_remove(key, version).changed,
+            }
+            after_state.into_operation(key.to_string(), Some(wire_version))
+        });
+
+        let before = values_before(&ops, |key| self.current_encoded(key));
+
+        for op in ops {
+            self.clock.update(op.timestamp());
+            let changed = match op {
+                Operation::Insert {
+                    key,
+                    value,
+                    timestamp,
+                    replica_id,
+                } => {
+                    let version = RateLimitVersion::new(timestamp, replica_id);
+                    self.merge_insert(&key, &value, version).changed
+                }
+                Operation::Remove {
+                    key,
+                    timestamp,
+                    replica_id,
+                } => {
+                    let version = RateLimitVersion::new(timestamp, replica_id);
+                    self.merge_remove(&key, version).changed
+                }
             };
             if changed {
                 self.generation.fetch_add(1, Ordering::Release);
             }
         }
 
-        // Advance only the wire op version when a lower-version remote op changes the winning live
-        // value so relays forward past peer watermarks without altering live-point timestamps.
-        for (key, prev) in &prior {
-            let Some(prior_ver) = prev.version else {
-                continue;
-            };
-            let Some(mut entry) = self.entries.get_mut(key) else {
-                continue;
-            };
-            let new_val = entry.state.current_value();
-            if new_val.is_some() && new_val != prev.value && entry.wire_version <= prior_ver {
-                if let Some(encoded_shard) = entry.state.encode_live() {
-                    let timestamp = self.clock.update(prior_ver.timestamp);
-                    entry.wire_version = RateLimitVersion::new(timestamp, self.replica_id);
-                    ops.push(Operation::insert(
-                        key.clone(),
-                        encoded_shard,
-                        timestamp,
-                        self.replica_id,
-                    ));
-                }
-            }
-        }
-
-        self.log.merge_batch(&ops, Self::epoch_max_wins_fold);
-
-        let before = prior
-            .into_iter()
-            .map(|(key, prev)| (key, prev.encoded))
-            .collect();
         changes(before, |key| self.current_encoded(key))
     }
 
@@ -378,7 +357,11 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             })
             .map(|entry| entry.key().clone())
             .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
 
+        let mut log = self.log.write();
         let mut removed = 0;
         let mut purged: HashMap<String, RateLimitVersion> = HashMap::new();
         for key in candidates {
@@ -396,10 +379,10 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             }
         }
         if !purged.is_empty() {
-            self.log.retain(|op| {
-                purged.get(op.key()).is_none_or(|tombstone| {
-                    RateLimitVersion::new(op.timestamp(), op.replica_id()) > *tombstone
-                })
+            self.log.retain_locked(&mut log, |op| {
+                purged
+                    .get(op.key())
+                    .is_none_or(|tombstone| ratelimit::op_exceeds_tombstone(op, *tombstone))
             });
         }
         removed

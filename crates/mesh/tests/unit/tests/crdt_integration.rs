@@ -648,3 +648,246 @@ fn epoch_max_wins_relay_preserves_live_point_timestamps_and_relays_mid_version_t
         "mid-version tombstone must filter original ts=90 point and relay survivor to peer C"
     );
 }
+
+#[test]
+fn epoch_max_wins_relay_forwards_delete_and_later_insert_under_bumped_watermark() {
+    let key = "tree:clear:w:http://w-del";
+    let relay = MeshKV::new("node-relay".to_string());
+    let peer_c = MeshKV::new("node-c".to_string());
+    let r_ns = relay.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let c_ns = peer_c.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+
+    let push_op = |target: &MeshKV, op: Operation| {
+        for batch in build_crdt_batches(&[op], MAX_STREAM_CHUNK_BYTES) {
+            dispatch_crdt_batch(target, batch);
+        }
+    };
+
+    push_op(
+        &relay,
+        Operation::insert(
+            "tree:clear:clock".to_string(),
+            encode_epoch_count(1, 0).to_vec(),
+            1000,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(100, 0).to_vec(),
+            20,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    let mut acked_r_to_c = CrdtWatermark::new();
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("initial clear reaches peer C")),
+        Some(EpochCount {
+            epoch: 100,
+            count: 0,
+        })
+    );
+
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(200, 0).to_vec(),
+            1,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("bumped clear reaches peer C")),
+        Some(EpochCount {
+            epoch: 200,
+            count: 0,
+        })
+    );
+
+    push_op(
+        &relay,
+        Operation::remove(key.to_string(), 500, crate::crdt_kv::ReplicaId::new()),
+    );
+    assert_eq!(r_ns.get(key), None);
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        c_ns.get(key),
+        None,
+        "remote remove under bumped wire version must reach peer C"
+    );
+
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(999, 0).to_vec(),
+            400,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    assert_eq!(
+        r_ns.get(key),
+        None,
+        "pre-tombstone insert below logical boundary 500 must stay suppressed"
+    );
+
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(300, 0).to_vec(),
+            600,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("post-tombstone insert reaches peer C")),
+        Some(EpochCount {
+            epoch: 300,
+            count: 0,
+        }),
+        "lagging-clock insert above logical tombstone 500 must reach peer C"
+    );
+    assert!(
+        pending_ops(&relay, &acked_r_to_c).is_empty(),
+        "relay watermark must settle after forwarding delete and re-insert"
+    );
+}
+
+#[test]
+fn epoch_max_wins_relay_forwards_frontier_change_with_equal_epoch_count() {
+    let key = "rl:global:frontier-eq";
+    let relay = MeshKV::new("node-relay".to_string());
+    let peer_c = MeshKV::new("node-c".to_string());
+    let _r_ns = relay.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+    let c_ns = peer_c.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+
+    let push_op = |target: &MeshKV, op: Operation| {
+        for batch in build_crdt_batches(&[op], MAX_STREAM_CHUNK_BYTES) {
+            dispatch_crdt_batch(target, batch);
+        }
+    };
+
+    push_op(
+        &relay,
+        Operation::insert(
+            "rl:clock".to_string(),
+            encode_epoch_count(1, 0).to_vec(),
+            102,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(5, 100).to_vec(),
+            100,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(6, 0).to_vec(),
+            90,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+
+    push_op(
+        &peer_c,
+        Operation::remove(key.to_string(), 101, crate::crdt_kv::ReplicaId::new()),
+    );
+    let mut acked_r_to_c = CrdtWatermark::new();
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        c_ns.get(key),
+        None,
+        "peer C keeps Tombstone(101) while acking relay snapshot above 102"
+    );
+
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(6, 0).to_vec(),
+            102,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("peer C receives ts=102 survivor")),
+        Some(EpochCount { epoch: 6, count: 0 }),
+        "frontier change with equal EpochCount must bump wire version past peer C watermark"
+    );
+}
+
+#[test]
+fn epoch_max_wins_concurrent_merges_never_hide_winner_behind_acked_version() {
+    for round in 0..20 {
+        let key = format!("rl:race:{round}");
+        let relay = MeshKV::new("node-relay".to_string());
+        let peer_c = MeshKV::new("node-c".to_string());
+        let r_ns = relay.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+        let c_ns = peer_c.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+
+        let mut ops_a = Vec::with_capacity(513);
+        ops_a.push(Operation::insert(
+            key.clone(),
+            encode_epoch_count(7, 0).to_vec(),
+            10,
+            crate::crdt_kv::ReplicaId::new(),
+        ));
+        for j in 0..512 {
+            ops_a.push(Operation::insert(
+                format!("rl:pad:{round}:{j}"),
+                encode_epoch_count(1, 0).to_vec(),
+                100 + j,
+                crate::crdt_kv::ReplicaId::new(),
+            ));
+        }
+        let batches_a = build_crdt_batches(&ops_a, MAX_STREAM_CHUNK_BYTES);
+        let batches_b = build_crdt_batches(
+            &[Operation::insert(
+                key.clone(),
+                encode_epoch_count(6, 0).to_vec(),
+                20,
+                crate::crdt_kv::ReplicaId::new(),
+            )],
+            MAX_STREAM_CHUNK_BYTES,
+        );
+
+        let mut acked = CrdtWatermark::new();
+        std::thread::scope(|scope| {
+            let a_handle = scope.spawn(|| {
+                for batch in batches_a {
+                    dispatch_crdt_batch(&relay, batch);
+                }
+            });
+            while r_ns.get(&key).is_none() {
+                std::hint::spin_loop();
+            }
+            for batch in batches_b {
+                dispatch_crdt_batch(&relay, batch);
+            }
+            deliver_crdt_watermarked(&relay, &peer_c, &mut acked);
+            a_handle.join().expect("thread A must not panic");
+        });
+
+        deliver_crdt_watermarked(&relay, &peer_c, &mut acked);
+        assert_eq!(
+            decode_epoch_count(&c_ns.get(&key).expect("peer C receives key")),
+            Some(EpochCount { epoch: 7, count: 0 }),
+            "round {round}: concurrent merge must not hide epoch 7 behind acked version 20"
+        );
+    }
+}

@@ -176,7 +176,7 @@ fn remove_tenant_where_preserves_kept_models_and_purges_others() {
         }
     }
 
-    trees.remove_tenant_where("w1", |model| model == "kept");
+    trees.remove_tenant_where(&tenant("w1"), |model| model == "kept");
 
     let kept_strings = trees.string_tree("kept").unwrap().get_tenant_char_count();
     let kept_tokens = trees.token_tree("kept").unwrap().get_tenant_token_counts();
@@ -212,7 +212,11 @@ fn remove_tenant_where_preserves_kept_models_and_purges_others() {
         assert_eq!(tokens.get("w2"), Some(&2));
     }
 
-    trees.remove_tenant_where("w2", |_| true);
+    trees.remove_tenant_where(&tenant("w2"), |model| {
+        let _ = trees.string_tree_or_new(&format!("reentrant-{model}"));
+        let _ = trees.token_tree_or_new(&format!("reentrant-{model}"));
+        true
+    });
     assert_eq!(
         trees
             .string_tree("purged-both")

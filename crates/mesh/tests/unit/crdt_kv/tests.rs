@@ -1267,6 +1267,64 @@ fn test_epoch_max_wins_gc_purges_collected_keys_ops_from_log() {
 }
 
 #[test]
+fn test_epoch_max_wins_gc_purges_relayed_tombstone_op_from_log() {
+    init_test_logging();
+    let replica = CrdtOrMap::new();
+    replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
+
+    let key = "rl:global:relayed-tomb";
+    let mut clock_log = OperationLog::new();
+    clock_log.append(Operation::insert(
+        "rl:global:clock".to_string(),
+        encode(1, 0).to_vec(),
+        1000,
+        ReplicaId::new(),
+    ));
+    replica.merge(&clock_log);
+
+    for op in [
+        Operation::insert(
+            key.to_string(),
+            encode(100, 0).to_vec(),
+            20,
+            ReplicaId::new(),
+        ),
+        Operation::insert(
+            key.to_string(),
+            encode(200, 0).to_vec(),
+            1,
+            ReplicaId::new(),
+        ),
+        Operation::remove(key.to_string(), 500, ReplicaId::new()),
+    ] {
+        let mut log = OperationLog::new();
+        log.append(op);
+        replica.merge(&log);
+    }
+
+    assert_eq!(replica.get(key), None);
+    let pre_gc = replica.get_operation_log();
+    let tomb_op = pre_gc
+        .operations()
+        .iter()
+        .find(|op| op.key() == key)
+        .expect("relayed tombstone sits in log before GC");
+    assert!(
+        tomb_op.timestamp() > 1000,
+        "relayed tombstone must carry bumped wire version above 1000 before GC; got {}",
+        tomb_op.timestamp()
+    );
+
+    let removed = replica.gc_tombstones_with_grace(Duration::ZERO);
+    assert_eq!(removed, 1);
+    let post_gc = replica.get_operation_log();
+    assert!(
+        post_gc.operations().iter().all(|op| op.key() != key),
+        "GC must purge relayed tombstone op from log even when wire version > tombstone version"
+    );
+}
+
+#[test]
 fn test_gc_tombstones_multiple_keys() {
     init_test_logging();
     let map = CrdtOrMap::new();

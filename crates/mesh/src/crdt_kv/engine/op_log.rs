@@ -3,7 +3,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::crdt_kv::operation::{CrdtChange, Operation, OperationLog};
 
@@ -37,7 +37,16 @@ impl OpLogKeeper {
         tracked_keys: impl FnOnce() -> usize,
         fold: impl Fn(&[Operation]) -> Option<Operation>,
     ) {
-        let mut log = self.log.write();
+        self.append_locked(&mut self.log.write(), op, tracked_keys, fold);
+    }
+
+    pub(super) fn append_locked(
+        &self,
+        log: &mut OperationLog,
+        op: Operation,
+        tracked_keys: impl FnOnce() -> usize,
+        fold: impl Fn(&[Operation]) -> Option<Operation>,
+    ) {
         log.append(op);
         self.generation.fetch_add(1, Ordering::Release);
         if log.len() > 64 && log.len() > Self::compact_trigger(tracked_keys()) {
@@ -61,7 +70,15 @@ impl OpLogKeeper {
         ops: &[Operation],
         fold: impl Fn(&[Operation]) -> Option<Operation>,
     ) {
-        let mut log = self.log.write();
+        self.merge_batch_locked(&mut self.log.write(), ops, fold);
+    }
+
+    pub(super) fn merge_batch_locked(
+        &self,
+        log: &mut OperationLog,
+        ops: &[Operation],
+        fold: impl Fn(&[Operation]) -> Option<Operation>,
+    ) {
         for op in ops {
             log.append(op.clone());
         }
@@ -70,9 +87,20 @@ impl OpLogKeeper {
     }
 
     pub(super) fn retain(&self, keep: impl FnMut(&Operation) -> bool) {
-        let mut log = self.log.write();
+        self.retain_locked(&mut self.log.write(), keep);
+    }
+
+    pub(super) fn retain_locked(
+        &self,
+        log: &mut OperationLog,
+        keep: impl FnMut(&Operation) -> bool,
+    ) {
         log.retain_ops(keep);
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn write(&self) -> RwLockWriteGuard<'_, OperationLog> {
+        self.log.write()
     }
 
     pub(super) fn read(&self) -> RwLockReadGuard<'_, OperationLog> {

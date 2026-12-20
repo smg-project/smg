@@ -64,7 +64,7 @@ pub(crate) enum RoundOutcome {
     Closed,
 }
 
-/// Emits CRDT ops before stream batches so same-round watermarks arrive ahead of stream deltas;
+/// Emits CRDT ops before stream batches so same-round CRDT updates arrive ahead of stream deltas;
 /// only `CrdtAck` advances the watermark, so unacked ops remain eligible next round.
 pub(crate) fn send_round<S: StreamSink>(
     state: &mut SenderState,

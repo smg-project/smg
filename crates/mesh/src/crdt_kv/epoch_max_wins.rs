@@ -100,7 +100,7 @@ fn decode_shard(bytes: &[u8]) -> Option<RateLimitShard> {
         .with_limit(MAX_SHARD_BYTES)
         .deserialize(bytes)
         .ok()?;
-    (!shard.live_points.is_empty()).then_some(shard)
+    (!shard.live_points.is_empty() || shard.tombstone_version.is_some()).then_some(shard)
 }
 
 fn compare_epoch_count(local: EpochCount, remote: EpochCount) -> ValueWinner {
@@ -222,21 +222,14 @@ impl RateLimitState {
         }
     }
 
-    pub(super) fn current_value(&self) -> Option<EpochCount> {
-        match self {
-            Self::Live(shard) => shard.current_value(),
-            Self::Tombstone(_) => None,
-        }
-    }
-
-    pub(super) fn newest_version(&self) -> Option<RateLimitVersion> {
+    fn newest_version(&self) -> Option<RateLimitVersion> {
         match self {
             Self::Live(shard) => shard.newest_live_version(),
             Self::Tombstone(version) => Some(*version),
         }
     }
 
-    fn into_operation(
+    pub(super) fn into_operation(
         self,
         key: String,
         relay_version: Option<RateLimitVersion>,
@@ -254,11 +247,25 @@ impl RateLimitState {
                     live_version.replica_id,
                 ))
             }
-            Self::Tombstone(version) => Some(Operation::remove(
-                key,
-                version.timestamp,
-                version.replica_id,
-            )),
+            Self::Tombstone(version) => {
+                if let Some(wire_version) = relay_version.filter(|relay| *relay > version) {
+                    let shard = RateLimitShard {
+                        live_points: Vec::new(),
+                        tombstone_version: Some(version),
+                    };
+                    return Some(Operation::insert(
+                        key,
+                        encode_shard(&shard)?,
+                        wire_version.timestamp,
+                        wire_version.replica_id,
+                    ));
+                }
+                Some(Operation::remove(
+                    key,
+                    version.timestamp,
+                    version.replica_id,
+                ))
+            }
         }
     }
 }
@@ -268,7 +275,11 @@ pub(super) fn state_from_insert_value(
     version: RateLimitVersion,
 ) -> Option<RateLimitState> {
     if let Some(shard) = decode_shard(value) {
-        return Some(RateLimitState::Live(shard));
+        let tombstone_version = shard.tombstone_version;
+        return match RateLimitShard::merged(shard.live_points, tombstone_version) {
+            Some(shard) => Some(RateLimitState::Live(shard)),
+            None => tombstone_version.map(RateLimitState::Tombstone),
+        };
     }
     decode_raw_epoch_count(value).map(|value| {
         RateLimitState::Live(RateLimitShard::from_live_point(LivePoint {
@@ -278,46 +289,54 @@ pub(super) fn state_from_insert_value(
     })
 }
 
-pub(super) fn compact_operations<'a>(
+pub(super) fn op_exceeds_tombstone(op: &Operation, tombstone: RateLimitVersion) -> bool {
+    let version = RateLimitVersion::new(op.timestamp(), op.replica_id());
+    match op {
+        Operation::Remove { .. } => version > tombstone,
+        Operation::Insert { value, .. } => state_from_insert_value(value, version)
+            .and_then(|state| state.newest_version())
+            .is_some_and(|newest| newest > tombstone),
+    }
+}
+
+pub(super) fn compact_state<'a>(
     operations: impl IntoIterator<Item = &'a Operation>,
-) -> Option<Operation> {
-    let mut key = None;
+) -> Option<(RateLimitState, RateLimitVersion)> {
     let mut state: Option<RateLimitState> = None;
-    let mut max_insert_version: Option<RateLimitVersion> = None;
+    let mut max_wire_version: Option<RateLimitVersion> = None;
 
     for operation in operations {
-        key.get_or_insert_with(|| operation.key().to_string());
+        let version = RateLimitVersion::new(operation.timestamp(), operation.replica_id());
         let operation_state = match operation {
-            Operation::Insert {
-                value,
-                timestamp,
-                replica_id,
-                ..
-            } => {
-                let version = RateLimitVersion::new(*timestamp, *replica_id);
-                match state_from_insert_value(value, version) {
-                    Some(state) => {
-                        max_insert_version = Some(
-                            max_insert_version.map_or(version, |current| current.max(version)),
-                        );
-                        state
-                    }
-                    None => continue,
-                }
-            }
-            Operation::Remove {
-                timestamp,
-                replica_id,
-                ..
-            } => RateLimitState::Tombstone(RateLimitVersion::new(*timestamp, *replica_id)),
+            Operation::Insert { value, .. } => match state_from_insert_value(value, version) {
+                Some(state) => state,
+                None => continue,
+            },
+            Operation::Remove { .. } => RateLimitState::Tombstone(version),
         };
+        max_wire_version = Some(max_wire_version.map_or(version, |cur| cur.max(version)));
         state = Some(match state {
             Some(current) => current.merge(operation_state)?,
             None => operation_state,
         });
     }
 
-    state.and_then(|state| state.into_operation(key?, max_insert_version))
+    let state = state?;
+    let mut wire_version = max_wire_version?;
+    if let Some(newest) = state.newest_version() {
+        wire_version = wire_version.max(newest);
+    }
+    Some((state, wire_version))
+}
+
+pub(super) fn compact_operations<'a>(
+    operations: impl IntoIterator<Item = &'a Operation>,
+) -> Option<Operation> {
+    let mut key = None;
+    let (state, wire_version) = compact_state(operations.into_iter().inspect(|op| {
+        key.get_or_insert_with(|| op.key().to_string());
+    }))?;
+    state.into_operation(key?, Some(wire_version))
 }
 
 #[cfg(test)]
