@@ -146,18 +146,17 @@ pub(crate) fn client_managed_ranks(client: &ZmqEngineClient) -> (Vec<i32>, Optio
     let mut ranks: Vec<i32> = client
         .load_rank_indices(None)
         .into_iter()
-        .map(|(r, _)| r)
+        .map(|(rank, _)| rank)
+        .chain(
+            client
+                .engines()
+                .iter()
+                .filter(|engine| engine.engine_id.engine_index().is_none())
+                .map(|engine| {
+                    i32::try_from(engine.ready_response.data_parallel_rank).unwrap_or(i32::MAX)
+                }),
+        )
         .collect();
-    if ranks.len() < expected {
-        ranks.clear();
-        for e in client.engines() {
-            let r = e
-                .engine_id
-                .engine_index()
-                .unwrap_or(e.ready_response.data_parallel_rank);
-            ranks.push(i32::try_from(r).unwrap_or(i32::MAX));
-        }
-    }
     ranks.sort_unstable();
     ranks.dedup();
     let mask = (ranks.len() == expected)
@@ -225,6 +224,15 @@ impl EngineLink {
             Some((ranks, _)) => Cow::Borrowed(ranks),
             None => Cow::Owned(crate::load_report::rank_ids(fallback).collect()),
         }
+    }
+
+    pub(crate) fn rank_for(&self, engine_index: Option<u32>) -> i32 {
+        if engine_index.is_some() {
+            return crate::load_tracker::rank_of(engine_index);
+        }
+        self.connected_ranks()
+            .and_then(|(ranks, _)| ranks.first().copied())
+            .unwrap_or(0)
     }
 
     pub(crate) fn note_engine_progress(&self) {

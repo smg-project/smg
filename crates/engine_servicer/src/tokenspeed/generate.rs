@@ -9,7 +9,7 @@ use tonic::Status;
 use super::State;
 use crate::{
     choice::{Plain, Shape, StopMatched},
-    load_tracker::{rank_of, ChoiceLoad, PendingGuard, PrefillProbe, Submission},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, Submission},
     servicer::RequestOrigin,
     stop_match::RequestStops,
     stream::{Choices, RequestStream},
@@ -69,7 +69,7 @@ pub(super) async fn generate(
                 .or_else(|| subs.first())
                 .and_then(TokenSpeedGenerateStream::engine_index)
                 .and_then(|index| client.rank_of_engine(index));
-            let rank = rank_of(rank_index);
+            let rank = state.shared.engine.rank_for(rank_index);
             (
                 state.shared.loads.submit(Submission {
                     request_id: &request_id,
@@ -97,7 +97,7 @@ pub(super) async fn generate(
         // fan-out is placed per choice): its tokens are credited there.
         let load = match origin {
             RequestOrigin::Client => ChoiceLoad::new(
-                rank_of(
+                state.shared.engine.rank_for(
                     sub.engine_index()
                         .and_then(|index| client.rank_of_engine(index)),
                 ),

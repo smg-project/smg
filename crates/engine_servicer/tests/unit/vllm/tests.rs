@@ -7142,3 +7142,45 @@ async fn same_host_kv_subscription_emits_heartbeats_for_lone_nonzero_rank() {
     assert_eq!(load.dp_rank_mask, Some(0b10));
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn lone_opaque_vllm_rank_keeps_queued_tokens_on_pending_unpinned_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 1;
+    cfg.model.data_parallel_size = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from(b"opaque-r1"),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("opaque rank 1 handshake");
+    let (mut engine_in, _engine_out) = engine.split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let stream = client
+        .generate(generate_request("r1", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    let added = recv_add(&mut engine_in).await;
+    assert_eq!(added.request_id, "r1");
+
+    let loads = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    assert_eq!(loads.loads.len(), 1);
+    assert_eq!(loads.loads[0].dp_rank, 1);
+    assert_eq!(loads.loads[0].num_waiting_uncached_tokens, 3);
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}

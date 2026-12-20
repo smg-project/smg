@@ -446,33 +446,57 @@ pub(crate) fn install_handshake_relay(
     boot_topic: &str,
 ) {
     let (managed, _) = crate::engine_link::client_managed_ranks(client);
+    let expected = client.engine_count();
     let same_host = locality == EndpointLocality::SameHost;
     let covers = |r: Arc<KvEventRelay>| {
-        managed
-            .iter()
-            .all(|&rank| r.sources().iter().any(|s| s.rank == rank))
+        managed.len() == expected
+            && managed
+                .iter()
+                .all(|&rank| r.sources().iter().any(|s| s.rank == rank))
     };
     if same_host && shared.kv_relay().is_none_or(covers) {
         return;
     }
+    if same_host {
+        let boot_ranks: Vec<i32> = shared
+            .kv_relay()
+            .map(|r| r.sources().iter().map(|s| s.rank).collect())
+            .unwrap_or_default();
+        warn!(?boot_ranks, managed_ranks = ?managed, "reconciling same-host boot KV-event relay");
+    }
     let install_offset = || {
         let replay = (!boot_replay_endpoint.is_empty()).then_some(boot_replay_endpoint);
         let mut sources = Vec::with_capacity(managed.len());
+        let (mut endpoints, mut replays) = (BTreeSet::new(), BTreeSet::new());
+        let mut duplicate = false;
         for &rank in &managed {
             if let Ok(off) = u32::try_from(rank) {
+                let endpoint = endpoint_for_rank(boot_endpoint, off);
+                let replay_endpoint = replay.map(|ep| endpoint_for_rank(ep, off));
+                duplicate |= !endpoints.insert(endpoint.clone())
+                    || replay_endpoint
+                        .as_ref()
+                        .is_some_and(|ep| !replays.insert(ep.clone()));
                 sources.push(RankSource {
                     rank,
-                    endpoint: endpoint_for_rank(boot_endpoint, off),
-                    replay_endpoint: replay.map(|ep| endpoint_for_rank(ep, off)),
+                    endpoint,
+                    replay_endpoint,
                     topic: None,
                 });
             }
         }
-        if !boot_endpoint.is_empty() && !sources.is_empty() && sources.len() == managed.len() {
+        if !boot_endpoint.is_empty()
+            && !sources.is_empty()
+            && sources.len() == expected
+            && !duplicate
+        {
             shared.install_kv_relay(KvEventRelay::new(RelayConfig::from_sources(
                 sources, boot_topic,
             )));
         } else {
+            if duplicate {
+                warn!(endpoint = %boot_endpoint, "duplicate fallback KV-event endpoints; disabling relay");
+            }
             shared.disable_kv_relay();
         }
     };

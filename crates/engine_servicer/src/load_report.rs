@@ -203,7 +203,7 @@ pub(crate) fn rank_entries_verified<L>(
 }
 
 /// `Some((entry, true))` when the rank's snapshot came from the engine, `Some((entry, false))` for
-/// a zero-filled connected rank below `ranks`, `None` for a rank past them.
+/// a zero-filled managed rank, `None` for any unmanaged rank.
 pub(crate) fn rank_entry_with_status<L>(
     load: impl FnOnce(u32) -> Option<SchedulerLoadSnapshot>,
     kv_capacity_tokens: i32,
