@@ -499,10 +499,17 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, false)
-        .await
-        .err()
-        .expect("no worker serves a tokenizer");
+    let error = fetch_tokenizer_from_worker(
+        &app_context(workers),
+        "t",
+        "m",
+        None,
+        false,
+        tokio::time::Instant::now() + LOAD_STEP_TIMEOUT,
+    )
+    .await
+    .err()
+    .expect("no worker serves a tokenizer");
     assert!(
         error.contains("from 2 ready or pending gRPC worker(s), first failure: "),
         "{error}"
@@ -1260,12 +1267,284 @@ async fn a_workers_load_defers_an_encoding_only_peer_when_the_job_names_a_templa
     let workers = WorkerRegistry::new();
     workers.register(other).unwrap();
     workers.register(peer).unwrap();
+    let (warnings, _sub) = registration_warnings_on_this_thread();
 
     let fallback = registered(&app_context(workers), worker_job(Some(&valid))).await;
 
     assert!(fallback.tokenizer.token_to_id("hello").is_some());
     assert_eq!(peer_calls.load(Ordering::SeqCst), 1);
     assert_eq!(other_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+}
+
+fn registration_warnings_on_this_thread() -> (Arc<AtomicUsize>, TestSubscriber) {
+    use tracing_subscriber::layer::{Context, Layer};
+
+    struct RegWarnings(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for RegWarnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let meta = event.metadata();
+            if *meta.level() == tracing::Level::WARN
+                && meta.target().ends_with("tokenizer_registration")
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let sub = test_subscriber(RegWarnings(Arc::clone(&warnings)));
+    (warnings, sub)
+}
+
+#[tokio::test]
+async fn a_workers_load_defers_a_template_failure_and_keeps_an_input_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken_include = dir.path().join("include.jinja");
+    std::fs::write(&broken_include, "{% include 'missing.jinja' %}").unwrap();
+    let broken_include = broken_include.to_str().unwrap().to_owned();
+    let valid = template(&dir, "valid");
+
+    for job_template in [None, Some(valid.as_str())] {
+        let (broken, broken_calls) =
+            supplier(Some(encoding_only_bundle()), Some(&broken_include)).await;
+        let (own, own_calls) = supplier(Some(encoding_only_bundle()), Some(&valid)).await;
+        own.set_status(WorkerStatus::Pending);
+        let workers = WorkerRegistry::new();
+        workers.register(own).unwrap();
+        workers.register(broken).unwrap();
+
+        let entry = registered(&app_context(workers), worker_job(job_template)).await;
+
+        assert_eq!(rendered(&entry), "valid");
+        assert_eq!(broken_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(own_calls.load(Ordering::SeqCst), 1);
+    }
+
+    let refusal = dir.path().join("refusal.jinja");
+    std::fs::write(
+        &refusal,
+        "{% if not messages %}{{ raise_exception('need a message') }}{% else %}refuses_empty{% endif %}",
+    )
+    .unwrap();
+    let refusal = refusal.to_str().unwrap().to_owned();
+    let (peer, peer_calls) = supplier(Some(encoding_only_bundle()), Some(&refusal)).await;
+    let (next, next_calls) = supplier(Some(bundle_rendering("next")), None).await;
+    next.set_status(WorkerStatus::Pending);
+    let workers = WorkerRegistry::new();
+    workers.register(next).unwrap();
+    workers.register(peer).unwrap();
+
+    let entry = registered(&app_context(workers), worker_job(Some(&refusal))).await;
+
+    assert_eq!(rendered(&entry), "refuses_empty");
+    assert_eq!(peer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(next_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn supplier_candidates_reads_origin_under_the_worker_mutation_lock() {
+    let url = "grpc://127.0.0.1:31099";
+    let imported = BasicWorkerBuilder::new(url)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let workers = WorkerRegistry::new().with_engine_connector(BackendConnector::shared());
+    workers.on_remote_worker_state(&RemoteWorkerState {
+        worker_id: "peer-m".to_string(),
+        model_id: "m".to_string(),
+        url: url.to_owned(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&imported.metadata().spec).unwrap(),
+    });
+    let app_context = app_context(workers);
+    let local = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+
+    let during_replace = app_context
+        .worker_registry
+        .with_another_write_before_the_lock(
+            |_| supplier_candidates(&app_context, "m", true),
+            |registry| {
+                registry.register_or_replace(Arc::clone(&local) as Arc<dyn Worker>);
+            },
+        );
+    assert!(during_replace.is_empty());
+
+    let after_replace = app_context
+        .worker_registry
+        .with_another_write_before_the_lock(
+            |_| supplier_candidates(&app_context, "m", true),
+            |_| {},
+        );
+    assert_eq!(after_replace.len(), 1);
+    assert!(!after_replace[0].1);
+}
+
+#[test]
+fn bundle_cache_releases_each_archive_after_its_engines_last_supplier() {
+    let single: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:31101")
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let shared_rank: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:31102")
+            .dp_config(0, 2)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let shared_plain: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:31102")
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let failing_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:31103")
+            .dp_config(0, 2)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let failing_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:31103")
+            .dp_config(1, 2)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let workers = vec![
+        (Arc::clone(&single), false),
+        (Arc::clone(&shared_rank), true),
+        (Arc::clone(&shared_plain), false),
+        (Arc::clone(&failing_a), false),
+        (Arc::clone(&failing_b), false),
+    ];
+    let mut cache = BundleCache::for_workers(&workers);
+
+    let single_key = tokenizer_worker_key(single.as_ref());
+    let (hit, keep_more) = cache.take(&single_key);
+    assert!(hit.is_none() && !keep_more);
+    let single_bundle = encoding_only_bundle();
+    cache.record(single_key, Some(Arc::clone(&single_bundle)), keep_more);
+    assert!(cache.entries.is_empty());
+    assert_eq!(Arc::strong_count(&single_bundle), 1);
+
+    let shared_key = tokenizer_worker_key(shared_rank.as_ref());
+    let (hit, keep_more) = cache.take(&shared_key);
+    assert!(hit.is_none() && keep_more);
+    let shared_bundle = encoding_only_bundle();
+    cache.record(
+        shared_key.clone(),
+        Some(Arc::clone(&shared_bundle)),
+        keep_more,
+    );
+    assert_eq!(cache.entries.len(), 1);
+    drop(shared_bundle);
+
+    let (hit, keep_more) = cache.take(&shared_key);
+    assert!(!keep_more);
+    let reused = hit.unwrap().unwrap();
+    assert!(cache.entries.is_empty());
+    assert_eq!(Arc::strong_count(&reused), 1);
+
+    let fail_key = tokenizer_worker_key(failing_a.as_ref());
+    let (hit, keep_more) = cache.take(&fail_key);
+    assert!(hit.is_none() && keep_more);
+    cache.record(fail_key.clone(), None, keep_more);
+    assert_eq!(cache.entries.len(), 1);
+    let (hit, keep_more) = cache.take(&fail_key);
+    assert!(!keep_more && matches!(hit, Some(None)));
+    assert!(cache.entries.is_empty());
+    assert_eq!(cache.engines_tried, 3);
+}
+
+#[tokio::test]
+async fn an_encoding_only_fallback_publishes_before_the_step_timeout_behind_silent_peers() {
+    use futures::FutureExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid = template(&dir, "valid");
+    let (asked, mut asked_in_vain) = mpsc::unbounded_channel();
+    let workers = WorkerRegistry::new();
+    let mut servers = Vec::new();
+
+    let (first, _first_calls) = supplier(Some(encoding_only_bundle()), None).await;
+    workers.register(first).unwrap();
+    for _ in 0..11 {
+        let (addr, server) = serve(CountingTokenizerEngine {
+            calls: Arc::default(),
+            bundle: Some(encoding_only_bundle()),
+            expected_api_key: None,
+            never_answers: Some(asked.clone()),
+            pause: None,
+        })
+        .await;
+        servers.push(server);
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+    let app_context = app_context(workers);
+    let step_timeout = Duration::from_secs(300);
+    let load = tokio::time::timeout(
+        step_timeout,
+        registered(&app_context, worker_job(Some(&valid))),
+    );
+    tokio::pin!(load);
+
+    let mut finished = None;
+    for _ in 0..12 {
+        tokio::select! {
+            result = &mut load => {
+                finished = Some(result);
+                break;
+            }
+            Some(()) = asked_in_vain.recv() => {
+                tokio::time::pause();
+                for _ in 0..6 {
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                    if let Some(result) = (&mut load).now_or_never() {
+                        finished = Some(result);
+                        break;
+                    }
+                }
+                tokio::time::resume();
+                if finished.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    for server in servers {
+        server.abort();
+    }
+    let entry = finished
+        .expect("load completes within 12 peers")
+        .expect("fallback published before the 300 s step timeout");
+    assert!(entry.tokenizer.token_to_id("hello").is_some());
 }
 
 #[tokio::test]
@@ -1456,6 +1735,53 @@ async fn under_remote_code_a_jobs_own_template_that_does_not_load_ends_its_load(
             assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn under_remote_code_a_jobs_template_removed_during_fetch_still_ends_its_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = template(&dir, "jobs");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (addr, _server) = serve(CountingTokenizerEngine {
+        calls: Arc::default(),
+        bundle: Some(bundle_rendering("own")),
+        expected_api_key: None,
+        never_answers: None,
+        pause: Some((Arc::clone(&entered), Arc::clone(&release))),
+    })
+    .await;
+    let own: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m").with_chat_template(&jobs))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let (next, next_calls) = supplier(Some(bundle_rendering("next")), None).await;
+    let app_context = under_remote_code([own, next]);
+
+    let load = failed(&app_context, worker_job(Some(&jobs)));
+    tokio::pin!(load);
+    tokio::select! {
+        () = entered.notified() => {}
+        err = &mut load => panic!("load ended before GetTokenizer paused: {err}"),
+    }
+
+    std::fs::remove_file(&jobs).unwrap();
+    release.notify_one();
+
+    let error = load.await;
+    assert!(
+        error.contains("Failed to read chat template file"),
+        "{error}"
+    );
+    assert!(error.contains(&jobs), "{error}");
+    assert_eq!(next_calls.load(Ordering::SeqCst), 0);
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
 }
 
 type TokenizerStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
@@ -1654,7 +1980,14 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
     let app_context = app_context(workers);
 
     let bound = tokenizer_bundle::MAX_STREAM_SILENCE;
-    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None, false);
+    let fetch = fetch_tokenizer_from_worker(
+        &app_context,
+        "t",
+        "m",
+        None,
+        false,
+        tokio::time::Instant::now() + LOAD_STEP_TIMEOUT,
+    );
     tokio::pin!(fetch);
     for worker in 1..=3 {
         tokio::select! {
@@ -1760,9 +2093,16 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
         .build();
     workers.register(Arc::new(serving_worker)).unwrap();
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, false)
-        .await
-        .expect("failover to second engine should succeed");
+    let tokenizer = fetch_tokenizer_from_worker(
+        &app_context(workers),
+        "t",
+        "m",
+        None,
+        false,
+        tokio::time::Instant::now() + LOAD_STEP_TIMEOUT,
+    )
+    .await
+    .expect("failover to second engine should succeed");
 
     failing_server.abort();
     serving_server.abort();
@@ -1845,9 +2185,16 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, false)
-        .await
-        .expect("failover to rank with valid key should succeed");
+    let tokenizer = fetch_tokenizer_from_worker(
+        &app_context(workers),
+        "t",
+        "m",
+        None,
+        false,
+        tokio::time::Instant::now() + LOAD_STEP_TIMEOUT,
+    )
+    .await
+    .expect("failover to rank with valid key should succeed");
 
     server.abort();
 

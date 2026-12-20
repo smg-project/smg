@@ -256,6 +256,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
+        let deadline = tokio::time::Instant::now() + LOAD_STEP_TIMEOUT;
 
         let result = app_context
             .tokenizer_registry
@@ -275,6 +276,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         chat_template.as_deref(),
                         cache_cfg,
                         for_worker,
+                        deadline,
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -320,6 +322,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
 /// an untrusted registration source.
+#[expect(clippy::too_many_arguments, reason = "internal step loader")]
 async fn load_tokenizer(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -328,6 +331,7 @@ async fn load_tokenizer(
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
     for_worker: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -349,7 +353,7 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template, for_worker)
+            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template, for_worker, deadline)
                     .await
                     .map_err(|worker_err| {
                         format!(
@@ -445,13 +449,16 @@ fn with_optional_cache(
     }
 }
 
+type BundleLoad = Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), (String, bool)>;
+
 /// With remote code disabled, use the blocking factory's `Readings::Released` rules
 /// and skip marking the bundle as lacking Python modules.
 fn load_tokenizer_from_bundle(
     bundle: &StreamBundle,
     chat_template_path: Option<&str>,
     trust_remote_code: bool,
-) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), String> {
+) -> BundleLoad {
+    let mut template_err = false;
     tokenizer_bundle::with_extracted_bundle(bundle, |tokenizer_dir| {
         let tokenizer_path = tokenizer_dir.to_string_lossy().into_owned();
         info!(
@@ -467,7 +474,10 @@ fn load_tokenizer_from_bundle(
                 chat_template_path,
             )
         }
-        .map_err(|e| format!("tokenizer load failed: {e}"))?;
+        .map_err(|e| {
+            template_err = e.is::<ChatTemplateLoadError>();
+            format!("tokenizer load failed: {e}")
+        })?;
         if trust_remote_code {
             factory::note_worker_bundle(&*tokenizer, tokenizer_dir);
         }
@@ -476,7 +486,7 @@ fn load_tokenizer_from_bundle(
 
         Ok((tokenizer, mm_config))
     })
-    .map_err(|e| format!("bundle extraction/load failed: {e}"))
+    .map_err(|e| (format!("bundle extraction/load failed: {e}"), template_err))
 }
 
 /// Return `None` only if `config.json` is missing, unreadable or fails to parse as JSON.
@@ -538,9 +548,10 @@ fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
     }
 }
 
-/// Lists the model's ready gRPC workers, then its pending ones, deduplicated by engine `base_url`,
-/// runtime, and effective dial authentication (all identically configured DP ranks of one engine
-/// dial the same address with a rankless `GetTokenizer` request).
+const LOAD_STEP_TIMEOUT: Duration = Duration::from_secs(300);
+const FALLBACK_PUBLISH_MARGIN: Duration = Duration::from_secs(5);
+
+/// Lists the model's ready gRPC workers, then its pending ones.
 /// A newly registered worker can serve its tokenizer before health checks promote it.
 fn grpc_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
@@ -559,6 +570,7 @@ fn grpc_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker
     ready
 }
 
+/// Deduplicates [`grpc_workers`] by engine `base_url`, runtime, and effective dial authentication.
 fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
     let mut ready = grpc_workers(registry, model_id);
     let mut seen = HashSet::new();
@@ -582,15 +594,90 @@ async fn supplier_chat_template(
     worker_chat_template(app_context, card, imported).await
 }
 
-fn has_chat_renderer(tokenizer: &dyn Tokenizer) -> bool {
-    use llm_tokenizer::chat_template::ChatTemplateParams;
+fn defer_bundle(tokenizer: &dyn Tokenizer, job_names_template: bool) -> bool {
+    use llm_tokenizer::chat_template::{ChatTemplateParams, TemplateFailure};
 
     let Err(err) = tokenizer.apply_chat_template(&[], ChatTemplateParams::default()) else {
-        return true;
+        return false;
     };
-    let msg = err.to_string();
-    !msg.starts_with("The model has no chat template")
-        && !msg.starts_with("Chat template not supported")
+    TemplateFailure::is(&err)
+        || (job_names_template && {
+            let msg = err.to_string();
+            msg.starts_with("The model has no chat template")
+                || msg.starts_with("Chat template not supported")
+        })
+}
+
+struct BundleCache {
+    remaining: std::collections::HashMap<TokenizerWorkerKey, usize>,
+    entries: std::collections::HashMap<TokenizerWorkerKey, Option<Arc<StreamBundle>>>,
+    engines_tried: usize,
+}
+
+impl BundleCache {
+    fn for_workers(workers: &[(Arc<dyn Worker>, bool)]) -> Self {
+        let mut remaining: std::collections::HashMap<TokenizerWorkerKey, usize> =
+            Default::default();
+        for (worker, _) in workers {
+            *remaining
+                .entry(tokenizer_worker_key(worker.as_ref()))
+                .or_insert(0) += 1;
+        }
+        Self {
+            remaining,
+            entries: Default::default(),
+            engines_tried: 0,
+        }
+    }
+
+    fn take(&mut self, key: &TokenizerWorkerKey) -> (Option<Option<Arc<StreamBundle>>>, bool) {
+        let keep = self.remaining.get_mut(key).is_some_and(|n| {
+            *n = n.saturating_sub(1);
+            *n > 0
+        });
+        let hit = if keep {
+            self.entries.get(key).cloned()
+        } else {
+            self.entries.remove(key)
+        };
+        (hit, keep)
+    }
+
+    fn record(&mut self, key: TokenizerWorkerKey, bundle: Option<Arc<StreamBundle>>, keep: bool) {
+        self.engines_tried += 1;
+        if keep {
+            self.entries.insert(key, bundle);
+        }
+    }
+
+    async fn fetch_for(
+        &mut self,
+        worker: &dyn Worker,
+        key: &TokenizerWorkerKey,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<Result<Arc<StreamBundle>, Option<String>>> {
+        match self.take(key) {
+            (Some(Some(cached)), _) => Some(Ok(cached)),
+            (Some(None), _) => Some(Err(None)),
+            (None, keep) => {
+                let runtime = worker.metadata().spec.runtime_type;
+                info!(
+                    "Fetching tokenizer from worker: {} (runtime: {})",
+                    worker.redacted_url(),
+                    runtime
+                );
+                let fetched = match deadline {
+                    Some(limit) => tokio::time::timeout_at(limit, fetch_bundle(worker))
+                        .await
+                        .ok()?,
+                    None => fetch_bundle(worker).await,
+                }
+                .map(Arc::new);
+                self.record(key.clone(), fetched.as_ref().ok().cloned(), keep);
+                Some(fetched.map_err(Some))
+            }
+        }
+    }
 }
 
 fn supplier_candidates(
@@ -609,12 +696,15 @@ fn supplier_candidates(
         .into_iter()
         .filter_map(|w| {
             let id = registry.get_id_by_url(w.url())?;
-            // Read origin before checking handle: replace_as swaps workers before origins.
-            let imported = registered_by_no_workflow(app_context, &id);
-            registry
-                .get(&id)
-                .is_some_and(|live| Arc::ptr_eq(&live, &w))
-                .then_some((w, imported))
+            (0..2)
+                .find_map(|_| {
+                    registry.apply_if_revision(&id, w.revision(), |live| {
+                        let origin = Arc::ptr_eq(live, &w)
+                            .then(|| registered_by_no_workflow(app_context, &id));
+                        (origin, None)
+                    })
+                })
+                .and_then(|(origin, _)| origin.map(|imported| (w, imported)))
         })
         .collect()
 }
@@ -625,10 +715,10 @@ async fn fetch_tokenizer_from_worker(
     model_id: &str,
     chat_template_path: Option<&str>,
     for_worker: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    if let Some(path) =
-        chat_template_path.filter(|_| for_worker && app_context.router_config.trust_remote_code)
-    {
+    let trust_remote_code = app_context.router_config.trust_remote_code;
+    if let Some(path) = chat_template_path.filter(|_| for_worker && trust_remote_code) {
         let owned = path.to_owned();
         on_the_pool(move || {
             load_chat_template_from_file(&owned)?
@@ -658,38 +748,34 @@ async fn fetch_tokenizer_from_worker(
             debug!("Tokenizer fetch for model '{model_id}' failed on a further worker: {failure}");
         }
     };
-    let mut bundles: std::collections::HashMap<TokenizerWorkerKey, Option<Arc<StreamBundle>>> =
-        Default::default();
+    let mut bundles = BundleCache::for_workers(&workers);
     let mut tried = HashSet::new();
-    let defer_without_chat = for_worker && chat_template_path.is_some();
+    let job_names_template = chat_template_path.is_some();
+    let fallback_deadline = deadline
+        .checked_sub(FALLBACK_PUBLISH_MARGIN)
+        .unwrap_or(deadline);
     let mut encoding_only = None;
 
     for (worker, imported) in workers {
+        if encoding_only.is_some() && tokio::time::Instant::now() >= fallback_deadline {
+            break;
+        }
         let runtime = worker.metadata().spec.runtime_type;
         let key = tokenizer_worker_key(worker.as_ref());
-        let bundle = match bundles.get(&key) {
-            Some(Some(cached)) => Arc::clone(cached),
-            Some(None) => continue,
-            None => {
-                info!(
-                    "Fetching tokenizer from worker: {} (runtime: {})",
-                    worker.redacted_url(),
-                    runtime
-                );
-                let fetched = fetch_bundle(worker.as_ref()).await.map(Arc::new);
-                bundles.insert(key.clone(), fetched.as_ref().ok().cloned());
-                match fetched {
-                    Ok(bundle) => bundle,
-                    Err(failure) => {
-                        keep_first(failure);
-                        continue;
-                    }
+        let limit = encoding_only.is_some().then_some(fallback_deadline);
+        let bundle = match bundles.fetch_for(worker.as_ref(), &key, limit).await {
+            Some(Ok(bundle)) => bundle,
+            Some(Err(failure)) => {
+                if let Some(failure) = failure {
+                    keep_first(failure);
                 }
+                continue;
             }
+            None => break,
         };
 
         let own;
-        let chat_template_path = if for_worker {
+        let effective = if for_worker {
             own = supplier_chat_template(app_context, worker.as_ref(), imported, model_id).await;
             if !tried.insert((key, own.clone())) {
                 continue;
@@ -699,20 +785,28 @@ async fn fetch_tokenizer_from_worker(
             chat_template_path
         };
 
-        match install_bundle(app_context, bundle, chat_template_path).await {
-            Ok((tok, mm)) if !defer_without_chat || has_chat_renderer(tok.as_ref()) => {
+        match install_bundle(app_context, bundle, effective).await {
+            Ok((tok, mm)) if !for_worker || !defer_bundle(tok.as_ref(), job_names_template) => {
                 register_mm_config(app_context, tokenizer_id, model_id, mm);
                 return Ok(tok);
             }
             Ok(loaded) => {
                 encoding_only.get_or_insert(loaded);
             }
-            Err(e) => {
-                let tpl = chat_template_path.unwrap_or("none");
+            Err((e, template_err)) => {
+                let tpl = effective.unwrap_or("none");
                 let failure = format!(
                     "worker {} (runtime: {runtime}, chat template: {tpl}) {e}",
                     worker.redacted_url()
                 );
+                if for_worker
+                    && trust_remote_code
+                    && template_err
+                    && job_names_template
+                    && effective == chat_template_path
+                {
+                    return Err(failure);
+                }
                 if !load_warned {
                     load_warned = true;
                     warn!("Tokenizer fetch for model '{model_id}': {failure}");
@@ -723,11 +817,15 @@ async fn fetch_tokenizer_from_worker(
     }
 
     if let Some((tok, mm)) = encoding_only {
+        let failure = first_failure.as_deref().unwrap_or("none");
+        warn!(
+            "Tokenizer for model '{model_id}' registered with no chat template: no worker's bundle renders one (first failure: {failure})"
+        );
         register_mm_config(app_context, tokenizer_id, model_id, mm);
         return Ok(tok);
     }
 
-    let worker_count = bundles.len();
+    let worker_count = bundles.engines_tried;
     let first_failure = first_failure.unwrap_or_default();
     Err(format!(
         "Failed to fetch tokenizer for model '{model_id}' from {worker_count} ready or pending gRPC worker(s), first failure: {first_failure}"
@@ -784,13 +882,12 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     Ok(bundle)
 }
 
-/// Unpack and parse on the blocking pool, as for local sources. Register any multimodal
-/// configuration under the tokenizer ID.
+/// Unpack and parse on the blocking pool, as for local sources.
 async fn install_bundle(
     app_context: &AppContext,
     bundle: Arc<StreamBundle>,
     chat_template_path: Option<&str>,
-) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), String> {
+) -> BundleLoad {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
     on_the_pool(move || {
@@ -799,6 +896,7 @@ async fn install_bundle(
     .await
 }
 
+/// Register any multimodal configuration under the tokenizer ID.
 fn register_mm_config(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -859,7 +957,7 @@ pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerW
             max_attempts: 3,
             backoff: BackoffStrategy::Fixed(Duration::from_secs(2)),
         })
-        .with_timeout(Duration::from_secs(300)) // 5 min for HuggingFace downloads
+        .with_timeout(LOAD_STEP_TIMEOUT) // 5 min for HuggingFace downloads
         .with_failure_action(FailureAction::FailWorkflow),
     )
 }
