@@ -1169,16 +1169,17 @@ def main(argv: list[str] | None = None) -> int:
         if raw_fleet is not None:
             rows = _build_fleet_rows(raw_fleet, query_nodes)
         live_prom = {(f.check.key, f.scope) for f in prom_res}
-        held_by_node: dict[str, set[str]] = {}
+        held_by_node: dict[str, set[tuple[int, str]]] = {}
         for state in open_states:
             if state.key not in PROM_CHECK_KEYS or CHECKS[state.key].event:
                 continue
             for node in state.nodes:
                 if node not in discovered_nodes and (state.key, node) not in live_prom:
-                    held_by_node.setdefault(node, set()).add(state.key)
-        for node, keys in sorted(held_by_node.items()):
+                    held_by_node.setdefault(node, set()).add((state.number, state.key))
+        for node, held in sorted(held_by_node.items()):
             prom_ok = False
-            detail = f"omitted from 8-GPU discovery; open alert(s) held: {', '.join(sorted(keys))}"
+            refs = ", ".join(f"#{number} {key}" for number, key in sorted(held))
+            detail = f"omitted from 8-GPU discovery; open alert(s) held: {refs}"
             print(f"::error::{node}: {detail}")
             findings.append(Finding(CHECKS["node_discovery_gap"], node, detail[:200]))
 

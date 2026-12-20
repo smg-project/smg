@@ -1096,8 +1096,8 @@ def test_main_partial_node_discovery_preserves_dropped_node_alerts_and_reports_g
     assert "/raid 92% used" in by_key[("update", 10, "disk_full")].body
     gap_op = by_key[("create", None, "node_discovery_gap")]
     assert gap_op.title == "[node-health][WARN] H100 node left 8-GPU discovery: 10.0.98.28"
-    assert "gpu_hot, node_cordoned" in gap_op.body
-    assert "disk_full" not in gap_op.body
+    assert "#11 gpu_hot, #13 node_cordoned" in gap_op.body
+    assert "#10" not in gap_op.body and "disk_full" not in gap_op.body
     assert "held issues named in the Detail column" in gap_op.body
     assert "only once every node listed" in gap_op.body
     assert "closes on its own" in gap_op.body
