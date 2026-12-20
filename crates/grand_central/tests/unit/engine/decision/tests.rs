@@ -385,13 +385,8 @@ fn a_booked_word_reads_as_its_plain_word() {
     }
 }
 
-/// The class of a single named-holder pick costs the pick no byte: it
-/// stands above the word of who placed the pick, in that word's byte,
-/// between the overlap and the count. A pick states each class it can
-/// hold beside its overlap, and none with no code or one past the
-/// classes. Two picks that differ in the code alone are unequal and
-/// print apart. The word and its booking read the same under each code,
-/// and a list led anew or cleared states no overlap and no class.
+/// Selection class bits sit above `Placing` in the same byte (offsets `[160, 166, 167]`),
+/// leaving `Pick`/`Targets` sizes, equality, debug output, booking, `lead` and `clear` intact.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_selection_class_costs_the_pick_no_byte() {

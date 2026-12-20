@@ -1070,27 +1070,21 @@ fn a_prompt_is_hashed_where_a_pins_answer_is_recorded() {
 }
 
 thread_local! {
-    /// What [`NestedIssuePicker`] runs once: at the next issue, dispatch and release it hears.
     static NESTED_AT_ISSUE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static NESTED_AT_DISPATCH: RefCell<Option<Box<dyn FnOnce()>>> =
         const { RefCell::new(None) };
     static NESTED_AT_RELEASE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
-/// The class of a prompt nobody holds, under a host that lends its token tree.
 const MISS: SelectionClass = SelectionClass::new(B::ExpectedWaitFallback, O::Miss);
-/// The class of a prompt whose deepest holder in that tree is picked.
 const HIT: SelectionClass = SelectionClass::new(B::TreeMatch, O::DeepestHolder);
 
-/// The class the pick of `placed` states. A placement that holds its lease holds its decision,
-/// and every placement asked here holds one: a stage of its document hears a lease's words.
+/// Every placement in these tests uses a lifecycle-hearing picker and therefore holds a lease.
 fn class_of(placed: &mut Placement<'_>) -> Option<SelectionClass> {
     let held = placed.lease_mut().expect("the placement holds its lease");
     held.decision().pick().and_then(|pick| pick.selection())
 }
 
-/// Picks the first row its filters kept. At a lease's words it runs what a case left for them:
-/// a stage that places a request of its own inside another's.
 #[derive(Debug)]
 struct NestedIssuePicker;
 
@@ -1144,7 +1138,6 @@ impl Picker for NestedIssuePicker {
     }
 }
 
-/// The built-in stages and [`NestedIssuePicker`].
 fn nesting_stages() -> StageRegistry {
     let mut stages = StageRegistry::builtin();
     stages
@@ -1153,10 +1146,6 @@ fn nesting_stages() -> StageRegistry {
     stages
 }
 
-/// Two engines for a placement made inside another engine's: the `round_robin` preset with
-/// [`NestedIssuePicker`] in its pick's place and no `healthy` filter, none of whose profiles reads
-/// affinity, and the `cache_aware` preset under a host that lends its token tree. `nested` places
-/// a prompt nobody holds on the second: a pick that states a class ([`MISS`]).
 fn plain_and_nested() -> (&'static InProcess, impl Fn() + Copy + 'static) {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
@@ -1182,10 +1171,6 @@ fn plain_and_nested() -> (&'static InProcess, impl Fn() + Copy + 'static) {
     (plain, nested)
 }
 
-/// The `cache_aware` preset under a host that lends its token tree, with [`NestedIssuePicker`] in
-/// its pick's place and a `round_robin` profile for `other-model`; it keeps every `sample`th
-/// decision a host names. Also its list, and a prompt of four pages placed once: a request that
-/// states it again is a hit ([`HIT`]).
 fn aware_with_nesting(sample: u32) -> (&'static InProcess, &'static PublishedList, &'static [u32]) {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
@@ -1218,7 +1203,6 @@ fn aware_with_nesting(sample: u32) -> (&'static InProcess, &'static PublishedLis
     (engine, members, seeded)
 }
 
-/// The refusal `InProcess::place` returns when `admits` rejects every candidate.
 fn shed_under_admits() -> Unplaced {
     Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
@@ -1228,8 +1212,6 @@ fn shed_under_admits() -> Unplaced {
     }
 }
 
-/// Nested placements inside `on_decision_issued` leave the outer pick its class, and a placement
-/// that states no overlap states no class.
 #[test]
 fn nested_placement_at_issue_preserves_outer_selection_class() {
     let (engine, members, seeded) = aware_with_nesting(0);
@@ -1339,8 +1321,6 @@ fn nested_placement_at_issue_preserves_outer_selection_class() {
     );
 }
 
-/// A placement under an engine none of whose profiles reads affinity states no overlap and no
-/// class, whatever a stage's cache-aware placement on another engine stated at its issue.
 #[test]
 fn a_placement_that_states_nothing_reads_no_class_left_at_its_issue() {
     let (plain, nested) = plain_and_nested();
@@ -1357,9 +1337,6 @@ fn a_placement_that_states_nothing_reads_no_class_left_at_its_issue() {
     assert_eq!(class_of(&mut placed), None);
 }
 
-/// A retry whose pick states no overlap states no class, whatever a stage's cache-aware placement
-/// stated at the release of the decision the call gave up. The first worker's breaker is open, so
-/// the first decision's one target cannot be sent to.
 #[test]
 fn a_retry_that_states_nothing_reads_no_class_left_at_a_release() {
     let (plain, nested) = plain_and_nested();
@@ -1379,11 +1356,9 @@ fn a_retry_that_states_nothing_reads_no_class_left_at_a_release() {
     assert_eq!(class_of(&mut placed), None);
 }
 
-/// The header a host names for the id of a decision it keeps.
 const ID_HEADER: &str = "x-host-id";
 
-/// A host's headers that run `at_read` once, where the engine reads [`ID_HEADER`]: at the
-/// sampling, behind the pick, of a request that states no id.
+/// Runs `at_read` once when explain sampling reads [`ID_HEADER`] after the pick.
 struct NestingHeaders<'a>(Cell<Option<&'a dyn Fn()>>);
 
 impl HeaderRead for NestingHeaders<'_> {
@@ -1398,9 +1373,6 @@ impl HeaderRead for NestingHeaders<'_> {
     }
 }
 
-/// A pick keeps its class whatever its host places inside the call behind it. Here the host's
-/// header reader, asked for the request's id at the sampling, places a cache-aware request that
-/// is refused behind its own pick: that pick's class reaches no placement.
 #[test]
 fn a_request_refused_in_the_header_reader_leaves_the_outer_pick_its_class() {
     let (engine, members, seeded) = aware_with_nesting(1);
@@ -1431,8 +1403,6 @@ fn a_request_refused_in_the_header_reader_leaves_the_outer_pick_its_class() {
     assert_eq!(class_of(&mut outer), Some(HIT));
 }
 
-/// A pick keeps its class behind the placing call too: a stage that places a cache-aware request
-/// of its own at the dispatch leaves the outer pick as it was decided.
 #[test]
 fn a_cache_aware_request_placed_at_the_dispatch_leaves_the_outer_pick_its_class() {
     let (engine, members, seeded) = aware_with_nesting(0);

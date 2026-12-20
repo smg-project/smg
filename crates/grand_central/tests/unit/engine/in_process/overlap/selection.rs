@@ -247,7 +247,7 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
     b.profile = Some("z_aware".into());
     doc.bindings.push(b);
     let spec = AppliedSpec::validate(&doc).expect("65-profile spec validates");
-    let (affinity, _index, _tree) = lending_whenever();
+    let (affinity, index, _tree) = lending_whenever();
     let bed = Bed::new(affinity, spec, 3);
     let rows = records(&bed.ids);
     let pool = PoolFacts {
@@ -259,11 +259,10 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
     let hashes = hashed(&toks);
     let miss_hashes = hashed(&tokens(3_500, 4));
 
-    // `None` token key with empty holders hits `state_miss_inline` (`tree == None`) and must fall
-    // through to the full-profile cold path for profile index 64.
-    let inline = decide_real(&bed, &rows, &pool, None, &miss_hashes, 0, &[]);
+    // Empty holders with no token key enter `state_miss_or_slow` and fall back to `state_holders_slow`.
+    let fallback = decide_real(&bed, &rows, &pool, None, &miss_hashes, 0, &[]);
     assert_eq!(
-        class_of(&inline),
+        class_of(&fallback),
         Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
     );
 
@@ -276,6 +275,25 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
     assert_eq!(
         class_of(&hit),
         Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+
+    // Seed the event index so `table.holds` and `index_active` are true on profile index 64.
+    let ev_prompt = prompt(3_700, 4);
+    let ev_hashes = hashes_of(&ev_prompt);
+    store(&index, 0, &ev_hashes);
+    let ev_hit = decide_real(&bed, &rows, &pool, None, &ev_prompt, 3, &[]);
+    assert_eq!(
+        ev_hit.pick().expect("event hit").trace.made_under(),
+        Some(64)
+    );
+    assert_eq!(
+        class_of(&ev_hit),
+        Some(SelectionClass::new(B::EventHit, O::DeepestHolder))
+    );
+    let ev_miss = decide_real(&bed, &rows, &pool, None, &miss_hashes, 4, &[]);
+    assert_eq!(
+        class_of(&ev_miss),
+        Some(SelectionClass::new(B::EventMiss, O::Miss))
     );
 
     // Mirror: 64 affinity profiles (0..63) + non-affinity canary "z_plain" (index 64) on "a00".
@@ -300,7 +318,7 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
     assert!(b.canary.is_some());
     mirror.bindings.push(b);
     let mspec = AppliedSpec::validate(&mirror).expect("mirror 65-profile spec validates");
-    let (maffinity, _mindex, _mtree) = lending_whenever();
+    let (maffinity, mindex, _mtree) = lending_whenever();
     let mbed = Bed::new(maffinity, mspec, 3);
     let mrows = records(&mbed.ids);
     let d_tree = decide_canary(&mbed, &mrows, &pool, Some(&toks), &hashes, 4);
@@ -321,13 +339,36 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
     assert_eq!(
         miss_pick.trace.made_under(),
         Some(64),
-        "canary must decide under profile index 64 on inline-miss path"
+        "canary must decide under profile index 64 on empty-holder fallback"
     );
     assert!(miss_pick.overlap().of > 0, "the pick states its overlap");
     assert_eq!(
         class_of(&d_miss),
         None,
-        "non-affinity profile at index 64 must state no class on inline-miss fallback"
+        "non-affinity profile at index 64 must state no class on empty-holder fallback"
+    );
+    store(&mindex, 0, &ev_hashes);
+    let d_ev = decide_canary(&mbed, &mrows, &pool, None, &ev_prompt, 8);
+    let ev_pick = d_ev.pick().expect("canary event pick");
+    assert_eq!(
+        ev_pick.trace.made_under(),
+        Some(64),
+        "canary must decide under profile index 64 on event path"
+    );
+    assert!(ev_pick.overlap().of > 0, "the pick states its overlap");
+    assert_eq!(
+        class_of(&d_ev),
+        None,
+        "non-affinity profile at index 64 must stay silent on event path"
+    );
+    let d_ev_miss = decide_canary(&mbed, &mrows, &pool, None, &miss_hashes, 9);
+    let ev_miss_pick = d_ev_miss.pick().expect("canary event miss pick");
+    assert_eq!(ev_miss_pick.trace.made_under(), Some(64));
+    assert!(ev_miss_pick.overlap().of > 0, "the pick states its overlap");
+    assert_eq!(
+        class_of(&d_ev_miss),
+        None,
+        "non-affinity profile at index 64 must stay silent on event miss fallback"
     );
 }
 
