@@ -1370,7 +1370,6 @@ mod tests {
         ));
     }
 
-    /// Prebuilt `memmem` scanners agree with `str::contains` on edges, cuts, and UTF-8.
     #[test]
     fn image_placeholder_and_token_memmem_match_str_contains() {
         for (needle, check) in [
@@ -1403,7 +1402,6 @@ mod tests {
         }
     }
 
-    /// Multiple invalid fields on one message raise `main`'s fixed error in both key orders.
     #[test]
     fn two_wrong_fields_keep_fixed_error_order_in_both_key_orders() {
         let mk = |entries: &[(&str, Value)]| -> Value {

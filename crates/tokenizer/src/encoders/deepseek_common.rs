@@ -1273,7 +1273,6 @@ mod tests {
         assert_eq!(turn.developer_content().unwrap(), "Be brief.");
     }
 
-    /// Linear lookup up to `SMALL_OBJECT_MAX` matches `Map::get` and falls back above it.
     #[test]
     fn small_object_field_matches_map_get_and_falls_back_above_cap() {
         for non_obj in [json!(null), json!(true), json!(7), json!("s"), json!([1])] {
@@ -1304,10 +1303,8 @@ mod tests {
         }
     }
 
-    /// Single-pass `Turn::read` matches `Map::get` on duplicates, case/space, escapes, and types.
     #[test]
     fn turn_read_single_pass_matches_map_get_across_keys_types_and_escapes() {
-        // Duplicate keys in JSON text keep the parser's last entry; escaped keys decode normally.
         let dup: Value = serde_json::from_str(
             r#"{"role":"user","role":"assistant","content":"a","content":"b"}"#,
         )
@@ -1382,7 +1379,6 @@ mod tests {
         assert_eq!(Turn::read(0, &[esc]).unwrap().role, "user");
         assert_eq!(Turn::read(0, &[case_space]).unwrap().role, "");
 
-        // 6-key message takes the fast scan; 7-key message falls back to hashed lookups.
         for len in [6usize, 7] {
             let mut map = serde_json::Map::with_capacity(len);
             map.insert("role".to_string(), json!("user"));
