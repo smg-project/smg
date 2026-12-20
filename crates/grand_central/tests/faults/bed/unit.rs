@@ -723,7 +723,7 @@ async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
     for (at, target) in [(KillAt::AfterRenewal, 0), (KillAt::BeforeRenewal, 715)] {
         let delay = at.delay(ElectionSettings::default());
         assert_eq!(delay, ms(target));
-        for (gap, late, wait, scrape, wall_ms, signal, remaining, expected) in [
+        for (gap, late, wait, scrape, wall_us, signal, remaining, expected) in [
             (30, 0, 0, 0, 0, 0, 1_000, Ok(30)),
             (31, 0, 0, 0, 0, 0, 1_000, Err(KillSkip::ReadLate)),
             (5, 25, 0, 0, 0, 0, 1_000, Ok(30)),
@@ -733,7 +733,7 @@ async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
             (5, 0, 196, 0, 0, 0, 1_000, Err(KillSkip::Idle)),
             (5, 0, 0, 35, 0, 0, 1_000, Ok(40)),
             (5, 0, 0, 36, 0, 0, 1_000, Err(KillSkip::OverloadUnread)),
-            (5, 0, 0, 34, 2, 0, 1_000, Err(KillSkip::SampledLate)),
+            (5, 0, 0, 35, 1, 0, 1_000, Err(KillSkip::SampledLate)),
             (5, 0, 195, 35, 0, 0, 1_000, Ok(235)),
             (5, 0, 195, 36, 0, 0, 1_000, Err(KillSkip::OverloadUnread)),
             (1, 0, 0, 0, 0, 19, 1_000, Ok(1)),
@@ -758,8 +758,8 @@ async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
                 }
             };
             let wall = async {
-                if wall_ms > 0 {
-                    time::advance(ms(wall_ms)).await;
+                if wall_us > 0 {
+                    time::advance(Duration::from_micros(wall_us)).await;
                 }
                 UNIX_EPOCH
             };
@@ -777,7 +777,7 @@ async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
             assert_eq!(
                 sent,
                 expected.is_ok(),
-                "{at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}, wall_ms {wall_ms}, signal {signal}, attempt {attempt:?}"
+                "{at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}, wall_us {wall_us}, signal {signal}, attempt {attempt:?}"
             );
             match (attempt, expected) {
                 (KillAttempt::Killed((call, _, age)), Ok(want)) => {
@@ -791,12 +791,15 @@ async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
                 (KillAttempt::Skipped(why), Err(want)) => {
                     assert_eq!(
                         why, want,
-                        "{at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}, wall_ms {wall_ms}"
+                        "{at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}, wall_us {wall_us}"
                     );
                 }
                 (other, want) => panic!(
                     "expected {want:?}, got {other:?} for {at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}"
                 ),
+            }
+            if wall_us % 1_000 != 0 {
+                time::advance(Duration::from_micros(1_000 - (wall_us % 1_000))).await;
             }
         }
     }
