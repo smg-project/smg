@@ -427,19 +427,8 @@ fn the_store_statement_built_once_is_the_statement_of_every_row() {
 
 #[test]
 fn a_store_reads_the_statement_the_storage_built_once() {
-    let store = OracleStore::new(&OracleConfig {
-        wallet_path: None,
-        connect_descriptor: "tcps://127.0.0.1:1/s".to_string(),
-        external_auth: false,
-        username: "u".to_string(),
-        password: "s3cr3t".to_string(),
-        pool_min: OracleConfig::default_pool_min(),
-        pool_max: 1,
-        pool_timeout_secs: OracleConfig::default_pool_timeout_secs(),
-        op_timeout_secs: 1,
-        schema: None,
-    })
-    .expect("a store is made without a contact");
+    let store = OracleStore::new(&oracle_config_with_schema(None))
+        .expect("a store is made without a contact");
     let before = merge_texts_built();
     let storage = OracleResponseStorage::new(store);
     let first = storage.store_statement();
@@ -527,7 +516,10 @@ fn oracle_store_rejects_case_colliding_extra_columns() {
             "unexpected error for {table}: {err}"
         );
     }
+}
 
+#[test]
+fn oracle_store_reports_schema_errors_with_names_as_written() {
     let mut invalid_table = SchemaConfig::default();
     invalid_table.conversations.table = "bad;table".to_string();
     let err = OracleStore::new(&oracle_config_with_schema(Some(invalid_table)))
