@@ -671,9 +671,8 @@ impl http_body::Body for RecvBody {
 pub(crate) mod testing {
     use std::net::{Ipv4Addr, SocketAddr};
 
-    /// Holds both ends of a connection to the port, where nothing listens, so the host answers the
-    /// connect with a reset; a made-up scheme such as `invalid://endpoint` is dialled as HTTP/2
-    /// instead.
+    /// Holds both ends of a connection to the port, where nothing listens: the host answers a
+    /// connect with a reset. A made-up scheme (`invalid://endpoint`) is dialled as HTTP/2 instead.
     pub(crate) struct RefusedEndpoint {
         _connection: (std::net::TcpStream, std::net::TcpStream),
         pub(crate) url: String,

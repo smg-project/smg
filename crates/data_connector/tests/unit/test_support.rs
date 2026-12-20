@@ -103,9 +103,8 @@ pub(crate) async fn a_conversation_of(
     (conversation_id, ids)
 }
 
-/// Refuses connections at once and keeps its port taken: it holds both ends of a connection to the
-/// port, and nothing listens there. A dropped listener would free the port for another test's
-/// stub to answer.
+/// Refuses connections and keeps its port taken: it holds both ends of a connection to it, and
+/// nothing listens there. A dropped listener would free the port for another test's stub.
 #[must_use = "the address is refused only while this value lives"]
 pub(crate) struct RefusedAddress {
     _connection: (TcpStream, TcpStream),

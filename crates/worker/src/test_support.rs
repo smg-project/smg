@@ -107,9 +107,8 @@ pub fn worker_with_model_aliases(
     )
 }
 
-/// Refuses connections at once and keeps its port taken: it holds both ends of a connection to the
-/// port, and nothing listens there. Keep it in a named binding; a `_` pattern or temporary drops
-/// it and frees the port.
+/// Refuses connections and keeps its port taken: it holds both ends of a connection to it, and
+/// nothing listens there. Keep it in a named binding: a `_` pattern or a temporary frees the port.
 #[must_use = "the address is refused only while this value lives"]
 pub struct RefusedAddress {
     _connection: (std::net::TcpStream, std::net::TcpStream),

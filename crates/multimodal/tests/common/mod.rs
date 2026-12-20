@@ -42,9 +42,8 @@ pub fn read_head(stream: &mut TcpStream) {
     }
 }
 
-/// Refuses connections at once and keeps its port taken: it holds both ends of a connection to the
-/// port, and nothing listens there. A dropped listener frees its port for another test's
-/// stub. Keep it in a named binding.
+/// Refuses connections and keeps its port taken: it holds both ends of a connection to it, and
+/// nothing listens there. Keep it in a named binding.
 #[must_use = "the address is refused only while this value lives"]
 pub struct RefusedAddress {
     _connection: (TcpStream, TcpStream),
