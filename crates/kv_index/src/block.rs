@@ -1,5 +1,5 @@
 //! The engine publishes a block's token IDs and its own [`SequenceHash`]. The router chains
-//! [`ContentHash`] values into prefix hashes with [`chain_prefix_hash`] (`XXH3(prev || current)`).
+//! [`ContentHash`] values into prefix hashes with [`chain_prefix_hash`].
 
 use std::fmt;
 
@@ -132,6 +132,9 @@ fn hash_on_stack<const N: usize>(token_ids: &[u32], seed: u64) -> u64 {
     xxh3_64_with_seed(&bytes[..len], seed)
 }
 
+/// The prefix hash of a block: `XXH3(prev || current)` over the two hashes' little-endian bytes,
+/// seeded with [`XXH3_SEED`].
+///
 /// To match the index, publishers must use the first content hash unchanged and chain from
 /// position 1. Chaining from zero instead silently loses all prefix matches.
 /// ```

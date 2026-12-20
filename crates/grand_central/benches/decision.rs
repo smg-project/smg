@@ -36,7 +36,7 @@ fn view_build(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/view_build");
     for &n in &SIZES {
         let fleet = fleet(n);
-        // Page boundaries affect timing. Start both gate buffers on a page boundary.
+        // Page boundaries affect timing, so both sides of the gate time a page-aligned buffer.
         let mut out = page_start_buffer(n);
         group.throughput(Throughput::Elements(n as u64));
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {

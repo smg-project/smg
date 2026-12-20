@@ -275,7 +275,8 @@ thread_local! {
     static TOLD_BY: RefCell<Vec<Option<DecisionSlot>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Records deciders in notification order. `told_by` drains them independently of `told_sides`.
+/// Logs, in notification order, each notification's sides and report for `told_sides` and, in
+/// a log drained on its own, its decider for `told_by`.
 fn heard(_: &MemoryStore, _: &StoreSnapshot, found: &Sides, said: Said, by: Option<DecisionSlot>) {
     TOLD.with(|told| told.borrow_mut().push((*found, said)));
     TOLD_BY.with(|told| told.borrow_mut().push(by));

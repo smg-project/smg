@@ -244,7 +244,7 @@ fn a_members_entry_is_two_words() {
     assert_eq!(size_of::<Row>(), 16);
 }
 
-/// Count files passing the sweep's read-only first check. Without intervening changes, the
+/// Count files the sweep's read-only first check says yes to. Without intervening changes, the
 /// next pass at `now` sees the same answers. This cannot count turns taken after a yes.
 fn asked(store: &MemoryStore, now: Instant) -> usize {
     let files = 0..store.files.len();
@@ -440,7 +440,7 @@ fn a_deciders_read_of_the_term_takes_the_turn_of_its_own_file_alone() {
 /// A stall longer than this can hide a missing wait or an early read of the decider's mark.
 const WATCHED: Duration = Duration::from_millis(50);
 
-/// The sweep must recheck the decider's mark after taking the turn, even if the first read passed.
+/// The sweep must recheck the decider's mark under the turn, even after the first read said yes.
 #[test]
 fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
     let store = Arc::new(MemoryStore::new());

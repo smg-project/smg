@@ -1,5 +1,7 @@
-//! When bindings match request facts, single placement checks whether the selected profile
-//! reads holders before lookup. That profile also governs overlap reports for host-filled columns.
+//! When a binding matches by a request fact, the lookup's own entry names holders only where
+//! the request's profile reads them. Single placement makes the same check before the lookup
+//! (`place/tests/request_match.rs`). That profile also governs overlap reports for host-filled
+//! columns.
 
 use super::*;
 
