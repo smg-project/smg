@@ -112,9 +112,9 @@ pub(crate) async fn a_conversation_of(
 /// A loopback address that refuses every connection at once, as an
 /// unreachable peer's port does, for as long as this value lives (the shape
 /// of the gRPC client's `channel::testing::RefusedEndpoint`): it holds both
-/// ends of a connection to the port, and nothing listens there. No bind to
-/// port 0 draws the port meanwhile. Keep the value in a named binding: a `_`
-/// pattern or a temporary drops it.
+/// ends of a connection dialed from the port, where nothing has ever
+/// listened. No bind to port 0 draws the port meanwhile. Keep the value in a
+/// named binding: a `_` pattern or a temporary drops it.
 #[must_use = "the address is refused only while this value lives"]
 pub(crate) struct RefusedAddress {
     _connection: (TcpStream, TcpStream),
@@ -126,9 +126,10 @@ impl RefusedAddress {
     pub(crate) fn reserve() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let addr = listener.local_addr().expect("the bound address");
-        let dialed = TcpStream::connect(addr).expect("the listener answers");
+        let listening = listener.local_addr().expect("the bound address");
+        let dialed = TcpStream::connect(listening).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
+        let addr = dialed.local_addr().expect("the dialing end's address");
         Self {
             _connection: (dialed, accepted),
             addr,

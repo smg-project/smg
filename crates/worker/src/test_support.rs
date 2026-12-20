@@ -20,6 +20,7 @@
 use std::{
     any::Any,
     collections::HashMap,
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -159,11 +160,14 @@ impl RefusedAddress {
         reason = "a test fixture: a loopback connection the system cannot give is a test failure"
     )]
     pub fn reserve() -> Self {
+        // The accepted end holds the port: it keeps the `SO_REUSEADDR` std sets on a Unix
+        // listener, and Linux binds `listen`'s socket beside it only then.
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
         let addr = listener.local_addr().expect("the bound address");
         let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
+        close_listener(listener);
         Self {
             _connection: (dialed, accepted),
             addr,
@@ -171,7 +175,8 @@ impl RefusedAddress {
     }
 
     /// Listen on the address, as a dead worker's port does when the worker
-    /// comes up. The address refuses again once the listener is gone.
+    /// comes up. The address refuses again once the listener is gone. One
+    /// listener at a time: the one before must be dropped first.
     #[expect(
         clippy::expect_used,
         reason = "a test fixture: a held port that takes no listener is a test failure"
@@ -183,7 +188,7 @@ impl RefusedAddress {
             .expect("a socket that binds beside the held connection");
         socket
             .bind(self.addr)
-            .expect("the held port takes a listener");
+            .expect("the held port takes one listener at a time");
         socket.listen(1024).expect("the listener listens")
     }
 
@@ -201,6 +206,28 @@ impl RefusedAddress {
     pub fn http_url(&self) -> String {
         format!("http://{}", self.addr)
     }
+}
+
+/// Close `listener` and return once its port refuses a dial. A child process
+/// started while it was open holds a copy from its fork to its exec, and the
+/// copy answers.
+#[expect(
+    clippy::expect_used,
+    reason = "a test fixture: a port a copy keeps answering is a test failure"
+)]
+fn close_listener(listener: std::net::TcpListener) {
+    let addr = listener.local_addr().expect("the listener's address");
+    drop(listener);
+    let error = (0..10_000)
+        .find_map(|_| match std::net::TcpStream::connect(addr) {
+            Ok(_) => {
+                std::thread::sleep(Duration::from_millis(1));
+                None
+            }
+            Err(error) => Some(error),
+        })
+        .expect("the copy closes within ten seconds");
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
 }
 
 /// A removed worker nothing holds any more: a dead witness for the series
@@ -264,7 +291,7 @@ mod tests {
 
     use tokio::net::TcpSocket;
 
-    use super::RefusedAddress;
+    use super::{close_listener, RefusedAddress};
 
     /// Refused at once, and no bind without `SO_REUSEADDR` takes the port.
     #[tokio::test]
@@ -310,6 +337,29 @@ mod tests {
             .await
             .expect_err("nothing listens there");
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+        // A listener that answered no dial leaves nothing behind it: only the value holds the port.
+        drop(refused.listen());
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(addr)
+            .expect_err("the port is held");
+        assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
+    }
+
+    /// A copy of a closed listener, as a child process holds until its exec, is waited out.
+    #[test]
+    fn closing_a_listener_waits_out_a_copy_of_it() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
+        let addr = listener.local_addr().expect("the listener's address");
+        let copy = listener.try_clone().expect("a copy of the listener");
+        let child = std::thread::spawn(move || copy.accept().map(drop));
+        close_listener(listener);
+        let error = std::net::TcpStream::connect(addr).expect_err("nothing listens there");
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+        child
+            .join()
+            .expect("the copy's thread")
+            .expect("the copy answers one dial and closes");
     }
 
     #[test]

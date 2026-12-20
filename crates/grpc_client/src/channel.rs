@@ -767,12 +767,12 @@ pub(crate) mod testing {
     use std::net::{Ipv4Addr, SocketAddr};
 
     /// A loopback endpoint whose dial is refused at once on any host while
-    /// this value lives: it holds both ends of a connection to the port, and
-    /// nothing listens there. No bind to port 0 draws the port meanwhile. No
-    /// name is resolved and nothing leaves the host. (A made-up scheme such as
-    /// `invalid://endpoint` is no such endpoint: it is dialled as plain HTTP/2
-    /// at port 80 of the host `endpoint`, and the connect succeeds wherever
-    /// that name resolves to a listener.)
+    /// this value lives: it holds both ends of a connection dialed from the
+    /// port, where nothing has ever listened. No bind to port 0 draws it
+    /// meanwhile. No name is resolved and nothing leaves the host. (A made-up
+    /// scheme such as `invalid://endpoint` is no such endpoint: it is dialled
+    /// as plain HTTP/2 at port 80 of the host `endpoint`, and the connect
+    /// succeeds wherever that name resolves to a listener.)
     pub(crate) struct RefusedEndpoint {
         _connection: (std::net::TcpStream, std::net::TcpStream),
         pub(crate) url: String,
@@ -781,9 +781,10 @@ pub(crate) mod testing {
     pub(crate) fn refused_endpoint() -> RefusedEndpoint {
         let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("a loopback port of the system's choice");
-        let addr = listener.local_addr().expect("the bound address");
-        let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
+        let listening = listener.local_addr().expect("the bound address");
+        let dialed = std::net::TcpStream::connect(listening).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
+        let addr = dialed.local_addr().expect("the dialing end's address");
         RefusedEndpoint {
             _connection: (dialed, accepted),
             url: format!("grpc://{addr}"),
