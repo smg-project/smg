@@ -27,10 +27,13 @@ struct ShardEntry {
 
 pub(crate) struct RateLimitEngine {
     entries: Arc<DashMap<String, ShardEntry>>,
+    /// Writers hold the write lock from the clock tick until the op is logged, and across every
+    /// `entries` change, so a relay bump never publishes a version above an op not yet logged.
     log: OpLogKeeper,
     clock: Arc<LamportClock>,
     replica_id: ReplicaId,
     generation: AtomicU64,
+    gc_wire_floor: AtomicU64,
 }
 
 impl RateLimitEngine {
@@ -41,6 +44,7 @@ impl RateLimitEngine {
             clock,
             replica_id,
             generation: AtomicU64::new(0),
+            gc_wire_floor: AtomicU64::new(0),
         }
     }
 
@@ -299,14 +303,21 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             .collect();
 
         // Advance only the wire op version when a lower-version remote op changes the canonical
-        // shard or tombstone state so relays forward past peer watermarks without altering
-        // logical point or tombstone timestamps.
+        // shard or tombstone state (or recreates a key below the post-GC wire floor) so relays
+        // forward past peer watermarks without altering logical point or tombstone timestamps.
+        let gc_floor = self.gc_wire_floor.load(Ordering::Acquire);
         self.log.merge_batch_locked(&mut log, &ops, |key_ops| {
             let key = key_ops.first()?.key();
             let (after_state, mut wire_version) = ratelimit::compact_state(key_ops.iter())?;
-            if let Some((before_state, before_ver)) = prior.get(key) {
-                if after_state != *before_state && wire_version <= *before_ver {
-                    let timestamp = self.clock.update(before_ver.timestamp);
+            if touched.contains(key) {
+                let bump_above = match prior.get(key) {
+                    Some((before_state, before_ver)) => (after_state != *before_state
+                        && wire_version <= *before_ver)
+                        .then_some(before_ver.timestamp),
+                    None => (wire_version.timestamp < gc_floor).then(|| gc_floor.saturating_sub(1)),
+                };
+                if let Some(floor_ts) = bump_above {
+                    let timestamp = self.clock.update(floor_ts);
                     wire_version = RateLimitVersion::new(timestamp, self.replica_id);
                 }
             }
@@ -379,11 +390,23 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             }
         }
         if !purged.is_empty() {
+            let mut next_floor = 0u64;
+            for tombstone in purged.values() {
+                next_floor = next_floor.max(tombstone.timestamp.saturating_add(1));
+            }
             self.log.retain_locked(&mut log, |op| {
-                purged
+                let keep = purged
                     .get(op.key())
-                    .is_none_or(|tombstone| ratelimit::op_exceeds_tombstone(op, *tombstone))
+                    .is_none_or(|tombstone| ratelimit::op_exceeds_tombstone(op, *tombstone));
+                if !keep {
+                    next_floor = next_floor.max(op.timestamp().saturating_add(1));
+                }
+                keep
             });
+            self.gc_wire_floor.fetch_max(next_floor, Ordering::AcqRel);
+            if next_floor > 0 {
+                self.clock.update(next_floor.saturating_sub(1));
+            }
         }
         removed
     }

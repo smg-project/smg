@@ -8,6 +8,7 @@ mod replica;
 mod watermark;
 
 pub use crdt::CrdtOrMap;
+pub(crate) use epoch_max_wins::relayed_tombstone_remove;
 pub use epoch_max_wins::{decode, encode, EpochCount, EPOCH_MAX_WINS_ENCODED_LEN};
 pub use merge_strategy::MergeStrategy;
 pub use operation::{CrdtChange, Operation, OperationLog};

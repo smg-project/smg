@@ -1,5 +1,5 @@
 use crate::{
-    crdt_kv::{CrdtWatermark, Operation, ReplicaId},
+    crdt_kv::{relayed_tombstone_remove, CrdtWatermark, Operation, ReplicaId},
     kv::MeshKV,
     service::gossip::{
         stream_message::Payload as StreamPayload, CrdtAck, CrdtBatch, CrdtKeyVersion, CrdtOp,
@@ -55,8 +55,9 @@ pub fn build_crdt_batches(ops: &[Operation], max_bytes: usize) -> Vec<CrdtBatch>
     let mut current: Vec<CrdtOp> = Vec::new();
     let mut current_bytes = 0usize;
     for op in ops {
+        let companion = relayed_tombstone_remove(op).map(|remove| op_to_proto(&remove));
         let proto = op_to_proto(op);
-        let size = estimated_op_size(&proto);
+        let size = estimated_op_size(&proto) + companion.as_ref().map_or(0, estimated_op_size);
         if !current.is_empty() && current_bytes + size > max_bytes {
             out.push(CrdtBatch {
                 ops: std::mem::take(&mut current),
@@ -64,6 +65,9 @@ pub fn build_crdt_batches(ops: &[Operation], max_bytes: usize) -> Vec<CrdtBatch>
             current_bytes = 0;
         }
         current_bytes += size;
+        if let Some(remove) = companion {
+            current.push(remove);
+        }
         current.push(proto);
     }
     if !current.is_empty() {

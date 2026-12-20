@@ -88,6 +88,31 @@ fn decode_raw_epoch_count(bytes: &[u8]) -> Option<EpochCount> {
 /// `live_points` length prefix.
 const MAX_SHARD_BYTES: u64 = 64 * 1024;
 
+/// Fixed prefix for relayed tombstone markers; its first 8 bytes exceed `MAX_SHARD_BYTES` as a
+/// bincode `Vec` length so pre-upgrade peers ignore the marker while applying its paired `Remove`.
+const TOMBSTONE_MARKER_MAGIC: [u8; 16] = *b"\xffSMG_EMW_TOMB_V1";
+const TOMBSTONE_MARKER_LEN: usize = 16 + 8 + 16;
+
+fn encode_tombstone_marker(version: RateLimitVersion) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(TOMBSTONE_MARKER_LEN);
+    buf.extend_from_slice(&TOMBSTONE_MARKER_MAGIC);
+    buf.extend_from_slice(&version.timestamp.to_be_bytes());
+    buf.extend_from_slice(&version.replica_id.to_bytes());
+    buf
+}
+
+fn decode_tombstone_marker(bytes: &[u8]) -> Option<RateLimitVersion> {
+    if bytes.len() != TOMBSTONE_MARKER_LEN || !bytes.starts_with(&TOMBSTONE_MARKER_MAGIC) {
+        return None;
+    }
+    let timestamp = u64::from_be_bytes(bytes[16..24].try_into().ok()?);
+    let replica_bytes: [u8; 16] = bytes[24..40].try_into().ok()?;
+    Some(RateLimitVersion::new(
+        timestamp,
+        ReplicaId::from_bytes(replica_bytes),
+    ))
+}
+
 fn encode_shard(shard: &RateLimitShard) -> Option<Vec<u8>> {
     bincode::serialize(shard).ok()
 }
@@ -100,7 +125,7 @@ fn decode_shard(bytes: &[u8]) -> Option<RateLimitShard> {
         .with_limit(MAX_SHARD_BYTES)
         .deserialize(bytes)
         .ok()?;
-    (!shard.live_points.is_empty() || shard.tombstone_version.is_some()).then_some(shard)
+    (!shard.live_points.is_empty()).then_some(shard)
 }
 
 fn compare_epoch_count(local: EpochCount, remote: EpochCount) -> ValueWinner {
@@ -249,13 +274,9 @@ impl RateLimitState {
             }
             Self::Tombstone(version) => {
                 if let Some(wire_version) = relay_version.filter(|relay| *relay > version) {
-                    let shard = RateLimitShard {
-                        live_points: Vec::new(),
-                        tombstone_version: Some(version),
-                    };
                     return Some(Operation::insert(
                         key,
-                        encode_shard(&shard)?,
+                        encode_tombstone_marker(version),
                         wire_version.timestamp,
                         wire_version.replica_id,
                     ));
@@ -274,12 +295,11 @@ pub(super) fn state_from_insert_value(
     value: &[u8],
     version: RateLimitVersion,
 ) -> Option<RateLimitState> {
+    if let Some(tombstone) = decode_tombstone_marker(value) {
+        return (tombstone < version).then_some(RateLimitState::Tombstone(tombstone));
+    }
     if let Some(shard) = decode_shard(value) {
-        let tombstone_version = shard.tombstone_version;
-        return match RateLimitShard::merged(shard.live_points, tombstone_version) {
-            Some(shard) => Some(RateLimitState::Live(shard)),
-            None => tombstone_version.map(RateLimitState::Tombstone),
-        };
+        return Some(RateLimitState::Live(shard));
     }
     decode_raw_epoch_count(value).map(|value| {
         RateLimitState::Live(RateLimitShard::from_live_point(LivePoint {
@@ -287,6 +307,21 @@ pub(super) fn state_from_insert_value(
             version,
         }))
     })
+}
+
+pub(crate) fn relayed_tombstone_remove(op: &Operation) -> Option<Operation> {
+    let Operation::Insert {
+        key,
+        value,
+        timestamp,
+        replica_id,
+    } = op
+    else {
+        return None;
+    };
+    let logical = decode_tombstone_marker(value)?;
+    let wire = RateLimitVersion::new(*timestamp, *replica_id);
+    (logical < wire).then(|| Operation::remove(key.clone(), logical.timestamp, logical.replica_id))
 }
 
 pub(super) fn op_exceeds_tombstone(op: &Operation, tombstone: RateLimitVersion) -> bool {

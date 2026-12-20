@@ -242,22 +242,33 @@ fn compact_operations_preserves_wire_version_above_logical_tombstone() {
     let tomb_replica = ReplicaId::new();
     let remove = Operation::remove(key.clone(), 101, tomb_replica);
 
-    let compacted =
-        compact_operations([relayed_live, remove].iter()).expect("tombstone compacts with bump");
+    let compacted = compact_operations([relayed_live, remove.clone()].iter())
+        .expect("tombstone compacts with bump");
     let Operation::Insert {
         ref value,
         timestamp,
         ..
     } = compacted
     else {
-        panic!("tombstone under higher wire version must encode as shard insert");
+        panic!("tombstone under higher wire version must encode as delivery marker insert");
     };
     assert_eq!(timestamp, 103);
     assert_eq!(decode(value), None);
+    assert_eq!(decode_shard(value), None);
+    assert_eq!(relayed_tombstone_remove(&compacted), Some(remove));
     let logical = RateLimitVersion::new(101, tomb_replica);
     assert_eq!(
         state_from_insert_value(value, RateLimitVersion::new(timestamp, ReplicaId::new())),
         Some(RateLimitState::Tombstone(logical))
+    );
+    assert_eq!(
+        state_from_insert_value(value, logical),
+        None,
+        "marker whose logical boundary is not below wire version must be rejected"
+    );
+    assert_eq!(
+        relayed_tombstone_remove(&Operation::insert(key, value.clone(), 101, tomb_replica)),
+        None
     );
     assert!(!op_exceeds_tombstone(&compacted, logical));
     assert!(op_exceeds_tombstone(

@@ -9,6 +9,7 @@ use crate::{
         Operation,
     },
     kv::MeshKV,
+    service::gossip::CrdtBatch,
     transport::{
         crdt_batch::{build_crdt_batches, dispatch_crdt_batch},
         limits::MAX_STREAM_CHUNK_BYTES,
@@ -873,8 +874,20 @@ fn epoch_max_wins_concurrent_merges_never_hide_winner_behind_acked_version() {
                     dispatch_crdt_batch(&relay, batch);
                 }
             });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while r_ns.get(&key).is_none() {
+                if a_handle.is_finished() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "round {round}: timed out waiting for thread A to insert {key}"
+                );
                 std::hint::spin_loop();
+            }
+            if r_ns.get(&key).is_none() {
+                a_handle.join().expect("thread A must not panic");
+                panic!("round {round}: thread A finished without inserting {key}");
             }
             for batch in batches_b {
                 dispatch_crdt_batch(&relay, batch);
@@ -890,4 +903,129 @@ fn epoch_max_wins_concurrent_merges_never_hide_winner_behind_acked_version() {
             "round {round}: concurrent merge must not hide epoch 7 behind acked version 20"
         );
     }
+}
+
+#[test]
+fn epoch_max_wins_relayed_tombstone_batch_pairs_logical_remove_for_older_peers() {
+    let key = "rl:global:mixed-upgrade-delete";
+    let relay = MeshKV::new("node-relay".to_string());
+    let old_peer = MeshKV::new("node-old".to_string());
+    let _r_ns = relay.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+    let old_ns = old_peer.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+
+    let push_op = |target: &MeshKV, op: Operation| {
+        for batch in build_crdt_batches(&[op], MAX_STREAM_CHUNK_BYTES) {
+            dispatch_crdt_batch(target, batch);
+        }
+    };
+
+    push_op(
+        &relay,
+        Operation::insert(
+            "rl:global:clock".to_string(),
+            encode_epoch_count(1, 0).to_vec(),
+            1000,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(100, 0).to_vec(),
+            20,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    let mut acked = CrdtWatermark::new();
+    deliver_crdt_watermarked(&relay, &old_peer, &mut acked);
+
+    push_op(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode_epoch_count(200, 0).to_vec(),
+            1,
+            crate::crdt_kv::ReplicaId::new(),
+        ),
+    );
+    deliver_crdt_watermarked(&relay, &old_peer, &mut acked);
+    assert_eq!(
+        decode_epoch_count(&old_ns.get(key).expect("old peer holds epoch 200")),
+        Some(EpochCount {
+            epoch: 200,
+            count: 0,
+        })
+    );
+
+    let tomb_replica = crate::crdt_kv::ReplicaId::new();
+    push_op(
+        &relay,
+        Operation::remove(key.to_string(), 500, tomb_replica),
+    );
+
+    let pending = pending_ops(&relay, &acked);
+    // Include a preceding op and pick a tight byte budget so the pair sits across a split boundary.
+    let mut with_prefix = vec![Operation::insert(
+        "rl:global:pad".to_string(),
+        vec![0u8; 160],
+        10,
+        crate::crdt_kv::ReplicaId::new(),
+    )];
+    with_prefix.extend(pending.iter().cloned());
+    let batches = build_crdt_batches(&with_prefix, 240);
+    let key_batches: Vec<_> = batches
+        .iter()
+        .filter(|b| b.ops.iter().any(|op| op.key == key))
+        .collect();
+    assert_eq!(
+        key_batches.len(),
+        1,
+        "companion logical Remove and bumped delivery marker must stay in one CrdtBatch"
+    );
+    let tomb_batch = key_batches[0];
+    assert!(
+        tomb_batch.ops.iter().any(|op| {
+            op.key == key
+                && op.tombstone
+                && op.timestamp == 500
+                && op.replica_id == tomb_replica.to_string()
+        }),
+        "relayed tombstone batch must include logical Remove@500 alongside bumped marker"
+    );
+
+    // Simulate a pre-upgrade peer whose EpochMaxWins decoder drops tombstone-only inserts
+    // (`decode_epoch_count(&op.value).is_none()`), while still acking the whole batch first.
+    let wire_batches = build_crdt_batches(&pending, MAX_STREAM_CHUNK_BYTES);
+    for batch in wire_batches {
+        let legacy_ops = batch
+            .ops
+            .iter()
+            .filter(|op| op.tombstone || decode_epoch_count(&op.value).is_some())
+            .cloned()
+            .collect();
+        let ack_ops: Vec<Operation> = batch
+            .ops
+            .iter()
+            .filter_map(|op| {
+                let replica = crate::crdt_kv::ReplicaId::from_string(&op.replica_id).ok()?;
+                Some(if op.tombstone {
+                    Operation::remove(op.key.clone(), op.timestamp, replica)
+                } else {
+                    Operation::insert(op.key.clone(), op.value.clone(), op.timestamp, replica)
+                })
+            })
+            .collect();
+        acked.merge_max(&CrdtWatermark::from_ops(&ack_ops));
+        dispatch_crdt_batch(&old_peer, CrdtBatch { ops: legacy_ops });
+    }
+    assert_eq!(
+        old_ns.get(key),
+        None,
+        "pre-upgrade peer must delete key when relayed tombstone batch carries logical Remove"
+    );
+    assert!(
+        pending_ops(&relay, &acked).is_empty(),
+        "relay watermark must settle after pre-upgrade peer acks batch"
+    );
 }

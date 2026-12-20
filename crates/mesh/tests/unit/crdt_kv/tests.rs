@@ -19,6 +19,7 @@ use super::{
     merge_strategy::MergeStrategy,
     operation::{Operation, OperationLog},
     replica::ReplicaId,
+    watermark::CrdtWatermark,
 };
 static INIT: Once = Once::new();
 
@@ -1321,6 +1322,128 @@ fn test_epoch_max_wins_gc_purges_relayed_tombstone_op_from_log() {
     assert!(
         post_gc.operations().iter().all(|op| op.key() != key),
         "GC must purge relayed tombstone op from log even when wire version > tombstone version"
+    );
+}
+
+#[test]
+fn test_epoch_max_wins_gc_preserves_wire_floor_for_reinsert() {
+    init_test_logging();
+    let relay = CrdtOrMap::new();
+    let peer_c = CrdtOrMap::new();
+    relay.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
+    peer_c.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
+
+    let key = "rl:global:post-gc-reinsert";
+    let untouched = "rl:global:live-untouched";
+    let push = |target: &CrdtOrMap, op: Operation| {
+        let mut log = OperationLog::new();
+        log.append(op);
+        target.merge(&log);
+    };
+    let deliver = |src: &CrdtOrMap, dst: &CrdtOrMap, acked: &mut CrdtWatermark| {
+        let pending: Vec<Operation> = src
+            .get_operation_log()
+            .operations()
+            .iter()
+            .filter(|op| acked.allows(op))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        acked.merge_max(&CrdtWatermark::from_ops(&pending));
+        let mut batch = OperationLog::new();
+        for op in pending {
+            batch.append(op);
+        }
+        dst.merge(&batch);
+    };
+
+    push(
+        &relay,
+        Operation::insert(
+            "rl:global:clock".to_string(),
+            encode(1, 0).to_vec(),
+            1000,
+            ReplicaId::new(),
+        ),
+    );
+    push(
+        &relay,
+        Operation::insert(
+            untouched.to_string(),
+            encode(10, 0).to_vec(),
+            10,
+            ReplicaId::new(),
+        ),
+    );
+    push(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode(100, 0).to_vec(),
+            20,
+            ReplicaId::new(),
+        ),
+    );
+    let mut acked = CrdtWatermark::new();
+    deliver(&relay, &peer_c, &mut acked);
+
+    push(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode(200, 0).to_vec(),
+            1,
+            ReplicaId::new(),
+        ),
+    );
+    deliver(&relay, &peer_c, &mut acked);
+
+    push(
+        &relay,
+        Operation::remove(key.to_string(), 500, ReplicaId::new()),
+    );
+    deliver(&relay, &peer_c, &mut acked);
+    assert_eq!(peer_c.get(key), None);
+    assert!(
+        acked.get(key).is_some_and(|(ts, _)| ts > 1000),
+        "peer C must have acked the bumped tombstone wire version"
+    );
+
+    assert_eq!(relay.gc_tombstones_with_grace(Duration::ZERO), 1);
+    assert!(relay
+        .get_operation_log()
+        .operations()
+        .iter()
+        .all(|op| op.key() != key));
+
+    push(
+        &relay,
+        Operation::insert(
+            key.to_string(),
+            encode(300, 0).to_vec(),
+            600,
+            ReplicaId::new(),
+        ),
+    );
+    assert!(
+        relay
+            .get_operation_log()
+            .operations()
+            .iter()
+            .filter(|op| op.key() == untouched)
+            .all(|op| !acked.allows(op)),
+        "untouched live keys must not be bumped by the post-GC wire floor"
+    );
+    deliver(&relay, &peer_c, &mut acked);
+    assert_eq!(
+        peer_c.get(key).and_then(|v| decode(&v)),
+        Some(EpochCount {
+            epoch: 300,
+            count: 0,
+        }),
+        "post-GC reinsert above logical tombstone 500 must bump past peer C's acked wire version"
     );
 }
 
