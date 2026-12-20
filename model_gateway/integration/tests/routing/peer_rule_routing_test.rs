@@ -1,20 +1,6 @@
-//! Routing under the rules of `grpcs://` workers. A worker whose
-//! certificate the gateway comes to refuse is never chosen, not by a policy
-//! and not by the fallback for a pool whose every worker is vetoed; it is
-//! chosen again once a health probe's handshake passes; an engine whose
-//! certificate names another model never serves; and a model left with no
-//! worker for this reason answers 503 `no_trusted_workers`.
-//!
-//! The dial of `grpcs://` workers is the process's, set once: every case
-//! here shares one set of rules (one authority, the gateway's files), and
-//! each has engines of its own under it, with serial numbers of their own.
-//! A change of the lists is written and read under one lock, so two cases
-//! never write the files across each other, and the read is the case's own
-//! call: no case waits for a file watch.
-//!
-//! Each engine is the mock engine on a loopback port, behind a listener
-//! that takes the gateway's connections by the peer rules and relays their
-//! bytes: HTTP/2 reads the same under TLS and without it.
+//! The dial of `grpcs://` workers is the process's, set once: every case here shares one set of
+//! rules, with engines and serial numbers of its own. A change of the lists is written and read
+//! under one lock, and the read is the case's own call.
 
 use std::{
     collections::BTreeSet,
@@ -64,25 +50,18 @@ use crate::common::{
 
 const MODEL: &str = "peer-rule-model";
 
-/// The names the gateway takes of its workers: an engine, and the model it
-/// is an engine of.
 const ENGINE_NAMES: &str = "spiffe://example/engine/{model}";
 
-/// A probe's cadence and bound: a promotion is one passing probe away.
 const PROBE: Duration = Duration::from_secs(1);
-/// How long a promotion may take: a few probes, on a loaded machine.
 const PROMOTION_BOUND: Duration = Duration::from_secs(20);
-/// How long a worker that must stay out is watched: three probes.
 const WATCHED: Duration = Duration::from_secs(3);
 
-/// The serial numbers the gateway's two lists hold.
 #[derive(Default)]
 struct Lists {
     allowed: BTreeSet<String>,
     denied: BTreeSet<String>,
 }
 
-/// The rules of `grpcs://` workers this process dials by.
 struct Rules {
     authority: Authority,
     gateway: Issued,
@@ -120,9 +99,6 @@ fn rules() -> &'static Rules {
 }
 
 impl Rules {
-    /// Changes the lists, writes both files and reads them: the change is
-    /// in force, and every worker it refuses is out of service, when this
-    /// returns.
     fn change(&self, change: impl FnOnce(&mut Lists)) {
         let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
         change(&mut lists);
@@ -147,28 +123,19 @@ impl Rules {
     }
 }
 
-/// A mock engine of [`MODEL`] behind a TLS listener of its own.
 struct Engine {
     port: u16,
     issued: Issued,
-    /// How long the engine waits before it takes a connection's handshake,
-    /// in milliseconds ([`Self::take_handshakes_after`]).
     handshake_wait: Arc<AtomicU64>,
-    /// The engine's own rules, and the files they are read from, for as
-    /// long as it serves.
     trust: PeerTrust,
     files: PlainFiles,
 }
 
 impl Engine {
-    /// An engine whose certificate names the model `named_for`, on the
-    /// gateway's allow list.
     async fn start(named_for: &str) -> Self {
         Self::start_answering(named_for, 3).await
     }
 
-    /// [`Self::start`] for an engine that answers every request with
-    /// `output_tokens` tokens: the answer's usage says which engine served.
     #[expect(
         clippy::expect_used,
         clippy::disallowed_methods,
@@ -217,11 +184,6 @@ impl Engine {
         }
     }
 
-    /// From here on the engine's own rules refuse the gateway's
-    /// certificate, or admit it again. The gateway's handshake passes all
-    /// the same: in TLS 1.3 it is over before the engine has read the
-    /// gateway's certificate. An engine that refuses the gateway ends the
-    /// connection there, and serves it no call.
     fn refuse_the_gateway(&self, refuses: bool) {
         let denied: &[&str] = if refuses {
             &[&rules().gateway.serial]
@@ -232,27 +194,19 @@ impl Engine {
         self.trust.reload();
     }
 
-    /// From here on the engine takes each connection's handshake `wait`
-    /// after the connection: a dial of it lasts that long at least.
     fn take_handshakes_after(&self, wait: Duration) {
         let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         self.handshake_wait.store(wait, Ordering::Release);
     }
 
-    /// The gateway's record of the engine as a worker of [`MODEL`]: one
-    /// probe that passes promotes it, one that fails demotes it.
     fn worker(&self) -> Arc<dyn Worker> {
         self.worker_with_health_checks(true)
     }
 
-    /// [`Self::worker`], with its health checks on or off. A worker with
-    /// them off is ready from the start and is never probed.
     fn worker_with_health_checks(&self, checked: bool) -> Arc<dyn Worker> {
         Arc::new(self.builder(checked).build())
     }
 
-    /// [`Self::worker_with_health_checks`] for a worker whose connection an
-    /// embedding host makes ([`Hosts`]).
     fn hosted_worker(&self, checked: bool) -> Arc<dyn Worker> {
         Arc::new(
             self.builder(checked)
@@ -261,10 +215,6 @@ impl Engine {
         )
     }
 
-    /// [`Self::hosted_worker`] for a host that hands over its own
-    /// connection alone ([`HostsFront`]), under the gateway's wrap of a
-    /// host's connector: the gateway makes the client the requests go
-    /// through, under the first of them.
     fn fronted_worker(&self, checked: bool) -> Arc<dyn Worker> {
         Arc::new(
             self.builder(checked)
@@ -290,10 +240,6 @@ impl Engine {
     }
 }
 
-/// An embedding host's connector. The host answers the worker runtime on a
-/// connection of its own, which reads healthy whatever the rules say, and
-/// hands over the gateway's client it holds as the back the requests go
-/// through. The back alone is under the rules of `grpcs://` workers.
 #[derive(Debug)]
 struct Hosts;
 
@@ -317,7 +263,6 @@ impl EngineConnector for Hosts {
     }
 }
 
-/// A host's own connection: it answers healthy whatever the rules say.
 fn healthy_front() -> ScriptedAnswers {
     ScriptedAnswers::answering_health(Ok(HealthAnswer {
         healthy: true,
@@ -325,10 +270,6 @@ fn healthy_front() -> ScriptedAnswers {
     }))
 }
 
-/// An embedding host's connector that hands over its own connection and no
-/// more. It dials no engine: the gateway makes its own client behind the
-/// connection, under the first request, and that client alone is under the
-/// rules of `grpcs://` workers.
 #[derive(Debug)]
 struct HostsFront;
 
@@ -351,10 +292,6 @@ impl EngineConnector for HostsFront {
     }
 }
 
-/// Takes each connection to `listener` by the peer rules of `acceptor` and
-/// relays its bytes to the plain engine on `engine`, until either side
-/// ends or the engine's own rules come to refuse the peer. A connection's
-/// handshake is taken `handshake_wait` milliseconds after the connection.
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixture: one task per connection, ended with the connection"
@@ -384,9 +321,6 @@ async fn relay(
     }
 }
 
-/// A gRPC router over `workers` under round robin and no retry, the health
-/// probes running, the workers following the rules. The manager is the
-/// probes: the case holds it.
 #[expect(
     clippy::expect_used,
     reason = "test fixture: a router that does not build fails the case"
@@ -459,8 +393,6 @@ async fn status_of(router: &dyn RouterTrait) -> u16 {
     request(router).await.status().as_u16()
 }
 
-/// The completion tokens of a request `router` answers 200: the count the
-/// engine that served it answers every request with.
 #[expect(
     clippy::expect_used,
     reason = "test helper: an answer that does not read fails the case"
@@ -477,7 +409,6 @@ async fn served_by(router: &dyn RouterTrait) -> u64 {
         .expect("the answer's usage")
 }
 
-/// The status of `response`, its `Retry-After` and its error code.
 #[expect(
     clippy::expect_used,
     reason = "test helper: an answer that does not read fails the case"
@@ -500,12 +431,6 @@ async fn refusal_of(response: Response) -> (u16, Option<String>, String) {
     (status, retry_after, code)
 }
 
-/// Two engines serve a model. The gateway's deny list takes one: from the
-/// read of the list on, every request is served by the other, and none is
-/// lost to the one refused. With the other over its overload threshold,
-/// the fallback for a pool whose every worker is vetoed steers to it, and
-/// never to the one refused. Each of those requests is counted as one
-/// fallback: none of them went by a selection that found the worker free.
 #[test]
 fn a_worker_that_no_longer_passes_is_never_chosen() {
     const REFUSED: u64 = 2;
@@ -576,9 +501,6 @@ fn a_worker_that_no_longer_passes_is_never_chosen() {
     );
 }
 
-/// A worker taken off the deny list is chosen again: its next health probe
-/// dials, the handshake passes, and the worker is promoted. Until then its
-/// probes fail by the rule, and it stays out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_is_chosen_again_after_a_handshake_that_passes() {
     let engine = Engine::start(MODEL).await;
@@ -606,10 +528,6 @@ async fn a_worker_is_chosen_again_after_a_handshake_that_passes() {
     assert_eq!(status_of(router.as_ref()).await, 200);
 }
 
-/// A worker whose health checks are off has no probe to bring it back. The
-/// rules' follower asks its engine instead: while the deny list holds it,
-/// it stays out, and off the list it is chosen again at the first call its
-/// engine answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_without_health_checks_is_chosen_again_after_a_handshake_that_passes() {
     let engine = Engine::start(MODEL).await;
@@ -638,15 +556,6 @@ async fn a_worker_without_health_checks_is_chosen_again_after_a_handshake_that_p
     assert_eq!(status_of(router.as_ref()).await, 200);
 }
 
-/// A worker behind an embedding host's connection has two channels: the
-/// host's own, which answers the health calls, and the gateway's client
-/// behind it, which the requests go through. The deny list takes the
-/// engine, and the gateway's client is refused: the worker is out for as
-/// long, though the host's connection reads healthy all the while. Off the
-/// list, the worker's health call dials the gateway's client again, the
-/// handshake passes, the engine answers the call, and the worker is chosen
-/// again. So it is with the worker's health checks on, by its probes, and
-/// off, by the rules' follower.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_behind_a_hosts_connection_is_chosen_again_once_its_back_passes() {
     for checked in [true, false] {
@@ -681,16 +590,6 @@ async fn a_worker_behind_a_hosts_connection_is_chosen_again_once_its_back_passes
     }
 }
 
-/// A host's connector may hand over its own connection and no more. The
-/// gateway then makes its own client for the engine under the first
-/// request. Here the gateway holds the engine on its deny list from the
-/// start, as after a restart. The host's connection reads healthy, so the
-/// worker is ready, and the first request finds the refusal as the client
-/// is made. From there the worker is out of service and no request is
-/// placed on it, though no client stands and the host's connection reads
-/// healthy all the while. Off the list, the worker's health call makes the
-/// client, and the worker is chosen again. So it is with the worker's
-/// health checks on, by its probes, and off, by the rules' follower.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_behind_a_hosts_connection_refused_at_its_first_request_leaves_routing() {
     for checked in [true, false] {
@@ -701,7 +600,6 @@ async fn a_worker_behind_a_hosts_connection_refused_at_its_first_request_leaves_
         promoted(&worker).await;
         assert_eq!(worker.peer_refusal(), None, "checked: {checked}");
 
-        // The first request makes the gateway's client, and is refused.
         assert_ne!(status_of(router.as_ref()).await, 200, "checked: {checked}");
         common::wait_until("the refused worker's way out", PROMOTION_BOUND, || {
             worker.status() == WorkerStatus::NotReady
@@ -726,16 +624,6 @@ async fn a_worker_behind_a_hosts_connection_refused_at_its_first_request_leaves_
     }
 }
 
-/// A worker behind a host's connection comes off the gateway's deny list
-/// while its engine's own rules refuse the gateway. The handshake of the
-/// gateway's client passes this side's rules, and the engine ends that
-/// connection under the call. The host's connection reads healthy all the
-/// while. The worker stays out: its requests go through the gateway's
-/// client, and the engine serves that client no call. Once the engine
-/// admits the gateway, the client's next call is answered, and the worker
-/// is chosen again. So it is for the client a host hands over, with the
-/// worker's health checks off, by the rules' follower, and for the one the
-/// gateway makes, with them on, by the worker's probes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_behind_a_hosts_connection_stays_out_until_its_engine_answers_the_back() {
     for handed in [true, false] {
@@ -760,8 +648,6 @@ async fn a_worker_behind_a_hosts_connection_stays_out_until_its_engine_answers_t
         .await;
         assert_eq!(worker.peer_refusal(), Some("denied"), "handed: {handed}");
 
-        // The engine's rules refuse the gateway, and this side's pass the
-        // engine again.
         engine.refuse_the_gateway(true);
         rules().deny_no_more(&engine);
         let watched = tokio::time::Instant::now();
@@ -787,18 +673,8 @@ async fn a_worker_behind_a_hosts_connection_stays_out_until_its_engine_answers_t
     }
 }
 
-/// A handshake with the engine takes longer than a health call of the
-/// worker may, and longer than the bound of the dial under it: an engine
-/// whose first address does not answer is one. The dial of a refused
-/// engine behind a host's connection runs on past the call that started
-/// it, so it passes, and the worker is chosen again. A dial that ended
-/// with its call would be cut at each probe and never pass. So it is for
-/// the client a host hands over, which stands refused, and for the one the
-/// gateway makes, which was refused as it was made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_behind_a_hosts_connection_is_chosen_again_after_a_slow_handshake() {
-    /// Longer than a probe's bound, and than the bound of the back's ask
-    /// (2 s).
     const HANDSHAKE: Duration = Duration::from_millis(2500);
     assert!(HANDSHAKE > PROBE);
 
@@ -832,13 +708,8 @@ async fn a_worker_behind_a_hosts_connection_is_chosen_again_after_a_slow_handsha
     }
 }
 
-/// An engine's certificate runs out of date with the gateway connected to
-/// it, and the engine holds a certificate in date by then, as one that
-/// renews in time does. The worker is refused at no point: it stays in
-/// service, and the next request dials and is served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_whose_certificate_ran_out_of_date_stays_in_service() {
-    // The certificates of the engines are good for an hour.
     const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
 
     let engine = Engine::start(MODEL).await;
@@ -847,8 +718,6 @@ async fn a_worker_whose_certificate_ran_out_of_date_stays_in_service() {
     promoted(&worker).await;
     assert_eq!(status_of(router.as_ref()).await, 200);
 
-    // The check of the dates finds the connection's certificate out of
-    // date. A dial of now finds the engine's certificate in date.
     check_dates_ahead(&rules().trust, OUT_OF_DATE);
     assert_eq!(
         worker.status(),
@@ -865,9 +734,6 @@ async fn a_worker_whose_certificate_ran_out_of_date_stays_in_service() {
     }
 }
 
-/// An engine whose certificate passes every rule but names another model
-/// never serves the worker's model: each dial of the worker is refused for
-/// the name, so no probe passes and the worker is never ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_named_for_another_model_is_refused() {
     let engine = Engine::start("another-model").await;
@@ -884,9 +750,6 @@ async fn an_engine_named_for_another_model_is_refused() {
     assert_eq!((status, code.as_str()), (503, "no_trusted_workers"));
 }
 
-/// The one engine of a model goes on the deny list: the next request is
-/// answered 503 `no_trusted_workers`, paced by a `Retry-After`, and the
-/// router's error counter counts it under that reason.
 #[test]
 fn revoking_the_last_engine_gives_503_no_trusted_workers() {
     let rendered = metrics_capture::render_after(|| async {

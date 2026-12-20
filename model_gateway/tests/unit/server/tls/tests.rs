@@ -330,7 +330,6 @@ fn spawn_mtls_test_server_with_stream(
     })
 }
 
-/// [`spawn_mtls_test_server_with_stream`] on a listener's whole TLS state.
 fn spawn_test_server_on(
     tls_state: ListenerTlsState,
 ) -> (SocketAddr, HttpsListenerHandle, watch::Sender<bool>) {
@@ -1572,8 +1571,6 @@ async fn mtls_keepalive_connection_survives_server_cert_only_rotation() {
     server_handle.shutdown();
 }
 
-/// The configuration of a listener under the peer rules: the router's files
-/// of `pair`, and `names` as the names of its clients.
 fn peer_rule_config(pair: &Pair, names: &[&str]) -> RouterConfig {
     let files = pair.listener_files.files();
     let path = |path: &Path| path.to_string_lossy().into_owned();
@@ -1594,8 +1591,6 @@ fn peer_rule_config(pair: &Pair, names: &[&str]) -> RouterConfig {
     }
 }
 
-/// A gateway that dials a router's HTTPS listener, the listener under the
-/// peer rules with the gateway's name as its clients'.
 fn gateway_and_router() -> Pair {
     let authority = Authority::new();
     let gateway = authority.issue(GATEWAY);
@@ -1603,8 +1598,6 @@ fn gateway_and_router() -> Pair {
     Pair::of(authority, gateway, router)
 }
 
-/// A client of the listener named `name`, on nobody's list yet: its
-/// certificate, and its dial of the router over HTTP/1.1.
 fn listener_client(pair: &Pair, name: &str) -> (Issued, PlainFiles) {
     let issued = pair.authority.issue(name);
     let files = PlainFiles::new(
@@ -1624,8 +1617,6 @@ fn http1_dial(files: &PlainFiles) -> Connector {
 
 type PeerRuleStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
-/// One connection of `dial` to the listener at `addr`, where the handshake
-/// passes on the client's side.
 async fn peer_rule_connect(
     addr: SocketAddr,
     dial: &Connector,
@@ -1634,9 +1625,6 @@ async fn peer_rule_connect(
     dial.connect(tcp).await
 }
 
-/// `GET path` on `stream`, and what comes back until the listener closes
-/// the connection. `None` when it closes with no answer: a TLS 1.3 client
-/// learns of a refused handshake so.
 async fn peer_rule_get(stream: &mut PeerRuleStream, path: &str) -> Option<(u16, Value)> {
     let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.ok()?;
@@ -1645,8 +1633,6 @@ async fn peer_rule_get(stream: &mut PeerRuleStream, path: &str) -> Option<(u16, 
     parse_http_json_response(&answer).ok()
 }
 
-/// Whether the listener ends `stream` within the limit: the read side
-/// comes to its end, or fails.
 async fn peer_rule_closed(stream: &mut PeerRuleStream) -> bool {
     let mut sink = [0_u8; 4096];
     time::timeout(Duration::from_secs(5), async {
@@ -1661,11 +1647,6 @@ async fn peer_rule_closed(stream: &mut PeerRuleStream) -> bool {
     .is_ok()
 }
 
-/// Under the peer rules the listener serves a client by its chain, its
-/// serial number and its URI name: the gateway is served and its request
-/// carries its identity, and a client of another role, one that is not on
-/// the allow list, one of another authority and one with no certificate
-/// are refused at the handshake.
 #[tokio::test]
 async fn a_gateway_peer_without_the_gateway_role_is_refused() {
     let pair = gateway_and_router();
@@ -1677,8 +1658,6 @@ async fn a_gateway_peer_without_the_gateway_role_is_refused() {
         &foreign,
         &[&foreign.serial, &pair.listener.serial],
     );
-    // The engine and the stranger's gateway are on the allow list: the one
-    // is refused by its name alone, the other by its chain.
     pair.listener_files.put(
         "allow.txt",
         &lines(&[&pair.dialer.serial, &engine.serial, &foreign.serial]),
@@ -1730,9 +1709,6 @@ async fn a_gateway_peer_without_the_gateway_role_is_refused() {
     handle.shutdown();
 }
 
-/// A client whose serial number goes on the deny list loses its
-/// connections at once, the one with an answer in flight and the idle one,
-/// and connects no more. A client that still passes keeps its connection.
 #[tokio::test]
 async fn a_denied_client_loses_its_connection_to_the_listener() {
     let pair = gateway_and_router();
@@ -1799,14 +1775,8 @@ async fn a_denied_client_loses_its_connection_to_the_listener() {
     handle.shutdown();
 }
 
-/// A client whose certificate runs out of date is not cut off: one that
-/// renewed in time holds another certificate by then. Its connections take
-/// no new request, so the idle one closes, and the answer in flight goes
-/// on. A connection still open when its time to finish is over is closed,
-/// and the client connects again with the certificate it holds.
 #[tokio::test]
 async fn a_client_whose_certificate_ran_out_of_date_keeps_its_answer_and_dials_again() {
-    // The certificates of a pair are good for an hour.
     const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
 
     let pair = gateway_and_router();
@@ -1851,7 +1821,6 @@ async fn a_client_whose_certificate_ran_out_of_date_keeps_its_answer_and_dials_a
         .expect("a read");
     assert!(read > 0, "the answer in flight ended with the retirement");
 
-    // The answer is still in flight when its time to finish is over.
     check_dates_ahead(&trust, OUT_OF_DATE + RETIRE_GRACE);
     assert!(
         peer_rule_closed(&mut streaming).await,
@@ -1869,10 +1838,6 @@ async fn a_client_whose_certificate_ran_out_of_date_keeps_its_answer_and_dials_a
     handle.shutdown();
 }
 
-/// A connection upgraded to a WebSocket leaves the task that served it:
-/// the task of the upgrade holds the stream from then on. The client keeps
-/// its place on the listener's list all the same, and loses the upgraded
-/// connection once it passes no more.
 #[tokio::test]
 async fn a_denied_client_loses_its_upgraded_connection_too() {
     let pair = gateway_and_router();
@@ -1893,7 +1858,6 @@ async fn a_denied_client_loses_its_upgraded_connection_too() {
         )
         .await
         .expect("a request");
-    // The answer's head, to its blank line.
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let byte = time::timeout(Duration::from_secs(5), stream.read_u8())
@@ -1907,9 +1871,7 @@ async fn a_denied_client_loses_its_upgraded_connection_too() {
         "{}",
         String::from_utf8_lossy(&head)
     );
-    // One text frame each way: the task of the upgrade serves the
-    // connection. A client masks its frames, and a key of zeros leaves the
-    // bytes as they are.
+    // A client masks its frames, and a key of zeros leaves the bytes as they are.
     stream
         .write_all(&[0x81, 0x84, 0, 0, 0, 0, b'p', b'i', b'n', b'g'])
         .await
@@ -1939,8 +1901,6 @@ async fn a_denied_client_loses_its_upgraded_connection_too() {
     handle.shutdown();
 }
 
-/// Without a name for its clients the listener is not under the rules, and
-/// files that do not read refuse the start.
 #[test]
 fn the_listener_is_under_the_rules_only_with_all_of_them() {
     let pair = gateway_and_router();

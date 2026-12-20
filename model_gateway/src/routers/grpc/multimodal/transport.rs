@@ -32,16 +32,12 @@ const DEFAULT_SHM_MIN_BYTES: usize = 64 * 1024;
 struct MmTransportDefaults {
     mode: TransportMode,
     shm_min_bytes: usize,
-    /// The router keeps every tensor on its gRPC connections
-    /// (`--require-peer-tls`): no worker's own setting moves one to shared
-    /// memory, and the RDMA lane stays off.
+    /// The router keeps every tensor on its gRPC connections (`--require-peer-tls`): no worker's
+    /// own setting moves one to shared memory, and the RDMA lane stays off.
     inline_only: bool,
 }
 
 impl MmTransportDefaults {
-    /// The transport mode for a worker whose spec states `own`: its own
-    /// before the router's, and inline alone for a router that keeps every
-    /// tensor on its gRPC connections.
     fn mode_for(self, own: Option<TransportMode>) -> TransportMode {
         if self.inline_only {
             TransportMode::Inline
@@ -55,9 +51,8 @@ static DEFAULTS: OnceLock<MmTransportDefaults> = OnceLock::new();
 
 /// Seed the process-wide transport defaults from router config. Config values
 /// win; unset values fall back to env, then the built-in defaults. Call once at
-/// startup before serving; idempotent (first call wins). `inline_only` keeps
-/// every tensor on the router's gRPC connections, whatever a worker's own
-/// spec states.
+/// startup before serving; idempotent (first call wins). `inline_only` overrides a worker's own
+/// spec.
 pub(crate) fn init_mm_transport_defaults(
     mode: Option<TransportMode>,
     shm_min_bytes: Option<usize>,

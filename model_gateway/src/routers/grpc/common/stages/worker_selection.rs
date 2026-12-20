@@ -3505,16 +3505,9 @@ impl WorkerSelectionStage {
             return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
         }
         if no_encoder {
-            // An encode pool whose every capable worker is refused by its
-            // certificate is not over: no load keeps a request from it. It
-            // is answered here (`placement::no_trusted_workers`), for no
-            // side of the pair. The roles' own verdicts judge every encoder
-            // registered: one the request cannot use, idle and trusted,
-            // would have them answer that no worker is available.
-            //
-            // A side of the pair refused whole comes ahead of the encoders,
-            // and is answered for itself (`EngineMiss::into_failure`). Both
-            // stand behind the partition gap above, which no retry mends.
+            // An encode pool whose every capable worker is refused by its certificate is not over:
+            // it is answered `no_trusted_workers`. A side of the pair refused whole comes ahead of
+            // the encoders.
             if matches!(again, Some(Err(EngineMiss::Saturated(None)))) {
                 let mut encoders = registered_encode
                     .iter()

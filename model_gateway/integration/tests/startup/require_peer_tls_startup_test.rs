@@ -1,8 +1,4 @@
-//! `--require-peer-tls`: the gateway starts only with the peer rules at
-//! both of its ends, with none of the features that carry request text
-//! outside the connections under those rules, and with `grpcs://` workers
-//! alone, whichever way a worker's address arrives. The gateway runs as a
-//! process on purpose: the worker URL door and the dial hold the switch for
+//! The gateway runs as a process on purpose: the worker URL door and the dial hold the switch for
 //! the whole process, and the binary is what wires them.
 #![allow(
     clippy::unwrap_used,
@@ -35,14 +31,9 @@ use tokio::{
 
 use crate::gateway_launch;
 
-/// The names the gateway's engines go by.
 const ENGINES: &str = "spiffe://example/engine/{model}";
-/// The end of the refusal of a worker that is not `grpcs://`.
 const ONLY_GRPCS: &str = "it takes grpcs:// workers and no other";
-/// Every wait on a connection to the gateway.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-/// One address of each scheme the worker URL door knows beside `grpcs://`.
-/// Nothing listens at them.
 const PLAIN_WORKERS: [&str; 5] = [
     "grpc://127.0.0.1:9",
     "http://127.0.0.1:9",
@@ -51,8 +42,6 @@ const PLAIN_WORKERS: [&str; 5] = [
     "ipc:///tmp/no-such-engine.sock",
 ];
 
-/// The certificates of one deployment under one authority: the gateway
-/// under test, a router to its engines, and a client of its HTTPS listener.
 struct Deployment {
     router: PlainFiles,
     client: PlainFiles,
@@ -79,7 +68,6 @@ impl Deployment {
         flags
     }
 
-    /// The peer rules of the HTTPS listener.
     fn listener_end(&self) -> Vec<String> {
         self.flags(
             [
@@ -91,7 +79,6 @@ impl Deployment {
         )
     }
 
-    /// The peer rules of the workers.
     fn worker_end(&self) -> Vec<String> {
         self.flags(
             [
@@ -103,7 +90,6 @@ impl Deployment {
         )
     }
 
-    /// The switch with the rules of both ends.
     fn both_ends(&self) -> Vec<String> {
         let mut flags = vec!["--require-peer-tls".to_string()];
         flags.extend(self.listener_end());
@@ -111,7 +97,6 @@ impl Deployment {
         flags
     }
 
-    /// The client's dial of the listener, over HTTP/1.1.
     fn dial(&self) -> Connector {
         self.client
             .trust()
@@ -124,9 +109,6 @@ fn strings(flags: &[&str]) -> Vec<String> {
     flags.iter().map(|flag| (*flag).to_string()).collect()
 }
 
-/// Starts the gateway with the common flags and `flags`, in an environment
-/// that also holds `variables`, and answers its log once it has refused to
-/// start: it exited in failure and bound no port.
 fn refused(case: &str, flags: &[String], variables: &[(&str, &str)]) -> String {
     let _serial = serial();
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -156,8 +138,6 @@ fn refused(case: &str, flags: &[String], variables: &[(&str, &str)]) -> String {
     log
 }
 
-/// A gateway that serves under the switch until the test drops it, and the
-/// client that calls it under the listener's rules.
 struct Serving {
     child: Child,
     log: PathBuf,
@@ -169,8 +149,6 @@ struct Serving {
 }
 
 impl Serving {
-    /// Starts the gateway with the switch, the rules of both ends and
-    /// `flags`, and waits until it answers `GET /health` to the client.
     fn start(deployment: &Deployment, flags: &[String]) -> Self {
         let serial = serial();
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -227,8 +205,6 @@ impl Serving {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// One request on a connection of its own, and the status and the body
-    /// of its answer. `None` where no answer came.
     fn call(&self, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
         self.runtime.block_on(async {
             let tcp = time::timeout(IO_TIMEOUT, TcpStream::connect(self.addr))
@@ -266,9 +242,6 @@ impl Drop for Serving {
     }
 }
 
-/// With the switch on, the gateway refuses to start with the peer rules of
-/// one end alone or of neither, and names the flags of the end that lacks
-/// them. With the rules of both ends it serves.
 #[test]
 fn with_the_switch_on_smg_refuses_to_start_without_the_tls_settings_of_both_ends() {
     let deployment = Deployment::new();
@@ -305,10 +278,6 @@ fn with_the_switch_on_smg_refuses_to_start_without_the_tls_settings_of_both_ends
     );
 }
 
-/// With the switch on and the rules of both ends, the gateway refuses to
-/// start with each feature that carries request text outside the
-/// connections under those rules, set by a flag or by an environment
-/// variable, and names the feature.
 #[test]
 fn with_the_switch_on_smg_refuses_to_start_with_each_listed_feature() {
     let deployment = Deployment::new();
@@ -404,14 +373,10 @@ fn with_the_switch_on_smg_refuses_to_start_with_each_listed_feature() {
     }
 }
 
-/// With the switch on, a worker that is not `grpcs://` is refused from
-/// every source of workers the gateway reads: the start-up list, the worker
-/// API, and a discovery manifest. None of them is registered.
 #[test]
 fn with_the_switch_on_a_plaintext_worker_is_refused_from_every_source() {
     let deployment = Deployment::new();
 
-    // The start-up list.
     for worker in PLAIN_WORKERS {
         let mut flags = deployment.both_ends();
         flags.extend(strings(&["--worker-urls", worker]));
@@ -419,7 +384,6 @@ fn with_the_switch_on_a_plaintext_worker_is_refused_from_every_source() {
         assert!(log.contains(ONLY_GRPCS), "{worker}\n{log}");
     }
 
-    // A discovery manifest, read as the gateway starts.
     let dir = tempfile::tempdir().expect("a temp dir");
     let manifest = dir.path().join("workers.json");
     fs::write(
@@ -441,7 +405,6 @@ fn with_the_switch_on_a_plaintext_worker_is_refused_from_every_source() {
         panic!("the manifest's plain worker was not refused\n{log}");
     }
 
-    // The worker API.
     for worker in PLAIN_WORKERS {
         let body = format!(r#"{{"url": "{worker}"}}"#);
         let (status, answer) = serving

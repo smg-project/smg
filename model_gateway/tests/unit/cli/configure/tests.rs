@@ -122,12 +122,6 @@ fn the_banner_names_the_spec_where_one_decides() {
     }
 }
 
-/// `--print-policy-spec` reads the routing part of a line as a start
-/// checks it, and reads no file. The settings that dial `grpcs://` workers
-/// are files, so the print takes a `grpcs://` worker without them, where
-/// it once refused every such line. `--require-peer-tls` is on the line
-/// itself: under it the print refuses a worker of another scheme, as a
-/// start does.
 #[test]
 fn the_print_takes_a_grpcs_worker_and_under_the_switch_no_other() {
     let line = |flags: &[&str]| -> Vec<String> {

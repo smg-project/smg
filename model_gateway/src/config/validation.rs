@@ -225,9 +225,8 @@ pub fn validate_worker_url(url: &str) -> ConfigResult<()> {
     door_answer(worker_url_refusal(url))
 }
 
-/// [`validate_worker_url`] under `door` in place of the settings the
-/// process's host stated: a start validates its configuration before it
-/// states them, and reads them from that configuration.
+/// [`validate_worker_url`] under `door`, for a start, which validates before it states its
+/// settings.
 fn validate_worker_url_under(url: &str, door: DoorSettings) -> ConfigResult<()> {
     door_answer(worker_url_refusal_under(url, door))
 }
@@ -428,11 +427,8 @@ impl ConfigValidator {
     /// a routing-only configuration. They read no files. Startup checks the Consul address
     /// and environment when it resolves discovery settings.
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
-        // The settings that dial `grpcs://` workers are files, which a
-        // start reads and this does not: a `grpcs://` worker passes here,
-        // and a start asks for the files. The switch is of the routing
-        // part, so under it a worker of another scheme is refused here as
-        // a start refuses it.
+        // The settings that dial `grpcs://` workers are files, which a start reads and this does
+        // not: a `grpcs://` worker passes here.
         let door = DoorSettings {
             grpcs: true,
             tls_only: config.require_peer_tls,
@@ -440,8 +436,6 @@ impl ConfigValidator {
         Self::validate_routing_at(config, door)
     }
 
-    /// [`Self::validate_routing`], with the worker URLs asked at `door`: a
-    /// start asks them at the door its own settings open.
     fn validate_routing_at(config: &RouterConfig, door: DoorSettings) -> ConfigResult<()> {
         Self::validate_routing_shapes(config, door)?;
         Self::validate_overload_thresholds(config)?;
@@ -562,11 +556,8 @@ impl ConfigValidator {
                 });
             }
         }
-        // The listener's peer rules are read from files and watched there:
-        // the certificate, the key and the client CA certificates by their
-        // paths, and a name to hold a client to. Rules set beside less
-        // would leave the listener under its other TLS settings, with no
-        // name and no serial checked.
+        // Rules set beside less than the listener's three files and a name would leave the listener
+        // with no name and no serial checked.
         if config.server_peer_rules.is_some() && config.listener_peer_tls().is_none() {
             return Err(ConfigError::IncompatibleConfig {
                 reason: "the peer rules of the HTTPS listener's clients need the listener's \
@@ -1887,22 +1878,9 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// What a gateway that requires peer TLS (`--require-peer-tls`) does
-    /// not start with. First, anything less than the peer rules at both of
-    /// its ends: the HTTPS listener's and the workers'. Then each feature
-    /// that carries request text outside the connections under those
-    /// rules: an external provider, MCP servers, a history backend that
-    /// stores what it is given outside the gateway, a media transport other
-    /// than inline (shared memory, the RDMA lane), and the cache-trace
-    /// response header as a process setting. Then three that take or send
-    /// request text by a way of their own: a controller's worker list
-    /// (its workers pass no worker URL door), the Gateway API listeners
-    /// (they take requests beside the HTTPS listener), and the RL proxy
-    /// (it calls a worker's control address over HTTP). A feature set by an
-    /// environment variable is refused as one set by a flag is: `env` reads
-    /// the process's variables. The mesh is refused where its settings are
-    /// read, beside the flags. A plaintext worker is refused by the worker
-    /// URL door, under the same switch.
+    /// Refuses anything less than the peer rules at both ends, and each feature that carries
+    /// request text outside the connections under those rules. The mesh is refused where its
+    /// settings are read, and a plaintext worker by the worker URL door.
     pub(crate) fn validate_peer_tls_switch(
         config: &RouterConfig,
         env: &dyn Fn(&str) -> Option<String>,

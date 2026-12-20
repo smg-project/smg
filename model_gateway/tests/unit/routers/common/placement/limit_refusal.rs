@@ -850,18 +850,6 @@ fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_reque
     }
 }
 
-/// A side refused whole by its workers' certificates is a lasting gap, as a
-/// side with no worker the request may use is. A pair the engine shed as
-/// saturated is answered 503 `no_trusted_workers` for that side, and no
-/// overload shed is counted. The side's worker stands as the rules leave
-/// it, out of service. Or it is ready still, in the moment before it is
-/// taken out, and over.
-///
-/// The answer is the refused side's whatever the other side's state and
-/// whichever side the engine named. The role a miss is judged for by the
-/// sides' availability is not always that side's: with a refused prefill
-/// that is ready still, it is the decode's, and with a decode out of
-/// service beside a prefill that is over, the prefill's.
 #[test]
 fn a_saturated_pair_with_a_side_refused_whole_is_answered_no_trusted_workers() {
     use openai_protocol::worker::WorkerStatus;

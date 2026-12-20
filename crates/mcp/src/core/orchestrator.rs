@@ -623,8 +623,6 @@ pub struct McpOrchestrator {
     reconnection: ReconnectionManager,
     reconnect_attempt_bound: Duration,
     config: McpConfig,
-    /// Whether this orchestrator connects to no server
-    /// ([`Self::refuse_servers`]).
     servers_refused: AtomicBool,
 }
 
@@ -739,17 +737,14 @@ impl McpOrchestrator {
         }
     }
 
-    /// Has this orchestrator connect to no server from here on, whoever
-    /// names it: a server of the configuration, and a server a request
-    /// names for itself, are refused before any dial with
-    /// [`McpError::ServerAccessDenied`]. For a host that lets what its
-    /// requests carry leave over its own connections alone. It is not
-    /// undone, and a connection made before it is not closed.
+    /// Has this orchestrator connect to no server from here on, whoever names it: a server of the
+    /// configuration and one a request names for itself are refused before any dial with
+    /// [`McpError::ServerAccessDenied`]. It is not undone, and a connection made before it is not
+    /// closed.
     pub fn refuse_servers(&self) {
         self.servers_refused.store(true, Ordering::Release);
     }
 
-    /// The refusal of `server`, where this orchestrator connects to none.
     fn refused(&self, server: &str) -> McpResult<()> {
         if self.servers_refused.load(Ordering::Acquire) {
             return Err(McpError::ServerAccessDenied(format!(

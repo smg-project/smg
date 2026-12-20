@@ -340,17 +340,12 @@ impl PrefillCandidateError for PairFailure {
     }
 }
 
-/// An encoder can saturate before the pair is checked. The 503 built for
-/// it counts a shed, unless a side of the pair is refused whole
-/// ([`Self::Saturated`]).
+/// An encoder can saturate before the pair is checked. The 503 built for it counts a shed, unless a
+/// side of the pair is refused whole ([`Self::Saturated`]).
 pub(crate) enum EngineMiss {
     Pair(Box<PairFailure>),
-    /// The engine shed the request as saturated. The role is the side of
-    /// the pair whose every worker the request may use is refused by its
-    /// certificate, where there is one ([`saturated_encode`]). That side
-    /// is no overload: it is answered [`no_trusted_workers`], and no shed
-    /// is counted. The route reads the miss behind the partition gap,
-    /// which no retry mends.
+    /// Shed by the engine as saturated. A side of the pair refused whole by its certificate is
+    /// named: it is no overload, is answered [`no_trusted_workers`], and counts no shed.
     Saturated(Option<WorkerRole>),
 }
 
@@ -1480,10 +1475,8 @@ pub(crate) fn classify_miss(
             Other(stage.map_or(Unavailable, ShedUnder))
         }
     };
-    // Read here alone, where a placement placed nobody: the read is of each
-    // worker's connection, and no routing decision pays for it. A miss reads
-    // it once. A worker put back between two reads would have its pool
-    // judged by load under a stage that says nothing of load.
+    // Read here alone, where a placement placed nobody, and once: a worker put back between two
+    // reads would have its pool judged by load under a stage that says nothing of load.
     let refused = || {
         candidates
             .iter()
@@ -1527,8 +1520,6 @@ pub(crate) const NO_AVAILABLE_WORKERS_RETRY_AFTER_SECS: u32 = 1;
 /// downstream recognise the refusal by.
 pub(crate) const NO_AVAILABLE_WORKERS_CODE: &str = "no_available_workers";
 
-/// The client-visible code of [`no_trusted_workers`], which the loggers
-/// downstream recognise the refusal by.
 pub(crate) const NO_TRUSTED_WORKERS_CODE: &str = "no_trusted_workers";
 
 /// The client-visible code of the refusal for a model whose registered
@@ -1555,8 +1546,6 @@ pub(crate) fn no_available_workers_because(
     paced_pool_refusal(NO_AVAILABLE_WORKERS_CODE, message.into(), reason.into())
 }
 
-/// A pool's 503 under `code`: terminal for the retry layer and paced by
-/// the pool's `Retry-After`, with `reason` on the line.
 fn paced_pool_refusal(code: &'static str, message: String, reason: String) -> Response {
     let mut response = error::service_unavailable(code, message);
     response.extensions_mut().insert(RefusalReason(reason));
@@ -1568,14 +1557,8 @@ fn paced_pool_refusal(code: &'static str, message: String, reason: String) -> Re
     response
 }
 
-/// The 503 for a pool whose every worker the gateway refuses by its
-/// certificate (`Worker::peer_refusal`): the trust roots, the serial lists
-/// or the names of `grpcs://` workers turn each of them away, or a worker's
-/// certificate names another model. Its own code, apart from
-/// [`no_available_workers`]: the workers may be up, and what clears the
-/// refusal is a change of the rules' files or a new certificate, not a
-/// worker's recovery. Terminal for the retry layer and paced by the same
-/// `Retry-After`, as the pool's other 503 is.
+/// The 503 for a pool whose every worker the gateway refuses by its certificate: the workers may be
+/// up, and what clears the refusal is a change of the rules' files or a new certificate.
 pub(crate) fn no_trusted_workers(model_id: &str) -> Response {
     let message = format!("No trusted workers for model '{model_id}'");
     paced_pool_refusal(NO_TRUSTED_WORKERS_CODE, message.clone(), message)
@@ -2074,8 +2057,6 @@ pub(crate) struct RefusalSite<'a> {
 #[derive(Clone, Copy)]
 enum Refusal {
     NoAvailableWorkers,
-    /// Every worker of the model is refused by its certificate
-    /// ([`no_trusted_workers`]): keyed and capped like the pool's other 503.
     NoTrustedWorkers,
     ModelNotFound,
     /// The model's workers process no media references, under a placement
@@ -3307,11 +3288,8 @@ fn pair_unplaced(
         // A side with no worker the request may use is a lasting gap, answered ahead of overload.
         _ if refuses_overloaded(unplaced) => {
             if let Some(refused) = refused_side(pairs, admitted) {
-                // So is a side whose every such worker is refused by its certificate: no
-                // load keeps a request from it. It is answered here, the prefills first
-                // ([`no_trusted_workers`]). The role the sides' availability gives below is
-                // not always that side's: a refused worker may be ready still, and the other
-                // side may be closed too.
+                // So is a side whose every such worker is refused by its certificate, the prefills
+                // first: no load keeps a request from it.
                 let role = refused.or(named).unwrap_or(WorkerRole::Decode);
                 row(role);
                 let verdict = if refused.is_some() {
@@ -3362,20 +3340,13 @@ fn refuses_overloaded(unplaced: &Unplaced) -> bool {
     matches!(unplaced, Unplaced::Shed { reason, .. } if *reason == ShedReason::Saturated)
 }
 
-/// The side of `pairs` whose every worker the request may use (`admitted`)
-/// is refused by its certificate, the prefills first: the side a pair shed
-/// as saturated is answered for ([`no_trusted_workers`]). `Some(None)`
-/// where each side holds such a worker that is not refused, and `None`
-/// where a side holds no such worker at all, which is a gap of its own.
-///
-/// Each side is read in one pass over its workers, the decodes only where
-/// the prefills hold one the request may use.
+/// The side of `pairs` whose every worker the request may use (`admitted`) is refused by its
+/// certificate, the prefills first. `Some(None)` where each side holds such a worker that is not
+/// refused, and `None` where a side holds no such worker at all, which is a gap of its own.
 fn refused_side(
     pairs: &PdPairIndex,
     admitted: impl Fn(&Arc<dyn Worker>) -> bool,
 ) -> Option<Option<WorkerRole>> {
-    // `None` where the side has no worker the request may use, and
-    // otherwise whether one of those is not refused by its certificate.
     let trusted = |pool: &[Arc<dyn Worker>]| {
         let mut usable = pool.iter().filter(|worker| admitted(worker)).peekable();
         usable.peek()?;
@@ -3390,16 +3361,8 @@ fn refused_side(
     })
 }
 
-/// The miss of an encode request that the engine shed as saturated, ahead
-/// of the pair's own verdict ([`pair_and_encoders_by_engine`]). A side of
-/// the pair refused whole by its certificate is no overload, as for a
-/// request with no items ([`pair_unplaced`]): the miss names that side
-/// ([`EngineMiss::Saturated`]). It is the route's to answer, as every
-/// other such miss is. The route answers the partition gap first, which
-/// no retry mends: the request's filter holds a worker to less than the
-/// request asks, so a side found refused whole here may hold no worker
-/// that serves the request at all. Cold and never inlined, so a placed
-/// request's path holds none of it.
+/// A side of the pair refused whole by its certificate is no overload: the miss of a request the
+/// engine shed as saturated names it. Cold, so a placed request's path holds none of it.
 #[cold]
 #[inline(never)]
 fn saturated_encode(

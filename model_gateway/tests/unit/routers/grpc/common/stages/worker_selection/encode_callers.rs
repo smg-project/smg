@@ -294,11 +294,6 @@ fn a_pinned_runtime_cannot_turn_a_missing_decode_into_an_overload_refusal() {
     }
 }
 
-/// An encode pool whose one encoder is refused by its certificate is not
-/// answered as an overload. The encoder is ready still, in the moment
-/// before the rules take it out, and over: the engine sheds the request as
-/// saturated. The answer is the role's own, 503 `no_trusted_workers`, and
-/// no overload shed is counted.
 #[tokio::test]
 async fn an_encode_pool_refused_whole_is_not_answered_as_an_overload() {
     use smg_worker::test_support::RefusedEngine;
@@ -327,11 +322,6 @@ async fn an_encode_pool_refused_whole_is_not_answered_as_an_overload() {
     assert_eq!(selection_sheds(&recorder.handle().render()), None);
 }
 
-/// The same answer where an encoder the request cannot use stands beside
-/// the refused one: idle and trusted, it takes no vision input. Every
-/// encoder the request may use is refused, and the answer says so. The
-/// roles' own verdicts judge every encoder registered, and would answer
-/// for this one that no worker is available.
 #[test]
 fn an_encode_pool_whose_capable_workers_are_refused_answers_no_trusted_workers() {
     use smg_worker::test_support::RefusedEngine;
@@ -374,13 +364,6 @@ fn an_encode_pool_whose_capable_workers_are_refused_answers_no_trusted_workers()
     assert_eq!(selection_sheds(&recorder.handle().render()), None);
 }
 
-/// A side of the pair refused whole by its certificate is answered the
-/// same for a request with an image: 503 `no_trusted_workers` for that
-/// side, and no overload shed counted. The encoder is trusted and idle.
-/// The refused worker is ready still and over, or it is a decode out of
-/// service beside a prefill that is over. The engine sheds each request as
-/// saturated ahead of the pair's own verdict, which a request with no
-/// image reaches.
 #[test]
 fn an_encode_requests_pair_side_refused_whole_answers_no_trusted_workers() {
     use smg_worker::test_support::RefusedEngine;
@@ -399,8 +382,6 @@ fn an_encode_requests_pair_side_refused_whole_answers_no_trusted_workers() {
         } else {
             WorkerStatus::NotReady
         });
-        // The worker that is over: the refused one where it is ready, and
-        // the prefill beside a decode that is out of service.
         let over = worker_at(&registry, if ready { port } else { 9161 });
         assert!(registry.set_worker_overloaded(&over, true));
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -429,15 +410,6 @@ fn an_encode_requests_pair_side_refused_whole_answers_no_trusted_workers() {
     }
 }
 
-/// A side refused whole does not hide a gap that no retry mends. The
-/// request carries a cache salt and an image its decode must take. The
-/// decode that applies the salt takes no image. The other decode takes
-/// images and applies no salt. No pair serves the request, whatever a
-/// certificate says: the answer is the 400 `cache_partition_not_supported`
-/// with the first decode trusted, and the same with it refused by its
-/// certificate. The refused side's 503 would have the client try again for
-/// nothing. The encoder is over, so the engine sheds each request as
-/// saturated ahead of the pair's own verdict.
 #[test]
 fn a_pair_side_refused_whole_does_not_hide_a_partition_no_pair_applies() {
     use openai_protocol::common::CachePartition;
@@ -448,8 +420,6 @@ fn a_pair_side_refused_whole_does_not_hide_a_partition_no_pair_applies() {
 
     for refused in [false, true] {
         let (stage, registry) = overload_stage(true);
-        // A second decode, built as the first was: it takes images and
-        // applies no salt.
         let first = worker_at(&registry, 9162);
         let metadata = first.metadata();
         let mut spec = (*metadata.spec).clone();

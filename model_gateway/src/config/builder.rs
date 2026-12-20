@@ -980,8 +980,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Require TLS under the peer rules at both ends, and nothing beside it
-    /// (`RouterConfig::require_peer_tls`).
     pub fn require_peer_tls(mut self, required: bool) -> Self {
         self.config.require_peer_tls = required;
         self
@@ -994,10 +992,8 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// The rules a `grpcs://` worker's certificate passes by, beside the CA
-    /// certificates: the URI names it may carry, and the files of the
-    /// serial numbers refused and taken. The names are read during build();
-    /// the two files are read at start-up and again whenever they change.
+    /// The names are read during build(); the two files of serial numbers are read at start-up and
+    /// again whenever they change.
     pub fn worker_peer_rules(
         mut self,
         names: Vec<impl Into<String>>,
@@ -1043,11 +1039,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// The peer rules of the HTTPS listener's clients, beside the client CA
-    /// certificates: the URI names a client's certificate may carry, and
-    /// the files of the serial numbers refused and taken. The names are
-    /// read during build(); the files are read at start-up and again
-    /// whenever they change.
     pub fn server_peer_rules(
         mut self,
         names: Vec<impl Into<String>>,
@@ -1143,8 +1134,7 @@ impl RouterConfigBuilder {
             self.config.ca_certificates.push(cert);
         }
 
-        // The rules of `grpcs://` workers stand on the three files above:
-        // given without them, they would be read by nobody.
+        // Given without the three files above, the rules would be read by nobody.
         if self.worker_peer_rules != PeerRules::default() {
             let mut missing = Vec::new();
             if pair.is_none() {
@@ -1230,9 +1220,6 @@ impl RouterConfigBuilder {
         self.read_server_peer_rules()
     }
 
-    /// The peer rules of the HTTPS listener stand on its certificate, its
-    /// key and the client CA certificates, need a name to hold a client to,
-    /// and take no client without a certificate.
     fn read_server_peer_rules(mut self) -> ConfigResult<Self> {
         let rules = std::mem::take(&mut self.server_peer_rules);
         if rules == PeerRules::default() {
@@ -1341,8 +1328,6 @@ fn cert_and_key<'a>(
     }
 }
 
-/// Adds the names of one end's peer rules to `rules`, and sets its two
-/// files of serial numbers.
 fn add_peer_rules(
     rules: &mut PeerRules,
     names: Vec<impl Into<String>>,

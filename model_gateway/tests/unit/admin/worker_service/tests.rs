@@ -1387,17 +1387,6 @@ async fn a_grpc_key_patch_is_checked_before_queueing() {
     }
 }
 
-/// A discovered worker's spec and labels are changed at its discovery
-/// source: a PUT of it is a 409 naming its provider, whatever the body —
-/// the worker's own spec sent back included — and so is a PATCH that
-/// carries labels, reserved ones included. A PATCH of what no provider
-/// publishes, and a DELETE, are taken (the provider adds a deleted
-/// worker back while it still publishes it).
-/// A gateway that holds a key advises one for a worker added without it,
-/// where the worker would be taken with a key: an HTTP worker, and a gRPC
-/// worker at an explicit `grpc://` URL. A worker dialled under TLS is
-/// refused with a key, and so is a gRPC worker with no such URL: the
-/// advice would send its owner into that refusal.
 #[test]
 fn a_worker_added_without_a_key_is_told_to_register_one_where_one_is_taken() {
     use openai_protocol::worker::ConnectionMode;
@@ -1419,6 +1408,12 @@ fn a_worker_added_without_a_key_is_told_to_register_one_where_one_is_taken() {
     assert!(!advised_a_key(true, &keyed));
 }
 
+/// A discovered worker's spec and labels are changed at its discovery
+/// source: a PUT of it is a 409 naming its provider, whatever the body —
+/// the worker's own spec sent back included — and so is a PATCH that
+/// carries labels, reserved ones included. A PATCH of what no provider
+/// publishes, and a DELETE, are taken (the provider adds a deleted
+/// worker back while it still publishes it).
 #[tokio::test]
 async fn put_and_a_label_patch_of_a_discovered_worker_are_refused_naming_its_provider() {
     let registry = Arc::new(WorkerRegistry::new());

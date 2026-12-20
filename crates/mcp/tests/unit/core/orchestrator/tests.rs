@@ -2708,10 +2708,6 @@ async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
     );
 }
 
-/// An orchestrator told to connect to no server dials none: a server of
-/// the configuration, a server a request names, and a server a request's
-/// own context adds are each refused before any connection reaches the
-/// address, which a listener there counts.
 #[tokio::test]
 async fn an_orchestrator_that_refuses_servers_dials_none() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

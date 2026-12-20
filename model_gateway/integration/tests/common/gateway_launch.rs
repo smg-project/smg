@@ -118,8 +118,6 @@ pub fn launch_with(args: &[String], watch: &[u16], until: Until, log_path: &Path
     launch_in(args, &[], watch, until, log_path)
 }
 
-/// [`launch_with`], the gateway's environment holding `variables` beside
-/// the test's own.
 pub fn launch_in(
     args: &[String],
     variables: &[(&str, &str)],

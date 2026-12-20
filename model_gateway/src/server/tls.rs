@@ -264,9 +264,8 @@ pub(crate) struct ListenerTlsState {
     pub(crate) rustls_config: RustlsConfig,
     pub(crate) active_validation: ActiveValidation,
     pub(crate) client_auth: Option<TlsClientAuthMode>,
-    /// The peer rules of the listener's clients, where they are set: each
-    /// connection is listed under them, and closed when its client passes
-    /// them no more.
+    /// Where set, each connection is listed under the peer rules of the listener's clients, and
+    /// closed when its client passes them no more.
     pub(crate) peer_rules: Option<Acceptor>,
 }
 
@@ -274,21 +273,15 @@ pub(crate) struct ListenerTlsState {
 pub(crate) struct PreparedServerTls {
     pub(crate) listener: ListenerTlsState,
     pub(crate) reloader: Option<Arc<TlsReloader>>,
-    /// The files of the listener's peer rules, where they are set. Their
-    /// watch reads them again when they change, with no setting to ask for
-    /// it: the lists are how a client is turned away while the gateway
-    /// serves.
+    /// The files of the listener's peer rules, watched: the lists are how a client is turned away
+    /// while the gateway serves.
     pub(crate) peer_trust: Option<PeerTrust>,
 }
 
-/// The protocols of the HTTPS listener, in its order of choice.
 const LISTENER_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
 
-/// The listener under the peer rules of `config`, where they are set: its
-/// certificate, the trust roots and the two lists come from the files, read
-/// here and again whenever they change, and a client passes by its chain,
-/// its serial number and its URI name. TLS 1.3 alone, with no session to
-/// resume.
+/// The listener under the peer rules of `config`, where they are set: a client passes by its chain,
+/// its serial number and its URI name. TLS 1.3 alone, with no session to resume.
 fn build_peer_rule_listener(config: &RouterConfig) -> Result<Option<PreparedServerTls>, String> {
     let Some(settings) = config.listener_peer_tls() else {
         return Ok(None);
@@ -303,8 +296,7 @@ fn build_peer_rule_listener(config: &RouterConfig) -> Result<Option<PreparedServ
     Ok(Some(PreparedServerTls {
         listener: ListenerTlsState {
             rustls_config: RustlsConfig::from_config(acceptor.config()),
-            // The rules check each connection themselves, at the handshake
-            // and at every change of their files.
+            // The rules check each connection themselves, also at every change of their files.
             active_validation: active_validation(None),
             client_auth: Some(TlsClientAuthMode::Required),
             peer_rules: Some(acceptor),
@@ -595,12 +587,8 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                     let Ok((stream, service)) = accepted else {
                         return;
                     };
-                    // Under the peer rules the connection is listed for as
-                    // long as it lives: a change of the files checks its
-                    // client again, and a client that passes no more loses
-                    // the connection at once, with what it has in flight.
-                    // A client whose certificate ran out of date is told to
-                    // dial again, and keeps what it has in flight.
+                    // Listed for as long as it lives: a client that passes no more loses the
+                    // connection at once.
                     let listed = peer_rules.as_ref().map(|rules| {
                         let (_, session) = stream.get_ref().get_ref().get_ref();
                         rules.list(session.peer_certificates().unwrap_or_default())
@@ -630,10 +618,8 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                         }
                     });
                     let mut retiring = false;
-                    // An upgraded connection (a WebSocket) leaves this task:
-                    // the task of the upgrade holds the stream from then
-                    // on. So the stream itself carries the client's place
-                    // on the list, and fails once the client passes no more.
+                    // An upgraded connection (a WebSocket) leaves this task, so the stream itself
+                    // carries the client's place on the list.
                     let stream = match live {
                         Some(live) => EitherStream::Left(live.guard(stream)),
                         None => EitherStream::Right(stream),
@@ -644,9 +630,6 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                     loop {
                         tokio::select! {
                             biased;
-                            // Ahead of the connection, which the refusal
-                            // fails as well: the line below names the
-                            // reason.
                             refusal = &mut refused => {
                                 warn!(
                                     %remote_addr,
@@ -655,14 +638,9 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                                 );
                             }
                             _ = &mut conn => {}
-                            // The client's certificate ran out of date. One
-                            // that renewed in time holds another by now,
-                            // which only a new handshake shows. So the
-                            // connection takes no new request: HTTP/2 tells
-                            // the client to dial again, and HTTP/1.1 closes
-                            // after the answer in flight. What is in flight
-                            // goes on, until the refusal that ends the time
-                            // it has to finish.
+                            // The connection takes no new request: HTTP/2 tells the client to dial
+                            // again, and HTTP/1.1 closes after the answer in flight. What is in
+                            // flight goes on, until the refusal that ends its time.
                             () = &mut retired, if !retiring => {
                                 info!(
                                     %remote_addr,

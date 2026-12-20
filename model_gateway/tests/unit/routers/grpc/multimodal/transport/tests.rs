@@ -695,9 +695,6 @@ fn the_pools_answer_the_one_runtime_their_workers_run() {
     }
 }
 
-/// A worker's own transport mode stands before the router's, except in a
-/// router that keeps every tensor on its gRPC connections: there the mode
-/// is inline, whatever the worker's spec or the router's own default says.
 #[test]
 fn a_router_that_keeps_tensors_inline_takes_no_workers_own_transport() {
     let defaults = |inline_only| MmTransportDefaults {

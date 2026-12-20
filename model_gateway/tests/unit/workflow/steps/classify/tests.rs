@@ -172,13 +172,6 @@ async fn inference_pool_worker_classifies_as_local_without_probing_backend() {
     );
 }
 
-/// A `grpcs://` worker that names no runtime is local with no probe: the
-/// probes ask over plain HTTP, the last with the worker's API key. A host
-/// that requires TLS to its workers probes no other worker either: it
-/// refuses the worker ahead of the probes. A keyed `grpc://` worker is one
-/// no host probes: its key states it local, and the detection step refuses
-/// it for such a host. A listener at the address counts no connection in
-/// any of these cases, and one where the host does probe.
 #[tokio::test]
 async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
     use std::sync::{
@@ -247,8 +240,6 @@ async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 0, "a grpcs:// worker");
 
-    // A worker the host would probe is refused ahead of the probes, with
-    // a key or without.
     for spec in [
         keyed(format!("http://{addr}")),
         WorkerSpec::new(format!("http://{addr}")),
@@ -262,9 +253,6 @@ async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
         assert!(message.contains(ONLY_GRPCS_WORKERS), "{message}");
         assert_eq!(kind, None);
     }
-    // A keyed `grpc://` worker is probed by no host: its key states it
-    // local. This step sends it nothing, and the detection step, the next
-    // of a local worker, refuses it for a host that requires TLS.
     let (result, kind) = classify(format!("grpc://{addr}"), tls_only()).await;
     assert!(matches!(result, Ok(StepResult::Success)), "{result:?}");
     assert_eq!(kind, Some(WorkerKind::Local));
@@ -274,10 +262,6 @@ async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
         "a host that requires TLS to its workers"
     );
 
-    // An external worker is reached over HTTP, so its steps would dial
-    // the address in plaintext. At a grpcs:// URL it is refused by any
-    // host, and a host that requires TLS refuses it at every URL: the
-    // step that refuses for such a host is no step of an external worker.
     let external = |url: String| {
         let mut spec = keyed(url);
         spec.runtime_type = RuntimeType::External;
@@ -300,7 +284,6 @@ async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
         assert_eq!(kind, None, "{url}");
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 0, "an external worker");
-    // Without the requirement an external worker at an HTTP URL is one.
     let (result, kind) =
         classify_spec(external(format!("http://{addr}")), RouterConfig::default()).await;
     assert!(matches!(result, Ok(StepResult::Success)), "{result:?}");

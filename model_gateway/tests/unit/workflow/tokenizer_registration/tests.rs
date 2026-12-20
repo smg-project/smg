@@ -1380,11 +1380,6 @@ fn dp_ranks_with_distinct_runtime_or_api_key_remain_separate_tokenizer_workers()
     );
 }
 
-/// Two workers of one engine address that go by other names are two
-/// sources: a connection is bound to its worker's names, and an engine whose
-/// certificate names the model by an alias passes the dial of the worker
-/// that lists the alias alone. Workers that go by the same names, in
-/// whatever order, are one source.
 #[test]
 fn workers_of_one_address_under_other_names_remain_separate_tokenizer_workers() {
     let workers = WorkerRegistry::new();

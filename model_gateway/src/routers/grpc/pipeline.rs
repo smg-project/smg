@@ -109,9 +109,8 @@ pub(crate) struct PipelineDeps {
     /// `--grouped-dp-sticky`: whether, and how, an attempt pins a sticky
     /// request to one engine of a grouped data-parallel worker.
     grouped_dp_sticky: GroupedDpSticky,
-    /// Whether a request may ask for its decision record in the
-    /// `x-smg-cache-trace` response header. Off under `--require-peer-tls`:
-    /// the record leaves with the answer and names the workers considered.
+    /// Whether a request may ask for its decision record in the `x-smg-cache-trace` response
+    /// header. Off under `--require-peer-tls`: the record names the workers considered.
     trace_header: bool,
 }
 
@@ -136,8 +135,6 @@ impl PipelineDeps {
         }
     }
 
-    /// Whether a request's `x-smg-cache-trace: 1` header gets it its
-    /// decision record in the response (it does unless this says no).
     #[must_use]
     pub(crate) fn with_trace_header(mut self, allowed: bool) -> Self {
         self.trace_header = allowed;
@@ -213,8 +210,6 @@ pub(crate) struct RequestPipeline {
     /// How each attempt pins a sticky request to an engine of a grouped
     /// data-parallel worker.
     grouped_dp_sticky: GroupedDpSticky,
-    /// Whether a request may ask for its decision record in the response
-    /// (`PipelineDeps::with_trace_header`).
     trace_header: bool,
 }
 

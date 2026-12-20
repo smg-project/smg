@@ -1078,10 +1078,9 @@ impl CliArgs {
     /// setting). The connection mode and startup worker runtime belong to it:
     /// worker URLs normally decide the transport, while native SGLang EPD pins
     /// gRPC and `RuntimeType::Sglang`, and a pair's document follows it. So
-    /// does `--require-peer-tls`, which says what worker URLs pass. A
-    /// start's assembly builds on the routing part and `--print-policy-spec`
-    /// converts it alone, so the two read one routing part. No file is read
-    /// here.
+    /// does `--require-peer-tls` (what worker URLs pass). A start's assembly
+    /// builds on the routing part and `--print-policy-spec` converts it alone,
+    /// so the two read one routing part. No file is read here.
     ///
     /// The part holds what the document's caps are read from as well
     /// (`RouterConfig::policy_document`): the priority scheduler's default

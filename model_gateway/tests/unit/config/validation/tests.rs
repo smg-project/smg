@@ -2688,9 +2688,6 @@ fn test_validate_grpc_with_model_path() {
     assert_eq!(config.worker_key_for("grpc://worker:50051"), None);
 }
 
-/// The gateway's own key guards its routes. A `grpcs://` worker is handed
-/// none, as a `grpc://` one is: the worker channel sends no key under TLS
-/// either, and a keyed gRPC worker is refused.
 #[test]
 fn test_the_gateways_key_goes_to_no_grpcs_worker() {
     let mut config = RouterConfig::new(
@@ -2707,8 +2704,6 @@ fn test_the_gateways_key_goes_to_no_grpcs_worker() {
     );
 }
 
-/// A gRPC worker over TLS passes the start-up validation of a
-/// configuration that holds every part of its dial, and of no other.
 #[test]
 fn test_validate_grpcs_worker_url_is_taken_with_every_part_of_the_dial() {
     let dial = WorkerTlsSourcePaths {
@@ -2767,8 +2762,6 @@ fn test_validate_grpcs_worker_url_is_taken_with_every_part_of_the_dial() {
     }
 }
 
-/// A configuration with the switch on and the peer rules at both of the
-/// gateway's ends: its HTTPS listener's, and its workers'.
 fn under_the_peer_tls_switch() -> RouterConfig {
     let mut config = RouterConfig::new(
         RoutingMode::Regular {
@@ -2788,7 +2781,6 @@ fn under_the_peer_tls_switch() -> RouterConfig {
             ..PeerRules::default()
         },
     }));
-    // As a start holds them: each file by its path and by what it read.
     config.server_cert = Some(b"certificate".to_vec());
     config.server_cert_path = Some("server.pem".into());
     config.server_key = Some(b"key".to_vec());
@@ -2805,12 +2797,6 @@ fn under_the_peer_tls_switch() -> RouterConfig {
     config
 }
 
-/// The listener's peer rules stand on files: its certificate, its key and
-/// the client CA certificates by their paths, and a name. Rules set beside
-/// less are refused, with the switch on or off: the listener would
-/// otherwise run under its other TLS settings, with no name and no serial
-/// checked. A configuration holds the three as loaded bytes with no path
-/// when a host hands them over itself.
 #[test]
 fn listener_peer_rules_without_the_files_they_stand_on_are_refused() {
     let complete = || {
@@ -2848,14 +2834,11 @@ fn listener_peer_rules_without_the_files_they_stand_on_are_refused() {
             "{case}: {text}"
         );
 
-        // Without rules the same listener is an ordinary one.
         config.server_peer_rules = None;
         ConfigValidator::validate_server_tls(&config).expect(case);
     }
 }
 
-/// The switch's check of `config` in a process whose environment holds
-/// `variables` and no other.
 fn peer_tls_switch_check(config: &RouterConfig, variables: &[(&str, &str)]) -> ConfigResult<()> {
     ConfigValidator::validate_peer_tls_switch(config, &|name| {
         variables
@@ -2865,9 +2848,6 @@ fn peer_tls_switch_check(config: &RouterConfig, variables: &[(&str, &str)]) -> C
     })
 }
 
-/// With the switch on, a configuration passes only with the peer rules at
-/// both ends, and the refusal names the flags of the end that lacks them.
-/// With the switch off, the same configurations all pass.
 #[test]
 fn with_the_switch_on_a_configuration_needs_the_tls_settings_of_both_ends() {
     peer_tls_switch_check(&under_the_peer_tls_switch(), &[]).expect("both ends under the rules");
@@ -2932,9 +2912,6 @@ fn with_the_switch_on_a_configuration_needs_the_tls_settings_of_both_ends() {
     }
 }
 
-/// With the switch on, each feature that carries request text outside the
-/// connections under the peer rules is refused by name, whether a flag or
-/// an environment variable sets it. With the switch off, none is.
 #[test]
 fn with_the_switch_on_each_listed_feature_is_refused() {
     type Change = fn(&mut RouterConfig);
@@ -3070,7 +3047,6 @@ fn with_the_switch_on_each_listed_feature_is_refused() {
         peer_tls_switch_check(&config, &variables).expect(feature);
     }
 
-    // What leaves each of them as it is by default passes with the switch on.
     let mut config = under_the_peer_tls_switch();
     config.multimodal_tensor_transport = Some(TransportMode::Inline);
     config.history_backend = HistoryBackend::None;
@@ -3087,8 +3063,6 @@ fn with_the_switch_on_each_listed_feature_is_refused() {
     .expect("the defaults, written out");
 }
 
-/// With the switch on, start-up refuses a worker of every scheme but
-/// `grpcs://`, in every list of workers a mode holds.
 #[test]
 fn with_the_switch_on_a_plaintext_worker_is_refused_at_start_up() {
     let config = under_the_peer_tls_switch();

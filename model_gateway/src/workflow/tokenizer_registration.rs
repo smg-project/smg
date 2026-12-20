@@ -522,9 +522,8 @@ struct TokenizerWorkerKey {
     base_url: String,
     runtime: RuntimeType,
     dial_auth: Result<Option<Arc<str>>, ()>,
-    /// The names the worker's connection is bound to. Where the dial reads a model from the
-    /// engine's certificate, the engine passes for a worker that goes by that name, and is
-    /// refused for one that does not.
+    /// The names the worker's connection is bound to: where the dial reads a model from the
+    /// engine's certificate, the engine passes only for a worker that goes by that name.
     model_names: BTreeSet<String>,
 }
 

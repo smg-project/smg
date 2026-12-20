@@ -1371,10 +1371,8 @@ impl AppContextBuilder {
         let orchestrator = McpOrchestrator::new(config)
             .await
             .map_err(|e| format!("Failed to initialize MCP orchestrator: {e}"))?;
-        // A gateway that requires peer TLS starts with no MCP server of its
-        // configuration (the validator refuses one), and connects to none a
-        // request names for itself: what a request carries leaves over the
-        // connections under the peer rules alone.
+        // A gateway that requires peer TLS connects to no MCP server a request names for itself:
+        // what a request carries leaves over the connections under the peer rules alone.
         if router_config.require_peer_tls {
             orchestrator.refuse_servers();
         }

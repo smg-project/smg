@@ -78,7 +78,6 @@ impl GrpcClient {
         }
     }
 
-    /// The channel every call of the client goes over.
     pub fn channel(&self) -> &Channel {
         match self {
             Self::Sglang(client) => client.channel(),
