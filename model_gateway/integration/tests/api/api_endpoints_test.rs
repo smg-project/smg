@@ -2873,3 +2873,279 @@ mod validated_body_tests {
         ctx.shutdown().await;
     }
 }
+
+#[cfg(test)]
+mod openapi_admin_schema_tests {
+    use axum::{http::StatusCode, response::IntoResponse};
+    use serde_json::Value;
+    use smg_worker::worker::{FlushCacheResult, ProfileResult};
+
+    fn validate_against_schema(
+        doc: &Value,
+        schema: &Value,
+        instance: &Value,
+        at: &str,
+    ) -> Result<(), String> {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let name = reference
+                .strip_prefix("#/components/schemas/")
+                .ok_or_else(|| format!("{at}: unsupported $ref {reference}"))?;
+            let target = doc["components"]["schemas"]
+                .get(name)
+                .ok_or_else(|| format!("{at}: unresolved $ref {reference}"))?;
+            return validate_against_schema(doc, target, instance, at);
+        }
+
+        if let Some(expected_type) = schema.get("type") {
+            let allowed: Vec<&str> = match expected_type {
+                Value::String(kind) => vec![kind.as_str()],
+                Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+                other => return Err(format!("{at}: unexpected schema type {other}")),
+            };
+            let matched = allowed.iter().any(|kind| match *kind {
+                "object" => instance.is_object(),
+                "array" => instance.is_array(),
+                "string" => instance.is_string(),
+                "integer" => instance.is_i64() || instance.is_u64(),
+                "number" => instance.is_number(),
+                "boolean" => instance.is_boolean(),
+                "null" => instance.is_null(),
+                _ => false,
+            });
+            if !matched {
+                return Err(format!(
+                    "{at}: expected type {expected_type}, got {instance}"
+                ));
+            }
+        }
+
+        if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+            if !allowed.contains(instance) {
+                return Err(format!(
+                    "{at}: value {instance} not in enum {}",
+                    Value::Array(allowed.clone())
+                ));
+            }
+        }
+
+        if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
+            if let Some(actual) = instance.as_f64() {
+                if actual < minimum {
+                    return Err(format!("{at}: value {actual} is below minimum {minimum}"));
+                }
+            }
+        }
+
+        if let Some(obj) = instance.as_object() {
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for field in required.iter().filter_map(Value::as_str) {
+                    if !obj.contains_key(field) {
+                        return Err(format!("{at}: missing required property `{field}`"));
+                    }
+                }
+            }
+            let properties = schema.get("properties").and_then(Value::as_object);
+            if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                for key in obj.keys() {
+                    if !properties.is_some_and(|props| props.contains_key(key)) {
+                        return Err(format!("{at}: unexpected property `{key}`"));
+                    }
+                }
+            }
+            if let Some(props) = properties {
+                for (key, value) in obj {
+                    if let Some(prop_schema) = props.get(key) {
+                        validate_against_schema(doc, prop_schema, value, &format!("{at}.{key}"))?;
+                    }
+                }
+            }
+        }
+
+        if let Some(arr) = instance.as_array() {
+            if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) < min_items {
+                    return Err(format!(
+                        "{at}: array length {} is below minItems {min_items}",
+                        arr.len()
+                    ));
+                }
+            }
+            if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) > max_items {
+                    return Err(format!(
+                        "{at}: array length {} exceeds maxItems {max_items}",
+                        arr.len()
+                    ));
+                }
+            }
+            if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+                for (idx, item_schema) in prefix.iter().enumerate() {
+                    if let Some(item) = arr.get(idx) {
+                        validate_against_schema(doc, item_schema, item, &format!("{at}[{idx}]"))?;
+                    }
+                }
+            }
+            if let Some(item_schema) = schema.get("items") {
+                for (idx, item) in arr.iter().enumerate() {
+                    validate_against_schema(doc, item_schema, item, &format!("{at}[{idx}]"))?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn read_wire_response(
+        response: axum::response::Response,
+    ) -> Result<(StatusCode, Value), String> {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .map_err(|err| format!("failed to read body: {err}"))?;
+        let body = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("failed to parse JSON body: {err}"))?;
+        Ok((status, body))
+    }
+
+    fn check_route_response(
+        doc: &Value,
+        path: &str,
+        status: StatusCode,
+        body: &Value,
+        case: &str,
+    ) -> Result<(), String> {
+        let status_key = status.as_u16().to_string();
+        let schema = doc["paths"][path]["post"]["responses"][&status_key]["content"]
+            ["application/json"]
+            .get("schema")
+            .filter(|schema| schema.is_object())
+            .ok_or_else(|| {
+                format!("{case}: POST {path} missing OpenAPI response schema for {status_key}")
+            })?;
+        validate_against_schema(doc, schema, body, &format!("{case} ({path} {status_key})"))
+    }
+
+    #[tokio::test]
+    async fn flush_cache_and_profile_wire_responses_match_openapi_schemas() {
+        let doc = serde_json::to_value(openapi_gen::document().expect("openapi doc"))
+            .expect("serialize openapi doc");
+
+        let flush_cases = [
+            (
+                "flush 200 all ok",
+                StatusCode::OK,
+                FlushCacheResult {
+                    successful: vec!["http://***@w1:8000".to_string()],
+                    failed: vec![],
+                    total_workers: 2,
+                    http_workers: 1,
+                    grpc_workers: 0,
+                    zmq_workers: 1,
+                    message: "Successfully flushed cache on all 1 workers".to_string(),
+                },
+            ),
+            (
+                "flush 200 no workers",
+                StatusCode::OK,
+                FlushCacheResult {
+                    successful: vec![],
+                    failed: vec![],
+                    total_workers: 0,
+                    http_workers: 0,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "No workers available for cache flush".to_string(),
+                },
+            ),
+            (
+                "flush 206 partial",
+                StatusCode::PARTIAL_CONTENT,
+                FlushCacheResult {
+                    successful: vec!["http://***@w1:8000".to_string()],
+                    failed: vec![("http://***@w2:8000".to_string(), "timeout".to_string())],
+                    total_workers: 2,
+                    http_workers: 2,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "Cache flush: 1 succeeded, 1 failed".to_string(),
+                },
+            ),
+            (
+                "flush 206 all failed",
+                StatusCode::PARTIAL_CONTENT,
+                FlushCacheResult {
+                    successful: vec![],
+                    failed: vec![("http://***@w2:8000".to_string(), "refused".to_string())],
+                    total_workers: 1,
+                    http_workers: 1,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "Cache flush: 0 succeeded, 1 failed".to_string(),
+                },
+            ),
+        ];
+
+        for (case, expected_status, result) in flush_cases {
+            let (status, body) = read_wire_response(result.into_response())
+                .await
+                .expect("flush wire response");
+            assert_eq!(status, expected_status, "{case}: {body}");
+            check_route_response(&doc, "/flush_cache", status, &body, case)
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+        }
+
+        let profile_cases = [
+            (
+                "profile 200 all ok",
+                StatusCode::OK,
+                ProfileResult {
+                    successful: vec!["http://w1:8000".to_string()],
+                    failed: vec![],
+                    total_workers: 1,
+                    message: "Successfully started profiling on all 1 workers".to_string(),
+                },
+            ),
+            (
+                "profile 206 partial",
+                StatusCode::PARTIAL_CONTENT,
+                ProfileResult {
+                    successful: vec!["http://w1:8000".to_string()],
+                    failed: vec![("http://w2:8000".to_string(), "timeout".to_string())],
+                    total_workers: 2,
+                    message: "Profile start: 1 succeeded, 1 failed".to_string(),
+                },
+            ),
+            (
+                "profile 206 all failed",
+                StatusCode::PARTIAL_CONTENT,
+                ProfileResult {
+                    successful: vec![],
+                    failed: vec![("http://w2:8000".to_string(), "refused".to_string())],
+                    total_workers: 1,
+                    message: "Profile start: 0 succeeded, 1 failed".to_string(),
+                },
+            ),
+            (
+                "profile 404 no workers",
+                StatusCode::NOT_FOUND,
+                ProfileResult {
+                    successful: vec![],
+                    failed: vec![],
+                    total_workers: 0,
+                    message: "No workers available for profiling".to_string(),
+                },
+            ),
+        ];
+
+        for (case, expected_status, result) in profile_cases {
+            let (status, body) = read_wire_response(result.into_response())
+                .await
+                .expect("profile wire response");
+            assert_eq!(status, expected_status, "{case}: {body}");
+            for path in ["/start_profile", "/stop_profile"] {
+                check_route_response(&doc, path, status, &body, case)
+                    .unwrap_or_else(|err| panic!("{err}; body={body}"));
+            }
+        }
+    }
+}

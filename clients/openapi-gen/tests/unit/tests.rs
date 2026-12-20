@@ -205,3 +205,468 @@ fn the_loads_routes_refuse_in_the_worker_envelope() {
         assert!(responses["4XX"].is_null(), "{path}: {responses}");
     }
 }
+
+fn validate_against_schema(
+    doc: &Value,
+    schema: &Value,
+    instance: &Value,
+    at: &str,
+) -> Result<(), String> {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let name = reference
+            .strip_prefix("#/components/schemas/")
+            .ok_or_else(|| format!("{at}: unsupported $ref {reference}"))?;
+        let target = doc["components"]["schemas"]
+            .get(name)
+            .ok_or_else(|| format!("{at}: unresolved $ref {reference}"))?;
+        return validate_against_schema(doc, target, instance, at);
+    }
+
+    if let Some(expected_type) = schema.get("type") {
+        let allowed: Vec<&str> = match expected_type {
+            Value::String(kind) => vec![kind.as_str()],
+            Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+            other => return Err(format!("{at}: unexpected schema type {other}")),
+        };
+        let matched = allowed.iter().any(|kind| match *kind {
+            "object" => instance.is_object(),
+            "array" => instance.is_array(),
+            "string" => instance.is_string(),
+            "integer" => instance.is_i64() || instance.is_u64(),
+            "number" => instance.is_number(),
+            "boolean" => instance.is_boolean(),
+            "null" => instance.is_null(),
+            _ => false,
+        });
+        if !matched {
+            return Err(format!(
+                "{at}: expected type {expected_type}, got {instance}"
+            ));
+        }
+    }
+
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        if !allowed.contains(instance) {
+            return Err(format!(
+                "{at}: value {instance} not in enum {}",
+                Value::Array(allowed.clone())
+            ));
+        }
+    }
+
+    if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
+        if let Some(actual) = instance.as_f64() {
+            if actual < minimum {
+                return Err(format!("{at}: value {actual} is below minimum {minimum}"));
+            }
+        }
+    }
+
+    if let Some(obj) = instance.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(field) {
+                    return Err(format!("{at}: missing required property `{field}`"));
+                }
+            }
+        }
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+            for key in obj.keys() {
+                if !properties.is_some_and(|props| props.contains_key(key)) {
+                    return Err(format!("{at}: unexpected property `{key}`"));
+                }
+            }
+        }
+        if let Some(props) = properties {
+            for (key, value) in obj {
+                if let Some(prop_schema) = props.get(key) {
+                    validate_against_schema(doc, prop_schema, value, &format!("{at}.{key}"))?;
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = instance.as_array() {
+        if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) < min_items {
+                return Err(format!(
+                    "{at}: array length {} is below minItems {min_items}",
+                    arr.len()
+                ));
+            }
+        }
+        if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) > max_items {
+                return Err(format!(
+                    "{at}: array length {} exceeds maxItems {max_items}",
+                    arr.len()
+                ));
+            }
+        }
+        if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+            for (idx, item_schema) in prefix.iter().enumerate() {
+                if let Some(item) = arr.get(idx) {
+                    validate_against_schema(doc, item_schema, item, &format!("{at}[{idx}]"))?;
+                }
+            }
+        }
+        if let Some(item_schema) = schema.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_against_schema(doc, item_schema, item, &format!("{at}[{idx}]"))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn response_schema<'a>(
+    doc: &'a Value,
+    path: &str,
+    method: &str,
+    status: &str,
+) -> Result<&'a Value, String> {
+    doc["paths"][path][method]["responses"][status]["content"]["application/json"]
+        .get("schema")
+        .filter(|schema| schema.is_object())
+        .ok_or_else(|| format!("{method} {path} {status}: missing application/json schema"))
+}
+
+#[test]
+fn flush_cache_responses_match_wire_shapes_for_200_206_and_500() {
+    let doc = document_value();
+    let responses = doc["paths"]["/flush_cache"]["post"]["responses"]
+        .as_object()
+        .expect("/flush_cache responses");
+    let statuses: BTreeSet<&str> = responses.keys().map(String::as_str).collect();
+    assert_eq!(statuses, BTreeSet::from(["200", "206", "500"]));
+
+    let ok_schema = response_schema(&doc, "/flush_cache", "post", "200").expect("200 schema");
+    let partial_schema = response_schema(&doc, "/flush_cache", "post", "206").expect("206 schema");
+    let err_schema = response_schema(&doc, "/flush_cache", "post", "500").expect("500 schema");
+    for (status, schema) in [
+        ("200", ok_schema),
+        ("206", partial_schema),
+        ("500", err_schema),
+    ] {
+        assert!(
+            schema.get("$ref").is_none(),
+            "/flush_cache {status} should declare an inline wire schema: {schema}"
+        );
+    }
+
+    let ok_body = json!({
+        "status": "success",
+        "message": "Successfully flushed cache on all 2 workers",
+        "workers_flushed": 2,
+        "total_http_workers": 1,
+        "total_grpc_workers": 1,
+        "total_zmq_workers_skipped": 0,
+        "total_workers": 2
+    });
+    let zero_workers_body = json!({
+        "status": "success",
+        "message": "No cache-flush-capable workers available (1 ZMQ workers skipped: no cache-flush RPC)",
+        "workers_flushed": 0,
+        "total_http_workers": 0,
+        "total_grpc_workers": 0,
+        "total_zmq_workers_skipped": 1,
+        "total_workers": 1
+    });
+    let partial_body = json!({
+        "status": "partial_success",
+        "message": "Cache flush: 1 succeeded, 1 failed",
+        "workers_flushed": 1,
+        "total_http_workers": 2,
+        "total_grpc_workers": 0,
+        "total_zmq_workers_skipped": 0,
+        "total_workers": 2,
+        "successful": ["http://***@worker1:8000"],
+        "failed": [{"worker": "http://***@worker2:8000", "error": "timeout"}]
+    });
+    let err_all_ok_body = json!({
+        "status": "error",
+        "message": "Successfully flushed cache on all 1 workers; gateway cache cleanup failed: task panicked",
+        "cache_cleanup_error": "task panicked",
+        "workers_flushed": 1,
+        "total_http_workers": 1,
+        "total_grpc_workers": 0,
+        "total_zmq_workers_skipped": 0,
+        "total_workers": 1,
+        "successful": ["http://***@worker1:8000"],
+        "failed": []
+    });
+    let err_partial_body = json!({
+        "status": "error",
+        "message": "Cache flush: 1 succeeded, 1 failed; gateway cache cleanup failed: task panicked",
+        "cache_cleanup_error": "task panicked",
+        "workers_flushed": 1,
+        "total_http_workers": 2,
+        "total_grpc_workers": 0,
+        "total_zmq_workers_skipped": 0,
+        "total_workers": 2,
+        "successful": ["http://***@worker1:8000"],
+        "failed": [{"worker": "http://***@worker2:8000", "error": "timeout"}]
+    });
+
+    for (label, schema, body) in [
+        ("200", ok_schema, &ok_body),
+        ("200 zero workers", ok_schema, &zero_workers_body),
+        ("206", partial_schema, &partial_body),
+        ("500 all ok", err_schema, &err_all_ok_body),
+        ("500 partial", err_schema, &err_partial_body),
+    ] {
+        validate_against_schema(&doc, schema, body, label)
+            .unwrap_or_else(|err| panic!("valid {label} body rejected: {err}"));
+    }
+
+    let mut ok_with_extra = ok_body.clone();
+    ok_with_extra["successful"] = json!([]);
+    assert!(
+        validate_against_schema(&doc, ok_schema, &ok_with_extra, "200 extra")
+            .unwrap_err()
+            .contains("unexpected property `successful`")
+    );
+
+    let legacy_struct_shape = json!({
+        "successful": ["http://worker1:8000"],
+        "failed": [["http://worker2:8000", "timeout"]],
+        "total_workers": 2,
+        "http_workers": 2,
+        "grpc_workers": 0,
+        "zmq_workers": 0,
+        "message": "old shape"
+    });
+    assert!(
+        validate_against_schema(&doc, ok_schema, &legacy_struct_shape, "200 legacy")
+            .unwrap_err()
+            .contains("missing required property `status`")
+    );
+
+    let mut ok_negative = ok_body;
+    ok_negative["workers_flushed"] = json!(-1);
+    assert!(
+        validate_against_schema(&doc, ok_schema, &ok_negative, "200 negative")
+            .unwrap_err()
+            .contains("below minimum")
+    );
+
+    let mut partial_tuple_failed = partial_body.clone();
+    partial_tuple_failed["failed"] = json!([["http://worker2:8000", "timeout"]]);
+    assert!(
+        validate_against_schema(&doc, partial_schema, &partial_tuple_failed, "206 tuple")
+            .unwrap_err()
+            .contains("expected type \"object\"")
+    );
+
+    let mut partial_empty_failed = partial_body.clone();
+    partial_empty_failed["failed"] = json!([]);
+    assert!(
+        validate_against_schema(&doc, partial_schema, &partial_empty_failed, "206 empty")
+            .unwrap_err()
+            .contains("below minItems 1")
+    );
+
+    let mut partial_wrong_status = partial_body;
+    partial_wrong_status["status"] = json!("success");
+    assert!(
+        validate_against_schema(&doc, partial_schema, &partial_wrong_status, "206 status")
+            .unwrap_err()
+            .contains("not in enum")
+    );
+
+    let mut err_missing_cleanup = err_all_ok_body.clone();
+    err_missing_cleanup
+        .as_object_mut()
+        .expect("500 object")
+        .remove("cache_cleanup_error");
+    assert!(
+        validate_against_schema(&doc, err_schema, &err_missing_cleanup, "500 missing")
+            .unwrap_err()
+            .contains("missing required property `cache_cleanup_error`")
+    );
+
+    let mut err_wrong_status = err_all_ok_body.clone();
+    err_wrong_status["status"] = json!("partial_success");
+    assert!(
+        validate_against_schema(&doc, err_schema, &err_wrong_status, "500 status")
+            .unwrap_err()
+            .contains("not in enum")
+    );
+
+    let mut err_tuple_failed = err_all_ok_body;
+    err_tuple_failed["failed"] = json!([["http://worker2:8000", "timeout"]]);
+    assert!(
+        validate_against_schema(&doc, err_schema, &err_tuple_failed, "500 tuple")
+            .unwrap_err()
+            .contains("expected type \"object\"")
+    );
+
+    for (status, schema) in [("206", partial_schema), ("500", err_schema)] {
+        let successful_desc = schema["properties"]["successful"]["description"]
+            .as_str()
+            .expect("successful description");
+        let failed_worker_desc = schema["properties"]["failed"]["items"]["properties"]["worker"]
+            ["description"]
+            .as_str()
+            .expect("failed worker description");
+        for desc in [successful_desc, failed_worker_desc] {
+            assert!(
+                desc.contains("credentials") && desc.contains("query"),
+                "/flush_cache {status} description should explain URL masking: {desc}"
+            );
+        }
+    }
+}
+
+#[test]
+fn profile_routes_responses_match_wire_shapes_for_200_206_and_404() {
+    let doc = document_value();
+
+    let ok_body = json!({
+        "status": "success",
+        "message": "Successfully started profiling on all 2 workers",
+        "workers_profiled": 2,
+        "total_workers": 2
+    });
+    let partial_body = json!({
+        "status": "partial_success",
+        "message": "Profile start: 1 succeeded, 1 failed",
+        "workers_profiled": 1,
+        "total_workers": 2,
+        "successful": ["http://worker1:8000"],
+        "failed": [{"worker": "http://worker2:8000", "error": "timeout"}]
+    });
+    let not_found_body = json!({
+        "status": "error",
+        "message": "No workers available for profiling",
+        "workers_profiled": 0,
+        "total_workers": 0
+    });
+
+    for (path, req_ref) in [
+        ("/start_profile", "#/components/schemas/StartProfileRequest"),
+        ("/stop_profile", "#/components/schemas/StopProfileRequest"),
+    ] {
+        let op = &doc["paths"][path]["post"];
+        assert_eq!(
+            op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            json!(req_ref),
+            "{path} request body ref"
+        );
+        let responses = op["responses"].as_object().expect("profile responses");
+        let statuses: BTreeSet<&str> = responses.keys().map(String::as_str).collect();
+        assert_eq!(statuses, BTreeSet::from(["200", "206", "404"]), "{path}");
+
+        let ok_schema = response_schema(&doc, path, "post", "200").expect("200 schema");
+        let partial_schema = response_schema(&doc, path, "post", "206").expect("206 schema");
+        let not_found_schema = response_schema(&doc, path, "post", "404").expect("404 schema");
+        for (status, schema) in [
+            ("200", ok_schema),
+            ("206", partial_schema),
+            ("404", not_found_schema),
+        ] {
+            assert!(
+                schema.get("$ref").is_none(),
+                "{path} {status} should declare an inline wire schema: {schema}"
+            );
+        }
+
+        for (label, schema, body) in [
+            ("200", ok_schema, &ok_body),
+            ("206", partial_schema, &partial_body),
+            ("404", not_found_schema, &not_found_body),
+        ] {
+            validate_against_schema(&doc, schema, body, &format!("{path} {label}"))
+                .unwrap_or_else(|err| panic!("valid {path} {label} body rejected: {err}"));
+        }
+
+        let mut ok_with_extra = ok_body.clone();
+        ok_with_extra["successful"] = json!([]);
+        assert!(
+            validate_against_schema(&doc, ok_schema, &ok_with_extra, "200 extra")
+                .unwrap_err()
+                .contains("unexpected property `successful`")
+        );
+
+        let mut ok_negative = ok_body.clone();
+        ok_negative["workers_profiled"] = json!(-1);
+        assert!(
+            validate_against_schema(&doc, ok_schema, &ok_negative, "200 negative")
+                .unwrap_err()
+                .contains("below minimum")
+        );
+
+        let mut partial_tuple = partial_body.clone();
+        partial_tuple["failed"] = json!([["http://worker2:8000", "timeout"]]);
+        assert!(
+            validate_against_schema(&doc, partial_schema, &partial_tuple, "206 tuple")
+                .unwrap_err()
+                .contains("expected type \"object\"")
+        );
+
+        let mut partial_empty = partial_body.clone();
+        partial_empty["failed"] = json!([]);
+        assert!(
+            validate_against_schema(&doc, partial_schema, &partial_empty, "206 empty")
+                .unwrap_err()
+                .contains("below minItems 1")
+        );
+
+        let mut partial_wrong_status = partial_body.clone();
+        partial_wrong_status["status"] = json!("success");
+        assert!(
+            validate_against_schema(&doc, partial_schema, &partial_wrong_status, "206 status")
+                .unwrap_err()
+                .contains("not in enum")
+        );
+
+        let mut not_found_wrong_status = not_found_body.clone();
+        not_found_wrong_status["status"] = json!("success");
+        assert!(validate_against_schema(
+            &doc,
+            not_found_schema,
+            &not_found_wrong_status,
+            "404 status"
+        )
+        .unwrap_err()
+        .contains("not in enum"));
+
+        let mut not_found_with_extra = not_found_body.clone();
+        not_found_with_extra["failed"] = json!([]);
+        assert!(validate_against_schema(
+            &doc,
+            not_found_schema,
+            &not_found_with_extra,
+            "404 extra"
+        )
+        .unwrap_err()
+        .contains("unexpected property `failed`"));
+    }
+}
+
+#[test]
+fn flush_cache_and_profile_do_not_expose_internal_rust_struct_schemas_or_wording() {
+    let doc = document_value();
+    let schemas = doc["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas");
+    assert!(
+        !schemas.contains_key("FlushCacheResult"),
+        "FlushCacheResult wire-mismatched struct schema should not be emitted"
+    );
+    assert!(
+        !schemas.contains_key("ProfileResult"),
+        "ProfileResult wire-mismatched struct schema should not be emitted"
+    );
+    let rendered = serde_json::to_string(&doc).expect("serialize doc");
+    assert!(
+        !rendered.contains("redacted_url"),
+        "OpenAPI document leaked Rust method name `redacted_url`"
+    );
+    assert!(
+        !rendered.contains("registry key"),
+        "OpenAPI document leaked internal wording `registry key`"
+    );
+}
