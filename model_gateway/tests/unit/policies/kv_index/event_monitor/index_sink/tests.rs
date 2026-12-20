@@ -3,6 +3,8 @@ use smg_worker::kv_events::{batch_facts, batch_rank};
 
 use super::*;
 
+mod connection_reset;
+
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     KvEventBatch {
         sequence_number: sequence,
