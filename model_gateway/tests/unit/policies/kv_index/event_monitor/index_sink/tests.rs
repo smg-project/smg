@@ -1564,9 +1564,6 @@ fn stale_shared_open_does_not_steal_or_overwrite_newer_pending_enrollment() {
 
 #[test]
 fn re_preparing_a_pending_engine_carries_over_queued_members() {
-    use crate::observability::logging::test_support::every_line;
-
-    let logs = every_line();
     let engine = "grpc://re-prepare:9000";
     let rank0 = format!("{engine}@0");
     let rank1 = format!("{engine}@1");
@@ -1585,10 +1582,83 @@ fn re_preparing_a_pending_engine_carries_over_queued_members() {
         index.worker_id(&rank1).is_some(),
         "members queued before re-prepare must carry over to the new reservation"
     );
+    drop(row);
+    assert_eq!(sink.engine_rows.lock().len(), 0);
+}
+
+#[test]
+fn preparing_over_an_open_row_warns_and_leaves_a_pending_reservation() {
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
+    let engine = "grpc://prepare-over-open:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    let initial = sink.prepare_engine(engine);
+    let row = sink
+        .open(Arc::clone(&index), "m", &rank0, Some(0), Some(initial))
+        .expect("open initial shared row");
 
     let replacement = sink.prepare_engine(engine);
-    drop(replacement);
+    assert!(
+        matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Pending(..))
+        ),
+        "prepare_engine over an Open row must leave a Pending reservation"
+    );
+    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert!(
+        index.worker_id(&rank1).is_none(),
+        "member must queue on the new Pending reservation rather than attach to the displaced Open row"
+    );
+
     drop(row);
+    assert!(
+        matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Pending(..))
+        ),
+        "dropping the displaced row must not clear the newer Pending"
+    );
+
+    let replacement_index = Arc::new(KvIndex::chain());
+    let new_row = sink
+        .open(
+            Arc::clone(&replacement_index),
+            "m",
+            &rank0,
+            Some(0),
+            Some(replacement),
+        )
+        .expect("open replacement shared row");
+    assert!(
+        matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Open(id)) if *id == new_row.id
+        ),
+        "replacement open must promote its Pending reservation to Open"
+    );
+    assert!(
+        replacement_index.worker_id(&rank1).is_some(),
+        "queued member must attach to the replacement row"
+    );
+
+    let unopened = sink.prepare_engine(engine);
+    drop(new_row);
+    assert!(
+        matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Pending(..))
+        ),
+        "dropping the displaced replacement row must not clear the unopened Pending"
+    );
+    drop(unopened);
+    assert_eq!(sink.engine_rows.lock().len(), 0);
+
     logs.assert(|lines: &[&str]| {
         if lines
             .iter()
