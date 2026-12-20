@@ -2284,8 +2284,8 @@ mod tests {
         DIRECT_WAV_WATCH_RATE.store(0, Ordering::SeqCst);
     }
 
-    /// 2,000 generated PCM16 WAV clips (mono/stereo, 0..=600 frames + multi-chunk edges, extremes,
-    /// trailing partial bytes, and chunked feeding) match Symphonia bit-for-bit and exact capacity.
+    /// 2,000 generated PCM16 WAV clips (mono/stereo, 0..=600 frames + multi-chunk edges, extremes)
+    /// match Symphonia bit-for-bit with exact capacity.
     #[test]
     fn direct_wav_pcm16_extend_matches_symphonia_across_2000_clips_and_edges() {
         let max_bytes = 64 * 1024 * 1024;
@@ -2410,7 +2410,7 @@ mod tests {
             "test must cover multi-chunk clips + tails, got {multi_chunk_hits}"
         );
 
-        // Piecewise frame-aligned chunks match one-shot decode; trailing incomplete bytes match base.
+        // Piecewise frame-aligned chunks and trailing incomplete bytes match one-shot helper output.
         let mono_raw: Vec<u8> = (0..1200_i16)
             .flat_map(|i| (i.wrapping_mul(29)).to_le_bytes())
             .collect();
