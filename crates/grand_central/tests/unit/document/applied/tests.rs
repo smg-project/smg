@@ -300,7 +300,7 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
         let bound = serde_json::from_str(r#"{"match":{"model":"s"},"profile":"s"}"#);
         spec.bindings.insert(0, bound.expect("a binding"));
     };
-    let view: Edit = |spec| spec.view.max_report_age_ms = Some(900);
+    let view: Edit = |spec| spec.view.max_block_hashes = 512;
     let signals: Edit = |spec| {
         let signal = serde_json::from_str(r#"{"unit":"tokens"}"#);
         spec.signals
@@ -369,11 +369,10 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
         assert_eq!(kept(&next, &standing), ([true; 3], true), "keys {at}");
     }
     type Edit = fn(&mut ViewSpec);
-    let fields: [Edit; 7] = [
+    let fields: [Edit; 6] = [
         |view| view.block_size = Some(32),
         |view| view.boundaries = vec![64],
         |view| view.max_block_hashes = 512,
-        |view| view.max_report_age_ms = Some(900),
         |view| view.labels = vec!["tier".to_owned()],
         |view| view.zones = vec!["east".to_owned()],
         |view| view.engines = vec!["alpha".to_owned()],
@@ -776,6 +775,102 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
         refused.to_string(),
         r#"profiles.p.filter[0].guest: filter registered as "guest" answers the name "healthy""#
     );
+}
+
+/// Reload rebuilds a profile when its factory changes `match_threshold` for unchanged profile text.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_scorer_changes_match_threshold_is_built_new() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[derive(Debug)]
+    struct Thresholded(f32);
+    impl Lifecycle for Thresholded {}
+    impl Scorer for Thresholded {
+        fn name(&self) -> &'static str {
+            "thresholded"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                affinity: true,
+                ..Needs::default()
+            }
+        }
+
+        fn match_threshold(&self) -> Option<f32> {
+            Some(self.0)
+        }
+    }
+
+    let threshold = Arc::new(AtomicU32::new(0.3_f32.to_bits()));
+    let reads = Arc::clone(&threshold);
+    let mut own = StageRegistry::builtin();
+    own.scorer("thresholded", move || {
+        Box::new(Thresholded(f32::from_bits(reads.load(Relaxed))))
+    })
+    .expect("a free name");
+    let document = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["thresholded"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"*"},"profile":"q"}]}"#,
+    );
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]);
+    let standing = validated().expect("a valid document");
+    threshold.store(0.8_f32.to_bits(), Relaxed);
+    let mut next = validated().expect("a valid document");
+    next.keep_from(&standing);
+    assert_eq!(
+        kept(&next, &standing),
+        ([false, true, false], true),
+        "changed match_threshold must rebuild `p` instead of retaining the old scorer"
+    );
+    let mut third = validated().expect("a valid document");
+    third.keep_from(&next);
+    assert_eq!(
+        kept(&third, &next),
+        ([true, true, false], true),
+        "unchanged match_threshold keeps `p`"
+    );
+}
+
+/// A document none of whose profiles reads affinity keeps no match threshold: its list is empty.
+/// The perf table's `spec-validate` cell counts that the build allocates nothing for it. A later
+/// document that adds a profile that reads affinity keeps the profiles that stand unchanged: a
+/// profile with no threshold kept reads as one that reads none.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_none_of_whose_profiles_reads_affinity_keeps_no_threshold() {
+    let standing = AppliedSpec::validate(&doc(KEPT)).expect("a valid document");
+    assert!(standing.engine().selection_thresholds().is_empty());
+    let with_reader = KEPT
+        .replace(
+            r#""r":{"pick":"random"}"#,
+            r#""r":{"pick":"random"},"s":{"score":["prefix-affinity"],"pick":"best"}"#,
+        )
+        .replace(
+            r#"{"match":{"model":"*"},"profile":"r"}"#,
+            r#"{"match":{"model":"o"},"profile":"s"},{"match":{"model":"*"},"profile":"r"}"#,
+        );
+    let mut next = AppliedSpec::validate(&doc(&with_reader)).expect("a valid document");
+    let thresholds = next.engine().selection_thresholds();
+    assert_eq!(thresholds.len(), next.engine().profiles().len());
+    let stated = thresholds.iter().filter(|own| **own >= 0.0).count();
+    assert_eq!(
+        stated, 1,
+        "the one profile that reads affinity states its threshold"
+    );
+    next.keep_from(&standing);
+    assert_eq!(kept(&next, &standing), ([true; 3], true));
 }
 
 /// The engine caches `takes_turns` at build time. It must agree with the picker in use.

@@ -7,7 +7,6 @@ view:
   routing_key:
     sources:
       - header: x-session-id
-  max_report_age_ms: 5000
 profiles:
   rr:
     filter: [healthy, not-overloaded]

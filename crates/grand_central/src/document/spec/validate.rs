@@ -187,12 +187,6 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         check_priority(&view.priority)?;
     }
     at.nonzero("block_size", view.block_size)?;
-    at.number(
-        "max_report_age_ms",
-        view.max_report_age_ms,
-        |ms| (1..=u64::from(MAX_LOAD_REPORT_AGE_MS)).contains(&ms),
-        "a whole number from 1 to 3599999",
-    )?;
     if view.boundaries.first() == Some(&0) {
         return Err(SpecError::BadField {
             path: "view.boundaries[0]".to_string(),
@@ -1661,7 +1655,7 @@ impl PolicySpec {
         let mut deferred = Deferred::default();
         let mut depth = HashDepths::default();
         let mut needs = Needs::default();
-        let mut build = Engine::builder(self.view.max_report_age_ms, catalog.own);
+        let mut build = Engine::builder(catalog.own);
         let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
         let stated = Stated::by(catalog);
         let matches_requests = matches_requests(&self.bindings, stated);
@@ -1672,7 +1666,7 @@ impl PolicySpec {
         let mut accounted = Vec::new();
         let from = StageInputs {
             catalog,
-            reports: LoadReportReader::new(build.max_report_age_ms()),
+            reports: LoadReportReader::new(None),
             signals: &signal_columns,
             plugins: &plugins,
         };

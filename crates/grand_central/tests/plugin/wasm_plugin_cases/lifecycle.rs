@@ -764,7 +764,7 @@ fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_ane
     let anew = format!(r#""profiles":{{"p":{{"filter":["healthy"],{named}}}}}"#);
     let elsewhere = format!(r#""profiles":{{"q":{{{named}}}}}"#);
     let unnamed = r#""profiles":{"p":{"pick":"round-robin"}}"#.to_owned();
-    let viewed = format!(r#""view":{{"max_report_age_ms":5000}},{first}"#);
+    let viewed = format!(r#""view":{{"max_block_hashes":512}},{first}"#);
     let signalled = format!(r#""signals":{{"free":{{"unit":"blocks"}}}},{first}"#);
     let arms: [(&[&String], bool, u64); 9] = [
         (&[&anew], false, 2),

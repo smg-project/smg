@@ -113,7 +113,7 @@ async fn an_answer_omitting_a_pinned_rank_withdraws_its_start_from_every_pool() 
 }
 
 #[tokio::test]
-async fn a_ready_worker_starts_idle_and_counts_until_that_record_is_stale() {
+async fn a_ready_worker_starts_idle_and_counts() {
     let fields = [
         LoadField::Running,
         LoadField::Queued,
@@ -151,10 +151,6 @@ async fn a_ready_worker_starts_idle_and_counts_until_that_record_is_stale() {
         assert_eq!(room.first(), (0.0, 4.0, 1), "counted idle, {case}");
         let judged = || judge(&room.load_limits, &request(-100));
         assert_eq!(judged(), Some(Judged::Passed), "{case}");
-        let stale = start + MAX_AGE + Duration::from_secs(1);
-        room.admitted.swept(&room.clock, stale);
-        assert_eq!(room.first(), (0.0, 0.0, 0), "stale, {case}");
-        assert_eq!(judged(), Some(Judged::WouldHold), "{case}");
         monitor.stop().await;
     }
 }

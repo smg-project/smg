@@ -142,7 +142,6 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `block_size` | The fallback block size, in tokens. | Above zero. | Unset |
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
 | `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 4096 |
-| `max_report_age_ms` | A limit on a load report's age, in milliseconds. | 1 to 3599999. | Unset |
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
 | `runtimes` | The runtime families a stage may tell apart. | Up to 64 unique names. | Empty |
@@ -202,26 +201,6 @@ An applied spec can read fewer block hashes than `max_block_hashes`:
   A text request is hashed only where a stage reads text windows.
 
 - A host asks `AppliedSpec::block_hashes_read` with the request's kind before it hashes.
-
-### The age of a load report
-
-`max_report_age_ms` limits the age of a load report that these stages count.
-A report exactly at the limit still counts.
-For an older report, each takes its unreported path:
-
-- `least-load`, `resident-work` and `least-cost`
-- `has-room` with a rule
-- the load gates of `prefix-affinity` and `warmup-slice`
-
-Other readers follow their own rules:
-
-- A host-registered stage reads a report under the limit through `build.load_report_reader()`.
-
-- A host-registered stage that reads `row.load` itself sees the report at any age.
-
-- Load limits on `load.` metrics respect `max_report_age_ms`, while a standalone controller's worker thresholds can still reflect older reports.
-
-- Plugins interpret report age themselves.
 
 ## Index
 
@@ -714,7 +693,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - With only reports or signals, leave out `scheduler`.
 
-- A `load.` metric reads the latest record at any age unless you set `view.max_report_age_ms`.
+- A `load.` metric reads the latest record at any age.
   A load limit that reads a signal needs that signal's `max_age_ms`.
 
 - A load limit whose `limit` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
@@ -879,7 +858,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - So a queue that says `can_preempt` beside such a load limit states a `timeout_ms` over its host's report interval and a second.
 
 - A report sampled ahead of that request's send and told behind its end holds the room too, under any load limit.
-  A worker that reports no more holds it until its report grows stale.
+  A worker that reports no more holds it for as long as the load limit counts it.
 
 - A ticket looks once, at its filing.
   A request that gives up and asks again before the room went on can put a second request out.
@@ -950,8 +929,6 @@ The specs below write only the words that they need, and each word left out read
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -986,8 +963,6 @@ Here the scheduler also asks to hold requests, so the stock catalog refuses its 
 <!-- refused -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
