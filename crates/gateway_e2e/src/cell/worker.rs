@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
     expectations::COUNT_WORDS, first_named, first_written, not_supported_yet, HarnessFlag, Step,
@@ -166,8 +167,8 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
 }
 
 /// What a cell with a gRPC worker asks that the bed cannot run yet: the
-/// gateway serves one wire, the harness sends HTTP alone, and a gRPC gateway
-/// splits a batch into a worker request each, which an open send's wait counts.
+/// gateway serves one wire, the harness sends HTTP alone, and an open send's
+/// wait counts one worker request per send, so any fan-out body stays refused.
 pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Option<&'static str> {
     if !workers.iter().any(Worker::speaks_grpc) {
         return None;
@@ -187,11 +188,61 @@ pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Opti
             sends().any(|send| send.to.is_some()),
             "a send `to` a gRPC worker",
         ),
-        (
-            sends().any(|send| send.open && send.body.is_some()),
-            "an open send of a `body` to a gateway of gRPC workers",
-        ),
     ])
+    .or_else(|| {
+        let pair = workers.iter().any(Worker::is_pair_side);
+        sends()
+            .filter(|send| send.open)
+            .find_map(|s| unsupported_open_body(s.path.as_deref(), s.body.as_ref()?, pair))
+    })
+}
+
+fn unsupported_open_body(path: Option<&str>, body: &Value, pair: bool) -> Option<&'static str> {
+    if !body.is_object() {
+        return Some("an open send of a non-object `body` to a gateway of gRPC workers");
+    }
+    let route = path.unwrap_or(crate::script::CHAT);
+    let route = route.split(['?', '#']).next()?;
+    let is_id = |x: &Value| x.as_u64().is_some_and(|n| n <= u64::from(u32::MAX));
+    let is_ids =
+        |v: &Value| matches!(v, Value::Array(xs) if !xs.is_empty() && xs.iter().all(is_id));
+    let single = |v: &Value| v.is_string() || is_ids(v);
+    let bad_n = |v: &Value| !v.is_null() && v.as_u64() != Some(1);
+    let (ok, err) = match route {
+        "/v1/chat/completions" | "/v1/messages" => (
+            body["messages"].as_array().is_some_and(|m| !m.is_empty()),
+            "an open send of a `body` without `messages` to a gateway of gRPC workers",
+        ),
+        "/v1/completions" => (
+            single(&body["prompt"]),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers",
+        ),
+        "/generate" => (
+            body["input_embeds"].is_null()
+                && match &body["input_ids"] {
+                    Value::Null => body["text"].is_string(),
+                    ids => is_ids(ids),
+                },
+            "an open send of a batched or non-single `/generate` `body` to a gateway of gRPC workers",
+        ),
+        "/v1/embeddings" | "/v1/classify" => (
+            single(&body["input"]),
+            "an open send of a batched or non-single `input` to a gateway of gRPC workers",
+        ),
+        _ => return Some("an open send of a `body` on this route to a gateway of gRPC workers"),
+    };
+    if !ok {
+        return Some(err);
+    }
+    let multi_n = match (pair, route) {
+        (true, "/v1/chat/completions" | "/v1/completions") => bad_n(&body["n"]),
+        (true, "/generate") => {
+            let sp = &body["sampling_params"];
+            !sp.is_null() && (!sp.is_object() || bad_n(&sp["n"]))
+        }
+        _ => false,
+    };
+    multi_n.then_some("an open send with `n` other than 1 to disaggregated gRPC workers")
 }
 
 /// Small letters, digits and dashes, and at least one of them.
