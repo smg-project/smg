@@ -1,9 +1,12 @@
 use std::{cell::RefCell, collections::BTreeMap, fmt};
 
 use super::*;
-use crate::document::spec::{
-    BindingSpec, Bounds, CanarySpec, Match, PickSpec, PlanName, ProfileNames, SessionsSpec,
-    ShadowSpec,
+use crate::{
+    document::spec::{
+        BindingSpec, Bounds, CanarySpec, Match, PickSpec, PlanName, ProfileNames, SessionsSpec,
+        ShadowSpec,
+    },
+    engine::in_process::pair::BUFFERS,
 };
 
 fn unfiltered(decode: DecodePick) -> &'static InProcess {
@@ -676,4 +679,211 @@ fn a_nested_delegated_session_in_header_read_during_a_turnless_probe_keeps_its_s
     }
     let within = within.into_inner();
     assert_eq!(within, vec![3; 12], "nested scored decodes: {within:?}");
+}
+
+#[test]
+fn a_nested_scored_pair_in_header_read_during_a_turnless_probe_keeps_its_scores() {
+    let mut scored = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    for profile in scored.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    let least_load_decode = scored.profiles["decode"].clone();
+    let engine = filtered(DecodePick::WithPrefill, &[], |document| {
+        document.view.headers.push("x".into());
+        document
+            .profiles
+            .insert("least_load_decode".into(), least_load_decode);
+        let nested_binding = BindingSpec {
+            matcher: Match {
+                model: "nested-scored".to_owned(),
+                ..Match::default()
+            },
+            plan: Some(PlanName::PdPair),
+            profile: Some(ProfileNames::Sides(BTreeMap::from([
+                ("prefill".to_owned(), "prefill".to_owned()),
+                ("decode".to_owned(), "least_load_decode".to_owned()),
+            ]))),
+            ..document.bindings[0].clone()
+        };
+        document.bindings.insert(0, nested_binding);
+    });
+    let (outer, inner) = (Lists::of(2, 3), Lists::of(1, 4));
+    let (outer_classes, inner_classes) = (outer.every(), inner.every());
+    for worker in inner.decodes.iter().take(3) {
+        for _ in 0..20 {
+            worker.increment_load();
+        }
+    }
+    let prefills = [outer.prefills[0].url(), outer.prefills[1].url()];
+    let within = RefCell::new(Vec::new());
+    for _ in 0..24 {
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            if !prefills.contains(&worker.url()) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let fired = Cell::new(false);
+        let place_nested = || {
+            if fired.replace(true) {
+                return;
+            }
+            let mut pair = inner.under(&inner_classes, &Open);
+            pair.decode_places = Some(&[0, 1, 2, 3]);
+            let nested = PlaceRequest::of("nested-scored", WorkerLists::Pair(pair));
+            let placed = engine.place(&nested).expect("nested placement");
+            within.borrow_mut().push(inner.places(&placed).1);
+        };
+        let reads = Reads(&place_nested);
+        let request = PlaceRequest {
+            headers: &reads,
+            admits: Some(&rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(outer.under(&outer_classes, &Open)))
+        };
+        let _ = engine.place(&request).expect("outer placement");
+    }
+    let within = within.into_inner();
+    assert_eq!(within, vec![3; 24], "nested scored decodes: {within:?}");
+}
+
+#[test]
+fn a_nested_round_robin_pair_in_header_read_keeps_its_turn_and_outer_turnless_probe() {
+    for delegated in [false, true] {
+        let engine = filtered(DecodePick::WithPrefill, &[], |document| {
+            document.view.headers.push("x".into());
+            if delegated {
+                document.view.headers.push("x-session-id".into());
+                let rule: SessionsSpec = serde_json::from_str(
+                    r#"{"sticky_header":"x-session-id","assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
+                )
+                .expect("valid session spec");
+                document.sessions.insert("sticky".into(), rule);
+                document.bindings[0].sessions = Some("sticky".into());
+            }
+        });
+        let (outer, inner) = (Lists::of(2, 3), Lists::of(1, 4));
+        let (outer_classes, inner_classes) = (outer.every(), inner.every());
+        let prefills = [outer.prefills[0].url(), outer.prefills[1].url()];
+        let rejected_decode = outer.decodes[2].url();
+        let unrestricted = |key: &str| {
+            let headers = [("x-session-id", key)];
+            let request = PlaceRequest {
+                headers: if delegated { &headers } else { &() },
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(outer.under(&outer_classes, &Open)))
+            };
+            outer
+                .places(&engine.place(&request).expect("unrestricted"))
+                .1
+        };
+        let before = unrestricted("bracket-before");
+        let within = RefCell::new(Vec::new());
+        let mut outer_taken = [0; 3];
+        for i in 0..12 {
+            let checks = Cell::new(0_u32);
+            let rule = |worker: &dyn Worker| {
+                if worker.url() == rejected_decode {
+                    return false;
+                }
+                if !prefills.contains(&worker.url()) {
+                    return true;
+                }
+                checks.set(checks.get() + 1);
+                checks.get() > 5
+            };
+            let fired = Cell::new(false);
+            let nested_key = format!("nested-{i}");
+            let place_nested = || {
+                if fired.replace(true) {
+                    return;
+                }
+                let headers = [("x-session-id", nested_key.as_str())];
+                let nested = PlaceRequest {
+                    headers: if delegated { &headers } else { &() },
+                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(inner.under(&inner_classes, &Open)))
+                };
+                let placed = engine.place(&nested).expect("nested placement");
+                within.borrow_mut().push(inner.places(&placed).1);
+            };
+            let reads = Reads(&place_nested);
+            let request = PlaceRequest {
+                headers: &reads,
+                admits: Some(&rule),
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(outer.under(&outer_classes, &Open)))
+            };
+            let placed = engine.place(&request).expect("outer placement");
+            outer_taken[outer.places(&placed).1] += 1;
+            if i == 0 {
+                let after = unrestricted("bracket-after");
+                assert_eq!(
+                    after,
+                    (before + 1) % 3,
+                    "delegated={delegated}: outer probe advanced A/B/C rotation"
+                );
+            }
+        }
+        let within = within.into_inner();
+        assert!(
+            in_turn(&within, 4),
+            "delegated={delegated}: nested turns {within:?}"
+        );
+        assert_eq!(outer_taken, [6, 6, 0], "delegated={delegated}");
+    }
+}
+
+#[test]
+fn a_nested_turnless_probe_on_private_scratch_takes_no_rotation_turn() {
+    let engine = unfiltered(DecodePick::WithPrefill);
+    let (host, inner) = (Lists::of(1, 1), Lists::of(2, 3));
+    let (host_classes, inner_classes) = (host.every(), inner.every());
+    let unrestricted = || {
+        let request =
+            PlaceRequest::of(MODEL, WorkerLists::Pair(inner.under(&inner_classes, &Open)));
+        inner
+            .places(&engine.place(&request).expect("unrestricted"))
+            .1
+    };
+    let before = unrestricted();
+    let prefills = [inner.prefills[0].url(), inner.prefills[1].url()];
+    let rejected_decode = inner.decodes[2].url();
+    let saw_borrowed = Cell::new(false);
+    let fired = Cell::new(false);
+    let run_probe = || {
+        if fired.replace(true) {
+            return;
+        }
+        saw_borrowed.set(BUFFERS.with(|buffers| buffers.try_borrow_mut().is_err()));
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            if worker.url() == rejected_decode {
+                return false;
+            }
+            if !prefills.contains(&worker.url()) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let probe = PlaceRequest {
+            admits: Some(&rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(inner.under(&inner_classes, &Open)))
+        };
+        let placed = engine.place(&probe).expect("nested probe placement");
+        assert_ne!(inner.places(&placed).1, 2);
+    };
+    let gate = Gate(&run_probe);
+    let outer = PlaceRequest::of(MODEL, WorkerLists::Pair(host.under(&host_classes, &gate)));
+    let _ = engine.place(&outer).expect("outer placement");
+    assert!(fired.get(), "nested probe ran");
+    assert!(
+        saw_borrowed.get(),
+        "nested probe ran while BUFFERS borrowed"
+    );
+    let after = unrestricted();
+    assert_eq!(
+        after,
+        (before + 1) % 3,
+        "private-scratch probe advanced A/B/C rotation"
+    );
 }

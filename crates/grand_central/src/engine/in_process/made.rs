@@ -67,10 +67,46 @@ pub(super) struct Made<'r, 'a> {
     pub(super) held_tokens_first: u32,
     pub(super) sized: bool,
     pub(super) side_trees: bool,
+    pub(super) flags: AskFlags,
     pub(super) key_from: Cell<KeyRead>,
     /// The decode a pair's request names where the decision counts it behind its picked prefill
     /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
     pub(super) named_decode: Option<u32>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct AskFlags(u8);
+
+impl AskFlags {
+    pub(super) const NONE: Self = Self(0);
+    const PASSED: u8 = 1 << 0;
+    const TURNLESS_PREFILL: u8 = 1 << 1;
+    const TURNLESS_DECODE: u8 = 1 << 2;
+
+    #[inline(always)]
+    pub(super) const fn of(passed: bool, turnless: [bool; 2]) -> Self {
+        let mut bits = if passed { Self::PASSED } else { 0 };
+        if turnless[0] {
+            bits |= Self::TURNLESS_PREFILL;
+        }
+        if turnless[1] {
+            bits |= Self::TURNLESS_DECODE;
+        }
+        Self(bits)
+    }
+
+    #[inline(always)]
+    pub(super) const fn passed(self) -> bool {
+        self.0 & Self::PASSED != 0
+    }
+
+    #[inline(always)]
+    pub(super) const fn turnless(self) -> [bool; 2] {
+        [
+            self.0 & Self::TURNLESS_PREFILL != 0,
+            self.0 & Self::TURNLESS_DECODE != 0,
+        ]
+    }
 }
 
 /// What a call's maker answered on a decision's targets where the decision
@@ -173,6 +209,7 @@ impl<'r, 'a> Made<'r, 'a> {
             held_tokens_first: 0,
             sized: false,
             side_trees: false,
+            flags: AskFlags::of(request.passed, [false; 2]),
             key_from: Cell::new(KeyRead::NONE),
             named_decode: None,
         }
@@ -876,7 +913,11 @@ impl Made<'_, '_> {
     }
 
     pub(super) fn passed(&self) -> bool {
-        self.request.passed
+        self.flags.passed()
+    }
+
+    pub(super) fn flags(&self) -> AskFlags {
+        self.flags
     }
 
     pub(super) fn refused_for(&self, own: Loaded<'_, '_>, at: u32, amount: Option<LimitAmount>) {

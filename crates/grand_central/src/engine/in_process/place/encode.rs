@@ -84,6 +84,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         lists: lent,
         named_decode: call.named_decode,
         budget_micros: call.left(request)?,
+        flags: pair::flags_for::<TURNLESS>(engine, request),
         ..Made::asked(engine, request, call)
     };
     let dated = Cell::new(None);
@@ -92,7 +93,6 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         dated.set(Some(now));
         now
     };
-    let _word = TURNLESS.then(|| pair::turnless_for(engine, request));
     let mut whole = None;
     let decided = engine.decide_encode_into(&made, items, placed, clock, Some(&made), &mut whole);
     let answered = Kept(made.encoders.take());

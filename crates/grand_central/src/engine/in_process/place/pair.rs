@@ -23,7 +23,8 @@ use crate::{
         framework::{DecodeOrigin, DecodeTurn, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
-            pair::{decode_turn, shed_over, Turnless},
+            made::AskFlags,
+            pair::{decode_turn, shed_over},
             request::{RuleCell, Taken},
             InProcess, Loaded,
         },
@@ -157,11 +158,10 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         named_decode: call.named_decode,
         budget_micros: call.left(request)?,
         side_trees: side_trees(engine, lists),
+        flags: flags_for::<TURNLESS>(engine, request),
         ..Made::asked(engine, request, call)
     };
     let mut whole = None;
-    // Takes the word back where a panic leaves the decision ([`Turnless`]).
-    let _word = TURNLESS.then(|| turnless_for(engine, request));
     let decided = decide(engine, &made, None, &mut whole);
     if let Some(panic) = made.panicked.take() {
         raise(engine.object, panic, whole, decided);
@@ -358,9 +358,21 @@ impl EveryPlace {
     }
 }
 
-pub(super) fn turnless_for(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Turnless {
-    let spec = engine.document.spec.engine();
-    Turnless::said(spec.pair_sides_turn_a_set(request.model))
+#[inline(always)]
+pub(super) fn flags_for<const TURNLESS: bool>(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+) -> AskFlags {
+    let sides = if TURNLESS {
+        engine
+            .document
+            .spec
+            .engine()
+            .pair_sides_turn_a_set(request.model)
+    } else {
+        [false; 2]
+    };
+    AskFlags::of(request.passed, sides)
 }
 
 pub(super) fn unnamed<'a>(
