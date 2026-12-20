@@ -4926,6 +4926,33 @@ async fn a_grpc_dp_engine_falls_back_past_a_local_policy_refusal() {
     }
 }
 
+/// Rank 0 stands for another model than the engine's certificate names, so its dial is refused.
+#[tokio::test]
+async fn a_grpc_dp_engine_falls_back_past_a_dial_that_refused_the_peer() {
+    let mut dial_status = tonic::Status::unavailable("the peer is refused: wrong_name");
+    dial_status.set_source(Arc::new(tonic::ConnectError(Box::new(GrpcDialRefusal))));
+    let refused = FlushedEngine::failing(dial_status);
+    let permitted = FlushedEngine::default();
+    let registry = WorkerRegistry::new();
+    for (rank, engine) in [(0, &refused), (1, &permitted)] {
+        let worker = BasicWorkerBuilder::new("grpc://dial-refused:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!((refused.flushes(), permitted.flushes()), (1, 1));
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        ["grpc://dial-refused:9000@0", "grpc://dial-refused:9000@1"]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
 #[tokio::test]
 async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector_and_key() {
     #[derive(Debug)]

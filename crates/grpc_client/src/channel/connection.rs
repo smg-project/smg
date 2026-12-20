@@ -26,6 +26,7 @@ use h2::{
     Ping, PingPong,
 };
 use smg_peer_tls::{refusal_of, Connector, Live, Peer, Refusal, Standing};
+use smg_worker::worker::GrpcDialRefusal;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -332,7 +333,12 @@ impl fmt::Display for DialFailure {
     }
 }
 
-impl std::error::Error for DialFailure {}
+impl std::error::Error for DialFailure {
+    /// Says this side's refusal of the peer to the worker crate, which cannot name [`Refusal`].
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.refusal.map(|_| &GrpcDialRefusal as _)
+    }
+}
 
 /// A connection to `origin`, dialled under `connect_timeout`: the TCP
 /// connect, with `tls` the TLS handshake under the same timeout (it waits

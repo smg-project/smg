@@ -1210,6 +1210,18 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
+/// In the sources of a `tonic::Status` when the dial under the call refused the peer, before send.
+#[derive(Debug, Clone, Copy)]
+pub struct GrpcDialRefusal;
+
+impl std::fmt::Display for GrpcDialRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this side refused the peer at the dial")
+    }
+}
+
+impl std::error::Error for GrpcDialRefusal {}
+
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]

@@ -60,9 +60,9 @@ use crate::{
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
     worker::{
-        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, GrpcPolicyRefusal,
-        HealthCheckConfig, LoadReportSource, ProfileOptions, ProfileResult, SchedulerLoadSnapshot,
-        WorkerLoadResponse, WorkerStatus,
+        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, GrpcDialRefusal,
+        GrpcPolicyRefusal, HealthCheckConfig, LoadReportSource, ProfileOptions, ProfileResult,
+        SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -1945,10 +1945,11 @@ impl WorkerManager {
         (Vec::new(), per_rank)
     }
 
+    /// A refusal by this side before send: the send policy's, or the dial's of the peer.
     fn is_grpc_policy_refusal(status: &tonic::Status) -> bool {
         let mut source = std::error::Error::source(status);
         while let Some(err) = source {
-            if err.is::<GrpcPolicyRefusal>() {
+            if err.is::<GrpcPolicyRefusal>() || err.is::<GrpcDialRefusal>() {
                 return true;
             }
             source = err.source();

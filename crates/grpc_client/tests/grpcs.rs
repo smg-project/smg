@@ -31,7 +31,7 @@ use smg_peer_tls::{
     testing::{check_dates_ahead, lines, Authority, Pair, ENGINE, GATEWAY, ROUTER},
     Acceptor, Connector, Live, Names, Refusal, Reloaded, POST_QUANTUM, RETIRE_GRACE,
 };
-use smg_worker::worker::EngineDial;
+use smg_worker::worker::{EngineDial, GrpcDialRefusal};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -240,6 +240,12 @@ async fn refused_dial(url: &str, tls: &Connector) -> Status {
         panic!("the dial passed");
     };
     Status::from_error(error)
+}
+
+/// Whether the dial under the call refused the peer, as the worker crate reads it of a status.
+fn refused_at_the_dial(status: &Status) -> bool {
+    std::iter::successors(std::error::Error::source(status), |error| error.source())
+        .any(|error| error.is::<GrpcDialRefusal>())
 }
 
 /// The generated client over `channel`, with no wrapper of this crate's.
@@ -543,6 +549,7 @@ async fn a_worker_that_no_longer_passes_loses_its_connection_and_its_call() {
     assert_eq!(status.code(), Code::Unavailable, "{status:?}");
     assert_eq!(status.message(), "the peer is refused: denied");
     assert_eq!(peer_refusal(&status), Some(Refusal::Denied));
+    assert!(!refused_at_the_dial(&status), "the call was in flight");
     assert_eq!(channel.tls_refusal(), Some(Refusal::Denied));
     assert_eq!(pair.dialer_trust.live_connections(), 0);
 
@@ -553,6 +560,7 @@ async fn a_worker_that_no_longer_passes_loses_its_connection_and_its_call() {
             .expect_err("a call on a denied worker");
         assert_eq!(status.code(), Code::Unavailable, "{status:?}");
         assert_eq!(peer_refusal(&status), Some(Refusal::Denied));
+        assert!(refused_at_the_dial(&status), "{status:?}");
         assert_eq!(
             dial_failure_without_peer(&status),
             Some("the peer is refused: denied")
@@ -605,6 +613,7 @@ async fn an_engine_named_for_another_model_is_refused_at_the_dial() {
             .expect_err("a call to an engine of another model");
         assert_eq!(status.code(), Code::Unavailable, "{status:?}");
         assert_eq!(peer_refusal(&status), Some(Refusal::WrongName));
+        assert!(refused_at_the_dial(&status), "{status:?}");
         assert_eq!(
             dial_failure_without_peer(&status),
             Some(
