@@ -3,8 +3,6 @@
 # holds what finds no room, one at most: the gateway refuses a spec whose
 # holds reach its bound of two in flight.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin
