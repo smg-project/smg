@@ -7865,3 +7865,107 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
         p1,
     ));
 }
+
+#[test]
+fn sized_queue_measure_does_not_scan_pool_members() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::engine::in_process::tickets::Rooms;
+
+    let tokens79 = [7_u32; 79];
+    let tokens50 = [7_u32; 50];
+
+    for order in ["first-fit", "best-fit"] {
+        for workers in [8_usize, 64, 512] {
+            let load_limits = json!({
+                "single": [{
+                    "limit": 100,
+                    "metrics": [
+                        { "name": "sent.tokens", "multiplier": 1.0 },
+                        { "name": "sent.in_flight", "multiplier": 1.0 }
+                    ]
+                }]
+            });
+            let queues = json!([{
+                "priority": -1,
+                "size": 8,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": 599_999,
+                "order": order,
+            }]);
+            let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+            let engine = counting_hosted(&spec);
+            let list = pool(workers);
+            let members = PublishedList::new(Arc::clone(&list));
+            let place = |tokens: &[u32]| {
+                engine
+                    .place(&PlaceRequest {
+                        prompt: Prompt {
+                            tokens: Some(tokens),
+                            ..Prompt::NONE
+                        },
+                        ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                    })
+                    .map(Placement::kept)
+            };
+
+            // Bring every worker to 80/100 (free with 20 room).
+            let mut base = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                base.push(place(&tokens79).expect("base 80/100 fits"));
+            }
+            let room = engine
+                .document
+                .load()
+                .room("batch", MODEL, FIRST)
+                .expect("sized pool room");
+            assert_eq!(
+                room.measure(0).room,
+                20.0,
+                "{order} w={workers}: initial room"
+            );
+
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reads_cb = Arc::clone(&reads);
+            let _hook = on_worker_load(move |_| {
+                reads_cb.fetch_add(1, Ordering::SeqCst);
+            });
+
+            // Clean measure scans zero workers.
+            let clean = room.measure(0);
+            let clean_reads = reads.swap(0, Ordering::SeqCst);
+            assert_eq!(clean.room, 20.0, "{order} w={workers}: clean room");
+            assert_eq!(
+                clean_reads, 0,
+                "{order} w={workers}: clean measure scanned {clean_reads} worker loads (expected 0)"
+            );
+
+            // Releasing one worker marks only that slot dirty: measure reads O(1) workers.
+            drop(base.remove(0));
+            let _ = reads.swap(0, Ordering::SeqCst);
+            let freed = room.measure(0);
+            let freed_reads = reads.swap(0, Ordering::SeqCst);
+            assert_eq!(freed.room, 100.0, "{order} w={workers}: freed room");
+            assert!(
+                freed_reads <= 2,
+                "{order} w={workers}: post-release measure scanned {freed_reads} worker loads (expected O(1) <= 2)"
+            );
+
+            // Picking one worker marks only that slot dirty: measure reads O(1) workers.
+            let picked = place(&tokens50).expect("51-unit arrival fits in 100 room");
+            let _ = reads.swap(0, Ordering::SeqCst);
+            let after_pick = room.measure(0);
+            let pick_reads = reads.swap(0, Ordering::SeqCst);
+            assert_eq!(
+                after_pick.room, 49.0,
+                "{order} w={workers}: room after pick"
+            );
+            assert!(
+                pick_reads <= 2,
+                "{order} w={workers}: post-pick measure scanned {pick_reads} worker loads (expected O(1) <= 2)"
+            );
+
+            drop((picked, base));
+        }
+    }
+}

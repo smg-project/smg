@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     document::spec::QueueOrder,
-    engine::framework::admission::{booked::Measure, BandTerms},
+    engine::framework::admission::{
+        booked::{Measure, Under},
+        BandTerms,
+    },
 };
 
 pub(super) fn sizing(hold: Hold) -> Hold {
@@ -321,4 +324,180 @@ fn a_part_the_measure_says_cannot_fit_is_refused_by_the_look() {
         }
     }
     assert!(spared > 100, "the measure spared {spared} looks");
+}
+
+#[test]
+fn sizing_index_tracks_max_room_and_fits_across_512_workers() {
+    for workers in [8_usize, 64, 512] {
+        let room = limited(COUNT_ONLY, TOKENS, workers);
+        let load_limits = &room.load_limits;
+        let mut seed = 1_u64;
+        for w in 0..workers {
+            let used = 500 + u32::try_from(w % 400).unwrap_or(0);
+            assert!(room.pick(seed, w, of(used)));
+            seed += 1;
+        }
+        assert_eq!(load_limits.measure(0).room, 500.0, "w={workers}");
+        assert!(load_limits.fits(of(500), FIRST), "w={workers}");
+        assert!(!load_limits.fits(of(501), FIRST), "w={workers}");
+
+        // Fill every worker that currently has 500 room down to 100 room.
+        let mut filled = Vec::new();
+        for w in (0..workers).step_by(400) {
+            assert!(room.pick(seed, w, of(400)));
+            filled.push(seed);
+            seed += 1;
+        }
+        assert_eq!(load_limits.measure(0).room, 499.0, "w={workers}");
+        assert!(!load_limits.fits(of(500), FIRST), "w={workers}");
+        assert!(load_limits.fits(of(499), FIRST), "w={workers}");
+
+        // Unbook one of the 500-room workers and verify max room returns immediately.
+        room.admitted.unbook(Key::Seed(filled[0]), FIRST);
+        assert_eq!(load_limits.measure(0).room, 500.0, "w={workers}");
+        assert!(load_limits.fits(of(500), FIRST), "w={workers}");
+    }
+}
+
+#[test]
+fn sizing_index_handles_multi_rule_split_and_oversized_across_64_workers() {
+    let limits = &[
+        (CostTerm::SentRequests, 3.5),
+        (CostTerm::SentTokens, 1000.0),
+    ];
+    let room = limited(COUNT_ONLY, limits, 64);
+    let mut seed = 1_u64;
+    for w in 0..62 {
+        for _ in 0..3 {
+            assert!(room.pick(seed, w, of(1)));
+            seed += 1;
+        }
+    }
+    assert!(room.pick(seed, 62, of(700)));
+    seed += 1;
+    assert!(room.pick(seed, 63, of(600)));
+    seed += 1;
+
+    assert!(room.load_limits.fits(of(400), FIRST));
+    assert!(!room.load_limits.fits(of(401), FIRST));
+    assert!(room.pick(seed, 63, of(100)));
+    assert!(!room.load_limits.fits(of(301), FIRST));
+    assert!(room.load_limits.fits(of(300), FIRST));
+}
+
+#[test]
+fn sizing_index_tracks_band_reserves_across_levels() {
+    let entry = BandTerms {
+        bands: (-10, -1),
+        reserved_share: 0.4,
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    };
+    let hold = Hold {
+        entries: BandEntries::of([entry]),
+        ..COUNT_ONLY
+    };
+    let room = limited(hold, TOKENS, 64);
+    let load_limits = &room.load_limits;
+    let level = load_limits.hold().entries.level_of(-100);
+    assert_eq!(level, 1);
+
+    let mut seed = 1_u64;
+    for w in 0..63 {
+        assert!(room.pick(seed, w, of(700)));
+        seed += 1;
+    }
+    assert!(room.pick(seed, 63, of(250)));
+    assert_eq!(load_limits.measure(0).room, 750.0);
+    assert_eq!(load_limits.measure(level).room, 350.0);
+    assert!(load_limits.fits(
+        Under {
+            part: of(350),
+            level
+        },
+        FIRST
+    ));
+    assert!(!load_limits.fits(
+        Under {
+            part: of(351),
+            level
+        },
+        FIRST
+    ));
+
+    // Push worker 63 across level 1 (600) while staying under level 0 (1000).
+    assert!(room.pick(seed + 1, 63, of(400)));
+    assert_eq!(load_limits.measure(0).room, 350.0);
+    assert_eq!(load_limits.measure(level), Measure::FULL);
+    room.admitted.unbook(Key::Seed(seed + 1), FIRST);
+    assert_eq!(load_limits.measure(level).room, 350.0);
+}
+
+#[test]
+fn sizing_index_updates_on_send_ended_without_waiters() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_rule = Arc::clone(&tally);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                1000.0,
+                Some(&tally_rule),
+            )]
+        },
+        2,
+    );
+    restated(&room);
+    assert!(!room.load_limits.has_waiters());
+
+    let start = Instant::now();
+    let lease = Lease {
+        issued_micros: room.clock.micros(start),
+        tokens: 400,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, of(400)));
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    room.admitted
+        .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (of(400), None));
+    assert!(room.pick(2, 1, of(600)));
+    assert_eq!(room.load_limits.measure(0).room, 600.0);
+
+    // End the 400-token send while no waiters exist: sizing index must reflect freed room.
+    tally.send_ended(0, (room.ids[0], 0), &lease, Side::Single, 0);
+    room.admitted.ended_on((room.ids[0], 0));
+    assert_eq!(room.load_limits.measure(0).room, 1000.0);
+    assert!(room.load_limits.fits(of(1000), FIRST));
+}
+
+#[test]
+fn sizing_index_concurrent_picks_releases_restates_and_fits() {
+    let room = Arc::new(limited(COUNT_ONLY, TOKENS, 64));
+    thread::scope(|scope| {
+        for tid in 0..4_u64 {
+            let room = Arc::clone(&room);
+            scope.spawn(move || {
+                for step in 0..200_u64 {
+                    let seed = tid * 1000 + step + 1;
+                    let worker = usize::try_from((tid * 13 + step) % 64).unwrap_or(0);
+                    if room.pick(seed, worker, of(150)) {
+                        let _ = room.load_limits.fits(of(500), FIRST);
+                        let _ = room.load_limits.measure(0);
+                        room.admitted.unbook(Key::Seed(seed), FIRST);
+                    }
+                    if step % 25 == 0 {
+                        let now = Instant::now();
+                        room.admitted.swept(&room.clock, now);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(room.load_limits.measure(0).room, 1000.0);
+    assert!(room.load_limits.fits(of(1000), FIRST));
 }

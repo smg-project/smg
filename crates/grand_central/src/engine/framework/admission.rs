@@ -54,10 +54,12 @@ mod bands;
 pub(crate) mod booked;
 pub(crate) mod edges;
 pub(crate) mod put_out;
+mod sizing;
 mod worker;
 
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
+use sizing::Sizing;
 pub(crate) use worker::Verdicts;
 
 /// Highest level (full mark). Bands under a reserve use their own bit in [`crossed_for`].
@@ -642,11 +644,19 @@ impl LoadLimits {
             queue_pools |= pool;
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
-                pools[rule.pool].sizing.get_or_insert_with(Box::default);
+                pools[rule.pool].sizing.get_or_insert_with(|| {
+                    Box::new(Sizing::new(hold.entries.levels(), rule.pool, rules))
+                });
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
         let floor = left.map_or(0, |count| count.floor());
+        let takes_ends = rules
+            .iter()
+            .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
+        if takes_ends && pools.iter().any(|p| p.sizing.is_some()) {
+            owes.1.fetch_add(1, SeqCst);
+        }
         Self {
             latch: AtomicU64::new(every | banded | waiting),
             first: first.clone(),
@@ -660,9 +670,7 @@ impl LoadLimits {
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
-            takes_ends: rules
-                .iter()
-                .any(|r| r.reads_dispatch_credits() && r.counts_take_ends()),
+            takes_ends,
             members: Default::default(),
             floor,
             hold,
@@ -924,19 +932,8 @@ impl LoadLimits {
         self.rules.iter().zip(&*load.stated)
     }
 
-    fn size_on(&self, pool: usize, key: Key, load: Option<&Arc<WorkerLoad>>) {
-        let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
-            return;
-        };
-        let mut members = sizing.lock();
-        match load {
-            Some(load) => {
-                members.insert(key, Arc::downgrade(load));
-            }
-            None => {
-                members.remove(&key);
-            }
-        }
+    fn sizing(&self, pool: usize) -> Option<&Sizing> {
+        self.pools.get(pool).and_then(|room| room.sizing.as_deref())
     }
 
     fn sized_pool(&self, pool: usize) -> bool {
@@ -991,6 +988,14 @@ impl LoadLimits {
     }
 }
 
+impl Drop for LoadLimits {
+    fn drop(&mut self) {
+        if self.takes_ends && self.pools.iter().any(|p| p.sizing.is_some()) {
+            self.owes.1.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
 /// A member, its sender tables and its bookings can all keep writing the same state.
 /// Departure waits for none of them.
 #[derive(Debug)]
@@ -1002,6 +1007,7 @@ pub(super) struct Since {
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
     unobservable: bool,
+    sizing_slot: u32,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
@@ -1524,6 +1530,9 @@ struct Member {
 
 impl Drop for Member {
     fn drop(&mut self) {
+        if let Some(sizing) = self.load_limits.sizing(self.pool) {
+            sizing.unregister(self.since.sizing_slot, &self.since.load);
+        }
         if self.unobservable {
             self.load_limits.unobservable_left();
         }
@@ -1531,7 +1540,6 @@ impl Drop for Member {
 }
 
 type Key = (WorkerId, u16);
-type Sizing = Mutex<FxHashMap<Key, Weak<WorkerLoad>>>;
 
 fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
@@ -1799,6 +1807,7 @@ impl Held {
             }
             let mut cleared = since.restated(was, is);
             drop(turn);
+            since.mark_sizing_dirty();
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
@@ -1876,7 +1885,9 @@ impl Held {
                 load_panicked: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
+            let sizing_slot = load_limits
+                .sizing(pool)
+                .map_or(sizing::NO_SLOT, |sizing| sizing.register(&load));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
@@ -1887,6 +1898,7 @@ impl Held {
                 memberships: AtomicUsize::new(1),
                 load,
                 unobservable,
+                sizing_slot,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });
             let observer = runtime.map(|runtime| {
@@ -3161,6 +3173,7 @@ impl Admitted {
                 {
                     since.rejudged();
                 } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                    since.mark_sizing_dirty();
                     since.load_limits.resized(since.pool);
                 }
             }
