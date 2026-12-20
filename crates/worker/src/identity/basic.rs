@@ -64,6 +64,8 @@ pub use crate::{
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
+pub(crate) const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
+
 async fn connect_zmq_backend(
     connector: Arc<dyn EngineConnector>,
     link: ZmqLink,
@@ -999,6 +1001,10 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
+    /// Operator's raw card from registration (before labels completed it);
+    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
+    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
+    pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 
 impl Clone for BasicWorker {
@@ -1031,6 +1037,7 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
+            operator_card: self.operator_card.clone(),
         }
     }
 }
@@ -1978,7 +1985,7 @@ impl Worker for BasicWorker {
                             }
                             let failure = |e: &str| WorkerError::ConnectionFailed {
                                 url: self.metadata.spec.url.clone(),
-                                reason: format!("Failed to connect to gRPC server: {e}"),
+                                reason: format!("{GRPC_CONNECT_FAILED}{e}"),
                             };
                             if let Some(e) = self.engine_connection.failed.since(failed_before) {
                                 return Err(failure(&e));

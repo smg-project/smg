@@ -44,7 +44,7 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
-use smg_worker::worker::{EngineDial, GrpcSendPolicy};
+use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
 use tonic::{
     codegen::{
         http::{
@@ -124,7 +124,7 @@ impl Service<Request<tonic::body::Body>> for Channel {
             if let Some(policy) = policy {
                 policy.check().map_err(|reason| {
                     let mut status = tonic::Status::unavailable(reason);
-                    status.set_source(Arc::new(PolicyRefusal(reason)));
+                    status.set_source(Arc::new(GrpcPolicyRefusal(reason)));
                     status
                 })?;
             }
@@ -211,20 +211,13 @@ pub fn keep_alive_timeout_status() -> tonic::Status {
     status
 }
 
-#[derive(Debug)]
-struct PolicyRefusal(&'static str);
-
-impl fmt::Display for PolicyRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for PolicyRefusal {}
-
 /// Only the local dial's policy can supply this source. An engine can send the same words.
 pub fn policy_refusal(status: &tonic::Status) -> Option<&'static str> {
-    sources(status).find_map(|error| error.downcast_ref::<PolicyRefusal>().map(|cause| cause.0))
+    sources(status).find_map(|error| {
+        error
+            .downcast_ref::<GrpcPolicyRefusal>()
+            .map(|cause| cause.0)
+    })
 }
 
 /// A worker can echo the gateway's credential in a refusal, including in stream trailers.

@@ -338,8 +338,8 @@ fn decide_at(
 }
 
 thread_local! {
-    /// `(0, 0)` where no [`decide_estimated`] took an estimate since the last [`estimate_taken`].
-    static ESTIMATED: Cell<(u16, u32)> = const { Cell::new((0, 0)) };
+    /// `0` where no [`decide_estimated`] took an estimate since the last [`estimate_taken`].
+    static HELD_TOKENS: Cell<u32> = const { Cell::new(0) };
 }
 
 #[cold]
@@ -357,15 +357,15 @@ fn decide_estimated(
     // A frame that states no block size reads the document's; the lookup counts by it, so it is
     // stated first.
     facts.block_size = facts.block_size_or(front.deciding_spec().block_size());
-    let held = front.held_blocks_of_frame(members, &facts, asker);
-    ESTIMATED.set((held, facts.block_size));
+    let held = front.held_tokens_of_frame(members, &facts, asker);
+    HELD_TOKENS.set(held);
     front.decide_without_lease_asked(&maker.estimated(held), asker, now)
 }
 
 /// A deciding thread that keeps a sample takes it twice: ahead of the decision, so nothing of an
 /// earlier frame waits, and behind it.
-pub(super) fn estimate_taken() -> (u16, u32) {
-    ESTIMATED.replace((0, 0))
+pub(super) fn estimate_taken() -> u32 {
+    HELD_TOKENS.replace(0)
 }
 
 #[cold]

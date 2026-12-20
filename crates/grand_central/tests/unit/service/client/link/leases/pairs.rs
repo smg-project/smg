@@ -387,3 +387,35 @@ async fn a_pairs_sides_ends_unread_at_its_sessions_end_are_not_handed_back() {
     assert_eq!(said.frame, Some(completed(9)));
     assert!(poll(pin!(next.reports.next())).is_pending());
 }
+
+/// An expired ticket's queued release never suppresses `Hello.resume`, so lost pairs are freed.
+#[tokio::test]
+async fn an_expired_tickets_release_in_the_line_holds_the_word_back_from_no_hello() {
+    let expired = || {
+        gateway_frame::Frame::Released(Released {
+            what: Some(released::What::Ticket(9)),
+            reason: released::Reason::Expired.into(),
+            side: Side::Unspecified.into(),
+        })
+    };
+    let mut peer = paged_session(&Link::idle());
+    let link = peer.link.clone();
+    assert_eq!(opened_with(&mut peer).await, (0, 0));
+    took(&mut peer, 1, pair(7, &[70], &[80], true)).await;
+    for side in [Side::Prefill, Side::Decode] {
+        link.queue_frame(sent_of(7, side, 0));
+        let heard = within(peer.reports.next()).await.expect("the dispatch");
+        assert_eq!(heard.frame, Some(sent_of(7, side, 0)));
+    }
+    link.queue_frame(ended_of(7, Side::Prefill));
+    link.queue_frame(ended_of(7, Side::Decode));
+    peer.end_session().await;
+    drop(peer);
+    link.queue_frame(expired());
+    assert_eq!(paged(&link, PAGED).0, (0, 2), "two pins, no side");
+    assert!(states_all(&link, PAGED), "beside its pins' page");
+
+    let bare = Link::idle();
+    bare.queue_frame(expired());
+    assert!(states_all(&bare, PAGED), "with no page");
+}

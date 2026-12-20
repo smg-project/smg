@@ -178,7 +178,7 @@ async fn a_ticket_answered_again_waits_again_to_the_deadline_it_had() {
     let ended = turn.await;
     assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
     assert!(began.elapsed() < 2 * LEFT, "the deadline it had");
-    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
 }
 
 #[tokio::test(start_paused = true)]
