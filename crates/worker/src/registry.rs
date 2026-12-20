@@ -1222,25 +1222,12 @@ impl<G: Generation> WorkerRegistry<G> {
         .unwrap_or_default()
     }
 
-    pub(crate) fn for_each_registered_model(
-        &self,
-        worker: &Arc<dyn Worker>,
-        mut f: impl FnMut(&str),
-    ) -> bool {
-        let Some(entry) = self
+    pub(crate) fn registered_models(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>> {
+        let entry = self
             .worker_registered_models
-            .get(&Arc::as_ptr(worker).addr())
-        else {
-            return false;
-        };
+            .get(&Arc::as_ptr(worker).addr())?;
         let (stored, models) = entry.value();
-        if !same_worker_weak(stored, worker) {
-            return false;
-        }
-        for model_id in models.iter() {
-            f(model_id);
-        }
-        true
+        same_worker_weak(stored, worker).then(|| Arc::clone(models))
     }
 
     fn record_registered_models<'a>(
@@ -2543,12 +2530,15 @@ impl<G: Generation> WorkerRegistry<G> {
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.before_worker_insert);
 
-        // Record origin and complete registration-time models before the handle becomes visible.
+        // Before the worker becomes visible: with no origin it would read as mesh-imported, and a
+        // load publish that sees the handle must find all of its models.
         self.worker_origins.insert(worker_id.clone(), origin);
         self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         if let Some(old) = &left {
-            self.forget_registered_models(old);
+            if !Arc::ptr_eq(old, &worker) {
+                self.forget_registered_models(old);
+            }
         }
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
@@ -3690,7 +3680,9 @@ mod overload_edge {
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
             if let Some(old) = &left {
-                self.forget_registered_models(old);
+                if !entering.as_ref().is_some_and(|w| Arc::ptr_eq(old, w)) {
+                    self.forget_registered_models(old);
+                }
             }
             (left, update)
         }

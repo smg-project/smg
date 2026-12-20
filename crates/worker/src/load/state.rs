@@ -169,11 +169,10 @@ impl Reading {
     }
 
     fn decode_sampled_at(&self) -> Instant {
-        self.load
-            .loads
-            .first()
-            .and_then(|rank| rank.sampled_at)
-            .unwrap_or(self.sampled_at)
+        match self.load.loads.as_slice() {
+            [rank] => rank.sampled_at.unwrap_or(self.sampled_at),
+            _ => self.sampled_at,
+        }
     }
 
     fn measure_decode_with_models(
@@ -1182,6 +1181,14 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
+                    let registered_models = if worker.worker_type() == &WorkerType::Decode {
+                        let Some(models) = self.registry.registered_models(&worker) else {
+                            continue;
+                        };
+                        Some(models)
+                    } else {
+                        None
+                    };
                     let earlier = snapshot
                         .entries
                         .get(url)
@@ -1198,13 +1205,17 @@ impl<G: Generation> LoadState<G> {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
                     }
-                    report.measure_decode_with_models(
-                        worker.as_ref(),
-                        &mut snapshot.counts,
-                        |record| {
-                            self.registry.for_each_registered_model(&worker, record);
-                        },
-                    );
+                    if let Some(models) = &registered_models {
+                        report.measure_decode_with_models(
+                            worker.as_ref(),
+                            &mut snapshot.counts,
+                            |record| {
+                                for model_id in models.iter() {
+                                    record(model_id);
+                                }
+                            },
+                        );
+                    }
                     Some(report)
                 }
                 LoadOutcome::Empty => {
@@ -2424,6 +2435,79 @@ mod tests {
             150_000,
             "idle rank reconciled at fresh rank time does not dilute unclean peer fallback mean"
         );
+
+        // Re-registering the same Arc via register_or_replace preserves its registered model IDs.
+        let same_arc = make_decode("grpc://same-arc:50051", &["same-arc-model"]);
+        for _ in 0..4 {
+            same_arc.increment_load();
+        }
+        registry.register_or_replace(Arc::clone(&same_arc));
+        state.publish(vec![(
+            Arc::clone(&same_arc),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-model"),
+            150_000,
+            "repeated register_or_replace with the same Arc keeps its named model bucket"
+        );
+
+        // Grouped multi-rank decoders keep the envelope timestamp for unstamped ranks in both orders.
+        for (url, idle_first) in [("grpc://grp-a:50051", true), ("grpc://grp-b:50051", false)] {
+            let mut spec = crate::worker::WorkerSpec::new(url);
+            spec.dp_size = Some(2);
+            let grouped: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .models(vec![ModelCard::new("grouped-model")])
+                    .worker_type(WorkerType::Decode)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            grouped.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&grouped)).expect("registered");
+            grouped.enable_load_timeline();
+            let t_zero = Instant::now();
+            while Instant::now() == t_zero {
+                std::hint::spin_loop();
+            }
+            for _ in 0..4 {
+                grouped.increment_load();
+            }
+            let t_four = Instant::now();
+            let idle_row = SchedulerLoadSnapshot {
+                dp_rank: if idle_first { 0 } else { 1 },
+                num_running_reqs: 0,
+                sampled_at: Some(t_zero),
+                ..Default::default()
+            };
+            let busy_row = SchedulerLoadSnapshot {
+                dp_rank: if idle_first { 1 } else { 0 },
+                num_running_reqs: 4,
+                sampled_at: None,
+                ..Default::default()
+            };
+            let loads = if idle_first {
+                vec![idle_row, busy_row]
+            } else {
+                vec![busy_row, idle_row]
+            };
+            let resp = Arc::new(WorkerLoadResponse {
+                dp_rank_count: 2,
+                dp_rank_count_unverified: false,
+                sampled_at: Some(t_four),
+                loads,
+                ..Default::default()
+            });
+            state.publish(vec![(Arc::clone(&grouped), LoadOutcome::report(resp))]);
+            assert_eq!(
+                state
+                    .snapshot()
+                    .report_for_worker(&grouped)
+                    .map(|(_, _, local)| local),
+                Some(Some(4)),
+                "grouped decode unstamped busy rank reconciles at envelope time (idle_first={idle_first})"
+            );
+        }
     }
 
     #[test]
