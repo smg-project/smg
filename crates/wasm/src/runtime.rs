@@ -120,12 +120,16 @@ impl WasmRuntime {
     }
 }
 
-fn map_wasm_error(e: wasmtime::Error, timeout_ms: u64) -> WasmError {
+fn map_wasm_error(
+    e: wasmtime::Error,
+    timeout_ms: u64,
+    fallback: fn(String) -> WasmRuntimeError,
+) -> WasmError {
     // Wasmtime uses Trap::Interrupt for epoch-based interruptions.
-    if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
-        WasmError::from(WasmRuntimeError::Timeout(timeout_ms))
-    } else {
-        WasmError::from(WasmRuntimeError::CallFailed(e.to_string()))
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => WasmError::from(WasmRuntimeError::Timeout(timeout_ms)),
+        Some(trap) => WasmError::from(fallback(format!("{trap}: {e}"))),
+        None => WasmError::from(fallback(e.to_string())),
     }
 }
 
@@ -363,10 +367,6 @@ impl WasmThreadPool {
         let deadline_epochs = (config.max_execution_time_ms / EPOCH_INTERVAL_MS).max(1);
         store.set_epoch_deadline(deadline_epochs);
 
-        store.epoch_deadline_callback(|_store| {
-            Err(wasmtime::Error::msg("execution time limit exceeded"))
-        });
-
         match (attach_point, &input) {
             (
                 WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
@@ -393,25 +393,43 @@ impl WasmThreadPool {
             }
         }
 
-        // Instantiate component (must use async instantiation when async support is enabled)
-        let bindings = Smg::instantiate_async(&mut store, &component, linker)
-            .await
-            .map_err(|e| WasmError::from(WasmRuntimeError::InstanceCreateFailed(e.to_string())))?;
-        let action = match input {
-            WasmComponentInput::MiddlewareRequest(request) => {
-                bindings
-                    .smg_gateway_middleware_on_request()
-                    .call_on_request(&mut store, &request)
-                    .await
+        // Epoch deadlines interrupt guest compute; this outer timeout also bounds async WASI host
+        // calls and shares one budget across instantiation and hook execution.
+        let timeout = Duration::from_millis(config.max_execution_time_ms);
+        let action = tokio::time::timeout(timeout, async {
+            let bindings = Smg::instantiate_async(&mut store, &component, linker)
+                .await
+                .map_err(|e| {
+                    map_wasm_error(
+                        e,
+                        config.max_execution_time_ms,
+                        WasmRuntimeError::InstanceCreateFailed,
+                    )
+                })?;
+            match input {
+                WasmComponentInput::MiddlewareRequest(request) => {
+                    bindings
+                        .smg_gateway_middleware_on_request()
+                        .call_on_request(&mut store, &request)
+                        .await
+                }
+                WasmComponentInput::MiddlewareResponse(response) => {
+                    bindings
+                        .smg_gateway_middleware_on_response()
+                        .call_on_response(&mut store, &response)
+                        .await
+                }
             }
-            WasmComponentInput::MiddlewareResponse(response) => {
-                bindings
-                    .smg_gateway_middleware_on_response()
-                    .call_on_response(&mut store, &response)
-                    .await
-            }
-        }
-        .map_err(|e| map_wasm_error(e, config.max_execution_time_ms))?;
+            .map_err(|e| {
+                map_wasm_error(
+                    e,
+                    config.max_execution_time_ms,
+                    WasmRuntimeError::CallFailed,
+                )
+            })
+        })
+        .await
+        .map_err(|_| WasmError::from(WasmRuntimeError::Timeout(config.max_execution_time_ms)))??;
 
         Ok(WasmComponentOutput::MiddlewareAction(action))
     }

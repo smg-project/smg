@@ -351,7 +351,14 @@ const ONEOFS: &[(&str, &str, &str, &[&str])] = &[
         CONTROLLER_PROTO,
         "ControllerFrame",
         "frame",
-        &["welcome", "not_leader", "preempt", "spec", "turns"],
+        &[
+            "welcome",
+            "not_leader",
+            "preempt",
+            "spec",
+            "turns",
+            "hashing",
+        ],
     ),
     (
         CONTROLLER_PROTO,
