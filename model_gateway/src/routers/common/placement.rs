@@ -6,7 +6,10 @@ use std::{
     future::Future,
     num::NonZeroU16,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -467,6 +470,7 @@ pub(crate) enum Unnamed {
     Profile,
     Refused,
     Typed(EngineRefusal, Option<RefusalDetails>),
+    LostPoolShed(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,8 +501,30 @@ impl SingleMiss {
         matches!(self.reason(), Some(Unnamed::Typed(..)))
     }
 
+    pub(crate) fn shed_after_controller_wait(&self) -> Option<&'static str> {
+        match self.reason() {
+            Some(Unnamed::LostPoolShed(name)) => Some(name),
+            _ => None,
+        }
+    }
+
     fn of(unplaced: &Unplaced) -> Self {
         Self::from_call(unplaced, None)
+    }
+
+    #[cold]
+    fn from_held_call(miss: &Unplaced, details: Option<RefusalDetails>, lost_pool: bool) -> Self {
+        if lost_pool && miss.refusal().is_none() && miss.declined().is_none() {
+            if let Unplaced::Shed {
+                reason: ShedReason::NoEndpoints,
+                emptied_by,
+                ..
+            } = *miss
+            {
+                return Self::unnamed(Unnamed::LostPoolShed(emptied_by));
+            }
+        }
+        Self::from_call(miss, details)
     }
 
     #[cold]
@@ -597,6 +623,9 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             }
             let held: Option<AskedSingle<'k>> = answer.into();
             let held = held.map(|asked| *asked.0);
+            let unanswered = held
+                .as_ref()
+                .is_some_and(|asked| asked.unavailable().is_some());
             let request = &*request;
             placed_of::<COUNTED>(
                 policies,
@@ -606,7 +635,21 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                     Some(_) => engine.place_by(request, held).0,
                     None => place_named(engine, request, inputs.headers),
                 }),
-                |miss| keep_miss(request, inputs.hold, engine, miss),
+                |miss| {
+                    let details = keep_miss(request, inputs.hold, engine, miss, unanswered, || {
+                        snapshot.pool(pool).iter().any(|w| {
+                            WireConstraint::admits(wire, w.as_ref())
+                                && inputs
+                                    .candidate_filter
+                                    .is_none_or(|accepts| accepts(w.as_ref()))
+                        })
+                    });
+                    let lost_pool = inputs
+                        .hold
+                        .is_some_and(RequestHold::waited_across_unavailability)
+                        && snapshot.pool(pool).is_empty();
+                    SingleMiss::from_held_call(miss, details, lost_pool)
+                },
             )
             .inspect(|_| count_fallback(request.lifted_veto()))
         }
@@ -699,15 +742,15 @@ fn placed_of<const COUNTED: bool>(
     model_id: &str,
     seen: Option<cache_trace::Observed>,
     answer: Result<Placement<'_>, Unplaced>,
-    missed: impl FnOnce(&Unplaced) -> Option<RefusalDetails>,
+    missed: impl FnOnce(&Unplaced) -> SingleMiss,
 ) -> Result<Placed, SingleMiss> {
     let placement = match &answer {
         Ok(placement) => placement,
         Err(unplaced) => {
-            let details = missed(unplaced);
+            let miss = missed(unplaced);
             report_unplaced(model_id, unplaced, "Grand Central placed no worker");
             engine_row(seen, || row_name(policies, None, ""), None);
-            return Err(SingleMiss::from_call(unplaced, details));
+            return Err(miss);
         }
     };
     if COUNTED {
@@ -1496,6 +1539,9 @@ pub(crate) fn classify_miss(
         DecisionFailed, NoCandidates, NoPlanBound, Refused, ShedUnder, Unavailable,
     };
 
+    if let Some(name) = miss.shed_after_controller_wait() {
+        return Other(ShedUnder(name));
+    }
     if candidates.is_empty() {
         return Other(NoCandidates);
     }
@@ -1518,6 +1564,7 @@ pub(crate) fn classify_miss(
             Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
             Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
                 .map_or_else(|| by_pool(None, false), |answer| Other(Refused(answer))),
+            Unnamed::LostPoolShed(name) => Other(ShedUnder(name)),
         },
     }
 }
@@ -1856,12 +1903,20 @@ struct Held {
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
     place: Option<tokio::sync::OwnedSemaphorePermit>,
+    waited_for_controller: AtomicBool,
 }
 
 impl RequestHold {
     #[inline]
     pub(crate) fn stated(&self) -> Option<Ticket> {
         self.held.get()?.hold.stated()
+    }
+
+    #[inline]
+    pub(crate) fn waited_across_unavailability(&self) -> bool {
+        self.held
+            .get()
+            .is_some_and(|held| held.waited_for_controller.load(Ordering::Relaxed))
     }
 
     /// A busy controller can return the same ticket with less time and no new block.
@@ -1883,6 +1938,18 @@ impl RequestHold {
         EngineHold::keep(lent, engine, &Unplaced::Held(ticket));
     }
 
+    #[cold]
+    fn note_controller_wait(&self, unanswered: bool, has_candidates: impl FnOnce() -> bool) {
+        let Some(held) = self.held.get() else {
+            return;
+        };
+        if !unanswered {
+            held.waited_for_controller.store(false, Ordering::Relaxed);
+        } else if has_candidates() {
+            held.waited_for_controller.store(true, Ordering::Relaxed);
+        }
+    }
+
     #[inline]
     pub(crate) fn waits(&self) -> bool {
         self.held.get().is_some_and(|held| held.hold.waits())
@@ -1895,10 +1962,15 @@ fn keep_miss(
     hold: Option<&RequestHold>,
     engine: &'static InProcess,
     miss: &Unplaced,
+    unanswered: bool,
+    has_candidates: impl FnOnce() -> bool,
 ) -> Option<RefusalDetails> {
     let block = request.refusal_block();
     if let Unplaced::Held(ticket) = *miss {
         RequestHold::keep(hold, engine, ticket, block);
+        if let Some(hold) = hold {
+            hold.note_controller_wait(unanswered, has_candidates);
+        }
         return None;
     }
     Some(RefusalDetails {
@@ -2983,7 +3055,16 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     if encode.is_some() && !pairs.can_pair() {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     }
-    if let Some(failure) = unpairable(policies, model_id, pairs) {
+    if let Some(mut failure) = unpairable(policies, model_id, pairs) {
+        if matches!(failure.verdict, PlacementFailure::NoCandidates)
+            && pairs.prefill_pool.is_empty()
+            && pairs.decode_pool.is_empty()
+            && inputs
+                .hold
+                .is_some_and(RequestHold::waited_across_unavailability)
+        {
+            failure.verdict = PlacementFailure::Unavailable;
+        }
         return Err(EngineMiss::Pair(failure));
     }
     let stated = stated();
@@ -2995,7 +3076,8 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     let headers = inputs.headers;
     let mut details = None;
     let mut lifted = LiftedVeto::None;
-    let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
+    let unanswered = answer.as_ref().is_some_and(AskedPair::unanswered);
+    let own = encode.is_none() && (answer.is_none() || unanswered);
     let local = OnceLock::new();
     let missed = inputs.missed.unwrap_or(&local);
     let inputs = PlacementInputs {
@@ -3031,7 +3113,9 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 None => place_named(engine, request, headers),
             });
             let answered = answered.inspect_err(|miss| {
-                details = keep_miss(request, inputs.hold, engine, miss);
+                details = keep_miss(request, inputs.hold, engine, miss, unanswered, || {
+                    pairs.can_pair()
+                });
             });
             let placement = answered?;
             lifted = request.lifted_veto();

@@ -1711,7 +1711,22 @@ impl WorkerSelectionStage {
                     EpdSelectionFailure::CachePartitionUnsupported(partition) => {
                         return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
                     }
-                    EpdSelectionFailure::Unavailable => {}
+                    EpdSelectionFailure::Unavailable => {
+                        if inputs()
+                            .hold
+                            .is_some_and(placement::RequestHold::waited_across_unavailability)
+                            && self
+                                .canonical_snapshot(model_id)
+                                .pool(RoutingPool::GrpcPrefill)
+                                .is_empty()
+                            && self
+                                .canonical_snapshot(model_id)
+                                .pool(RoutingPool::GrpcDecode)
+                                .is_empty()
+                        {
+                            return Self::workers_unavailable(model_id);
+                        }
+                    }
                 }
                 // Encode is a demanded role only when the request carries encode items; an
                 // idle-but-vetoed encode pool must not shed a text-only request.
@@ -2330,6 +2345,12 @@ impl WorkerSelectionStage {
         // Membership, not health: a large worker that is down must not turn a 503 into a 400.
         let mut capable = self.capable_regular(model_id, wire, media, scope);
         if capable.is_empty() {
+            if let Some(name) = miss.shed_after_controller_wait() {
+                return Self::workers_unavailable_because(
+                    model_id,
+                    placement::shed_under(name, None),
+                );
+            }
             return self.selection_failure_scoped(
                 model_id,
                 &[WorkerType::Regular],
