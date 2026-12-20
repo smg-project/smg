@@ -9,16 +9,6 @@
   ],
   "departures": [
     {
-      "id": "unknown_fields_forwarded",
-      "field": "*",
-      "today": "Unknown top-level request fields are accepted and preserved in the passthrough map.",
-      "documented": "The Create chat completion page lists only its documented top-level body parameters with no extension fields and states no rule for unknown top-level parameters.",
-      "kind": "by_design",
-      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
-      "reason": "Accepted by design so callers can pass provider- and backend-specific extension fields through the gateway.",
-      "case_ids": ["request_unknown_top_level_field_forwarded"]
-    },
-    {
       "id": "service_tier_values_unchecked",
       "field": "service_tier",
       "today": "Any string value for service_tier is accepted.",
@@ -64,6 +54,29 @@
       "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "reason": "Refused by design because serving backends reject top_p <= 0.0 and treat zero as unset on wire formats, so the gateway enforces (0.0, 1.0].",
       "case_ids": ["request_top_p_zero_refused"]
+    },
+    {
+      "id": "openai_profile_refuses_both_token_limits",
+      "field": "max_tokens, max_completion_tokens",
+      "today": "Under ProviderProfile::OpenAi (OpenAI-named models such as gpt-4o), setting both max_tokens and max_completion_tokens is refused by the entry check with 400 invalid_parameter_combination, while ProviderProfile::Generic accepts both and resolves them to max_completion_tokens via ChatCompletionRequest::output_token_cap.",
+      "documented": "The Create chat completion page lists max_tokens (deprecated in favor of max_completion_tokens) and max_completion_tokens as separate optional integer-or-null parameters and states no mutual-exclusion refusal when both are set.",
+      "kind": "by_design",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Refused by design under ProviderProfile::OpenAi (validate_single_token_limit in crates/protocols/src/profile/openai.rs) to mirror the live OpenAI API for OpenAI-named models, while the generic profile accepts the pair and prefers max_completion_tokens.",
+      "case_ids": ["request_both_token_limits_openai_profile_refused"]
+    },
+    {
+      "id": "token_limit_zero_refused",
+      "field": "max_completion_tokens, max_tokens",
+      "today": "max_completion_tokens: 0 and max_tokens: 0 are refused by the entry check with 400 integer_below_min_value (enforcing range min = 1).",
+      "documented": "The Create chat completion page and published OpenAPI schema declare max_completion_tokens and max_tokens as optional integer-or-null parameters with no minimum bound.",
+      "kind": "by_design",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Refused by design via #[validate(range(min = 1))] on ChatCompletionRequest.max_tokens and max_completion_tokens in crates/protocols/src/chat.rs (the shared positive output-token floor across Chat and Responses).",
+      "case_ids": [
+        "request_max_completion_tokens_zero_refused",
+        "request_max_tokens_zero_refused"
+      ]
     },
     {
       "id": "stream_chunk_omits_service_tier",
@@ -701,6 +714,7 @@
       "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "read_on": "2026-12-19",
       "field": "max_tokens, max_completion_tokens",
+      "departure": "openai_profile_refuses_both_token_limits",
       "body": {
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": "hi"}],
@@ -777,6 +791,7 @@
       "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "read_on": "2026-12-19",
       "field": "max_completion_tokens",
+      "departure": "token_limit_zero_refused",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -795,6 +810,7 @@
       "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "read_on": "2026-12-19",
       "field": "max_tokens",
+      "departure": "token_limit_zero_refused",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -963,7 +979,6 @@
       "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "read_on": "2026-12-19",
       "field": "*",
-      "departure": "unknown_fields_forwarded",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -972,7 +987,8 @@
       "expect": {
         "outcome": "accept",
         "passthrough_keys": ["x_unmodeled_field"]
-      }
+      },
+      "note": "Unknown top-level keys are accepted and preserved in the flattened other map across JSON serialization; the published schema sets no additionalProperties restriction."
     },
     {
       "id": "request_service_tier_arbitrary_value_accepted",
