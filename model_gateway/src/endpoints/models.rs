@@ -392,30 +392,18 @@ impl ServedModels {
         let own_ids = models.len();
         let listed = ModelList::of(models.into_values().chain(names.into_values()).collect());
         let with_external = (!members.is_empty()).then(|| {
-            let len = external.len() + listed.anthropic.len();
-            let mut openai = Vec::with_capacity(len);
-            let mut anthropic = Vec::with_capacity(len);
-            for card in external.into_values() {
-                anthropic.push(messages::ModelInfo::from_model_card(&card));
-                openai.push(card.into_model_object());
-            }
-            openai.extend_from_slice(&listed.openai.data);
-            anthropic.extend_from_slice(&listed.anthropic);
-            openai.sort_by(|a, b| a.id.cmp(&b.id));
-            anthropic.sort_by(|a, b| a.id.cmp(&b.id));
-            let positions: FxHashMap<String, usize> = anthropic
+            let mut all = ModelList::of(external.into_values().collect());
+            all.openai.data.extend_from_slice(&listed.openai.data);
+            all.anthropic.extend_from_slice(&listed.anthropic);
+            all.openai.data.sort_by(|a, b| a.id.cmp(&b.id));
+            all.anthropic.sort_by(|a, b| a.id.cmp(&b.id));
+            all.positions = all
+                .anthropic
                 .iter()
                 .enumerate()
                 .map(|(row, model)| (model.id.clone(), row))
                 .collect();
-            ModelList {
-                openai: ListModelsResponse {
-                    object: "list".to_owned(),
-                    data: openai,
-                },
-                anthropic,
-                positions,
-            }
+            all
         });
         let own = listed.openai.data.iter().take(own_ids).enumerate();
         let mut by_name: FxHashMap<String, usize> =

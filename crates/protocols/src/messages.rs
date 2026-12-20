@@ -2519,6 +2519,7 @@ impl ListModelsQuery {
         }
         query.finish()
     }
+
     fn is_active(&self) -> bool {
         self.lifecycle
             .as_deref()
@@ -5508,6 +5509,15 @@ mod tests {
         assert!(empty.data.is_empty());
         assert!(!empty.has_more);
         assert!(empty.first_id.is_none() && empty.last_id.is_none());
+
+        let before_alias =
+            ListModelsQuery::parse(Some("before_id=alias-a&limit=2")).expect("parses");
+        let shifted = ListModelsResponse::from_model_cards(cards(), &before_alias).expect("page");
+        let shifted_ids: Vec<&str> = shifted.data.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(shifted_ids, ["m-b", "m-a"]);
+        assert!(!shifted.has_more);
+        assert_eq!(shifted.first_id.as_deref(), Some("m-b"));
+        assert_eq!(shifted.last_id.as_deref(), Some("m-a"));
 
         let retired = ListModelsQuery::parse(Some("lifecycle=retired")).expect("parses");
         let none = ListModelsResponse::from_model_cards(cards(), &retired).expect("empty");
