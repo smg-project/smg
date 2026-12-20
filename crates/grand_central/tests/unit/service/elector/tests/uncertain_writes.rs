@@ -1210,3 +1210,103 @@ fn a_take_past_a_lost_take_in_doubt_stamps_above_it() {
     let took = b.observed().expect("the next take").acquired_at_micros;
     assert!(took > in_doubt, "{took} not above {in_doubt}");
 }
+
+struct DelayedRetry {
+    lease: MemoryLease,
+    step: u32,
+    pending: Option<(Option<LeaseRecord>, LeaseRecord)>,
+}
+
+impl LeaseBackend for DelayedRetry {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        use std::io;
+
+        if let Some((expected, record)) = self.pending.take() {
+            self.lease.write(expected.as_ref(), &record)?;
+        }
+        self.step += 1;
+        match self.step {
+            1 => {
+                self.lease.write(expected, record)?;
+                Err(ElectError::Io {
+                    place: self.place(),
+                    source: io::Error::other("first take reply lost"),
+                })
+            }
+            2 => {
+                self.pending = Some((expected.cloned(), record.clone()));
+                Err(ElectError::Io {
+                    place: self.place(),
+                    source: io::Error::other("retry timed out before landing"),
+                })
+            }
+            _ => self.lease.write(expected, record),
+        }
+    }
+
+    fn place(&self) -> String {
+        "delayed-retry".to_owned()
+    }
+}
+
+#[test]
+fn a_release_of_a_pending_take_releases_a_retry_that_lands_during_release() {
+    let lease = MemoryLease::new();
+    let backend = DelayedRetry {
+        lease: lease.clone(),
+        step: 0,
+        pending: None,
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    a.tick(t0).expect_err("first take reply lost");
+    a.tick(t0 + S).expect_err("retry timed out before landing");
+    assert!(!a.is_holder());
+    assert!(a.release().expect("release"));
+    assert_eq!(a.fence().leader_term(t0 + S), None);
+    let stored = lease.clone().read().expect("read").expect("record");
+    assert!(stored.is_released(), "{stored:?}");
+    assert_eq!(stored.term, 1);
+    assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
+    assert_eq!(stored.duration_ms, 2_000);
+}
+
+#[test]
+fn a_failed_release_of_a_pending_take_leaves_on_the_next_tick_instead_of_renewing_unled() {
+    let lease = MemoryLease::new();
+    let lost_answers = Arc::new(AtomicU32::new(1));
+    let write_fails = Arc::new(AtomicU32::new(0));
+    let backend = Blips {
+        lease: lease.clone(),
+        read_fails: Arc::new(AtomicU32::new(0)),
+        lost_answers: Arc::clone(&lost_answers),
+        write_fails: Arc::clone(&write_fails),
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    a.tick(t0).expect_err("take reply lost");
+    write_fails.store(1, Ordering::Relaxed);
+    a.release().expect_err("release write refused");
+    assert_eq!(
+        a.tick(t0 + S).expect("tick retries leave"),
+        TickOutcome::Waiting { term: 1 }
+    );
+    assert_eq!(a.fence().leader_term(t0 + S), None);
+    let stored = lease.clone().read().expect("read").expect("record");
+    assert!(stored.is_released(), "{stored:?}");
+    assert_eq!(stored.term, 1);
+    assert_eq!(stored.duration_ms, 1_000);
+    assert_eq!(
+        a.tick(t0 + 2 * S).expect("fresh take after remaining wait"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!(a.fence().leader_term(t0 + 2 * S), Some(2));
+}

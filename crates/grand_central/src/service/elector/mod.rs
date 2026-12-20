@@ -829,8 +829,12 @@ impl Elector {
         self.waits |= !self.alone && matches!(self.backend, Backend::Files { .. });
         self.opens = Some(self.opening(self.waits, self.latest()));
         self.took();
+        let at = self.stepped.unwrap_or_else(Instant::now);
+        self.hold = Some(self.hold.map_or(at, |until| until.max(at)));
         self.started = false;
-        self.attempted = None;
+        if self.attempted.as_ref() == Some(&mine) {
+            self.attempted = None;
+        }
         self.attempted_sync = None;
         self.held = Some(mine.clone());
         Ok(Some(mine))

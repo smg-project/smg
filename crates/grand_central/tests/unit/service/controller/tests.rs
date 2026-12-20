@@ -693,23 +693,39 @@ async fn a_stop_during_a_stalled_renewal_waits_and_releases_the_lease() {
             })
             .await
     });
-    while fence.leader_term(Instant::now()) != Some(2) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    armed.store(true, Ordering::SeqCst);
-    entered_rx.await.expect("a renewal stalls");
-    stop.send(()).expect("the serve waits for its stop");
-    while role.changed().await.is_ok() {}
-    for addr in addresses
-        .listeners
-        .iter()
-        .map(|listener| listener.addr)
-        .chain([addresses.admin])
-    {
-        while TcpStream::connect(addr).await.is_ok() {
+    let stalled = async {
+        while fence.leader_term(Instant::now()) != Some(2) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }
+        armed.store(true, Ordering::SeqCst);
+        entered_rx.await.expect("a renewal stalls");
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            () = stalled => {}
+            ended = serve.join_next() => {
+                panic!("the serve ended before the renewal stalled: {ended:?}");
+            }
+        }
+    })
+    .await
+    .expect("the controller takes term 2 and stalls a renewal within 30 s");
+    stop.send(()).expect("the serve waits for its stop");
+    timeout(Duration::from_secs(30), async {
+        while role.changed().await.is_ok() {}
+        for addr in addresses
+            .listeners
+            .iter()
+            .map(|listener| listener.addr)
+            .chain([addresses.admin])
+        {
+            while TcpStream::connect(addr).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await
+    .expect("the listeners and role task drain within 30 s");
     assert!(
         timeout(Duration::from_millis(100), serve.join_next())
             .await

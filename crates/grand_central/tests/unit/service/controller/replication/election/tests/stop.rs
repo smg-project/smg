@@ -400,10 +400,15 @@ fn a_stop_behind_a_delayed_nomination_releases_a_landed_pending_take() {
             Some(("a@127.0.0.1:1".to_owned(), expected_term)),
             "waits={waits_required}: {record:?}"
         );
-        assert_eq!(
-            record.duration_ms, expected_wait_ms,
-            "waits={waits_required}: {record:?}"
-        );
+        if waits_required {
+            assert!(
+                (expected_wait_ms.saturating_sub(1_000)..=expected_wait_ms)
+                    .contains(&record.duration_ms),
+                "waits={waits_required}: {record:?}"
+            );
+        } else {
+            assert_eq!(record.duration_ms, 0, "waits={waits_required}: {record:?}");
+        }
     }
 }
 
