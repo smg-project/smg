@@ -1,7 +1,3 @@
-//! The list of the placed requests that an arrival may put out: who is
-//! listed, who is put out, and what the list holds of the requests that
-//! left it.
-
 use std::{cell::Cell, sync::atomic::AtomicBool, task::Wake};
 
 use super::*;
@@ -14,8 +10,6 @@ fn entry(lowest: i32, highest: i32) -> BandTerms {
     }
 }
 
-/// Three entries, highest first: the bands 100 and over, 0 to 99, and -100 to -1. The first two
-/// may put a request out. The lower two let theirs be put out as far as `reach` says.
 fn list_reaching(reach: QueuePreemptible) -> Box<List> {
     let entries = BandEntries::of([entry(100, i32::MAX), entry(0, 99), entry(-100, -1)]);
     let entries = entries.putting_out([
@@ -26,7 +20,6 @@ fn list_reaching(reach: QueuePreemptible) -> Box<List> {
     List::of(&entries, "model").expect("an entry states the right")
 }
 
-/// [`list_reaching`] with `BeforeFirstByte`: a request leaves the list at its first byte.
 fn list() -> Box<List> {
     list_reaching(QueuePreemptible::BeforeFirstByte)
 }
@@ -37,7 +30,6 @@ const PART: Part = Part {
 };
 
 impl List {
-    /// Lists a request that stands on no member: the list's own rules read none.
     fn list(&self, part: Part, pools: u8, band: i32, carried: Carried) -> Option<Arc<Listed>> {
         self.list_as(
             (part, pools, band),
@@ -67,8 +59,6 @@ fn entries_that_state_no_right_keep_no_list() {
     assert!(List::of(&entries, "model").is_none());
 }
 
-/// Under `never` none of a queue's requests is listed, whatever right stands over them, and an
-/// arrival finds nobody.
 #[test]
 fn a_queue_that_says_never_has_no_request_listed() {
     let list = list_reaching(QueuePreemptible::Never);
@@ -81,8 +71,6 @@ fn a_queue_that_says_never_has_no_request_listed() {
     assert!(list.put_out(100, 150, |_| true).is_none());
 }
 
-/// Under `always` a request stays listed behind its first byte. An arrival that puts it out there
-/// ends it instead of putting it back, and its room is handed on once.
 #[test]
 fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
     let list = list_reaching(QueuePreemptible::Always);
@@ -108,14 +96,11 @@ fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
     assert!(list.ended(&sent), "the end hands the room on");
     assert!(!list.ended(&sent), "one room, once");
     assert!(!sent.sent_none(), "and it is put back at no later word");
-    // Ahead of its first byte such a request is put out as under
-    // `before_first_byte`: no byte may go, and its host puts it back.
     let unsent = list.list(PART, 1, -50, Carried::default());
     let unsent = unsent.expect("listed");
     assert!(list.put_out(100, 150, |_| true).is_some());
     assert!(unsent.sent_none());
     assert!(!list.first_byte(&unsent), "no byte may go");
-    // An end behind the byte, with no put-out: the request leaves the list.
     let ended = list.list(PART, 1, -50, Carried::default());
     let ended = ended.expect("listed");
     assert!(list.first_byte(&ended));
@@ -155,8 +140,6 @@ fn a_host_that_commits_leaves_no_request_to_evict_even_under_always() {
     }
 }
 
-/// A request that sent nothing goes ahead of one that sent a byte, though the second is of a lower
-/// class: the walk goes on past a class whose requests all sent a byte.
 #[test]
 fn a_request_that_sent_nothing_goes_ahead_of_one_that_sent_a_byte() {
     let list = list_reaching(QueuePreemptible::Always);
@@ -178,15 +161,10 @@ fn a_request_that_sent_nothing_goes_ahead_of_one_that_sent_a_byte() {
 #[test]
 fn a_band_is_listed_under_an_entry_with_the_right_alone() {
     let list = list();
-    // The highest entry with the right begins at 100: its own bands and
-    // the bands over it lie under no such entry.
     assert!(list.list(PART, 1, 100, Carried::default()).is_none());
     assert!(list.list(PART, 1, i32::MAX, Carried::default()).is_none());
-    // The middle entry's bands lie under the highest, though it states the right too.
     let middle = list.list(PART, 1, 99, Carried::default());
     assert_eq!(middle.map(|listed| listed.band), Some(99));
-    // A band that no entry names is of a queue that states no word of a
-    // put-out: none of its requests is listed.
     assert!(list.list(PART, 1, -500, Carried::default()).is_none());
     assert_eq!(list.held(), (1, 1));
 }
@@ -195,9 +173,7 @@ fn a_band_is_listed_under_an_entry_with_the_right_alone() {
 fn an_arrival_puts_out_a_band_under_its_own_entry_alone() {
     let list = list();
     let own = list.list(PART, 1, 50, Carried::default()).expect("listed");
-    // The middle entry begins at 0: a request of its own band stands.
     assert!(list.put_out(0, 0, |_| true).is_none());
-    // The highest entry begins at 100: the same request goes.
     let out = list.put_out(100, 0, |_| true).expect("put out");
     assert!(Arc::ptr_eq(&out, &own));
     assert!(
@@ -219,8 +195,6 @@ fn the_lowest_class_goes_first_and_in_it_the_request_placed_last() {
     assert!(list.put_out(100, 0, |_| true).is_none());
 }
 
-/// Inside a queue the band number plays no part (it only picked the queue): of two requests of one
-/// queue the one placed last goes, though the other's number is lower.
 #[test]
 fn inside_a_queue_the_request_placed_last_goes_whatever_its_number() {
     let list = list();
@@ -244,7 +218,6 @@ fn a_request_whose_part_does_not_serve_stays() {
         uncached: 0,
     };
     let large = list.list(large, 1, 50, Carried::default()).expect("listed");
-    // No request of the lowest class serves: the walk goes on to the next.
     let out = list
         .put_out(100, 0, |listed| listed.part_on(0).tokens >= 20)
         .expect("put out");
@@ -255,13 +228,11 @@ fn a_request_whose_part_does_not_serve_stays() {
 #[test]
 fn the_first_byte_and_a_put_out_take_one_mark() {
     let list = list();
-    // The first byte first: nobody puts the request out behind it.
     let sent = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(list.first_byte(&sent));
     assert!(list.put_out(100, 0, |_| true).is_none());
     assert!(list.first_byte(&sent), "told again, the same answer");
     assert!(!list.ended(&sent));
-    // The put-out first: the first byte may not go.
     let out = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(list.put_out(100, 0, |_| true).is_some());
     assert!(!list.first_byte(&out));
@@ -270,12 +241,10 @@ fn the_first_byte_and_a_put_out_take_one_mark() {
     assert!(!list.ended(&out), "one room, once");
     assert!(!list.let_go(&out), "nothing is left to hand on");
     assert!(!list.first_byte(&out), "it was put out all the same");
-    // An end ahead of both: nobody put it out, and its first byte may go.
     let ended = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(!list.ended(&ended));
     assert!(list.put_out(100, 0, |_| true).is_none());
     assert!(list.first_byte(&ended), "an ended listing passes");
-    // A wait let go ahead of both takes the request off the list too.
     let gone = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(!list.let_go(&gone));
     assert!(list.put_out(100, 0, |_| true).is_none());
@@ -315,7 +284,6 @@ fn an_arrival_that_finds_every_count_at_zero_reads_no_entry() {
     let list = list();
     let ended = list.list(PART, 1, -50, Carried::default()).expect("listed");
     assert!(!list.ended(&ended));
-    // The entry stays in its shard, ended; the counts read zero.
     assert_eq!(list.held(), (1, 0));
     let serves = |_: &Listed| panic!("no entry is read");
     assert!(list.put_out(100, 0, serves).is_none());
@@ -324,19 +292,15 @@ fn an_arrival_that_finds_every_count_at_zero_reads_no_entry() {
 #[test]
 fn a_listing_drops_the_ended_entries_that_outnumber_the_live_ones() {
     let list = list();
-    // Three requests a shard, all of one class.
     let listed: Vec<_> = (0..3 * SHARDS)
         .map(|_| list.list(PART, 1, -50, Carried::default()).expect("listed"))
         .collect();
     for listed in &listed {
         assert!(!list.ended(listed));
     }
-    // No listing came since: every ended entry stands.
     assert_eq!(list.held(), (3 * SHARDS, 0));
-    // The next listing drops the three ended entries of its own shard.
     list.list(PART, 1, -50, Carried::default()).expect("listed");
     assert_eq!(list.held(), (3 * SHARDS - 3 + 1, 1));
-    // The upkeep's pass drops the rest.
     list.sweep();
     assert_eq!(list.held(), (1, 1));
 }
@@ -347,7 +311,6 @@ fn ended_entries_that_do_not_outnumber_the_live_ones_stand_until_the_sweep() {
     let listed: Vec<_> = (0..4 * SHARDS)
         .map(|_| list.list(PART, 1, -50, Carried::default()).expect("listed"))
         .collect();
-    // Half of each shard's entries end: as many ended as live.
     for listed in listed.iter().take(2 * SHARDS) {
         assert!(!list.ended(listed));
     }
@@ -373,8 +336,6 @@ fn a_room_that_is_owed_is_taken_once_and_forgiven_whole() {
     assert!(!list.take_owed(), "no ticket waits: nothing is owed more");
 }
 
-/// A lease that one arrival named is put out by no other: an arrival whose band the entry did not
-/// take gives up, and the naming arrival's swap of the mark ends the request under its band.
 #[cfg(feature = "controller")]
 #[test]
 fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {

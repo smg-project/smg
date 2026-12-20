@@ -1,8 +1,3 @@
-//! Tokenizer bundle streaming, validation, and extraction.
-//!
-//! End-to-end pipeline for fetching tokenizer artifacts from gRPC workers:
-//! stream chunks → validate SHA-256 → validate zip safety → extract to tempdir.
-
 use std::{
     future::Future,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
@@ -19,18 +14,13 @@ use tokio::{runtime::Handle, task::JoinHandle};
 use tracing::{debug, warn};
 use zip::ZipArchive;
 
-// ── Constants ────────────────────────────────────────────────────────────────
-
 pub const MAX_ZIP_ENTRIES: usize = 50;
 pub const MAX_UNCOMPRESSED_SIZE: u64 = 500 * 1024 * 1024;
 pub const MAX_STREAM_BUNDLE_SIZE: usize = 200 * 1024 * 1024;
 /// Bundles larger than this spill from memory to an anonymous temporary file.
 pub const SPOOL_MEMORY_THRESHOLD: usize = 64 * 1024;
-/// A `GetTokenizer` call that sends nothing for this long is given up: no response, or no
-/// further chunk. A servicer first zips its tokenizer directory: 8 to 20 s at the caps above.
+/// A servicer first zips its tokenizer directory, taking 8 to 20 s at the caps above.
 pub const MAX_STREAM_SILENCE: Duration = Duration::from_secs(30);
-
-// ── Types ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub struct StreamBundle {
@@ -91,8 +81,6 @@ impl StreamBundle {
         Ok(LockedSpool(guard))
     }
 
-    /// Reads the whole bundle into memory. Meant for tests and diagnostics; production paths
-    /// should stream it through [`extract_bundle_to_tempdir`] or [`with_extracted_bundle`].
     pub fn read_bytes(&self) -> io::Result<Vec<u8>> {
         let mut reader = self.open_reader()?;
         let mut bytes = Vec::with_capacity(self.len);
@@ -144,7 +132,6 @@ impl BundleWriter {
     }
 }
 
-/// Temporary extracted bundle directory with explicit cleanup support.
 pub struct ExtractedArchiveDir {
     temp_dir: TempDir,
 }
@@ -161,8 +148,6 @@ impl ExtractedArchiveDir {
             .map_err(|e| format!("failed to cleanup temp dir '{path}': {e}"))
     }
 }
-
-// ── Stream collection ────────────────────────────────────────────────────────
 
 struct AbortOnDrop<T>(JoinHandle<T>);
 
@@ -285,11 +270,8 @@ async fn unless_silent<T>(wait: impl Future<Output = T>) -> Result<T, String> {
         .map_err(|_| format!("get_tokenizer sent nothing for {silent}s"))
 }
 
-/// Wraps both the RPC handshake and stream collection inside a single timeout.
-///
-/// This ensures the entire operation (connection + streaming) is bounded, eliminating
-/// the gap where the RPC handshake could hang without any timeout. Inside it, a call that
-/// falls silent ends at [`MAX_STREAM_SILENCE`]: one that keeps sending has the whole timeout.
+/// A call that falls silent ends at [`MAX_STREAM_SILENCE`]; one that keeps sending has the whole
+/// timeout.
 pub async fn collect_bundle_from_rpc<S, C, E, F>(
     rpc_future: impl Future<Output = Result<tonic::Response<S>, tonic::Status>>,
     extract: F,
@@ -320,8 +302,6 @@ where
         .into()
     })?
 }
-
-// ── Validation ───────────────────────────────────────────────────────────────
 
 // digest 0.11's `Output` is a `hybrid_array::Array` without `LowerHex`, so format bytes ourselves.
 fn hex_lower(bytes: &[u8]) -> String {
@@ -395,8 +375,6 @@ pub fn validate_zip_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, 
     Ok(archive)
 }
 
-// ── Extraction ───────────────────────────────────────────────────────────────
-
 pub fn extract_bundle_to_tempdir(bundle: &StreamBundle) -> Result<ExtractedArchiveDir, String> {
     let reader = bundle
         .open_reader()
@@ -424,8 +402,6 @@ pub fn with_extracted_bundle<R>(
     result
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -447,8 +423,6 @@ mod tests {
     use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
     use super::*;
-
-    // ── Helpers ───────────────────────────────────────────────────────────
 
     fn identity(chunk: (Vec<u8>, String)) -> (Vec<u8>, String) {
         chunk
@@ -518,7 +492,6 @@ mod tests {
         assert_eq!(open_temp_fds_in(dir), 0);
     }
 
-    /// Yields queued chunks, then signals `parked` and stays pending forever.
     struct ParkAfterChunks {
         chunks: VecDeque<ChunkResult>,
         parked: Arc<Notify>,
@@ -539,8 +512,6 @@ mod tests {
             Poll::Pending
         }
     }
-
-    // ── Stream collection tests ──────────────────────────────────────────
 
     #[test]
     fn collect_single_chunk() {
@@ -908,11 +879,8 @@ mod tests {
         });
     }
 
-    /// A wait that outlasts every bound.
     const NEVER: u64 = u64::MAX;
 
-    /// A call whose response arrives after `response` seconds. Its stream then sends a chunk
-    /// for each of `chunks`, after its seconds and with its fingerprint, and ends.
     async fn rpc_sending(
         response: u64,
         chunks: Vec<(u64, &'static str)>,
@@ -925,7 +893,6 @@ mod tests {
         Ok(tonic::Response::new(Box::pin(sent)))
     }
 
-    /// The seconds `rpc` took under a timeout of 120 s, and its bundle's bytes or its failure.
     async fn collected<S: Stream<Item = ChunkResult> + Unpin>(
         rpc: impl Future<Output = Result<tonic::Response<S>, tonic::Status>>,
     ) -> (u64, Result<Vec<u8>, String>) {
@@ -972,7 +939,6 @@ mod tests {
         );
     }
 
-    /// An error the stream sends ends the call with that error, not with a truncated bundle.
     #[tokio::test(start_paused = true)]
     async fn collect_bundle_from_rpc_reports_an_error_the_stream_sends() {
         let sent: Vec<ChunkResult> = vec![
@@ -997,8 +963,6 @@ mod tests {
         let code = err.downcast_ref::<tonic::Status>().map(tonic::Status::code);
         assert_eq!(code, Some(tonic::Code::Unimplemented));
     }
-
-    // ── SHA-256 validation tests ─────────────────────────────────────────
 
     #[test]
     fn validate_sha256_accepts_matching_fingerprint() {
@@ -1031,8 +995,6 @@ mod tests {
         let bundle = make_bundle(b"test-bundle".to_vec(), String::new());
         validate_bundle_sha256(&bundle).unwrap();
     }
-
-    // ── Zip validation tests ─────────────────────────────────────────────
 
     #[test]
     fn validate_zip_accepts_valid_zip() {
@@ -1073,8 +1035,6 @@ mod tests {
         let err = checked_add_uncompressed_size(u64::MAX, 1).unwrap_err();
         assert!(err.contains("overflowed u64"));
     }
-
-    // ── Extraction tests ─────────────────────────────────────────────────
 
     #[test]
     fn extract_bundle_extracts_files() {

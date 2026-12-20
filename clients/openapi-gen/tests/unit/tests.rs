@@ -149,9 +149,6 @@ fn the_module_and_tokenizer_routes_refuse_in_the_worker_envelope() {
     }
 }
 
-/// The route that answers a kept routing decision takes the request's id
-/// as its one path parameter, answers an object that holds the decision,
-/// and refuses in the control plane's envelope.
 #[test]
 fn the_kept_decision_route_names_its_parameter_and_refuses_in_the_worker_envelope() {
     let doc = document_value();
@@ -170,9 +167,8 @@ fn the_kept_decision_route_names_its_parameter_and_refuses_in_the_worker_envelop
     );
 }
 
-/// The WASM load's explicit 400 carries two bodies, the per-module results
-/// and, for a refused body, the envelope; the explicit status hides the
-/// 4XX range, so the document declares both under it.
+/// The explicit 400 hides the 4XX range, so the document declares both the per-module results and
+/// the refusal envelope under it.
 #[test]
 fn the_wasm_load_400_declares_the_per_module_shape_and_the_envelope() {
     let doc = document_value();
@@ -189,10 +185,8 @@ fn the_wasm_load_400_declares_the_per_module_shape_and_the_envelope() {
     );
 }
 
-/// The two fleet-load routes answer the loads object, and declare the 409 of
-/// a gateway under a controller in the control plane's envelope. They
-/// declare no `4XX`: the alias's 401 is the admin key's own answer, in a
-/// body of its own.
+/// The loads routes declare no `4XX`: the alias's 401 is the admin key's own answer, in a body of
+/// its own.
 #[test]
 fn the_loads_routes_refuse_in_the_worker_envelope() {
     let doc = document_value();

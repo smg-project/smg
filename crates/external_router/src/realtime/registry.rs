@@ -1,5 +1,3 @@
-//! In-memory session and call registry for Realtime API connections.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -9,18 +7,13 @@ use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-/// Connection state for a realtime session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
-    /// WebSocket upgrade accepted but upstream not yet connected.
     Pending,
-    /// Bidirectional proxy is active.
     Connected,
-    /// Connection has been closed.
     Disconnected,
 }
 
-/// A tracked realtime connection (WebSocket session or WebRTC call).
 #[derive(Debug, Clone)]
 pub struct ConnectionEntry {
     pub id: String,
@@ -31,17 +24,12 @@ pub struct ConnectionEntry {
     pub cancel_token: CancellationToken,
 }
 
-/// DashMap-backed registry for realtime sessions and WebRTC calls.
-///
-/// No fixed capacity — DashMap grows dynamically. The reaper handles
-/// cleanup of stale entries.
 #[derive(Debug)]
 pub struct RealtimeRegistry {
     sessions: ConnectionMap,
     calls: ConnectionMap,
 }
 
-/// A named DashMap of connection entries with shared CRUD operations.
 #[derive(Debug)]
 struct ConnectionMap(DashMap<String, ConnectionEntry>);
 
@@ -82,7 +70,6 @@ impl ConnectionMap {
         })
     }
 
-    /// Remove stale entries and cancel their tokens. Returns count of reaped entries.
     fn reap_stale(&self, is_stale: impl Fn(ConnectionState, Duration) -> bool) -> usize {
         let now = Instant::now();
         let mut reaped = 0;
@@ -111,8 +98,6 @@ impl RealtimeRegistry {
         }
     }
 
-    // ---- Session methods ----
-
     pub fn register_session(
         &self,
         session_id: String,
@@ -133,8 +118,6 @@ impl RealtimeRegistry {
     pub fn remove_session(&self, session_id: &str) -> Option<ConnectionEntry> {
         self.sessions.remove(session_id)
     }
-
-    // ---- Call methods ----
 
     pub fn register_call(
         &self,
@@ -157,15 +140,8 @@ impl RealtimeRegistry {
         self.calls.remove(call_id)
     }
 
-    // ---- Reaper ----
-
-    /// Start a background task that evicts stale entries.
-    ///
-    /// `pending_max_age` applies to `Pending` sessions (upgrade not completed).
-    /// `max_age` applies to `Disconnected` sessions (connection closed but not
-    /// yet removed). Active (`Connected`) sessions are never reaped.
-    ///
-    /// Returns a `CancellationToken` that stops the reaper when cancelled.
+    /// `pending_max_age` applies to `Pending` sessions and `max_age` to `Disconnected` ones;
+    /// `Connected` sessions are never reaped.
     pub fn start_reaper(
         self: &Arc<Self>,
         max_age: Duration,
@@ -213,7 +189,6 @@ impl RealtimeRegistry {
         token
     }
 
-    /// Stats for observability.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
     }

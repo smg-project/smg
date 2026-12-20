@@ -166,7 +166,6 @@ fn assert_branch_metric(rendered: &str, branch: &str, count: usize) {
     }
 }
 
-/// Successful flush clears approximate token and string trees (including behind an empty KV index), while a failed flush keeps them.
 #[tokio::test]
 async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
@@ -217,7 +216,6 @@ async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
     let text_ok = "alpha system prompt for flushed worker";
     let text_fail = "omega system prompt for failed worker";
 
-    // Seed both workers' token and string trees and verify pre-flush matches.
     let ok_slice = [Arc::clone(&ok_worker)];
     let fail_slice = [Arc::clone(&fail_worker)];
     policy.select_worker(
@@ -264,7 +262,6 @@ async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
     let status = post_flush_cache(app_of(context)).await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
 
-    // Flushed worker must not report an approximate-tree match on tokens or text.
     let (ok_tok_rendered, ok_tok_outcome) = select_observing(
         &policy,
         &ok_slice,
@@ -291,7 +288,6 @@ async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
     assert_branch_metric(&ok_txt_rendered, "expected_wait_fallback", 1);
     assert_eq!(ok_txt_outcome, Some(selection_tag::MISS));
 
-    // Failed worker retains both token and string approximate-tree entries.
     let (fail_tok_rendered, fail_tok_outcome) = select_observing(
         &policy,
         &fail_slice,
@@ -317,7 +313,6 @@ async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
     assert_eq!(fail_txt_outcome, Some(selection_tag::DEEPEST_HOLDER));
 }
 
-/// Flush clears per-model, PD prefill, and hash-index decode policies for flushed workers only.
 #[tokio::test]
 async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
@@ -381,7 +376,6 @@ async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
         );
     }
 
-    // Mild load under the spill gate: hash-mode sticks only while the placement entry exists.
     ok_worker.increment_load();
     ok_worker.increment_load();
     fail_worker.increment_load();
@@ -433,7 +427,6 @@ async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
         );
     }
 
-    // Hash placement cleared for ok_worker (falls back to idle peer), kept for fail_worker.
     assert_eq!(
         decode_hash_policy.select_worker(
             &ok_and_idle,

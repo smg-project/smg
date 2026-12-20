@@ -1,6 +1,3 @@
-//! A dispatch notes on the state its worker's door answers: a worker that only answers the door
-//! has its requests counted on that state, and a note's end lands where its start did.
-
 use std::{any::Any, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -17,9 +14,6 @@ use smg_worker::{
 
 use crate::routers::grpc::{backend_client::BasicWorkerBuilder, proto_wrapper::DispatchBooking};
 
-/// A worker that answers the door with its state and overrides nothing that
-/// has a default: the shape of a worker written outside this crate that
-/// keeps a [`WorkerRuntime`].
 #[derive(Debug)]
 struct DoorOnly(BasicWorker);
 
@@ -105,9 +99,6 @@ impl Worker for DoorOnly {
     }
 }
 
-/// A worker that answers the door and overrides nothing has its dispatch
-/// counted on the state it returns: the request is in its pile and its
-/// prompt in its backlog from the booking, and both are given back with it.
 #[test]
 fn a_dispatch_on_a_worker_that_only_answers_the_door_is_counted_on_its_state() {
     let worker: Arc<dyn Worker> = Arc::new(DoorOnly(BasicWorkerBuilder::new("http://w:1").build()));
@@ -126,10 +117,8 @@ fn a_dispatch_on_a_worker_that_only_answers_the_door_is_counted_on_its_state() {
     assert_eq!(state.prefill_backlog(), Duration::ZERO);
 }
 
-/// A note's end lands on the state its start was written on. The case swaps
-/// the worker's state under a live booking, which the door's doc forbids, to
-/// pin where the end goes: the state the booking took reads zero again, and
-/// the state swapped in never moved.
+/// The case swaps the worker's state under a live booking, which the door's doc forbids, to pin
+/// where the end goes.
 #[test]
 fn a_bookings_end_lands_on_the_state_its_start_was_written_on() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:1").build());

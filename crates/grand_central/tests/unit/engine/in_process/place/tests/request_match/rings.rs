@@ -1,17 +1,9 @@
-//! When the model's first binding matches on request facts and one live ring rule applies,
-//! the first ring profile sets that rule for the model. Non-ring profiles ignore the positions.
-//! For a ring keyed by text, a host that keys by binding uses the matched binding's key.
-//! A ring shadow of `idle` gets its own head or key positions during its run.
-//! Beside a head ring, a key ring is a second rule: each request gets its own binding's positions.
-//! See `second_ring` for other multi-rule cases and `InProcess::shadow_kinds` for counter order.
-
 use super::{
     super::lent_ring_shadows::Walked,
     sessions::{keyed_by_binding, Host},
     *,
 };
 
-/// A lent ring whose one owner is `owner`, with a count of its walks.
 pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
     Walked(Lent(vec![owner.url().to_owned()]), AtomicU32::new(0))
 }
@@ -156,7 +148,6 @@ fn by_key_ring(rest: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("a well-formed document")
 }
 
-/// The long prompt's key must have the same owner as it would under the ring binding alone.
 #[test]
 fn a_ring_by_the_routing_key_places_by_the_key_of_the_binding_that_takes_the_request() {
     let stock = StageRegistry::builtin;
@@ -190,7 +181,6 @@ fn a_ring_by_the_routing_key_places_by_the_key_of_the_binding_that_takes_the_req
     }
 }
 
-/// Records position lookups separately from walks.
 #[derive(Debug)]
 struct Told(Lent, Mutex<Vec<String>>, AtomicU32);
 
@@ -246,7 +236,6 @@ fn a_ring_by_the_routing_key_walks_the_lent_ring_from_its_own_keys_place() {
     assert_eq!(walks(), walked, "a short prompt walks none");
 }
 
-/// The short prompt lacks `x-chat`, so only its prompt head counts despite the `x-talk` header.
 #[test]
 fn a_ring_by_the_routing_key_and_one_by_heads_are_each_stated_their_own_place() {
     let mut document = by_key_ring("near");
@@ -328,7 +317,6 @@ fn a_shadow_whose_ring_places_by_the_routing_key_is_lent_it_beside_a_request_mat
     assert_eq!(engine.shadow_kinds(1), [0; 4]);
 }
 
-/// Both bindings use `x-talk` to meet the stock registry's key requirement in `sessions`.
 #[test]
 fn a_ring_by_the_routing_key_places_the_one_key_a_models_bindings_name_alike() {
     const BY_TALK: &str = r#"{"sticky_header":"x-talk"}"#;

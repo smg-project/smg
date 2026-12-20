@@ -474,8 +474,6 @@ fn reentrant_host_filter_decision_fills_each_decision_once() {
         })
         .expect("register host filter");
 
-    // Two `not-tried` stages around `reentrant-soft` prove the inner decision
-    // neither blocks reuse inside itself nor clobbers the outer decision's slot.
     let outer_spec: PolicySpec = serde_yaml::from_str(
         r#"apiVersion: smg.policy/v1
 generation: 1
@@ -670,7 +668,6 @@ bindings:
             ..PoolFacts::default()
         };
 
-        // Direct `NotTried::retain` matches row-wise `NotTried::keep`.
         let mut kept: Vec<u32> = (0..n as u32).collect();
         NotTried.retain(&facts, &candidates, &cx, &mut kept);
         let expected_kept: Vec<u32> = (0..n as u32)
@@ -678,9 +675,6 @@ bindings:
             .collect();
         assert_eq!(kept, expected_kept, "case {case} retain mismatch");
 
-        // Folded pass and staged pass (`keep-all` disables folding) produce the
-        // exact same decision across all randomized inputs and match a direct
-        // row-wise reference when healthy unoverloaded workers exist.
         let folded =
             folded_engine
                 .engine()
@@ -731,8 +725,6 @@ bindings:
             );
         }
 
-        // Pair pass (`keep_side_folded` / `keep_side_held` / unusual paths):
-        // folded and staged pair profiles must agree identically.
         let all_decodes: Vec<u32> = (0..n as u32).collect();
         let even_decodes: Vec<u32> = (0..n as u32).filter(|d| d % 2 == 0).collect();
         let partners: Vec<&[u32]> = (0..n)
@@ -948,7 +940,6 @@ fn in_place_refill_resets_shadow_pair_decode_and_encode_entries() {
     let first_half: Vec<WorkerId> = candidates[..6].iter().map(|c| c.id).collect();
     let second_half: Vec<WorkerId> = candidates[6..12].iter().map(|c| c.id).collect();
 
-    // Single shadow (`shadow_as`): mutating `tried` in place must rebuild and avoid new IDs.
     let single_shadow_spec: PolicySpec = serde_yaml::from_str(
         r#"apiVersion: smg.policy/v1
 generation: 1
@@ -1005,7 +996,6 @@ bindings:
     assert_eq!(id_set_fill_count() - before, 1, "shadow must rebuild IdSet");
     assert!(!tried_buf.contains(&second.pick().expect("pick").targets.first().expect("t").id));
 
-    // Pair (`decide_pair_into`, `decode_again`, `shadow_side_as`, `shadow_decode_later_as`).
     let pair_spec: PolicySpec = serde_yaml::from_str(
         r#"apiVersion: smg.policy/v1
 generation: 1
@@ -1093,7 +1083,6 @@ bindings:
     assert!(!ex_buf.contains(&live_second_target.id));
     assert!(!ex_buf.contains(&live_second_target.pair.expect("decode").decode_id));
 
-    // `shadow_side` on both sides with in-place refilled slice.
     for side in [PairSide::Prefill, PairSide::Decode] {
         ex_buf.copy_from_slice(&first_half);
         assert_eq!(ex_buf.as_ptr(), ex_ptr);
@@ -1148,7 +1137,6 @@ bindings:
         assert!(!ex_buf.contains(&b.pick().expect("pick").targets.first().expect("t").id));
     }
 
-    // `decide_decode` (`decode_again`) and `shadow_decode_later`.
     let decode_facts = RequestFacts {
         phase: Phase::Decode,
         ..RequestFacts::default()
@@ -1256,7 +1244,6 @@ bindings:
             .id
     ));
 
-    // `decide_encode_pair` (`decide_encode_pair_into` encode side).
     let epd_engine = PolicySpec::epd_presets("least_load", "least_load", "least_load")
         .expect("epd spec")
         .validate()

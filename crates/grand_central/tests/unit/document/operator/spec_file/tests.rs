@@ -36,20 +36,17 @@ mod notices;
 mod polls;
 mod read_whole;
 mod shared_lease;
+mod standby_unread;
 mod start;
 mod watch_loop;
 mod with_role;
 
 impl SpecFile {
-    /// [`SpecFile::poll_looking`] with the file system's own look: a case's
-    /// step.
     fn poll(&mut self) -> Look {
         self.poll_looking(look)
     }
 }
 
-/// A directory with a `policy.yaml`, and the generations of a store of
-/// its own.
 struct Bed {
     dir: TempDir,
     path: PathBuf,
@@ -60,7 +57,6 @@ fn bed(document: &[u8]) -> Bed {
     bed_validating(document, AppliedSpec::validate_digested)
 }
 
-/// [`bed`] with the validator of its generations.
 fn bed_validating(document: &[u8], validate: Validate) -> Bed {
     bed_of(document, validate, None)
 }
@@ -80,12 +76,10 @@ fn bed_of(document: &[u8], validate: Validate, fence: Option<Arc<Fence>>) -> Bed
 }
 
 impl Bed {
-    /// A start on the bed's file, watched from then on.
     fn start(&self) -> SpecFile {
         SpecFile::start(self.path.clone(), Arc::clone(&self.generations)).expect("a valid document")
     }
 
-    /// A start on `path`, by the generation it left standing.
     fn start_on(&self, path: &Path) -> Result<u64, SpecRejected> {
         SpecFile::start(path.to_path_buf(), Arc::clone(&self.generations))
             .map(|_| self.generation())
@@ -99,7 +93,6 @@ impl Bed {
         self.generations.apply_counts().rejected
     }
 
-    /// The number, the format and the bytes the read call answers.
     fn answered(&self) -> (u64, String, Vec<u8>) {
         let answer = self.generations.document(0).expect("the standing document");
         (
@@ -118,8 +111,6 @@ fn replace(path: &Path, document: &[u8]) {
     fs::rename(&staged, path).expect("the rename");
 }
 
-/// The two looks a moved file takes: the one that sees it moved, and the
-/// one that finds it standing and reads it.
 fn settle(file: &mut SpecFile) -> Result<ApplyOutcome, SpecRejected> {
     assert_eq!(
         file.poll(),
@@ -132,7 +123,6 @@ fn settle(file: &mut SpecFile) -> Result<ApplyOutcome, SpecRejected> {
     }
 }
 
-/// Each look reads once; bytes are taken when the look before read them too.
 #[test]
 fn a_state_is_read_once_two_looks_read_the_same_identity_and_bytes() {
     use Gives::{Bytes, Fails, Gone};
@@ -142,17 +132,12 @@ fn a_state_is_read_once_two_looks_read_the_same_identity_and_bytes() {
     edited_again[150] = b'y';
     let fails = || unread(NO_DESCRIPTOR);
     let read = || Look::Read(Ok(ApplyOutcome::Generation(2)));
-    // What a look's read gives: bytes, an error, or nothing where the file
-    // moved between the look and the read.
     #[derive(Clone, Copy)]
     enum Gives<'a> {
         Bytes(&'a [u8]),
         Fails,
         Gone,
     }
-    // Per look: the identity it sees (0 is the one last read, 1 and 2 are
-    // others), what its read gives, and its answer. Then the running
-    // generation, its bytes and the rejections counted.
     type Row<'a> = (&'a str, Vec<(u64, Gives<'a>, Look)>, (u64, &'a [u8], u64));
     let rows: Vec<Row> = vec![
         (
@@ -296,21 +281,16 @@ fn a_state_is_read_once_two_looks_read_the_same_identity_and_bytes() {
     }
 }
 
-/// The error of an open that finds no descriptor left.
 const NO_DESCRIPTOR: &str = "Too many open files (os error 24)";
 
-/// A read that fails with `error`, whatever the file holds.
 fn failing(error: &'static str) -> impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>> {
     move |_| Some(Err(SpecRejected::Unreadable(error.to_owned())))
 }
 
-/// The look of a leader whose read failed with `error`.
 fn unread(error: &str) -> Look {
     Look::Unread(SpecRejected::Unreadable(error.to_owned()))
 }
 
-/// Reads through the descriptor seam and counts attempts to take bytes
-/// from a descriptor other than the looked file.
 fn read_counting_unexpected(
     identity: &Identity,
     unexpected_reads: &AtomicUsize,
@@ -326,11 +306,6 @@ fn read_counting_unexpected(
     })
 }
 
-/// A start on `other` is refused as no regular file, and so is the
-/// watched file once its name turns to `other`: one rejected state, the
-/// running generation kept. The start and the looks run on a thread of
-/// their own and are waited five seconds on the real clock, so a source
-/// that waits on `other` fails the case where it would hang it.
 #[cfg(unix)]
 fn refused_as_no_file(bed: Bed, other: PathBuf) {
     assert_eq!(
@@ -342,7 +317,6 @@ fn refused_as_no_file(bed: Bed, other: PathBuf) {
     thread::spawn(move || {
         let started = bed.start_on(&other);
         let bound = bed.generations.bound();
-        // The watched file's name turns to the other.
         let mut file = bed.start();
         fs::rename(&other, &bed.path).expect("the rename");
         let watched = settle(&mut file);
@@ -364,8 +338,6 @@ fn refused_as_no_file(bed: Bed, other: PathBuf) {
 #[cfg(unix)]
 pub(crate) use crate::document::operator::test_support::pipe_at;
 
-/// A pipe is refused by its kind, at the start and under the watch,
-/// unopened: this one has no writer, and an open would wait for one.
 #[cfg(unix)]
 #[test]
 fn a_pipe_is_refused_by_its_kind_unread() {
@@ -375,10 +347,6 @@ fn a_pipe_is_refused_by_its_kind_unread() {
     refused_as_no_file(bed, pipe);
 }
 
-/// A name that turns to a pipe between a look and its read is no state of
-/// the looked file: the read opens without waiting and reads no byte of
-/// what is no regular file. The read runs on a thread of its own, waited
-/// five seconds, so an open that waits fails the case.
 #[cfg(unix)]
 #[test]
 fn a_name_turned_to_a_pipe_under_a_read_is_not_read() {
@@ -401,9 +369,6 @@ fn a_name_turned_to_a_pipe_under_a_read_is_not_read() {
     assert_eq!(unexpected_reads.load(Ordering::Relaxed), 0);
 }
 
-/// A device is refused as a pipe is, behind a link: a terminal's own
-/// end gives a read nothing and holds it, and the zero device's bytes
-/// never end.
 #[cfg(unix)]
 #[test]
 fn a_device_is_refused_by_its_kind_unread() {
@@ -417,10 +382,6 @@ fn a_device_is_refused_by_its_kind_unread() {
     }
 }
 
-/// An open takes no terminal: a process that leads a session of its own
-/// opens a terminal's end and still has none, where an open without the
-/// flag takes it. A process leads a session once, so the case runs
-/// itself again as that process.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_open_takes_no_terminal() {
@@ -472,14 +433,12 @@ fn an_open_takes_no_terminal() {
     let opened = open(end).expect("the terminal's end opens");
     assert_eq!(own(), none, "the open took the terminal");
     drop(opened);
-    // The control: here an open without the flag takes it.
     let _plain = fs::File::open(end).expect("the end opens again");
     assert_eq!(own(), Ok(()), "an open without the flag takes the terminal");
 }
 
-/// The loop's end, waited on the real clock for five seconds at most: a
-/// held clock does not move while a look is in flight, so a timeout on
-/// it would wait for ever on a loop that does not end.
+/// Waits on the real clock because a held clock does not move while a look is in flight, so a
+/// timeout on it would never fire.
 async fn ended(watching: &mut JoinSet<Result<(), JoinError>>) -> Result<(), JoinError> {
     for _ in 0..5_000 {
         if let Some(joined) = watching.try_join_next() {

@@ -25,12 +25,8 @@ use serde_json::json;
 
 use super::{identity::endpoint::Endpoint, model_card::ModelCard, value_bounds};
 
-// ── Default value constants ──────────────────────────────────────────
-
 pub const DEFAULT_WORKER_PRIORITY: u32 = 50;
 pub const DEFAULT_WORKER_COST: f32 = 1.0;
-
-// ── Enums ────────────────────────────────────────────────────────────
 
 /// Worker type classification.
 #[derive(
@@ -463,8 +459,6 @@ fn default_drain_settle_secs() -> u64 {
     5
 }
 
-// ── Health check config ─────────────────────────────────────────────
-
 /// Health check configuration shared across protocol and runtime layers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HealthCheckConfig {
@@ -508,8 +502,6 @@ impl Default for HealthCheckConfig {
         }
     }
 }
-
-// ── Worker models ───────────────────────────────────────────────────
 
 /// Models configuration for a worker.
 ///
@@ -760,8 +752,6 @@ impl GrammarStart {
     }
 }
 
-// ── Core identity ────────────────────────────────────────────────────
-
 const REDACTED_API_KEY: &str = "<redacted>";
 
 /// Core worker identity and configuration.
@@ -961,11 +951,9 @@ impl std::fmt::Debug for WorkerSpec {
             overload,
         } = self;
 
-        // An address prints in its redacted form: its userinfo can carry
-        // a credential. A rank is read out of the address alone that is
-        // its base, an `@` and digits: in any other, an `@` and digits at
-        // the end are a userinfo and a host, and read as a rank they would
-        // print the userinfo. In an IPC address they are bytes of its path.
+        // An address prints redacted because its userinfo can carry a credential; a rank is read
+        // only when the address is its base, an `@` and digits, else the `@` and digits are
+        // userinfo and host.
         let url = if self.url_is_ranked() {
             Endpoint::redacted_str(url)
         } else {
@@ -1197,8 +1185,6 @@ impl std::str::FromStr for MmProcessingMode {
     }
 }
 
-// ── Engine dial ─────────────────────────────────────────────────────
-
 /// A retained channel must still have permission to send when it is ready.
 pub trait GrpcSendPolicy: Send + Sync {
     fn check(&self) -> Result<(), &'static str>;
@@ -1264,8 +1250,6 @@ impl std::fmt::Debug for EngineDial {
             .finish()
     }
 }
-
-// ── API types ───────────────────────────────────────────────────────
 
 /// Worker information for API responses.
 #[serde_with::skip_serializing_none]
@@ -1457,8 +1441,6 @@ pub struct WorkerTypeStats {
     pub decode: usize,
 }
 
-// ── Update types ────────────────────────────────────────────────────
-
 /// Partial health check config for PATCH-style updates.
 ///
 /// Each `None` field means "keep the existing value". This avoids the problem
@@ -1567,7 +1549,6 @@ impl OverloadUpdate {
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ResilienceUpdate {
-    // ── Retry overrides ──
     /// Max retry attempts (includes first attempt). 1 = no retries.
     pub max_retries: Option<u32>,
     /// Initial backoff delay in milliseconds.
@@ -1581,7 +1562,6 @@ pub struct ResilienceUpdate {
     /// Disable retries entirely for this worker.
     pub disable_retry: Option<bool>,
 
-    // ── Circuit breaker overrides ──
     /// Consecutive failures to open the circuit.
     pub cb_failure_threshold: Option<u32>,
     /// Consecutive successes to close the circuit from half-open.
@@ -1597,7 +1577,6 @@ pub struct ResilienceUpdate {
     /// working breaker only together with `cb_failure_threshold`.
     pub disable_circuit_breaker: Option<bool>,
 
-    // ── Retryable status codes ──
     /// HTTP status codes this worker counts as circuit-breaker failures.
     /// When set, replaces the default set (408, 429, 500, 502, 503, 504)
     /// verbatim - entries are not merged in. This does not gate retries:
@@ -1670,8 +1649,6 @@ impl std::fmt::Debug for WorkerUpdateRequest {
     }
 }
 
-// ── Request types ───────────────────────────────────────────────────
-
 /// Query parameters for `GET /workers`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListWorkersQuery {
@@ -1707,8 +1684,6 @@ pub enum WorkerListOrigin {
     /// A discovery provider: Kubernetes, a file, Slurm or Consul.
     Discovery,
 }
-
-// ── Response types ──────────────────────────────────────────────────
 
 /// Generic API response
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2406,9 +2381,8 @@ impl WorkerLoadResponse {
         {
             return None;
         }
-        // Active usage includes transfers before decode starts. Legacy usage
-        // can include reclaimable cache when idle or default to zero when
-        // omitted, so require it to agree with the running count.
+        // Legacy usage can include reclaimable cache when idle or default to zero when omitted, so
+        // it must agree with the running count.
         let ratio = rank.active_token_usage.unwrap_or(rank.token_usage);
         if !(0.0..=1.0).contains(&ratio)
             || (rank.active_token_usage.is_none() && (ratio == 0.0) != (rank.num_running_reqs == 0))
@@ -2466,7 +2440,6 @@ impl WorkerLoadResponse {
         if !self.lists_every_rank() {
             return None;
         }
-        // In the ranks' own width while the running sum fits: one add a rank.
         let mut total = 0i64;
         for load in &self.loads {
             match total.checked_add(load.num_resident_tokens?) {
@@ -2937,8 +2910,6 @@ mod health_check_drain_settle_tests {
 
     #[test]
     fn test_health_check_config_deserialize_omitted_uses_default() {
-        // Existing serialized configs without drain_settle_secs must
-        // still deserialize with the default value, not fail.
         let json = r#"{
             "timeout_secs": 30,
             "check_interval_secs": 60,
@@ -2958,8 +2929,6 @@ mod overload_update_tests {
 
     #[test]
     fn spec_without_block_deserializes_empty_and_is_not_serialized() {
-        // Existing serialized specs carry no `overload` key; they must keep
-        // deserializing, and an empty block must not appear on output.
         let spec: WorkerSpec = serde_json::from_value(json!({"url": "http://w:1"})).unwrap();
         assert!(spec.overload.is_empty());
 
@@ -2981,7 +2950,6 @@ mod overload_update_tests {
         assert_eq!(out["overload"]["waiting_requests"], 8);
         assert_eq!(out["overload"]["token_usage"], 0.85);
 
-        // A one-field block leaves the other signal unset, not defaulted.
         let partial: WorkerSpec = serde_json::from_value(json!({
             "url": "http://w:1",
             "overload": {"token_usage": 0.9},
@@ -3014,15 +2982,12 @@ mod load_snapshot_tests {
 
     #[test]
     fn named_values_offer_the_fixed_token_counts_independently() {
-        // A record that stated neither count.
         let mut snapshot = SchedulerLoadSnapshot {
             kept: LoadTelemetry::USED_TOKENS | LoadTelemetry::TOTAL_TOKENS,
             ..Default::default()
         };
         assert!(snapshot.named_values().next().is_none());
 
-        // A capacity on file, and a record that carried the held count
-        // alone.
         snapshot.num_used_tokens = 211;
         snapshot.max_total_num_tokens = 1_373;
         snapshot.kept = LoadTelemetry::TOTAL_TOKENS;
@@ -3046,15 +3011,12 @@ mod load_snapshot_tests {
         };
         let values: Vec<_> = snapshot.named_values().collect();
         assert_eq!(values, [used, capacity.clone()]);
-        // The offered names and their unit are made once: two offers share
-        // them.
         let again: Vec<_> = snapshot.named_values().collect();
         assert!(values.iter().zip(&again).all(|(first, second)| {
             Arc::ptr_eq(&first.name, &second.name) && Arc::ptr_eq(&first.unit, &second.unit)
         }));
         assert!(Arc::ptr_eq(&values[0].unit, &values[1].unit));
 
-        // A stated count is offered at zero: an idle engine holds none.
         snapshot.num_used_tokens = 0;
         let idle = NamedValue {
             value: 0.0,
@@ -3064,8 +3026,6 @@ mod load_snapshot_tests {
             snapshot.named_values().collect::<Vec<_>>(),
             [idle, capacity]
         );
-        // An entry with no capacity offers neither count, whatever its
-        // mark says.
         snapshot.max_total_num_tokens = 0;
         assert!(snapshot.named_values().next().is_none());
     }
@@ -3084,7 +3044,6 @@ mod load_snapshot_tests {
             kept,
             ..Default::default()
         };
-        // A capacity: each count the source carried.
         assert_eq!(
             names(&entry(1_373, LoadTelemetry::empty())),
             [KV_TOKENS_USED, KV_TOKENS_CAPACITY]
@@ -3093,11 +3052,9 @@ mod load_snapshot_tests {
             names(&entry(1_373, LoadTelemetry::TOTAL_TOKENS)),
             [KV_TOKENS_USED]
         );
-        // No capacity, zero or negative: neither count, carried or not.
         for capacity in [0, -1] {
             assert!(names(&entry(capacity, LoadTelemetry::empty())).is_empty());
         }
-        // The bound of a list leaves the mark as it is.
         let mark = LoadTelemetry::USED_TOKENS | LoadTelemetry::MEMORY;
         let mut bounded = entry(1_373, mark);
         assert_eq!(bounded.bound_values(), 0);
@@ -3112,8 +3069,6 @@ mod load_snapshot_tests {
                 .map(|value| (value.name.to_string(), value.value))
                 .collect()
         };
-        // No capacity: the answer's zero, or a count beside it, is no
-        // statement.
         for used in [0, 211] {
             let mut polled = SchedulerLoadSnapshot {
                 num_used_tokens: used,
@@ -3122,7 +3077,6 @@ mod load_snapshot_tests {
             assert_eq!(polled.bound_values(), 0);
             assert!(names(&polled).is_empty(), "{used} used");
         }
-        // A capacity: both counts are the engine's, the zero too.
         let mut polled = SchedulerLoadSnapshot {
             max_total_num_tokens: 1_373,
             ..Default::default()
@@ -3171,20 +3125,16 @@ mod load_snapshot_tests {
         let used = |age| (KV_TOKENS_USED.to_owned(), 211.0, age);
         let capacity = |age| (KV_TOKENS_CAPACITY.to_owned(), 1_373.0, age);
         assert_eq!(offered(&snapshot), [used(None), capacity(None)]);
-        // Kept with no age: not offered, as a record no instant is known of.
         snapshot.kept = LoadTelemetry::USED_TOKENS;
         assert_eq!(offered(&snapshot), [capacity(None)]);
         snapshot.kept = LoadTelemetry::USED_TOKENS | LoadTelemetry::TOTAL_TOKENS;
         assert!(offered(&snapshot).is_empty());
-        // Kept with an age: offered under it, each count by its own.
         snapshot.kept_used_tokens_age_ms = Some(40);
         assert_eq!(offered(&snapshot), [used(Some(40))]);
         snapshot.kept_total_tokens_age_ms = Some(0);
         assert_eq!(offered(&snapshot), [used(Some(40)), capacity(Some(0))]);
-        // The entry's own record states the used count again: no age.
         snapshot.kept = LoadTelemetry::TOTAL_TOKENS;
         assert_eq!(offered(&snapshot), [used(None), capacity(Some(0))]);
-        // A list that states a count's name stands for it, kept or not.
         snapshot.values = vec![NamedValue {
             name: KV_TOKENS_CAPACITY.into(),
             unit: "tokens".into(),
@@ -3195,8 +3145,6 @@ mod load_snapshot_tests {
             offered(&snapshot),
             [(KV_TOKENS_CAPACITY.to_owned(), 9.0, None), used(None)]
         );
-        // The mark and the ages are the process's own: the answer on the
-        // wire states both counts and neither.
         let json = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(json["num_used_tokens"], 211);
         assert_eq!(json["max_total_num_tokens"], 1_373);
@@ -3472,15 +3420,11 @@ mod debug_tests {
 
     #[test]
     fn a_spec_reads_a_rank_out_of_the_address_beside_a_base_alone() {
-        // With no base, an `@` and digits at the end are a userinfo and a
-        // host.
         let mut spec = WorkerSpec::new("http://pebble@2130706433");
         for text in [format!("{spec:?}"), format!("{spec:#?}")] {
             assert!(!text.contains("pebble"), "{text}");
         }
 
-        // A base carries no rank, and the address built from it does: the
-        // base, an `@` and digits.
         spec.url = "http://cedar@worker:8000@1".to_string();
         spec.dp_base_url = Some("http://cedar@worker:8000".to_string());
         for text in [format!("{spec:?}"), format!("{spec:#?}")] {
@@ -3492,9 +3436,6 @@ mod debug_tests {
             assert!(text.contains(r#""http://***@worker:8000""#), "{text}");
         }
 
-        // The address built from a base that itself ends in an `@` and
-        // digits keeps its rank. The base alone reads as none: its `@`
-        // parts a userinfo from a host of digits.
         spec.url = "http://cedar@8001@1".to_string();
         spec.dp_base_url = Some("http://cedar@8001".to_string());
         for text in [format!("{spec:?}"), format!("{spec:#?}")] {
@@ -3506,8 +3447,6 @@ mod debug_tests {
 
     #[test]
     fn a_base_beside_an_address_that_is_not_its_rank_prints_no_userinfo() {
-        // A base is set and the address is not that base with a rank: the
-        // `@` and the digits at its end are a userinfo and a numeric host.
         let mut spec = WorkerSpec::new("http://pebble@2130706433");
         spec.dp_base_url = Some("http://other:8000".to_string());
         for text in [format!("{spec:?}"), format!("{spec:#?}")] {
@@ -3517,8 +3456,6 @@ mod debug_tests {
 
     #[test]
     fn a_spec_prints_a_socket_path_that_ends_like_a_rank_as_it_stands() {
-        // An IPC address holds no userinfo: the `@` and the digits at its
-        // end are bytes of its path, in an address and in a base.
         let mut spec = WorkerSpec::new("ipc:///tmp/w@0");
         spec.dp_base_url = Some("ipc:///tmp/g@00".to_string());
         assert!(!spec.url_is_ranked());
@@ -3533,14 +3470,11 @@ mod debug_tests {
     #[test]
     fn a_spec_ranks_the_address_that_is_its_base_and_digits_alone() {
         let mut spec = WorkerSpec::new("http://worker:8000@1");
-        // No base: no rank is read, and the `@` parts a userinfo from a
-        // host of digits.
         assert!(!spec.url_is_ranked());
         assert_eq!(spec.redacted_url(), "http://***@1");
         spec.dp_base_url = Some("http://worker:8000".to_string());
         assert!(spec.url_is_ranked());
         assert_eq!(spec.redacted_url(), "http://worker:8000@1");
-        // The base, an `@` and digits, and nothing else.
         for url in [
             "http://worker:8000",
             "http://worker:8000@",
@@ -3551,15 +3485,12 @@ mod debug_tests {
             spec.url = url.to_string();
             assert!(!spec.url_is_ranked(), "{url}");
         }
-        // A base with a userinfo is masked, and its rank is kept.
         spec.url = "http://cedar@worker:8000@12".to_string();
         spec.dp_base_url = Some("http://cedar@worker:8000".to_string());
         assert!(spec.url_is_ranked());
         assert_eq!(spec.redacted_url(), "http://***@worker:8000@12");
-        // A plain address is the registered string, byte for byte.
         let plain = WorkerSpec::new("http://Worker:8080/");
         assert_eq!(plain.redacted_url(), "http://Worker:8080/");
-        // A userinfo before a host of digits is masked.
         let token = WorkerSpec::new("http://pebble@2130706433");
         assert_eq!(token.redacted_url(), "http://***@2130706433");
     }
@@ -3733,8 +3664,6 @@ mod active_kv_and_rank_coverage_tests {
         negative.loads[0].dp_rank = -1;
         assert_eq!(negative.verified_dp_rank_count(), None);
 
-        // `for_dp_rank` projects a matching unique rank as verified, returns
-        // `None` when the requested rank is absent, and rejects duplicate rows.
         let scoped = complete.clone().for_dp_rank(Some(1)).expect("rank 1");
         assert_eq!(scoped.verified_dp_rank_count(), Some(1));
         assert_eq!(scoped.total_active_kv_tokens(), Some(30_000));
@@ -3758,7 +3687,6 @@ mod active_kv_and_rank_coverage_tests {
         assert!(empty_managed.for_dp_rank(Some(0)).is_none());
         assert!(WorkerLoadResponse::default().for_dp_rank(None).is_none());
 
-        // Only an attested answer can verify its unique row for a pinned worker.
         assert_eq!(
             partial
                 .clone()

@@ -8,7 +8,6 @@ use crate::{
     SmgError,
 };
 
-/// Chat completions API.
 pub struct Chat {
     transport: Transport,
 }
@@ -18,7 +17,6 @@ impl Chat {
         Self { transport }
     }
 
-    /// Create a non-streaming chat completion.
     pub async fn create(
         &self,
         request: &ChatCompletionRequest,
