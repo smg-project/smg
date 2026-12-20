@@ -76,16 +76,7 @@ impl Gate {
 }
 
 fn drain_lane<W: Send>(pool: &LanePool<W, u32>, lane: usize) -> Vec<(u32, u32)> {
-    let mut applied = Vec::new();
-    pool.run_lane(
-        lane,
-        &mut (
-            |claimed: Claimed<'_, W>, event: u32| applied.push((claimed.worker, event)),
-            || Control::Continue,
-            || Control::Stop,
-        ),
-    );
-    applied
+    run_batches(pool, lane, usize::MAX)
 }
 
 fn run_batches<W: Send>(
@@ -112,11 +103,12 @@ fn run_batches<W: Send>(
     applied
 }
 
-fn run_lane_pausing_first_apply(
-    pool: &LanePool<(), u32>,
+fn run_lane_pausing_first_apply<W: Send>(
+    pool: &LanePool<W, u32>,
     lane: usize,
     gate: &Gate,
     max_batches: Option<usize>,
+    mut on_apply: impl FnMut(Claimed<'_, W>, u32),
 ) {
     let _exit = gate.mark_exit_on_drop();
     let mut signaled = false;
@@ -124,11 +116,12 @@ fn run_lane_pausing_first_apply(
     pool.run_lane(
         lane,
         &mut (
-            |_claimed: Claimed<'_, ()>, _event: u32| {
+            |claimed: Claimed<'_, W>, event: u32| {
                 if !signaled {
                     signaled = true;
                     gate.enter_and_wait();
                 }
+                on_apply(claimed, event);
             },
             || {
                 if max_batches.is_some_and(|limit| turns >= limit) {
@@ -161,27 +154,12 @@ fn assert_steal_from_serving_lane(lanes: usize, victim: usize, thief: usize) {
     let gate = Gate::new();
     let mut victim_applied = Vec::new();
     std::thread::scope(|scope| {
-        let (pool_ref, gate_ref) = (&pool, &gate);
-        let victim_out = &mut victim_applied;
-        let handle = scope.spawn(move || {
-            let _exit = gate_ref.mark_exit_on_drop();
-            let mut signaled = false;
-            pool_ref.run_lane(
-                victim,
-                &mut (
-                    |claimed: Claimed<'_, ()>, event: u32| {
-                        if !signaled {
-                            signaled = true;
-                            gate_ref.enter_and_wait();
-                        }
-                        victim_out.push((claimed.worker, event));
-                    },
-                    || Control::Continue,
-                    || Control::Stop,
-                ),
-            );
-        });
         let release = gate.release_on_drop();
+        let handle = scope.spawn(|| {
+            run_lane_pausing_first_apply(&pool, victim, &gate, None, |claimed, event| {
+                victim_applied.push((claimed.worker, event));
+            });
+        });
         assert!(
             gate.wait_entered(),
             "victim lane {victim} did not enter apply"
@@ -245,6 +223,7 @@ fn events_enqueued_while_worker_is_running_are_rescheduled_without_loss() {
 
     let gate = Gate::new();
     let applied = std::thread::scope(|scope| {
+        let release = gate.release_on_drop();
         let handle = scope.spawn(|| {
             let _exit = gate.mark_exit_on_drop();
             let mut hooks = CollectingHooks {
@@ -255,7 +234,6 @@ fn events_enqueued_while_worker_is_running_are_rescheduled_without_loss() {
             pool.run_lane(0, &mut hooks);
             hooks.applied
         });
-        let release = gate.release_on_drop();
         assert!(gate.wait_entered());
 
         // Enqueue after the single-event batch popped event 1 so completion must re-schedule.
@@ -294,10 +272,14 @@ fn idle_lane_steals_from_busy_nonzero_lane_and_preserves_peer_hints() {
     let gate0 = Gate::new();
     let gate1 = Gate::new();
     std::thread::scope(|scope| {
-        let handle0 = scope.spawn(|| run_lane_pausing_first_apply(&pool, 0, &gate0, Some(2)));
-        let handle1 = scope.spawn(|| run_lane_pausing_first_apply(&pool, 1, &gate1, None));
         let release0 = gate0.release_on_drop();
         let release1 = gate1.release_on_drop();
+        let handle0 = scope.spawn(|| {
+            run_lane_pausing_first_apply(&pool, 0, &gate0, Some(2), |_, _| {});
+        });
+        let handle1 = scope.spawn(|| {
+            run_lane_pausing_first_apply(&pool, 1, &gate1, None, |_, _| {});
+        });
         assert!(gate0.wait_entered());
         assert!(gate1.wait_entered());
         assert!(pool.has_stealable());
@@ -358,25 +340,12 @@ fn claimed_worker_state_moves_across_steal_and_resets_when_taken() {
 
     let gate = Gate::new();
     let taken_state = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| {
-            let _exit = gate.mark_exit_on_drop();
-            let mut signaled = false;
-            pool.run_lane(
-                1,
-                &mut (
-                    |claimed: Claimed<'_, Vec<u32>>, event: u32| {
-                        if !signaled {
-                            signaled = true;
-                            gate.enter_and_wait();
-                        }
-                        claimed.state.get_or_insert_with(Vec::new).push(event);
-                    },
-                    || Control::Continue,
-                    || Control::Stop,
-                ),
-            );
-        });
         let release = gate.release_on_drop();
+        let handle = scope.spawn(|| {
+            run_lane_pausing_first_apply(&pool, 1, &gate, None, |claimed, event| {
+                claimed.state.get_or_insert_with(Vec::new).push(event);
+            });
+        });
         assert!(gate.wait_entered());
 
         let mut extracted = None;
@@ -474,32 +443,38 @@ fn steal_after_respects_exact_threshold_and_reaches_nonzero_stalled_lanes() {
 
 #[test]
 fn has_stealable_tracks_live_enqueues_and_partial_steals() {
-    let single: LanePool<(), u32> = LanePool::new(LanePoolConfig {
-        lanes: 1,
+    let live: LanePool<(), u32> = LanePool::new(LanePoolConfig {
+        lanes: 2,
         max_workers: 2,
         depth_cap: 8,
         batch: 2,
         steal_after: 0,
     });
-    assert!(!single.has_stealable());
-    single.enqueue(0, 0, 1).unwrap();
+    assert!(!live.has_stealable());
+    live.enqueue(0, 0, 1).unwrap();
 
     let gate = Gate::new();
     std::thread::scope(|scope| {
-        let handle = scope.spawn(|| run_lane_pausing_first_apply(&single, 0, &gate, None));
         let release = gate.release_on_drop();
+        let handle = scope.spawn(|| {
+            run_lane_pausing_first_apply(&live, 0, &gate, None, |_, _| {});
+        });
         assert!(gate.wait_entered());
-        assert!(!single.has_stealable());
+        assert!(!live.has_stealable());
 
-        single.enqueue(0, 1, 2).unwrap();
-        assert!(single.has_stealable());
+        live.enqueue(0, 1, 2).unwrap();
+        assert!(live.has_stealable());
+
+        assert_eq!(run_batches(&live, 1, 1), vec![(1, 2)]);
+        assert!(!live.has_stealable());
 
         drop(release);
         handle.join().expect("lane 0 panicked");
     });
-    assert!(!single.has_stealable());
-    assert_eq!(single.metrics().applied, 2);
-    assert_eq!(single.queued(), 0);
+    assert!(!live.has_stealable());
+    assert_eq!(live.metrics().steals, 1);
+    assert_eq!(live.metrics().applied, 2);
+    assert_eq!(live.queued(), 0);
 
     let pair: LanePool<(), u32> = LanePool::new(LanePoolConfig {
         lanes: 2,
@@ -514,8 +489,10 @@ fn has_stealable_tracks_live_enqueues_and_partial_steals() {
 
     let gate = Gate::new();
     std::thread::scope(|scope| {
-        let handle = scope.spawn(|| run_lane_pausing_first_apply(&pair, 0, &gate, None));
         let release = gate.release_on_drop();
+        let handle = scope.spawn(|| {
+            run_lane_pausing_first_apply(&pair, 0, &gate, None, |_, _| {});
+        });
         assert!(gate.wait_entered());
         assert!(pair.has_stealable());
 
@@ -665,13 +642,19 @@ fn max_queued_samples_only_at_256_event_boundaries() {
         lanes: 2,
         max_workers: 1,
         depth_cap: 512,
-        batch: 4,
+        batch: 3,
         steal_after: 0,
     });
     for event in 0..260 {
         multi.enqueue(1, 0, event).unwrap();
     }
-    assert_eq!(run_batches(&multi, 1, 64).len(), 256);
-    assert_eq!(multi.queued(), 4);
-    assert_eq!(multi.metrics().max_queued, 4);
+    assert_eq!(run_batches(&multi, 1, 85).len(), 255);
+    assert_eq!(multi.metrics().applied, 255);
+    assert_eq!(multi.queued(), 5);
+    assert_eq!(multi.metrics().max_queued, 0);
+
+    assert_eq!(run_batches(&multi, 1, 1).len(), 3);
+    assert_eq!(multi.metrics().applied, 258);
+    assert_eq!(multi.queued(), 2);
+    assert_eq!(multi.metrics().max_queued, 2);
 }

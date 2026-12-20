@@ -260,8 +260,40 @@ pub(super) fn of_tenants(host: &Host, seed: u64, tenants: u64) -> Option<u32> {
     Some(0)
 }
 
+/// The fingerprints of the ids that `--listed-tenants` lists in the spec ([`listed_id`]).
+pub(super) fn listed(tenants: u64) -> Vec<u64> {
+    let hash = |tenant| Identity::plain(&listed_id(tenant)).hash;
+    (0..tenants).map(hash).collect()
+}
+
+pub(super) fn listed_id(tenant: u64) -> String {
+    format!("t{tenant}")
+}
+
+/// [`of_tenants`] for the tenants that the spec lists: a request states one of `listed`.
+#[inline]
+pub(super) fn of_listed(host: &Host, seed: u64, listed: &[u64]) -> Option<u32> {
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        request.tenant_hash = listed[(seed % listed.len() as u64) as usize];
+        request
+    };
+    let mut answer = host.engine.place(&request);
+    let placement = answer.as_mut().ok()?;
+    if placement.owes_events() {
+        said(placement);
+    }
+    Some(0)
+}
+
 pub(super) fn warm_tenants(run: &Run, warm: u64, decide: &impl Fn(u64) -> Option<u32>) {
     const COUNTERS_PER_LIMIT: u64 = 65_536;
+    // A listed tenant's seed is its place in the list: one turn each fills every counter.
+    for tenant in 0..run.listed_tenants {
+        assert!(decide(tenant).is_some(), "a worker takes it");
+    }
     if run.tenants == 0 {
         return;
     }
