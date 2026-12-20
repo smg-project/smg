@@ -5608,6 +5608,8 @@ pub(crate) fn decode_frame_bytes(
                     let mut limits = image::Limits::default();
                     let total_bytes = decoder.total_bytes();
                     limits.reserve(total_bytes.saturating_add(held as u64))?;
+                    // The cap `TiffDecoder::set_limits` puts on one strip's stored bytes
+                    // (`tiff`'s `intermediate_buffer_size`); the TIFF fast path keeps to it.
                     let tiff_intermediate_limit = limits
                         .max_alloc
                         .unwrap_or(u64::MAX)
@@ -6066,8 +6068,8 @@ fn tiff_read_uint(bytes: &[u8], endian: TiffEndian, entry: TiffEntry, idx: usize
 /// Decodes classic 32-bit (`II`/`MM`, magic 42, `next_ifd == 0`) uncompressed RGB8 TIFFs into
 /// the byte pool without `TiffDecoder`'s zeroed buffer. Accepts tags 256/257 (dimensions),
 /// 258 (8), 259 (1), 262 (2 RGB), 266 (1), 273/279 (monotonic non-overlapping strips matching
-/// `intermediate_limit`), 277 (3), 278 (>0), 284 (1), 317 (1), 339 (1), rejecting tiles,
-/// palettes, extra samples, and unknown/duplicate tags; any other file falls back to `TiffDecoder`.
+/// `intermediate_limit`), 277 (3), 278 (>0), 284 (1), 317 (1), 339 (1), and ignores other tags;
+/// tiles, palettes, extra samples, unknown field types and repeated checked tags fall back.
 fn plain_tiff_into_pool(
     bytes: &[u8],
     dimensions: (u32, u32),
