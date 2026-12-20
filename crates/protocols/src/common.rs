@@ -2395,6 +2395,18 @@ impl<const SLOT: u8> Serialize for InlineU32<SLOT> {
     }
 }
 
+// Preserves `serialize_some` for formats that encode `Option` tags explicitly
+// while keeping each optional field's `serialize_field` monomorphization unique.
+#[repr(transparent)]
+struct InlineSome<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for InlineSome<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(&self.0)
+    }
+}
+
 #[repr(transparent)]
 struct InlinePromptDetails<'a>(&'a PromptTokenUsageInfo);
 
@@ -2406,8 +2418,8 @@ impl Serialize for InlinePromptDetails<'_> {
 }
 
 #[serde_with::skip_serializing_none]
-// `Serialize` is hand-written below to unwrap `Option` fields and inline hot
-// `u32` field writes without changing wire JSON or `JsonSchema` (not `///`).
+// `Serialize` is hand-written below to inline hot field writes while preserving
+// Serde `Some`/`skip_field` events, wire JSON, and `JsonSchema` (not `///`).
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct Usage {
     pub prompt_tokens: u32,
@@ -2435,10 +2447,17 @@ impl Serialize for Usage {
         s.serialize_field("completion_tokens", &InlineU32::<1>(*completion_tokens))?;
         s.serialize_field("total_tokens", &InlineU32::<2>(*total_tokens))?;
         if let Some(details) = prompt_tokens_details {
-            s.serialize_field("prompt_tokens_details", &InlinePromptDetails(details))?;
+            s.serialize_field(
+                "prompt_tokens_details",
+                &InlineSome::<22, _>(InlinePromptDetails(details)),
+            )?;
+        } else {
+            s.skip_field("prompt_tokens_details")?;
         }
         if let Some(details) = completion_tokens_details {
-            s.serialize_field("completion_tokens_details", details)?;
+            s.serialize_field("completion_tokens_details", &InlineSome::<23, _>(details))?;
+        } else {
+            s.skip_field("completion_tokens_details")?;
         }
         s.end()
     }
@@ -2586,19 +2605,29 @@ impl Serialize for CompletionTokensDetails {
             + usize::from(text_tokens.is_some());
         let mut s = serializer.serialize_struct("CompletionTokensDetails", len)?;
         if let Some(v) = *reasoning_tokens {
-            s.serialize_field("reasoning_tokens", &InlineU32::<8>(v))?;
+            s.serialize_field("reasoning_tokens", &InlineSome::<8, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
         }
         if let Some(v) = *audio_tokens {
-            s.serialize_field("audio_tokens", &InlineU32::<9>(v))?;
+            s.serialize_field("audio_tokens", &InlineSome::<9, _>(v))?;
+        } else {
+            s.skip_field("audio_tokens")?;
         }
         if let Some(v) = *accepted_prediction_tokens {
-            s.serialize_field("accepted_prediction_tokens", &InlineU32::<10>(v))?;
+            s.serialize_field("accepted_prediction_tokens", &InlineSome::<10, _>(v))?;
+        } else {
+            s.skip_field("accepted_prediction_tokens")?;
         }
         if let Some(v) = *rejected_prediction_tokens {
-            s.serialize_field("rejected_prediction_tokens", &InlineU32::<11>(v))?;
+            s.serialize_field("rejected_prediction_tokens", &InlineSome::<11, _>(v))?;
+        } else {
+            s.skip_field("rejected_prediction_tokens")?;
         }
         if let Some(v) = *text_tokens {
-            s.serialize_field("text_tokens", &InlineU32::<12>(v))?;
+            s.serialize_field("text_tokens", &InlineSome::<12, _>(v))?;
+        } else {
+            s.skip_field("text_tokens")?;
         }
         s.end()
     }
@@ -2638,10 +2667,14 @@ impl Serialize for UsageInfo {
         s.serialize_field("completion_tokens", &InlineU32::<14>(*completion_tokens))?;
         s.serialize_field("total_tokens", &InlineU32::<15>(*total_tokens))?;
         if let Some(v) = *reasoning_tokens {
-            s.serialize_field("reasoning_tokens", &InlineU32::<16>(v))?;
+            s.serialize_field("reasoning_tokens", &InlineSome::<16, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
         }
         if let Some(details) = prompt_tokens_details {
-            s.serialize_field("prompt_tokens_details", details)?;
+            s.serialize_field("prompt_tokens_details", &InlineSome::<24, _>(details))?;
+        } else {
+            s.skip_field("prompt_tokens_details")?;
         }
         s.end()
     }
@@ -2690,16 +2723,24 @@ impl PromptTokenUsageInfo {
         let mut s = serializer.serialize_struct("PromptTokenUsageInfo", len)?;
         s.serialize_field("cached_tokens", &InlineU32::<CACHED>(*cached_tokens))?;
         if let Some(v) = *audio_tokens {
-            s.serialize_field("audio_tokens", &InlineU32::<AUDIO>(v))?;
+            s.serialize_field("audio_tokens", &InlineSome::<AUDIO, _>(v))?;
+        } else {
+            s.skip_field("audio_tokens")?;
         }
         if let Some(v) = *text_tokens {
-            s.serialize_field("text_tokens", &InlineU32::<TEXT>(v))?;
+            s.serialize_field("text_tokens", &InlineSome::<TEXT, _>(v))?;
+        } else {
+            s.skip_field("text_tokens")?;
         }
         if let Some(v) = *image_tokens {
-            s.serialize_field("image_tokens", &InlineU32::<IMAGE>(v))?;
+            s.serialize_field("image_tokens", &InlineSome::<IMAGE, _>(v))?;
+        } else {
+            s.skip_field("image_tokens")?;
         }
         if let Some(v) = *cache_write_tokens {
-            s.serialize_field("cache_write_tokens", &InlineU32::<CACHE_WRITE>(v))?;
+            s.serialize_field("cache_write_tokens", &InlineSome::<CACHE_WRITE, _>(v))?;
+        } else {
+            s.skip_field("cache_write_tokens")?;
         }
         s.end()
     }
