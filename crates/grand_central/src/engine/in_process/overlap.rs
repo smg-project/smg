@@ -1095,7 +1095,7 @@ impl Table {
     }
 
     fn is_of(&self, model: &str, phase: Phase) -> bool {
-        self.phase == phase && *self.model == *model
+        self.phase == phase && super::short_eq::eq(&self.model, model)
     }
 
     fn numbered(&self) -> bool {

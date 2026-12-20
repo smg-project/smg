@@ -94,7 +94,7 @@ impl<'a> Made<'_, 'a> {
                     .get_or_init(|| shown(spec, request.headers, |_| None)),
                 Some((from, text)) => self.headers.get_or_init(move || {
                     shown(spec, request.headers, move |name| {
-                        (from == name).then_some(text)
+                        super::short_eq::outlined(from, name).then_some(text)
                     })
                 }),
             };

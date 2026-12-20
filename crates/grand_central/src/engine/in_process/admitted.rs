@@ -18,6 +18,7 @@ use super::{
     made::{first_ask, Made},
     pair::PairLists,
     request::PlaceRequest,
+    short_eq::eq as str_eq,
     tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
@@ -115,7 +116,7 @@ impl PoolMembers {
             Some(found) => found,
             None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
         };
-        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
+        let (load_limits, every) = word.as_ref().filter(|_| str_eq(named, model))?;
         Some((load_limits, *every))
     }
 

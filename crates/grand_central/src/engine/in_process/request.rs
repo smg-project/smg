@@ -5,7 +5,7 @@ use std::{cell::Cell, fmt, sync::OnceLock};
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::{refusal::RefusalBlock, WorkerLists};
+use super::{refusal::RefusalBlock, short_eq, WorkerLists};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -50,7 +50,7 @@ impl HeaderRead for () {
 /// Use lowercase names. The first duplicate wins.
 impl<const N: usize> HeaderRead for [(&str, &str); N] {
     fn header(&self, name: &str) -> Option<&[u8]> {
-        let (_, value) = self.iter().find(|(held, _)| *held == name)?;
+        let (_, value) = self.iter().find(|(k, _)| short_eq::outlined(k, name))?;
         Some(value.as_bytes())
     }
 }
@@ -99,7 +99,7 @@ impl<'a> ShownRead<'_, 'a> {
     #[inline]
     fn shown(&self, name: &str) -> Option<Option<&'a [u8]>> {
         let shown = self.1?;
-        let at = u8::try_from(self.0.view_headers().position(|n| n == name)?).ok()?;
+        let at = u8::try_from(self.0.view_headers().position(|n| short_eq::eq(n, name))?).ok()?;
         let found = shown.as_slice().iter().find(|h| h.name == at);
         Some(found.map(|h| h.value.as_bytes()).or_else(|| {
             ((shown.1[(at >> 6) as usize] & (1 << (at & 63))) != 0).then_some(&[0xFF][..])
