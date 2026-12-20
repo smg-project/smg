@@ -18,7 +18,7 @@ use crate::{
         f32_to_bf16_bits, write_floats, EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm,
     },
     media::video_max_decoded_bytes,
-    pixel_convert::WireWriter,
+    pixel_convert::{StripWriter, WireWriter},
     types::{RgbFrameRef, VideoSamplingInfo},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -436,16 +436,7 @@ impl Resized<'_> {
     }
 }
 
-/// Returns `None` where no [`PixelNorm`] reproduces the reference `bfloat16` words exactly, so the
-/// caller keeps the `f32` normalization walk.
-fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
-    let mean = mean.map(|m| m as f32);
-    let std = std.map(|s| s as f32);
-    let reference: [[u16; 256]; 3] = std::array::from_fn(|channel| {
-        std::array::from_fn(|value| {
-            f32_to_bf16_bits((value as f32 / 255.0 - mean[channel]) / std[channel])
-        })
-    });
+fn kept_norm_candidates(mean: [f32; 3], std: [f32; 3]) -> [PixelNorm; 2] {
     let packed = PixelNorm {
         scale: 1.0,
         offset: mean.map(|m| m * 255.0),
@@ -458,7 +449,20 @@ fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
         divisor: std,
         channel_block: PATCH_SIZE * PATCH_SIZE,
     };
-    for norm in [packed, scaled] {
+    [packed, scaled]
+}
+
+/// Returns `None` where no [`PixelNorm`] reproduces the reference `bfloat16` words exactly, so the
+/// caller keeps the `f32` normalization walk.
+fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
+    let mean = mean.map(|m| m as f32);
+    let std = std.map(|s| s as f32);
+    let reference: [[u16; 256]; 3] = std::array::from_fn(|channel| {
+        std::array::from_fn(|value| {
+            f32_to_bf16_bits((value as f32 / 255.0 - mean[channel]) / std[channel])
+        })
+    });
+    for norm in kept_norm_candidates(mean, std) {
         let matches = norm
             .table_f32()
             .map(|channel| channel.map(f32_to_bf16_bits))
@@ -524,19 +528,7 @@ fn kept_f16_formula(mean: [f64; 3], std: [f64; 3]) -> Option<F16Formula> {
             f32_to_f16_bits((value as f32 / 255.0 - mean[channel]) / std[channel])
         })
     });
-    let packed = PixelNorm {
-        scale: 1.0,
-        offset: mean.map(|m| m * 255.0),
-        divisor: std.map(|s| s * 255.0),
-        channel_block: PATCH_SIZE * PATCH_SIZE,
-    };
-    let scaled = PixelNorm {
-        scale: 1.0 / 255.0,
-        offset: mean,
-        divisor: std,
-        channel_block: PATCH_SIZE * PATCH_SIZE,
-    };
-    for norm in [packed, scaled] {
+    for norm in kept_norm_candidates(mean, std) {
         let matches = norm.table_f32().map(|channel| channel.map(f32_to_f16_bits)) == reference;
         if matches {
             if let Some(formula) = F16Formula::for_norm(&norm) {
@@ -545,48 +537,6 @@ fn kept_f16_formula(mean: [f64; 3], std: [f64; 3]) -> Option<F16Formula> {
         }
     }
     None
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    not(all(target_feature = "avx2", target_feature = "f16c"))
-))]
-#[inline(never)]
-fn write_kept_f16_patches(
-    raw: &[u8],
-    (width, height): (usize, usize),
-    cols: usize,
-    runs: &mut std::slice::ChunksExactMut<'_, u8>,
-    formula: F16Formula,
-    planned_values: usize,
-) -> Result<(), TransformError> {
-    #[cfg(test)]
-    KEPT_F16_ENTRIES.set(KEPT_F16_ENTRIES.get() + 1);
-    debug_assert_eq!(width, cols * PATCH_SIZE);
-    debug_assert_eq!(height % PATCH_SIZE, 0);
-    torch_bicubic_source(raw, width, height)?;
-    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
-    let splitter = RgbSplitter::detect();
-    let mut planes = [[0_u8; PATCH_SIZE * PATCH_SIZE]; 3];
-    for strip in raw.chunks_exact(PATCH_SIZE * width * 3) {
-        for j in 0..cols {
-            let Some(run) = runs.next() else {
-                return Err(TransformError::ShapeError(format!(
-                    "more Nemotron-H Omni patch values than the {planned_values} planned"
-                )));
-            };
-            debug_assert_eq!(run.len(), 3 * PLANE_BYTES);
-            let first = j * PATCH_SIZE * 3;
-            let end = ((PATCH_SIZE - 1) * width + (j + 1) * PATCH_SIZE) * 3;
-            let [r, g, b] = &mut planes;
-            splitter.split_rows(&strip[first..end], width, r, g, b, PATCH_SIZE);
-            let (dsts, _) = run.as_chunks_mut::<PLANE_BYTES>();
-            for channel in 0..3 {
-                formula.write_run(&mut dsts[channel], &planes[channel], channel);
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(
@@ -661,12 +611,12 @@ fn write_resized_f16_strip_scalar(
 }
 
 #[inline(never)]
-fn write_kept_bf16_patches(
+fn write_kept_half_patches<W: StripWriter>(
     raw: &[u8],
     (width, height): (usize, usize),
     cols: usize,
     runs: &mut std::slice::ChunksExactMut<'_, u8>,
-    writer: &WireWriter,
+    writer: &W,
     planned_values: usize,
 ) -> Result<(), TransformError> {
     debug_assert_eq!(
@@ -2225,7 +2175,7 @@ impl NemotronOmniProcessor {
             let kept = Self::keeps_grid(size.0, size.1, rows, cols);
             if kept && dtype == EncoderDtype::BFloat16 {
                 if let Some(writer) = self.kept_bf16.as_deref() {
-                    write_kept_bf16_patches(
+                    write_kept_half_patches(
                         &raw,
                         (width, height),
                         cols,
@@ -2319,7 +2269,9 @@ impl NemotronOmniProcessor {
             let (width, height, raw) = Self::rgb_on_white(image);
             let size = (width as u32, height as u32);
             if Self::keeps_grid(size.0, size.1, rows, cols) {
-                write_kept_f16_patches(&raw, (width, height), cols, &mut runs, formula, values)?;
+                #[cfg(test)]
+                KEPT_F16_ENTRIES.set(KEPT_F16_ENTRIES.get() + 1);
+                write_kept_half_patches(&raw, (width, height), cols, &mut runs, &formula, values)?;
             } else {
                 let resize = Self::patch_weights(size.0, size.1, rows, cols)?;
                 write_resized_f16_patches(&raw, &resize, cols, &mut runs, values)?;
@@ -3584,7 +3536,7 @@ mod tests {
             write_floats(&mut expected, &expected_floats, EncoderDtype::BFloat16);
             let mut actual = vec![0xAA_u8; expected.len()];
             let mut runs = actual.chunks_exact_mut(run_bytes);
-            write_kept_bf16_patches(
+            write_kept_half_patches(
                 &raw,
                 (width, height),
                 cols,
@@ -3598,7 +3550,7 @@ mod tests {
         }
         let mut out = vec![0_u8; run_bytes];
         let mut runs = out.chunks_exact_mut(run_bytes);
-        let err = write_kept_bf16_patches(
+        let err = write_kept_half_patches(
             &[0; 16 * 16 * 3 - 3],
             (16, 16),
             1,
@@ -3614,7 +3566,7 @@ mod tests {
         );
         let mut short_out = vec![0_u8; run_bytes];
         let mut short_runs = short_out.chunks_exact_mut(run_bytes);
-        let err = write_kept_bf16_patches(
+        let err = write_kept_half_patches(
             &vec![7; 32 * 16 * 3],
             (32, 16),
             2,
