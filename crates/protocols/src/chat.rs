@@ -486,6 +486,10 @@ pub struct ChatCompletionRequest {
     pub tool_choice: Option<ToolChoice>,
 
     /// A list of tools the model may call
+    #[serde(
+        default,
+        deserialize_with = "crate::common::deserialize_optional_arc_slice"
+    )]
     pub tools: Option<Arc<[Tool]>>,
 
     /// An integer between 0 and 20 specifying the number of most likely tokens to return
