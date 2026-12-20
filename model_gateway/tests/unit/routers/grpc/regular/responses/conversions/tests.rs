@@ -350,9 +350,9 @@ fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
         ] {
             assert_eq!(chat.messages.len(), 5, "{model}: {:?}", chat.messages);
             assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-            assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-            assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-            assert_eq!(answered_call_id(&chat, 4), "call_c");
+            assert_eq!(answered_call_id(&chat, 2), "call_c");
+            assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+            assert_eq!(answered_call_id(&chat, 4), "mcp_b");
         }
         for bad_call_id in ["call_unknown", "mcp_a", "mcp_b"] {
             let bad_req = items_request(model, history(bad_call_id));
@@ -481,9 +481,9 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
                     } if text == "Checking."
                 ));
                 assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-                assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-                assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-                assert_eq!(answered_call_id(&chat, 4), "call_c");
+                assert_eq!(answered_call_id(&chat, 2), "call_c");
+                assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+                assert_eq!(answered_call_id(&chat, 4), "mcp_b");
             }
             for dup_call_id in ["mcp_a", "mcp_b"] {
                 let dup_req = items_request(
@@ -626,9 +626,9 @@ fn reasoning_between_client_call_and_mcp_calls_keeps_turn_open() {
                 } if text == "Thinking."
             ));
             assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-            assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-            assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-            assert_eq!(answered_call_id(&chat, 4), "call_c");
+            assert_eq!(answered_call_id(&chat, 2), "call_c");
+            assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+            assert_eq!(answered_call_id(&chat, 4), "mcp_b");
         }
         let dup_req = items_request(model, reasoning_after_client_call("mcp_a"));
         for err in [
@@ -794,16 +794,16 @@ fn mcp_calls_after_an_open_client_call_join_only_that_generation() {
         assert_eq!(issued_call_ids(&chat, 1), ["mcp_a"]);
         assert_eq!(answered_call_id(&chat, 2), "mcp_a");
         assert_eq!(issued_call_ids(&chat, 3), ["call_c", "mcp_b"]);
-        assert_eq!(answered_call_id(&chat, 4), "mcp_b");
-        assert_eq!(answered_call_id(&chat, 5), "call_c");
+        assert_eq!(answered_call_id(&chat, 4), "call_c");
+        assert_eq!(answered_call_id(&chat, 5), "mcp_b");
 
         let custom = responses_to_chat(&items_request(model, custom_then_mcp.clone()))
             .expect("custom + MCP mixed turn converts");
         assert_eq!(custom.messages.len(), 5, "{model}: {:?}", custom.messages);
         assert_eq!(issued_call_ids(&custom, 1), ["call_c", "mcp_a", "mcp_b"]);
-        assert_eq!(answered_call_id(&custom, 2), "mcp_a");
-        assert_eq!(answered_call_id(&custom, 3), "mcp_b");
-        assert_eq!(answered_call_id(&custom, 4), "call_c");
+        assert_eq!(answered_call_id(&custom, 2), "call_c");
+        assert_eq!(answered_call_id(&custom, 3), "mcp_a");
+        assert_eq!(answered_call_id(&custom, 4), "mcp_b");
     }
 }
 
@@ -2367,5 +2367,37 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
             assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
         }
         folded.take_back(sent);
+    }
+}
+
+#[test]
+fn mixed_turn_tool_results_align_by_call_id_and_close_before_later_mcp_turns() {
+    let interleaved = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Run mixed calls."},
+        {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "user_a", "arguments": "{}"},
+        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+         "arguments": "{}", "output": "res_a", "status": "completed"},
+        {"type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "user_b", "arguments": "{}"},
+        {"type": "mcp_call", "id": "mcp_b", "name": "lookup", "server_label": "wiki",
+         "arguments": "{}", "output": "res_b", "status": "completed"},
+        {"type": "function_call_output", "call_id": "call_2", "output": "out_2"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "out_1"},
+        {"type": "mcp_call", "id": "mcp_next", "name": "follow", "server_label": "wiki",
+         "arguments": "{}", "output": "res_next", "status": "completed"}
+    ]);
+    for model in ["deepseek-flash", "gpt-4o"] {
+        let chat = responses_to_chat(&items_request(model, interleaved.clone()))
+            .expect("interleaved mixed turn followed by later MCP turn converts");
+        assert_eq!(chat.messages.len(), 8, "{model}: {:?}", chat.messages);
+        assert_eq!(
+            issued_call_ids(&chat, 1),
+            ["call_1", "mcp_a", "call_2", "mcp_b"]
+        );
+        assert_eq!(answered_call_id(&chat, 2), "call_1");
+        assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+        assert_eq!(answered_call_id(&chat, 4), "call_2");
+        assert_eq!(answered_call_id(&chat, 5), "mcp_b");
+        assert_eq!(issued_call_ids(&chat, 6), ["mcp_next"]);
+        assert_eq!(answered_call_id(&chat, 7), "mcp_next");
     }
 }

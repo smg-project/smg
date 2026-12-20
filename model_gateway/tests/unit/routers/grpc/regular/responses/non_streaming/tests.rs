@@ -467,9 +467,9 @@ async fn non_streaming_mixed_generation_places_client_call_before_mcp_calls_and_
         issued_call_ids(&replayed, 1),
         [client_call_id, mcp_a_id, mcp_b_id]
     );
-    assert_eq!(answered_call_id(&replayed, 2), mcp_a_id);
-    assert_eq!(answered_call_id(&replayed, 3), mcp_b_id);
-    assert_eq!(answered_call_id(&replayed, 4), client_call_id);
+    assert_eq!(answered_call_id(&replayed, 2), client_call_id);
+    assert_eq!(answered_call_id(&replayed, 3), mcp_a_id);
+    assert_eq!(answered_call_id(&replayed, 4), mcp_b_id);
 }
 
 #[tokio::test]
@@ -686,8 +686,8 @@ async fn non_streaming_two_iteration_mcp_then_mixed_preserves_generation_boundar
     assert_eq!(issued_call_ids(&replayed, 1), [mcp_1_id]);
     assert_eq!(answered_call_id(&replayed, 2), mcp_1_id);
     assert_eq!(issued_call_ids(&replayed, 3), [client_id, mcp_2_id]);
-    assert_eq!(answered_call_id(&replayed, 4), mcp_2_id);
-    assert_eq!(answered_call_id(&replayed, 5), client_id);
+    assert_eq!(answered_call_id(&replayed, 4), client_id);
+    assert_eq!(answered_call_id(&replayed, 5), mcp_2_id);
 }
 
 #[tokio::test]
@@ -821,4 +821,271 @@ async fn non_streaming_internal_mcp_calls_stay_hidden_across_generations_and_mix
     assert_eq!(stored["output"][3]["content"][0]["text"], json!("gen 2"));
     assert_eq!(stored["output"][4]["name"], json!("user_tool"));
     assert_eq!(stored["output"][5]["arguments"], json!("{\"q\":\"vis2\"}"));
+}
+
+#[tokio::test]
+async fn non_streaming_mixed_generation_aligns_tool_results_for_positional_templates() {
+    const MINIMAX_M3_TEMPLATE: &str = include_str!(
+        "../../../../../../../../crates/tokenizer/tests/fixtures/minimax_m3/chat_template.jinja"
+    );
+
+    let model = "deepseek-flash";
+    let turn = concat!(
+        "<tool_call>{\"name\":\"echo\",\"arguments\":{\"q\":\"a\"}}</tool_call>",
+        "<tool_call>{\"name\":\"user_tool\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>",
+        "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"b\"}}</tool_call>",
+    );
+    let mut harness = LoopHarness::start(model, vec![turn.to_string()], false).await;
+    harness.ctx.mcp_orchestrator.tool_inventory().insert_tool(
+        "lookup".to_string(),
+        "test-mcp-b".to_string(),
+        Tool::new(
+            Cow::Borrowed("lookup"),
+            Cow::Borrowed("second visible test tool"),
+            Arc::new(serde_json::Map::new()),
+        ),
+    );
+    harness.bindings.push(McpServerBinding {
+        label: "test-b".to_string(),
+        server_key: "test-mcp-b".to_string(),
+        allowed_tools: None,
+        list_error: None,
+        pool_key: None,
+    });
+    let (response, stored) = harness.run_and_store(base_request(model, true)).await;
+
+    let output = stored["output"].as_array().expect("output array");
+    let client_call_id = output
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("client call")["call_id"]
+        .as_str()
+        .expect("client call_id");
+    let mcp_calls: Vec<&Value> = output
+        .iter()
+        .filter(|item| item["type"] == "mcp_call")
+        .collect();
+    assert_eq!(mcp_calls.len(), 2);
+    let mcp_a_id = mcp_calls[0]["id"].as_str().expect("mcp_a id");
+    let mcp_b_id = mcp_calls[1]["id"].as_str().expect("mcp_b id");
+
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let tenant = storage_tenant(&tenant_meta);
+    let continuation = ResponsesRequest {
+        model: model.to_string(),
+        previous_response_id: Some(response.id.clone()),
+        input: ResponseInput::Items(vec![ResponseInputOutputItem::FunctionCallOutput {
+            id: None,
+            call_id: Some(client_call_id.to_string()),
+            caller: None,
+            name: None,
+            namespace: None,
+            output: StringOrContentParts::String("client_payload_paris".to_string()),
+            status: None,
+        }]),
+        ..Default::default()
+    };
+    let loaded = load_history(
+        harness.ctx.history_stores(),
+        &continuation,
+        tenant.as_deref(),
+    )
+    .await
+    .expect("history loaded");
+    let replayed = conversions::responses_to_chat(&loaded).expect("replayed history converts");
+    assert_eq!(
+        issued_call_ids(&replayed, 1),
+        [client_call_id, mcp_a_id, mcp_b_id]
+    );
+    assert_eq!(answered_call_id(&replayed, 2), client_call_id);
+    assert_eq!(answered_call_id(&replayed, 3), mcp_a_id);
+    assert_eq!(answered_call_id(&replayed, 4), mcp_b_id);
+
+    let minimax = MockTokenizer::new()
+        .with_chat_template(MINIMAX_M3_TEMPLATE)
+        .expect("minimax template compiles");
+    let raw_messages: Vec<Value> = replayed
+        .messages
+        .iter()
+        .map(|msg| {
+            let mut val = serde_json::to_value(msg).expect("serialize message");
+            if let Some(calls) = val.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls {
+                    if let Some(args) = call
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    {
+                        call["function"]["arguments"] = args;
+                    }
+                }
+            }
+            val
+        })
+        .collect();
+    let rendered = minimax
+        .apply_chat_template(&raw_messages, ChatTemplateParams::default())
+        .expect("minimax template renders");
+    let inv_client = rendered
+        .find("<invoke name=\"user_tool\">")
+        .expect("client invoke rendered");
+    let inv_a = rendered
+        .find("<invoke name=\"echo\">")
+        .expect("first mcp invoke rendered");
+    let inv_b = rendered
+        .find("<invoke name=\"lookup\">")
+        .expect("second mcp invoke rendered");
+    assert!(
+        inv_client < inv_a && inv_a < inv_b,
+        "expected call order user_tool < echo < lookup:\n{rendered}"
+    );
+    let pos_client = rendered
+        .find("<response>client_payload_paris</response>")
+        .expect("client payload rendered");
+    let pos_a = rendered
+        .find("Server not found: test-mcp</response>")
+        .expect("first mcp payload rendered");
+    let pos_b = rendered
+        .find("Server not found: test-mcp-b</response>")
+        .expect("second mcp payload rendered");
+    assert!(
+        pos_client < pos_a && pos_a < pos_b,
+        "expected client < test-mcp < test-mcp-b in rendered prompt:\n{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn non_streaming_internal_only_intermediate_turn_does_not_leak_reasoning_into_later_turn() {
+    let model = "deepseek-flash";
+    let turns = vec![
+        concat!(
+            "<think>internal gen 1</think>Internal preamble.",
+            "<tool_call>{\"name\":\"secret\",\"arguments\":{\"q\":\"hidden1\"}}</tool_call>",
+        )
+        .to_string(),
+        concat!(
+            "<think>visible gen 2</think>",
+            "<tool_call>{\"name\":\"user_tool\",\"arguments\":{\"city\":\"Lima\"}}</tool_call>",
+        )
+        .to_string(),
+    ];
+    let harness = LoopHarness::start(model, turns, true).await;
+    let (response, stored) = harness.run_and_store(base_request(model, true)).await;
+
+    assert_eq!(
+        output_types(&stored),
+        ["mcp_list_tools", "reasoning", "function_call"],
+        "{stored}"
+    );
+    assert_eq!(
+        stored["output"][1]["content"][0]["text"],
+        json!("visible gen 2")
+    );
+    assert_eq!(stored["output"][2]["name"], json!("user_tool"));
+
+    let client_call_id = stored["output"][2]["call_id"]
+        .as_str()
+        .expect("client call_id");
+    let replayed = harness
+        .replay_with_client_output(model, &response.id, client_call_id)
+        .await;
+    assert_eq!(replayed.messages.len(), 3, "{:?}", replayed.messages);
+    assert!(
+        matches!(
+            &replayed.messages[1],
+            ChatMessage::Assistant {
+                content: None,
+                reasoning: AssistantReasoning { text: Some(thought) },
+                tool_calls: Some(calls),
+                ..
+            } if thought == "visible gen 2" && calls.len() == 1 && calls[0].id == client_call_id
+        ),
+        "{:?}",
+        replayed.messages[1]
+    );
+}
+
+#[tokio::test]
+async fn non_streaming_mixed_generation_survives_conversation_window_truncation() {
+    use openai_protocol::common::ConversationRef;
+    use smg_data_connector::{ConversationId, NewConversation};
+
+    for model in ["deepseek-flash", "gpt-4o"] {
+        let mut turn = String::new();
+        for i in 0..98 {
+            turn.push_str(&format!(
+                "<tool_call>{{\"name\":\"user_tool\",\"arguments\":{{\"city\":\"c{i}\"}}}}</tool_call>"
+            ));
+        }
+        turn.push_str("<tool_call>{\"name\":\"echo\",\"arguments\":{\"q\":\"srv\"}}</tool_call>");
+        let harness = LoopHarness::start(model, vec![turn], false).await;
+
+        let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let tenant = storage_tenant(&tenant_meta);
+        let conv_id = format!("conv_mixed_trunc_{model}");
+        harness
+            .ctx
+            .conversation_storage
+            .create_conversation(NewConversation {
+                id: Some(ConversationId::from(conv_id.as_str())),
+                metadata: None,
+                tenant: tenant.clone(),
+            })
+            .await
+            .expect("conversation created");
+
+        let mut req = base_request(model, true);
+        req.conversation = Some(ConversationRef::Id(conv_id.clone()));
+        let (_, stored) = harness.run_and_store(req).await;
+
+        let client_call_ids: Vec<String> = stored["output"]
+            .as_array()
+            .expect("output array")
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .map(|item| item["call_id"].as_str().expect("call_id").to_string())
+            .collect();
+        assert_eq!(client_call_ids.len(), 98);
+
+        let outputs: Vec<ResponseInputOutputItem> = client_call_ids
+            .iter()
+            .enumerate()
+            .map(|(i, call_id)| ResponseInputOutputItem::FunctionCallOutput {
+                id: None,
+                call_id: Some(call_id.clone()),
+                caller: None,
+                name: None,
+                namespace: None,
+                output: StringOrContentParts::String(format!("res_{i}")),
+                status: None,
+            })
+            .collect();
+        let continuation = ResponsesRequest {
+            model: model.to_string(),
+            conversation: Some(ConversationRef::Id(conv_id)),
+            input: ResponseInput::Items(outputs),
+            ..Default::default()
+        };
+        let loaded = load_history(
+            harness.ctx.history_stores(),
+            &continuation,
+            tenant.as_deref(),
+        )
+        .await
+        .expect("truncated conversation history loads");
+        let replayed = conversions::responses_to_chat(&loaded)
+            .expect("truncated mixed generation replays without dropping pending client calls");
+        assert_eq!(replayed.messages.len(), 100, "{model}");
+        assert_eq!(issued_call_ids(&replayed, 0).len(), 99, "{model}");
+        assert_eq!(
+            answered_call_id(&replayed, 1),
+            client_call_ids[0],
+            "{model}"
+        );
+        assert_eq!(
+            answered_call_id(&replayed, 98),
+            client_call_ids[97],
+            "{model}"
+        );
+    }
 }

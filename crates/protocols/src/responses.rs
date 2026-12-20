@@ -5596,6 +5596,25 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
     };
     let mut start = boundary;
     if !is_client_message(&items[boundary]) {
+        if matches!(items[boundary], ResponseInputOutputItem::McpCall { .. }) {
+            use ResponseInputOutputItem as Item;
+            let mut scan = start;
+            while scan > 0 {
+                match &items[scan - 1] {
+                    Item::FunctionToolCall { output: None, .. } | Item::CustomToolCall { .. } => {
+                        scan -= 1;
+                        start = scan;
+                    }
+                    Item::Reasoning { .. } => scan -= 1,
+                    Item::Message { role, .. } | Item::SimpleInputMessage { role, .. }
+                        if role == "assistant" =>
+                    {
+                        scan -= 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
         // the reasoning that led to the call is the call's
         while start > 0 && matches!(items[start - 1], ResponseInputOutputItem::Reasoning { .. }) {
             start -= 1;
@@ -7434,5 +7453,57 @@ mod tests {
                 "a list of {length} with two names nothing declares"
             );
         }
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_pending_calls_from_the_same_mixed_generation() {
+        let mut window = vec![serde_json::json!({
+            "type": "mcp_list_tools", "id": "mcpl_1", "server_label": "test", "tools": []
+        })];
+        for i in 0..98 {
+            window.push(serde_json::json!({
+                "type": "function_call", "id": format!("fc_{i}"), "call_id": format!("call_{i}"),
+                "name": "user_tool", "arguments": "{}", "status": "completed"
+            }));
+        }
+        window.push(serde_json::json!({
+            "type": "mcp_call", "id": "mcp_1", "name": "echo", "server_label": "test",
+            "arguments": "{}", "output": "ok", "status": "completed"
+        }));
+
+        let kept = from_turn_boundary(items(Value::Array(window)));
+        assert_eq!(kept.len(), 99);
+        assert_eq!(
+            kept.iter()
+                .filter(|item| matches!(item, ResponseInputOutputItem::FunctionToolCall { .. }))
+                .count(),
+            98
+        );
+        assert!(matches!(
+            kept.last(),
+            Some(ResponseInputOutputItem::McpCall { .. })
+        ));
+
+        let with_prose = items(serde_json::json!([
+            {"type": "message", "id": "msg_tail", "role": "assistant",
+             "content": [{"type": "output_text", "text": "old tail", "annotations": []}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "plan"}]},
+            {"type": "function_call", "id": "fc_c", "call_id": "call_c",
+             "name": "user_tool", "arguments": "{}", "status": "completed"},
+            {"type": "message", "id": "msg_mid", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Checking.", "annotations": []}]},
+            {"type": "mcp_call", "id": "mcp_1", "name": "echo", "server_label": "test",
+             "arguments": "{}", "output": "ok", "status": "completed"}
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_prose)),
+            [
+                "reasoning",
+                "function_call",
+                "message:assistant",
+                "mcp_call"
+            ]
+        );
     }
 }

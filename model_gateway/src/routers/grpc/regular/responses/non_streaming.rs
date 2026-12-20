@@ -1,11 +1,8 @@
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use axum::response::Response;
-use openai_protocol::{
-    chat::ChatCompletionResponse,
-    responses::{
-        ResponseOutputItem, ResponseStatus, ResponsesRequest, ResponsesResponse, ResponsesUsage,
-    },
+use openai_protocol::responses::{
+    ResponseOutputItem, ResponseStatus, ResponsesRequest, ResponsesResponse, ResponsesUsage,
 };
 use serde_json::json;
 use smg_mcp::{McpServerBinding, McpToolSession, ToolExecutionInput};
@@ -318,6 +315,7 @@ pub(super) async fn execute_tool_loop(
                 formats.len(),
             );
 
+            let mut has_visible_mcp_call = false;
             for (result, response_format) in results.into_iter().zip(formats) {
                 trace!(
                     "Tool '{}' (call_id: {}) completed in {:?}, success={}",
@@ -328,6 +326,12 @@ pub(super) async fn execute_tool_loop(
                 );
 
                 let output_item = openai_bridge::transform_tool_output(&result, response_format);
+                has_visible_mcp_call |= !matches!(
+                    &output_item,
+                    ResponseOutputItem::McpCall {
+                        name, server_label, ..
+                    } if session.should_hide_mcp_call_like_by_label(name, server_label)
+                );
                 let output_str = result.output.to_string();
                 record_mcp_call(
                     &mut state,
@@ -384,20 +388,14 @@ pub(super) async fn execute_tool_loop(
                 return Ok((responses_response, issued));
             }
 
-            let prefix_items = intermediate_turn_output_items(&chat_response, original_request)
-                .map_err(|e| {
-                    error!(
-                        function = "tool_loop",
-                        iteration = state.iteration,
-                        error = %e,
-                        context = "intermediate_turn",
-                        "Failed to convert ChatCompletionResponse to ResponsesResponse"
-                    );
-                    error::internal_error(
-                        "convert_to_responses_format_failed",
-                        format!("Failed to convert to responses format: {e}"),
-                    )
-                })?;
+            let prefix_items = if has_visible_mcp_call {
+                conversions::assistant_output_items(&chat_response, original_request).map_err(|e| {
+                    error!(function = "tool_loop", iteration = state.iteration, error = %e, context = "intermediate_turn", "Failed to convert ChatCompletionResponse to ResponsesResponse");
+                    error::internal_error("convert_to_responses_format_failed", format!("Failed to convert to responses format: {e}"))
+                })?
+            } else {
+                Vec::new()
+            };
             state.finish_turn(prefix_items);
 
             state.final_turn = tool_call_limit == Some(McpToolCallLimit::User);
@@ -409,37 +407,6 @@ pub(super) async fn execute_tool_loop(
             current_request = build_next_request(&mut state, current_request);
         }
     }
-}
-
-fn intermediate_turn_output_items(
-    chat_response: &ChatCompletionResponse,
-    original_request: &ResponsesRequest,
-) -> Result<Vec<ResponseOutputItem>, String> {
-    let Some(choice) = chat_response.choices.first() else {
-        return Ok(Vec::new());
-    };
-    let has_reasoning = choice
-        .message
-        .reasoning_content
-        .as_deref()
-        .is_some_and(|text| !text.is_empty());
-    let has_content = choice
-        .message
-        .content
-        .as_deref()
-        .is_some_and(|text| !text.is_empty());
-    if !has_reasoning && !has_content {
-        return Ok(Vec::new());
-    }
-    let mut output =
-        conversions::chat_to_responses(chat_response, original_request, None, None)?.output;
-    output.retain(|item| {
-        matches!(
-            item,
-            ResponseOutputItem::Reasoning { .. } | ResponseOutputItem::Message { .. }
-        )
-    });
-    Ok(output)
 }
 
 #[cfg(test)]

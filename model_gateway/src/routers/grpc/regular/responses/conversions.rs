@@ -228,7 +228,7 @@ fn chat_request_over(
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the
-/// current assistant turn; flush them before tool outputs or later turns.
+/// current assistant turn; align flushed results with the turn's call order.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
     items: &[ResponseInputOutputItem],
@@ -238,8 +238,36 @@ fn fold_items(
     for item in items {
         push_item(messages, &mut pending_results, &mut client_call_open, item)?;
     }
-    messages.append(&mut pending_results);
+    flush_pending_results(messages, &mut pending_results);
     Ok(())
+}
+
+fn flush_pending_results(messages: &mut Vec<ChatMessage>, pending: &mut Vec<ChatMessage>) {
+    if pending.is_empty() {
+        return;
+    }
+    messages.append(pending);
+    let run_start = messages
+        .iter()
+        .rposition(|msg| !matches!(msg, ChatMessage::Tool { .. }))
+        .map_or(0, |idx| idx + 1);
+    let (head, run) = messages.split_at_mut(run_start);
+    let Some(ChatMessage::Assistant {
+        tool_calls: Some(calls),
+        ..
+    }) = head.last()
+    else {
+        return;
+    };
+    let mut next = 0;
+    for call in calls {
+        if let Some(rel) = run[next..].iter().position(
+            |msg| matches!(msg, ChatMessage::Tool { tool_call_id, .. } if tool_call_id == &call.id),
+        ) {
+            run[next..=next + rel].rotate_right(1);
+            next += 1;
+        }
+    }
 }
 
 fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
@@ -272,9 +300,19 @@ fn push_item(
     client_call_open: &mut bool,
     item: &ResponseInputOutputItem,
 ) -> Result<(), ConversionError> {
-    if !keeps_pending_results(item) {
+    let is_tool_result = matches!(
+        item,
+        ResponseInputOutputItem::FunctionCallOutput { call_id: Some(id), .. } if !id.is_empty()
+    ) || matches!(item, ResponseInputOutputItem::CustomToolCallOutput { .. });
+    if !*client_call_open && !pending_results.is_empty() {
+        if !is_tool_result {
+            flush_pending_results(messages, pending_results);
+        }
+    } else if is_tool_result && !pending_results.is_empty() {
+        *client_call_open = false;
+    } else if !keeps_pending_results(item) {
         let flushed = !pending_results.is_empty();
-        messages.append(pending_results);
+        flush_pending_results(messages, pending_results);
         if flushed || !continues_assistant_turn(item) {
             *client_call_open = false;
         }
@@ -847,6 +885,21 @@ fn map_text_to_response_format(text: Option<&TextConfig>) -> Option<ResponseForm
     }
 }
 
+/// The assistant's reasoning and message as output items, reasoning first.
+pub(super) fn assistant_output_items(
+    chat_resp: &ChatCompletionResponse,
+    original_req: &ResponsesRequest,
+) -> Result<Vec<ResponseOutputItem>, String> {
+    let Some(choice) = chat_resp.choices.first() else {
+        return Ok(Vec::new());
+    };
+    let mut output: Vec<_> = reasoning_output_item(choice, original_req)
+        .into_iter()
+        .collect();
+    output.extend(message_output_item(choice, original_req, &chat_resp.id)?);
+    Ok(output)
+}
+
 pub(crate) fn chat_to_responses(
     chat_resp: &ChatCompletionResponse,
     original_req: &ResponsesRequest,
@@ -860,9 +913,7 @@ pub(crate) fn chat_to_responses(
 
     // The assistant message as output items. Reasoning comes first (OpenAI
     // order), so items replayed in emitted order rebuild the same turn.
-    let mut output: Vec<ResponseOutputItem> = Vec::new();
-    output.extend(reasoning_output_item(choice, original_req));
-    output.extend(message_output_item(choice, original_req, &chat_resp.id)?);
+    let mut output = assistant_output_items(chat_resp, original_req)?;
     // The cut-call read comes before the calls become items: a custom tool's
     // item carries no status.
     let cut = cut_call(
