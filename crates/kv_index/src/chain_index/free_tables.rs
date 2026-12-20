@@ -87,22 +87,6 @@ impl FreeTables {
         None
     }
 
-    /// Exhaustion fallback: probe exact then splittable queues directly, ignoring any cleared bit.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn take_unmasked(&self, class: usize) -> Option<u32> {
-        if let Some(table) = WordArena::freed(&self.lists[class]) {
-            return Some(table);
-        }
-        let first_big = first_splittable(class);
-        for big in first_big..=MAX_TABLE_CLASS {
-            if let Some(base) = WordArena::freed(&self.lists[big]) {
-                return Some(self.carve(base, class, big));
-            }
-        }
-        None
-    }
-
     /// Clear `class` after an empty pop, restoring it if a concurrent push landed.
     #[cold]
     #[inline(never)]

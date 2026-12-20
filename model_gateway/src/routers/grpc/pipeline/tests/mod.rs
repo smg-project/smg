@@ -769,6 +769,7 @@ async fn chat_response(
         pipeline.execute_chat(
             request,
             None,
+            None,
             MODEL.to_string(),
             components,
             None,
@@ -2764,6 +2765,7 @@ async fn v41_run_chat_on(
     let response = pipeline
         .execute_chat(
             request,
+            None,
             None,
             MODEL.to_string(),
             components,
