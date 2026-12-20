@@ -808,51 +808,120 @@ fn two_drop_panics_in_one_pass_commit_and_unwind_without_aborting() {
 }
 
 #[test]
-fn a_restate_panic_after_rebind_marks_valid_through_due() {
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
-    admitted.admit("limited", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
-    let limits = admitted.load_limits(0, MODEL).expect("limited admission");
-    let clock = DecisionClock::new();
-    let now = Instant::now();
-
-    let incoming = ready_worker("http://restate-due-b:8000", MODEL);
-    let outgoing = ready_worker("http://restate-due-a:8000", MODEL);
+fn a_restate_panic_on_one_model_does_not_fault_refresh_for_unrelated_models() {
+    let f = Fixture::new();
+    let incoming = ready_worker("http://restate-iso-b:8000", MODEL);
+    let outgoing = ready_worker("http://restate-iso-a:8000", MODEL);
     outgoing.set_status(WorkerStatus::NotReady);
+    let healthy = ready_worker("http://restate-iso-other:8000", "model-b");
     let id = worker_id(&*outgoing);
 
-    let _standing: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&incoming)]);
-    admitted.staffed(&limits, 0, (&_standing, &[id], None), None, &clock, now);
-    let outgoing_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&outgoing)]);
-    admitted.staffed(&limits, 0, (&outgoing_list, &[id], None), None, &clock, now);
-    assert!(!limits.open(), "not-ready outgoing worker closes the gate");
+    let _healthy = f.staffed(&f.other, worker_id(&*healthy), &healthy);
+    let _standing = f.staffed(&f.plain, id, &incoming);
+    drop(f.staffed(&f.plain, id, &outgoing));
 
-    drop(outgoing_list);
-    let t_sweep = now + Duration::from_secs(1);
-    look::at_the_look(|| panic!("one-shot restate read"));
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        admitted.swept(&clock, t_sweep);
+    let t_sweep = f.now + Duration::from_secs(1);
+    look::at_the_look(|| panic!("restate read"));
+    let swept = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted.swept(&f.clock, t_sweep);
     }));
-    assert!(result.is_err());
+    assert!(swept.is_err());
 
+    // A cached unrelated model calls `refresh()` on every decision; it must not retry the
+    // panicking model's worker and fault.
+    look::at_the_look(|| panic!("repeated restate read"));
+    let refreshed = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted
+            .refresh(&f.clock, t_sweep + Duration::from_millis(10))
+    }));
+    look::at_the_look(|| {});
     assert_eq!(
-        admitted.valid_through.load(Relaxed),
-        0,
-        "unwind between senders.store and valid_through.store must leave deadline due"
-    );
-    admitted.refresh(&clock, t_sweep + Duration::from_millis(10));
-    assert!(limits.open(), "refresh must restate and reopen the gate");
-    admitted.sent(id, 0, Part::default());
-    assert!(
-        !limits.open(),
-        "first send must charge the live replacement and close the gate"
+        refreshed.ok(),
+        Some(false),
+        "a restate panic on one model must not zero valid_through and fault refresh for unrelated models"
     );
 }
 
 #[test]
-fn deferred_worker_and_list_drops_run_after_kept_unlocks() {
+fn a_concurrent_pass_does_not_see_a_discarded_list_as_live_while_deferred_drops_stand() {
+    let f = Fixture::new();
+    let standing = ready_worker("http://liveness-b:8000", MODEL);
+    let outgoing = ready_worker("http://liveness-a:8000", MODEL);
+    outgoing.set_status(WorkerStatus::NotReady);
+    let id = worker_id(&*outgoing);
+
+    let _standing = f.staffed(&f.plain, id, &standing);
+    let outgoing_list = f.staffed(&f.plain, id, &outgoing);
+
+    // Hold the sweep's deferred-drop guard alive across a concurrent pass (as `sweep` does
+    // across `tickets.sweep()`).
+    let _guard = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    drop(outgoing_list);
+    drop(outgoing);
+
+    f.empty_join();
+    let kept = f.admitted.kept.lock();
+    let held = kept.workers.get(&(id, 0)).expect("held survives");
+    assert!(
+        held.holds(&standing),
+        "a concurrent pass must see the discarded list as dropped and restore the standing worker"
+    );
+}
+
+#[test]
+fn two_panicking_outgoing_workers_from_one_list_do_not_abort() {
+    let f = Fixture::new();
+    let old1 = ready_worker("http://same-list-old-1:8000", MODEL);
+    let old2 = ready_worker("http://same-list-old-2:8000", MODEL);
+    let (id1, id2) = (worker_id(&*old1), worker_id(&*old2));
+    let (armed1, fired1) = arm_drop_panic(&old1);
+    let (armed2, fired2) = arm_drop_panic(&old2);
+
+    let old_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&old1), Arc::clone(&old2)]);
+    f.admitted.staffed(
+        &f.plain,
+        0,
+        (&old_list, &[id1, id2], None),
+        None,
+        &f.clock,
+        f.now,
+    );
+    drop((old1, old2));
+
+    let new1 = ready_worker("http://same-list-new-1:8000", MODEL);
+    let new2 = ready_worker("http://same-list-new-2:8000", MODEL);
+    let new_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&new1), Arc::clone(&new2)]);
+
+    // Host drops its last reference to `old_list` during the joining pass's restate.
+    let drop_during_restate = std::cell::RefCell::new(Some(old_list));
+    look::at_the_look(move || {
+        drop(drop_during_restate.borrow_mut().take());
+    });
+    armed1.store(true, SeqCst);
+    armed2.store(true, SeqCst);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted.staffed(
+            &f.plain,
+            0,
+            (&new_list, &[id1, id2], None),
+            None,
+            &f.clock,
+            f.now + Duration::from_secs(1),
+        );
+    }));
+    armed1.store(false, SeqCst);
+    armed2.store(false, SeqCst);
+
+    assert!(result.is_err(), "the first drop panic reaches the caller");
+    assert!(fired1.load(SeqCst) && fired2.load(SeqCst), "both drops ran");
+    assert!(index_matches_bindings(&f.admitted));
+    let kept = f.admitted.kept.lock();
+    assert!(kept.workers.get(&(id1, 0)).expect("id1").holds(&new1));
+    assert!(kept.workers.get(&(id2, 0)).expect("id2").holds(&new2));
+}
+
+#[test]
+fn deferred_worker_drops_run_after_kept_unlocks() {
     #[derive(Debug)]
     struct CheckUnlocked {
         admitted: &'static Admitted,
@@ -874,8 +943,6 @@ fn deferred_worker_and_list_drops_run_after_kept_unlocks() {
     }
 
     let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
-
-    // 1. Outgoing worker replaced during a sweep drops after kept unlocks.
     let incoming = ready_worker("http://unlocked-b:8000", MODEL);
     let outgoing = ready_worker("http://unlocked-a:8000", MODEL);
     let id = worker_id(&*outgoing);
@@ -889,30 +956,6 @@ fn deferred_worker_and_list_drops_run_after_kept_unlocks() {
     drop(outgoing);
     f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     assert!(saw_worker.load(SeqCst));
-
-    // 2. A list upgraded into `alive` whose external ref drops mid-pass also drops after kept unlocks.
-    let old_in_list = ready_worker("http://unlocked-list-a:8000", MODEL);
-    let active = ready_worker("http://unlocked-list-b:8000", MODEL);
-    let id2 = worker_id(&*old_in_list);
-    let saw_list_worker = Arc::new(AtomicBool::new(false));
-    old_in_list.set_completion_sink(Some(Arc::new(CheckUnlocked {
-        admitted: &f.admitted,
-        saw_unlocked: Arc::clone(&saw_list_worker),
-    })));
-    let list_to_drop = std::cell::RefCell::new(Some(f.staffed(&f.plain, id2, &old_in_list)));
-    let _active_list = f.staffed(&f.plain, id2, &active);
-    drop(old_in_list);
-    // Flip active's readiness so the sweep invokes `Held::restate` and runs the look hook.
-    active.set_status(WorkerStatus::NotReady);
-    let saw_look = Arc::new(AtomicBool::new(false));
-    let look_ran = Arc::clone(&saw_look);
-    look::at_the_look(move || {
-        look_ran.store(true, SeqCst);
-        drop(list_to_drop.borrow_mut().take());
-    });
-    f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
-    assert!(saw_look.load(SeqCst));
-    assert!(saw_list_worker.load(SeqCst));
 }
 
 #[test]

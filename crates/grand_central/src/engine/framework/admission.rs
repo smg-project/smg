@@ -1841,43 +1841,23 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
-/// Registrations and lists a whole pass replaced, retired, or upgraded. Declare it before the
-/// `kept` guard so they drop after the pass publishes, delivers ticket wakes, and unlocks `kept`.
+/// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
+/// it after ticket wakes so destructors run unlocked and cannot skip wakes.
 #[derive(Default)]
-pub(crate) struct DeferredDrops {
-    workers: Vec<Arc<dyn Worker>>,
-    lists: Vec<Workers>,
-}
-
-fn drop_one<T>(value: T, first: &mut Option<Box<dyn std::any::Any + Send>>) {
-    if thread::panicking() || first.is_some() {
-        contained(|| drop(value));
-    } else {
-        *first = catch_unwind(AssertUnwindSafe(|| drop(value))).err();
-    }
-}
+pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>);
 
 impl Drop for DeferredDrops {
     fn drop(&mut self) {
         let mut first = None;
-        for w in self.workers.drain(..) {
-            drop_one(w, &mut first);
-        }
-        for list in self.lists.drain(..) {
-            drop_one(list, &mut first);
+        for w in self.0.drain(..) {
+            if thread::panicking() || first.is_some() {
+                contained(|| drop(w));
+            } else {
+                first = catch_unwind(AssertUnwindSafe(|| drop(w))).err();
+            }
         }
         if let Some(panic) = first {
             resume_unwind(panic);
-        }
-    }
-}
-
-struct DueOnUnwind<'a>(&'a AtomicU64, bool);
-
-impl Drop for DueOnUnwind<'_> {
-    fn drop(&mut self) {
-        if self.1 && thread::panicking() {
-            self.0.store(0, Release);
         }
     }
 }
@@ -2381,7 +2361,7 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
-                        deferred.workers.push(old);
+                        deferred.0.push(old);
                     }
                     held
                 }
@@ -2575,7 +2555,6 @@ impl Admitted {
         };
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(_) | Update::Sweep));
-        let mut due_on_unwind = DueOnUnwind(&self.valid_through, false);
         if let Some(deferred) = deferred {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
@@ -2618,7 +2597,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        deferred.workers.push(rebind_held(
+                        deferred.0.push(rebind_held(
                             held,
                             stands,
                             *key,
@@ -2637,7 +2616,7 @@ impl Admitted {
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 unindex_url(by_url, &held.filed, key);
-                deferred.workers.push(held.worker);
+                deferred.0.push(held.worker);
             }
             if is_sweep {
                 expiries
@@ -2651,8 +2630,6 @@ impl Admitted {
             // sequential consistency lets a send missed by the first restate see the joining
             // member.
             self.senders.store(Arc::new(senders));
-            due_on_unwind.1 = true;
-            deferred.lists.extend(alive.into_iter().map(|(l, _)| l));
         }
         let (given, published) = if self.hears_no_report.load(Relaxed) {
             (None, None)
@@ -2750,7 +2727,6 @@ impl Admitted {
         }
         self.latched(known);
         self.valid_through.store(through, Release);
-        due_on_unwind.1 = false;
         reopened | self.takes_owed()
     }
 
