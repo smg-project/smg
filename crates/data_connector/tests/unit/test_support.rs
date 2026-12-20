@@ -1,9 +1,6 @@
 //! Test fixtures shared across the crate's unit tests.
 
-use std::{
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    time::Duration,
-};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -120,11 +117,6 @@ impl RefusedAddress {
         let addr = listener.local_addr().expect("the bound address");
         let dialed = TcpStream::connect(addr).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
-        drop(listener);
-        // A child process forked before the drop answers until its exec.
-        while TcpStream::connect(addr).is_ok() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         Self {
             _connection: (dialed, accepted),
             addr,

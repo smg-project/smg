@@ -686,11 +686,6 @@ pub(crate) mod testing {
         let addr = listener.local_addr().expect("the bound address");
         let dialed = TcpStream::connect(addr).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
-        drop(listener);
-        // A child process forked before the drop answers until its exec.
-        while TcpStream::connect(addr).is_ok() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         RefusedEndpoint {
             _connection: (dialed, accepted),
             url: format!("grpc://{addr}"),

@@ -225,11 +225,6 @@ impl RefusedAddress {
         let addr = listener.local_addr().expect("the bound address");
         let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
-        drop(listener);
-        // A child process forked before the drop answers until its exec.
-        while std::net::TcpStream::connect(addr).is_ok() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         Self {
             _connection: (dialed, accepted),
             addr,

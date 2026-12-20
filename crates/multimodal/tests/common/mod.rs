@@ -3,9 +3,10 @@
 pub mod counting_alloc;
 
 use std::{
-    io::Read,
+    io::{ErrorKind, Read},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use rustls::crypto::ring;
@@ -59,10 +60,15 @@ impl RefusedAddress {
         let dialed = TcpStream::connect(addr).expect("the listener answers");
         let (accepted, _) = listener.accept().expect("the listener accepts");
         drop(listener);
-        // A child process forked before the drop answers until its exec.
-        while TcpStream::connect(addr).is_ok() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // A child process forked before the drop holds a copy, which answers until its exec.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let error = loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+                Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+                dial => break dial.expect_err("a copy of the listener still answers"),
+            }
+        };
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
         Self {
             _connection: (dialed, accepted),
             addr,

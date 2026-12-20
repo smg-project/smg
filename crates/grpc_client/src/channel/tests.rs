@@ -2183,6 +2183,11 @@ fn a_refused_endpoint_holds_a_port_a_listener_may_bind_beside() {
         .strip_prefix("grpc://")
         .and_then(|authority| authority.parse().ok())
         .expect("the endpoint's address");
+    let taken = tokio::net::TcpSocket::new_v4()
+        .expect("a TCP socket")
+        .bind(addr)
+        .expect_err("the port is held");
+    assert_eq!(taken.kind(), io::ErrorKind::AddrInUse, "{taken}");
     let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
     socket.set_reuseaddr(true).expect("address reuse");
     socket.bind(addr).expect(
