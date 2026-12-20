@@ -176,17 +176,46 @@ fn three_model_worker_set_overloaded_does_not_toggle_allocations_across_fleet_sw
     );
 }
 
+fn parse_positive_usize(name: &str, raw: Option<&str>, default: usize) -> Result<usize, String> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let value: usize = raw
+        .parse()
+        .map_err(|err| format!("{name}={raw:?} is not a positive integer: {err}"))?;
+    if value == 0 {
+        return Err(format!("{name} must be > 0, got 0"));
+    }
+    Ok(value)
+}
+
+fn env_positive_usize(name: &str, default: usize) -> Result<usize, String> {
+    let raw = match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => return Err(format!("{name} is not valid UTF-8: {err}")),
+    };
+    parse_positive_usize(name, raw.as_deref(), default)
+}
+
+#[test]
+fn positive_usize_env_parser_defaults_when_absent_and_rejects_malformed_or_zero() {
+    assert_eq!(parse_positive_usize("SMG_ROUNDS", None, 1_000), Ok(1_000));
+    assert_eq!(
+        parse_positive_usize("SMG_ROUNDS", Some("64"), 1_000),
+        Ok(64)
+    );
+    assert!(parse_positive_usize("SMG_ROUNDS", Some("0"), 1_000).is_err());
+    assert!(parse_positive_usize("SMG_ROUNDS", Some("50_000"), 1_000).is_err());
+    assert!(parse_positive_usize("SMG_WORKERS", Some("-1"), 512).is_err());
+    assert!(parse_positive_usize("SMG_WORKERS", Some(""), 512).is_err());
+}
+
 #[test]
 #[ignore = "valgrind instruction-count driver"]
 fn measure_from_workers_for_valgrind() {
-    let size: usize = std::env::var("SMG_WORKERS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(512);
-    let rounds: usize = std::env::var("SMG_ROUNDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1_000);
+    let size = env_positive_usize("SMG_WORKERS", 512).expect("valid SMG_WORKERS");
+    let rounds = env_positive_usize("SMG_ROUNDS", 1_000).expect("valid SMG_ROUNDS");
 
     let workers: Vec<Arc<dyn Worker>> = (0..size)
         .map(|i| {
@@ -224,10 +253,7 @@ fn measure_from_workers_for_valgrind() {
 #[test]
 #[ignore = "valgrind instruction-count driver"]
 fn measure_swap_published_state_for_valgrind() {
-    let rounds: usize = std::env::var("SMG_ROUNDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20_000);
+    let rounds = env_positive_usize("SMG_ROUNDS", 20_000).expect("valid SMG_ROUNDS");
 
     let registry = WorkerRegistry::<RoutingSnapshot>::new();
     let worker = build_worker(
@@ -267,10 +293,7 @@ fn measure_swap_published_state_for_valgrind() {
 #[test]
 #[ignore = "valgrind instruction-count driver"]
 fn measure_swap_published_state_inline_for_valgrind() {
-    let rounds: usize = std::env::var("SMG_ROUNDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20_000);
+    let rounds = env_positive_usize("SMG_ROUNDS", 20_000).expect("valid SMG_ROUNDS");
 
     let registry = WorkerRegistry::<RoutingSnapshot>::new();
     let worker = build_worker("grpc://bench-1m:8000", vec![ModelCard::new("m0")]);

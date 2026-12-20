@@ -1468,34 +1468,37 @@ fn concurrent_attach_and_publish_state_never_strands_or_loses_deltas() {
 
 #[test]
 fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
+    use std::sync::mpsc;
+
     const HOOK_BEFORE_UNLOCK: u8 = 13;
     const HOOK_BEFORE_SET_PENDING_FLAG: u8 = 14;
-    const HOOK_BEFORE_CLEAR_PENDING_FLAG: u8 = 15;
+    const HOOK_BETWEEN_CLEAR_AND_TAKE: u8 = 15;
+    const HOOK_WAIT: Duration = Duration::from_secs(5);
 
     // Window 1: producer arrives after drain_pending saw false, before drop(guard).
     let w = test_worker("http://race-w1:8000");
     w.set_status(WorkerStatus::Ready);
     let rt = w.runtime_state().expect("basic worker runtime");
-    let entered = Arc::new(Signal::default());
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
     let release = Arc::new(Signal::default());
     let summary = thread::scope(|scope| {
         let _release_drop = FireOnDrop(Arc::clone(&release));
         let w_ref = &w;
-        let entered_w = Arc::clone(&entered);
         let release_w = Arc::clone(&release);
         let mut fired = false;
         let writer = scope.spawn(move || {
-            let _entered_drop = FireOnDrop(Arc::clone(&entered_w));
             let _hook = set_hook(move |point| {
                 if point == HOOK_BEFORE_UNLOCK && !fired {
                     fired = true;
-                    entered_w.fire();
+                    let _ = entered_tx.send(());
                     release_w.wait();
                 }
             });
             assert!(w_ref.set_overloaded(true));
         });
-        entered.wait();
+        entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("window 1 hook 13 must fire");
         let summary = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
         assert!(
             summary.try_snapshot().is_none(),
@@ -1513,24 +1516,24 @@ fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
     w.set_status(WorkerStatus::Ready);
     let rt = w.runtime_state().expect("basic worker runtime");
     let guard = rt.lock_routing_summaries_for_test();
-    let entered = Arc::new(Signal::default());
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
     let release = Arc::new(Signal::default());
     let summary = thread::scope(|scope| {
         let _release_drop = FireOnDrop(Arc::clone(&release));
         let rt_p = Arc::clone(&rt);
-        let entered_p = Arc::clone(&entered);
         let release_p = Arc::clone(&release);
         let producer = scope.spawn(move || {
-            let _entered_drop = FireOnDrop(Arc::clone(&entered_p));
             let _hook = set_hook(move |point| {
                 if point == HOOK_BEFORE_SET_PENDING_FLAG {
-                    entered_p.fire();
+                    let _ = entered_tx.send(());
                     release_p.wait();
                 }
             });
             PoolRoutingSummary::from_runtimes(&[rt_p])
         });
-        entered.wait();
+        entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("window 2 hook 14 must fire");
         drop(guard);
         assert!(w.set_overloaded(true));
         release.fire();
@@ -1539,13 +1542,13 @@ fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
     let snap = summary.try_snapshot().expect("window 2 must settle");
     assert_eq!(snap.count(PublishedRouting::Overloaded), 1);
 
-    // Window 3: second producer arrives while drain_pending_slow pauses before clearing flag.
+    // Window 3: second producer arrives between clearing flag and taking pending_summaries.
     let w = test_worker("http://race-w3:8000");
     w.set_status(WorkerStatus::Ready);
     let rt = w.runtime_state().expect("basic worker runtime");
     let locked = Arc::new(Signal::default());
     let s0_queued = Arc::new(Signal::default());
-    let entered = Arc::new(Signal::default());
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
     let release = Arc::new(Signal::default());
     let (s0, s1) = thread::scope(|scope| {
         let _s0_drop = FireOnDrop(Arc::clone(&s0_queued));
@@ -1553,19 +1556,17 @@ fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
         let rt_c = Arc::clone(&rt);
         let locked_c = Arc::clone(&locked);
         let s0_queued_c = Arc::clone(&s0_queued);
-        let entered_c = Arc::clone(&entered);
         let release_c = Arc::clone(&release);
         let mut fired = false;
         let drainer = scope.spawn(move || {
             let _locked_drop = FireOnDrop(Arc::clone(&locked_c));
-            let _entered_drop = FireOnDrop(Arc::clone(&entered_c));
             let guard = rt_c.lock_routing_summaries_for_test();
             locked_c.fire();
             s0_queued_c.wait();
             let _hook = set_hook(move |point| {
-                if point == HOOK_BEFORE_CLEAR_PENDING_FLAG && !fired {
+                if point == HOOK_BETWEEN_CLEAR_AND_TAKE && !fired {
                     fired = true;
-                    entered_c.fire();
+                    let _ = entered_tx.send(());
                     release_c.wait();
                 }
             });
@@ -1574,7 +1575,9 @@ fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
         locked.wait();
         let s0 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
         s0_queued.fire();
-        entered.wait();
+        entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("window 3 hook 15 must fire");
         let s1 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
         release.fire();
         drainer.join().expect("drainer finished");

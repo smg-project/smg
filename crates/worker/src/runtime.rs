@@ -1125,9 +1125,10 @@ impl WorkerRuntime {
     #[cold]
     #[inline(never)]
     fn drain_pending_slow(&self, summaries: &mut RoutingSummaries) {
-        summary_hook(15);
+        // Cleared before the take, so a push after the take raises the flag again.
         // Acquire pairs with every producer's Release RMW sequence on `has_pending_summaries`.
         self.has_pending_summaries.swap(false, Ordering::Acquire);
+        summary_hook(15);
         let Some(mut node) = self.pending_summaries.swap(None) else {
             return;
         };
