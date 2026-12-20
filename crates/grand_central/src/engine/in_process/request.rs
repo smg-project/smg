@@ -50,7 +50,9 @@ impl HeaderRead for () {
 /// Use lowercase names. The first duplicate wins.
 impl<const N: usize> HeaderRead for [(&str, &str); N] {
     fn header(&self, name: &str) -> Option<&[u8]> {
-        let (_, value) = self.iter().find(|(k, _)| short_eq::outlined(k, name))?;
+        let (_, value) = self
+            .iter()
+            .find(|(held, _)| short_eq::outlined(held, name))?;
         Some(value.as_bytes())
     }
 }
@@ -573,3 +575,7 @@ impl fmt::Debug for RuleCell {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/request/tests.rs"]
+mod tests;
