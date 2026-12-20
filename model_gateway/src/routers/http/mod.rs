@@ -26,13 +26,10 @@ use crate::routers::error;
 /// `xhigh` and `ultra` efforts) goes out as the level it reads, because an
 /// upstream that renders with the model's own encoder knows only the levels;
 /// a chat-template kwarg goes out as sent. This is applied once, where the
-/// request is committed to an HTTP upstream. `profile` is the one of the
-/// model the request resolved to (`common::resolved_model_profile`).
-pub(crate) fn chat_for_upstream(
-    mut body: ChatCompletionRequest,
-    profile: ProviderProfile,
-) -> ChatCompletionRequest {
-    profile.normalize_chat_for_upstream(&mut body);
+/// request is committed to an HTTP upstream. The profile is the one request
+/// validation selected, from the model the client asked for.
+pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
+    ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
     body
 }
 

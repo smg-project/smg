@@ -58,7 +58,7 @@ pub(super) struct ToolLoopState {
 pub(super) struct ResponsesCallContext {
     pub headers: Option<http::HeaderMap>,
     pub model_id: String,
-    /// The provider profile of the model the route resolved the request to.
+    /// The provider profile the route selected when it resolved `model_id`.
     pub provider: ProviderProfile,
     pub response_id: Option<String>,
     pub tenant_request_meta: TenantRequestMeta,

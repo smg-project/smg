@@ -1,4 +1,4 @@
-//! Re-slice single-choice chat deltas when the resolved model's `Wire::rechunk_policy`
+//! Re-slice single-choice chat deltas when the requested model's `Wire::rechunk_policy`
 //! sets size limits, as MiniMax does. Engines may send one token per event or all tool
 //! arguments at once. HTTP drives [`SseRechunker`] inline and gRPC uses `rechunk_stream`.
 //!

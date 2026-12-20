@@ -32,6 +32,11 @@ impl Wire {
         }
     }
 
+    /// Pass the model name as requested, including any alias, to match request validation.
+    pub(crate) fn for_model(model: &str) -> Self {
+        Self::of(ProviderProfile::for_model(model))
+    }
+
     pub(crate) fn stream(self, options: Option<&StreamOptions>) -> StreamShape {
         match self {
             Self::OpenAi | Self::Minimax => StreamShape::openai(options),

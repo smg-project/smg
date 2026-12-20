@@ -224,12 +224,6 @@ impl ProviderProfile {
         contract.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
-    /// Select the profile the model id's own name selects, by the name rule
-    /// of [`Self::for_model`], whatever the configured aliases record for it.
-    pub fn for_model_name(model: &str) -> Self {
-        Self::from_model_segments(model)
-    }
-
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
     /// tool-reference syntax. Opaque model names can inherit the Flash contract
     /// through the registered aliases.
@@ -379,15 +373,13 @@ impl ProviderProfile {
                 }
             }
         }
-        // ... then every alias resolves to its served model's profile.
+        // ... then every alias resolves to its served model's profile, as
+        // `for_served_model` reads it: an alias of that name is not followed.
         for (alias, canonical) in &aliases {
-            let profile = match map.get(*canonical) {
-                Some(Registered::Alias {
-                    profile, contract, ..
-                }) => contract.unwrap_or(*profile),
-                Some(Registered::Contract { profile, .. }) => *profile,
-                None => Self::from_model_segments(canonical),
-            };
+            let profile = map
+                .get(*canonical)
+                .and_then(Registered::served_contract)
+                .unwrap_or_else(|| Self::from_model_segments(canonical));
             let contract = map.get(*alias).and_then(Registered::served_contract);
             // The alias's own name carries the contract only when it names
             // the vendor the alias resolves to.
@@ -1029,9 +1021,86 @@ mod tests {
         );
     }
 
+    /// The configuration's map hands a set of aliases over in an order that changes from start
+    /// to start: each name reads the same in every order.
+    #[test]
+    fn a_set_of_aliases_reads_the_same_in_every_order_it_is_recorded_in() {
+        use ProviderProfile::{DeepSeek, Generic, Minimax};
+        fn orders(of: usize) -> Vec<Vec<usize>> {
+            if of == 0 {
+                return vec![Vec::new()];
+            }
+            let shorter = orders(of - 1).into_iter();
+            shorter
+                .flat_map(|order| {
+                    (0..of).map(move |at| {
+                        let mut longer = order.clone();
+                        longer.insert(at, of - 1);
+                        longer
+                    })
+                })
+                .collect()
+        }
+        struct AliasSet<'a> {
+            aliases: &'a [(&'a str, &'a str)],
+            readings: &'a [(&'a str, ProviderProfile)],
+        }
+        let sets = [
+            AliasSet {
+                aliases: &[("fast", "prod"), ("prod", "MiniMax-M3")],
+                readings: &[("fast", Generic), ("prod", Minimax)],
+            },
+            AliasSet {
+                aliases: &[
+                    ("fast", "deepseek-v4-pro"),
+                    ("deepseek-v4-pro", "MiniMax-M3"),
+                ],
+                readings: &[("fast", DeepSeek), ("deepseek-v4-pro", Minimax)],
+            },
+            AliasSet {
+                aliases: &[
+                    ("vendor/MiniMax-M3", "prod"),
+                    ("prod", "backup"),
+                    ("fast", "prod"),
+                    ("faster", "fast"),
+                ],
+                readings: &[
+                    ("vendor/MiniMax-M3", Minimax),
+                    ("prod", Generic),
+                    ("fast", Minimax),
+                    ("faster", Generic),
+                ],
+            },
+        ];
+        let mut differ = Vec::new();
+        for (set, case) in sets.into_iter().enumerate() {
+            for (nth, order) in orders(case.aliases.len()).into_iter().enumerate() {
+                // A prefix unique to this order: the alias table is process-wide.
+                let name = |name: &str| format!("every-order-{set}-{nth}/{name}");
+                let recorded: Vec<(String, String)> = order
+                    .iter()
+                    .map(|&at| (name(case.aliases[at].0), name(case.aliases[at].1)))
+                    .collect();
+                ProviderProfile::register_model_aliases(
+                    recorded
+                        .iter()
+                        .map(|(alias, served)| (alias.as_str(), served.as_str())),
+                );
+                let read: Vec<_> = case
+                    .readings
+                    .iter()
+                    .map(|(alias, _)| (*alias, ProviderProfile::for_model(&name(alias))))
+                    .collect();
+                if read != *case.readings {
+                    differ.push(format!("set {set} in the order {order:?}: {read:?}"));
+                }
+            }
+        }
+        assert!(differ.is_empty(), "{differ:#?}");
+    }
+
     #[test]
     fn a_served_model_keeps_its_own_profile_beside_a_configured_alias_of_its_name() {
-        // Names unique to this test: the alias table is process-wide.
         const SERVED: &str = "gpt-5.4-served-beside-an-alias-of-its-name";
         const OPAQUE: &str = "/models/opaque-under-a-deepseek-name";
         const VENDOR_NAME: &str = "served-rule/deepseek-v4-pro";
@@ -1039,8 +1108,6 @@ mod tests {
             (SERVED, "deepseek-v4-pro"),
             (VENDOR_NAME, OPAQUE),
         ]);
-        // The alias is followed for a name a request carries, and not for
-        // the model a worker serves under that name.
         assert_eq!(
             ProviderProfile::for_model(SERVED),
             ProviderProfile::DeepSeek
@@ -1049,18 +1116,8 @@ mod tests {
             ProviderProfile::for_served_model(SERVED),
             ProviderProfile::OpenAi
         );
-        // A served model keeps the contract its vendor-named alias gives it,
-        // which its name alone does not select.
         assert_eq!(
             ProviderProfile::for_served_model(OPAQUE),
-            ProviderProfile::DeepSeek
-        );
-        assert_eq!(
-            ProviderProfile::for_model_name(OPAQUE),
-            ProviderProfile::Generic
-        );
-        assert_eq!(
-            ProviderProfile::for_model_name(VENDOR_NAME),
             ProviderProfile::DeepSeek
         );
         assert_eq!(

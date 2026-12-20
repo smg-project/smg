@@ -42,8 +42,7 @@ fn a_v41_medium_effort_reaches_the_upstream_as_the_vendors_high() {
         }))
         .unwrap()
     };
-    let upstream = |model| chat_for_upstream(request(model), model);
-    let body = upstream("deepseek-v4.1-flash");
+    let body = chat_for_upstream(request("deepseek-v4.1-flash"));
     assert_eq!(body.reasoning_effort.as_deref(), Some("high"));
     assert_eq!(
         body.thinking
@@ -57,7 +56,7 @@ fn a_v41_medium_effort_reaches_the_upstream_as_the_vendors_high() {
             .and_then(|kwargs| kwargs.get("reasoning_effort")),
         Some(&serde_json::json!("medium"))
     );
-    let body = upstream("gpt-4o");
+    let body = chat_for_upstream(request("gpt-4o"));
     assert_eq!(body.reasoning_effort.as_deref(), Some("medium"));
 }
 
@@ -366,83 +365,4 @@ async fn a_flash_budget_past_the_hosted_maximum_is_refused_by_the_hosted_api() {
     let refused = route_chat(&deps, None, &tenant, flash(262_144), "glm-5.3-flash").await;
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     assert_eq!(text_of(refused).await, HOSTED_BUDGET_REFUSAL);
-}
-
-/// A provider stub that answers a chat request with the body it was sent.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test stub server lives for the duration of the test process"
-)]
-async fn echoing_provider() -> String {
-    let app = axum::Router::new().fallback(axum::routing::post(
-        |axum::Json(body): axum::Json<serde_json::Value>| async move { axum::Json(body) },
-    ));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
-/// The route sends the provider the model name it was given, so the request
-/// is shaped for that name as a served model: its own reading beside a local
-/// alias of the same name for a DeepSeek model, and the vendor's levels under
-/// a contract a vendor-named alias gives it or under a DeepSeek name.
-#[tokio::test]
-async fn the_upstream_request_is_shaped_for_the_model_name_it_carries() {
-    // Names unique to this test: the alias table is process-wide.
-    const SERVED_UPSTREAM: &str = "gpt-5.4-served-upstream-beside-a-local-alias";
-    const OPAQUE_UPSTREAM: &str = "opaque-upstream-under-a-deepseek-name";
-    ProviderProfile::register_model_aliases([
-        (SERVED_UPSTREAM, "deepseek-v4-pro"),
-        ("upstream-rule/deepseek-v4-pro", OPAQUE_UPSTREAM),
-    ]);
-    let url = echoing_provider().await;
-    let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(StubWorker::at(&url)));
-    let provider_registry = ProviderRegistry::new();
-    let retry_config = RetryConfig {
-        max_retries: 0,
-        initial_backoff_ms: 0,
-        max_backoff_ms: 0,
-        backoff_multiplier: 1.0,
-        jitter_factor: 0.0,
-    };
-    let deps = ChatRouterContext {
-        workers: &workers,
-        provider_registry: &provider_registry,
-        retry_config: &retry_config,
-    };
-    let tenant = TenantRequestMeta::new(TenantKey::new("t"));
-
-    let mut sent = Vec::new();
-    for model in [SERVED_UPSTREAM, OPAQUE_UPSTREAM, "deepseek-v4-pro"] {
-        let request = serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
-            "model": model,
-            "messages": [{"role": "user", "content": "Hello"}],
-            "reasoning_effort": "medium",
-        }))
-        .unwrap();
-        let response = route_chat(&deps, None, &tenant, request, model).await;
-        assert_eq!(response.status(), StatusCode::OK, "{model}");
-        let body: serde_json::Value = serde_json::from_slice(&bytes_of(response).await).unwrap();
-        sent.push((body["model"].clone(), body["reasoning_effort"].clone()));
-    }
-    assert_eq!(
-        sent,
-        [
-            (
-                serde_json::json!(SERVED_UPSTREAM),
-                serde_json::json!("medium")
-            ),
-            (
-                serde_json::json!(OPAQUE_UPSTREAM),
-                serde_json::json!("high")
-            ),
-            (
-                serde_json::json!("deepseek-v4-pro"),
-                serde_json::json!("high")
-            ),
-        ]
-    );
 }

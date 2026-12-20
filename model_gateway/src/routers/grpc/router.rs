@@ -299,7 +299,7 @@ impl GrpcRouter {
 
     /// The chat request as the pipeline takes it: validated, its `model`
     /// field canonical, in the `Arc` the request context holds, with the
-    /// provider profile of the model it resolved to. Done before
+    /// provider profile of that resolution. Done before
     /// the async hops of [`Self::route_chat_impl`], so that only the handle
     /// travels through their state machines, not a copy of the 1 KiB request
     /// per hop.

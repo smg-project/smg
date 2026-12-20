@@ -115,11 +115,11 @@ async fn buffered_body(resp: reqwest::Response, status: StatusCode) -> Response 
     }
 }
 
-/// Normalize once before forwarding, under the profile of `model` as a served model: no local alias
-/// of the name sent is followed. Upstreams that render prompts with the model's encoder need the
+/// Normalize once before forwarding, using the requested model's validation profile as in
+/// the HTTP routers. Upstreams that render prompts with the model's encoder need the
 /// levels behind DeepSeek's effort aliases. Leave chat-template kwargs as sent.
-fn chat_for_upstream(mut body: ChatCompletionRequest, model: &str) -> ChatCompletionRequest {
-    ProviderProfile::for_served_model(model).normalize_chat_for_upstream(&mut body);
+fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
+    ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
     body
 }
 
@@ -133,7 +133,7 @@ pub(super) async fn route_chat(
     let start = Instant::now();
     let model = model_id;
     let streaming = body.stream;
-    let body = chat_for_upstream(body, model);
+    let body = chat_for_upstream(body);
 
     Metrics::record_router_request(
         metrics_labels::ROUTER_OPENAI,

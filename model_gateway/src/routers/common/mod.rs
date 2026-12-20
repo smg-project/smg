@@ -78,23 +78,26 @@ pub mod worker_selection;
 
 use openai_protocol::profile::ProviderProfile;
 
-/// The provider profile of a request that names `requested`, from its route's one resolution of
-/// that name: `canonical` is the served model it is an alias of, `None` where it is no alias.
-/// An alias reads as a configured one of the same names does, whether or not the configuration
-/// knows it: `ProviderProfile::register_model_aliases` states the rule.
+/// The provider profile a route applies to a request that names `requested`, from its one
+/// resolution of that name: `canonical` is the served model it is an alias of, `None` where it
+/// is no alias. Request validation's profile (`ProviderProfile::for_model`) stands wherever it
+/// reads the served name alike, as a request names it or as a worker serves it, which holds
+/// for every served name and configured alias of it; and where it is a vendor contract the
+/// served name does not select. Any other alias, which only a worker's card declares, takes
+/// the served name's profile.
 pub(crate) fn resolved_model_profile(requested: &str, canonical: Option<&str>) -> ProviderProfile {
+    let validated = ProviderProfile::for_model(requested);
     let Some(served) = canonical else {
-        return ProviderProfile::for_served_model(requested);
+        return validated;
     };
-    let profile = ProviderProfile::for_served_model(served);
-    if profile.is_vendor_contract() {
-        return profile;
-    }
-    let named = ProviderProfile::for_model_name(requested);
-    if named.is_vendor_contract() {
-        named
+    let named = ProviderProfile::for_model(served);
+    if named == validated
+        || ProviderProfile::for_served_model(served) == validated
+        || (validated.is_vendor_contract() && !named.is_vendor_contract())
+    {
+        validated
     } else {
-        profile
+        named
     }
 }
 

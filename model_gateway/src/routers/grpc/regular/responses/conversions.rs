@@ -108,7 +108,6 @@ impl ConversionError {
 ///   `top_k`, `min_p`, `repetition_penalty`) → their chat twins; the three the Responses
 ///   request keeps as plain values cross only when set
 /// - Response-specific fields (previous_response_id, conversation) are handled by router
-/// - `provider`, the resolved model's profile, judges the history (`unanswerable_tool_result`)
 pub(crate) fn responses_to_chat(
     req: &ResponsesRequest,
     provider: ProviderProfile,
