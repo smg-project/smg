@@ -17,8 +17,8 @@ use tracing::debug;
 
 use super::{
     common::{
-        credit_size_row, ensure_tenant_row, intern_tenant, MatchResult, SizeMap, TenantHashBuilder,
-        TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        credit_size_row, ensure_root_rows, intern_tenant, MatchResult, SizeMap, TenantBitset,
+        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -162,6 +162,8 @@ struct Node {
     tenant_last_access_time: TenantMap<u64>,
     last_tenant: ParkingLotRwLock<Option<TenantKey>>,
     parent: ParkingLotRwLock<Weak<Node>>,
+    /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
+    parent_ptr: AtomicUsize,
     page_key: ParkingLotRwLock<Option<TokenPageKey>>,
     hit_count: AtomicU64,
     creation_time: u64,
@@ -205,6 +207,7 @@ impl Node {
             tenant_last_access_time: new_tenant_map(),
             last_tenant: ParkingLotRwLock::new(None),
             parent: ParkingLotRwLock::new(Weak::new()),
+            parent_ptr: AtomicUsize::new(0),
             page_key: ParkingLotRwLock::new(None),
             hit_count: AtomicU64::new(0),
             creation_time: next_timestamp(),
@@ -226,6 +229,7 @@ impl Node {
             ),
             last_tenant: ParkingLotRwLock::new(None),
             parent: ParkingLotRwLock::new(Weak::new()),
+            parent_ptr: AtomicUsize::new(0),
             page_key: ParkingLotRwLock::new(None),
             hit_count: AtomicU64::new(0),
             creation_time: 0,                   // Root is always oldest
@@ -236,6 +240,8 @@ impl Node {
 
     fn set_parent(&self, parent: &NodeRef, key: TokenPageKey) {
         *self.parent.write() = Arc::downgrade(parent);
+        self.parent_ptr
+            .store(Arc::as_ptr(parent) as usize, Ordering::Release);
         *self.page_key.write() = Some(key);
     }
 
@@ -341,6 +347,15 @@ pub struct TokenTree {
     /// Bumped after [`TokenTree::clear`] empties the root so parked iterators
     /// stop instead of walking subtrees unlinked by clearing the root.
     clear_epoch: Arc<AtomicU64>,
+    /// Slots whose root tenant and size rows are present.
+    root_tenants: TenantBitset,
+}
+
+/// A split re-parents a node in the same `tokens` write section that truncates it, so walkers check
+/// this under their `tokens` read guard to reject a child seen through a stale edge.
+#[inline]
+fn node_parent_is(node: &NodeRef, parent: &NodeRef) -> bool {
+    node.parent_ptr.load(Ordering::Acquire) == Arc::as_ptr(parent) as usize
 }
 
 impl std::fmt::Debug for TokenTree {
@@ -389,6 +404,7 @@ impl TokenTree {
             page_size,
             hashed: DashMap::with_hasher(FxBuildHasher),
             clear_epoch: Arc::new(AtomicU64::new(0)),
+            root_tenants: TenantBitset::new(),
         }
     }
 
@@ -552,8 +568,12 @@ impl TokenTree {
 
         let tenant_id = intern_tenant(tenant);
 
-        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
-        ensure_tenant_row(&self.tenant_token_count, &tenant_id);
+        ensure_root_rows(
+            &self.root_tenants,
+            &self.root.tenant_last_access_time,
+            &self.tenant_token_count,
+            &tenant_id,
+        );
 
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
 
@@ -739,6 +759,7 @@ impl TokenTree {
             tenant_last_access_time: tenant_map,
             last_tenant: ParkingLotRwLock::new(last_tenant),
             parent: ParkingLotRwLock::new(Arc::downgrade(current)),
+            parent_ptr: AtomicUsize::new(Arc::as_ptr(current) as usize),
             page_key: ParkingLotRwLock::new(Some(page_key)),
             hit_count: AtomicU64::new(child.hit_count.load(Ordering::Relaxed)),
             creation_time: child.creation_time,
@@ -814,7 +835,7 @@ impl TokenTree {
                     // Stale-edge check: a split re-parents the child in the same `tokens` write
                     // section that truncates it, so a parent other than `current` means this text
                     // may start deeper; re-probe.
-                    if !std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&current)) {
+                    if !node_parent_is(&child, &current) {
                         drop(child_tokens);
                         std::hint::spin_loop();
                         break 'probe MatchStep::Retry;
@@ -1021,7 +1042,7 @@ impl TokenTree {
                     drop(child_ref);
 
                     let child_tokens = child.tokens.read();
-                    if !std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(current_node)) {
+                    if !node_parent_is(&child, current_node) {
                         drop(child_tokens);
                         std::hint::spin_loop();
                         break 'probe MatchStep::Retry;
@@ -1086,16 +1107,14 @@ impl TokenTree {
             }
         }
 
-        let (tenant, matched_tenants) = match (&partial, last_full) {
-            (Some((node, t)), _) => (Arc::clone(t), node.matched_tenants()),
-            (None, Some(i)) => (
-                path[i]
-                    .stamped
-                    .as_ref()
-                    .map_or_else(|| intern_tenant("empty").into(), |t| Arc::clone(t)),
-                path[i].node.matched_tenants(),
-            ),
-            (None, None) => (intern_tenant("empty").into(), Vec::new()),
+        let (matched_key, matched_tenants) = match (&partial, last_full) {
+            (Some((node, t)), _) => (Some(TenantKey::clone(t)), node.matched_tenants()),
+            (None, Some(i)) => (path[i].stamped.clone(), path[i].node.matched_tenants()),
+            (None, None) => (None, Vec::new()),
+        };
+        let tenant = match &matched_key {
+            Some(k) => Arc::clone(k),
+            None => intern_tenant("empty").into(),
         };
         let result = PrefixMatchResult {
             tenant,
@@ -1106,10 +1125,16 @@ impl TokenTree {
         let Some(tenant) = select(&result) else {
             return result;
         };
-        let tenant_id = intern_tenant(tenant);
+        let tenant_id = matched_key
+            .filter(|k| k.as_ref() == tenant)
+            .unwrap_or_else(|| intern_tenant(tenant));
 
-        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
-        ensure_tenant_row(&self.tenant_token_count, &tenant_id);
+        ensure_root_rows(
+            &self.root_tenants,
+            &self.root.tenant_last_access_time,
+            &self.tenant_token_count,
+            &tenant_id,
+        );
 
         let mut tokens_added = 0usize;
 
@@ -1368,11 +1393,20 @@ impl TokenTree {
         // Ownership removal and length read share one `tokens` read guard, so a concurrent split
         // cannot leave the tenant's prefix counted with no node behind it.
         let tokens = node.tokens.read();
-        if node
-            .tenant_last_access_time
-            .remove(tenant_id.as_ref())
-            .is_none()
-        {
+        // Eviction can promote `self.root` as a tenant-leaf; clear the bit under its shard lock.
+        let removed = if Arc::ptr_eq(node, &self.root) {
+            node.tenant_last_access_time
+                .remove_if(tenant_id.as_ref(), |key, _| {
+                    self.root_tenants.remove(key.slot());
+                    true
+                })
+                .is_some()
+        } else {
+            node.tenant_last_access_time
+                .remove(tenant_id.as_ref())
+                .is_some()
+        };
+        if !removed {
             return (0, None);
         }
 
@@ -1481,8 +1515,10 @@ impl TokenTree {
     fn clear_inner(&self, between_children_and_tenants: impl FnOnce()) {
         self.root.children.clear();
         between_children_and_tenants();
+        self.root_tenants.clear();
         self.root.tenant_last_access_time.clear();
         self.tenant_token_count.clear();
+        self.root_tenants.clear();
         self.total_token_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
         // Advance after clearing root so iterators created concurrently never
@@ -1494,7 +1530,12 @@ impl TokenTree {
     /// never dropped whole; removed workers must be purged eagerly.
     pub fn remove_tenant_all(&self, tenant_id: &TenantId) {
         let expected_tokens = self.tenant_token_size(tenant_id);
-        self.root.tenant_last_access_time.remove(tenant_id.as_ref());
+        self.root
+            .tenant_last_access_time
+            .remove_if(tenant_id.as_ref(), |key, _| {
+                self.root_tenants.remove(key.slot());
+                true
+            });
         if expected_tokens == 0 {
             self.drop_count_at_zero(tenant_id);
             return;
@@ -1534,7 +1575,14 @@ impl TokenTree {
     /// insert may have counted since the entry was last read.
     fn drop_count_at_zero(&self, tenant_id: &TenantId) {
         self.tenant_token_count
-            .remove_if(tenant_id.as_ref(), |_, count| *count == 0);
+            .remove_if(tenant_id.as_ref(), |key, count| {
+                if *count == 0 {
+                    self.root_tenants.remove(key.slot());
+                    true
+                } else {
+                    false
+                }
+            });
     }
 
     fn collect_tenant_nodes_pruned(
@@ -1842,8 +1890,7 @@ impl Iterator for EntriesIter {
 
             let (parent_matches, page_key) = {
                 let guard = child.tokens.read();
-                let parent_matches =
-                    std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&frame_node));
+                let parent_matches = node_parent_is(&child, &frame_node);
                 let page_key = *child.page_key.read();
                 if parent_matches {
                     self.path.extend_from_slice(&guard);

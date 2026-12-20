@@ -486,7 +486,6 @@ fn decided_behind_a_pick(passed: bool) -> Decision {
     let written = json!({ "load_limits": { "prefill": queued, "decode": queued } });
     let admission = serde_json::from_value(written).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);
-    document.view.max_report_age_ms = Some(15_000);
     let binding = &mut document.bindings[0];
     binding.admission = Some("batch".to_owned());
     let mut overload = binding.overload.take().unwrap_or_default();
