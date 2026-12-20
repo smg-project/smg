@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     hash::BuildHasher,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -10,8 +11,9 @@ use std::{
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    credit_size_row, intern_tenant, InternedTenant, SizeKey, SizeMap, TenantHashBuilder, TenantId,
-    TenantMap,
+    credit_size_row, ensure_root_rows, intern_tenant, InternedTenant, SizeKey, SizeMap,
+    TenantBitset, TenantHashBuilder, TenantId, TenantMap, BITSET_INLINE_SLOTS,
+    BITSET_OVERFLOW_CHUNK_WORDS, BITSET_OVERFLOW_DIR, TENANT_ROW_WRITES,
 };
 use crate::{token_tree::PAGE_SIZE, TokenTree, Tree};
 
@@ -118,9 +120,11 @@ fn concurrent_first_sight_intern_returns_one_key() {
             let key = &thread_keys[round];
             assert!(key == first, "{name}: one key per name");
             assert!(Arc::ptr_eq(key, first), "{name}: one handle per name");
+            assert_eq!(key.slot(), first.slot(), "{name}: one slot per name");
         }
     }
     assert!(per_thread[0][0] != per_thread[0][1]);
+    assert_ne!(per_thread[0][0].slot(), per_thread[0][1].slot());
 }
 
 #[test]
@@ -327,4 +331,167 @@ fn credit_size_row_accumulates_under_concurrent_first_insert() {
     for map in &maps {
         assert_eq!(map.get(&key).map(|v| *v), Some(THREADS * DELTA));
     }
+}
+
+#[test]
+fn intern_tenant_assigns_unique_dense_slots_and_size_key_matches() {
+    let mut seen = HashSet::new();
+    let mut saw_overflow = false;
+    for i in 0..80_usize {
+        let name = format!("http://dense-slot-{i}:8000");
+        let first = intern_tenant(&name);
+        let again = intern_tenant(&name);
+        assert_eq!(first.slot(), again.slot());
+        assert!(seen.insert(first.slot()));
+        assert_eq!(SizeKey::from(first.clone()).slot(), first.slot());
+        if first.slot() >= BITSET_INLINE_SLOTS {
+            saw_overflow = true;
+        }
+    }
+    assert_eq!(seen.len(), 80);
+    assert!(saw_overflow);
+}
+
+#[test]
+fn tenant_bitset_inline_overflow_bounds_clear_and_debug() {
+    let max_valid: u32 =
+        BITSET_INLINE_SLOTS + (BITSET_OVERFLOW_DIR * BITSET_OVERFLOW_CHUNK_WORDS * 64) as u32 - 1;
+    let first_oob = max_valid + 1;
+    let bitset = TenantBitset::new();
+
+    assert!(format!("{bitset:?}").contains("TenantBitset"));
+    for slot in [
+        0,
+        1,
+        63,
+        64,
+        65,
+        128,
+        1088,
+        1285,
+        max_valid,
+        first_oob,
+        u32::MAX,
+    ] {
+        assert!(!bitset.contains(slot));
+    }
+
+    bitset.insert(0);
+    bitset.insert(1);
+    bitset.insert(63);
+    assert!(bitset.contains(0));
+    assert!(bitset.contains(1));
+    assert!(!bitset.contains(2));
+    assert!(bitset.contains(63));
+    assert!(!bitset.contains(64));
+
+    bitset.remove(0);
+    assert!(!bitset.contains(0));
+    assert!(bitset.contains(1));
+    assert!(bitset.contains(63));
+    bitset.remove(1);
+    assert!(!bitset.contains(1));
+    assert!(bitset.contains(63));
+
+    bitset.insert(64);
+    assert!(bitset.contains(64));
+    assert!(!bitset.contains(0));
+    assert!(!bitset.contains(65));
+
+    bitset.insert(0);
+    bitset.remove(64);
+    assert!(!bitset.contains(64));
+    assert!(bitset.contains(0));
+
+    let overflow_slots = [64, 65, 127, 128, 1088, 1285, max_valid];
+    for &slot in &overflow_slots {
+        bitset.insert(slot);
+        assert!(bitset.contains(slot));
+        assert!(!bitset.contains(slot + 1));
+    }
+    bitset.remove(64);
+    assert!(!bitset.contains(64));
+    assert!(bitset.contains(65));
+
+    bitset.insert(1286);
+    bitset.remove(1285);
+    assert!(!bitset.contains(1285));
+    assert!(bitset.contains(1286));
+    assert!(bitset.contains(1088));
+
+    bitset.remove(max_valid);
+    assert!(!bitset.contains(max_valid));
+    bitset.insert(max_valid);
+    assert!(bitset.contains(max_valid));
+
+    for oob in [first_oob, u32::MAX] {
+        bitset.insert(oob);
+        assert!(!bitset.contains(oob));
+        bitset.remove(oob);
+        assert!(!bitset.contains(oob));
+    }
+
+    bitset.clear();
+    for slot in [0, 1, 63, 64, 65, 127, 128, 1088, 1285, 1286, max_valid] {
+        assert!(!bitset.contains(slot));
+    }
+    bitset.insert(0);
+    bitset.insert(1285);
+    assert!(bitset.contains(0));
+    assert!(bitset.contains(1285));
+
+    let single_chunk = TenantBitset::new();
+    single_chunk.insert(1285);
+    assert!(single_chunk.contains(1285));
+    single_chunk.clear();
+    assert!(!single_chunk.contains(1285));
+}
+
+#[test]
+fn ensure_root_rows_populates_once_and_respects_bitset() {
+    let written = || TENANT_ROW_WRITES.with(|writes| writes.get());
+    let bitset = TenantBitset::new();
+    let root_map: TenantMap<u64> = TenantMap::with_hasher(TenantHashBuilder::default());
+    let counts: SizeMap = SizeMap::with_hasher(TenantHashBuilder::default());
+
+    let key = (0..80_usize)
+        .map(|i| intern_tenant(&format!("http://ensure-root-{i}:8000")))
+        .find(|k| k.slot() >= BITSET_INLINE_SLOTS)
+        .expect("overflow slot");
+
+    let before = written();
+    ensure_root_rows(&bitset, &root_map, &counts, &key);
+    assert_eq!(written() - before, 2);
+    assert!(bitset.contains(key.slot()));
+    assert_eq!(root_map.get(&key).map(|v| *v), Some(0));
+    assert_eq!(counts.get(&key).map(|v| *v), Some(0));
+
+    ensure_root_rows(&bitset, &root_map, &counts, &key);
+    assert_eq!(written() - before, 2);
+
+    let preset_counts = intern_tenant("http://ensure-root-preset-counts:8000");
+    counts.insert(SizeKey::from(preset_counts.clone()), 42);
+    let before_preset = written();
+    ensure_root_rows(&bitset, &root_map, &counts, &preset_counts);
+    assert_eq!(written() - before_preset, 1);
+    assert_eq!(counts.get(&preset_counts).map(|v| *v), Some(42));
+    assert_eq!(root_map.get(&preset_counts).map(|v| *v), Some(0));
+    assert!(bitset.contains(preset_counts.slot()));
+
+    let preset_root = intern_tenant("http://ensure-root-preset-root:8000");
+    root_map.insert(preset_root.clone(), 99);
+    let before_root = written();
+    ensure_root_rows(&bitset, &root_map, &counts, &preset_root);
+    assert_eq!(written() - before_root, 1);
+    assert_eq!(root_map.get(&preset_root).map(|v| *v), Some(99));
+    assert_eq!(counts.get(&preset_root).map(|v| *v), Some(0));
+    assert!(bitset.contains(preset_root.slot()));
+
+    let gated = intern_tenant("http://ensure-root-gated:8000");
+    bitset.insert(gated.slot());
+    let before_gated = written();
+    ensure_root_rows(&bitset, &root_map, &counts, &gated);
+    assert_eq!(written() - before_gated, 0);
+    assert!(!root_map.contains_key(&gated));
+    assert!(!counts.contains_key(&gated));
 }
