@@ -13,12 +13,11 @@
 )]
 
 use std::{
+    any::Any,
     hint::black_box,
     num::NonZero,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Barrier,
-    },
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -195,19 +194,28 @@ fn bench_read(c: &mut Criterion) {
 }
 
 const DEFAULT_SCALING_THREADS: usize = 64;
+// Must match validated::PARSE_OFFLOAD_MIN_BYTES (checked by tests/entry_check_bench_bodies.rs).
 const OFFLOAD_BODY_BYTES: usize = 8 * 1024 * 1024;
 
+#[expect(
+    clippy::panic,
+    reason = "invalid SMG_SCALING_THREADS override must fail loudly instead of silently using the default"
+)]
 fn scaling_threads() -> usize {
-    if let Ok(value) = std::env::var("SMG_SCALING_THREADS") {
-        if let Ok(parsed) = value.parse::<usize>() {
-            if parsed >= 1 {
-                return parsed;
-            }
+    match std::env::var("SMG_SCALING_THREADS") {
+        Err(std::env::VarError::NotPresent) => std::thread::available_parallelism()
+            .map_or(DEFAULT_SCALING_THREADS, NonZero::get)
+            .min(DEFAULT_SCALING_THREADS),
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            panic!("invalid SMG_SCALING_THREADS={raw:?}: expected a positive integer (>= 1)")
         }
+        Ok(value) => match value.parse::<NonZero<usize>>() {
+            Ok(parsed) => parsed.get(),
+            Err(_) => {
+                panic!("invalid SMG_SCALING_THREADS={value:?}: expected a positive integer (>= 1)")
+            }
+        },
     }
-    std::thread::available_parallelism()
-        .map_or(DEFAULT_SCALING_THREADS, NonZero::get)
-        .min(DEFAULT_SCALING_THREADS)
 }
 
 fn build_offload_chat_body() -> Bytes {
@@ -229,15 +237,38 @@ fn post_offload_json(body: Bytes) -> Request<Body> {
     request
 }
 
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "worker panicked".to_string()
+    }
+}
+
+struct PoolState {
+    round: u64,
+    iters: u64,
+    parked: usize,
+    stop: bool,
+    failed: Option<String>,
+}
+
+struct PoolShared {
+    threads: usize,
+    state: Mutex<PoolState>,
+    worker_cv: Condvar,
+    coord_cv: Condvar,
+}
+
 /// Pre-spawned worker pool for concurrent `ValidatedJson` throughput.
 ///
 /// Each worker owns a `Builder::new_current_thread` runtime and warms once before timing.
-/// Workers cross start/done barriers per Criterion sample to contend on shared structures
-/// (`jemalloc`, `ProviderProfile::for_model`, `parse_permits` at `>= 8 MiB`) without setup cost.
+/// Workers wait on a failure-aware `Condvar` gate so the sample clock starts before release,
+/// panics abort the round instead of deadlocking, and one pool is reused across a row's samples.
 struct ScalingPool {
-    iters: Arc<AtomicU64>,
-    start: Arc<Barrier>,
-    done: Arc<Barrier>,
+    shared: Arc<PoolShared>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -256,69 +287,175 @@ impl ScalingPool {
         }
         drop(check_runtime);
 
-        let iters = Arc::new(AtomicU64::new(0));
-        let start = Arc::new(Barrier::new(threads + 1));
-        let done = Arc::new(Barrier::new(threads + 1));
+        let shared = Arc::new(PoolShared {
+            threads,
+            state: Mutex::new(PoolState {
+                round: 0,
+                iters: 0,
+                parked: 0,
+                stop: false,
+                failed: None,
+            }),
+            worker_cv: Condvar::new(),
+            coord_cv: Condvar::new(),
+        });
         let make_request = Arc::new(make_request);
-        let mut workers = Vec::with_capacity(threads);
+        let mut pool = Self {
+            shared: Arc::clone(&shared),
+            workers: Vec::with_capacity(threads),
+        };
 
         for _ in 0..threads {
-            let iters = Arc::clone(&iters);
-            let start = Arc::clone(&start);
-            let done = Arc::clone(&done);
+            let shared = Arc::clone(&shared);
             let make_request = Arc::clone(&make_request);
-            workers.push(std::thread::spawn(move || {
-                let runtime = current_thread_runtime();
-                let warm = runtime
-                    .block_on(ValidatedJson::<T>::from_request(make_request(), &()))
-                    .expect("recorded body accepted");
-                black_box(warm.0);
+            pool.workers.push(std::thread::spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    let runtime = current_thread_runtime();
+                    let warm = runtime
+                        .block_on(ValidatedJson::<T>::from_request(make_request(), &()))
+                        .expect("recorded body accepted");
+                    black_box(warm.0);
 
-                loop {
-                    start.wait();
-                    let count = iters.load(Ordering::Acquire);
-                    if count == 0 {
-                        break;
+                    let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut seen_round = 0;
+                    loop {
+                        state.parked += 1;
+                        if state.parked == shared.threads {
+                            shared.coord_cv.notify_one();
+                        }
+                        while !state.stop && state.round == seen_round {
+                            state = shared
+                                .worker_cv
+                                .wait(state)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if state.stop {
+                            break;
+                        }
+                        let count = state.iters;
+                        seen_round = state.round;
+                        drop(state);
+
+                        for _ in 0..count {
+                            let request = make_request();
+                            let parsed = runtime
+                                .block_on(ValidatedJson::<T>::from_request(request, &()))
+                                .expect("recorded body accepted");
+                            black_box(parsed.0);
+                        }
+
+                        state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                     }
-                    for _ in 0..count {
-                        let request = make_request();
-                        let parsed = runtime
-                            .block_on(ValidatedJson::<T>::from_request(request, &()))
-                            .expect("recorded body accepted");
-                        black_box(parsed.0);
-                    }
-                    done.wait();
+                }));
+
+                if let Err(payload) = outcome {
+                    let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.failed.get_or_insert_with(|| panic_message(payload));
+                    state.stop = true;
+                    shared.worker_cv.notify_all();
+                    shared.coord_cv.notify_one();
                 }
             }));
         }
 
-        Self {
-            iters,
-            start,
-            done,
-            workers,
+        let failed = {
+            let mut state = pool
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while state.parked < threads && state.failed.is_none() {
+                state = pool
+                    .shared
+                    .coord_cv
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.failed.is_some()
+        };
+        if failed {
+            pool.propagate_failure();
         }
+        pool
     }
 
-    fn run(&self, count: u64) -> Duration {
+    fn run(&mut self, count: u64) -> Duration {
         if count == 0 {
             return Duration::ZERO;
         }
-        self.iters.store(count, Ordering::Release);
-        self.start.wait();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.failed.is_some() {
+            drop(state);
+            self.propagate_failure();
+        }
+        state.parked = 0;
+        state.iters = count;
+        state.round += 1;
+        // Record start before releasing the lock so no worker can execute before the clock starts.
         let started = Instant::now();
-        self.done.wait();
-        started.elapsed()
+        self.shared.worker_cv.notify_all();
+        while state.parked < self.shared.threads && state.failed.is_none() {
+            state = self
+                .shared
+                .coord_cv
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        let elapsed = started.elapsed();
+        let failed = state.failed.is_some();
+        drop(state);
+        if failed {
+            self.propagate_failure();
+        }
+        elapsed
+    }
+
+    fn stop_and_join(&mut self) -> Option<String> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.stop = true;
+        let mut failed = state.failed.clone();
+        self.shared.worker_cv.notify_all();
+        drop(state);
+        for worker in self.workers.drain(..) {
+            if worker.join().is_err() && failed.is_none() {
+                failed = Some("scaling worker panicked".to_string());
+            }
+        }
+        failed
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::panic,
+        reason = "a worker panic must fail the benchmark instead of leaving the coordinator stalled"
+    )]
+    fn propagate_failure(&mut self) -> ! {
+        let reason = self
+            .stop_and_join()
+            .unwrap_or_else(|| "scaling worker panicked".to_string());
+        panic!("scaling worker failed: {reason}");
     }
 }
 
 impl Drop for ScalingPool {
+    #[expect(
+        clippy::panic,
+        reason = "surface any late worker failure during normal pool teardown"
+    )]
     fn drop(&mut self) {
+        let failed = self.stop_and_join();
         if !std::thread::panicking() {
-            self.iters.store(0, Ordering::Release);
-            self.start.wait();
-            for worker in self.workers.drain(..) {
-                worker.join().expect("scaling worker exited cleanly");
+            if let Some(reason) = failed {
+                panic!("scaling worker failed: {reason}");
             }
         }
     }
@@ -338,8 +475,9 @@ fn bench_scaling_with<T, S, F>(
     for &count in counts {
         group.throughput(Throughput::Elements(count as u64));
         let label = format!("{count}t");
+        let mut pool: Option<ScalingPool> = None;
         group.bench_function(BenchmarkId::new(family, label), |b| {
-            let pool = ScalingPool::new::<T, _>(count, family, setup());
+            let pool = pool.get_or_insert_with(|| ScalingPool::new::<T, _>(count, family, setup()));
             b.iter_custom(|iters| pool.run(iters));
         });
     }
