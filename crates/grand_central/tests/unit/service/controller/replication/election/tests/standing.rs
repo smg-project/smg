@@ -315,13 +315,17 @@ fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
         ..LeaseRecord::default()
     };
     let store = Losable::default();
+    store.put(&LeaseRecord {
+        term: 8,
+        ..LeaseRecord::default()
+    });
     let holder = Elector::new(Box::new(store.clone()), "a@127.0.0.1:1", brisk())
         .expect("the settings are in order");
     let fence = holder.fence();
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let looping = looping(holder, standing);
     until("the first lead", || {
-        fence.leader_term(Instant::now()) == Some(1)
+        fence.leader_term(Instant::now()) == Some(9)
     });
     store.fail_writes(true);
     looping
@@ -331,23 +335,18 @@ fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
     until("the failed release", || {
         looping.said("the release failed and is tried again")
     });
-    // Queue both changes together so the retry that reads term 9 gets the scripted write.
-    // It bypasses failure mode and forces a reread of the restored holder at term 7.
-    store.ahead([
-        Ahead::Read(Some(held("z@127.0.0.1:9", 9))),
-        Ahead::Write(held("y@127.0.0.1:7", 7)),
-    ]);
-    until("the step that read both", || stood.borrow().term == 9);
+    // Bypass failure mode on the retry write to force a reread of the restored holder at term 7.
+    store.ahead([Ahead::Write(held("y@127.0.0.1:7", 7))]);
+    until("the line of the fallen term", || looping.said(FALLEN));
     assert_eq!(
         *stood.borrow(),
         ElectionObservation {
             holder: String::new(),
             term: 9,
             looked: true,
-            takeovers: [0; 2],
+            takeovers: [1, 0],
         }
     );
-    until("the line of the fallen term", || looping.said(FALLEN));
     let (fallen, text) = looping.stopped_with(FALLEN);
     assert_eq!(fallen, 1, "{text}");
 }

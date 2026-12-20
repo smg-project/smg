@@ -775,8 +775,9 @@ impl Elector {
                 self.held = None;
                 self.attempted = None;
                 self.opens = None;
+                let at = self.latest();
                 if let Some(observation) = &mut self.observed {
-                    observation.since = observation.since.max(Instant::now());
+                    observation.since = observation.since.max(at);
                     observation.record = released;
                     observation.pending = false;
                 }
@@ -919,12 +920,33 @@ impl Elector {
         current: Option<LeaseRecord>,
         mine: &LeaseRecord,
     ) -> Result<TickOutcome, ElectError> {
+        let mut target = mine.clone();
+        if current.as_ref() != Some(&target) {
+            match (current, self.attempted.take()) {
+                (Some(stored), Some(attempted)) if stored == attempted && !stored.is_released() => {
+                    self.held = Some(stored.clone());
+                    target = stored;
+                }
+                (Some(stored), _) if stored.is_released() && stored.term >= target.term => {
+                    self.held = None;
+                    self.opens = None;
+                    self.fence.set(target.term, target.take(), None);
+                    return Ok(TickOutcome::Waiting {
+                        term: self.highest_term(),
+                    });
+                }
+                (current, _) => return Ok(self.lose(target.term, current)),
+            }
+        }
         if self.release()? {
             return Ok(TickOutcome::Waiting {
                 term: self.highest_term(),
             });
         }
-        Ok(self.lose(mine.term, current.filter(|record| record != mine)))
+        Ok(self.lose(
+            target.term,
+            self.observed().cloned().filter(|record| record != &target),
+        ))
     }
 
     fn wrote(&self, record: &LeaseRecord) -> bool {
