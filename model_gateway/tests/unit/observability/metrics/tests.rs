@@ -1556,6 +1556,9 @@ fn test_record_pd_rendezvous_failure_by_side_and_phase() {
     );
 }
 
+#[path = "response_codes.rs"]
+mod response_codes;
+
 #[test]
 fn kept_handles_update_the_recorders_series() {
     let rendered = render_with_recorder(|| {
@@ -1564,10 +1567,6 @@ fn kept_handles_update_the_recorders_series() {
             Metrics::record_http_request("POST", "/v1/chat/completions");
         }
         Metrics::record_http_request("GET", "/v1/models");
-        for _ in 0..2 {
-            Metrics::record_http_response("/v1/chat/completions", 200, "");
-        }
-        Metrics::record_http_response("/v1/chat/completions", 429, "rate_limited");
         Metrics::record_http_duration("POST", "/v1/chat/completions", Duration::from_millis(5));
         Metrics::record_http_rate_limit("allowed");
         Metrics::record_http_rate_limit("allowed");
@@ -1578,8 +1577,6 @@ fn kept_handles_update_the_recorders_series() {
     for expected in [
         "smg_http_requests_total{method=\"POST\",path=\"/v1/chat/completions\"} 3",
         "smg_http_requests_total{method=\"GET\",path=\"/v1/models\"} 1",
-        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\",error_code=\"\"} 2",
-        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"429\",error_code=\"rate_limited\"} 1",
         "smg_http_rate_limit_total{result=\"allowed\"} 2",
         "smg_http_connections_active 7",
         "smg_http_connections_rejected_total 1",
