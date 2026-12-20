@@ -2,12 +2,12 @@ use std::num::NonZeroU32;
 
 use tokio::{
     runtime::Handle,
-    sync::{oneshot, watch},
+    sync::oneshot,
     task::{self, JoinHandle},
 };
 use tracing::{error, info, warn};
 
-use super::{Link, SpecPushes};
+use super::Link;
 use crate::{
     document::{
         operator::{pushed_against, Format, SpecRejected},
@@ -28,28 +28,26 @@ pub async fn apply_pushes(
     denied_headers: &[&str],
     put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
-    let channels = prepare_pushes(link, engine);
-    read_pushes_loop(link, engine, catalog, denied_headers, channels, put).await;
+    bind_engine(link, engine);
+    read_pushes(link, engine, catalog, denied_headers, put).await;
 }
 
-fn prepare_pushes(link: &Link, engine: &InProcess) -> (SpecPushes, watch::Receiver<u32>) {
+fn bind_engine(link: &Link, engine: &InProcess) {
     engine.asks_a_controller();
     engine.affinity().set_told_block_sizes(link.hashing());
-    let pushes = link.spec_pushes();
-    let mut counts = link.gateways();
-    state_hosts(engine, *counts.borrow_and_update());
-    link.read_spec_from(engine.digest_in_force());
-    (pushes, counts)
 }
 
-async fn read_pushes_loop(
+async fn read_pushes(
     link: &Link,
     engine: &InProcess,
     catalog: &StageRegistry,
     denied_headers: &[&str],
-    (mut pushes, mut counts): (SpecPushes, watch::Receiver<u32>),
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
+    let mut pushes = link.spec_pushes();
+    let mut counts = link.gateways();
+    state_hosts(engine, *counts.borrow_and_update());
+    link.read_spec_from(engine.digest_in_force());
     loop {
         let push = tokio::select! {
             biased;
@@ -137,8 +135,9 @@ impl PushReader {
         denied_headers: Vec<String>,
         put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
     ) -> Self {
-        // Bind the engine synchronously so a delayed thread cannot overwrite a replacement link.
-        let channels = prepare_pushes(&link, engine);
+        // Bind before spawning so a delayed thread cannot overwrite a replacement's hashing cell;
+        // initial count publication stays in `read_pushes` so the replacement restores it on entry.
+        bind_engine(&link, engine);
         let catalog = catalog.stating_hosts();
         let runtime = Handle::current();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -146,7 +145,7 @@ impl PushReader {
         let polling = runtime.clone();
         let mut thread = runtime.spawn_blocking(move || {
             let denied: Vec<&str> = denied_headers.iter().map(String::as_str).collect();
-            let pushes = read_pushes_loop(&link, engine, &catalog, &denied, channels, put);
+            let pushes = read_pushes(&link, engine, &catalog, &denied, put);
             polling.block_on(async {
                 tokio::select! {
                     biased;

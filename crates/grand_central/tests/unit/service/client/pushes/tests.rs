@@ -679,7 +679,7 @@ async fn a_gateway_whose_controller_left_ahead_of_a_count_is_one_host_a_grace_pe
 }
 
 #[test]
-fn a_delayed_push_reader_does_not_overwrite_a_replacement_links_hashing() {
+fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -695,12 +695,22 @@ fn a_delayed_push_reader_does_not_overwrite_a_replacement_links_hashing() {
         };
         let old_peer = Peer::hashing(1, hashing(256));
         let new_peer = Peer::hashing(1, hashing(64));
-        push(&old_peer, 7, &with_line(RANDOM, 3), "yaml");
+        old_peer.counting(TERM, 1, Some(member(7, &with_line(RANDOM, 3), "yaml")));
+        new_peer.counting(TERM, 4, None);
         let mut seen = old_peer.link.spec_pushes();
         timeout(WAIT, seen.next())
             .await
             .expect("the push arrives in time")
             .expect("the link holds the push");
+        let mut new_counts = new_peer.link.gateways();
+        timeout(WAIT, async {
+            while *new_counts.borrow_and_update() != 4 {
+                new_counts.changed().await.expect("the new link stands");
+            }
+        })
+        .await
+        .expect("the new link reads its gateway count");
+        assert_eq!(*old_peer.link.gateways().borrow(), 1);
 
         let engine: &'static InProcess =
             Box::leak(Box::new(InProcess::new(validated(LEAST_LOAD, 1))));
@@ -748,8 +758,24 @@ fn a_delayed_push_reader_does_not_overwrite_a_replacement_links_hashing() {
             Some(64),
             "a delayed retired push reader must not rebind affinity to the old link"
         );
+        assert_eq!(
+            hosts(engine),
+            1,
+            "the retired reader wrote its own gateway count before shutdown"
+        );
 
         blocker.await.expect("blocker exits");
+        let _ = timeout(WAIT, async {
+            while hosts(engine) != 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            hosts(engine),
+            4,
+            "a replacement push reader must restore its gateway count after a retired reader runs"
+        );
         new_reader.stop().await;
     });
 }
