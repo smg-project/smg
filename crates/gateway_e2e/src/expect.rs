@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use self::{answers::answers, received::received};
 use crate::{
     cell::{Cell, Expectation},
-    metrics::{self, Metric, Sample},
+    metrics::{self, Metric},
     script::{Answer, Seen},
 };
 
@@ -51,36 +51,49 @@ fn check_metric(
     fill: &dyn Fn(&str) -> String,
     findings: &mut Vec<String>,
 ) {
+    if let Err(error) = want.check(&|_, _| Ok(()), &|_| Ok(())) {
+        return findings.push(error.to_string());
+    }
+    for m in want.marks().into_iter().flatten() {
+        if !seen.marks.contains_key(m) && !seen.mark_metrics.contains_key(m) {
+            return findings.push(format!("the mark `{m}` did not run"));
+        }
+    }
     match &want.of {
-        None => findings.extend(metrics::series(want, &seen.metrics, fill)),
+        None => check_page(want, None, seen, fill, findings),
         Some(None) => findings.push(metrics::null_of()),
         Some(Some(of)) if of == metrics::EACH_GATEWAY => {
             if seen.gateways.is_empty() {
-                findings.extend(metrics::series(want, &seen.metrics, fill));
+                check_page(want, None, seen, fill, findings);
             } else {
                 for name in &seen.gateways {
-                    check_page(want, name, seen.page(name), fill, findings);
+                    check_page(want, Some(name), seen, fill, findings);
                 }
             }
         }
-        Some(Some(name)) => check_page(want, name, seen.page(name), fill, findings),
+        Some(Some(name)) => check_page(want, Some(name), seen, fill, findings),
     }
 }
 
 fn check_page(
     want: &Metric,
-    name: &str,
-    page: Option<&[Sample]>,
+    name: Option<&str>,
+    seen: &Seen,
     fill: &dyn Fn(&str) -> String,
     findings: &mut Vec<String>,
 ) {
-    match page {
-        Some(page) => {
-            if let Some(finding) = metrics::series(want, page, fill) {
-                findings.push(format!("`{name}`: {finding}"));
-            }
-        }
-        None => findings.push(format!("`{name}`: no metrics page was read")),
+    let [since, until] = want.marks();
+    let base = since.and_then(|m| seen.page_at(Some(m), name));
+    let at = until.map_or(String::new(), |m| format!(" at mark `{m}`"));
+    let finding = match seen.page_at(until, name) {
+        Some(page) => metrics::series_between(want, base, page, fill),
+        None => Some(format!("no metrics page was read{at}")),
+    };
+    if let Some(f) = finding {
+        findings.push(match name {
+            Some(n) => format!("`{n}`: {f}"),
+            None => f,
+        });
     }
 }
 
