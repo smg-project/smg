@@ -30,10 +30,10 @@ pub use spec::{
     PrefixAffinityParams, PrioritySpec, ProfileNames, ProfileSpec, QueueOrder, QueuePreemptible,
     RateLimitBy, Recovery, RefusalSpec, ResidentWorkParams, RoutingKeySpec, RulePlaced, ScoreSpec,
     ScoreStage, SessionsSpec, ShadowSpec, ShedWordDiffers, SignalSpec, SpecError, SpillParams,
-    TenantSpec, Unreported, ViewListPositions, ViewLists, ViewSpec, WarmupSliceParams, Weight,
-    API_VERSION, DENIED_HEADERS, FILTERS, KEY_BYTES, MANUAL_SESSION_HEADER, MAX_ADMISSIONS,
-    MAX_BLOCK_HASHES, MAX_ENGINES, MAX_HEADERS, MAX_LABELS, MAX_SIGNALS, MAX_ZONES,
-    OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS, SCORERS,
+    TenantRateLimit, TenantSpec, Unreported, ViewListPositions, ViewLists, ViewSpec,
+    WarmupSliceParams, Weight, API_VERSION, DENIED_HEADERS, FILTERS, KEY_BYTES,
+    MANUAL_SESSION_HEADER, MAX_ADMISSIONS, MAX_BLOCK_HASHES, MAX_ENGINES, MAX_HEADERS, MAX_LABELS,
+    MAX_SIGNALS, MAX_ZONES, OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS, SCORERS,
 };
 
 type Build<T> = (T, HashDepths, Arc<[SignalColumn]>);

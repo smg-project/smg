@@ -313,6 +313,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "AdmissionQueue",
         "AdmissionRateLimit",
         "RateLimitBy",
+        "TenantRateLimit",
         "TenantSpec",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
@@ -465,6 +466,33 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     for kind in ["uncached", "cached", "output", "input"] {
         let word = format!("{kind}_tokens_per_minute");
         assert_eq!(fields[&word]["$ref"], count, "{word}");
+    }
+    // A limit's named tenants: 65,536 ids at the most and none of them `"*"`, each with one
+    // of the limit's six amounts at least and no other word.
+    let named = &fields["tenants"];
+    assert_eq!(named["maxProperties"], 65_536);
+    let ids = serde_json::json!({ "minLength": 1, "not": { "const": "*" } });
+    assert_eq!(named["propertyNames"], ids);
+    assert_eq!(
+        named["additionalProperties"]["$ref"],
+        "#/$defs/TenantRateLimit"
+    );
+    let entry = &defs["TenantRateLimit"];
+    assert_eq!(entry["minProperties"], 1);
+    let amounts: BTreeSet<&str> = entry["properties"]
+        .as_object()
+        .expect("an entry's amounts")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let stated = fields.as_object().expect("a limit's fields").keys();
+    let stated: BTreeSet<&str> = stated
+        .map(String::as_str)
+        .filter(|word| word.ends_with("_per_minute"))
+        .collect();
+    assert_eq!(amounts, stated, "an entry takes each amount of a limit");
+    for word in amounts {
+        assert_eq!(entry["properties"][word]["$ref"], count, "{word}");
     }
     assert_eq!(field("AdmissionQueue", "timeout_ms")["minimum"], 1);
     assert_eq!(field("AdmissionQueue", "timeout_ms")["maximum"], 3_599_999);
