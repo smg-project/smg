@@ -620,7 +620,7 @@ admissions:                          # at most 16
 | Field | What it holds | Default |
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
-| `scheduler` | Queues for limits that count sends. | Required exactly when a load limit names a `sent.` metric |
+| `scheduler` | Queues for limits that count sends. | None (optional; requires a `sent.` metric for each non-`encode` role under `load_limits`) |
 | `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -722,7 +722,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 - An admission states `load_limits`, `rate_limits` or both.
   One that is on with neither is refused.
 
-- A scheduler requires at least one limit with a `sent.` metric, and such a limit requires a scheduler.
+- Load limits may stand without a scheduler.
+  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric.
 
 - Six words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.

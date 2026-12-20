@@ -34,7 +34,7 @@ An admission's fields:
 | `load_limits.<role>[].metrics[].multiplier` | What one unit of the value counts. | Above 0, at most 1e15. | 1 |
 | `load_limits.<role>[].headroom_percent` | The percent of the limit kept free: what is left is the worker's ceiling. | A whole number from 0 to 99. | 0 |
 | `load_limits.<role>[].reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again. | A whole number from 1 to 100. | 90 |
-| `scheduler` | Queues for limits that count sends. | Required exactly when a limit names a `sent.` metric. | None |
+| `scheduler` | Queues for limits that count sends. | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric. | None |
 | `scheduler.mode` | `count-only` judges and counts. `enforce` also holds. | The two words. | `count-only` |
 | `scheduler.retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
@@ -62,10 +62,10 @@ It also refuses these:
 | Path | What is refused |
 |---|---|
 | `admissions.NAME.scheduler.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
-| `admissions.NAME.load_limits` | An unknown role, a seventh limit across roles, or a scheduler with limits that omit all `sent.` metrics. |
-| `admissions.NAME.load_limits.ROLE` | A role that lists no load limit. |
+| `admissions.NAME.load_limits` | An unknown role, a seventh limit across roles, or a scheduler with no role naming a `sent.` metric. |
+| `admissions.NAME.load_limits.ROLE` | A role that lists no load limit, or under a scheduler a non-`encode` role whose limits name no `sent.` metric. |
 | `admissions.NAME.load_limits.ROLE[N].metrics[M].name` | A name that the load limit states twice. |
-| `admissions.NAME.scheduler` | A scheduler without limits, or a `sent.` metric without a scheduler. |
+| `admissions.NAME.scheduler` | A scheduler without load limits. |
 | `admissions.NAME.scheduler.queues` | No queue, or more than eight queues. |
 | `admissions.NAME.scheduler.queues[N].priority` | A priority that an earlier queue states, or no priority beside another queue. |
 | `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |

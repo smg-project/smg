@@ -2327,8 +2327,8 @@ impl AdmissionScheduler {
 }
 
 /// A binding can name an admission with load limits, rate limits or both.
-/// Only load limits with a `sent.` metric require a scheduler. Each model has
-/// its own order and worker counts. The queues share one cap per admission.
+/// Load limits may stand without a scheduler. Each model has its own order
+/// and worker counts. The queues share one cap per admission.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2381,7 +2381,8 @@ pub struct Admission {
         }
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
-    /// Required exactly when a load limit names a `sent.` metric.
+    /// Optional queues for an admission with load limits; when written, each
+    /// non-`encode` role under `load_limits` needs a `sent.` metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An

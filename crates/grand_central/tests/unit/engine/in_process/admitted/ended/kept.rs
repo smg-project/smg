@@ -364,6 +364,13 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = kept_by(admitting(presets, number, load_limits));
+    if !decode_sends {
+        document
+            .admissions
+            .get_mut("batch")
+            .expect("admission")
+            .scheduler = None;
+    }
     document.view.max_report_age_ms = Some(15_000);
     document
 }

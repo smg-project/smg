@@ -1,0 +1,326 @@
+use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Instant};
+
+use serde_json::{json, Value};
+use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerType};
+
+use super::{counted, load_limits_of, paired, pool, request, side};
+use crate::{
+    document::spec::{AppliedSpec, PolicySpec},
+    engine::{
+        decision::ShedReason,
+        decision_engine::DecisionEngine,
+        in_process::{lists::PublishedList, task::tests::publish_reports, InProcess, WorkerLists},
+        PartnerClasses, PlaceRequest, Prompt, Unplaced,
+    },
+    stages::registry::StageRegistry,
+    tracking::{lease::Side, Placed},
+};
+
+fn cap_spec(admission: Value) -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "score": ["least-load"],
+                "pick": "best"
+            }
+        },
+        "admissions": { "batch": admission },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid policy spec")
+}
+
+fn hosted_with(document: &PolicySpec, catalog: &StageRegistry) -> &'static InProcess {
+    let applied = AppliedSpec::validate_in(document, catalog, &[]).expect("spec validates");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+#[test]
+fn sent_requests_without_scheduler_tracks_sends_and_steers_has_capacity() {
+    let doc = cap_spec(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 4,
+                "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }]
+            }]
+        }
+    }));
+    let engine = hosted_with(&doc, &StageRegistry::builtin());
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let reports = HashMap::from([
+        (
+            list[0].url().to_owned(),
+            one_rank_load_reqs_only(3, 0.0, 0.0),
+        ),
+        (
+            list[1].url().to_owned(),
+            one_rank_load_reqs_only(2, 0.0, 0.0),
+        ),
+    ]);
+    publish_reports(engine, &reports);
+
+    let place_and_send = || {
+        let req = request(-100, 0, WorkerLists::Single(members.lent()));
+        let mut placement = engine.place(&req)?;
+        placement.sent(Side::Single);
+        Ok::<_, Unplaced>(placement)
+    };
+
+    let p1 = place_and_send().expect("worker 1 has room (2 + 1 < 4)");
+    assert!(Arc::ptr_eq(&p1.worker, &list[1]));
+    let p2 = place_and_send().expect("tied at 3, fills whichever worker is picked (3 + 1 == 4)");
+    let p3 = place_and_send().expect("first filled worker is skipped; other worker fills to 4");
+    assert!(!Arc::ptr_eq(&p3.worker, &p2.worker));
+
+    let fourth = place_and_send();
+    assert!(
+        matches!(
+            fourth,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "all overloaded must shed, never hold: {fourth:?}"
+    );
+    assert_eq!(counted(engine, Some(-100)), (0, 0));
+    assert_eq!(load_limits_of(engine), [(8.0, 8.0, 2)]);
+
+    drop(p2);
+    let p4 = place_and_send().expect("ending send reopens the freed worker");
+    assert!(!Arc::ptr_eq(&p4.worker, &p3.worker));
+    drop((p1, p3, p4));
+}
+
+#[test]
+fn sent_in_flight_without_scheduler_tracks_worker_load_and_reopens_on_guard_drop() {
+    let doc = cap_spec(json!({
+        "load_limits": {
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+        }
+    }));
+    let catalog = StageRegistry::builtin().counting_worker_load();
+    let engine = hosted_with(&doc, &catalog);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+
+    let place_guard = || {
+        let req = request(-100, 0, WorkerLists::Single(members.lent()));
+        let placement = engine.place(&req)?;
+        let placed = Placed::try_from(placement).expect("single placement");
+        let worker = Arc::clone(placed.worker());
+        let guard = placed.guard(None);
+        Ok::<_, Unplaced>((worker, guard))
+    };
+
+    let (w1, g1) = place_guard().expect("first request placed");
+    let (w2, g2) = place_guard().expect("second request steered to other worker");
+    assert!(!Arc::ptr_eq(&w1, &w2));
+
+    let third = place_guard().err();
+    assert!(
+        matches!(
+            third,
+            Some(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "all at cap must shed without scheduler: {third:?}"
+    );
+    assert_eq!(counted(engine, Some(-100)), (0, 0));
+    assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2)]);
+
+    drop(g1);
+    let (w3, g3) = place_guard().expect("guard drop reopens first worker");
+    assert!(Arc::ptr_eq(&w3, &w1));
+    drop((g2, g3));
+}
+
+#[test]
+fn sent_load_limits_without_scheduler_honor_fixed_and_auto_share() {
+    let fixed_doc = cap_spec(json!({
+        "share": 0.5,
+        "load_limits": {
+            "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }]
+        }
+    }));
+    let catalog = StageRegistry::builtin().counting_worker_load();
+    let engine = hosted_with(&fixed_doc, &catalog);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+
+    let take = |engine: &'static InProcess, members: &PublishedList| {
+        let req = request(0, 0, WorkerLists::Single(members.lent()));
+        let placed = Placed::try_from(engine.place(&req)?).expect("single");
+        Ok::<_, Unplaced>(placed.guard(None))
+    };
+
+    let g1 = take(engine, &members).expect("1 of 2");
+    let g2 = take(engine, &members).expect("2 of 2");
+    assert!(matches!(
+        take(engine, &members),
+        Err(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+    drop((g1, g2));
+
+    let auto_doc = cap_spec(json!({
+        "load_limits": {
+            "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }]
+        }
+    }));
+    let counted_catalog = StageRegistry::builtin()
+        .counting_worker_load()
+        .stating_hosts();
+    let auto_engine = hosted_with(&auto_doc, &counted_catalog);
+    assert!(auto_engine.awaits_hosts());
+    auto_engine.set_hosts(NonZeroU32::new(2).expect("non-zero"));
+    auto_engine.sweep(Instant::now());
+    assert!(!auto_engine.awaits_hosts());
+
+    let auto_list = pool(1);
+    let auto_members = PublishedList::new(Arc::clone(&auto_list));
+    let a1 = take(auto_engine, &auto_members).expect("1 of 2 under auto share");
+    let a2 = take(auto_engine, &auto_members).expect("2 of 2 under auto share");
+    assert!(matches!(
+        take(auto_engine, &auto_members),
+        Err(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+    drop((a1, a2));
+}
+
+#[test]
+fn pair_load_limits_without_scheduler_enforce_prefill_sends_and_report_only_decode() {
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            },
+            "d": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 2, "metrics": [{ "name": "load.queued" }] }]
+                }
+            }
+        },
+        "bindings": [{
+            "plan": "pd-pair",
+            "profile": { "prefill": "p", "decode": "d" },
+            "admission": "batch"
+        }]
+    }))
+    .expect("valid pair spec");
+    let engine = hosted_with(&doc, &StageRegistry::builtin());
+    let published = [
+        PublishedList::new(side("prefill", WorkerType::Prefill, 2)),
+        PublishedList::new(side("decode", WorkerType::Decode, 2)),
+    ];
+    let reports = HashMap::from([
+        (
+            published[1].workers()[0].url().to_owned(),
+            one_rank_load_reqs_only(2, 0.0, 0.0),
+        ),
+        (
+            published[1].workers()[1].url().to_owned(),
+            one_rank_load_reqs_only(0, 0.0, 0.0),
+        ),
+    ]);
+    publish_reports(engine, &reports);
+
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let place_pair = || {
+        let req = request(-100, 0, WorkerLists::Pair(paired(&published, &classes)));
+        let mut placed = engine.place(&req)?;
+        placed.sent(Side::Prefill);
+        placed.sent(Side::Decode);
+        Ok::<_, Unplaced>(placed)
+    };
+
+    let first = place_pair().expect("first pair placed");
+    assert!(Arc::ptr_eq(
+        first.decode.as_ref().expect("decode"),
+        &published[1].workers()[1]
+    ));
+    let second = place_pair().expect("second pair takes second prefill and free decode");
+    assert!(!Arc::ptr_eq(&first.worker, &second.worker));
+    assert!(Arc::ptr_eq(
+        second.decode.as_ref().expect("decode"),
+        &published[1].workers()[1]
+    ));
+
+    let third = place_pair();
+    assert!(
+        matches!(
+            third,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "both prefills saturated must shed without holding: {third:?}"
+    );
+    drop(first);
+    let fourth = place_pair().expect("ending first pair reopens prefill worker");
+    drop((second, fourth));
+}
+
+#[test]
+fn sent_uncached_tokens_without_scheduler_tracks_uncached_sends() {
+    let doc = cap_spec(json!({
+        "load_limits": {
+            "single": [{ "limit": 2048, "metrics": [{ "name": "sent.uncached_tokens" }] }]
+        }
+    }));
+    let engine = hosted_with(&doc, &StageRegistry::builtin());
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = vec![1_u32; 2048];
+
+    let place_and_send = || {
+        let req = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            ..request(0, 0, WorkerLists::Single(members.lent()))
+        };
+        let mut placed = engine.place(&req)?;
+        placed.sent(Side::Single);
+        Ok::<_, Unplaced>(placed)
+    };
+
+    let first = place_and_send().expect("first request reaches ceiling");
+    let second = place_and_send();
+    assert!(
+        matches!(
+            second,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "worker at uncached token ceiling must shed: {second:?}"
+    );
+    drop(first);
+    let third = place_and_send().expect("ending send reopens worker");
+    drop(third);
+}
