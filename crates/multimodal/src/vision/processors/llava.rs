@@ -121,21 +121,11 @@ impl std::str::FromStr for ImageAspectRatio {
     }
 }
 
-type FloatWireKey = (u32, [u32; 3], [u32; 3]);
-
-fn float_wire_key(norm: &PixelNorm) -> FloatWireKey {
-    (
-        norm.scale.to_bits(),
-        norm.offset.map(f32::to_bits),
-        norm.divisor.map(f32::to_bits),
-    )
-}
-
 /// Lazy per-processor cache for `float16` and `float32` strip formulas; cloning resets.
 #[derive(Default)]
 struct LazyFloatWires {
-    f16: OnceLock<(FloatWireKey, F16FormulaVerdict)>,
-    f32: OnceLock<(FloatWireKey, Option<F32Formula>)>,
+    f16: OnceLock<F16FormulaVerdict>,
+    f32: OnceLock<Option<F32Formula>>,
 }
 
 impl std::fmt::Debug for LazyFloatWires {
@@ -152,25 +142,21 @@ impl Clone for LazyFloatWires {
 
 impl LazyFloatWires {
     fn f16_formula(&self, norm: &PixelNorm) -> Option<F16Formula> {
-        let key = float_wire_key(norm);
-        let (cached, verdict) = self.f16.get_or_init(|| {
-            #[cfg(test)]
-            record_wire_road(|c| c.f16_verdicts += 1);
-            (key, F16FormulaVerdict::for_norm(norm))
-        });
-        (*cached == key)
-            .then_some(*verdict)
-            .and_then(F16FormulaVerdict::formula)
+        self.f16
+            .get_or_init(|| {
+                #[cfg(test)]
+                record_wire_road(|c| c.f16_verdicts += 1);
+                F16FormulaVerdict::for_norm(norm)
+            })
+            .formula()
     }
 
     fn f32_writer(&self, norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<F32Formula> {
-        let key = float_wire_key(norm);
-        let (cached, formula) = self.f32.get_or_init(|| {
+        *self.f32.get_or_init(|| {
             #[cfg(test)]
             record_wire_road(|c| c.f32_inits += 1);
-            (key, F32Formula::for_table(norm, table))
-        });
-        (*cached == key).then_some(*formula).flatten()
+            F32Formula::for_table(norm, table)
+        })
     }
 }
 
@@ -189,7 +175,7 @@ struct LlavaTransforms {
     table: [[f32; 256]; 3],
     patch_formula: Option<PatchFormula>,
     formula_side: Option<u32>,
-    /// Lazy keyed `float16`/`float32` strip writers settled on first wire use.
+    /// Lazy `float16`/`float32` strip formulas settled on first wire use.
     float_wires: LazyFloatWires,
 }
 
@@ -4666,8 +4652,18 @@ mod tests {
             assert_eq!(batch3.u16_table, 0, "17x17 b3 bf16: {batch3:?}");
         }
 
-        let has_f16 = passthrough.transforms.f16_formula().is_some();
-        let has_f32 = passthrough.transforms.f32_writer().is_some();
+        let has_f16 = host_f16_formula_runs();
+        let has_f32 = host_f32_formula_runs();
+        assert_eq!(
+            passthrough.transforms.f16_formula().is_some(),
+            has_f16,
+            "default CLIP norm must match host f16 capability"
+        );
+        assert_eq!(
+            passthrough.transforms.f32_writer().is_some(),
+            has_f32,
+            "default CLIP norm must match host f32 capability"
+        );
 
         for (w, h) in [(1u32, 1u32), (3, 5)] {
             let img = lcg_rgb_image(w, h, w * 13 + h);
@@ -4789,20 +4785,30 @@ mod tests {
             if dtype == EncoderDtype::Float16 {
                 assert_eq!(c.f16_verdicts, 1, "settled once on first f16: {c:?}");
                 assert_eq!(c.f32_inits, 0, "f16 never initializes f32: {c:?}");
-                if next.base.transforms.f16_formula().is_some() {
+                if host_f16_formula_runs() {
+                    assert!(
+                        next.base.transforms.f16_formula().is_some(),
+                        "host supports f16 formula"
+                    );
                     assert_eq!(c.f16_planes, 9, "5+4 crops via f16_planes: {c:?}");
                     assert_eq!(c.next_table, 0, "{c:?}");
                 } else {
+                    assert!(next.base.transforms.f16_formula().is_none());
                     assert_eq!(c.next_table, 9, "{c:?}");
                     assert_eq!(c.f16_planes, 0, "{c:?}");
                 }
             } else {
                 assert_eq!(c.f32_inits, 1, "settled once on first f32: {c:?}");
                 assert_eq!(c.f16_verdicts, 0, "f32 never re-checks f16: {c:?}");
-                if next.base.transforms.f32_writer().is_some() {
+                if host_f32_formula_runs() {
+                    assert!(
+                        next.base.transforms.f32_writer().is_some(),
+                        "host supports f32 formula"
+                    );
                     assert_eq!(c.f32_planes, 9, "5+4 crops via f32_planes: {c:?}");
                     assert_eq!(c.next_table, 0, "{c:?}");
                 } else {
+                    assert!(next.base.transforms.f32_writer().is_none());
                     assert_eq!(c.next_table, 9, "{c:?}");
                     assert_eq!(c.f32_planes, 0, "{c:?}");
                 }
@@ -4933,6 +4939,16 @@ mod tests {
             &proc.transforms.table,
             EncoderDtype::Float16,
         );
+        assert_eq!(
+            proc.transforms.f16_formula().is_some(),
+            host_f16_formula_runs(),
+            "CLIP norm f16 formula must match host capability"
+        );
+        assert_eq!(
+            proc.transforms.f32_writer().is_some(),
+            host_f32_formula_runs(),
+            "CLIP norm f32 formula must match host capability"
+        );
         for pixels in [0usize, 1, 15, 16, 17, 296, 297, 511, 512, 513, 1024, 1025] {
             let raw: Vec<u8> = (0..pixels * 3)
                 .map(|i| ((i * 73 + 19) & 0xff) as u8)
@@ -4985,51 +5001,57 @@ mod tests {
             do_center_crop: Some(false),
             ..Default::default()
         });
-        if pass.transforms.f32_writer().is_some() {
-            for (w, expect_tail) in [(128u32, 0usize), (129, 1), (135, 7)] {
-                let img = lcg_rgb_image(w, 1, w + 7);
-                let _ = take_wire_road_counts();
-                let got = pass
-                    .preprocess_wire(&[&img], EncoderDtype::Float32)
-                    .unwrap()
-                    .unwrap()
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::Float32)
-                    .unwrap();
-                let c = take_wire_road_counts();
+        for (w, expect_tail) in [(128u32, 0usize), (129, 1), (135, 7)] {
+            let img = lcg_rgb_image(w, 1, w + 7);
+            let _ = take_wire_road_counts();
+            let got = pass
+                .preprocess_wire(&[&img], EncoderDtype::Float32)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .unwrap();
+            let c = take_wire_road_counts();
+            if host_f32_formula_runs() {
                 assert_eq!(c.f32_planes, 1, "{w}x1 f32: {c:?}");
                 assert_eq!(c.striped_tail_pixels, expect_tail, "{w}x1 f32 tail: {c:?}");
-                let want = pass
-                    .preprocess(&[&img])
-                    .unwrap()
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::Float32)
-                    .unwrap();
-                assert!(got == want, "{w}x1 f32 bytes");
+            } else {
+                assert_eq!(c.f32_planes, 0, "{w}x1 f32: {c:?}");
+                assert_eq!(c.direct, 1, "{w}x1 f32: {c:?}");
             }
+            let want = pass
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .unwrap();
+            assert!(got == want, "{w}x1 f32 bytes");
         }
-        if pass.transforms.f16_formula().is_some() {
-            for (w, expect_tail) in [(16u32, 0usize), (17, 1), (23, 7)] {
-                let img = lcg_rgb_image(w, 1, w + 11);
-                let _ = take_wire_road_counts();
-                let got = pass
-                    .preprocess_wire(&[&img], EncoderDtype::Float16)
-                    .unwrap()
-                    .unwrap()
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::Float16)
-                    .unwrap();
-                let c = take_wire_road_counts();
+        for (w, expect_tail) in [(16u32, 0usize), (17, 1), (23, 7)] {
+            let img = lcg_rgb_image(w, 1, w + 11);
+            let _ = take_wire_road_counts();
+            let got = pass
+                .preprocess_wire(&[&img], EncoderDtype::Float16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float16)
+                .unwrap();
+            let c = take_wire_road_counts();
+            if host_f16_formula_runs() {
                 assert_eq!(c.f16_planes, 1, "{w}x1 f16: {c:?}");
                 assert_eq!(c.striped_tail_pixels, expect_tail, "{w}x1 f16 tail: {c:?}");
-                let want = pass
-                    .preprocess(&[&img])
-                    .unwrap()
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::Float16)
-                    .unwrap();
-                assert!(got == want, "{w}x1 f16 bytes");
+            } else {
+                assert_eq!(c.f16_planes, 0, "{w}x1 f16: {c:?}");
+                assert_eq!(c.direct, 1, "{w}x1 f16: {c:?}");
             }
+            let want = pass
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float16)
+                .unwrap();
+            assert!(got == want, "{w}x1 f16 bytes");
         }
 
         // Dirty-pool check on LLaVA-NeXT mixed-size batch (padding patches zeroed).
@@ -5058,8 +5080,23 @@ mod tests {
         }
     }
 
-    /// Pins lazy initialization, key-mismatch refusal, clone reset, and interleaved
-    /// normalizations on `LazyFloatWires`.
+    fn host_f16_formula_runs() -> bool {
+        crate::encoder_inputs::f16c_kernel_runs()
+    }
+
+    fn host_f32_formula_runs() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Pins lazy initialization, per-path reconfiguration, clone reset, and per-field
+    /// `F32Formula::for_table` rejection on `LazyFloatWires`.
     #[test]
     fn float_wire_cache_is_lazy_keyed_and_reset_on_clone() {
         let img = lcg_rgb_image(160, 2, 73);
@@ -5137,7 +5174,7 @@ mod tests {
             }
         }
 
-        // Cloning resets the cache (re-initializes once on first f16/f32 use) and matches bytes.
+        // Cloning resets the cache and writes identical bytes.
         let _ = take_wire_road_counts();
         let cloned = proc_a.clone();
         let c_clone = take_wire_road_counts();
@@ -5170,8 +5207,8 @@ mod tests {
             }
         }
 
-        // Reconfiguring replaces transforms and matches new norm; mutating norm refuses stale key.
-        let reconf = proc_a.clone().with_preprocessor_config(&cfg_b);
+        // Every reconfiguration path replaces LlavaTransforms and its cell together.
+        let reconf = proc_a.with_preprocessor_config(&cfg_b);
         for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
             let want = proc_b
                 .preprocess(&[&img])
@@ -5179,6 +5216,7 @@ mod tests {
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
+            let _ = take_wire_road_counts();
             let got = reconf
                 .preprocess_wire(&[&img], dtype)
                 .unwrap()
@@ -5186,34 +5224,56 @@ mod tests {
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
-            assert_eq!(got, want, "reconfigured {dtype}");
+            let cr = take_wire_road_counts();
+            assert_eq!(got, want, "llava with_preprocessor_config {dtype}");
+            if dtype == EncoderDtype::Float16 {
+                assert_eq!((cr.f16_verdicts, cr.f32_inits), (1, 0), "{cr:?}");
+            } else {
+                assert_eq!((cr.f16_verdicts, cr.f32_inits), (0, 1), "{cr:?}");
+            }
         }
-        let mut stale = proc_a;
-        stale.transforms.norm = proc_b.transforms.norm;
-        stale.transforms.table = proc_b.transforms.table;
-        assert!(
-            stale.transforms.f16_formula().is_none(),
-            "mismatched f16 key must refuse"
-        );
-        assert!(
-            stale.transforms.f32_writer().is_none(),
-            "mismatched f32 key must refuse"
-        );
+        let next_cfg_b = PreProcessorConfig {
+            image_mean: Some(vec![0.5, 0.5, 0.5]),
+            image_std: Some(vec![0.5, 0.5, 0.5]),
+            ..Default::default()
+        };
+        let next_img = lcg_rgb_image(336, 336, 79);
+        let next_warm = LlavaNextProcessor::new();
         for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
-            let want = proc_b
-                .preprocess(&[&img])
+            let _ = next_warm
+                .preprocess_wire(&[&next_img], dtype)
+                .unwrap()
+                .unwrap();
+        }
+        let next_reconf = next_warm.clone().with_preprocessor_config(&next_cfg_b);
+        let mut next_base_swap = next_warm;
+        next_base_swap.base = LlavaProcessor::new().with_preprocessor_config(&next_cfg_b);
+        for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
+            let want = next_reconf
+                .preprocess(&[&next_img])
                 .unwrap()
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
-            let got = stale
-                .preprocess_wire(&[&img], dtype)
+            let got_reconf = next_reconf
+                .preprocess_wire(&[&next_img], dtype)
                 .unwrap()
                 .unwrap()
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
-            assert_eq!(got, want, "stale key fallback {dtype}");
+            let got_swap = next_base_swap
+                .preprocess_wire(&[&next_img], dtype)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            assert_eq!(
+                got_reconf, want,
+                "llava_next with_preprocessor_config {dtype}"
+            );
+            assert_eq!(got_swap, want, "llava_next base swap {dtype}");
         }
 
         // F32Formula::for_table refuses any single-field mismatch (scale, offset[0..3], divisor[0..3]).
