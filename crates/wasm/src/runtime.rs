@@ -116,12 +116,16 @@ impl WasmRuntime {
     }
 }
 
-fn map_wasm_error(e: wasmtime::Error, timeout_ms: u64) -> WasmError {
+fn map_wasm_error(
+    e: wasmtime::Error,
+    timeout_ms: u64,
+    fallback: fn(String) -> WasmRuntimeError,
+) -> WasmError {
     // Wasmtime uses Trap::Interrupt for epoch-based interruptions.
     if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
         WasmError::from(WasmRuntimeError::Timeout(timeout_ms))
     } else {
-        WasmError::from(WasmRuntimeError::CallFailed(e.to_string()))
+        WasmError::from(fallback(e.to_string()))
     }
 }
 
@@ -359,10 +363,6 @@ impl WasmThreadPool {
         let deadline_epochs = (config.max_execution_time_ms / EPOCH_INTERVAL_MS).max(1);
         store.set_epoch_deadline(deadline_epochs);
 
-        store.epoch_deadline_callback(|_store| {
-            Err(wasmtime::Error::msg("execution time limit exceeded"))
-        });
-
         match (attach_point, &input) {
             (
                 WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
@@ -392,7 +392,13 @@ impl WasmThreadPool {
         // Instantiate component (must use async instantiation when async support is enabled)
         let bindings = Smg::instantiate_async(&mut store, &component, linker)
             .await
-            .map_err(|e| WasmError::from(WasmRuntimeError::InstanceCreateFailed(e.to_string())))?;
+            .map_err(|e| {
+                map_wasm_error(
+                    e,
+                    config.max_execution_time_ms,
+                    WasmRuntimeError::InstanceCreateFailed,
+                )
+            })?;
         let action = match input {
             WasmComponentInput::MiddlewareRequest(request) => {
                 bindings
@@ -407,7 +413,13 @@ impl WasmThreadPool {
                     .await
             }
         }
-        .map_err(|e| map_wasm_error(e, config.max_execution_time_ms))?;
+        .map_err(|e| {
+            map_wasm_error(
+                e,
+                config.max_execution_time_ms,
+                WasmRuntimeError::CallFailed,
+            )
+        })?;
 
         Ok(WasmComponentOutput::MiddlewareAction(action))
     }
