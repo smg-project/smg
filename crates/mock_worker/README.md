@@ -444,7 +444,8 @@ batched prefills (`prefill_pass_ms: {"intercept_ms", "ms_per_token"}`, from a
 concurrent sweep): a lone request costs its table value, a pass that prefills
 several requests costs the pass-total form and never less than the table
 value of its largest request; or, without a table, from the polynomial
-`prefill_fit_ms` / `prefill_ms` (`{"a","b","c"}` or `[a,b,c]`). Decode comes
+`prefill_fit_ms` / `prefill_ms` (`{"a","b","c"}` or `[a,b,c]`). A prefill
+point table that repeats a token count fails the load. Decode comes
 either from an optional point table over the number of requests decoding
 together (`decode_table_vs_batch_ms: [[batch, ms], ...]`, at least two
 two-number pairs with distinct `batch >= 1` and `ms >= 0`, paired with a
