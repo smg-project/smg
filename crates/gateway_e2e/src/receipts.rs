@@ -43,9 +43,11 @@ impl Sent {
         self.echoed_id.as_deref().unwrap_or(&self.id)
     }
 
-    /// The base key SMG's gRPC routers stamp on wire receipts: `body.rid`, else the effective ID.
-    pub(crate) fn wire_key(&self) -> &str {
-        self.rid.as_deref().unwrap_or_else(|| self.effective_id())
+    /// The wire key this request owns: `body.rid` (even empty), else a non-empty effective ID.
+    pub(crate) fn wire_key(&self) -> Option<&str> {
+        self.rid
+            .as_deref()
+            .or_else(|| Some(self.effective_id()).filter(|id| !id.is_empty()))
     }
 }
 
@@ -87,6 +89,8 @@ pub struct Receipts {
     pub unmatched: Vec<Receipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ambiguous: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grpc: bool,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +103,8 @@ struct ReceiptsRepr {
     unmatched: Vec<Receipt>,
     #[serde(default)]
     ambiguous: BTreeMap<String, String>,
+    #[serde(default)]
+    grpc: bool,
 }
 
 impl From<ReceiptsRepr> for Receipts {
@@ -108,11 +114,17 @@ impl From<ReceiptsRepr> for Receipts {
             by_id: raw.by_id,
             unmatched: raw.unmatched,
             ambiguous: raw.ambiguous,
+            grpc: raw.grpc,
             ..Self::default()
         };
         let owners = owner_maps(&receipts.sent);
-        let (notes, by_sent, unowned) =
-            classify_ambiguity(&receipts.sent, &owners, &receipts.unmatched, None);
+        let (notes, by_sent, unowned) = classify_ambiguity(
+            &receipts.sent,
+            &owners,
+            &receipts.unmatched,
+            receipts.grpc,
+            None,
+        );
         receipts.ambiguous_notes = notes;
         receipts.ambiguous_by_sent = by_sent;
         receipts.unowned = unowned;
@@ -219,7 +231,13 @@ impl Receipts {
 
         let owners = owner_maps(&self.sent);
         for receipt in receipts {
-            match resolve(&receipt, &owners.http, &owners.effective, &owners.wire) {
+            match resolve(
+                &receipt,
+                &owners.http,
+                &owners.effective,
+                &owners.wire,
+                self.grpc,
+            ) {
                 Resolved::Matched(idx) => self.by_sent[idx].push(receipt),
                 Resolved::AmbiguousKey(..)
                 | Resolved::AmbiguousOverlap { .. }
@@ -232,6 +250,7 @@ impl Receipts {
             &self.sent,
             &owners,
             &self.unmatched,
+            self.grpc,
             Some(&mut self.ambiguous),
         );
         self.ambiguous_notes = notes;
@@ -312,12 +331,10 @@ impl Receipts {
 
     /// Unowned receipts that could belong to `id`; empty if `id` already has one.
     pub fn unowned_for(&self, id: &str) -> impl Iterator<Item = &Receipt> {
-        let idx = if self.of(id).is_empty() {
-            &self.unowned[..]
-        } else {
-            &[]
-        };
-        idx.iter().filter_map(|&i| self.unmatched.get(i))
+        let idx = self.of(id).is_empty().then_some(self.unowned.as_slice());
+        idx.into_iter()
+            .flatten()
+            .filter_map(|&i| self.unmatched.get(i))
     }
 
     /// Number of worker arrivals recorded for `id`.
@@ -411,8 +428,7 @@ fn owner_maps(sent: &[Sent]) -> OwnerMaps<'_> {
                 record_owner(&mut owners.http, echoed, idx);
             }
         }
-        let wire_key = entry.wire_key();
-        if !wire_key.is_empty() || entry.rid.is_some() {
+        if let Some(wire_key) = entry.wire_key() {
             record_owner(&mut owners.wire, wire_key, idx);
         }
     }
@@ -423,6 +439,7 @@ fn classify_ambiguity(
     sent: &[Sent],
     owners: &OwnerMaps<'_>,
     unmatched: &[Receipt],
+    grpc: bool,
     mut public_map: Option<&mut BTreeMap<String, String>>,
 ) -> (Vec<String>, Vec<Option<usize>>, Vec<usize>) {
     let mut notes = Vec::new();
@@ -470,7 +487,7 @@ fn classify_ambiguity(
     }
 
     for (idx, receipt) in unmatched.iter().enumerate() {
-        match resolve(receipt, &owners.http, &owners.effective, &owners.wire) {
+        match resolve(receipt, &owners.http, &owners.effective, &owners.wire, grpc) {
             Resolved::AmbiguousKey(key, ownership, kind) => {
                 let target = match kind {
                     AmbiguousKind::Http => &mut ambiguous_http_keys,
@@ -559,10 +576,9 @@ fn classify_ambiguity(
                     .and_then(|echoed| ambiguous_http_keys.get(echoed))
             })
             .or_else(|| {
-                let wire_key = entry.wire_key();
-                (!wire_key.is_empty() || entry.rid.is_some())
-                    .then(|| ambiguous_wire_keys.get(wire_key))
-                    .flatten()
+                entry
+                    .wire_key()
+                    .and_then(|key| ambiguous_wire_keys.get(key))
             });
         if let Some(&note_idx) = note_idx {
             by_sent[idx] = Some(note_idx);
@@ -746,6 +762,7 @@ fn resolve<'s, 'r>(
     http_owners: &HashMap<&'s str, Ownership>,
     effective_id_owners: &HashMap<&'s str, Ownership>,
     wire_owners: &HashMap<&'s str, Ownership>,
+    grpc: bool,
 ) -> Resolved<'s, 'r> {
     if let Some(id) = receipt.x_request_id.as_deref() {
         if let Some((&key, &ownership)) = http_owners.get_key_value(id) {
@@ -765,7 +782,7 @@ fn resolve<'s, 'r>(
             };
         }
     }
-    if receipt.request_id.is_empty() {
+    if !grpc && receipt.request_id.is_empty() {
         return Resolved::Unmatched;
     }
     resolve_wire_id(&receipt.request_id, wire_owners)

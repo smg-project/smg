@@ -1007,6 +1007,43 @@ fn attempts_and_in_turn_fail_on_ambiguity_when_an_empty_grpc_rid_batch_collides(
 }
 
 #[test]
+fn regular_grpc_empty_rid_warmup_does_not_fail_unrelated_refusal_attempts() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    let _warm = receipts.issue("warm", 0, None, false, None, Some(""));
+    let refused = receipts.issue("refused", 0, None, false, None, None);
+    receipts.ingest([Receipt {
+        worker: "w1".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: String::new(),
+        x_request_id: None,
+    }]);
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "refused".to_string(),
+            vec![Answer {
+                id: refused,
+                ..answer(429, None, 1)
+            }],
+        )]),
+        receipts,
+        ..Seen::default()
+    };
+    assert_eq!(
+        findings_among(
+            "[{ name: w1, wire: grpc }]",
+            &seen,
+            "  - answers: { of: refused, status: 429, attempts: 0 }"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn a_metric_with_of_reads_the_named_program_or_each_gateway_alone() {
     let seen = Seen {
         gateways: vec!["g1".to_string(), "g2".to_string()],

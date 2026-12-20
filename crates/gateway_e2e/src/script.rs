@@ -224,6 +224,7 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
     let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::new()));
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
+    seen.receipts.grpc = cell.workers.iter().any(crate::cell::Worker::speaks_grpc);
     reserve_explicit_ids(cell, bed, &mut seen.receipts);
     let step_result = run_steps(
         cell,

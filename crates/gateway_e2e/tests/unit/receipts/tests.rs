@@ -435,3 +435,55 @@ fn unowned_for_returns_only_ownerless_receipts_for_requests_without_their_own() 
     assert_eq!(shared_only.unmatched.len(), 1);
     assert_eq!(shared_only.unowned_for(&refused).count(), 0);
 }
+
+#[test]
+fn bare_empty_wire_id_resolves_only_for_grpc_empty_rid_owners() {
+    let mut solo = Receipts {
+        grpc: true,
+        ..Receipts::default()
+    };
+    let warm = solo.issue("warm", 0, None, false, None, Some(""));
+    let refused = solo.issue("refused", 0, None, false, None, None);
+    solo.ingest([receipt("w1", 1, 100, "", None)]);
+    assert_eq!(solo.workers_of(&warm), ["w1"]);
+    assert!(solo.unmatched.is_empty());
+    assert_eq!(solo.unowned_for(&refused).count(), 0);
+
+    // Two regular gRPC requests with empty rid share `""`, leaving it ambiguous rather than unowned.
+    let mut shared = Receipts {
+        grpc: true,
+        ..Receipts::default()
+    };
+    let w1 = shared.issue("warm", 0, None, false, None, Some(""));
+    let w2 = shared.issue("warm", 1, None, false, None, Some(""));
+    let refused = shared.issue("refused", 0, None, false, None, None);
+    shared.ingest([
+        receipt("w1", 1, 100, "", None),
+        receipt("w1", 2, 200, "", None),
+    ]);
+    assert!(shared.ambiguity(&w1).is_some());
+    assert!(shared.ambiguity(&w2).is_some());
+    assert_eq!(shared.unowned_for(&refused).count(), 0);
+    let back: Receipts = serde_json::from_str(&serde_json::to_string(&shared).unwrap()).unwrap();
+    assert!(back.grpc);
+    assert!(back.ambiguity(&w1).is_some());
+    assert_eq!(back.unowned_for(&refused).count(), 0);
+
+    // Without an explicit empty rid (even with empty x-request-id), bare `""` stays unowned on gRPC.
+    let mut stray = Receipts {
+        grpc: true,
+        ..Receipts::default()
+    };
+    let _empty_hdr = stray.issue("blank", 0, None, false, Some(""), None);
+    let refused = stray.issue("refused", 0, None, false, None, None);
+    stray.ingest([receipt("w1", 1, 100, "", None)]);
+    assert_eq!(stray.unowned_for(&refused).count(), 1);
+
+    // On HTTP (`grpc: false`), missing-ID receipts stay unowned even when another send has `rid: ""`.
+    let mut http = Receipts::default();
+    let with_rid = http.issue("warm", 0, None, false, None, Some(""));
+    let refused = http.issue("refused", 0, None, false, None, None);
+    http.ingest([receipt("w1", 1, 100, "", None)]);
+    assert_eq!(http.attempts(&with_rid), 0);
+    assert_eq!(http.unowned_for(&refused).count(), 1);
+}
