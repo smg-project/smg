@@ -488,7 +488,7 @@ impl Config {
             }
             // The decode fit was measured against the calibration's pool: a
             // smaller pool from the flags changes room, not step time.
-            if c.kv_capacity_tokens.is_some() {
+            if c.kv_capacity_tokens.is_some() && cfg.engine.timing.reads_utilisation() {
                 cfg.engine.decode_reference_tokens = c.kv_capacity_tokens;
             }
             if !overhead_given {
@@ -744,7 +744,7 @@ impl Config {
             }
         }
         let block = u64::from(self.engine.block_size);
-        let reads_utilisation = !matches!(self.engine.timing, TimingModel::Linear { .. });
+        let reads_utilisation = self.engine.timing.reads_utilisation();
         let fleet = self.engine.kv_capacity_tokens;
         let cap = self
             .engine
@@ -1082,8 +1082,8 @@ pub fn usage() -> String {
        --output-seed <request-id|prompt>  synthetic output identity (default request-id);\n\
                                 prompt ignores transport IDs for repeatable cross-router output\n\
        --timing <polynomial|linear|fit:<path>>  pass duration model (default polynomial);\n\
-                                fit:<path> reads a hardware calibration JSON (polynomials, KV capacity,\n\
-                                block size, per-request overhead; flags given explicitly win)\n\
+                                fit:<path> reads a hardware calibration JSON (point tables or polynomials,\n\
+                                KV capacity, block size, per-request overhead; flags given explicitly win)\n\
        --prefill-poly <a,b,c>   prefill ms = a + b*T + c*T^2 over uncached tokens T in the pass\n\
                                 (default 16.50142,1.518344e-2,4.209989e-7)\n\
        --decode-poly <a,b,c>    decode ms = max(1, a + b*u + c*u^2) over KV utilisation u\n\
@@ -1564,6 +1564,58 @@ mod tests {
             let err = zmq(worker).expect_err("not a rank of the process");
             assert!(err.contains("no worker of this process"), "{worker}: {err}");
         }
+    }
+
+    #[test]
+    fn fit_with_decode_table_skips_utilisation_cap_and_reference() {
+        let dir = tempfile::tempdir().expect("tempdir for calibration");
+        let fit = dir.path().join("fit-batch.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[1, 6], [8, 7], [32, 10], [128, 14]],
+                "kv_capacity_tokens": 393216}"#,
+        )
+        .expect("write calibration");
+        let timing = format!("fit:{}", fit.display());
+        let cfg = parse(&[
+            "--engine",
+            "realistic",
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--timing",
+            &timing,
+            "--kv-blocks",
+            "8192",
+            "--worker-kv-tokens",
+            "grpc:19000=400000",
+        ])
+        .expect("decode table reads no utilisation, so larger worker pool is allowed");
+        assert!(!cfg.engine.timing.reads_utilisation());
+        assert_eq!(cfg.engine.decode_reference_tokens, None);
+        assert_eq!(cfg.engine_for("grpc:19000").kv_capacity_tokens, 400_000);
+
+        let bad = dir.path().join("fit-bad.json");
+        std::fs::write(
+            &bad,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[0, 6], [8, 7]]}"#,
+        )
+        .expect("write bad calibration");
+        let err = parse(&[
+            "--engine",
+            "realistic",
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--timing",
+            &format!("fit:{}", bad.display()),
+        ])
+        .expect_err("zero batch in decode table is rejected");
+        assert!(err.contains("decode_table_vs_batch_ms"), "{err}");
     }
 
     #[test]
