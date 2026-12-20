@@ -12,7 +12,6 @@ use crate::{routers::grpc::backend_client::BasicWorkerBuilder, server::http_clie
 const CAUSE: &str = "error decoding response body: error reading a body from connection: \
                          connection reset";
 
-/// A worker whose breaker opens on the first failure.
 fn worker() -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("http://engine-under-test:8000")
@@ -33,8 +32,6 @@ fn cut(status: StatusCode) -> UpstreamCut {
     }
 }
 
-/// A call the client's own timeout ends: the listener's backlog takes
-/// the connect and nobody answers the request.
 async fn timed_out_call() -> reqwest::Error {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -49,7 +46,6 @@ async fn timed_out_call() -> reqwest::Error {
         .unwrap_err()
 }
 
-/// The source of a response to `route`, read from a fresh worker.
 fn source(route: &'static str) -> (RelaySource, Arc<dyn Worker>) {
     let worker = worker();
     (
@@ -58,8 +54,6 @@ fn source(route: &'static str) -> (RelaySource, Arc<dyn Worker>) {
     )
 }
 
-/// `cut` ends a chat stream read from a fresh worker: the worker, and the
-/// metrics as rendered.
 fn account(cut: &UpstreamCut) -> (Arc<dyn Worker>, String) {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -68,8 +62,6 @@ fn account(cut: &UpstreamCut) -> (Arc<dyn Worker>, String) {
     (worker, handle.render())
 }
 
-/// A call to a worker nobody listens at: the connect is refused, and the
-/// error carries the worker's URL as reqwest attaches it.
 async fn refused_call() -> (std::net::SocketAddr, reqwest::Error) {
     let refused = RefusedAddress::reserve();
     let addr = refused.addr();
@@ -85,9 +77,6 @@ async fn refused_call() -> (std::net::SocketAddr, reqwest::Error) {
     (addr, error)
 }
 
-/// The cause a client is told is the transport's reason and its chain, and
-/// never the worker's address reqwest puts in the outer error: the same
-/// words head a side's 502 and the error event that ends a cut stream.
 #[tokio::test]
 async fn the_cause_of_a_failed_call_names_the_reason_and_not_the_worker() {
     let (addr, error) = refused_call().await;
@@ -105,8 +94,6 @@ async fn the_cause_of_a_failed_call_names_the_reason_and_not_the_worker() {
     assert!(!event.contains(&addr.to_string()), "{event}");
 }
 
-/// The cause of a failed call is written into the one text it returns: no
-/// error of the chain, and not the url it leaves out, takes a text of its own.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -132,7 +119,6 @@ async fn the_cause_of_a_failed_call_is_written_into_one_text() {
     );
 }
 
-/// The rendered sample line of `family` with all of `labels`, if any.
 fn sample<'a>(rendered: &'a str, family: &str, labels: &[&str]) -> Option<&'a str> {
     rendered.lines().find(|line| {
         line.starts_with(&format!("{family}{{")) && labels.iter().all(|label| line.contains(label))
@@ -204,8 +190,6 @@ fn a_timeout_mid_body_counts_as_a_timeout() {
     );
 }
 
-/// The decode side of a disaggregated pair is charged as the decode
-/// worker's failure, under the disaggregated router's labels.
 #[test]
 fn a_cut_on_the_decode_side_is_counted_under_the_disaggregated_router_s_labels() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -273,9 +257,6 @@ fn the_event_of_an_openai_style_stream_is_a_stream_error_followed_by_done() {
     assert_eq!(done, "data: [DONE]\n\n");
 }
 
-/// The request's own timeout names itself in the event of an
-/// OpenAI-style stream, as its 504 does on a unary answer; a refused
-/// connect and a cut of any other kind have no code.
 #[tokio::test]
 async fn the_event_of_a_stream_the_request_timeout_cut_names_the_timeouts_code() {
     let (source, _worker) = source("/v1/chat/completions");
@@ -298,8 +279,6 @@ async fn the_event_of_a_stream_the_request_timeout_cut_names_the_timeouts_code()
     }
 }
 
-/// The Messages API's error event has no code field: the request
-/// timeout ends its stream with the event of any other cut.
 #[tokio::test]
 async fn the_event_of_a_messages_stream_the_request_timeout_cut_has_no_code() {
     let (source, _worker) = source("/v1/messages");
@@ -332,8 +311,6 @@ fn the_event_of_a_messages_stream_is_the_api_s_error_event_without_done() {
     assert!(!text.contains("[DONE]"), "{text:?}");
 }
 
-/// After a partial line the event opens a frame of its own; on a
-/// boundary it is written as it is.
 #[test]
 fn the_event_that_ends_a_cut_opens_a_frame_after_a_partial_line() {
     let (source, _worker) = source("/v1/chat/completions");
@@ -348,7 +325,6 @@ fn the_event_that_ends_a_cut_opens_a_frame_after_a_partial_line() {
     assert_eq!(&after_partial[2..], &source.error_event(&cut)[..]);
 }
 
-/// The boundary is read from the last bytes sent, across chunks.
 #[test]
 fn the_frame_boundary_is_read_from_the_last_bytes_sent() {
     let mut tail = SentTail::default();

@@ -45,7 +45,6 @@ fn default_model_type() -> ModelType {
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ModelCard {
-    // === Identity ===
     /// Primary model ID (e.g., "meta-llama/Llama-3.1-8B-Instruct")
     pub id: String,
 
@@ -57,7 +56,6 @@ pub struct ModelCard {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
 
-    // === Capabilities ===
     /// Supported endpoint types (bitflags)
     #[serde(default = "default_model_type")]
     pub model_type: ModelType,
@@ -79,7 +77,6 @@ pub struct ModelCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u32>,
 
-    // === Tokenization & Parsing ===
     /// Path to tokenizer (e.g., HuggingFace model ID or local path)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer_path: Option<String>,
@@ -134,8 +131,6 @@ impl ModelCard {
             num_labels: 0,
         }
     }
-
-    // === Builder-style methods ===
 
     /// Set the display name
     pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
@@ -227,8 +222,6 @@ impl ModelCard {
         self.num_labels = num_labels;
         self
     }
-
-    // === Query methods ===
 
     /// Check if this model matches the given ID (including aliases)
     pub fn matches(&self, model_id: &str) -> bool {

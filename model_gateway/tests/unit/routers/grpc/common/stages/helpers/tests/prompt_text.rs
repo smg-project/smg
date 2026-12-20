@@ -1,6 +1,3 @@
-//! Whether a wire request carries the prompt text: never for a text-only request, kept when the
-//! request has media.
-
 use super::wire_prompt_text;
 
 #[test]

@@ -19,8 +19,7 @@ async fn bytes_are_held_until_the_permit_drops() {
 #[tokio::test(start_paused = true)]
 async fn a_request_above_the_whole_budget_is_refused_at_once() {
     let inflight = quick(4096);
-    // Virtual time: a wait in the gate would advance it, a held test
-    // thread cannot.
+    // Virtual time: a wait in the gate would advance it, a held test thread cannot.
     let started = tokio::time::Instant::now();
     assert_eq!(
         inflight.reserve(5000).await.unwrap_err(),
@@ -30,8 +29,6 @@ async fn a_request_above_the_whole_budget_is_refused_at_once() {
     assert!(inflight.reserve(0).await.is_ok());
 }
 
-/// A budget that is not a whole number of units is enforced at the value
-/// below it, so the gateway never admits more than it was told to.
 #[tokio::test]
 async fn a_budget_between_units_is_rounded_down() {
     let inflight = quick(4097);
@@ -50,9 +47,6 @@ async fn a_budget_between_units_is_rounded_down() {
     assert!(under_one_unit.reserve(0).await.is_ok());
 }
 
-/// Queued requests still hold their media, so the gateway turns arrivals
-/// away once the queue is as heavy as the budget rather than letting the
-/// two of them add up without limit.
 #[tokio::test(start_paused = true)]
 async fn arrivals_past_a_budget_of_waiting_are_refused_without_waiting() {
     let inflight = Arc::new(MultimodalInflight::new(4096).with_wait(Duration::from_secs(5)));
@@ -66,8 +60,7 @@ async fn arrivals_past_a_budget_of_waiting_are_refused_without_waiting() {
         let inflight = Arc::clone(&inflight);
         async move { inflight.reserve(4096).await }
     });
-    // The paused clock passes this sleep only once the queued request
-    // has registered and waits.
+    // The paused clock passes this sleep only once the queued request has registered and waits.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let started = tokio::time::Instant::now();
@@ -81,8 +74,6 @@ async fn arrivals_past_a_budget_of_waiting_are_refused_without_waiting() {
     assert!(queued.await.unwrap().is_ok());
 }
 
-/// The 429 names its back-off: `Retry-After`, as the gateway's other
-/// sheds answer. The 413 is final for that payload and carries none.
 #[tokio::test]
 async fn the_busy_refusal_says_when_to_retry() {
     let inflight = quick(4096);
@@ -133,8 +124,6 @@ async fn refusals_answer_413_and_429_and_no_budget_means_a_counting_permit() {
     assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
-/// The gauge follows the bytes the permits hold: with a budget the
-/// reserved bytes, without one the counted bytes, both off at the drop.
 #[test]
 fn the_inflight_gauge_follows_the_permits_bytes() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

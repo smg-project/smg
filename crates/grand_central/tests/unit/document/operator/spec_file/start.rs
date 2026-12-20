@@ -1,14 +1,5 @@
-//! The start: the file as it stands and the links of a mounted file. A
-//! start refused: a file that is not there, a directory, a file over the
-//! bound, a document the validator refuses. Also a start on the spec a
-//! gateway writes for the manual policy.
-
 use super::*;
 
-/// The start reads the file as it stands: a document with no line is
-/// generation 1 and a written line is the number, in the form the
-/// file's name says. A file of exactly the bound starts: the bound is
-/// the largest document.
 #[test]
 fn a_start_applies_the_file_as_it_stands() {
     let bed = bed(LEAST_LOAD.as_bytes());
@@ -28,8 +19,6 @@ fn a_start_applies_the_file_as_it_stands() {
     assert_eq!(bed.answered().2.len(), bound);
 }
 
-/// A mounted ConfigMap's file is a link through `..data` into a
-/// version's directory: the start follows it.
 #[cfg(unix)]
 #[test]
 fn a_start_follows_the_links_of_a_mounted_file() {
@@ -46,9 +35,6 @@ fn a_start_follows_the_links_of_a_mounted_file() {
     assert_eq!(bed.answered().2, with_line(RANDOM, 6));
 }
 
-/// A file that is not there, a directory, a file over the bound (by its
-/// size, unread) and a document the validator refuses each refuse the
-/// start by name; nothing is applied and nothing counted.
 #[test]
 fn a_start_refuses_a_file_it_cannot_run() {
     let bed = bed(b"");
@@ -86,19 +72,6 @@ fn a_start_refuses_a_file_it_cannot_run() {
     assert_eq!((bed.generation(), bed.rejected()), (0, 0));
 }
 
-/// A start takes the policy spec a gateway writes for the manual policy on
-/// a pair's two sides of its encode mode. The start checks it as a
-/// controller does: in the stock catalog of a host whose leases are on
-/// file. The spec binds three sides under the manual preset's rule, which
-/// tells its stages.
-///
-/// Under a rule that keeps what it places from the profile the same spec
-/// starts too: a controller's file keeps a word for each side of a pair,
-/// and an encode request's pair is filed as a pair's is.
-///
-/// The settings write that spec:
-/// `the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides` in
-/// `crates/grand_central/tests/unit/document/routing_settings/tests.rs`.
 #[test]
 fn a_start_takes_a_sessions_rule_under_three_sides_as_a_controller_checks_it() {
     let mut bed = bed(b"");
@@ -106,6 +79,8 @@ fn a_start_takes_a_sessions_rule_under_three_sides_as_a_controller_checks_it() {
     let store = Arc::new(MemoryStore::new());
     let validate = AppliedSpec::validate_digested;
     bed.generations = Arc::new(Generations::validating(store, catalog, validate, None));
+    // The spec the routing settings write in
+    // `the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides`.
     let manual = PolicySpec::preset("manual").expect("a preset of this build");
     let mut spec = PolicySpec::epd_presets("consistent_hashing", "manual", "manual")
         .expect("the mode's presets");

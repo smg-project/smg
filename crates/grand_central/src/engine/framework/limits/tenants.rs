@@ -1,5 +1,3 @@
-//! The table of a limit by tenant: its shards, and the counters they hold.
-
 use std::{
     collections::hash_map::Entry,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -16,19 +14,12 @@ use super::{
 #[cfg(doc)]
 use super::{Charged, Limit};
 
-/// The shards of one limit's table: requests of different tenants seldom
-/// meet on one lock, and the upkeep's pass holds one shard's lock at a
-/// time.
 pub(super) const SHARDS: usize = 16;
 
-/// One shard of a limit's table, on cache lines of its own: a request
-/// whose tenant falls in the next shard writes neither this shard's lock
-/// nor its map's header.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 pub(super) struct Shard<const N: usize>(Mutex<Counted<N>>);
 
-/// A shard inherits the refund restriction separately from its local count.
 #[derive(Debug)]
 struct Counted<const N: usize> {
     counters: FxHashMap<u64, Counter<N>>,
@@ -50,14 +41,8 @@ impl<const N: usize> Default for Counted<N> {
     }
 }
 
-/// The counters of one limit by tenant: [`SHARDS`] maps by a tenant's
-/// fingerprint, and how many counters they hold together.
-///
-/// The count is exact. A new tenant takes its place by one compare and
-/// swap before its counter enters a map, so the maps never hold more than
-/// [`TENANTS`] together. A counter the upkeep's pass drops gives its place
-/// back behind the drop: between the two a new tenant may pass uncounted
-/// where a place was about to be free, and none is counted past the bound.
+/// The count is exact: a new tenant takes its place by compare and swap before its counter enters a
+/// map, and a dropped counter gives its place back after the drop.
 #[derive(Debug, Default)]
 pub(super) struct Tenants<const N: usize> {
     shards: [Shard<N>; SHARDS],
@@ -74,12 +59,8 @@ impl<const N: usize> Tenants<N> {
         &self.shards[Self::index(tenant)]
     }
 
-    /// Judges one request of `tenant` with `tokens` tokens at `now` under
-    /// its shard's lock, and counts the answer there. A tenant the table
-    /// does not hold takes a place first, and passes uncounted where the
-    /// table is full. Beside [`Answer::WouldRefuse`] stands the amount that
-    /// the request lacked ([`Judged::count`]), and beside each other answer
-    /// none: the caller tells it with the lock free again.
+    /// The amount the request lacked stands beside [`Answer::WouldRefuse`] alone; the caller tells
+    /// it with the lock free again.
     pub(super) fn charge(
         &self,
         tenant: u64,
@@ -111,25 +92,13 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Takes a place for a new tenant's counter. `false` where the table
-    /// holds [`TENANTS`] already.
     fn takes_place(&self) -> bool {
         let place = |held: usize| (held < TENANTS).then_some(held + 1);
         self.held.try_update(Relaxed, Relaxed, place).is_ok()
     }
 
-    /// Looks at the request `ask` states under its tenant's shard's lock,
-    /// as a limit that enforces does ([`Limit::enforce`]), holds the lock
-    /// while the limits behind it answer (`rest`), and settles the request
-    /// there.
-    /// Returns what those limits answer with this limit's part in it
-    /// ([`Passed`]), and whether the request passed this limit uncounted
-    /// past the table's bound.
-    ///
-    /// A tenant the table does not hold has its whole budget. It takes
-    /// its place only where it is charged, so a request that is refused
-    /// leaves no counter behind. Where the table is full it is not judged:
-    /// it passes uncounted, as under a limit that does not enforce.
+    /// Judges for [`Limit::enforce`]: a new tenant takes its place only where charged, so a refused
+    /// request leaves no counter; a full table passes it uncounted.
     pub(super) fn enforce<W: Marks, S: Size>(
         &self,
         budget: &Budget,
@@ -178,19 +147,8 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Trues `tenant`'s counter up at `now` by what `end` states, under
-    /// its shard's lock ([`Counter::true_up`]), and counts the end's
-    /// tokens there by kind ([`tell`]). A tenant the table does not hold
-    /// has its whole budget: nothing is given back to it, and a debt takes
-    /// a place for its counter first. Where the table is full the debt is
-    /// dropped, as a new tenant's charge is there.
-    ///
-    /// `again` says a word made again ([`Charged::again`]), which cannot
-    /// say whether the table counted its request. So a shard that has
-    /// passed a tenant uncounted gives such a word nothing back: the
-    /// tenant's counter there may be another request's, made since. The
-    /// rule also covers passes on the preceding leader. A debt is taken
-    /// as ever ([`TakingAlone`]).
+    /// A word made again ([`Charged::again`]) cannot say whether its request was counted, so a
+    /// shard that passed a tenant uncounted (here or on the preceding leader) refunds it nothing.
     pub(super) fn true_up(
         &self,
         tenant: u64,
@@ -207,7 +165,6 @@ impl<const N: usize> Tenants<N> {
             told,
             ..
         } = &mut *shard;
-        // As a limit by admission does: the plain slot writes no kind.
         if N == EVERY {
             tell(told, end);
         }
@@ -218,11 +175,6 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Settles what `end` takes, and nothing that it would give back
-    /// ([`TakingAlone`]), in the counter of `tenant` among `counters`: the
-    /// end of a word made again, in a shard that has passed a tenant
-    /// uncounted ([`Self::true_up`]). Out of line: such a shard is rare, and
-    /// every other end runs no instruction of the parts held to zero.
     #[cold]
     #[inline(never)]
     fn settle_taking(
@@ -239,8 +191,6 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Settles `end` in the counter of `tenant` among `counters`, a
-    /// shard's own under its lock ([`Self::true_up`]).
     fn settle_end(
         &self,
         counters: &mut FxHashMap<u64, Counter<N>>,
@@ -283,16 +233,14 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Drop refilled counters one shard at a time. Return places under its
-    /// lock so a concurrent install cannot replace `held` before the debit.
-    /// A shard down to a quarter of its slots releases spare capacity so
-    /// the table shrinks as tenants leave.
-    pub(super) fn sweep(&self, budget: &Budget, now: u64) {
+    /// Return places under the shard's lock so a concurrent install cannot replace `held` before
+    /// the debit.
+    pub(super) fn sweep<'a>(&self, budget: impl Fn(u64) -> &'a Budget, now: u64) {
         for shard in &self.shards {
             let mut shard = shard.0.lock();
             let counters = &mut shard.counters;
             let held = counters.len();
-            counters.retain(|_, counter| !counter.filled(budget, now));
+            counters.retain(|tenant, counter| !counter.filled(budget(*tenant), now));
             let dropped = held - counters.len();
             if dropped != 0 && counters.len().saturating_mul(4) <= counters.capacity() {
                 counters.shrink_to_fit();
@@ -303,14 +251,11 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Runs `turn` with every shard's lock held.
     pub(super) fn locked<R>(&self, turn: impl FnOnce() -> R) -> R {
         let _held = self.shards.each_ref().map(|shard| shard.0.lock());
         turn()
     }
 
-    /// What the shards counted together: the requests judged, those passed
-    /// uncounted past the bound, the counters held and the tokens told.
     pub(super) fn totals(&self) -> (Judged<N>, u64, usize, Told) {
         let (mut judged, mut past_bound) = (Judged::default(), 0);
         let mut told = Told::default();
@@ -325,10 +270,6 @@ impl<const N: usize> Tenants<N> {
         (judged, past_bound, self.held.load(Relaxed), told)
     }
 
-    /// Every counter with its tenant, in the tenants' order, and the mask
-    /// of the shards that give a word made again nothing back
-    /// ([`Self::true_up`]). `None` where the shards hold more than
-    /// [`TENANTS`] together.
     #[cfg(feature = "controller")]
     pub(super) fn rows(&self) -> Option<(Vec<(u64, Counter<N>)>, u32)> {
         let mut rows = Vec::with_capacity(self.held.load(Relaxed));
@@ -347,9 +288,6 @@ impl<const N: usize> Tenants<N> {
         Some((rows, blocked))
     }
 
-    /// Fills a table no request reaches yet with `rows`, and marks the
-    /// shards of `refund_mask` as ones that give a word made again nothing
-    /// back. `false` where a tenant comes twice.
     #[cfg(feature = "controller")]
     pub(super) fn fill(
         &mut self,
@@ -370,8 +308,6 @@ impl<const N: usize> Tenants<N> {
         true
     }
 
-    /// Takes over the counters, the refund marks and the places of `next`,
-    /// a table no request reaches, under every shard's lock.
     #[cfg(feature = "controller")]
     pub(super) fn take_over(&self, next: &mut Self) {
         let mut locked = self.shards.each_ref().map(|shard| shard.0.lock());

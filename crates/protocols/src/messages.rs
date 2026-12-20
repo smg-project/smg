@@ -32,10 +32,6 @@ use crate::{
     validated::Normalizable,
 };
 
-// ============================================================================
-// Request Types
-// ============================================================================
-
 /// Request to create a message using the Anthropic Messages API.
 ///
 /// This is the main request type for `/v1/messages` endpoint.
@@ -89,7 +85,6 @@ pub struct CreateMessageRequest {
     /// Use nucleus sampling.
     pub top_p: Option<f64>,
 
-    // Beta features
     /// The container for code execution to reuse (beta): its id, or its
     /// configuration.
     pub container: Option<MessagesContainer>,
@@ -120,7 +115,7 @@ pub struct CreateMessageRequest {
     pub output_format: Option<Box<OutputFormat>>,
 
     /// Additional fields not explicitly defined above (e.g. beta features like
-    /// context_management). Captured and forwarded to backends.
+    /// `context_management`), preserved across JSON serialization.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -390,8 +385,6 @@ impl CreateMessageRequest {
 impl GenerationRequest for CreateMessageRequest {
     fn cache_partition(&self) -> CachePartition<'_> {
         CachePartition {
-            // Engine extensions in the passthrough map, forwarded to the
-            // backend as-is.
             cache_salt: self.other.get("cache_salt").and_then(Value::as_str),
             extra_key: self.other.get("extra_key").and_then(Value::as_str),
             lora_path: self.other.get("lora_path").and_then(Value::as_str),
@@ -586,9 +579,8 @@ fn fold_document_block(state: u64, doc: &DocumentBlock, budget: &mut usize) -> u
             match content {
                 DocumentContent::String(text) => fold_sampled(fnv1a(state, &[0]), text, budget),
                 DocumentContent::Blocks(blocks) => {
-                    // Reserve at least 16 bytes per sampled block (8 bytes for
-                    // node/recursion overhead + at least 8 bytes for payload) so
-                    // high block counts never starve block content to zero bytes.
+                    // Reserve at least 16 bytes per sampled block (8 for node/recursion overhead, 8
+                    // for payload) so high block counts never starve block content to zero bytes.
                     const MIN_BLOCK_BUDGET: usize = 16;
                     let length = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
                     let mut state = fnv1a(fnv1a(state, &[1]), &length.to_le_bytes());
@@ -675,9 +667,8 @@ fn validate_message_request(req: &CreateMessageRequest) -> Result<(), validator:
         return Ok(());
     };
 
-    // A continue request of a message thread sends no tools: the thread
-    // keeps the create request's, and the choice is judged against them on
-    // the conversation the gateway rebuilds.
+    // A continue request of a message thread sends no tools: the thread keeps the create request's,
+    // and the choice is judged against them on the conversation the gateway rebuilds.
     if matches!(req.thread, Some(MessageThread::Continue { .. })) {
         return Ok(());
     }
@@ -852,10 +843,6 @@ impl<'de> Deserialize<'de> for InputContent {
         )
     }
 }
-
-// ============================================================================
-// Input Content Blocks
-// ============================================================================
 
 /// Input content block types
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1359,10 +1346,6 @@ pub struct SearchResultLocationCitation {
     pub end_block_index: u32,
 }
 
-// ============================================================================
-// Tool Definitions
-// ============================================================================
-
 /// Tool definition
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
@@ -1420,9 +1403,8 @@ pub struct CustomTool {
     pub extra: Map<String, Value>,
 }
 
-// The maps keep the client's key order: the schema is rendered into the
-// prompt, so a reordered schema changes the prompt (and its prefix-cache key)
-// from one request to the next.
+// The maps keep the client's key order: the schema is rendered into the prompt, so a reordered
+// schema changes the prompt and its prefix-cache key.
 /// JSON Schema for tool input
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1588,10 +1570,6 @@ pub struct UserLocation {
     pub timezone: Option<String>,
 }
 
-// ============================================================================
-// Tool Choice
-// ============================================================================
-
 /// How the model should use the provided tools
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1647,10 +1625,6 @@ impl From<&ToolChoice> for common::ToolChoice {
         }
     }
 }
-
-// ============================================================================
-// Thinking Configuration
-// ============================================================================
 
 /// Configuration for extended thinking
 #[serde_with::skip_serializing_none]
@@ -1783,10 +1757,6 @@ impl<'de> Deserialize<'de> for ThinkingDisplay {
         deserializer.deserialize_str(DisplayVisitor)
     }
 }
-
-// ============================================================================
-// Response Types
-// ============================================================================
 
 /// Response message from the API
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2060,10 +2030,6 @@ pub struct ServerToolUsage {
     pub web_search_requests: u32,
 }
 
-// ============================================================================
-// Streaming Event Types
-// ============================================================================
-
 /// Server-sent event wrapper
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2180,10 +2146,6 @@ pub enum ContentBlockDelta {
     CitationsDelta { citation: Citation },
 }
 
-// ============================================================================
-// Error Types
-// ============================================================================
-
 /// Error response
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(rename = "MessagesErrorResponse")]
@@ -2266,10 +2228,6 @@ pub enum ApiError {
     ApiError { message: String },
     OverloadedError { message: String },
 }
-
-// ============================================================================
-// Count Tokens Types
-// ============================================================================
 
 /// Request to count tokens in a message
 #[serde_with::skip_serializing_none]
@@ -2392,10 +2350,6 @@ impl GenerationRequest for CountMessageTokensRequest {
 pub struct CountMessageTokensResponse {
     pub input_tokens: u32,
 }
-
-// ============================================================================
-// Model Info Types
-// ============================================================================
 
 /// A model entry of the Anthropic-shaped inventory, the public API's
 /// `ModelInfo`: every field of the contract, the ones a served model has no
@@ -2569,6 +2523,12 @@ impl ListModelsQuery {
         }
         query.finish()
     }
+
+    fn is_active(&self) -> bool {
+        self.lifecycle
+            .as_deref()
+            .is_none_or(|stage| stage == "active")
+    }
 }
 
 /// List of models response
@@ -2582,40 +2542,59 @@ pub struct ListModelsResponse {
 
 impl ListModelsResponse {
     /// The page `query` asks of the inventory, deduplicated by model id (the
-    /// first card of an id wins) in the order given: the first `limit`
-    /// entries, the ones after the `after_id` entry or the ones just before
-    /// the `before_id` entry, with the page markers the public list carries;
-    /// `has_more` says whether the inventory goes on past the page in the
-    /// direction read. Every served model is `active`, so another
-    /// `lifecycle` keeps nothing. A cursor that names no entry is the
-    /// refusal's message.
+    /// first card of an id wins) in the order given: [`Self::page_of`] over
+    /// the entries of `cards`.
     pub fn from_model_cards(
         cards: impl IntoIterator<Item = ModelCard>,
         query: &ListModelsQuery,
     ) -> Result<Self, String> {
+        if !query.is_active() {
+            return Self::page_of_with(&[], query, |_| None);
+        }
+        let cursor = query.after_id.as_deref().or(query.before_id.as_deref());
+        let mut cursor_pos = None;
         let mut seen = HashSet::new();
-        let entries: Vec<ModelInfo> = cards
-            .into_iter()
-            .filter(|card| seen.insert(card.id.clone()))
-            .filter(|_| {
-                query
-                    .lifecycle
-                    .as_deref()
-                    .is_none_or(|stage| stage == "active")
-            })
-            .map(|card| ModelInfo::from_model_card(&card))
-            .collect();
+        let mut entries = Vec::new();
+        for card in cards {
+            if seen.insert(card.id.clone()) {
+                if cursor == Some(card.id.as_str()) {
+                    cursor_pos = Some(entries.len());
+                }
+                entries.push(ModelInfo::from_model_card(&card));
+            }
+        }
+        Self::page_of_with(&entries, query, |_| cursor_pos)
+    }
+
+    /// Pages deduplicated `entries` by `query` (`limit`, `after_id`, `before_id`, `lifecycle`).
+    /// Served models are `active`, so other lifecycles yield an empty page; an unknown cursor
+    /// returns the refusal message. Only the requested slice is copied.
+    pub fn page_of(entries: &[ModelInfo], query: &ListModelsQuery) -> Result<Self, String> {
+        Self::page_of_with(entries, query, |id| {
+            entries.iter().position(|entry| entry.id == id)
+        })
+    }
+
+    /// Like [`Self::page_of`], resolving a cursor id to its row index through `position_of`.
+    /// Returns an unknown-cursor error when `position_of` misses or points past or away from `id`.
+    pub fn page_of_with(
+        entries: &[ModelInfo],
+        query: &ListModelsQuery,
+        position_of: impl FnOnce(&str) -> Option<usize>,
+    ) -> Result<Self, String> {
+        let entries = if query.is_active() { entries } else { &[] };
         let position = |field: &str, id: &str| {
-            entries
-                .iter()
-                .position(|entry| entry.id == id)
+            (!entries.is_empty())
+                .then_some(id)
+                .and_then(position_of)
+                .filter(|&index| entries.get(index).is_some_and(|entry| entry.id == id))
                 .ok_or_else(|| format!("{field}: no model {id:?} in the list"))
         };
         let limit = query.limit();
         let (start, end, has_more) = match (&query.after_id, &query.before_id) {
             (Some(after), _) => {
                 let start = position("after_id", after)? + 1;
-                let end = entries.len().min(start + limit);
+                let end = entries.len().min(start.saturating_add(limit));
                 (start, end, end < entries.len())
             }
             (None, Some(before)) => {
@@ -2628,7 +2607,7 @@ impl ListModelsResponse {
                 (0, end, end < entries.len())
             }
         };
-        let data: Vec<ModelInfo> = entries.into_iter().skip(start).take(end - start).collect();
+        let data = entries[start..end].to_vec();
         Ok(Self {
             first_id: data.first().map(|m| m.id.clone()),
             last_id: data.last().map(|m| m.id.clone()),
@@ -2637,10 +2616,6 @@ impl ListModelsResponse {
         })
     }
 }
-
-// ============================================================================
-// Beta Features - Container & MCP Configuration
-// ============================================================================
 
 /// The request's container (beta), in either form the public API takes: the
 /// id of a container to reuse, or its configuration. It is read by hand, as
@@ -2728,10 +2703,6 @@ pub struct McpToolConfiguration {
     pub allowed_tools: Option<Vec<String>>,
 }
 
-// ============================================================================
-// Beta Features - MCP Tool Types
-// ============================================================================
-
 /// MCP tool use block (beta) - for assistant messages
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct McpToolUseBlock {
@@ -2811,10 +2782,6 @@ pub struct McpToolConfig {
     /// Whether to defer loading
     pub defer_loading: Option<bool>,
 }
-
-// ============================================================================
-// Beta Features - Code Execution Types
-// ============================================================================
 
 /// Code execution tool (beta)
 #[serde_with::skip_serializing_none]
@@ -3043,10 +3010,6 @@ pub enum TextEditorCodeExecutionToolResultErrorCode {
     ContainerExpired,
 }
 
-// ============================================================================
-// Beta Features - Web Fetch Types
-// ============================================================================
-
 /// Web fetch tool (beta)
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -3126,10 +3089,6 @@ pub enum WebFetchToolResultErrorCode {
     FetchFailed,
     ContentTooLarge,
 }
-
-// ============================================================================
-// Beta Features - Tool Search Types
-// ============================================================================
 
 /// Tool search tool (beta). The untagged [`Tool`] reads every
 /// Anthropic-defined tool (web search, web fetch, computer use, bash, the text
@@ -3228,10 +3187,6 @@ pub struct ToolSearchToolResultBlock {
     pub cache_control: Option<CacheControl>,
 }
 
-// ============================================================================
-// Beta Features - Container Upload Types
-// ============================================================================
-
 /// Container upload block (beta)
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ContainerUploadBlock {
@@ -3248,10 +3203,6 @@ pub struct ContainerUploadBlock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
 }
-
-// ============================================================================
-// Beta Features - Memory Tool Types
-// ============================================================================
 
 /// Memory tool (beta)
 #[serde_with::skip_serializing_none]
@@ -3278,10 +3229,6 @@ pub struct MemoryTool {
     pub cache_control: Option<CacheControl>,
 }
 
-// ============================================================================
-// Beta Features - Computer Use Tool Types
-// ============================================================================
-
 /// Computer use tool (beta)
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -3307,15 +3254,10 @@ pub struct ComputerUseTool {
     pub cache_control: Option<CacheControl>,
 }
 
-// ============================================================================
-// Beta Features - Extended Input Content Block Enum
-// ============================================================================
-
 /// Beta input content block types (extends InputContentBlock)
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BetaInputContentBlock {
-    // Standard types
     Text(TextBlock),
     Image(ImageBlock),
     Document(DocumentBlock),
@@ -3327,23 +3269,18 @@ pub enum BetaInputContentBlock {
     SearchResult(SearchResultBlock),
     WebSearchToolResult(WebSearchToolResultBlock),
 
-    // Beta MCP types
     McpToolUse(McpToolUseBlock),
     McpToolResult(McpToolResultBlock),
 
-    // Beta code execution types
     CodeExecutionToolResult(CodeExecutionToolResultBlock),
     BashCodeExecutionToolResult(BashCodeExecutionToolResultBlock),
     TextEditorCodeExecutionToolResult(TextEditorCodeExecutionToolResultBlock),
 
-    // Beta web fetch types
     WebFetchToolResult(WebFetchToolResultBlock),
 
-    // Beta tool search types
     ToolSearchToolResult(ToolSearchToolResultBlock),
     ToolReference(ToolReferenceBlock),
 
-    // Beta container types
     ContainerUpload(ContainerUploadBlock),
 }
 
@@ -3352,7 +3289,6 @@ pub enum BetaInputContentBlock {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BetaContentBlock {
-    // Standard types
     Text {
         text: String,
         citations: Option<Vec<Citation>>,
@@ -3379,7 +3315,6 @@ pub enum BetaContentBlock {
         content: WebSearchToolResultContent,
     },
 
-    // Beta MCP types
     McpToolUse {
         id: String,
         name: String,
@@ -3392,7 +3327,6 @@ pub enum BetaContentBlock {
         is_error: Option<bool>,
     },
 
-    // Beta code execution types
     CodeExecutionToolResult {
         tool_use_id: String,
         content: CodeExecutionToolResultContent,
@@ -3406,13 +3340,11 @@ pub enum BetaContentBlock {
         content: TextEditorCodeExecutionToolResultContent,
     },
 
-    // Beta web fetch types
     WebFetchToolResult {
         tool_use_id: String,
         content: WebFetchToolResultContent,
     },
 
-    // Beta tool search types
     ToolSearchToolResult {
         tool_use_id: String,
         content: ToolSearchToolResultContent,
@@ -3422,7 +3354,6 @@ pub enum BetaContentBlock {
         description: Option<String>,
     },
 
-    // Beta container types
     ContainerUpload {
         file_id: String,
         file_name: String,
@@ -3434,13 +3365,11 @@ pub enum BetaContentBlock {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum BetaTool {
-    // Standard tools
     Custom(CustomTool),
     Bash(BashTool),
     TextEditor(TextEditorTool),
     WebSearch(WebSearchTool),
 
-    // Beta tools
     CodeExecution(CodeExecutionTool),
     McpToolset(McpToolset),
     WebFetch(WebFetchTool),
@@ -3633,7 +3562,6 @@ mod tests {
             "{number}"
         );
 
-        // The same for the system prompt and a tool result's content.
         let system = serde_json::from_value::<SystemContent>(json!([{"type": "image"}]))
             .expect_err("refused")
             .to_string();
@@ -3660,7 +3588,6 @@ mod tests {
             "{result}"
         );
 
-        // Both shapes still read, and round-trip as they are written.
         for content in [json!("hi"), json!([{"type": "text", "text": "hi"}])] {
             let message: InputMessage =
                 serde_json::from_value(json!({"role": "user", "content": content}))
@@ -3959,8 +3886,6 @@ mod tests {
 
     #[test]
     fn tool_use_block_carries_the_caller_the_public_api_reports() {
-        // A block built without a caller (every engine-issued call) leaves
-        // with the model as its caller, as the public API's blocks do.
         let block: ContentBlock = serde_json::from_value(json!({
             "type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}
         }))
@@ -3969,7 +3894,6 @@ mod tests {
         assert_eq!(value["caller"], json!({"type": "direct"}), "{value}");
         assert_eq!(value["input"], json!({"q": "x"}));
 
-        // A caller an upstream reported is kept as it came.
         let block: ContentBlock = serde_json::from_value(json!({
             "type": "tool_use", "id": "toolu_2", "name": "lookup", "input": {},
             "caller": {"type": "code_execution_20250825", "tool_id": "srvtoolu_1"}
@@ -4284,8 +4208,6 @@ mod tests {
                 serde_json::from_value(start.clone()).unwrap_or_else(|e| panic!("{block}: {e}"));
             assert_eq!(serde_json::to_value(&event).unwrap(), start);
         }
-        // A content block is always an object: a value of another JSON type
-        // is no block at all, not one this build does not read.
         for not_a_block in [json!("text"), json!(1), json!(null), json!([])] {
             assert!(
                 serde_json::from_value::<ContentBlock>(not_a_block.clone()).is_err(),
@@ -4536,7 +4458,6 @@ mod tests {
             assert_eq!(written["container"], container);
         }
 
-        // a malformed container is refused with the error of the form it took
         for (container, expected) in [
             (
                 json!(5),
@@ -4986,7 +4907,6 @@ mod tests {
 
     #[test]
     fn test_full_message_with_tool_search_flow_deserialization() {
-        // Simulates the full response from Anthropic API with tool search flow
         let json = r#"{
             "id": "msg_01TEST",
             "type": "message",
@@ -5037,9 +4957,6 @@ mod tests {
 
     #[test]
     fn test_system_role_in_messages_is_accepted_and_preserved() {
-        // Claude Code sends a `system`-role message in `messages[]` (in addition
-        // to the top-level `system`). It must parse (not 400) and stay in place
-        // so inline-`system` templates render it where it was sent.
         let body = json!({
             "model": "m",
             "max_tokens": 16,
@@ -5092,8 +5009,6 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, names);
-        // Serialized again, as for a passthrough upstream, the schema is the
-        // client's, byte for byte.
         assert_eq!(
             serde_json::to_string(&tool.input_schema).unwrap(),
             serde_json::to_string(&schema).unwrap()
@@ -5447,6 +5362,180 @@ mod tests {
         );
     }
 
+    #[test]
+    fn page_of_with_resolves_cursors_through_index_without_scanning() {
+        let make = |ids: &[String]| -> (Vec<ModelInfo>, HashMap<String, usize>) {
+            let entries: Vec<ModelInfo> = ids
+                .iter()
+                .map(|id| ModelInfo::from_model_card(&ModelCard::new(id)))
+                .collect();
+            let index: HashMap<String, usize> = entries
+                .iter()
+                .enumerate()
+                .map(|(row, entry)| (entry.id.clone(), row))
+                .collect();
+            (entries, index)
+        };
+        let ids_of = |res: Result<ListModelsResponse, String>| {
+            res.map(|page| {
+                (
+                    page.data.into_iter().map(|m| m.id).collect::<Vec<_>>(),
+                    page.has_more,
+                    page.first_id,
+                    page.last_id,
+                )
+            })
+        };
+
+        let listed: Vec<String> = ["m-a", "m-b", "m-c", "alias-a", "alias-z"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (entries, index) = make(&listed);
+        let queries = [
+            ("", 0usize),
+            ("limit=2", 0),
+            ("limit=5", 0),
+            ("after_id=m-a&limit=2", 1),
+            ("after_id=m-c&limit=2", 1),
+            ("after_id=alias-a&limit=2", 1),
+            ("after_id=alias-z&limit=2", 1),
+            ("before_id=m-a&limit=2", 1),
+            ("before_id=alias-a&limit=2", 1),
+            ("before_id=alias-z&limit=2", 1),
+            ("before_id=alias-z&limit=10", 1),
+            ("after_id=missing&limit=1", 1),
+            ("before_id=missing&limit=1", 1),
+            ("lifecycle=retired", 0),
+            ("lifecycle=retired&after_id=m-a", 0),
+            ("lifecycle=deprecated&before_id=alias-a", 0),
+        ];
+        for (raw, expected_probes) in queries {
+            let query = ListModelsQuery::parse(Some(raw)).expect("valid query");
+            let mut probes = 0usize;
+            let indexed = ListModelsResponse::page_of_with(&entries, &query, |id| {
+                probes += 1;
+                index.get(id).copied()
+            });
+            assert_eq!(probes, expected_probes, "query={raw}");
+            assert_eq!(
+                ids_of(indexed),
+                ids_of(ListModelsResponse::page_of(&entries, &query)),
+                "query={raw}"
+            );
+        }
+
+        let both = ListModelsQuery {
+            limit: Some(2),
+            after_id: Some("m-b".to_owned()),
+            before_id: Some("alias-z".to_owned()),
+            lifecycle: None,
+        };
+        let mut probes = 0usize;
+        let indexed = ListModelsResponse::page_of_with(&entries, &both, |id| {
+            probes += 1;
+            index.get(id).copied()
+        });
+        assert_eq!(probes, 1);
+        assert_eq!(
+            ids_of(indexed),
+            ids_of(ListModelsResponse::page_of(&entries, &both))
+        );
+
+        let after_mb = ListModelsQuery::parse(Some("after_id=m-b&limit=1")).expect("parses");
+        let empty_probes = &mut 0usize;
+        assert_eq!(
+            ListModelsResponse::page_of_with(&[], &after_mb, |_| {
+                *empty_probes += 1;
+                Some(0)
+            })
+            .expect_err("empty list rejects cursor"),
+            "after_id: no model \"m-b\" in the list"
+        );
+        assert_eq!(*empty_probes, 0);
+
+        for bad_pos in [None, Some(0), Some(entries.len() + 3)] {
+            assert_eq!(
+                ListModelsResponse::page_of_with(&entries, &after_mb, |_| bad_pos)
+                    .expect_err("unindexed or mismatched row must fail"),
+                "after_id: no model \"m-b\" in the list"
+            );
+        }
+
+        let large: Vec<String> = (0..2048).map(|i| format!("model-{i:04}")).collect();
+        let (large_entries, large_index) = make(&large);
+        for raw in [
+            "after_id=missing&limit=1",
+            "before_id=missing&limit=1",
+            "after_id=model-2046&limit=2",
+            "before_id=model-2047&limit=2",
+        ] {
+            let query = ListModelsQuery::parse(Some(raw)).expect("parses");
+            let mut map_probes = 0usize;
+            let by_map = ListModelsResponse::page_of_with(&large_entries, &query, |id| {
+                map_probes += 1;
+                large_index.get(id).copied()
+            });
+            assert_eq!(map_probes, 1, "query={raw}");
+            let by_bsearch = ListModelsResponse::page_of_with(&large_entries, &query, |id| {
+                large_entries
+                    .binary_search_by(|entry| entry.id.as_str().cmp(id))
+                    .ok()
+            });
+            assert_eq!(
+                ids_of(by_map),
+                ids_of(by_bsearch),
+                "map and binary search match for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_model_cards_deduplicates_unsorted_cards_and_honors_cursors() {
+        let cards = || {
+            vec![
+                ModelCard::new("m-b").with_display_name("First B"),
+                ModelCard::new("m-a").with_display_name("Only A"),
+                ModelCard::new("m-b").with_display_name("Second B"),
+                ModelCard::new("alias-a").with_display_name("Alias A"),
+            ]
+        };
+        let after_b = ListModelsQuery::parse(Some("after_id=m-b&limit=2")).expect("parses");
+        let page = ListModelsResponse::from_model_cards(cards(), &after_b).expect("page");
+        let ids: Vec<&str> = page.data.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m-a", "alias-a"]);
+        assert!(!page.has_more);
+        assert_eq!(page.first_id.as_deref(), Some("m-a"));
+        assert_eq!(page.last_id.as_deref(), Some("alias-a"));
+
+        let before_b = ListModelsQuery::parse(Some("before_id=m-b&limit=2")).expect("parses");
+        let empty = ListModelsResponse::from_model_cards(cards(), &before_b).expect("empty");
+        assert!(empty.data.is_empty());
+        assert!(!empty.has_more);
+        assert!(empty.first_id.is_none() && empty.last_id.is_none());
+
+        let before_alias =
+            ListModelsQuery::parse(Some("before_id=alias-a&limit=2")).expect("parses");
+        let shifted = ListModelsResponse::from_model_cards(cards(), &before_alias).expect("page");
+        let shifted_ids: Vec<&str> = shifted.data.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(shifted_ids, ["m-b", "m-a"]);
+        assert!(!shifted.has_more);
+        assert_eq!(shifted.first_id.as_deref(), Some("m-b"));
+        assert_eq!(shifted.last_id.as_deref(), Some("m-a"));
+
+        let retired = ListModelsQuery::parse(Some("lifecycle=retired")).expect("parses");
+        let none = ListModelsResponse::from_model_cards(cards(), &retired).expect("empty");
+        assert!(none.data.is_empty() && !none.has_more);
+
+        let retired_cursor =
+            ListModelsQuery::parse(Some("lifecycle=retired&after_id=m-b")).expect("parses");
+        assert_eq!(
+            ListModelsResponse::from_model_cards(cards(), &retired_cursor)
+                .expect_err("retired rejects cursor"),
+            "after_id: no model \"m-b\" in the list"
+        );
+    }
+
     /// The owned conversion and the borrowed one read the same chat tools: the
     /// custom tools in order, each a function whose parameters are the input
     /// schema with the client's keys in their order, the other kinds left out.
@@ -5508,7 +5597,6 @@ mod tests {
             |id: &str| json!({"type": "document", "source": {"type": "file", "file_id": id}});
         let upload = |id: &str| json!({"type": "container_upload", "file_id": id});
 
-        // Plain text keeps exact parity with extract_text_for_routing.
         let plain = make(json!([text, text]));
         assert_eq!(
             plain.extract_text_for_routing(),
@@ -5516,7 +5604,6 @@ mod tests {
         );
         assert_eq!(plain.routing_text(), plain.extract_text_for_routing());
 
-        // Image-only: extract_text_for_routing stays empty; routing_text is one 256-char marker.
         let img_a = make(json!([image_url("https://example.com/a.png")]));
         let img_b = make(json!([image_url("https://example.com/b.png")]));
         assert_eq!(img_a.extract_text_for_routing(), "");
@@ -5526,7 +5613,6 @@ mod tests {
         assert_eq!(key_a, key_a[..16].repeat(16));
         assert_ne!(key_a, key_b);
 
-        // Text around an image preserves prefix/suffix order and places the marker in slot.
         let wrapped = make(json!([text, image_url("https://example.com/a.png"), text]));
         assert_eq!(
             wrapped.extract_text_for_routing(),
@@ -5538,8 +5624,6 @@ mod tests {
         );
         assert_eq!(wrapped_key.len(), 14 + 256 + 14);
 
-        // Large base64 payload (>1 MiB) differing only in last byte diverges;
-        // an oversized media_type does not starve payload sampling.
         let big_a = format!("{}B", "A".repeat(1 << 20));
         let big_b = format!("{}C", "A".repeat(1 << 20));
         assert_ne!(
@@ -5556,7 +5640,6 @@ mod tests {
             make(json!([image_b64("image/jpeg", "AAAA")])).routing_text()
         );
 
-        // Distinct file IDs and cross-kind tags never collide.
         let img_f1 = make(json!([image_file("file_1")])).routing_text();
         let img_f2 = make(json!([image_file("file_2")])).routing_text();
         let doc_f1 = make(json!([doc_file("file_1")])).routing_text();
@@ -5568,7 +5651,6 @@ mod tests {
         assert_ne!(img_f1, up_f1);
         assert_ne!(doc_f1, up_f1);
 
-        // All document source variants and optional title/context metadata diverge.
         assert_ne!(
             make(json!([doc_b64("JVBERi0xLjQKAAAA")])).routing_text(),
             make(json!([doc_b64("JVBERi0xLjQKBBBB")])).routing_text()
@@ -5608,8 +5690,6 @@ mod tests {
             .routing_text()
         );
 
-        // Multi-block DocumentContent partitions budget across blocks so a large
-        // shared leading block (>1 KiB) does not starve later chunks or pages.
         let shared_preamble = json!({"type": "text", "text": "P".repeat(1200)});
         assert_ne!(
             make(json!([{
@@ -5651,9 +5731,7 @@ mod tests {
             .routing_text()
         );
 
-        // High block counts (113, 114, 128, 129) keep non-zero payload budget
-        // on sampled blocks so equal-length differences at the first or last
-        // block still diverge.
+        // High block counts (113, 114, 128, 129) keep non-zero payload budget on sampled blocks.
         for n in [113usize, 114, 128, 129] {
             let make_chunks = |first: &str, last_chunk: &str| -> Value {
                 let blocks: Vec<Value> = (0..n)
@@ -5682,7 +5760,6 @@ mod tests {
             );
         }
 
-        // Replayed McpToolResult and WebFetchToolResult documents emit markers too.
         let mcp_img = |url: &str| {
             make(json!([
                 text,
@@ -5731,7 +5808,6 @@ mod tests {
             web_fetch("beta").routing_text()
         );
 
-        // Deeply nested DocumentContent::Blocks stays bounded by PART_DIGEST_BYTES.
         let mut nested = DocumentBlock {
             source: DocumentSource::Text {
                 data: "leaf".to_string(),
@@ -5759,7 +5835,6 @@ mod tests {
         }];
         assert_eq!(deep_req.routing_text().len(), 256);
 
-        // Nested ToolResult images and documents emit markers without altering extract_text.
         let tool_block = |item: Value| {
             make(json!([
                 text,
@@ -5786,7 +5861,6 @@ mod tests {
             tool_block(doc_text("doc-b")).routing_text()
         );
 
-        // CountMessageTokensRequest shares the exact same routing_text behavior.
         let count_req: CountMessageTokensRequest = serde_json::from_value(json!({
             "model": "claude-sonnet-4-5-20250929",
             "messages": [{"role": "user", "content": [image_url("https://example.com/a.png")]}]
@@ -5795,8 +5869,7 @@ mod tests {
         assert_eq!(count_req.extract_text_for_routing(), "");
         assert_eq!(count_req.routing_text(), key_a);
 
-        // 32-marker cap: 32nd image still parts two keys, 33rd does not, and
-        // appending a later turn keeps the earlier key as a prefix.
+        // 32-marker cap: the 32nd image still parts two keys, the 33rd does not.
         let forty = |changed: usize| -> Vec<Value> {
             (0..40)
                 .map(|i| image_url(&format!("https://example.com/cap-{i}-{}.png", i == changed)))

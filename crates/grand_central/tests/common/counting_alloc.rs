@@ -1,9 +1,3 @@
-//! A counting global allocator for the tests that read how many times a path
-//! allocated. The binary that measures declares it as its allocator
-//! (`#[global_allocator] static GLOBAL: Counting = Counting(System);`) and
-//! reads the calls its thread made. It counts over the allocator it is
-//! handed: a bench hands it the one a gateway's binary registers.
-
 #![expect(
     unsafe_code,
     reason = "a counting global allocator is the only way to see what a decision allocated"
@@ -15,13 +9,9 @@ use std::{
 };
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made. Per thread, so a
-    /// pin counts its own path whatever runs beside it; a constant without a
-    /// destructor, so the allocator reaches it without one.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Allocation and reallocation calls the calling thread has made so far.
 pub fn calls() -> usize {
     CALLS.with(Cell::get)
 }
@@ -39,7 +29,6 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         unsafe { self.0.alloc(layout) }
     }
 
-    // Forwarded: the allocator counted over may zero for less than a fill.
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         count_call();
         // SAFETY: the same layout contract as the caller's.

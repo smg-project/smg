@@ -1,15 +1,3 @@
-//! The generated client queries controller processes on ephemeral ports.
-//! See `Record::check` for term ordering across replies. Promotion timeouts allow
-//! for host delays. A pause past the renew deadline between a leader reply and
-//! a readiness probe can make the probe say follower until the next renewal
-//! in the same term. Sample the pair again.
-//!
-//! Run Numbers measurements by name with `--ignored`. The lease duration, renew period
-//! and deadline default to 3 s, 1 s and 2 s unless `SMG_REPLICAS_TIMINGS_MS` overrides
-//! them. Repeated measurements default to five rounds (`SMG_REPLICAS_ROUNDS`).
-//! Lease loss, restart, duplicate identity and gateway startup measurements
-//! do not assert election correctness. This allows timing even immediate takes
-//! or restarts in the same term.
 #![expect(
     clippy::expect_used,
     reason = "the case's helpers run inside the test; a failure there is the test's failure"
@@ -46,7 +34,6 @@ use smg_grand_central::service::{
 };
 use tonic::Code;
 
-/// One fifth of the default timings targets subsecond takeover after a kill on an idle host.
 fn short() -> ElectionSettings {
     let mut settings = ElectionSettings::default();
     settings.duration = Duration::from_millis(600);
@@ -55,7 +42,6 @@ fn short() -> ElectionSettings {
     settings
 }
 
-/// Keep listeners open so a stopped replica can answer `Leader` during handover.
 const SETTLE_SECS: u64 = 1;
 
 const GIVEN_UP: &str =
@@ -122,7 +108,6 @@ fn millis(duration: Duration) -> u128 {
     duration.as_millis()
 }
 
-/// A restarted holder must wait out its own record and take a higher term, just like any successor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_restarted_under_its_identity_leads_under_the_term_above() {
     let dir = replicas::lease_dir();
@@ -183,7 +168,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     let mut record = Record::default();
     let mut out = std::io::stdout();
 
-    // Check roles and the lease only across matching samples of the leader and term.
     let settled = Instant::now() + ROOM;
     let (first, term) = loop {
         let (first, term) = agreed(&mut record, &mut replicas).await;
@@ -193,7 +177,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         }
         let held = stored(&lease);
         if agreed(&mut record, &mut replicas).await != (first, term) {
-            // Bound the retries even if the lease keeps moving between samples.
             assert!(
                 Instant::now() < settled,
                 "the lease kept moving between two looks at it"
@@ -209,9 +192,8 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
             })
             .collect();
         if probes == roles {
-            // On a new file the fence can open between ticks, before the next tick logs
-            // leadership. Wait before killing. A delay past the lease duration can yield
-            // a loss in place of that log entry, requiring a new sample.
+            // On a new file the fence can open between ticks, before the next tick logs leadership;
+            // a delay past the lease duration can yield a loss instead of that log entry.
             let leader = &replicas[first];
             assert!(
                 leader
@@ -233,8 +215,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         );
     };
 
-    // An unmounted scope is denied. Even on the right listener these replicas
-    // do not trust a caller's stated identity.
     let follower = &replicas[(first + 1) % replicas.len()];
     for (listener, read, snapshot) in [
         (
@@ -268,7 +248,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         assert_eq!(refused.code(), snapshot, "GetSnapshot on {listener}");
     }
 
-    // SIGKILL leaves the lease held. The follower times the unchanged record on its own clock.
     let first_term = term;
     let mut killed = replicas.remove(first);
     killed.kill().expect("SIGKILL");
@@ -280,8 +259,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     assert!(term > successor.info.term || replicas[leader].id == successor.replica);
     assert_eq!(readiness(&replicas[leader]).await.0, 200);
 
-    // A leader delayed past the lease duration may lose it before handling SIGTERM
-    // and log no release. With a live follower, check succession by term alone.
     let mut gone = vec![killed];
     let mut stopped = replicas.remove(leader);
     stopped.terminate().expect("SIGTERM");
@@ -294,8 +271,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     );
     gone.push(stopped);
 
-    // A lone leader must close its fence before releasing. Only its own release can
-    // clear the lease. If it gives up at the grace period, repeat with its successor.
     let term = loop {
         let (alone, term) = agreed(&mut record, &mut replicas).await;
         let mut stopped = replicas.remove(alone);
@@ -349,7 +324,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     assert_eq!(stored(&lease).term, term);
 
     record.check().expect("the election's promise holds");
-    // A live leader may answer before logging its take.
     assert!(
         replicas[last]
             .logs(|leader| leader.takes().last() == Some(&term))
@@ -363,9 +337,8 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         .flat_map(Replica::takes)
         .collect();
     takes.sort_unstable();
-    // A take is logged only at a step ending inside the fence. A delay past the
-    // renew deadline can suppress the entry. Past the lease duration the holder
-    // can lose the term without ever logging the take.
+    // A take is logged only at a step ending inside the fence, so a delay past the renew deadline
+    // can suppress the entry.
     writeln!(out, "TAKES_LOGGED {takes:?} OF_TERMS 1..={term}").expect("stdout");
     assert!(
         takes
@@ -519,7 +492,6 @@ async fn a_lone_leader_logs_the_retry_second_once_per_rising_floor() {
     assert_eq!(retries, [high + 1, high + 2], "{log}");
 }
 
-/// A term must not go backwards while a gateway that saw it still lives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
     const GATEWAY: &str = "gateway-a";
@@ -540,7 +512,6 @@ async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
         "a floor above the leader's term is refused"
     );
 
-    // The leader releases at the floor. Whichever replica leads above it can welcome the gateway.
     let said = Instant::now();
     let welcomed = loop {
         let mut answers = Vec::with_capacity(replicas.len());
@@ -565,7 +536,6 @@ async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
     record.check().expect("the election's promise holds");
 }
 
-/// Each group needs a sample even when its filter excludes whole rounds.
 fn median_and_worst(name: &str, samples: &mut [u128]) -> (u128, u128) {
     assert!(
         !samples.is_empty(),
@@ -578,14 +548,11 @@ fn median_and_worst(name: &str, samples: &mut [u128]) -> (u128, u128) {
     )
 }
 
-/// Use 0.618 of a period, about the golden ratio's fractional part, to spread
-/// kills, stops and starts across the renewal cycle.
 fn spread(round: u64, offset: u64, period: Duration) -> Duration {
     let thousandths = (round * 618 + offset) % 1000;
     period * u32::try_from(thousandths).unwrap_or_default() / 1000
 }
 
-/// A day in microseconds: a wall stamp's time of day, as a log line's.
 const DAY_MICROS: u64 = 86_400_000_000;
 
 fn summaries<const N: usize>(out: &mut impl Write, groups: [(&str, &mut Vec<u128>); N]) {
@@ -608,7 +575,6 @@ fn rounds(variable: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Time to the first leader reply includes polling delay. Lease and log timestamps exclude it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn promotion_times_over_repeated_kills_and_stops() {
@@ -638,7 +604,6 @@ async fn promotion_times_over_repeated_kills_and_stops() {
         let mut killed = replicas.remove(leader);
         killed.kill().expect("SIGKILL");
         let at = Instant::now();
-        // The dead leader's last renewal stands in the file until the take.
         let last = stored(&lease);
         let successor = promoted(&mut record, &mut replicas, term, within).await;
         let taken = stored(&lease);
@@ -685,7 +650,6 @@ async fn promotion_times_over_repeated_kills_and_stops() {
             .logged_at_micros("SIGTERM received")
             .expect("the stopped leader logged its signal");
         let Some(released) = stopped.logged_at_micros("the lease is released") else {
-            // A stall past expiry can leave the stopped leader with no lease to release.
             assert!(
                 stopped.lost_its_lease(),
                 "the stopped leader logged its release:\n{}",
@@ -733,7 +697,6 @@ async fn promotion_times_over_repeated_kills_and_stops() {
     writeln!(out, "LEADER_ANSWERS_RECORDED {}", record.len()).expect("stdout");
 }
 
-/// No client traffic during the idle window (`SMG_REPLICAS_IDLE_SECS`, default 60 seconds).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn cpu_and_resident_memory_of_an_idle_leader_and_an_idle_follower() {
@@ -748,7 +711,6 @@ async fn cpu_and_resident_memory_of_an_idle_leader_and_an_idle_follower() {
     ];
     let mut record = Record::default();
     let (leader, term) = agreed(&mut record, &mut replicas).await;
-    // The starts' own work is out of the window.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let before: Vec<u64> = replicas.iter().map(Replica::cpu_nanos).collect();
     tokio::time::sleep(Duration::from_secs(secs)).await;
@@ -776,7 +738,6 @@ async fn cpu_and_resident_memory_of_an_idle_leader_and_an_idle_follower() {
     record.check().expect("the election's promise holds");
 }
 
-/// Longest consecutive run of matching samples, timed from first to last.
 #[derive(Default)]
 struct Stretch {
     since: Option<Instant>,
@@ -831,7 +792,6 @@ impl Loss {
 
 const CLEARINGS: u32 = 100;
 
-/// After the first qualifying leader reply, sample for another renew deadline.
 async fn lost_under_a_live_leader(loss: Loss) {
     let label = loss.label();
     let mut out = std::io::stdout();
@@ -857,7 +817,6 @@ async fn lost_under_a_live_leader(loss: Loss) {
             agreed(&mut record, &mut replicas).await;
             tokio::time::sleep(spread(round, 0, period)).await;
         }
-        // Use the affected record's term. Leadership may have changed since agreement.
         let term = match loss {
             Loss::Cleared => {
                 // Clear only the holder through the store so an in-flight renewal
@@ -963,7 +922,6 @@ async fn lost_under_a_live_leader(loss: Loss) {
     .expect("stdout");
 }
 
-/// Time the kill to the restart's first leader reply on the test clock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn restart_times_of_a_leader_under_its_identity() {
@@ -1005,7 +963,6 @@ async fn restart_times_of_a_leader_under_its_identity() {
     .expect("stdout");
 }
 
-/// A restart must wait because a process with the same identity may still be leading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_second_process_started_under_a_live_leaders_identity() {
@@ -1071,7 +1028,6 @@ async fn first_welcome(
     }
 }
 
-/// Compare the default in-process lease for one controller with a new shared file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_gateways_first_welcome_after_a_start() {

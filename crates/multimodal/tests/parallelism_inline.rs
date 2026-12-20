@@ -1,7 +1,3 @@
-//! `Parallelism::Inline` creates no threads: preprocessing costs the calling
-//! thread and nothing else, which is what a host that already runs requests
-//! concurrently wants. One process per mode, since the choice is per process.
-
 use image::{DynamicImage, Rgb, RgbImage};
 use llm_multimodal::{
     configure_parallelism, vision::processors::Qwen2VLProcessor, Parallelism, VisionPreProcessor,
@@ -34,8 +30,6 @@ fn inline_mode_preprocesses_without_creating_threads() {
     let processor = Qwen2VLProcessor::new();
     let out = processor.preprocess(&[&large_image()]).expect("preprocess");
     assert!(out.total_feature_tokens() > 0);
-    // procfs can observe thread creation on Linux. Other platforms still
-    // exercise preprocessing in inline mode above.
     #[cfg(target_os = "linux")]
     {
         use llm_multimodal::vision::execution::POOL_THREAD_NAME_PREFIX;
