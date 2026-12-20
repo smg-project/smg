@@ -2900,6 +2900,150 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     );
 }
 
+#[test]
+fn prepared_tools_tojson_cache_separates_marked_and_unmarked_templates() {
+    let specs = [crate::native::Added::plain("<|im_start|>".to_owned(), 1)];
+    let controls = AddedTokens::build(&specs).unwrap().unwrap();
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let make_pair = |expr: &str| {
+        let src = format!("<|im_start|>{{{{ {expr} }}}}");
+        let unmarked = ChatTemplateState::new(Some(src.clone())).unwrap();
+        let mut marked = ChatTemplateState::new(Some(src)).unwrap();
+        marked.mark_controls(&controls).unwrap();
+        assert!(!unmarked.marked() && marked.marked());
+        (unmarked, marked)
+    };
+    let ascii_ctrl_tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "f", "description": "\u{FDD0}<|ctrl|>\u{FDD1}"}
+    })];
+    let (u_asc, m_asc) = make_pair("tools[0].function | tojson(ensure_ascii=true)");
+    let raw_u = u_asc
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&ascii_ctrl_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw_m = m_asc
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&ascii_ctrl_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(raw_u, raw_m);
+    assert!(raw_u.contains("\\ufdd0") && raw_m.contains('\u{FDD0}'));
+    for marked_first in [false, true] {
+        let prep = PreparedTools::new(ascii_ctrl_tools.clone());
+        let order: [(&ChatTemplateState, &str); 2] = if marked_first {
+            [(&m_asc, &raw_m), (&u_asc, &raw_u)]
+        } else {
+            [(&u_asc, &raw_u), (&m_asc, &raw_m)]
+        };
+        for (st, exp) in order {
+            for _ in 0..3 {
+                let got = st
+                    .apply(
+                        &messages,
+                        ChatTemplateParams {
+                            tools: Some(prep.tools()),
+                            prepared_tools: Some(&prep),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(got, *exp);
+            }
+            let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+            let hit = st
+                .apply(
+                    &messages,
+                    ChatTemplateParams {
+                        tools: Some(prep.tools()),
+                        prepared_tools: Some(&prep),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(hit, *exp);
+            assert_eq!(TOJSON_STORE_CALLS.with(std::cell::Cell::get) - s0, 0);
+        }
+    }
+
+    let err_cases = [
+        (
+            vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "f", "description": "\u{FDD0}a\"b\u{FDD1}"}
+            })],
+            "tools[0].function | tojson",
+            "cannot escape characters inside a control token",
+        ),
+        (
+            vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "f", "description": "\u{FDD0}日本語\u{FDD1}"}
+            })],
+            "tools[0].function | tojson(ensure_ascii=true)",
+            "cannot escape non-ASCII control token",
+        ),
+    ];
+    for (tools, expr, err_needle) in err_cases {
+        let (st_u, st_m) = make_pair(expr);
+        let raw_ok = st_u
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let raw_err = st_m
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(raw_err.contains(err_needle), "unexpected err: {raw_err}");
+        let prep = PreparedTools::new(tools);
+        for _ in 0..3 {
+            let got = st_u
+                .apply(
+                    &messages,
+                    ChatTemplateParams {
+                        tools: Some(prep.tools()),
+                        prepared_tools: Some(&prep),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(got, raw_ok);
+        }
+        let got_err = st_m
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep.tools()),
+                    prepared_tools: Some(&prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(got_err, raw_err);
+    }
+}
+
 /// Property check: `min_json_len` never exceeds exact compact JSON length
 /// (both UTF-8 and `ensure_ascii=true`) across 10,000 generated JSON values.
 #[test]
