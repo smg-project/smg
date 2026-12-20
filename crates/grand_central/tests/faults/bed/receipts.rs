@@ -65,11 +65,14 @@ async fn a_worker_must_be_serving_a_request_across_the_signal() {
             )
             .expect("a pre-exit request");
         let signal = killed..=entered + Duration::from_millis(sent);
-        assert_eq!(
-            usage.busy_through(signal).is_ok(),
-            busy,
-            "signal from +{age} to +{sent} ms"
-        );
+        let result = usage.busy_through(signal);
+        assert_eq!(result.is_ok(), busy, "signal from +{age} to +{sent} ms");
+        if let Err(err) = result {
+            assert!(
+                err.contains("signal") && !err.contains("SIGKILL"),
+                "signal from +{age} to +{sent} ms: {err}"
+            );
+        }
     }
 }
 

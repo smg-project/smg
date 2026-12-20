@@ -664,11 +664,11 @@ impl Usage {
                     ("+", left - sent)
                 };
                 Err(format!(
-                    "no worker request spanned SIGKILL, which took {:?}: the last one in before it left at SIGKILL{sign}{offset:?}",
+                    "no worker request spanned the signal, which took {:?}: the last one in before it left at signal{sign}{offset:?}",
                     returned - sent
                 ))
             }
-            None => Err("no worker request entered before SIGKILL".to_owned()),
+            None => Err("no worker request entered before the signal".to_owned()),
         }
     }
 
@@ -704,7 +704,7 @@ impl Usage {
                         ("+", at - self.killed)
                     };
                     return Err(format!(
-                        "at {at:?} (SIGKILL{sign}{offset:?}), worker {worker} held {by_controller} controller requests \
+                        "at {at:?} (signal{sign}{offset:?}), worker {worker} held {by_controller} controller requests \
                          out of {total} (limit {limit}), fleet held {controlled} out of {fleet}"
                     ));
                 }

@@ -344,7 +344,10 @@ async fn an_excess_dates_the_first_overlap_from_the_kill() {
             }],
         };
         let excess = usage.peaks(killed - step..end, 0).expect_err("over limit");
-        assert!(excess.contains(&format!("SIGKILL{offset}")), "{excess}");
+        assert!(
+            excess.contains(&format!("signal{offset}")) && !excess.contains("SIGKILL"),
+            "{excess}"
+        );
     }
 }
 
