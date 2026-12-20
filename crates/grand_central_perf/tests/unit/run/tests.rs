@@ -292,6 +292,21 @@ fn exe_matches_retains_unexpected_errors_and_ignores_exit_races() {
         error.as_ref().map(io::Error::kind),
         Some(ErrorKind::InvalidInput)
     );
+
+    let denied_dir = scratch.path().join("denied");
+    fs::create_dir(&denied_dir).unwrap();
+    let denied_link = denied_dir.join("exe");
+    symlink(&target, &denied_link).unwrap();
+    fs::set_permissions(&denied_dir, Permissions::from_mode(0o000)).unwrap();
+    let mut perm_error = None;
+    let matched = exe_matches(&denied_link, &target, &mut perm_error);
+    fs::set_permissions(&denied_dir, Permissions::from_mode(0o700)).unwrap();
+    if !matched {
+        assert_eq!(
+            perm_error.as_ref().map(io::Error::kind),
+            Some(ErrorKind::PermissionDenied)
+        );
+    }
 }
 
 #[test]
@@ -344,14 +359,14 @@ fn a_plain_run_reads_a_program_whose_name_collides_with_the_starters() {
         .unwrap();
     assert!(copied.success());
     let line = shell("sleep 0.2; echo cell=shell");
-    let run_colliding = |cores: Option<&str>, dir: &str| {
+    let run_colliding = |args: &[String], cores: Option<&str>, dir: &str| {
         let starter = thread::Builder::new().name("grand-central-perf".to_string());
         thread::scope(|scope| {
             starter
                 .spawn_scoped(scope, || {
                     let status = read_status(Path::new("/proc/thread-self/status")).unwrap();
                     assert_eq!(name_of(&status), &"grand-central-probe"[..15]);
-                    plain(&program, &line, cores, &scratch.path().join(dir))
+                    plain(&program, args, cores, &scratch.path().join(dir))
                 })
                 .unwrap()
                 .join()
@@ -359,7 +374,7 @@ fn a_plain_run_reads_a_program_whose_name_collides_with_the_starters() {
         })
     };
 
-    let ran = run_colliding(None, "unpinned").unwrap();
+    let ran = run_colliding(&line, None, "unpinned").unwrap();
     assert!(
         ran.memory.samples > 0 && ran.memory.rss_kb > 0,
         "{:?}",
@@ -368,7 +383,7 @@ fn a_plain_run_reads_a_program_whose_name_collides_with_the_starters() {
 
     if has_taskset() {
         let cpu = first_allowed_cpu();
-        let ran = run_colliding(Some(&cpu), "pinned").unwrap();
+        let ran = run_colliding(&line, Some(&cpu), "pinned").unwrap();
         assert!(
             ran.memory.samples > 0 && ran.memory.rss_kb > 0,
             "{:?}",
@@ -377,14 +392,31 @@ fn a_plain_run_reads_a_program_whose_name_collides_with_the_starters() {
     }
 
     fs::set_permissions(&program, Permissions::from_mode(0o111)).unwrap();
-    if File::open(&program).is_ok() {
-        return;
+    // exec hides an unreadable exe after switching memory (and not at suid_dumpable=1), so a read
+    // can still match it and sample; only an unread `Ok` hides the lookup error.
+    match run_colliding(&line, None, "exec-only") {
+        Ok(ran) => assert!(ran.memory.samples > 0, "{:?}", ran.memory),
+        Err(error) => {
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("/proc/")
+                    && error.contains("/exe")
+                    && error.contains("Permission denied"),
+                "{error}"
+            );
+        }
     }
-    let error = format!("{:#}", run_colliding(None, "exec-only").unwrap_err());
-    assert!(
-        error.contains("/proc/") && error.contains("/exe") && error.contains("Permission denied"),
-        "{error}"
+
+    let later = shell("sleep 0.2; exec /bin/sh -c 'sleep 0.2; echo cell=shell'");
+    let ran = run_colliding(&later, None, "exec-only-later").unwrap();
+    assert!(ran.memory.samples > 0, "{:?}", ran.memory);
+
+    let broken = shell("sleep 0.2; echo boom >&2; exit 3");
+    let error = format!(
+        "{:#}",
+        run_colliding(&broken, None, "exec-only-broken").unwrap_err()
     );
+    assert!(error.contains("boom"), "{error}");
 }
 
 #[test]
