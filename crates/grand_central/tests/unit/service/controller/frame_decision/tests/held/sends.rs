@@ -574,3 +574,24 @@ fn a_replaced_sessions_hello_drops_no_ticket() {
     ];
     assert_eq!(waits, [own[0], own[1], theirs], "each ticket waits on");
 }
+
+/// An empty `Hello` drops the ticket as `client` ahead of `Expired`; a future fix turns this.
+#[test]
+fn a_wait_that_ran_out_reads_client_where_the_hello_ahead_of_its_release_holds_nothing() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    in_flight(&bed, &hand, 1);
+    in_flight(&bed, &hand, 2);
+    let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+
+    release_held(store, &hand, || false);
+    let expired = proto::Released {
+        what: Some(What::Ticket(ticket)),
+        reason: Reason::Expired.into(),
+        side: proto::Side::Unspecified.into(),
+    };
+    lifecycle::released(store, &hand, &expired).expect("the frame reads");
+    let counted = ["waited", "client"].map(|end| ended_as(store, end));
+    assert_eq!(counted, [0, 1], "(waited, client)");
+}

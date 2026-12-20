@@ -72,6 +72,12 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
             *field = spec.labels.remove(label);
         }
     }
+    // The base comes before the cards: a card's warning names the row by the spec's own mask.
+    let address = dial_address(&row.facts);
+    let ranked = address != key;
+    if ranked {
+        spec.dp_base_url = Some(address.to_owned());
+    }
     // Rows hold no operator cards or aliases. Host aliases map to model ids. No ids means
     // a wildcard. Labels can supply card windows independently of the row's demand window.
     let cards = {
@@ -92,11 +98,6 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
     spec.runtime_type = engine_kind.parse().unwrap_or_default();
     spec.kv_block_size = kv_block_size.and_then(|size| usize::try_from(size).ok());
     spec.bootstrap_port = *bootstrap_port;
-    let address = dial_address(&row.facts);
-    let ranked = address != key;
-    if ranked {
-        spec.dp_base_url = Some(address.to_owned());
-    }
     if *dp_size > 1 {
         // Rank zero at the engine's own address represents the whole engine at this width.
         let whole = !ranked && *dp_rank == 0;
