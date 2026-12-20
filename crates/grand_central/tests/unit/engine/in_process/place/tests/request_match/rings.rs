@@ -2,7 +2,8 @@
 //! the first ring profile sets that rule for the model. Non-ring profiles ignore the positions.
 //! For a ring keyed by text, a host that keys by binding uses the matched binding's key.
 //! A ring shadow of `idle` gets its own head or key positions during its run.
-//! See `second_ring` for multiple ring rules and `InProcess::shadow_kinds` for counter order.
+//! Beside a head ring, a key ring is a second rule: each request gets its own binding's positions.
+//! See `second_ring` for other multi-rule cases and `InProcess::shadow_kinds` for counter order.
 
 use super::{
     super::lent_ring_shadows::Walked,

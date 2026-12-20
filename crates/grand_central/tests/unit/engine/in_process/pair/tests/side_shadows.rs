@@ -24,16 +24,14 @@ use crate::{
     policies::consistent_hashing::{Head, LentRing},
 };
 
-/// The names of a case's pickers on a pair's two sides: the live one's,
-/// then its shadow's.
+/// A case's pickers' names on a pair's two sides: the live one's, then its shadow's.
 const SIDE_PICKERS: [(&str, &str); 2] = [
     ("takes-prefill", "takes-prefill-next"),
     ("takes-decode", "takes-decode-next"),
 ];
 
-/// What a case reads of its sides' shadows: the decisions that asked each
-/// side's shadow picker, the prefill's then the decode's, and the lease
-/// issues every picker heard.
+/// What a case reads of its sides' shadows, the prefill's then the decode's: the decisions that
+/// asked each side's shadow picker, and the lease issues every picker heard.
 #[derive(Default)]
 pub(super) struct Seen {
     asked: [Arc<AtomicU64>; 2],
@@ -41,7 +39,6 @@ pub(super) struct Seen {
 }
 
 impl Seen {
-    /// How many decisions asked each side's shadow.
     pub(super) fn asks(&self) -> [u64; 2] {
         self.asked
             .each_ref()
@@ -49,12 +46,10 @@ impl Seen {
     }
 }
 
-/// A host of `prefills` prefills and `decodes` decodes that pair each with
-/// each, under the stock pair document with a case's picker on each side
-/// and no filter: `live[0]` picks the prefill and `live[1]` the decode.
-/// Each side `next` names is shadowed by a profile of the same stages
-/// under that side's own picker. `edit` has the document before it is
-/// applied.
+/// A host of `prefills` prefills and `decodes` decodes that pair each with each, under the stock
+/// pair document with no filter: `live[0]` picks the prefill and `live[1]` the decode. Each side
+/// `next` names is shadowed by a profile of the same stages under that side's own picker. `edit`
+/// has the document before it is applied.
 pub(super) fn shadowing(
     (prefills, decodes): (usize, usize),
     live: [Rule; 2],
@@ -111,9 +106,8 @@ fn bed(live: [Rule; 2], next: [Option<Rule>; 2]) -> (Host, Seen) {
     shadowing((2, 2), live, next, |_| {})
 }
 
-/// A host of `prefills` and `decodes` workers under the stock pair of
-/// `live`, the prefills' policy then the decodes', each side `next` names
-/// shadowed by that stock policy's own profile.
+/// A host of `prefills` and `decodes` workers under the stock pair of `live`, the prefills' policy
+/// then the decodes', each side `next` names shadowed by that stock policy's own profile.
 fn stock(live: [&str; 2], next: [Option<&str>; 2], (prefills, decodes): (usize, usize)) -> Host {
     let document = PolicySpec::pair_presets(live[0], live[1]);
     let mut document = document.expect("the pair presets");
@@ -139,9 +133,8 @@ pub(super) fn side_kinds(host: &Host) -> [[u64; 4]; 2] {
     side_kinds_of(host, 0)
 }
 
-/// [`side_kinds`] of the pairs of the binding at `binding`, the one
-/// binding of the document that names a shadow: a host is told no count
-/// of another.
+/// [`side_kinds`] of the pairs of the binding at `binding`, the one binding of the document that
+/// names a shadow: a host is told no count of another.
 fn side_kinds_of(host: &Host, binding: u32) -> [[u64; 4]; 2] {
     let mut kinds = [[0; 4]; 2];
     let _ = host.engine.shadow_counts(|count| {
@@ -157,9 +150,8 @@ fn side_kinds_of(host: &Host, binding: u32) -> [[u64; 4]; 2] {
     kinds
 }
 
-/// The engine's counts of the decode's shadow beside the first binding's
-/// decodes decided again, as a host is told them: agreed, another target,
-/// another outcome, skipped.
+/// The engine's counts of the decode's shadow beside the first binding's decodes decided again, as
+/// a host is told them: agreed, another target, another outcome, skipped.
 pub(super) fn again_kinds(host: &Host) -> [u64; 4] {
     again_kinds_of(host, 0)
 }
@@ -176,10 +168,9 @@ fn again_kinds_of(host: &Host, binding: u32) -> [u64; 4] {
     kinds
 }
 
-/// The decode of `first` asked again through the entry that issues it, a
-/// millisecond behind `now`: `first` is the pair `asks` leased at `now`
-/// for a request that sends its decode later, and `held` the target the
-/// pair holds.
+/// The decode of `first` asked again through the entry that issues it, a millisecond behind `now`:
+/// `first` is the pair `asks` leased at `now` for a request that sends its decode later, and `held`
+/// the target the pair holds.
 pub(super) fn decode_again(
     host: &Host,
     asks: &Asks<'_>,
@@ -225,9 +216,8 @@ fn floor() -> u32 {
     u32::try_from(SHADOW_FLOOR.as_micros()).expect("a floor in microseconds")
 }
 
-/// One pair decided over the host's lists for a request that states
-/// `facts`, by the lists' decision lent room for its sides' shadows: the
-/// decision, and what each side's shadow said beside it.
+/// One pair decided over the host's lists for a request that states `facts`, by the lists' decision
+/// lent room for its sides' shadows: the decision, and what each side's shadow said beside it.
 fn said_beside(host: &Host, facts: RequestFacts<'_>) -> (Decision, SidesSaid) {
     said_behind(host, facts, None)
 }
@@ -284,8 +274,7 @@ fn a_pairs_decode_shadow_alone_is_compared_and_counted_by_its_side() {
     // A side that names no shadow has none to skip under a short budget.
     assert!(asked(&host, floor() - 1).lease.is_some());
     assert_eq!(side_kinds(&host), [[0; 4], [0, 1, 0, 1]]);
-    // A host is told no count of the prefill side or of single requests,
-    // and neither table holds one.
+    // A host is told no count of the prefill side or of single requests: neither table holds one.
     let document = host.engine.in_force();
     let tables = document.shadow_tables().get();
     let held = |side, kind| tables.expect("the tables").of(0, side, kind);
@@ -447,8 +436,8 @@ fn a_pair_with_both_sides_named_counts_one_a_side() {
     assert_eq!(side_kinds(&host), [[0, 1, 0, 0], [1, 0, 0, 0]]);
 }
 
-/// What a side's shadow said names its binding, its kind and the worker it
-/// took: the room a decision is lent holds one word a side.
+/// What a side's shadow said names its binding, its kind and the worker it took: the room a
+/// decision is lent holds one word a side.
 #[test]
 fn what_a_sides_shadow_said_names_its_binding_its_kind_and_its_worker() {
     let (host, seen) = bed([Rule::Place(0); 2], [Some(Rule::Place(1)); 2]);
@@ -473,8 +462,7 @@ fn what_a_sides_shadow_said_names_its_binding_its_kind_and_its_worker() {
 fn a_pairs_binding_behind_another_counts_under_its_own_position() {
     let next = [Some(Rule::Place(1)); 2];
     let (host, seen) = shadowing((2, 2), [Rule::Place(0); 2], next, |document| {
-        // Another model's binding ahead of the pair's: no request here
-        // states that model.
+        // Another model's binding ahead of the pair's: no request here states that model.
         let mut ahead = document.bindings[0].clone();
         ahead.matcher.model = "another-model".to_owned();
         ahead.shadow = None;
@@ -1036,9 +1024,8 @@ fn a_sides_shadow_apart_from_either_live_side_is_lent_no_ring() {
     }
 }
 
-/// The model's ring ([`model_ring`]) as a lender that answers the place it
-/// is set at, for every key's text and for every head: a case moves its
-/// request along the ring while the request's key stands.
+/// The model's ring ([`model_ring`]) as a lender that answers the place it is set at, for every
+/// key's text and for every head: a case moves its request along the ring while the key stands.
 #[derive(Debug)]
 struct SetAt {
     ring: InOrder,
@@ -1176,9 +1163,8 @@ fn a_later_decodes_shadow_is_lent_the_ring_by_the_rule_of_a_sides() {
     }
 }
 
-/// The facts of a keyed request of a pair whose two sides are stated their
-/// own places on the lent ring: the prefill side stands at `places[0]` of
-/// it, the decode side at `places[1]`.
+/// The facts of a keyed request of a pair whose two sides are stated their own places on the lent
+/// ring: the prefill side stands at `places[0]` of it, the decode side at `places[1]`.
 fn on_ring_apart<'a>(ring: &'a InOrder, places: &'a [[u64; 1]; 2]) -> RequestFacts<'a> {
     RequestFacts {
         ring: Some(ring),
@@ -1188,9 +1174,8 @@ fn on_ring_apart<'a>(ring: &'a InOrder, places: &'a [[u64; 1]; 2]) -> RequestFac
     }
 }
 
-/// [`taken_on_ring`] for a pair whose two sides are stated their own
-/// places: the decode side at each of six places of the lent ring, and the
-/// prefill side three places further along.
+/// [`taken_on_ring`] for a pair whose two sides are stated their own places: the decode side at
+/// each of six places of the lent ring, and the prefill side three places further along.
 fn taken_apart(host: &Host, side: PairSide) -> Vec<(usize, Option<WorkerId>)> {
     let ring = model_ring();
     let taken = |place: u64| {
@@ -1281,15 +1266,13 @@ fn a_later_decodes_shadow_is_held_to_the_decodes_word_where_each_side_states_its
     }
 }
 
-/// What each open of a case's scope was handed: how many rows it was
-/// shown, the request's budget, and the places whose own stalled bit was
-/// set.
+/// What each open of a case's scope was handed: how many rows it was shown, the request's budget,
+/// and the places whose own stalled bit was set.
 type SideOpens = Arc<Mutex<Vec<(usize, u32, Vec<u32>)>>>;
 
-/// A filter of a host's own build that opens a scope over its side's rows,
-/// as a plugin's stage does. It keeps every row and keeps what each open
-/// was handed. Its name says its frame: `shown` and `shown-slow` state a
-/// millisecond, and `shown-wide` ten seconds. The open of `shown-slow`
+/// A filter of a host's own build that opens a scope over its side's rows, as a plugin's stage
+/// does. It keeps every row and keeps what each open was handed. Its name says its frame: `shown`
+/// and `shown-slow` state a millisecond, and `shown-wide` ten seconds. The open of `shown-slow`
 /// takes five milliseconds on the clock.
 #[derive(Debug)]
 struct ShownSide {
@@ -1333,11 +1316,10 @@ impl Filter for ShownSide {
     }
 }
 
-/// A host of two prefills and three decodes under the stock pair of
-/// `preset` on each side. Each side's shadow is its side's own profile
-/// with the scope stages `next` names for it, the prefill's then the
-/// decode's: a side with none names no shadow. With it, what the scopes
-/// were handed.
+/// A host of two prefills and three decodes under the stock pair of `preset` on each side. Each
+/// side's shadow is its side's own profile with the scope stages `next` names for it, the
+/// prefill's then the decode's: a side with none names no shadow. With it, what the scopes were
+/// handed.
 fn showing_sides(preset: &str, next: [&[&str]; 2]) -> (Host, SideOpens) {
     showing_sides_over(preset, [&[], &[]], next)
 }
@@ -1390,10 +1372,9 @@ fn showing_sides_over(preset: &str, live: [&[&str]; 2], next: [&[&str]; 2]) -> (
     (Host::under((spec, Arc::default()), 2, 3), opens)
 }
 
-/// One pair asked of the host's engine through the entry that issues its
-/// lease, drawing by `seed`, under the vetoes its host states beside its
-/// two lists: for the prefills and then for the decodes, the places masked
-/// and those of them a hold stands on.
+/// One pair asked of the host's engine through the entry that issues its lease, drawing by `seed`,
+/// under the vetoes its host states beside its two lists: for the prefills and then for the
+/// decodes, the places masked and those of them a hold stands on.
 fn asked_under(host: &Host, seed: u64, vetoes: [[&[u32]; 2]; 2]) -> DecideOutcome {
     let classes = every(host.prefills.len(), host.decodes.len() as u32);
     let mut asks = host.asks_by(&classes, (seed, false), None);
@@ -1497,8 +1478,7 @@ fn a_sides_shadow_that_shows_its_rows_is_stated_what_the_request_has_left() {
 #[test]
 fn a_veto_beside_a_side_whose_shadow_shows_its_rows_is_written_into_them() {
     use crate::document::spec::PRESETS;
-    // The first prefill is masked, and the first decode under a hold: one
-    // prefill and two decodes are left.
+    // The first prefill is masked and the first decode under a hold: one prefill, two decodes left.
     let vetoes: [[&[u32]; 2]; 2] = [[&[0], &[]], [&[0], &[0]]];
     for preset in PRESETS {
         let (host, opens) = showing_sides(preset, [&["shown"], &["shown"]]);

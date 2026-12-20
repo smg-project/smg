@@ -73,8 +73,7 @@ fn a_name_is_numbered_once_and_the_numbers_end() {
 fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
     use std::ptr;
 
-    use super::{MAX_INTERNED_PROFILES, MAX_PROFILE_LABEL_BYTES, PROFILE_OTHER};
-    use crate::document::spec::PRESETS;
+    use super::{MAX_INTERNED_PROFILES, MAX_PROFILE_LABEL_BYTES, PRESETS, PROFILE_OTHER};
 
     let mut names = HashSet::new();
     for preset in PRESETS {

@@ -1679,8 +1679,8 @@ fn replaces(
     later || (same && (leave || word))
 }
 
-/// A node's membership table, for a writer outside the mesh such as a watch
-/// of pods: its writes keep the membership rule (`write_member`).
+/// A node's membership table, for a writer outside the mesh such as a watch of pods: its writes
+/// happen only where the membership rule (`write_member`) lets them.
 #[derive(Clone)]
 pub struct MemberTable {
     state: ClusterState,
@@ -1689,7 +1689,6 @@ pub struct MemberTable {
 }
 
 impl MemberTable {
-    /// The table `state` of the node `self_name`.
     pub fn new(state: ClusterState, self_name: impl Into<String>) -> Self {
         Self {
             state,
@@ -1703,22 +1702,18 @@ impl MemberTable {
         self
     }
 
-    /// Writes the pod `name` ready at `address`, where the rule lets it.
     pub fn pod_ready(&self, name: &str, address: String) -> Option<Written> {
         self.write(Write::Ready { name, address })
     }
 
-    /// Writes the pod `name` not ready, where the rule lets it.
     pub fn pod_not_ready(&self, name: &str) -> Option<Written> {
         self.pod_not_ready_at(name, None)
     }
 
-    /// Writes the pod `name` not ready, at `socket` if it has one, where the rule lets it.
     pub fn pod_not_ready_at(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::NotReady { name, socket })
     }
 
-    /// Writes the pod `name` terminating, at `socket` if it has one, where the rule lets it.
     pub fn pod_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::Terminating { name, socket })
     }
@@ -1751,7 +1746,6 @@ impl MemberTable {
         next_claim_mark()
     }
 
-    /// Writes the pod `name` gone, where the rule lets it.
     pub fn pod_deleted(&self, name: &str) -> Option<Written> {
         self.write(Write::Deleted(name))
     }
@@ -1801,10 +1795,10 @@ impl MemberTable {
     }
 }
 
-/// The one info line a member's status change writes, whoever changes the
-/// table: `Member <name> is <Status> at version <n> (<how>)`. `how` names
-/// what changed it (the README's table of log lines lists the spellings);
-/// the caller writes the line only when the status held before differs.
+/// The info line a member's status change writes, whoever changes the table:
+/// `Member <name> is <Status> at version <n> (<how>)`, where `how` names what changed it (the
+/// README's table of log lines lists the spellings). The caller writes it only when the status
+/// held before differs.
 pub fn member_transition_line(entry: &NodeState, how: impl std::fmt::Display) -> String {
     format!(
         "Member {} is {:?} at version {} ({how})",

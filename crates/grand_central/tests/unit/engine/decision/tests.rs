@@ -953,8 +953,10 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 /// At the sites `own_names_spelled` checks, only the constants in `KEPT` spell engine refusal names.
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
+    // The files that spell the list's names: `names` holds a name that is a profile label too.
+    const NAME_FILES: [&str; 2] = ["engine/decision.rs", "names.rs"];
     // Match unrelated constants by file, name and value.
-    const OTHER_WORDS: [(&str, &str); 14] = [
+    const OTHER_WORDS: [(&str, &str); 15] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -1000,6 +1002,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
             ": the constant OTHER spells \"other\"",
         ),
         (
+            "src/names.rs:",
+            ": the constant PROFILE_OTHER spells \"other\"",
+        ),
+        (
             "src/service/controller/replication/mod.rs:",
             ": the constant RATE_LIMIT_COPIES spells \"x-smg-rate-limit-copies\"",
         ),
@@ -1012,6 +1018,8 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
             ": the constant PRINCIPAL_ENTRY spells \"x-smg-principal\"",
         ),
     ];
+    const HINT: &str = "A name the engine refuses under goes in `KEPT` (src/engine/decision.rs); \
+                        a word that is no refusal goes in `OTHER_WORDS` above.";
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     read_sources(&src, &src.join("engine"), &mut files);
@@ -1019,24 +1027,24 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     assert!(files.len() > 60, "the walk read {} files", files.len());
     let mut faults = Vec::new();
     for (file, text) in &files {
-        if file != "engine/decision.rs" {
+        if !NAME_FILES.contains(&file.as_str()) {
             faults.extend(own_names_spelled(file, text));
         }
     }
-    faults.retain(|fault| {
-        !OTHER_WORDS
+    let other_word = |fault: &String| {
+        OTHER_WORDS
             .iter()
             .any(|(file, said)| fault.starts_with(file) && fault.ends_with(said))
-    });
-    assert!(
-        faults.is_empty(),
-        "{}\nA name the engine refuses under goes in `KEPT` (src/engine/decision.rs); \
-         a word that is no refusal goes in `OTHER_WORDS` above.",
-        faults.join("\n")
-    );
-    // The list's own file spells each of its names once, as a constant.
-    let list = std::fs::read_to_string(src.join("engine/decision.rs")).expect("the list's file");
-    let spelled = own_names_spelled("engine/decision.rs", &list);
+    };
+    faults.retain(|fault| !other_word(fault));
+    assert!(faults.is_empty(), "{}\n{HINT}", faults.join("\n"));
+    // The name files spell each of the list's names once, as a constant.
+    let mut spelled = Vec::new();
+    for file in NAME_FILES {
+        let text = std::fs::read_to_string(src.join(file)).expect("a name file");
+        spelled.extend(own_names_spelled(file, &text));
+    }
+    spelled.retain(|fault| !other_word(fault));
     for name in KEPT {
         let ends = format!(" spells {name:?}");
         let times = spelled
@@ -1045,7 +1053,7 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
             .count();
         assert_eq!(times, 1, "{name}: {spelled:?}");
     }
-    assert_eq!(spelled.len(), KEPT.len(), "{spelled:?}");
+    assert_eq!(spelled.len(), KEPT.len(), "{spelled:?}\n{HINT}");
 }
 
 /// The guard reads a name at each place it reads for one, over the lines
