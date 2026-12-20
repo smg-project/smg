@@ -362,9 +362,7 @@ impl Retiring {
                     plan.retire_at = retire_at;
                     changed = true;
                 }
-                if plan.context.as_ref().is_none_or(|c| c.data().is_empty())
-                    && context.as_ref().is_some_and(|c| !c.data().is_empty())
-                {
+                if is_more_complete_context(plan.context.as_ref(), context.as_ref()) {
                     plan.context.clone_from(&context);
                     changed = true;
                 }
@@ -388,6 +386,23 @@ impl Drop for Retiring {
     fn drop(&mut self) {
         RETIRING.lock().remove(&self.key);
     }
+}
+
+fn is_more_complete_context(
+    current: Option<&StorageRequestContext>,
+    candidate: Option<&StorageRequestContext>,
+) -> bool {
+    let Some(candidate) = candidate.filter(|c| !c.data().is_empty()) else {
+        return false;
+    };
+    let Some(current) = current.filter(|c| !c.data().is_empty()) else {
+        return true;
+    };
+    candidate.data().len() > current.data().len()
+        && current
+            .data()
+            .iter()
+            .all(|(k, v)| candidate.data().get(k) == Some(v))
 }
 
 /// What remains of the polling window by `completed_at`: whole seconds on the closing gateway's

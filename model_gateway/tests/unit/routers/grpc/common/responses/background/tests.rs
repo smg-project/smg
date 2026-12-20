@@ -2459,6 +2459,93 @@ async fn an_unstored_record_local_run_supplies_missing_context_without_extending
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unstored_record_local_run_upgrades_partial_cancel_context_on_successful_settlement() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u").unwrap();
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let mut run_ctx = StorageRequestContext::new();
+    run_ctx.set("x-user", "u1");
+    run_ctx.set("x-tenant", "run-tenant");
+    let run_storage = Arc::clone(&storage);
+    let work_scripted = Arc::clone(&scripted);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the background run task before finishing"
+    )]
+    let run = tokio::spawn(async move {
+        drive(run_storage, Some(run_ctx), slot, async move {
+            let on_cancel = Arc::clone(&work_scripted);
+            let _arm = OnDrop(Some(move || on_cancel.fail_reads(1)));
+            work_scripted
+                .push_write_action(WriteAction::CommitThenTimeout(Duration::from_secs(120)));
+            let _ = started_tx.send(());
+            finish_as(work_scripted, "completed").await;
+            Ok(())
+        })
+        .await;
+    });
+
+    started_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stored_status(&storage, "resp_u").await, "completed");
+    assert!(scripted.expirations().is_empty());
+
+    let mut cancel_ctx = StorageRequestContext::new();
+    cancel_ctx.set("x-user", "u1");
+    let before_cancel = tokio::time::Instant::now();
+    let answer = with_request_context(
+        cancel_ctx,
+        cancel_with(&registry, &storage, None, None, "resp_u"),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    assert!(before_cancel.elapsed() < CANCEL_SETTLE);
+    run.await.unwrap();
+
+    let claimed_deadline = scripted.deadline("resp_u").expect("cancel claimed timer");
+    assert_eq!(*scripted.expire_contexts.lock(), vec![None]);
+    assert_eq!(scripted.expirations().len(), 1);
+    assert!(claimed_deadline <= before_cancel + UNSTORED_RETENTION + Duration::from_secs(1));
+
+    tokio::time::sleep_until(claimed_deadline - Duration::from_secs(1)).await;
+    assert_eq!(stored_status(&storage, "resp_u").await, "completed");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+    assert_eq!(
+        *scripted.delete_contexts.lock(),
+        vec![Some("run-tenant".to_string())]
+    );
+
+    // An incompatible superset with a different value for an existing key must not replace it.
+    let mismatch = Arc::new(ScriptedUnstoredStorage::new());
+    let m_storage = queue_unstored(&mismatch).await;
+    let closed = json!({"store": false, "status": "cancelled"});
+    let mut first = StorageRequestContext::new();
+    first.set("x-user", "u1");
+    let mut conflicting = StorageRequestContext::new();
+    conflicting.set("x-user", "u2");
+    conflicting.set("x-tenant", "wrong-tenant");
+    retire_unstored(
+        &m_storage,
+        Some(first),
+        "resp_u",
+        &closed,
+        Duration::from_secs(10),
+    );
+    retire_unstored(
+        &m_storage,
+        Some(conflicting),
+        "resp_u",
+        &closed,
+        Duration::from_secs(20),
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(*mismatch.delete_contexts.lock(), vec![None]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unstored_record_read_closed_late_never_extends_shared_deadline() {
     let closer = Arc::new(ScriptedUnstoredStorage::new());
     let reader = Arc::new(closer.share_backend());
