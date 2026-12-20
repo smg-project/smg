@@ -796,6 +796,13 @@ fn validating_messages_tool_pairing_with_at_most_one_pending_call_allocates_noth
             {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "toolu_01", "content": "18 C"}
             ]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_02", "name": "get_weather", "input": {"city": "Boston"}},
+                {"type": "tool_use", "id": "toolu_02", "name": "get_weather", "input": {"city": "Boston"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_02", "content": "18 C"}
+            ]},
             {"role": "assistant", "content": [{"type": "text", "text": "It is 18 C."}]},
             {"role": "user", "content": "Thanks"}
         ]
