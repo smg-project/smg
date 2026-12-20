@@ -393,6 +393,9 @@ pub struct WorkerRegistry<G> {
 
     overload_edges: Arc<AtomicU64>,
 
+    /// Low 20 bits count in-flight external readiness writes; high 44 hold the epoch.
+    external_readiness_generation: AtomicU64,
+
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
     retry_overrides_allowing: AtomicUsize,
@@ -461,6 +464,7 @@ impl<G: Generation> WorkerRegistry<G> {
             overload_shed: Arc::new(AtomicBool::new(false)),
             overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
+            external_readiness_generation: AtomicU64::new(0),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
@@ -776,6 +780,26 @@ impl<G: Generation> WorkerRegistry<G> {
     /// removal or replacement.
     pub fn overload_edges(&self) -> u64 {
         self.overload_edges.load(Ordering::Relaxed)
+    }
+
+    const READINESS_EPOCH_STEP: u64 = 1u64 << 20;
+
+    /// O(1) readiness token for external workers; `None` while a transition is in flight.
+    /// Unchanged by card-only refreshes and non-external status transitions.
+    pub fn external_readiness_generation(&self) -> Option<u64> {
+        let seq = self.external_readiness_generation.load(Ordering::Acquire);
+        (seq & (Self::READINESS_EPOCH_STEP - 1) == 0).then_some(seq)
+    }
+
+    fn set_worker_status(&self, worker: &dyn Worker, new_status: WorkerStatus) {
+        let _guard = (worker.metadata().spec.runtime_type == RuntimeType::External
+            && (worker.status() == WorkerStatus::Ready) != (new_status == WorkerStatus::Ready))
+            .then(|| {
+                self.external_readiness_generation
+                    .fetch_add(Self::READINESS_EPOCH_STEP + 1, Ordering::AcqRel);
+                ReadinessTransitionGuard(&self.external_readiness_generation)
+            });
+        worker.set_status(new_status);
     }
 
     pub(crate) fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -1599,7 +1623,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 ReplacementStatus::StartAnew { clear_drain } => {
                     reset_probes();
                     if clear_drain || new_worker.status() != WorkerStatus::Draining {
-                        new_worker.set_status(WorkerStatus::Pending);
+                        self.set_worker_status(new_worker.as_ref(), WorkerStatus::Pending);
                     }
                 }
                 ReplacementStatus::AdmitRegistration { clear_drain } => {
@@ -1722,7 +1746,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         if promote_to_ready {
-            new_worker.set_status(WorkerStatus::Ready);
+            self.set_worker_status(new_worker.as_ref(), WorkerStatus::Ready);
             Self::on_status_changed(&new_worker, WorkerStatus::Ready);
         }
 
@@ -1820,7 +1844,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let (result, candidate_status) = f(&worker);
         let transition = match candidate_status {
             Some(new_status) if new_status != old_status => {
-                worker.set_status(new_status);
+                self.set_worker_status(worker.as_ref(), new_status);
                 Self::on_status_changed(&worker, new_status);
                 self.announce(WorkerEvent::StatusChanged {
                     worker_id: worker_id.clone(),
@@ -1836,9 +1860,9 @@ impl<G: Generation> WorkerRegistry<G> {
         Some((result, transition))
     }
 
-    fn demote_before_removal(worker: &Arc<dyn Worker>) {
+    fn demote_before_removal(&self, worker: &Arc<dyn Worker>) {
         if worker.status() == WorkerStatus::Ready {
-            worker.set_status(WorkerStatus::NotReady);
+            self.set_worker_status(worker.as_ref(), WorkerStatus::NotReady);
         }
     }
 
@@ -2150,7 +2174,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let (removed, mut update) =
             self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
                 if let Some(worker) = &leaving {
-                    Self::demote_before_removal(worker);
+                    self.demote_before_removal(worker);
                 }
             });
         if let Some(worker) = removed {
@@ -2970,6 +2994,14 @@ impl<G: Generation> WorkerRegistry<G> {
 impl<G: Generation> Default for WorkerRegistry<G> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct ReadinessTransitionGuard<'a>(&'a AtomicU64);
+
+impl Drop for ReadinessTransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 

@@ -1777,3 +1777,48 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
     assert_eq!(c2.aliases, expected);
     assert_eq!(collections() - start, 1, "one, at registration");
 }
+
+#[test]
+fn external_readiness_generation_tracks_external_readiness_edges_only() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let local_id = registry
+        .register(ready_worker("http://127.0.0.1:19101", "local-model"))
+        .expect("register local");
+    let external: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("declared-model"))
+            .health_config(crate::worker::HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let external_id = registry
+        .register(Arc::clone(&external))
+        .expect("register external");
+
+    let g0 = registry.external_readiness_generation();
+    assert_eq!(g0, Some(0));
+
+    registry.transition_status(&local_id, WorkerStatus::NotReady);
+    registry.transition_status(&local_id, WorkerStatus::Ready);
+    assert_eq!(registry.external_readiness_generation(), g0);
+
+    assert!(registry.refresh_models(&external, vec![ModelCard::new("listed-model")]));
+    assert_eq!(registry.external_readiness_generation(), g0);
+
+    registry.transition_status(&external_id, WorkerStatus::NotReady);
+    let g1 = registry.external_readiness_generation();
+    assert!(g1 > g0);
+
+    registry.transition_status(&external_id, WorkerStatus::Failed);
+    assert_eq!(registry.external_readiness_generation(), g1);
+
+    registry.transition_status(&external_id, WorkerStatus::Ready);
+    let g2 = registry.external_readiness_generation();
+    assert!(g2 > g1);
+
+    registry.remove(&external_id).expect("remove external");
+    assert!(registry.external_readiness_generation() > g2);
+}

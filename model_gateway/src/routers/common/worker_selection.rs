@@ -189,21 +189,21 @@ impl<'a> WorkerSelector<'a> {
         );
 
         let auth = extract_auth_header(req.router.as_ref().and(req.headers), None);
-        // Only eligible workers leave a miss unconfirmed; card refreshes keep the same members Arc.
+        // Only eligible workers leave a miss unconfirmed; card refreshes keep members and readiness.
+        let readiness_before = self.registry.external_readiness_generation();
         let fleet = self.registry.global_generation();
         let in_scope = |w: &Arc<dyn Worker>| router_takes(req.router.as_ref(), w);
         let eligible = |w: &Arc<dyn Worker>| {
             Self::matches_worker_filters(w, req)
                 && (!req.require_realtime_capable || w.is_realtime_capable())
         };
-        let (mut could_serve, mut others, mut saw_unhealthy) = (Vec::new(), Vec::new(), false);
+        let (mut could_serve, mut others) = (Vec::new(), Vec::new());
         for w in fleet.pool(RoutingPool::External).iter() {
-            if in_scope(w) {
-                match (eligible(w), w.is_healthy()) {
-                    (true, true) => could_serve.push(Arc::clone(w)),
-                    (false, true) => others.push(Arc::clone(w)),
-                    (true, false) => saw_unhealthy = true,
-                    (false, false) => {}
+            if in_scope(w) && w.is_healthy() {
+                if eligible(w) {
+                    could_serve.push(Arc::clone(w));
+                } else {
+                    others.push(Arc::clone(w));
                 }
             }
         }
@@ -223,9 +223,9 @@ impl<'a> WorkerSelector<'a> {
                 )
             } else if complete && {
                 let after = self.registry.global_generation();
-                if !saw_unhealthy && Arc::ptr_eq(fleet.members(), after.members()) {
-                    could_serve.iter().all(|w| w.is_healthy())
-                } else {
+                let same_readiness = readiness_before.is_some()
+                    && readiness_before == self.registry.external_readiness_generation();
+                (same_readiness && Arc::ptr_eq(fleet.members(), after.members())) || {
                     let mut now: Vec<_> = after
                         .pool(RoutingPool::External)
                         .iter()
@@ -1892,7 +1892,7 @@ mod tests {
         };
 
         #[derive(Debug)]
-        struct CountingRealtimeWorker(BasicWorker, Arc<AtomicUsize>);
+        struct CountingRealtimeWorker(BasicWorker, Arc<AtomicUsize>, Arc<AtomicUsize>);
 
         #[async_trait]
         impl Worker for CountingRealtimeWorker {
@@ -1912,6 +1912,7 @@ mod tests {
                 self.0.connection_mode()
             }
             fn status(&self) -> WorkerStatus {
+                self.2.fetch_add(1, Ordering::Relaxed);
                 self.0.status()
             }
             fn set_status(&self, status: WorkerStatus) {
@@ -1998,6 +1999,7 @@ mod tests {
         );
         let (addr, server) = spawn_stub_server(app).await;
         let checks = Arc::new(AtomicUsize::new(0));
+        let health_checks = Arc::new(AtomicUsize::new(0));
         let worker = BasicWorkerBuilder::new(format!("http://{addr}"))
             .worker_type(WorkerType::Regular)
             .runtime_type(RuntimeType::External)
@@ -2010,10 +2012,13 @@ mod tests {
             .register(Arc::new(CountingRealtimeWorker(
                 worker,
                 Arc::clone(&checks),
+                Arc::clone(&health_checks),
             )))
             .expect("register worker");
 
         let before = registry.global_generation();
+        let readiness_before = registry.external_readiness_generation();
+        health_checks.store(0, Ordering::Relaxed);
         let refusal = WorkerSelector::new(&registry)
             .select_worker(&SelectWorkerRequest {
                 model_id: "missing-model",
@@ -2030,7 +2035,10 @@ mod tests {
         assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
         assert!(!Arc::ptr_eq(&before, &after));
         assert!(Arc::ptr_eq(before.members(), after.members()));
+        assert!(readiness_before.is_some());
+        assert_eq!(readiness_before, registry.external_readiness_generation());
         assert_eq!(checks.load(Ordering::Relaxed), 1);
+        assert_eq!(health_checks.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
