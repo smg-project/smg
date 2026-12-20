@@ -274,6 +274,40 @@ fn an_object_states_the_running_window_that_its_rows_labels_name() {
     assert_eq!(by_its_fact.max_running_requests(), None);
 }
 
+/// A rank row states its base before its cards are built, so a card's warning
+/// names the row by its own address. No URL door holds a row: a userinfo
+/// before a host of digits is masked.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rows_skipped_context_window_label_is_warned_of_under_the_rows_masked_address() {
+    use crate::engine::framework::admission::edges::tests::logged;
+    let labelled = |facts: WorkerFacts| {
+        row(WorkerFacts {
+            models: vec!["m".to_string()],
+            labels: BTreeMap::from([
+                ("context_length".to_string(), "abc".to_string()),
+                ("max_model_len".to_string(), "4096".to_string()),
+            ]),
+            ..facts
+        })
+    };
+    let rank = labelled(WorkerFacts {
+        engine: "grpc://engine:9000".to_string(),
+        dp_rank: 1,
+        dp_size: 2,
+        ..at("grpc://engine:9000@1")
+    });
+    let text = logged(|| {
+        assert_eq!(object(&rank).context_length("m"), Some(4096));
+        object(&labelled(at("http://token@2130706433")));
+    });
+    assert!(!text.contains("token"), "{text}");
+    for named in ["grpc://engine:9000@1", "http://***@2130706433"] {
+        let line = format!("worker={named} label=context_length");
+        assert!(text.contains(&line), "{named}: {text}");
+    }
+}
+
 /// What a row's cards cost is held to a number, whatever its labels say. A
 /// `num_labels` label within the bound makes the label map a registration
 /// makes. One that asks for more class labels than the cards of a row hold

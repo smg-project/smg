@@ -750,6 +750,8 @@ The values of `end`:
 | `client` | The gateway gave the ticket up, as when the client left. |
 | `abandoned` | The turn came, and the gateway did not ask again in time. |
 
+Under a controller, a request still held at a gateway's shutdown counts `client` on the controller's page, not `closed`.
+
 No series counts the tickets that wait in one band.
 Subtract instead: the band's count of `smg_policy_admission_requests_total` under `held`, less its counts of `smg_policy_admission_tickets_total` under every `end`.
 The difference is the band's tickets with no end yet: those that wait, and those whose turn came, until the gateway asks again.

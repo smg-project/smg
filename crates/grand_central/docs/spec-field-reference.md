@@ -296,7 +296,25 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 | `input_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in input tokens a minute: the whole prompt, cached or not. |
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
+| `tenants` | map of tenant ids to amounts | At most 65536 ids, each listed under the spec's `tenants`; no `"*"`; none under `shared: true` | `{}` | Amounts of their own for named tenants: see [below](#admissionsnamerate_limitstenantsid). |
 | `refusal` | map | See [below](#refusal); the limits in `enforce` of one admission that state one amount answer alike | Status 429 and no header | How a request over the limit's budget is answered. |
+
+### `admissions.<name>.rate_limits[].tenants.<id>`
+
+An entry gives one tenant amounts of its own under the limit.
+It states one amount at least, and only amounts that the limit itself states.
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `requests_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in requests a minute. |
+| `tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in tokens of every kind together a minute. |
+| `uncached_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in uncached input tokens a minute. |
+| `cached_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in cached input tokens a minute. |
+| `output_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in output tokens a minute. |
+| `input_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in input tokens a minute. |
+
+The tenant's bucket holds the limit's `burst_s` seconds of each of its amounts.
+The standalone controller refuses a limit that names tenants, in an admission that a binding names.
 
 ### `refusal`
 
@@ -368,7 +386,7 @@ So `headroom: 0.999` is written `headroom_percent: 99`, and `reopen: 0.001` is w
 | `priority` | integer | At most the tenant's cap | The `priority` of `"*"`, else `view.priority.default` | The priority a request asks for when its header and host supply none. |
 
 The key `"*"` is every request that no id names, and a request of no tenant too.
-A binding's `match.tenant` and each of its `canary.tenants` must be listed by their own ids.
+A binding's `match.tenant`, each of its `canary.tenants` and each id of a rate limit's `tenants` must be listed by their own ids.
 An entry that writes neither field only lists its tenant.
 
 A tenant's cap is the first written of its own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.

@@ -25,8 +25,7 @@ use super::{
     },
     signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
-// The maker's trait is named by the one type the crate's own test program hands its makers through.
-#[cfg(any(doc, test))]
+#[cfg(test)]
 use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
     affinity_feed::Feed,

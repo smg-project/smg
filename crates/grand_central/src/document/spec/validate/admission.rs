@@ -11,8 +11,8 @@ use crate::{
         Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
         AdmissionScheduler, BindingSpec, Bounds, Capacity, PlanName, PolicySpec, ProfileSpec,
         QueueOrder, QueuePreemptible, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT,
-        LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS,
-        MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES, MAX_ADMISSION_WAIT_MS, SIDES,
+        EVERY_OTHER_TENANT, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS,
+        MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES, MAX_ADMISSION_WAIT_MS, MAX_TENANTS, SIDES,
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
     load::signals::SignalColumn,
@@ -135,6 +135,24 @@ const LIMIT_BURST: &str = "a whole number of seconds from 1 to 60";
 const NO_AMOUNT: &str =
     "a rate limit that states `requests_per_minute`, `tokens_per_minute` or a kind's `_tokens_per_minute`";
 
+const NAMED_UNDER_SHARED: &str =
+    "left out: a limit with `shared: true` is one budget for all tenants";
+
+const NAMED_COUNT: &str = "a map of at most 65536 tenants";
+
+const NAMED_EVERY_OTHER: &str =
+    "a tenant's id: the limit's own amounts stand for every tenant that it does not name";
+
+const NO_AMOUNT_OF_ITS_OWN: &str =
+    "an entry that states `requests_per_minute`, `tokens_per_minute` or a kind's `_tokens_per_minute`";
+
+const NAMED_UNSTATED: &str =
+    "left out while the limit leaves it out: state that amount on the limit itself";
+
+/// The standalone controller copies a limit's spending to its standby by the limit's own amounts.
+const NAMED_BY_FRAMES: &str =
+    "a rate limit's `tenants`, under a host whose requests are made of frames";
+
 /// What two bindings of one plan state apart: each names another admission. Two names would
 /// keep two orders over one pool.
 const SECOND_ADMISSION: &str = "a second admission among a model's bindings of one plan";
@@ -228,6 +246,11 @@ pub(super) fn check_admissions(
             let path = format!("{}.rate_limits[{index}].shared", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
+        let names = |limit: &AdmissionRateLimit| host.asks_by_frames && !limit.tenants.is_empty();
+        if let Some(index) = admission.rate_limits.iter().position(names) {
+            let path = format!("{}.rate_limits[{index}].tenants", at.0);
+            deferred.note(path, NAMED_BY_FRAMES);
+        }
         // The same rule for a queue's order by tenant: the first queue of the list that says it.
         let fair = |queue: &AdmissionQueue| queue.order == Some(QueueOrder::TenantFair);
         let mut queues = admission.scheduler.iter().flat_map(|held| &held.queues);
@@ -242,10 +265,11 @@ pub(super) fn check_admissions(
             amount.is_some_and(|amount| f64::from(amount) * admission.share < 1.0)
         };
         let starved = |limit: &AdmissionRateLimit| {
-            let amounts = limit.amounts();
+            let amounts = limit.amounts().map(|(_, amount)| amount);
+            let named = limit.tenants.values().map(|entry| entry.amounts());
             !follows
                 && limit.mode == AdmissionMode::Enforce
-                && amounts.iter().any(|(_, amount)| under_one(*amount))
+                && named.chain([amounts]).flatten().any(under_one)
         };
         if let Some(index) = admission.rate_limits.iter().position(starved) {
             let path = format!("{}.rate_limits[{index}].mode", at.0);
@@ -377,9 +401,41 @@ fn check_limits(limits: &[AdmissionRateLimit], at: &At) -> Result<(), SpecError>
         if !(1..=AdmissionRateLimit::MOST_BURST_SECONDS).contains(&seconds) {
             return Err(at.bad(AdmissionRateLimit::BURST_SECONDS, seconds, LIMIT_BURST));
         }
+        check_named(limit, &at)?;
         check_refusal(&limit.refusal, &at)?;
     }
     check_one_block_an_amount(limits, at)
+}
+
+/// The entries of a limit's `tenants`. `check_tenants_listed` holds each id to the document's.
+fn check_named(limit: &AdmissionRateLimit, at: &At) -> Result<(), SpecError> {
+    let named = limit.tenants.len();
+    if named != 0 && limit.by == RateLimitBy::Admission {
+        return Err(at.bad("tenants", entries(named), NAMED_UNDER_SHARED));
+    }
+    if named > MAX_TENANTS {
+        return Err(at.bad("tenants", entries(named), NAMED_COUNT));
+    }
+    let within = at.sub("tenants");
+    for (id, entry) in &limit.tenants {
+        if id == EVERY_OTHER_TENANT {
+            return Err(at.bad("tenants", format!("{id:?}"), NAMED_EVERY_OTHER));
+        }
+        let amounts = entry.amounts();
+        if amounts.iter().all(Option::is_none) {
+            return Err(within.bad(id, "no amount", NO_AMOUNT_OF_ITS_OWN));
+        }
+        for ((name, own), amount) in limit.amounts().into_iter().zip(amounts) {
+            let Some(amount) = amount else { continue };
+            if own.is_none() {
+                return Err(within.sub(id).bad(name, amount, NAMED_UNSTATED));
+            }
+            if amount == 0 {
+                return Err(within.sub(id).bad(name, 0, LIMIT_AMOUNT));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_hold(

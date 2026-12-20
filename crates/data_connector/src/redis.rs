@@ -1548,21 +1548,25 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.response_key(id);
         let mut conn = self.conn().await?;
 
-        let output_item_keys = self
+        // Delete item keys together with the hash so a timeout or `take_out_gone`
+        // failure never leaves orphaned item keys behind a removed hash.
+        let mut keys = self
             .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
             .await?;
 
         if sr.is_skipped("safety_identifier") {
-            conn.del::<_, ()>(&key)
+            keys.push(key);
+            conn.del::<_, ()>(&keys)
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
         } else {
             let col_safety = sr.col("safety_identifier");
+            let mut pipe = redis::pipe();
+            pipe.atomic().hget(&key, col_safety);
+            keys.push(key);
 
-            let (safety, ()): (Option<String>, ()) = redis::pipe()
-                .atomic()
-                .hget(&key, col_safety)
-                .del(&key)
+            let (safety, ()): (Option<String>, ()) = pipe
+                .del(&keys)
                 .query_async(&mut conn)
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
@@ -1571,12 +1575,6 @@ impl ResponseStorage for RedisResponseStorage {
                 self.take_out_gone(&mut conn, &self.safety_key(&s), &[id])
                     .await?;
             }
-        }
-
-        if !output_item_keys.is_empty() {
-            conn.del::<_, ()>(output_item_keys)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
         }
 
         Ok(())
@@ -1590,20 +1588,16 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.response_key(response_id.0.as_str());
         let mut conn = self.conn().await?;
 
-        let mut keys = self
+        let item_keys = self
             .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
             .await?;
-        keys.push(key);
-        let seconds = i64::try_from(after.as_secs().max(1)).unwrap_or(i64::MAX);
-        let mut pipe = redis::pipe();
-        for key in &keys {
-            pipe.expire(key, seconds);
+        let millis = i64::try_from(after.as_millis().max(1)).unwrap_or(i64::MAX);
+        // Expire item keys before the record: any item failure leaves the record
+        // untouched so `delete_response` can still discover all item keys.
+        if !item_keys.is_empty() {
+            expire_keys_if_earlier(&mut conn, &item_keys, millis).await?;
         }
-        let _: () = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(ResponseStorageError::from_redis)?;
-        Ok(())
+        expire_keys_if_earlier(&mut conn, std::slice::from_ref(&key), millis).await
     }
 
     async fn list_identifier_responses(
@@ -1704,10 +1698,83 @@ fn server_answered(error: &redis::RedisError) -> bool {
     matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
 }
 
+fn is_noscript(error: &redis::RedisError) -> bool {
+    error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+}
+
+async fn expire_keys_if_earlier(
+    conn: &mut Connection,
+    keys: &[String],
+    millis: i64,
+) -> ResponseResult<()> {
+    let mut pipe = redis::pipe();
+    pipe.ignore_errors();
+    for key in keys {
+        pipe.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+    }
+    let results: Vec<redis::RedisResult<i64>> = pipe
+        .query_async(conn)
+        .await
+        .map_err(ResponseStorageError::from_redis)?;
+    let mut first_error = None;
+    let mut retry = redis::pipe();
+    retry.ignore_errors();
+    for (key, result) in keys.iter().zip(results) {
+        match result {
+            Ok(_) => {}
+            Err(e) if is_noscript(&e) => {
+                retry.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if !retry.is_empty() {
+        if let Err(e) = EXPIRE_IF_EARLIER.load_async(conn).await {
+            first_error.get_or_insert(e);
+        } else {
+            match retry
+                .query_async::<Vec<redis::RedisResult<i64>>>(conn)
+                .await
+            {
+                Ok(retried) => {
+                    for result in retried {
+                        if let Err(e) = result {
+                            first_error.get_or_insert(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        return Err(ResponseStorageError::from_redis(e));
+    }
+    Ok(())
+}
+
 static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&store_script(false)));
 
 static STORE_IF_OPEN: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(&store_if_open_script()));
+
+/// Monotonic single-key expiry (`KEYS[1]`, `ARGV[1]` = ms >= 1): sets a missing deadline (`-1`) or
+/// tightens a later one, leaving a gone key (`-2`), imminent (`0`), equal and earlier ones as-is.
+const EXPIRE_IF_EARLIER_SCRIPT: &str = "
+local pttl = redis.call('PTTL', KEYS[1])
+local ms = tonumber(ARGV[1])
+if pttl == -1 or (pttl > 0 and ms < pttl) then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return 0
+";
+
+static EXPIRE_IF_EARLIER: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(EXPIRE_IF_EARLIER_SCRIPT));
 
 fn store_if_open_script() -> String {
     store_script(true)
