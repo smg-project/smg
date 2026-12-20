@@ -40,6 +40,47 @@ fn shown(url: &str) -> String {
     }
 }
 
+fn shown_unranked(url: &str) -> String {
+    if url.is_empty() {
+        String::new()
+    } else {
+        Endpoint::redacted_url_unranked(url)
+    }
+}
+
+impl WorkerError {
+    /// Formats this error with `redacted_url` when `url` matches `raw_url` (avoiding
+    /// `Display`'s rank-reading mask on unranked `user@<digits>` addresses) and masks
+    /// routed HTTP request URLs as unranked.
+    pub(crate) fn display_redacted(&self, raw_url: &str, redacted_url: &str) -> String {
+        let mask = |url: &str| {
+            if url == raw_url {
+                redacted_url.to_string()
+            } else {
+                shown_unranked(url)
+            }
+        };
+        match self {
+            Self::HealthCheckFailed { url, reason } => {
+                format!("Health check failed for worker {}: {reason}", mask(url))
+            }
+            Self::WorkerNotFound { url } => format!("Worker not found: {}", mask(url)),
+            Self::InvalidConfiguration { .. } => self.to_string(),
+            Self::NetworkError { url, error } => {
+                format!("Network error for worker {}: {error}", mask(url))
+            }
+            Self::ConnectionFailed { url, reason } => {
+                format!("Connection failed for worker {}: {reason}", mask(url))
+            }
+            Self::OperationFailed {
+                url,
+                operation,
+                reason,
+            } => format!("{operation} failed for worker {}: {reason}", mask(url)),
+        }
+    }
+}
+
 /// Result type for worker operations.
 pub type WorkerResult<T> = Result<T, WorkerError>;
 
@@ -260,6 +301,104 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Connection failed for worker http://worker:3000/v1: refused"
+        );
+    }
+
+    #[test]
+    fn display_redacted_matches_display_and_masks_unranked_addresses() {
+        let plain = "http://worker:3000";
+        let plain_errors = [
+            WorkerError::HealthCheckFailed {
+                url: plain.to_string(),
+                reason: "probe failed".to_string(),
+            },
+            WorkerError::WorkerNotFound {
+                url: plain.to_string(),
+            },
+            WorkerError::NetworkError {
+                url: plain.to_string(),
+                error: "timeout".to_string(),
+            },
+            WorkerError::ConnectionFailed {
+                url: plain.to_string(),
+                reason: "refused".to_string(),
+            },
+            WorkerError::OperationFailed {
+                url: plain.to_string(),
+                operation: "start_profile".to_string(),
+                reason: "HTTP 500".to_string(),
+            },
+            WorkerError::InvalidConfiguration {
+                message: "bad config".to_string(),
+            },
+        ];
+        for error in &plain_errors {
+            assert_eq!(error.display_redacted(plain, plain), error.to_string());
+            assert_eq!(
+                error.display_redacted("http://other:1", "http://masked:1"),
+                error.to_string()
+            );
+        }
+
+        let digit = "grpc://pebble@2130706433";
+        let masked_digit = "grpc://***@2130706433";
+        let digit_errors = [
+            WorkerError::HealthCheckFailed {
+                url: digit.to_string(),
+                reason: "probe failed".to_string(),
+            },
+            WorkerError::WorkerNotFound {
+                url: digit.to_string(),
+            },
+            WorkerError::NetworkError {
+                url: digit.to_string(),
+                error: "timeout".to_string(),
+            },
+            WorkerError::ConnectionFailed {
+                url: digit.to_string(),
+                reason: "refused".to_string(),
+            },
+            WorkerError::OperationFailed {
+                url: digit.to_string(),
+                operation: "start_profile".to_string(),
+                reason: "unavailable".to_string(),
+            },
+        ];
+        for error in &digit_errors {
+            let line = error.display_redacted(digit, masked_digit);
+            assert!(
+                !line.contains("pebble") && line.contains(masked_digit),
+                "{line}"
+            );
+        }
+
+        let ranked = "grpc://user@worker:8000@1";
+        let masked_ranked = "grpc://***@worker:8000@1";
+        let ranked_err = WorkerError::ConnectionFailed {
+            url: ranked.to_string(),
+            reason: "refused".to_string(),
+        };
+        assert_eq!(
+            ranked_err.display_redacted(ranked, masked_ranked),
+            "Connection failed for worker grpc://***@worker:8000@1: refused"
+        );
+        assert_eq!(
+            ranked_err.display_redacted("grpc://other:8000@0", "grpc://other:8000@0"),
+            "Connection failed for worker grpc://***@1: refused"
+        );
+
+        let routed = WorkerError::OperationFailed {
+            url: "http://user:secret@worker:3000/start_profile?token=@1234".to_string(),
+            operation: "start_profile".to_string(),
+            reason: "HTTP 500".to_string(),
+        };
+        let line = routed.display_redacted(
+            "http://user:secret@worker:3000?token=@1234#local",
+            "http://***@worker:3000",
+        );
+        assert_eq!(
+            line,
+            "start_profile failed for worker http://***@worker:3000/start_profile: HTTP 500"
         );
     }
 

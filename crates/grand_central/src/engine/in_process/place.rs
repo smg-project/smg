@@ -57,7 +57,7 @@ use crate::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
             TokenKey,
         },
-        framework::{admission::FIRST, AloneAsks},
+        framework::{admission::FIRST, AloneAsks, DecodeOrigin, Lent},
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
@@ -446,7 +446,7 @@ pub(super) fn walk_naming_side<'a>(
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
-    unsent: Option<&mut Option<PairSide>>,
+    unsent: Option<(&mut Option<PairSide>, Option<Option<DecodeOrigin>>)>,
     owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
@@ -474,6 +474,9 @@ pub(super) fn walk_naming_side<'a>(
         ask()
     };
     let Some((index, (worker, decode))) = held else {
+        let origin = unsent
+            .as_ref()
+            .and_then(|&(_, origin)| origin.unwrap_or_else(super::pair::decode_turn));
         give_up(engine.object, decided, later, now);
         // A target that lost its decode alone had a prefill that could be sent to.
         let mut decode_alone = false;
@@ -485,12 +488,17 @@ pub(super) fn walk_naming_side<'a>(
                 }
             }
         }
-        if let Some(unsent) = unsent {
+        if let Some((unsent, _)) = unsent {
             *unsent = Some(if decode_alone {
                 PairSide::Decode
             } else {
                 PairSide::Prefill
             });
+            let lost = pick.targets.iter().zip(failed).find_map(|(target, ids)| {
+                matches!(ids, [Some(_), None])
+                    .then(|| target.pair.map(|p| (target.position, p.decode_position)))?
+            });
+            Lent::leave(lost.zip(origin));
         }
         return Ok(None);
     };
@@ -781,7 +789,7 @@ impl InProcess {
         self.turn_of(ticket.id)
     }
 
-    /// A ticket that is on file no more gives nothing up, so a second call is safe.
+    /// Releases a ticket on file or its restored paid record; a second call is a no-op.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
         #[cfg(feature = "follower")]
         {

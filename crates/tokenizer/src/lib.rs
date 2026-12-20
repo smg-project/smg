@@ -57,8 +57,8 @@ pub use stop::{
 pub use stream::DecodeStream;
 pub use tiktoken::{TiktokenModel, TiktokenTokenizer};
 pub use traits::{
-    ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding, IncrementalDecoder,
-    PromptEncoding, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
+    ChatTemplateOutput, ControlSpan, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
+    IncrementalDecoder, PromptEncoding, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
 };
 
 /// A cloneable handle that gives every tokenizer implementation one interface.

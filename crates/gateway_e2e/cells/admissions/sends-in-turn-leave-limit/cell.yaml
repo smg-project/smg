@@ -1,0 +1,42 @@
+shows: Twelve requests sent in turn to one idle worker under a limit of four on sent.requests all pass without waiting, while a timed send count holds later requests.
+
+not_under:
+  - file: not-under-sent-ttl.yaml
+    why: Under sent_ttl_ms ends take no send out, so sequential requests fill the limit of four and time out with 429.
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "1", --decode-per-req-ms, "0"]
+
+script:
+  # Prime the load limit so it counts worker `a`.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - send:
+      as: sequential
+      count: 12
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: sequential
+      status: 200
+  - received: { a: 13 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 12
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 0

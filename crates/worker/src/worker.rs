@@ -542,12 +542,23 @@ impl WorkerModels {
         }
     }
 
-    /// Find a model by ID (checks aliases via `ModelCard::matches`).
+    /// Find a model by ID, preferring an exact canonical ID match over aliases.
     pub fn find(&self, id: &str) -> Option<&ModelCard> {
         match self {
             Self::Wildcard => None,
             Self::Single(card) => card.matches(id).then_some(card.as_ref()),
-            Self::Multi(cards) => cards.iter().find(|m| m.matches(id)),
+            Self::Multi(cards) => {
+                let mut alias_match = None;
+                for card in cards {
+                    if card.id == id {
+                        return Some(card);
+                    }
+                    if alias_match.is_none() && card.aliases.iter().any(|a| a == id) {
+                        alias_match = Some(card);
+                    }
+                }
+                alias_match
+            }
         }
     }
 
@@ -1758,7 +1769,9 @@ pub struct ProfileOptions {
 /// Result from profile start/stop operations across workers
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ProfileResult {
+    /// Workers whose profiling operation succeeded, named by `redacted_url()` (display string, not a registry key).
     pub successful: Vec<String>,
+    /// Workers whose profiling operation failed, as `(redacted_url, error)` pairs (display string, not a registry key).
     pub failed: Vec<(String, String)>,
     pub total_workers: usize,
     pub message: String,

@@ -562,6 +562,7 @@ impl EncodeLists<'_> {
                     part,
                     prefill_places: prefill_records.places_by_id(),
                     decode_places: decode_records.places_by_id(),
+                    classes: Some(pair.classes),
                 };
                 let encode = EncodePool {
                     encoders: rows,
@@ -654,6 +655,7 @@ impl EncodeLists<'_> {
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
+                buffers.scratch.set_decode_turn(None);
                 decide(&mut buffers, into);
                 buffers.scratch.turnless([false; 2]);
             }

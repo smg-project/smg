@@ -7,13 +7,13 @@ use std::{
 
 use super::{
     pair::{self, decode_label_under, sides, under_canary},
-    raise, ready, states_key_read, walk, Call, Made, PlaceRequest, Unplaced,
+    raise, ready, states_key_read, walk_naming_side, Call, Made, PlaceRequest, Unplaced,
 };
 use crate::{
     engine::{
         decision_engine::DecisionRefused,
         framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
-        in_process::{made::Answered, Loaded},
+        in_process::{made::Answered, pair::decode_turn, Loaded},
         prefills_full, EncodeLists, PairLists, WorkerLists,
     },
     tracking::{Encoders, Placement},
@@ -133,12 +133,13 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     let past_encoder = Cell::new(false);
     // An encode request's pick is always leased: no send is owed apart.
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
-    let mut taken = walk(
+    let mut taken = walk_naming_side(
         engine,
         decided,
         *later,
         now,
         missed,
+        Some((&mut None, RULE.then(decode_turn))),
         no_send,
         states,
         |target| {

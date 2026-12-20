@@ -1,7 +1,5 @@
 # Over gRPC, the decode load limit holds a pair when pushed load fills every decode worker and releases it once idle.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   prefill_rr:
     pick: round-robin
