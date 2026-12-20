@@ -229,17 +229,21 @@ fn fresh_seed() -> u64 {
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+fn splitmix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 pub fn unique_prompt(seed: u64, nonce: u64, word_count: usize) -> String {
-    let mut out = format!("cal{seed:x}-{nonce}");
     let mut x = nonce
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(seed ^ 0xD1B5_4A32_D192_ED03);
+    let mut out = format!("c{:016x}", splitmix64(x));
     for _ in 1..word_count {
         x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         out.push(' ');
-        out.push_str(WORDS[((z ^ (z >> 31)) % WORDS.len() as u64) as usize]);
+        out.push_str(WORDS[(splitmix64(x) % WORDS.len() as u64) as usize]);
     }
     out
 }
@@ -255,6 +259,8 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client> {
 
 #[derive(Default)]
 struct SseStream {
+    line_buf: Vec<u8>,
+    skip_lf: bool,
     event_data: String,
     first_token: Option<Instant>,
     finish_signal: Option<Instant>,
@@ -264,8 +270,30 @@ struct SseStream {
 }
 
 impl SseStream {
-    fn feed_line(&mut self, raw: &str) -> Result<()> {
-        let line = raw.trim_end_matches('\n').trim_end_matches('\r');
+    fn feed_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        for &b in bytes {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if b == b'\n' {
+                    continue;
+                }
+            }
+            if b == b'\r' || b == b'\n' {
+                self.skip_lf = b == b'\r';
+                let raw = std::mem::take(&mut self.line_buf);
+                self.feed_line(&String::from_utf8_lossy(&raw))?;
+            } else {
+                ensure!(
+                    self.line_buf.len() < MAX_SSE_EVENT_BYTES,
+                    "SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes"
+                );
+                self.line_buf.push(b);
+            }
+        }
+        Ok(())
+    }
+
+    fn feed_line(&mut self, line: &str) -> Result<()> {
         if line.is_empty() {
             return self.flush();
         }
@@ -337,6 +365,10 @@ impl SseStream {
     }
 
     fn finish(mut self, started: Instant) -> Result<(Option<(u32, u32)>, f64)> {
+        if !self.line_buf.is_empty() {
+            let raw = std::mem::take(&mut self.line_buf);
+            self.feed_line(&String::from_utf8_lossy(&raw))?;
+        }
         self.flush()?;
         ensure!(self.saw_done, "SSE stream truncated before [DONE]");
         let first = self
@@ -351,6 +383,28 @@ impl SseStream {
     }
 }
 
+async fn read_error_snippet(resp: reqwest::Response) -> String {
+    const LIMIT: usize = 512;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                let take = bytes.len().min(LIMIT - buf.len());
+                buf.extend_from_slice(&bytes[..take]);
+                if buf.len() >= LIMIT {
+                    break;
+                }
+            }
+            Err(e) => {
+                let prefix = String::from_utf8_lossy(&buf);
+                return format!("{} (body read error: {e})", prefix.trim());
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
 async fn stream_prefill(
     client: &reqwest::Client,
     url: &str,
@@ -362,25 +416,12 @@ async fn stream_prefill(
         let resp = client.post(url).json(body).send().await.context("send")?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let snippet: String = text.chars().take(512).collect();
-            bail!("HTTP {}: {}", status.as_u16(), snippet.trim());
+            let snippet = read_error_snippet(resp).await;
+            bail!("HTTP {}: {snippet}", status.as_u16());
         }
-        let (mut stream, mut buf, mut sse) =
-            (resp.bytes_stream(), Vec::new(), SseStream::default());
+        let (mut stream, mut sse) = (resp.bytes_stream(), SseStream::default());
         while let Some(chunk) = stream.next().await {
-            buf.extend_from_slice(&chunk.context("read stream")?);
-            while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = buf.drain(..=nl).collect();
-                sse.feed_line(&String::from_utf8_lossy(&raw))?;
-            }
-            ensure!(
-                buf.len() <= MAX_SSE_EVENT_BYTES,
-                "SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes"
-            );
-        }
-        if !buf.is_empty() {
-            sse.feed_line(&String::from_utf8_lossy(&buf))?;
+            sse.feed_bytes(&chunk.context("read stream")?)?;
         }
         sse.finish(started)
     })
@@ -538,23 +579,40 @@ mod tests {
             let started = Instant::now();
             let mut sse = SseStream::default();
             for line in lines {
-                sse.feed_line(line)?;
+                sse.feed_bytes(line.as_bytes())?;
             }
             sse.finish(started)
         };
 
         let mut sse = SseStream::default();
-        sse.feed_line(
-            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n",
+        sse.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\r",
         )
         .unwrap();
-        sse.feed_line("\n").unwrap();
+        sse.feed_bytes(b"\n\r\n").unwrap();
         assert!(sse.first_token.is_none());
-        sse.feed_line("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":90,\"cached_tokens\":10},\"error\":null}\n")
-            .unwrap();
-        sse.feed_line("\n").unwrap();
+        sse.feed_bytes(
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":90,\"cached_tokens\":10},\"error\":null}\r\r",
+        )
+        .unwrap();
         assert!(sse.first_token.is_none());
         assert_eq!(sse.usage, Some((90, 10)));
+
+        let (usage, _) = feed(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\r\r",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":55}}\r\r",
+            "data: [DONE]\r\r",
+        ])
+        .expect("bare CR event boundaries parse");
+        assert_eq!(usage, Some((55, 0)));
+
+        let p1 = unique_prompt(42, 1, 8);
+        let p2 = unique_prompt(42, 2, 8);
+        assert_ne!(
+            &p1[..4],
+            &p2[..4],
+            "leading markers diverge per nonce: {p1} vs {p2}"
+        );
 
         let (usage, _) = feed(&[
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]\n",
@@ -716,5 +774,53 @@ mod tests {
             );
             assert_eq!(cal.kv_capacity_tokens, Some(4096));
         }
+    }
+
+    #[tokio::test]
+    async fn no_usage_stream_warns_once_per_sweep_and_uses_requested_lengths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await;
+                let sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        };
+        let cfg = CalibrateConfig {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            model: "m".into(),
+            lengths: vec![16, 64],
+            repeats: 2,
+            kv_capacity_tokens: None,
+            timeout_secs: 10,
+            chat_template_kwargs: None,
+            seed: None,
+        };
+        let mut log = Vec::new();
+        let ((), fit) = tokio::join!(server, run(&cfg, &mut log));
+        let fit = fit.expect("no-usage sweep succeeds");
+        let log_text = String::from_utf8(log).expect("utf8");
+        assert_eq!(
+            log_text
+                .matches("falling back to requested prompt lengths")
+                .count(),
+            1,
+            "expected exactly one fallback note: {log_text}"
+        );
+        let cal = Calibration::from_value(&fit.json).expect("loads");
+        let TimingModel::Calibrated { table, .. } = TimingModel::fitted(&cal) else {
+            panic!("expected Calibrated");
+        };
+        assert_eq!((table[0].0, table[1].0), (16.0, 64.0));
     }
 }
