@@ -636,6 +636,7 @@ fn max_queued_samples_only_at_256_event_boundaries() {
     assert_eq!(pool.metrics().applied, 512);
     assert_eq!(pool.queued(), 8);
     assert_eq!(pool.metrics().max_queued, 44);
+    assert_eq!(pool.metrics().max_depth, 300);
 
     // Drain cleanly to 256 so `max_queued` stays 0, then verify non-crossing batches past 256
     // do not sample and crossing 512 does.
