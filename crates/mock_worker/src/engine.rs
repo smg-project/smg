@@ -1389,24 +1389,71 @@ impl Engine {
     }
 }
 
+const MAX_SCHEDULE_LAG: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassWait {
+    SleepUntil(tokio::time::Instant),
+    Yield,
+}
+
+#[derive(Debug, Default)]
+struct PassSchedule {
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl PassSchedule {
+    fn reset(&mut self) {
+        self.deadline = None;
+    }
+
+    fn arm(&mut self, now: tokio::time::Instant) {
+        self.deadline.get_or_insert(now);
+    }
+
+    fn next(&mut self, now: tokio::time::Instant, duration: Duration) -> PassWait {
+        let base = self.deadline.unwrap_or(now);
+        let target = base + duration;
+        if now < target {
+            self.deadline = Some(target);
+            return PassWait::SleepUntil(target);
+        }
+        let lag = now.saturating_duration_since(target);
+        let limit = duration.min(MAX_SCHEDULE_LAG);
+        self.deadline = Some(if lag > limit { now } else { target });
+        PassWait::Yield
+    }
+}
+
 async fn run(
     params: EngineParams,
     mut rx: mpsc::UnboundedReceiver<EngineMsg>,
     shared: Arc<EngineShared>,
 ) {
     let mut state = SchedulerState::new();
+    let mut schedule = PassSchedule::default();
     loop {
         if state.is_idle() {
             shared.publish(&state, state.snapshot(&params));
-            match rx.recv().await {
-                Some(msg) => handle_msg(&mut state, &shared, &params, msg),
-                None => return, // all handles dropped
-            }
+            let msg = match rx.try_recv() {
+                Ok(msg) => msg,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    schedule.reset();
+                    match rx.recv().await {
+                        Some(msg) => msg,
+                        None => return, // all handles dropped
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => return,
+            };
+            schedule.arm(tokio::time::Instant::now());
+            handle_msg(&mut state, &shared, &params, msg);
         }
         while let Ok(msg) = rx.try_recv() {
             handle_msg(&mut state, &shared, &params, msg);
         }
         while shared.faults.paused.load(Ordering::Relaxed) {
+            schedule.reset();
             tokio::select! {
                 () = shared.resume.notified() => {}
                 msg = rx.recv() => match msg {
@@ -1418,12 +1465,18 @@ async fn run(
 
         let cold_shape_ms = shared.faults.cold_shape_ms.load(Ordering::Relaxed);
         if let Some(hold) = state.cold_shape_hold(cold_shape_ms) {
+            schedule.reset();
             tokio::time::sleep(hold).await;
         }
 
+        schedule.arm(tokio::time::Instant::now());
         let step = state.step(&params);
         if step.duration > Duration::ZERO {
-            tokio::time::sleep(step.duration).await;
+            match schedule.next(tokio::time::Instant::now(), step.duration) {
+                PassWait::SleepUntil(at) => tokio::time::sleep_until(at).await,
+                // Always yield when behind so a saturated loop never starves the runtime.
+                PassWait::Yield => tokio::task::yield_now().await,
+            }
         }
         // The pass's blocks reach the shared tier before its tokens reach the
         // streams, so nothing a finished stream sets off can miss them.
@@ -6260,6 +6313,297 @@ mod tests {
         drain(&mut rx).await;
         engine.fault_cold_shape_ms(0);
         assert_eq!(engine.fault_status().cold_shape_ms, 0);
+    }
+
+    #[test]
+    fn pass_schedule_advances_deadlines_bounds_lag_and_restarts() {
+        let t0 = tokio::time::Instant::from_std(Instant::now());
+        let ms = Duration::from_millis;
+
+        let mut schedule = PassSchedule::default();
+        schedule.arm(t0);
+        assert_eq!(schedule.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        assert_eq!(
+            schedule.next(t0 + ms(10), ms(6)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        assert_eq!(
+            schedule.next(t0 + ms(16), ms(6)),
+            PassWait::SleepUntil(t0 + ms(22))
+        );
+
+        let mut late = PassSchedule::default();
+        late.arm(t0);
+        assert_eq!(
+            late.next(t0 + ms(2), ms(10)),
+            PassWait::SleepUntil(t0 + ms(10))
+        );
+        assert_eq!(
+            late.next(t0 + ms(12), ms(6)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        assert_eq!(
+            late.next(t0 + ms(21) + Duration::from_micros(999), ms(6)),
+            PassWait::SleepUntil(t0 + ms(22))
+        );
+
+        let mut short_at_bound = PassSchedule::default();
+        short_at_bound.arm(t0);
+        assert_eq!(short_at_bound.next(t0 + ms(6), ms(6)), PassWait::Yield);
+        assert_eq!(
+            short_at_bound.next(t0 + ms(7), ms(6)),
+            PassWait::SleepUntil(t0 + ms(12))
+        );
+        let mut short_edge = PassSchedule::default();
+        short_edge.arm(t0);
+        assert_eq!(short_edge.next(t0 + ms(12), ms(6)), PassWait::Yield);
+        assert_eq!(
+            short_edge.next(t0 + ms(12), ms(10)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        let mut short_over = PassSchedule::default();
+        short_over.arm(t0);
+        let over = t0 + ms(12) + Duration::from_nanos(1);
+        assert_eq!(short_over.next(over, ms(6)), PassWait::Yield);
+        assert_eq!(
+            short_over.next(over, ms(6)),
+            PassWait::SleepUntil(over + ms(6))
+        );
+
+        let mut long_at_cap = PassSchedule::default();
+        long_at_cap.arm(t0);
+        let at_cap = t0 + ms(200) + MAX_SCHEDULE_LAG;
+        assert_eq!(long_at_cap.next(at_cap, ms(200)), PassWait::Yield);
+        assert_eq!(
+            long_at_cap.next(at_cap, ms(200)),
+            PassWait::SleepUntil(t0 + ms(400))
+        );
+        let mut long_over_cap = PassSchedule::default();
+        long_over_cap.arm(t0);
+        let over_cap = at_cap + Duration::from_nanos(1);
+        assert_eq!(long_over_cap.next(over_cap, ms(200)), PassWait::Yield);
+        assert_eq!(
+            long_over_cap.next(over_cap, ms(6)),
+            PassWait::SleepUntil(over_cap + ms(6))
+        );
+
+        let mut restarted = PassSchedule::default();
+        restarted.arm(t0);
+        assert_eq!(
+            restarted.next(t0, ms(10)),
+            PassWait::SleepUntil(t0 + ms(10))
+        );
+        restarted.reset();
+        let after_hold = t0 + Duration::from_secs(5);
+        assert_eq!(
+            restarted.next(after_hold, ms(6)),
+            PassWait::SleepUntil(after_hold + ms(6))
+        );
+        restarted.reset();
+        restarted.arm(after_hold);
+        assert_eq!(
+            restarted.next(after_hold + ms(1), ms(6)),
+            PassWait::SleepUntil(after_hold + ms(6))
+        );
+
+        let zero_decode = EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 0.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        };
+        let mut state = SchedulerState::new();
+        let (request, _rx) = req("floor", vec![1; 16], 3);
+        state.enqueue(request, &zero_decode);
+        let _prefill = state.step(&zero_decode);
+        let floored = state.step(&zero_decode).duration;
+        assert_eq!(floored, ms(1), "zero-cost decode pass keeps its 1 ms floor");
+        let mut floor_sched = PassSchedule::default();
+        floor_sched.arm(t0);
+        assert_eq!(
+            floor_sched.next(t0, floored),
+            PassWait::SleepUntil(t0 + ms(1))
+        );
+        assert_eq!(
+            floor_sched.next(t0 + ms(1), floored),
+            PassWait::SleepUntil(t0 + ms(2))
+        );
+        let mut overloaded = PassSchedule::default();
+        overloaded.arm(t0);
+        assert_eq!(
+            overloaded.next(t0 + Duration::from_micros(1500), floored),
+            PassWait::Yield
+        );
+        assert_eq!(overloaded.next(t0 + ms(3), floored), PassWait::Yield);
+        let reset_at = t0 + Duration::from_micros(4500);
+        assert_eq!(overloaded.next(reset_at, floored), PassWait::Yield);
+        assert_eq!(
+            overloaded.next(reset_at, floored),
+            PassWait::SleepUntil(reset_at + ms(1))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_paces_by_deadline_under_late_wakes_and_caps_stall_catchup() {
+        let ms = Duration::from_millis;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        });
+
+        let t0 = tokio::time::Instant::now();
+        let (request, mut rx) = req("pace", vec![1; 16], 5);
+        engine.submit(request);
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(13)).await;
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t0.elapsed(), ms(13));
+
+        tokio::time::advance(ms(12)).await;
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t0.elapsed(), ms(25));
+
+        tokio::time::advance(ms(11)).await;
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t0.elapsed(), ms(36));
+
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(
+            t0.elapsed(),
+            ms(40),
+            "pass 4 lands on its modelled deadline instead of drifting to 46 ms"
+        );
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(t0.elapsed(), ms(50));
+
+        tokio::task::yield_now().await;
+        let t1 = tokio::time::Instant::now();
+        let (first, mut rx_a) = req("single-a", vec![2; 16], 1);
+        let (second, mut rx_b) = req("single-b", vec![3; 16], 1);
+        engine.submit(first);
+        tokio::task::yield_now().await;
+        engine.submit(second);
+        tokio::time::advance(ms(13)).await;
+        assert!(matches!(rx_a.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx_a.recv().await, Some(GenEvent::Done { .. })));
+        assert!(matches!(rx_b.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx_b.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(
+            t1.elapsed(),
+            ms(20),
+            "a request already queued in rx stays in the same busy period"
+        );
+
+        tokio::task::yield_now().await;
+        let t2 = tokio::time::Instant::now();
+        let (stalled, mut rx_s) = req("stall", vec![4; 16], 7);
+        engine.submit(stalled);
+        assert!(matches!(rx_s.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t2.elapsed(), ms(10));
+
+        tokio::time::advance(ms(25)).await;
+        assert!(matches!(rx_s.recv().await, Some(GenEvent::Token { .. })));
+        assert!(
+            rx_s.try_recv().is_err(),
+            "late pass 3 yielded to the runtime before delivering token 3"
+        );
+        assert!(matches!(rx_s.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t2.elapsed(), ms(35));
+        assert!(matches!(rx_s.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t2.elapsed(), ms(40));
+
+        tokio::time::advance(ms(500)).await;
+        assert!(matches!(rx_s.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx_s.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t2.elapsed(), ms(540));
+        assert!(matches!(rx_s.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx_s.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(
+            t2.elapsed(),
+            ms(550),
+            "after a 500 ms stall, pass 7 waits a full 10 ms instead of bursting"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_restarts_schedule_after_idle_pause_and_cold_shape_hold() {
+        let ms = Duration::from_millis;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        });
+
+        let (warmup, mut rx) = req("idle-a", vec![1; 16], 2);
+        engine.submit(warmup);
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, GenEvent::Done { .. }) {
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(1_000)).await;
+        let t_idle = tokio::time::Instant::now();
+        let (after_idle, mut rx) = req("idle-b", vec![2; 16], 2);
+        engine.submit(after_idle);
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t_idle.elapsed(), ms(10));
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(t_idle.elapsed(), ms(20));
+
+        tokio::task::yield_now().await;
+        let t_pause = tokio::time::Instant::now();
+        let (paused_req, mut rx) = req("pause", vec![3; 16], 4);
+        engine.submit(paused_req);
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t_pause.elapsed(), ms(10));
+        engine.pause();
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t_pause.elapsed(), ms(20));
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(500)).await;
+        assert!(rx.try_recv().is_err(), "no token delivered while paused");
+        engine.resume();
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t_pause.elapsed(), ms(530));
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(t_pause.elapsed(), ms(540));
+
+        tokio::task::yield_now().await;
+        let t_cold = tokio::time::Instant::now();
+        let (base, mut rx_a) = req("cold-a", vec![4; 16], 4);
+        engine.submit(base);
+        assert!(matches!(rx_a.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t_cold.elapsed(), ms(10));
+        engine.fault_cold_shape_ms(200);
+        let (longer, mut rx_b) = req("cold-b", vec![5; 32], 2);
+        engine.submit(longer);
+        assert!(matches!(rx_a.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t_cold.elapsed(), ms(20));
+        assert!(matches!(rx_a.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx_b.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(
+            t_cold.elapsed(),
+            ms(250),
+            "20 ms prior + 200 ms hold + 20 ms prefill + 10 ms decode"
+        );
+        assert!(matches!(rx_a.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx_a.recv().await, Some(GenEvent::Done { .. })));
+        assert!(matches!(rx_b.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx_b.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(t_cold.elapsed(), ms(260));
     }
 
     #[tokio::test]

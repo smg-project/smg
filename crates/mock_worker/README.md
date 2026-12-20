@@ -355,7 +355,12 @@ experiments against it transfer to engines:
   tokens `T` of the pass, decode `max(1, 5.74 + 54.01·u − 25.74·u²)` ms over
   the KV utilisation `u` of the decoding requests; a pass lasts prefill plus
   decode (plus any restore from the shared KV tier, below), and the first
-  token of a prefill adds no decode time.
+  token of a prefill adds no decode time. Within a busy period each pass ends
+  at an absolute monotonic deadline advanced by its modelled duration, so the
+  time the mock spends stepping, delivering and waking does not add to the
+  model. The deadline restarts from the clock after idle periods, pauses and
+  cold-shape holds, and if the schedule lags the clock by more than one pass
+  (capped at 50 ms) it restarts from now and yields without catching up.
   `--timing linear` is the simpler model: prefill at `--prefill-tps` tokens/s,
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
