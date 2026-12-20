@@ -590,15 +590,23 @@ async fn dropped_upstream_error_still_logs_event_type_when_buffer_is_full() {
     let mut link = ClientLink::new().await;
     assert!(link.bridge.client_channel.is_none());
 
-    for _ in 0..1000 {
-        link.send_upstream(true, BINARY_AUDIO);
-    }
-    assert_eq!(link.bridge.pending_to_client.len(), 1000);
+    link.bridge.pending_to_client = vec![(true, BINARY_AUDIO.to_vec()); 1000];
 
     link.send_upstream(false, ERROR_FRAME.as_bytes());
     assert_eq!(link.bridge.pending_to_client.len(), 1000);
-    assert!(logs_contain("Upstream→Client"));
-    assert!(logs_contain("event_type=\"error\""));
+    logs_assert(|lines: &[&str]| {
+        let error_logged = lines.iter().any(|line| {
+            line.contains("Upstream→Client")
+                && line.contains("call_id=\"call\"")
+                && line.contains("event_type=\"error\"")
+        });
+        if !error_logged {
+            return Err(format!(
+                "missing Upstream→Client error log line in {lines:?}"
+            ));
+        }
+        Ok(())
+    });
     assert!(logs_contain(
         "Pending-to-client buffer full, dropping message"
     ));
