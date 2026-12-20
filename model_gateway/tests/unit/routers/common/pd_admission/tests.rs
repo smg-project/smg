@@ -53,10 +53,6 @@ fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
     )
 }
 
-/// One try with no wait claims a free room and holds nothing where the
-/// window is full. It yields to an older place that is in line for the
-/// room, so a dispatch that would move here passes no waiting request.
-/// Where no window is reported the gate abstains.
 #[test]
 fn one_try_claims_now_or_holds_nothing() {
     let decode = decode_worker("grpc://one-try:9000", Some(1));
@@ -67,7 +63,6 @@ fn one_try_claims_now_or_holds_nothing() {
     assert!(matches!(try_admit_decode(&decode, 1), Tried::Full));
     assert_eq!(decode.pd_waiting_rooms(), 0, "the try left its place");
 
-    // A request waits for the room, and the room frees: the try yields.
     let waiting = decode.pd_enqueue(1);
     drop(claim);
     assert_eq!(decode.pd_admitted(), 0);
@@ -85,9 +80,6 @@ fn one_try_claims_now_or_holds_nothing() {
     assert!(matches!(try_admit_decode(&open, 1), Tried::NoWindow));
 }
 
-/// The selection's read of the gate: a worker without a window always
-/// has a room (the gate abstains there); with one, the rooms claimed and
-/// the rooms the waiting places need both take from it.
 #[tokio::test]
 async fn a_free_room_is_one_no_claim_and_no_waiting_place_has_taken() {
     assert!(has_free_room(
@@ -120,9 +112,6 @@ async fn a_free_room_is_one_no_claim_and_no_waiting_place_has_taken() {
     drop(second);
 }
 
-/// A wide place ahead counts every room it needs: the gate itself would
-/// let a narrower newcomer pass it, the selection answers no, and the
-/// request goes to a sibling with a room when there is one.
 #[test]
 fn a_waiting_batch_counts_every_room_it_needs() {
     let decode = decode_worker("grpc://127.0.0.1:9912", Some(4));
@@ -145,8 +134,6 @@ fn a_waiting_batch_counts_every_room_it_needs() {
     assert!(has_free_room(decode.as_ref()));
 }
 
-/// An engine that reports no window keeps the pre-gate behavior: dispatch,
-/// however deep the gateway's in-flight count already is.
 #[tokio::test]
 async fn unknown_window_never_waits_or_sheds() {
     let decode = decode_worker("grpc://127.0.0.1:9901", None);
@@ -158,8 +145,6 @@ async fn unknown_window_never_waits_or_sheds() {
     assert_eq!(decode.pd_admitted(), 0);
 }
 
-/// Below the window there is nothing to wait for — but the room is still
-/// claimed, and released with the guard.
 #[tokio::test(start_paused = true)]
 async fn a_free_window_admits_without_waiting_and_releases_on_drop() {
     let decode = decode_worker("grpc://127.0.0.1:9902", Some(4));
@@ -179,8 +164,6 @@ async fn a_free_window_admits_without_waiting_and_releases_on_drop() {
     assert_eq!(decode.pd_admitted(), 0, "the claim releases with the guard");
 }
 
-/// The claim, not a read, is what bounds the window: N requests racing a
-/// window of one must produce exactly one admission, and the loser sheds.
 #[tokio::test(start_paused = true)]
 async fn concurrent_requests_never_exceed_a_window_of_one() {
     set_pd_admission_wait_secs(1);
@@ -215,8 +198,6 @@ async fn concurrent_requests_never_exceed_a_window_of_one() {
     set_pd_admission_wait_secs(DEFAULT_PD_ADMISSION_WAIT_SECS);
 }
 
-/// A batched plan claims one room per sub-request, so its siblings cannot
-/// slip past a gate that only ever checked for one.
 #[tokio::test(start_paused = true)]
 async fn a_batched_plan_claims_one_room_per_sub_request() {
     set_pd_admission_wait_secs(1);
@@ -228,7 +209,6 @@ async fn a_batched_plan_claims_one_room_per_sub_request() {
         .expect("a claim");
     assert_eq!(decode.pd_admitted(), 4, "one room per sub-request");
 
-    // The window is now full: a single-room request must shed, not slip in.
     assert!(
         admit_alone(&decode, 1).await.is_err(),
         "a full window admits nothing more"
@@ -400,7 +380,6 @@ async fn the_http_response_counter_identifies_a_plan_wider_than_the_window() {
     );
 }
 
-/// A room freeing mid-wait releases the request instead of shedding it.
 #[tokio::test(start_paused = true)]
 async fn a_freed_room_admits_the_waiting_request() {
     let claimed = AtomicUsize::new(1);
@@ -420,7 +399,6 @@ async fn a_freed_room_admits_the_waiting_request() {
     assert_eq!(claim, Claim::Waited);
 }
 
-/// A one-rank load record that states `window`.
 fn stating(window: i32) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: 1,
@@ -432,8 +410,6 @@ fn stating(window: i32) -> WorkerLoadResponse {
     }
 }
 
-/// A record that narrows the window while a request waits binds its claim,
-/// and the shed names the window it was refused under.
 #[tokio::test(start_paused = true)]
 async fn a_window_narrowed_while_a_request_waits_binds_its_claim() {
     let decode = decode_worker("http://d-narrowed:8000", None);
@@ -456,8 +432,6 @@ async fn a_window_narrowed_while_a_request_waits_binds_its_claim() {
     );
 }
 
-/// A waiting plan that a narrowed window can no longer fit is answered at
-/// once, as it would have been on arrival, not at the end of the wait.
 #[tokio::test(start_paused = true)]
 async fn a_plan_a_narrowed_window_cannot_fit_stops_waiting_at_once() {
     let decode = decode_worker("http://d-narrowed-wide:8000", None);
@@ -481,9 +455,6 @@ async fn a_plan_a_narrowed_window_cannot_fit_stops_waiting_at_once() {
     assert_eq!(decode.pd_waiting_rooms(), 0, "the place is given back");
 }
 
-/// A try is decided by the newest window it reads: a claim holds only if
-/// the window read after it is no narrower, else the try runs again on that
-/// reading, which may find the plan wider than the window.
 #[test]
 fn a_try_is_decided_by_the_newest_window_it_reads() {
     for (held, rooms, readings, tried, window) in [
@@ -511,7 +482,6 @@ fn a_try_is_decided_by_the_newest_window_it_reads() {
     }
 }
 
-/// A window that never frees sheds at the deadline, not before it.
 #[tokio::test(start_paused = true)]
 async fn a_full_window_sheds_at_the_deadline() {
     let started = Instant::now();
@@ -524,7 +494,6 @@ async fn a_full_window_sheds_at_the_deadline() {
     );
 }
 
-/// A zero wait is the "shed immediately" setting: no sleep, no admission.
 #[tokio::test(start_paused = true)]
 async fn a_zero_wait_sheds_without_sleeping() {
     let started = Instant::now();
@@ -533,8 +502,6 @@ async fn a_zero_wait_sheds_without_sleeping() {
     assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
-/// A decode worker that reports no window is announced once, as a WARN,
-/// with the gauge at zero; one that reports a window publishes it.
 #[tokio::test]
 async fn an_unreported_window_is_announced_and_published_as_zero() {
     use crate::observability::logging::test_support::every_line;
@@ -575,8 +542,6 @@ async fn an_unreported_window_is_announced_and_published_as_zero() {
     }
 }
 
-/// A load record that states the window of a decode worker without a label
-/// moves its gauge from zero to that window.
 #[test]
 fn a_window_a_record_states_moves_the_gauge() {
     use crate::observability::metrics::test_support::render_with_recorder;
@@ -589,7 +554,6 @@ fn a_window_a_record_states_moves_the_gauge() {
         runtime.block_on(async {
             announce_decode_window(decode.as_ref());
             decode.record_running_window(&stating(8));
-            // The publisher, woken by the move, runs before this test resumes.
             tokio::task::yield_now().await;
         });
     });
@@ -600,8 +564,6 @@ fn a_window_a_record_states_moves_the_gauge() {
     assert!(line.ends_with(" 8"), "{line}");
 }
 
-/// A rebuilt decode worker's gauge follows the window of the new object,
-/// which the gate reads, not that of the object it replaced.
 #[test]
 fn the_gauge_follows_the_window_of_a_rebuilt_decode() {
     use crate::observability::metrics::test_support::render_with_recorder;
@@ -647,11 +609,6 @@ fn only_decode_workers_are_announced() {
     assert!(!rendered.contains("smg_pd_admission_window{"), "{rendered}");
 }
 
-/// A room that frees goes to the request that has waited longest. With
-/// the window full and two requests waiting, a newcomer that tries in the
-/// instant the room frees — before either sleeping waiter wakes — claims
-/// nothing: the first waiter is admitted, then the second, then the
-/// newcomer.
 #[tokio::test(start_paused = true)]
 async fn a_freed_room_goes_to_the_oldest_waiter_not_to_a_newcomer() {
     let decode = decode_worker("grpc://127.0.0.1:9910", Some(1));
@@ -661,8 +618,6 @@ async fn a_freed_room_goes_to_the_oldest_waiter_not_to_a_newcomer() {
         .expect("no shed")
         .expect("a claim");
 
-    // Arrive after `at`; once admitted, hold the room a moment so who
-    // comes next is observable.
     async fn arrive(
         decode: &Arc<dyn Worker>,
         order: &Mutex<Vec<&'static str>>,
@@ -704,9 +659,6 @@ async fn a_freed_room_goes_to_the_oldest_waiter_not_to_a_newcomer() {
     assert_eq!(decode.pd_admitted(), 0);
 }
 
-/// A dispatch that stops waiting (its client went away) gives its place
-/// back: the waiter behind it is served when the room frees, not left
-/// behind a place nobody holds until the budget sheds it.
 #[tokio::test(start_paused = true)]
 async fn a_waiter_that_stops_waiting_gives_its_place_to_the_next() {
     let decode = decode_worker("grpc://127.0.0.1:9911", Some(1));
@@ -715,8 +667,6 @@ async fn a_waiter_that_stops_waiting_gives_its_place_to_the_next() {
         .expect("no shed")
         .expect("a claim");
 
-    // Both take their places with the window full; then the first is
-    // dropped mid-wait.
     let mut abandoned = Box::pin(admit_alone(&decode, 1));
     assert!(futures::poll!(abandoned.as_mut()).is_pending());
     let mut behind = Box::pin(admit_alone(&decode, 1));
@@ -738,9 +688,6 @@ async fn a_waiter_that_stops_waiting_gives_its_place_to_the_next() {
     drop(admission);
 }
 
-/// A room released wakes the oldest waiter at once: it claims without
-/// waiting for its next retry, so a freed room does not idle under a full
-/// window.
 #[tokio::test(start_paused = true)]
 async fn a_released_room_wakes_the_oldest_waiter_at_once() {
     let decode = decode_worker("grpc://127.0.0.1:9913", Some(1));
@@ -765,9 +712,6 @@ async fn a_released_room_wakes_the_oldest_waiter_at_once() {
     drop(admission);
 }
 
-/// A request that needs more rooms than are free does not hold back the
-/// narrower requests behind it: they take the rooms that free one at a
-/// time, and the wide request claims when its rooms are free together.
 #[tokio::test(start_paused = true)]
 async fn a_wide_request_at_the_front_does_not_hold_back_the_narrow_ones_behind_it() {
     let decode = decode_worker("grpc://127.0.0.1:9914", Some(2));
@@ -780,13 +724,11 @@ async fn a_wide_request_at_the_front_does_not_hold_back_the_narrow_ones_behind_i
         .expect("no shed")
         .expect("a claim");
 
-    // The wide request is the oldest waiter, a narrow one behind it.
     let mut wide = Box::pin(admit_alone(&decode, 2));
     assert!(futures::poll!(wide.as_mut()).is_pending());
     let mut narrow = Box::pin(admit_alone(&decode, 1));
     assert!(futures::poll!(narrow.as_mut()).is_pending());
 
-    // One room frees: the narrow request takes it, the wide one waits on.
     drop(first_room);
     let narrow = tokio::time::timeout(Duration::from_secs(5), narrow)
         .await
@@ -799,11 +741,9 @@ async fn a_wide_request_at_the_front_does_not_hold_back_the_narrow_ones_behind_i
     );
     assert_eq!(decode.pd_admitted(), 2);
 
-    // The other held room frees: still one room free, the wide one waits.
     drop(second_room);
     assert!(futures::poll!(wide.as_mut()).is_pending());
 
-    // The narrow request ends: its rooms are free together, it claims.
     drop(narrow);
     let wide = tokio::time::timeout(Duration::from_secs(5), wide)
         .await
@@ -814,9 +754,6 @@ async fn a_wide_request_at_the_front_does_not_hold_back_the_narrow_ones_behind_i
     drop(wide);
 }
 
-/// The budget is still the bound: a waiter whose room never frees sheds
-/// at the deadline, and its place goes with it, so the next request that
-/// finds the room free claims it at once.
 #[tokio::test(start_paused = true)]
 async fn the_shed_at_the_deadline_gives_the_place_back() {
     set_pd_admission_wait_secs(1);
@@ -851,8 +788,6 @@ async fn the_shed_at_the_deadline_gives_the_place_back() {
     set_pd_admission_wait_secs(DEFAULT_PD_ADMISSION_WAIT_SECS);
 }
 
-/// The shed is the overload guard's 503, terminal for the retry layer and
-/// carrying the client's pacing hint.
 #[tokio::test(start_paused = true)]
 async fn the_shed_is_the_overload_503_with_retry_after() {
     set_pd_admission_wait_secs(1);
@@ -893,8 +828,6 @@ fn metric_value(rendered: &str, name: &str) -> Option<f64> {
     })
 }
 
-/// Concurrent arrivals against an uncontended decode window count zero waits,
-/// while a request that waits on a full window counts exactly one.
 #[test]
 fn uncontended_concurrent_arrivals_count_zero_waits_while_a_contended_one_counts_one() {
     use std::sync::Barrier;
@@ -985,8 +918,6 @@ fn uncontended_concurrent_arrivals_count_zero_waits_while_a_contended_one_counts
     );
 }
 
-/// The wait-duration histogram observes held requests and the queued gauge
-/// rises and falls across workers as requests enter and leave the queue.
 #[tokio::test(start_paused = true)]
 async fn wait_histogram_and_queued_gauge_track_held_requests() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -1061,7 +992,6 @@ async fn wait_histogram_and_queued_gauge_track_held_requests() {
         "expected ~0.45s wait sum after admit, got {sum_after_admit}"
     );
 
-    // Shedding at the deadline also leaves the queue and records the wait.
     let started = Instant::now();
     let shed = admit_alone(&decode_b, 1).await;
     let waited = started.elapsed().as_secs_f64();
