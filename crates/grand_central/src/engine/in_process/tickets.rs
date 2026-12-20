@@ -470,7 +470,7 @@ pub(crate) enum Wait {
 const NOW: u32 = 1;
 /// Waiter state: the close ended the wait; the retry hint is stored above the low byte.
 const CLOSED: u32 = 2;
-pub(super) const LATE: u32 = 3;
+const LATE: u32 = 3;
 
 #[derive(Debug)]
 pub(crate) struct Waiter {
@@ -484,7 +484,7 @@ pub(crate) struct Waiter {
 }
 
 impl Waiter {
-    pub(super) fn end(&self, word: u32) {
+    fn end(&self, word: u32) {
         self.end.store(word, Ordering::Release);
         // A notification sent before the host's first poll keeps its permit.
         self.wake.notify_one();
@@ -520,18 +520,24 @@ impl Waiter {
     }
 
     fn read(&self) -> Option<Wait> {
-        match self.end.load(Ordering::Acquire) {
+        let word = self.end.load(Ordering::Acquire);
+        match word & 0xff {
             0 => None,
             NOW => Some(Wait::Now),
             LATE => Some(Wait::Late),
-            closed => Some(Wait::Closed {
-                retry_after_secs: u16::try_from(closed >> 8).unwrap_or(u16::MAX),
+            _ => Some(Wait::Closed {
+                retry_after_secs: u16::try_from(word >> 8).unwrap_or(u16::MAX),
             }),
         }
     }
 
     pub(crate) fn hint(&self) -> u16 {
-        self.terms.hint(self.seed)
+        let word = self.end.load(Ordering::Acquire);
+        if word & 0xff == LATE {
+            u16::try_from(word >> 8).unwrap_or(u16::MAX)
+        } else {
+            self.terms.hint(self.seed)
+        }
     }
 
     /// Arms a timer on the runtime it is polled in.
@@ -926,7 +932,9 @@ impl File {
                 }
                 (t.counts, t.stands, t.list_ask) =
                     (Counts::Nothing, Stands::Closed, ListAsk::Expired);
-                t.waiter.end(LATE);
+                let terms = room.as_ref().map_or(t.waiter.terms, |r| r.terms());
+                let hint = u32::from(terms.hint(t.waiter.seed));
+                t.waiter.end(LATE | hint << 8);
                 self.tickets.insert(id, t);
             }
         }
@@ -1796,7 +1804,7 @@ impl File {
         deferred
     }
 
-    fn hand_owed_of(room: &(impl Room + ?Sized), mut wake: impl FnMut(&Handed<'_>, bool)) {
+    fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
         while let Some(owing) = room.owing() {
             let handed = Handed {
                 room: owing,
@@ -2013,19 +2021,6 @@ impl Tickets {
                 spare.keep(std::mem::replace(&mut t.waiter, fresh));
                 room.waits(true);
                 let lent = rooms.number();
-                if let Some(h) = file.held.get_mut(adm).filter(|_| lent == file.under) {
-                    if let Some(o) = h.orders.get_mut(model) {
-                        let (ts, td, w) = (&mut file.tickets, &mut file.turned, &mut h.waiting);
-                        File::hand_owed_of(room, |r, a| {
-                            File::wake_order(ts, td, (o, w), r, (a, false), now);
-                        });
-                        File::wake_order(ts, td, (o, w), room, (room.entries().ages(), false), now);
-                    }
-                }
-                let turned = |t: &Ticket| matches!(t.stands, Stands::Turned(..));
-                if file.tickets.get(&id).is_some_and(turned) {
-                    return Ok(locked);
-                }
                 let seek = file
                     .deferred_for(adm, model, room, lent, now)
                     .and_then(|d| file.claim_deferred_seek(d, lent, room, now).map(|s| (d, s)));
@@ -2056,7 +2051,6 @@ impl Tickets {
         if rooms.number() < locked.under || of_an_older_term(asked.minted_under, locked.led) {
             return (Admitted::Passed { booked: None }, None);
         }
-        locked.expire_asked(rooms, now);
         if let Some(id) = asked.ticket {
             let p = (asked.admission, asked.model, asked.pools);
             match self.settle_list_ask(locked, (id, asked.gateway, p), (room, rooms, now)) {
@@ -2076,6 +2070,8 @@ impl Tickets {
                     return (ans, None);
                 }
             }
+        } else {
+            locked.expire_asked(rooms, now);
         }
         let file = &mut *locked;
         let mut paid = asked

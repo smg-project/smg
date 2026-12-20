@@ -130,6 +130,7 @@ static ROOMS: AtomicU64 = AtomicU64::new(0);
 struct Pool {
     free: Cell<u32>,
     booked: Cell<u32>,
+    books: Cell<u32>,
     by_tokens: Cell<bool>,
     largest: Cell<u32>,
     looks: Cell<u32>,
@@ -160,6 +161,7 @@ impl Pool {
             unbooking: Cell::new(false),
             free: Cell::new(free),
             booked: Cell::new(0),
+            books: Cell::new(0),
             by_tokens: Cell::new(false),
             largest: Cell::new(u32::MAX),
             looks: Cell::new(0),
@@ -203,6 +205,7 @@ impl Room for Pool {
     }
 
     fn book(&self, part: Part, _: u8, band: Option<i32>) -> bool {
+        self.books.set(self.books.get() + 1);
         if self.loses.get() != 0 {
             self.loses.set(self.loses.get() - 1);
             return false;
@@ -1017,8 +1020,9 @@ fn between_two_lists_one_tickets_wake_has_the_next_list_asked_without_passing_un
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!(stands(&tickets, third), None);
 
-    // Once room opens, the retry books a real turn instead of passing unbooked.
+    // Once room opens, staffing books a real turn instead of passing unbooked.
     spec.pool().free.set(1);
+    tickets.staffed(&spec, now + Duration::from_secs(3));
     let passed = tickets.admit(&again, spec.pool(), &spec, now + Duration::from_secs(3));
     assert_eq!(
         passed,

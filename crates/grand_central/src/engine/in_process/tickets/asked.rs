@@ -216,7 +216,7 @@ impl InProcess {
                 if queue.max_wait_micros == 0 {
                     held.until = held.until.min(Instant::now());
                     held.waiter = waiter_until(held.until, seed, terms);
-                    held.waiter.end(LATE);
+                    held.waiter.end(LATE | u32::from(terms.hint(seed)) << 8);
                     held.link.file_waiter(id, &held.waiter);
                 } else if held.waiter.read().is_some() || held.waiter.deadline < held.until {
                     held.waiter = waiter_until(held.until, seed, terms);

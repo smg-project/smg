@@ -420,3 +420,61 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     assert_eq!(stands(&tickets, first), None, "it does not fit");
     assert_eq!(spec.pool().booked.get(), 40);
 }
+
+#[test]
+fn list_ask_rearm_does_not_repeat_book_scan_after_staffed() {
+    let spec = packing();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [id] = filed(&tickets, &spec, now, [50]);
+
+    spec.pool().free.set(80);
+    spec.pool().largest.set(40);
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert_eq!(stands(&tickets, id), Some(Wait::Now));
+
+    tickets.staffed(&spec, now);
+    assert!(spec.pool().books.get() > 0);
+    spec.pool().books.set(0);
+
+    assert!(matches!(
+        tickets.inspect_ticket(
+            (id, GatewayId::LOCAL, LeaseId::OWN),
+            (ADMISSION, MODEL, 1),
+            spec.pool(),
+            &spec,
+            now,
+        ),
+        TicketState::Held(got, _) if got == id
+    ));
+    assert_eq!(
+        spec.pool().books.get(),
+        0,
+        "inspect_ticket list-ask rearm must not repeat book scan after staffed"
+    );
+
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert_eq!(stands(&tickets, id), Some(Wait::Now));
+    tickets.staffed(&spec, now);
+    assert!(spec.pool().books.get() > 0);
+    spec.pool().books.set(0);
+
+    let again = Asked {
+        ticket: Some(id),
+        part: Part {
+            tokens: 50,
+            uncached: 0,
+        },
+        ..asked(BAND, 1)
+    };
+    assert!(matches!(
+        tickets.admit(&again, spec.pool(), &spec, now),
+        Admitted::Held { id: got, filed: false, .. } if got == id
+    ));
+    assert_eq!(
+        spec.pool().books.get(),
+        0,
+        "admit list-ask rearm must not repeat book scan after staffed"
+    );
+}

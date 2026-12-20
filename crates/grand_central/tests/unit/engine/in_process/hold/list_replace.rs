@@ -642,3 +642,132 @@ fn a_controller_list_ask_retry_rearms_without_recharging_or_bypassing_close() {
         "controller retry behind close must refuse ADMISSION_CLOSED: {closed:?}"
     );
 }
+
+#[tokio::test]
+async fn swept_expired_list_ask_preserves_pushed_retry_hint() {
+    let mut doc1 = single_spec(1, 1_000);
+    doc1.admissions
+        .get_mut("batch")
+        .expect("batch admission")
+        .scheduler
+        .as_mut()
+        .expect("scheduler")
+        .retry_after_s = Some(serde_json::from_value(json!({ "min": 1, "max": 1 })).unwrap());
+    let engine = hosted(&doc1);
+    let workers = pool(1);
+    let list1 = PublishedList::new(Arc::clone(&workers));
+    let t0 = Instant::now();
+    let (_feed, mut channel) = monitor(&single_reports(&[1], t0));
+    engine.reported(&Arc::clone(&channel.borrow_and_update()), t0);
+
+    let Decision::Queue(first) = ask_at(engine, &list1, GatewayId::LOCAL, None, t0) else {
+        panic!("first request must be held");
+    };
+
+    let mut doc2 = single_spec(1, 1_000);
+    doc2.generation = 2;
+    doc2.admissions
+        .get_mut("batch")
+        .expect("batch admission")
+        .scheduler
+        .as_mut()
+        .expect("scheduler")
+        .retry_after_s = Some(serde_json::from_value(json!({ "min": 30, "max": 30 })).unwrap());
+    engine.apply(validated(&doc2)).expect("apply pushed spec");
+
+    let list2 = replace_slice(&workers);
+    drop((list1, workers));
+    let t900 = t0 + Duration::from_millis(900);
+    engine.sweep(t900);
+    assert_eq!(
+        engine
+            .turn(Ticket {
+                id: first.ticket,
+                max_wait_micros: first.max_wait_micros,
+            })
+            .await,
+        Turn::Now
+    );
+
+    let t1100 = t0 + Duration::from_millis(1_100);
+    let Decision::Queue(expired) =
+        ask_at(engine, &list2, GatewayId::LOCAL, Some(first.ticket), t1100)
+    else {
+        panic!("expired list-ask retry must return zero-budget hold");
+    };
+    assert_eq!(expired.max_wait_micros, 0);
+
+    let turn = engine.turn(Ticket {
+        id: expired.ticket,
+        max_wait_micros: 0,
+    });
+    engine.sweep(t1100 + Duration::from_secs(10));
+    assert_eq!(
+        turn.await,
+        Turn::Waited {
+            retry_after_secs: 30
+        }
+    );
+}
+
+#[tokio::test]
+async fn best_fit_list_replace_rearms_when_no_worker_fits_and_places_when_room_opens() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "load.running" },
+                { "name": "sent.uncached_tokens" }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 5_000,
+        "order": "best-fit",
+        "starvation_threshold_ms": 4_000
+    }]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = hosted(&doc);
+    let workers = pool(2);
+    let list1 = PublishedList::new(Arc::clone(&workers));
+    let t0 = Instant::now();
+    let (feed, mut channel) = monitor(&single_reports(&[100, 100], t0));
+    engine.reported(&Arc::clone(&channel.borrow_and_update()), t0);
+
+    let tokens = [1_u32; 50];
+    let Err(Unplaced::Held(first)) = place_tokens(engine, &list1, &tokens, None).map(|_| ()) else {
+        panic!("50-token request must be held when workers are full");
+    };
+
+    let list2 = replace_slice(&workers);
+    drop((list1, workers));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(first).await, Turn::Now);
+
+    let t1 = Instant::now();
+    publish(
+        engine,
+        &feed,
+        &mut channel,
+        &single_reports(&[60, 60], t1),
+        t1,
+    );
+    let retry = place_tokens(engine, &list2, &tokens, Some(first)).map(|_| ());
+    let Err(Unplaced::Held(rearmed)) = retry else {
+        panic!("best-fit list-ask retry must stay held when no replacement worker fits: {retry:?}");
+    };
+    assert_eq!(rearmed.id, first.id);
+
+    let t2 = Instant::now();
+    publish(
+        engine,
+        &feed,
+        &mut channel,
+        &single_reports(&[40, 60], t2),
+        t2,
+    );
+    assert_eq!(engine.turn(rearmed).await, Turn::Now);
+    place_tokens(engine, &list2, &tokens, Some(rearmed)).expect("places once worker has 60 free");
+}
