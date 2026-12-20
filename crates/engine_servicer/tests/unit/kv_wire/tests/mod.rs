@@ -1514,3 +1514,69 @@ fn wide_token_debug_log_distinguishes_truncation_from_complete_drop() {
         "truncated={truncated:?} dropped={dropped:?}"
     );
 }
+
+#[test]
+fn unreadable_parent_block_hash_is_malformed_not_a_root() {
+    let wide: u64 = 1 << 32;
+    let map_store = |hashes: &[i64], parent: Value, tokens: Value| {
+        with(
+            with(
+                with(store(hashes, None, &[]), "block_size", json!(2)),
+                "parent_block_hash",
+                parent,
+            ),
+            "token_ids",
+            tokens,
+        )
+    };
+    let mut absent_parent = map_store(&[10, 11], json!(null), json!([7, 8, wide, 9]));
+    absent_parent
+        .as_object_mut()
+        .expect("map")
+        .remove("parent_block_hash");
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        map_store(&[1, 2], json!(true), json!([7, 8, wide, 9])),
+        json!(["BlockStored", [1, 2], true, [7, 8, wide, 9], 2]),
+        map_store(&[3], json!(false), json!([7, 8])),
+        map_store(&[4], json!("bad"), json!([7, 8])),
+        map_store(&[5], json!(1.5), json!([7, 8])),
+        json!(["BlockStored", [6], [9], [7, 8], 2]),
+        map_store(&[7], json!({"a": 1}), json!([7, 8])),
+        absent_parent,
+        map_store(&[12], json!(null), json!([1, 2])),
+        json!(["BlockStored", [13], null, [3, 4], 2]),
+        map_store(&[14], json!(0), json!([5, 6])),
+    ])]);
+    let forwarded: Vec<(Option<i64>, Vec<i64>)> = batches[0]
+        .events
+        .iter()
+        .map(|event| {
+            let s = stored(event);
+            (
+                s.parent_block_hash,
+                s.blocks.iter().map(|b| b.block_hash).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        forwarded,
+        vec![
+            (None, vec![10]),
+            (None, vec![12]),
+            (None, vec![13]),
+            (Some(0), vec![14]),
+        ]
+    );
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::Malformed), 7);
+    assert_eq!(counts.dropped(DropReason::WideToken), 1);
+    let parsed_bool = batch_from(one(vec![map_store(
+        &[1, 2],
+        json!(true),
+        json!([7, 8, wide, 9]),
+    )]));
+    assert_eq!(
+        parsed_bool.events,
+        vec![WireEvent::Malformed("parent_block_hash")]
+    );
+}

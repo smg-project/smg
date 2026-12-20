@@ -473,9 +473,16 @@ impl Fields {
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
                     return WireEvent::Malformed("block_size");
                 };
+                let parent_block_hash = match self.parent_block_hash {
+                    None | Some(Loose::Nil) => None,
+                    Some(hash) => match hash.block_hash() {
+                        Some(hash) => Some(hash),
+                        None => return WireEvent::Malformed("parent_block_hash"),
+                    },
+                };
                 WireEvent::BlockStored(WireStored {
                     block_hashes,
-                    parent_block_hash: self.parent_block_hash.and_then(|hash| hash.block_hash()),
+                    parent_block_hash,
                     token_ids,
                     block_size,
                     lora_id: self.lora_id.and_then(Loose::signed),

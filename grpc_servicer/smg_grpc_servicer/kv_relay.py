@@ -350,10 +350,14 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
             return WireEvent("malformed", "block_size")
+        raw_parent = raw.get("parent_block_hash")
+        parent = None if raw_parent is None else fold_hash(raw_parent)
+        if raw_parent is not None and parent is None:
+            return WireEvent("malformed", "parent_block_hash")
         return WireEvent(
             kind,
             block_hashes=hashes,
-            parent_block_hash=fold_hash(raw.get("parent_block_hash")),
+            parent_block_hash=parent,
             token_ids=tokens[0],
             bigrams=tokens[1] is not None,
             bigram_words=tokens[1],

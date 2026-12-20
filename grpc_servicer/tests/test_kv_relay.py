@@ -918,6 +918,52 @@ def test_wide_token_debug_log_distinguishes_truncation_from_complete_drop(caplog
     assert any("not forwarded: wide_token" in msg for msg in messages), messages
 
 
+def test_unreadable_parent_block_hash_is_malformed_not_a_root():
+    wide = 1 << 32
+    absent_parent = _store([10, 11], [7, 8, wide, 9], block_size=2)
+    absent_parent.pop("parent_block_hash", None)
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1, 2], [7, 8, wide, 9], block_size=2, parent_block_hash=True),
+                    ["BlockStored", [1, 2], True, [7, 8, wide, 9], 2],
+                    _store([3], [7, 8], block_size=2, parent_block_hash=False),
+                    _store([4], [7, 8], block_size=2, parent_block_hash="bad"),
+                    _store([5], [7, 8], block_size=2, parent_block_hash=1.5),
+                    ["BlockStored", [6], [9], [7, 8], 2],
+                    _store([7], [7, 8], block_size=2, parent_block_hash={"a": 1}),
+                    absent_parent,
+                    _store([12], [1, 2], block_size=2, parent_block_hash=None),
+                    ["BlockStored", [13], None, [3, 4], 2],
+                    _store([14], [5, 6], block_size=2, parent_block_hash=0),
+                    _store([15], [7, 8], block_size=2, parent_block_hash=b""),
+                ]
+            )
+        ]
+    )
+    forwarded = [
+        (
+            e.stored.parent_block_hash if e.stored.HasField("parent_block_hash") else None,
+            [b.block_hash for b in e.stored.blocks],
+        )
+        for e in batches[0].events
+    ]
+    assert forwarded == [
+        (None, [10]),
+        (None, [12]),
+        (None, [13]),
+        (0, [14]),
+        (0, [15]),
+    ]
+    assert counts.dropped == {"malformed": 7, "wide_token": 1}
+    parsed = kv_relay.parse_event(
+        _store([1, 2], [7, 8, wide, 9], block_size=2, parent_block_hash=True)
+    )
+    assert parsed.kind == "malformed"
+    assert parsed.missing == "parent_block_hash"
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
