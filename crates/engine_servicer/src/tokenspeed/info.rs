@@ -26,11 +26,11 @@ const PASSED: &str = "Health check passed";
 
 /// `HealthCheck`: unhealthy with the engine link down or the drain announced, as every
 /// wire; else the Python servicer's deep probe, a one-token request through
-/// [`generate::generate`] ([`health_probe::run`]): healthy once the scheduler pushed
-/// anything since the probe started or answered it, unhealthy the moment the probe fails,
-/// unhealthy at the servicer's bound with neither. A disaggregated role (prefill, decode,
-/// encode) answers shallow, as the Python servicer does: its requests pair with a peer,
-/// so a lone probe would not reach the scheduler.
+/// [`generate::generate`] whose wait [`health_probe::run`] decides the verdicts: healthy once
+/// the scheduler pushed anything since the probe started or answered it, unhealthy the moment
+/// the probe fails, unhealthy at the servicer's bound with neither. A disaggregated role
+/// (prefill, decode, encode) answers shallow, as the Python servicer does: its requests pair
+/// with a peer, so a lone probe would not reach the scheduler.
 pub(super) async fn health_check(state: &Arc<State>) -> ts::HealthCheckResponse {
     health_check_with(state, state.health_probe_timeout).await
 }

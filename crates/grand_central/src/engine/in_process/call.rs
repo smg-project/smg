@@ -1,17 +1,16 @@
-//! One placing call lends [`Call`] to each request it makes. An ask is one decision
-//! and a walk of its targets. Later asks stay within the route's rule when one
-//! applies. The `not-tried` filter skips missed workers while another remains.
+//! [`Call`] is one placing call's state. An ask is one decision and a walk of its targets;
+//! later asks stay within the route's rule when one applies, and the `not-tried` filter skips
+//! missed workers while another remains.
 //!
-//! [`ASKED_AGAIN`] prevents a second admission charge ([`super::made::first_ask`]).
-//! Set it for later asks and after a charged pick that found nobody or could not
-//! be noted. The next decision cannot use a short first ask.
+//! [`ASKED_AGAIN`] prevents a second admission charge ([`super::made::first_ask`]). It is set
+//! for later asks and after a charged pick that found nobody or could not be noted, so the
+//! next decision uses no short first ask.
 //!
-//! For a pair with a named target, a final `NoWorkers` sheds on [`Call::unsent`].
-//! An encode request can instead fail on an encoder alone ([`Call::past_encoder`]).
-//! Match the gateway's `pair_pass` order. If the named prefill fails the hash policy's
-//! health and eligibility recheck in `target_among`, the prefill misses before any decode
-//! pick. After a prefill pick, a recheck finding no open partner or a target number
-//! reaching none of them is a decode miss.
+//! A pair with a named target sheds on [`Call::unsent`] at a final `NoWorkers`; an encode
+//! request can instead fail on an encoder alone ([`Call::past_encoder`]). The order matches the
+//! gateway's `pair_pass`: a named prefill failing the hash policy's health and eligibility
+//! recheck in `target_among` misses before any decode pick; after a prefill pick, a recheck
+//! finding no open partner, or a target number reaching none of them, is a decode miss.
 
 use std::{
     cell::{Cell, OnceCell},
@@ -29,11 +28,11 @@ use crate::{
     tracking::Placement,
 };
 
-/// Normal ask limit. See [`Call::again`] for the short first ask exception.
+/// Normal ask limit; [`Call::again`] adds one for a short first ask.
 pub(super) const ASKS: usize = 3;
 
-/// Above every ask count. Overwriting [`Call::spent`] clears this bit unless
-/// explicitly preserved, so preset counts only before the first ask.
+/// Above every ask count. Overwriting [`Call::spent`] clears this bit unless preserved, so
+/// preset counts only before the first ask.
 pub(super) const ASKED_AGAIN: usize = 1 << (usize::BITS - 1);
 
 /// Pair holds set before the first ask, including the pair of an encode request.
@@ -41,60 +40,59 @@ pub(super) const ASKED_AGAIN: usize = 1 << (usize::BITS - 1);
 /// This overrides `AfterPrefill` because a separate decision would lose the target number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Named {
-    /// No pair hold here. This includes single requests and a decode named alone
+    /// No pair hold, including single requests and a decode named alone
     /// ([`Call::named_decode`]).
     #[default]
     Neither,
-    /// Retry with the same prefill and pick the decode each time. If the rule takes
-    /// nobody from a list, the shed names that side, checking the named prefill first.
+    /// Retry with the same prefill, picking the decode each time. If the rule takes nobody
+    /// from a list, the shed names that side, checking the named prefill first.
     Prefill,
-    /// Neither worker may move. A failed send to either ends the asks. An encoder
-    /// failure alone still allows a retry with the same pair.
+    /// Neither worker may move. A failed send to either ends the asks; an encoder failure
+    /// alone still allows a retry with the same pair.
     Both,
-    /// A profile that may decide a side holds an unnamed pair to the workers the rule
-    /// took from both lists before the first ask. A shed or wait ends the call.
+    /// A profile that may decide a side holds an unnamed pair to the workers the rule took
+    /// from both lists before the first ask. A shed or wait ends the call.
     ByRule,
 }
 
 /// One placing call's state. Pair holds travel with both lists; the call can borrow
 /// single-request places for the list's lifetime `'l`. A rule normally sets [`Self::admitted`]
-/// after the first decision with no sendable target. Holds before the first ask include these
-/// cases:
-/// - A target that reaches a worker fixes one place: the rule is not rerun on the list.
-/// - For turn-taking pickers or row-ordering scorers, the rule's places are kept when the
-///   rule accepts some workers and refuses others.
-/// - Without a rule, the crate's rotation can hold a first attempt to places meeting a hard
+/// after the first decision with no sendable target. Holds before the first ask include:
+/// - a target that reaches a worker fixes one place: the rule is not rerun on the list;
+/// - for turn-taking pickers or row-ordering scorers, the rule's places are kept when it
+///   accepts some workers and refuses others;
+/// - without a rule, the crate's rotation can hold a first attempt to places meeting a hard
 ///   demand when a worker fails it (`held_to_demand`).
 #[derive(Default)]
 pub(super) struct Call<'l> {
-    /// Distinct missed IDs from the list records, recording each side of a pair
-    /// separately for [`crate::engine::view::Constraints::excluded`].
+    /// Distinct missed IDs from the list records, each side of a pair separately, for
+    /// [`crate::engine::view::Constraints::excluded`].
     pub(super) missed: Vec<WorkerId>,
-    /// Hash at most once per call. The first build keeps only the block count if
-    /// it defers hashes to the lookup ([`Self::whole`]) or no stage reads them.
+    /// Hashed at most once per call; the first build keeps only the block count if it defers
+    /// hashes to the lookup ([`Self::whole`]) or no stage reads them.
     pub(super) hashes: OnceCell<PromptHashes>,
-    /// Last failed pair walk. Decode if any target lost only its decode, else prefill.
-    /// Unset before such a walk, for singles and for encode requests with items.
+    /// Last failed pair walk: decode if any target lost only its decode, else prefill. Unset
+    /// before such a walk, for singles and for encode requests with items.
     pub(super) unsent: Option<PairSide>,
-    /// Deferred hashes at the first lookup that needs them. [`super::made::Made::hashed_whole`]
-    /// returns `None` if the spec reads no blocks.
+    /// Deferred hashes, built at the first lookup that needs them; `None` if the spec reads no
+    /// blocks ([`super::made::Made::hashed_whole`]).
     pub(super) whole: OnceCell<Option<PromptHashes>>,
-    /// Failed asks plus [`ASKED_AGAIN`]. A named target can spend asks before its first
-    /// decision. A `Cell` lets the pass mark a charge through the request's shared borrow.
+    /// Failed asks plus [`ASKED_AGAIN`]; a named target can spend asks before its first
+    /// decision. A `Cell`, so the pass marks a charge through the request's shared borrow.
     pub(super) spent: Cell<usize>,
     /// [`super::made::Made::names_first_target_alone`] permits a short first ask.
     /// [`Self::again`] checks how many targets it actually missed.
     pub(super) alone: Cell<bool>,
-    /// Restrict later asks to these unique ascending places. For a hard demand met by
-    /// one kind, [`HeldPlaces`] can borrow its slice without allocation, copies or writes.
+    /// Restrict later asks to these unique ascending places. For a hard demand met by one
+    /// kind, [`HeldPlaces`] can borrow its slice without allocation, copies or writes.
     pub(super) admitted: Option<HeldPlaces<'l>>,
     /// Only the crate's own rotation can use [`super::made::Made::held`] for an otherwise
-    /// plain first ask. Host rotations and row-ordering scorers need whole decisions.
+    /// plain first ask; host rotations and row-ordering scorers need whole decisions.
     pub(super) held_by_rotation: bool,
     /// When a single request names a worker but none can be sent to, omit routing and
     /// client keys: the named worker has priority, so no routing key overrides a veto.
     pub(super) unkeyed: bool,
-    /// Set once before the first ask. See [`Named`] for the retry rules.
+    /// Set once before the first ask; [`Named`] gives the retry rules.
     pub(super) named: Named,
     /// The last ask could send to both sides but failed on an item's encoder alone.
     /// The number names no encoder, so an encoder failure is no miss of the pair.
@@ -106,18 +104,18 @@ pub(super) struct Call<'l> {
 }
 
 impl Call<'_> {
-    /// Start the budget before checking the route's rule on one list or both sides of
-    /// a pair, and before finding a ruled request's binding by facts when its model
-    /// alone gives none. Repeated calls keep the first start time.
+    /// Start the budget before checking the route's rule on a list or both sides of a pair, and
+    /// before finding a ruled request's binding by facts when its model alone gives none.
+    /// Repeated calls keep the first start time.
     pub(super) fn begin(&mut self, request: &PlaceRequest<'_>) {
         if request.budget_micros != 0 && self.began.is_none() {
             self.began = Some(Instant::now());
         }
     }
 
-    /// The first decision gets the full budget in microseconds unless timing started
-    /// earlier ([`Self::begin`]); later ones get the remainder. A zero request budget means no
-    /// limit and reads no clock.
+    /// The first decision gets the full budget in microseconds unless timing started earlier
+    /// ([`Self::begin`]); later ones get the remainder. A zero request budget means no limit
+    /// and reads no clock.
     ///
     /// # Errors
     ///
@@ -145,7 +143,6 @@ impl Call<'_> {
     }
 
     /// Leading blocks held for the uncached-token estimate on a pair or encode lease.
-    /// Zero if no estimate recorded a count.
     #[cold]
     #[inline(never)]
     pub(super) fn held_taken(&self) -> u16 {
@@ -153,15 +150,12 @@ impl Call<'_> {
         taken.unwrap_or(0)
     }
 
-    /// If no target was sendable, return the next ask's answer or [`Unplaced::NoWorkers`]
-    /// if no asks remain. A first ask marked [`Self::alone`] leaves all three asks
-    /// available if it missed fewer than four workers, preserving their full reach.
-    ///
-    /// A ring may name just its first target, or a rank may leave one to three rows
-    /// in front, for at most fifteen workers across four asks. A fallback to the whole
-    /// decision or a rank leaving four rows or none counts if four workers were named.
-    /// Even a whole decision naming all available workers gets the extra ask if marked
-    /// and short, though no other worker remains to name.
+    /// If no target was sendable, return the next ask's answer, or [`Unplaced::NoWorkers`] if
+    /// no asks remain. A first ask marked [`Self::alone`] that missed fewer than four workers
+    /// leaves all three asks: a ring may name just its first target, or a rank leave one to
+    /// three rows in front, for at most fifteen workers across four asks. A fallback to the
+    /// whole decision, or a rank leaving four rows or none, counts if four were named; a
+    /// marked, short whole decision naming all available workers still gets the extra ask.
     #[cold]
     pub(super) fn again<'a>(
         &mut self,

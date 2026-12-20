@@ -92,9 +92,9 @@ fn labelled() -> &'static InProcess {
     holding(&serde_json::from_str(text).expect("a well-formed document"))
 }
 
-/// Two bindings of every model. The first asks a prompt of eight tokens or
-/// more and holds its workers to `tier=gold`, under the rotation `long`.
-/// The second takes every other request, under the rotation `short`.
+/// Two bindings of every model. The first asks a prompt of eight tokens or more and holds its
+/// workers to `tier=gold`, under the rotation `long`; the second takes every other request, under
+/// the rotation `short`.
 fn long_held() -> &'static InProcess {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -124,8 +124,8 @@ fn with_second(labels: &str, second: &str) -> &'static InProcess {
 }
 
 /// Under a document that lists a label, the list's word asks a request ahead of its decision where
-/// a binding its model's requests can take lists one, and asks nothing of a binding that lists
-/// none; under a document that lists no label it asks no request ahead.
+/// a binding its model's requests can take lists one, and asks nothing of one that lists none;
+/// under a document that lists no label it asks no request ahead.
 #[test]
 fn a_list_asks_a_request_ahead_where_its_model_can_take_a_labelled_binding() {
     let engine = labelled();
@@ -513,9 +513,8 @@ fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
 }
 
 /// A request with no key under a labelled binding whose profile leaves it to a draw (sessions rule
-/// `random`, or the plain hash ring) is decided whole, held to the labelled workers: 64 requests
-/// land on those three alone, and on more than one of them. Under a binding that lists no label one
-/// pick over the whole list decides it.
+/// `random`, or the plain hash ring) is decided whole, held to the labelled workers and drawn among
+/// them. Under a binding that lists no label one pick over the whole list decides it.
 #[test]
 fn a_request_with_no_key_is_drawn_among_the_workers_that_carry_the_labels() {
     for preset in ["manual", "consistent_hashing"] {
@@ -688,7 +687,7 @@ fn a_ruled_requests_saturated_shed_is_judged_again_among_its_rules_workers() {
         "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"gold",
                      "overload":{"shed_when_all_vetoed":true}}]}"#;
     let engine = holding(&serde_json::from_str(text).expect("a well-formed document"));
-    // `tier=gold` stands at 0, 1 and 4: the one at 0 is not ready, the other two are over.
+    // The one at 0 is not ready, the other two are over.
     let list = six();
     list[0].set_status(WorkerStatus::NotReady);
     for over in [1, 4] {
@@ -909,8 +908,7 @@ fn one_pick_among_gold(engine: &'static InProcess) {
             .position(|worker| Arc::ptr_eq(worker, &placed.worker));
         took.push(at.expect("a worker of the list"));
     }
-    // `tier=gold` stands at 0, 1 and 4: each three turns in a row take the
-    // three, whichever road took each.
+    // Each three turns in a row take the three, whichever road took each.
     for turns in took.chunks(3) {
         let turns = BTreeSet::from_iter(turns.iter().copied());
         assert_eq!(turns, BTreeSet::from([0, 1, 4]), "{took:?}");
@@ -977,8 +975,7 @@ fn a_missed_turn_among_gold(fresh: fn() -> &'static InProcess) {
         }
         shares
     };
-    // `tier=gold` stands at 0, 1 and 4, and the worker at 1 is out of
-    // service: no request lands on it, and none outside the label.
+    // The worker at 1 is out of service: no request lands on it, and none outside the label.
     let (picked, mixed) = (order([0, 0], 6), order([0, 1], 12));
     for order in [&picked, &mixed] {
         let shares = shares(order);
@@ -1248,7 +1245,6 @@ fn a_draw_among_labelled_workers_is_even_over_the_eligible_ones_on_both_roads() 
                 made += u32::from(shown.every.get() != 0);
             }
             let under = format!("{pick}, attempt {attempt}: {shares:?}, {made} made");
-            // `tier=gold` stands at 0, 1 and 4, and the worker at 1 is out.
             assert_eq!(
                 [shares[1], shares[2], shares[3], shares[5]],
                 [0; 4],
@@ -1417,8 +1413,8 @@ fn the_labels_still_stand_in_the_way_of_a_callers_own_pick() {
 /// that pick is not asked on: the call is held to the rule's workers, and its next decision meets
 /// them with the labels. So it is under a draw, whose refused pick is never asked on; under the
 /// rotation the call is held to the rule's workers ahead of its first ask. The rule refuses the
-/// first two labelled workers, so every request lands on the third, past two workers the rule takes
-/// and the labels leave out.
+/// first two labelled workers and takes two the labels leave out, so every request lands on the
+/// third.
 #[test]
 fn a_rule_that_refuses_a_labelled_pick_is_not_asked_on_past_the_labels() {
     let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
@@ -1430,7 +1426,7 @@ fn a_rule_that_refuses_a_labelled_pick_is_not_asked_on_past_the_labels() {
     let members = PublishedList::new(Arc::clone(&list));
     assert_eq!(labelled_over(in_order, &members, MODEL), Some(0));
 
-    // `tier=gold` stands at 0, 1 and 4. The rule takes 2, 3, 4 and 5.
+    // The rule takes 2, 3, 4 and 5.
     let refused = [0, 1].map(|at| worker_id(list[at].as_ref()));
     let admits = |worker: &dyn Worker| !refused.contains(&worker_id(worker));
     let request = PlaceRequest {

@@ -96,7 +96,8 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(of_encode(&ruled), of_encode(&bare));
 }
 
-/// The gateway's `select_sticky` pins by role. Only delegated assignments use the policy's picker.
+/// The gateway's `select_sticky` (`model_gateway/src/policies/registry.rs`) pins by role. Only
+/// delegated assignments use the policy's picker.
 #[test]
 fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // `sticky_for` defers to `manual` and `consistent_hashing` because they handle routing keys.

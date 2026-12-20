@@ -163,10 +163,12 @@ fn assert_matches_reference(
     }
 }
 
+type ResyncRecord = (ResyncReason, usize, Option<KvCursor>);
+
 struct NotifyingRow {
     inner: OpenRow,
     index: Arc<KvIndex>,
-    resyncs: Arc<Mutex<Vec<(ResyncReason, usize)>>>,
+    resyncs: Arc<Mutex<Vec<ResyncRecord>>>,
     updated: Arc<Notify>,
 }
 
@@ -189,7 +191,7 @@ impl KvEventSink for NotifyingRow {
         self.inner.resync(id, rank, reason);
         self.resyncs
             .lock()
-            .push((reason, self.index.current_size()));
+            .push((reason, self.index.current_size(), self.inner.cursor(id, 0)));
         self.updated.notify_waiters();
     }
 
@@ -214,7 +216,7 @@ struct TestHost {
     index: Arc<KvIndex>,
     sink: Arc<IndexSink>,
     row_id: Mutex<Option<RowId>>,
-    resyncs: Arc<Mutex<Vec<(ResyncReason, usize)>>>,
+    resyncs: Arc<Mutex<Vec<ResyncRecord>>>,
     updated: Arc<Notify>,
 }
 
@@ -259,7 +261,7 @@ impl TestHost {
             .is_some_and(|cursor| cursor.is_degraded())
     }
 
-    fn resyncs(&self) -> Vec<(ResyncReason, usize)> {
+    fn resyncs(&self) -> Vec<ResyncRecord> {
         self.resyncs.lock().clone()
     }
 
@@ -539,8 +541,9 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
         .collect();
     assert_eq!(cursors_phase1, [0, 3, 0]);
     assert!(
-        host.resyncs().contains(&(ResyncReason::OutOfRange, 0)),
-        "out-of-range resync must clear pre-drop blocks before snapshot arrives"
+        host.resyncs()
+            .contains(&(ResyncReason::OutOfRange, 0, Some(KvCursor::default()))),
+        "out-of-range resync must clear pre-drop blocks and reset cursor before snapshot arrives"
     );
 
     let worker_id = host.index.worker_id(worker_url).expect("worker interned");
@@ -592,7 +595,7 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
     assert_eq!(
         host.resyncs()
             .iter()
-            .filter(|r| **r == (ResyncReason::OutOfRange, 0))
+            .filter(|r| **r == (ResyncReason::OutOfRange, 0, Some(KvCursor::default())))
             .count(),
         2
     );
