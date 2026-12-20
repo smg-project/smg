@@ -1840,6 +1840,89 @@ pub struct Tool {
     pub function: Function,
 }
 
+#[inline(always)]
+fn write_fresh_slot<T>(slot: &mut T, value: T) {
+    std::mem::forget(std::mem::replace(slot, value));
+}
+
+#[cold]
+#[inline(never)]
+fn missing_required_field<E: de::Error>(seen: u8, fields: &[&'static str]) -> E {
+    let idx = seen.trailing_ones() as usize;
+    de::Error::missing_field(fields[idx.min(fields.len() - 1)])
+}
+
+#[cold]
+#[inline(never)]
+fn seq_req<'de, A: SeqAccess<'de>, T: Deserialize<'de>>(
+    seq: &mut A,
+    idx: usize,
+    expected: &'static str,
+) -> Result<T, A::Error> {
+    seq.next_element()?
+        .ok_or_else(|| de::Error::invalid_length(idx, &expected))
+}
+
+macro_rules! define_struct_field_seed {
+    ($field:ident, $seed:ident, [ $( ($var:ident, $name:literal, $idx:literal) ),+ $(,)? ]) => {
+        #[repr(u8)]
+        #[derive(Clone, Copy)]
+        enum $field { $( $var, )+ Ignore }
+
+        struct $seed;
+        impl<'de> DeserializeSeed<'de> for $seed {
+            type Value = $field;
+
+            #[inline(always)]
+            fn deserialize<D2: Deserializer<'de>>(self, d: D2) -> Result<$field, D2::Error> {
+                d.deserialize_identifier(self)
+            }
+        }
+        impl<'de> Visitor<'de> for $seed {
+            type Value = $field;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("field identifier")
+            }
+
+            #[inline(always)]
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<$field, E> {
+                Ok(match v { $( $name => $field::$var, )+ _ => $field::Ignore })
+            }
+
+            #[inline(always)]
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<$field, E> {
+                self.visit_str(v)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<$field, E> {
+                Ok(match v { $( $idx => $field::$var, )+ _ => $field::Ignore })
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<$field, E> {
+                std::str::from_utf8(v).map_or(Ok($field::Ignore), |s| self.visit_str(s))
+            }
+        }
+    };
+}
+
+macro_rules! set_unique_slot {
+    ($seen:expr, $bit:expr, $name:literal, $slot:expr, $val:expr) => {{
+        if $seen & ($bit) != 0 {
+            return Err(de::Error::duplicate_field($name));
+        }
+        $seen |= $bit;
+        write_fresh_slot(&mut $slot, $val);
+    }};
+    (seed $seen:expr, $bit:expr, $name:literal, $map:expr, $seed:expr) => {{
+        if $seen & ($bit) != 0 {
+            return Err(de::Error::duplicate_field($name));
+        }
+        $seen |= $bit;
+        $map.next_value_seed($seed)?;
+    }};
+}
+
 /// The schema a function declared without `parameters` is read with wherever
 /// a schema is needed: per the OpenAI spec, omitting the field defines a
 /// function with an empty parameter list.
@@ -1892,12 +1975,93 @@ impl Function {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ToolCall {
     pub id: String,
     #[serde(rename = "type")]
     pub tool_type: String, // "function"
     pub function: FunctionCallResponse,
+}
+
+impl<'de> Deserialize<'de> for ToolCall {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        define_struct_field_seed!(
+            Field,
+            FieldSeed,
+            [(Id, "id", 0), (Type, "type", 1), (Function, "function", 2)]
+        );
+
+        struct ToolCallVisitor;
+        impl<'de> Visitor<'de> for ToolCallVisitor {
+            type Value = ToolCall;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("struct ToolCall")
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToolCall, A::Error> {
+                let expected = "struct ToolCall with 3 elements";
+                let id = seq_req(&mut seq, 0, expected)?;
+                let tool_type = seq_req(&mut seq, 1, expected)?;
+                let mut function = FunctionCallResponse {
+                    name: String::new(),
+                    arguments: None,
+                };
+                if seq
+                    .next_element_seed(WriteFunctionCallResponse(&mut function))?
+                    .is_none()
+                {
+                    return Err(de::Error::invalid_length(2, &expected));
+                }
+                Ok(ToolCall {
+                    id,
+                    tool_type,
+                    function,
+                })
+            }
+
+            #[inline(never)]
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<ToolCall, A::Error> {
+                let mut id = String::new();
+                let mut tool_type = String::new();
+                let mut function = FunctionCallResponse {
+                    name: String::new(),
+                    arguments: None,
+                };
+                let mut seen: u8 = 0;
+                while let Some(field) = map.next_key_seed(FieldSeed)? {
+                    match field {
+                        Field::Id => set_unique_slot!(seen, 1, "id", id, map.next_value()?),
+                        Field::Type => {
+                            set_unique_slot!(seen, 2, "type", tool_type, map.next_value()?);
+                        }
+                        Field::Function => set_unique_slot!(
+                            seed seen,
+                            4,
+                            "function",
+                            map,
+                            WriteFunctionCallResponse(&mut function)
+                        ),
+                        Field::Ignore => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                if seen != 7 {
+                    return Err(missing_required_field(seen, &["id", "type", "function"]));
+                }
+                Ok(ToolCall {
+                    id,
+                    tool_type,
+                    function,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("ToolCall", &["id", "type", "function"], ToolCallVisitor)
+    }
 }
 
 /// Deprecated `function_call` field from the OpenAI API.
@@ -1974,7 +2138,7 @@ impl schemars::JsonSchema for FunctionCall {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct FunctionCallResponse {
     pub name: String,
     /// The call's arguments as JSON text, the shape the API documents and a
@@ -1983,32 +2147,237 @@ pub struct FunctionCallResponse {
     /// than the text it received); the engines accept both shapes and hand
     /// their template an object either way, so both are read here, an
     /// object kept as its JSON text.
-    #[serde(default, deserialize_with = "deserialize_arguments_text")]
+    #[serde(default)]
     pub arguments: Option<String>, // JSON string
 }
 
-/// Tool-call `arguments` as text: a JSON string as written, a JSON object as
-/// its compact JSON text (keys in their order), null or absent as none. Any
-/// other shape is refused.
-fn deserialize_arguments_text<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    match Option::<Value>::deserialize(deserializer)? {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text)),
-        Some(object @ Value::Object(_)) => Ok(Some(object.to_string())),
-        Some(Value::Array(_)) => Err(de::Error::invalid_type(
-            de::Unexpected::Seq,
-            &"a JSON string or an object",
-        )),
-        Some(Value::Bool(flag)) => Err(de::Error::invalid_type(
-            de::Unexpected::Bool(flag),
-            &"a JSON string or an object",
-        )),
-        Some(Value::Number(_)) => Err(de::Error::invalid_type(
-            de::Unexpected::Other("a number"),
-            &"a JSON string or an object",
-        )),
+const _: fn(&ToolCall, &FunctionCallResponse) = |c, f| {
+    let ToolCall {
+        id: _,
+        tool_type: _,
+        function: _,
+    } = c;
+    let FunctionCallResponse {
+        name: _,
+        arguments: _,
+    } = f;
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgOutcome {
+    Ok,
+    Seq,
+    Bool(bool),
+    Number,
+}
+
+#[cold]
+#[inline(never)]
+fn arguments_type_error<E: de::Error>(outcome: ArgOutcome) -> Result<(), E> {
+    Err(de::Error::invalid_type(
+        match outcome {
+            ArgOutcome::Seq => de::Unexpected::Seq,
+            ArgOutcome::Bool(flag) => de::Unexpected::Bool(flag),
+            ArgOutcome::Number | ArgOutcome::Ok => de::Unexpected::Other("a number"),
+        },
+        &"a JSON string or an object",
+    ))
+}
+
+struct WriteArgumentsText<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for WriteArgumentsText<'_> {
+    type Value = ();
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        let outcome = deserializer.deserialize_any(self)?;
+        if outcome != ArgOutcome::Ok {
+            return arguments_type_error(outcome);
+        }
+        Ok(())
+    }
+}
+
+fn serialize_small_entries(entries: [Option<(String, Value)>; 4], len: usize) -> String {
+    if len == 0 {
+        return "{}".to_owned();
+    }
+    let mut cap = len + 1;
+    for (k, v) in entries[..len].iter().flatten() {
+        let vlen = match v {
+            Value::String(s) => s.len() + 2,
+            _ => 4,
+        };
+        cap += k.len() + 3 + vlen;
+    }
+    let mut out = String::with_capacity(cap);
+    out.push('{');
+    for (i, (k, v)) in entries.into_iter().take(len).flatten().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}:{v}", Value::String(k)));
+    }
+    out.push('}');
+    out
+}
+
+macro_rules! arg_num_visitors {
+    ($($name:ident: $ty:ty),+ $(,)?) => {
+        $( #[cold] fn $name<E: de::Error>(self, _: $ty) -> Result<ArgOutcome, E> { Ok(ArgOutcome::Number) } )+
+    };
+}
+
+impl<'de> Visitor<'de> for WriteArgumentsText<'_> {
+    type Value = ArgOutcome;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON string or an object")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<ArgOutcome, E> {
+        write_fresh_slot(self.0, Some(value.to_owned()));
+        Ok(ArgOutcome::Ok)
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<ArgOutcome, E> {
+        self.visit_str(value)
+    }
+
+    #[inline(always)]
+    fn visit_string<E: de::Error>(self, value: String) -> Result<ArgOutcome, E> {
+        write_fresh_slot(self.0, Some(value));
+        Ok(ArgOutcome::Ok)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<ArgOutcome, E> {
+        Ok(ArgOutcome::Ok)
+    }
+    fn visit_none<E: de::Error>(self) -> Result<ArgOutcome, E> {
+        Ok(ArgOutcome::Ok)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<ArgOutcome, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<ArgOutcome, A::Error> {
+        let mut small: [Option<(String, Value)>; 4] = [None, None, None, None];
+        let mut len = 0usize;
+        while let Some((key, value)) = map.next_entry::<String, Value>()? {
+            if let Some((_, existing)) = small[..len].iter_mut().flatten().find(|(k, _)| *k == key)
+            {
+                *existing = value;
+            } else if len < small.len() {
+                small[len] = Some((key, value));
+                len += 1;
+            } else {
+                let mut object: Map<String, Value> = small.into_iter().flatten().collect();
+                object.insert(key, value);
+                while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                    object.insert(k, v);
+                }
+                write_fresh_slot(self.0, Some(Value::Object(object).to_string()));
+                return Ok(ArgOutcome::Ok);
+            }
+        }
+        write_fresh_slot(self.0, Some(serialize_small_entries(small, len)));
+        Ok(ArgOutcome::Ok)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ArgOutcome, A::Error> {
+        while seq.next_element::<Value>()?.is_some() {}
+        Ok(ArgOutcome::Seq)
+    }
+
+    #[cold]
+    fn visit_bool<E: de::Error>(self, flag: bool) -> Result<ArgOutcome, E> {
+        Ok(ArgOutcome::Bool(flag))
+    }
+
+    arg_num_visitors!(
+        visit_i64: i64,
+        visit_u64: u64,
+        visit_f64: f64,
+        visit_i128: i128,
+        visit_u128: u128,
+    );
+}
+
+struct WriteFunctionCallResponse<'a>(&'a mut FunctionCallResponse);
+
+impl<'de> DeserializeSeed<'de> for WriteFunctionCallResponse<'_> {
+    type Value = ();
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_struct("FunctionCallResponse", &["name", "arguments"], self)
+    }
+}
+
+impl<'de> Visitor<'de> for WriteFunctionCallResponse<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("struct FunctionCallResponse")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let name = seq_req(&mut seq, 0, "struct FunctionCallResponse with 2 elements")?;
+        write_fresh_slot(&mut self.0.name, name);
+        let _ = seq.next_element_seed(WriteArgumentsText(&mut self.0.arguments))?;
+        Ok(())
+    }
+
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        define_struct_field_seed!(
+            Field,
+            FieldSeed,
+            [(Name, "name", 0), (Arguments, "arguments", 1)]
+        );
+
+        let mut seen: u8 = 0;
+        while let Some(field) = map.next_key_seed(FieldSeed)? {
+            match field {
+                Field::Name => {
+                    set_unique_slot!(seen, 1, "name", self.0.name, map.next_value()?);
+                }
+                Field::Arguments => set_unique_slot!(
+                    seed seen,
+                    2,
+                    "arguments",
+                    map,
+                    WriteArgumentsText(&mut self.0.arguments)
+                ),
+                Field::Ignore => {
+                    map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+        if seen & 1 == 0 {
+            return Err(de::Error::missing_field("name"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for FunctionCallResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out = FunctionCallResponse {
+            name: String::new(),
+            arguments: None,
+        };
+        WriteFunctionCallResponse(&mut out).deserialize(deserializer)?;
+        Ok(out)
     }
 }
 
