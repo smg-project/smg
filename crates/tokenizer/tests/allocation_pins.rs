@@ -7,11 +7,14 @@ mod common;
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use common::counting_alloc::{calls, Counting};
+use common::counting_alloc::{bytes, calls, Counting};
 use llm_tokenizer::{
     cache::L1Cache,
     chat_template::ChatTemplateParams,
-    encoders::kimi_k25_tools::encode_tools_to_typescript,
+    encoders::{
+        kimi_k25_tools::encode_tools_to_typescript,
+        kimi_k3_xtml::{apply_kimi_k3_xtml, apply_kimi_k3_xtml_with_effort_default, KimiXtml},
+    },
     traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
@@ -1608,4 +1611,200 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
         .join()
         .expect("v32 continuation thread");
     }
+}
+
+#[test]
+fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
+    use serde_json::{json, Map, Value};
+
+    const BODY_LEN: usize = 102_400;
+    let body = "x".repeat(BODY_LEN);
+    let plain = vec![json!({"role": "user", "content": body})];
+    let mut with_extra_obj = Map::new();
+    with_extra_obj.insert("role".to_string(), Value::String("user".to_string()));
+    with_extra_obj.insert("content".to_string(), Value::String(body));
+    with_extra_obj.insert(
+        "unused_payload".to_string(),
+        Value::String("b".repeat(BODY_LEN)),
+    );
+    for i in 0..40 {
+        with_extra_obj.insert(format!("ignored_{i}"), Value::String(format!("val_{i}")));
+    }
+    let with_extra = vec![Value::Object(with_extra_obj)];
+
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        ..Default::default()
+    };
+    let b0 = bytes();
+    let (plain_out, plain_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &plain, &params)
+            .expect("render plain 100 KB")
+    });
+    let plain_bytes = bytes().wrapping_sub(b0);
+    let b1 = bytes();
+    let (extra_out, extra_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &with_extra, &params)
+            .expect("render 100 KB with extra fields")
+    });
+    let extra_bytes = bytes().wrapping_sub(b1);
+    assert_eq!(plain_out, extra_out);
+    assert_eq!(
+        extra_calls, plain_calls,
+        "41 extra fields (40 keys + unused_payload) must add 0 allocs ({extra_calls} vs {plain_calls})"
+    );
+    assert_eq!(
+        plain_calls, 51,
+        "100 KB single-turn XTML render made {plain_calls} allocs (main: 87)"
+    );
+    // Reads 310,620 today (body copy into segment, flattened output growth, tags).
+    // The floor rejects a zero counter; one more full copy of the message adds at
+    // least another `BODY_LEN` and crosses the ceiling.
+    assert!(
+        (2 * BODY_LEN..340_000).contains(&plain_bytes),
+        "100 KB render allocated {plain_bytes} bytes (expected in {}..340000)",
+        2 * BODY_LEN
+    );
+    assert_eq!(
+        extra_bytes, plain_bytes,
+        "100 KB ignored field must allocate 0 extra bytes ({extra_bytes} vs {plain_bytes})"
+    );
+
+    let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+    for i in 0..8 {
+        msgs.push(json!({"role": "user", "content": format!("u{i}")}));
+        msgs.push(json!({"role": "assistant", "content": format!("a{i}")}));
+    }
+    msgs.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_1",
+            "function": {"name": "lookup", "arguments": {"q": "k", "n": 3}}
+        }]
+    }));
+    msgs.push(json!({
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "lookup",
+        "content": "res"
+    }));
+    msgs.push(json!({"role": "user", "content": "done"}));
+
+    let mut msgs_extra = msgs.clone();
+    if let Some(obj) = msgs_extra[0].as_object_mut() {
+        for i in 0..40 {
+            obj.insert(format!("ignored_{i}"), Value::String(format!("val_{i}")));
+        }
+    }
+    let (d_out, d_calls) =
+        allocations_during(|| apply_kimi_k3_xtml(&msgs, &params).expect("render 20-turn"));
+    let (d_extra_out, d_extra_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&msgs_extra, &params).expect("render 20-turn extra")
+    });
+    assert_eq!(d_out, d_extra_out);
+    assert_eq!(
+        d_extra_calls, d_calls,
+        "20-turn in-order tool run must stay on the no-clone road ({d_extra_calls} vs {d_calls})"
+    );
+    assert_eq!(
+        d_calls, 433,
+        "20-turn tool XTML render made {d_calls} allocs (main: 944)"
+    );
+}
+
+#[test]
+fn kimi_k3_xtml_non_string_call_id_converts_once_pin() {
+    use serde_json::json;
+
+    let params = ChatTemplateParams {
+        add_generation_prompt: false,
+        ..Default::default()
+    };
+    let build = |first_id: serde_json::Value| {
+        let mut msgs = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": first_id, "function": {"name": "fa", "arguments": {}}},
+                {"id": "b", "function": {"name": "fb", "arguments": {}}}
+            ]
+        })];
+        for _ in 0..200 {
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": "b",
+                "name": "fb",
+                "content": "r"
+            }));
+        }
+        msgs
+    };
+    let str_msgs = build(json!("a"));
+    let obj_msgs = build(json!({"payload": "x".repeat(65_536)}));
+    let (str_out, str_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&str_msgs, &params).expect("render string-id turn")
+    });
+    let (obj_out, obj_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&obj_msgs, &params).expect("render object-id turn")
+    });
+    assert_eq!(str_out, obj_out);
+    assert!(str_calls > 0 && obj_calls >= str_calls);
+    // One serialization of the 64 KiB object id (3 allocs) plus the 2-entry map
+    // (1 alloc); scanning instead re-serializes it for each of the 200 results
+    // (+600 over the string id).
+    assert_eq!(
+        obj_calls - str_calls,
+        4,
+        "object call id added {} allocs across 200 results ({obj_calls} vs {str_calls})",
+        obj_calls - str_calls
+    );
+}
+
+#[test]
+fn kimi_k3_xtml_stale_name_non_string_call_id_indexes_once_pin() {
+    use serde_json::json;
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        thinking: Some(false),
+        ..Default::default()
+    };
+    let build = |unused_id: serde_json::Value| {
+        vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "b", "function": {"name": "fb", "arguments": {}}},
+                    {"id": unused_id, "function": {"name": "fa", "arguments": {}}}
+                ]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "b",
+                "name": "stale_name",
+                "content": "r"
+            }),
+        ]
+    };
+    let str_msgs = build(json!("a"));
+    let obj_msgs = build(json!({"payload": "x".repeat(65_536)}));
+    let (str_out, str_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&str_msgs, &params).expect("render stale string-id turn")
+    });
+    let (obj_out, obj_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&obj_msgs, &params).expect("render stale object-id turn")
+    });
+    assert_eq!(str_out, obj_out);
+    assert!(str_out.contains("role=\"tool\" tool=\"fb\" index=\"1\"<|sep|>r"));
+    assert!(!str_out.contains("stale_name"));
+    // One map build (1 alloc) + one serialization of the 64 KiB object id (3 allocs)
+    // + one assistant-message clone inside normalization (3 allocs); rebuilding the
+    // map in the normalizer adds +4 (11 over the string id).
+    assert_eq!(
+        obj_calls - str_calls,
+        7,
+        "stale-name object call id added {} allocs ({obj_calls} vs {str_calls})",
+        obj_calls - str_calls
+    );
 }
