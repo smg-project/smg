@@ -2438,7 +2438,7 @@ async fn a_multi_model_refresh_updates_only_the_model_whose_discovered_limit_cha
     data.http_client_handle = Some(Arc::new(http_client()));
     data.discovered_labels = labels_of(&[
         ("max_model_len", "4096"),
-        ("model_max_model_lens_json", r#"{"m1":4096,"m2":4096}"#),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"m1":4096,"m2":4096}"#),
     ]);
     let mut registration = WorkflowContext::new(WorkflowInstanceId::new(), data);
     assert_eq!(
@@ -2449,6 +2449,11 @@ async fn a_multi_model_refresh_updates_only_the_model_whose_discovered_limit_cha
         StepResult::Success
     );
     let worker = Arc::clone(&registration.data.actual_workers.as_ref().unwrap()[0]);
+    assert!(!worker
+        .metadata()
+        .spec
+        .labels
+        .contains_key(MODEL_MAX_MODEL_LENS_LABEL));
     app_ctx
         .worker_registry
         .register(Arc::clone(&worker))
@@ -2456,12 +2461,42 @@ async fn a_multi_model_refresh_updates_only_the_model_whose_discovered_limit_cha
 
     let fresh = labels_of(&[
         ("max_model_len", "8192"),
-        ("model_max_model_lens_json", r#"{"m1":8192,"m2":4096}"#),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"m1":8192,"m2":4096}"#),
     ]);
     let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, fresh);
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
 
     let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert!(!rebuilt
+        .metadata()
+        .spec
+        .labels
+        .contains_key(MODEL_MAX_MODEL_LENS_LABEL));
     assert_eq!(rebuilt.context_length("m1"), Some(8192));
     assert_eq!(rebuilt.context_length("m2"), Some(4096));
+
+    let fresh_m2_only = labels_of(&[
+        ("max_model_len", "8192"),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"m1":8192,"m2":16384}"#),
+    ]);
+    let mut refresh_m2 =
+        make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&rebuilt), fresh_m2_only);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh_m2).await);
+    let rebuilt_m2 = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(rebuilt_m2.context_length("m1"), Some(8192));
+    assert_eq!(rebuilt_m2.context_length("m2"), Some(16384));
+
+    let mut reserved_patch = make_context(
+        Arc::clone(&app_ctx),
+        rebuilt_m2,
+        labels_of(&[(MODEL_MAX_MODEL_LENS_LABEL, r#"{"m1":8192,"m2":"4096"}"#)]),
+    );
+    let err = UpdateWorkerPropertiesStep
+        .execute(&mut reserved_patch)
+        .await
+        .expect_err("PATCH setting reserved discovery limits label must fail");
+    assert!(
+        err.to_string().contains(MODEL_MAX_MODEL_LENS_LABEL),
+        "{err}"
+    );
 }

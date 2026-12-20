@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use smg_worker::registry::event::WorkerConnected;
+use smg_worker::{identity::basic::RuntimeType, registry::event::WorkerConnected};
 use tracing::debug;
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -55,7 +55,13 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
 
         let affected_models: HashSet<String> = updated_workers
             .iter()
-            .flat_map(WorkerRegistry::policy_model_ids)
+            .flat_map(|w| {
+                if w.metadata().spec.runtime_type == RuntimeType::External {
+                    vec![w.model_id().to_string()]
+                } else {
+                    WorkerRegistry::policy_model_ids(w)
+                }
+            })
             .collect();
 
         debug!(

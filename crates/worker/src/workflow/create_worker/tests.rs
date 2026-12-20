@@ -2061,7 +2061,7 @@ async fn create_local_worker_applies_and_refreshes_per_model_max_model_len_indep
     ]);
     let initial = labels_of(&[
         ("max_model_len", "4096"),
-        ("model_max_model_lens_json", r#"{"m1":4096,"m2":4096}"#),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"m1":4096,"m2":4096}"#),
     ]);
     let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
     data.discovered_labels = initial.clone();
@@ -2073,11 +2073,11 @@ async fn create_local_worker_applies_and_refreshes_per_model_max_model_len_indep
     let worker = ctx.data.actual_workers.unwrap().remove(0);
     assert_eq!(worker.context_length("m1"), Some(4096));
     assert_eq!(worker.context_length("m2"), Some(4096));
-    assert_eq!(worker.models()[2].context_length, None);
+    assert_eq!(worker.models()[2].context_length, Some(4096));
 
     let fresh = labels_of(&[
         ("max_model_len", "8192"),
-        ("model_max_model_lens_json", r#"{"m1":8192,"m2":4096}"#),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"m1":8192,"m2":4096}"#),
     ]);
     let cards = worker.models();
     let (m1, m1_changed) = card_for_worker_labels(worker.as_ref(), &cards[0], &initial, &fresh);
@@ -2088,7 +2088,136 @@ async fn create_local_worker_applies_and_refreshes_per_model_max_model_len_indep
     assert_eq!(m2.context_length, Some(4096));
     assert!(m2_changed.is_empty());
     assert_eq!(m3.context_length, None);
-    assert!(m3_changed.is_empty());
+    assert_eq!(m3_changed, ["context_length"]);
+}
+
+#[tokio::test]
+async fn create_local_worker_omits_model_limits_label_from_spec_labels_for_large_catalog() {
+    let entries: Vec<(String, u64)> = (0..100)
+        .map(|i| (format!("model-{i:034}"), 4096 + (i as u64 % 2) * 4096))
+        .collect();
+    let map: std::collections::BTreeMap<&str, u64> = entries
+        .iter()
+        .map(|(id, len)| (id.as_str(), *len))
+        .collect();
+    let huge_json = serde_json::to_string(&map).unwrap();
+    assert!(huge_json.len() > 4096);
+
+    let mut spec = WorkerSpec::new("http://worker-large-cat:8000");
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new(&entries[0].0),
+        ModelCard::new(&entries[1].0),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+    data.discovered_labels = HashMap::from([
+        ("max_model_len".to_string(), "4096".to_string()),
+        (MODEL_MAX_MODEL_LENS_LABEL.to_string(), huge_json.clone()),
+    ]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    assert!(
+        !worker
+            .metadata()
+            .spec
+            .labels
+            .contains_key(MODEL_MAX_MODEL_LENS_LABEL),
+        "spec.labels must not carry the discovery model-limits map"
+    );
+    assert!(worker
+        .metadata()
+        .spec
+        .labels
+        .values()
+        .all(|v| v.len() <= 4096));
+    assert_eq!(worker.context_length(&entries[0].0), Some(4096));
+    assert_eq!(worker.context_length(&entries[1].0), Some(8192));
+    let kept = worker
+        .metadata()
+        .discovered_labels
+        .get(MODEL_MAX_MODEL_LENS_LABEL)
+        .unwrap();
+    assert!(kept.len() < 256, "kept only installed cards: {kept}");
+}
+
+#[tokio::test]
+async fn create_local_worker_rejects_reserved_model_limits_label_from_operator() {
+    let mut spec = WorkerSpec::new("http://worker-reserved:8000");
+    spec.models = WorkerModels::Multi(vec![ModelCard::new("a"), ModelCard::new("b")]);
+    spec.labels = labels_of(&[(MODEL_MAX_MODEL_LENS_LABEL, r#"{"a":8192,"b":"4096"}"#)]);
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        local_data(spec, ConnectionMode::Http, ordinary_host()),
+    );
+    let err = CreateLocalWorkerStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("operator-provided discovery limits label must fail");
+    assert!(
+        err.to_string().contains(MODEL_MAX_MODEL_LENS_LABEL),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn create_local_worker_deduplicated_single_card_agrees_with_refresh_fallback() {
+    let mut spec = WorkerSpec::new("http://worker-dedup-fallback:8000");
+    spec.models = WorkerModels::Multi(vec![ModelCard::new("a"), ModelCard::new("a")]);
+    let initial = labels_of(&[
+        ("max_model_len", "4096"),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"b":4096}"#),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+    data.discovered_labels = initial.clone();
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    assert!(matches!(
+        worker.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    assert_eq!(worker.context_length("a"), Some(4096));
+
+    let fresh = labels_of(&[
+        ("max_model_len", "4096"),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"a":8192,"b":4096}"#),
+    ]);
+    let card = worker.models().remove(0);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &card, &initial, &fresh);
+    assert_eq!(next.context_length, Some(8192));
+    assert_eq!(changed, ["context_length"]);
+}
+
+#[tokio::test]
+async fn create_local_worker_refresh_preserves_operator_id2label_on_num_labels_update() {
+    let id2label = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let mut spec = WorkerSpec::new("http://worker-cls:8000");
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new("primary"),
+        ModelCard::new("cls").with_id2label(id2label.clone()),
+    ]);
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        local_data(spec, ConnectionMode::Http, ordinary_host()),
+    );
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    let cls = worker.models().remove(1);
+    assert_eq!(cls.id2label, id2label);
+
+    let now = labels_of(&[("num_labels", "2")]);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &cls, &HashMap::new(), &now);
+    assert_eq!(next.id2label, id2label);
+    assert!(changed.is_empty());
 }
 
 #[tokio::test]

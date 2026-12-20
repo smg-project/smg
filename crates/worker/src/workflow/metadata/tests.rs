@@ -743,14 +743,14 @@ async fn http_discovery_records_per_model_max_model_len_by_canonical_id() {
     let via_list = model_list_labels(&client, &base, None).await;
     assert_eq!(label(&via_list, "max_model_len"), Some("8192"));
     assert_eq!(
-        label(&via_list, "model_max_model_lens_json"),
+        label(&via_list, MODEL_MAX_MODEL_LENS_LABEL),
         Some(r#"{"m1":8192,"m2":4096}"#)
     );
 
     let via_info = read_info_routes(&client, &base, None, false).await.unwrap();
     assert_eq!(label(&via_info, "max_model_len"), Some("8192"));
     assert_eq!(
-        label(&via_info, "model_max_model_lens_json"),
+        label(&via_info, MODEL_MAX_MODEL_LENS_LABEL),
         Some(r#"{"m1":8192,"m2":4096}"#)
     );
 }

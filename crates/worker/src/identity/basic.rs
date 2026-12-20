@@ -110,7 +110,8 @@ pub const CONTEXT_WINDOW_LABELS: [&str; 5] = [
     "max_seq_len",
 ];
 
-pub(crate) const MODEL_MAX_MODEL_LENS_LABEL: &str = "model_max_model_lens_json";
+/// Discovery-only label carrying per-model `/v1/models` `max_model_len` limits by canonical ID.
+pub const MODEL_MAX_MODEL_LENS_LABEL: &str = "smg.ai/discovery-model-max-model-lens";
 
 /// A hand-set running or context window drops the engine's figure under every other spelling of
 /// that family, which the reader may otherwise prefer.

@@ -165,7 +165,11 @@ impl UpdatePoliciesStep {
 
         for worker in workers {
             worker.set_completion_sink(app_context.policy_registry.worker_completion_sink());
-            let model_ids = WorkerRegistry::policy_model_ids(worker);
+            let model_ids = if worker.metadata().spec.runtime_type == RuntimeType::External {
+                vec![worker.model_id().to_string()]
+            } else {
+                WorkerRegistry::policy_model_ids(worker)
+            };
             for model_id in &model_ids {
                 app_context
                     .policy_registry
@@ -731,6 +735,42 @@ mod tests {
             app_context
                 .policy_registry
                 .get_policy("m2")
+                .map(|p| p.name()),
+            Some("cache_aware")
+        );
+    }
+
+    #[tokio::test]
+    async fn external_multi_model_worker_does_not_claim_secondary_model_policies() {
+        use openai_protocol::worker::WorkerModels;
+
+        let (app_context, _) = context_over(PolicyConfig::Random);
+        let external: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://api.example.com/v1")
+                .runtime_type(RuntimeType::External)
+                .models(WorkerModels::Multi(vec![
+                    ModelCard::new("a"),
+                    ModelCard::new("b"),
+                ]))
+                .build(),
+        );
+        register(&app_context, Arc::clone(&external), &[]).await;
+        assert!(app_context.policy_registry.get_policy("b").is_none());
+
+        app_context
+            .worker_registry
+            .refresh_models(&external, vec![ModelCard::new("a")]);
+        let local: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:8011")
+                .model(ModelCard::new("b"))
+                .label("policy", "cache_aware")
+                .build(),
+        );
+        register(&app_context, local, &[("policy", "cache_aware")]).await;
+        assert_eq!(
+            app_context
+                .policy_registry
+                .get_policy("b")
                 .map(|p| p.name()),
             Some("cache_aware")
         );
