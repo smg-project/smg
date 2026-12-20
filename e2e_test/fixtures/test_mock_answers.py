@@ -566,6 +566,12 @@ def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
             "ab\u00e9xxx",
             "streaming window decode at id 2 retains ByteFallback prefix ''",
         ),
+        # Invalid pending UTF-8 bytes (A9 78 78 78) reach the four-ID lost-run guard at id 5.
+        (
+            "lost_pending_fallback_model_dir",
+            "\u00e9xxxy",
+            "streaming window decode at id 5 leaves 4 pending ids under ByteFallback",
+        ),
         # ByteFallback with non-empty prefix 'a' and four consecutive empty-delta byte tokens.
         (
             "four_pending_fallback_model_dir",
@@ -595,6 +601,15 @@ def test_a_replacement_character_only_in_the_retained_window_prefix_is_accepted(
     pieces, ids = _posted_pieces(monkeypatch, retained_prefix_replacement_model_dir, "abc")
     assert pieces == ["a", "b", "c"]
     assert ids == [0, 1, 2]
+
+
+def test_a_trailing_replacement_character_in_the_final_retained_prefix_is_accepted(
+    monkeypatch, tainted_fallback_model_dir
+):
+    # No subsequent step follows id 2, so tainted_run never triggers on "ab".
+    pieces, ids = _posted_pieces(monkeypatch, tainted_fallback_model_dir, "ab")
+    assert pieces == ["a", "b"]
+    assert ids == [98, 99]
 
 
 def test_a_non_byte_empty_prefix_under_byte_fallback_is_accepted(

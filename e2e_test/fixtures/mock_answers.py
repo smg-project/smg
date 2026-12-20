@@ -66,6 +66,8 @@ _TOKENIZERS: dict[str, Any] = {}
 _BYTE_FALLBACK_IDS: dict[str, frozenset[int] | None] = {}
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+# Mirrors LOST_RUN_BYTES in crates/tokenizer/src/huggingface.rs.
+_LOST_RUN_BYTES = 4
 
 
 def _decoder_has_byte_fallback(decoder: Any) -> bool:
@@ -185,7 +187,7 @@ def _validate_rolling_window(
                 f"piece {piece!r}; {advice}"
             )
         if delta:
-            if step < len(ids) or byte_fallback_ids is not None:
+            if step < len(ids):
                 new_prefix_index = len(window) - prefix_index
                 window = window[prefix_index:]
                 prefix = tokenizer.decode(window, skip_special_tokens=False)
@@ -193,8 +195,7 @@ def _validate_rolling_window(
                 if byte_fallback_ids is not None and (
                     prefix.endswith("\ufffd")
                     or (
-                        step < len(ids)
-                        and not prefix
+                        not prefix
                         and any(_is_byte_like(tokenizer, tid, byte_fallback_ids) for tid in window)
                     )
                 ):
@@ -202,8 +203,10 @@ def _validate_rolling_window(
                         f"{text!r}: streaming window decode at id {step} retains ByteFallback "
                         f"prefix {prefix!r}; {advice}"
                     )
+        # Refused, not mirrored: _LOST_RUN_BYTES pending ids can trigger the gateway's lost byte
+        # run (lost_pending_run), and its stream end cuts an unfinished held run (finish_stream).
         elif byte_fallback_ids is not None and (
-            len(window) - prefix_index >= 4 or step == len(ids)
+            len(window) - prefix_index >= _LOST_RUN_BYTES or step == len(ids)
         ):
             raise ValueError(
                 f"{text!r}: streaming window decode at id {step} leaves "
