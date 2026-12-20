@@ -302,9 +302,18 @@ def parse_cfg(text, code):
     return ("var", ("?", next(_OPAQUE_COUNTER)))
 
 
+def _negated_in(entry, kind, seen):
+    """Whether `entry` is negated by `seen` (directly or via `not(kind(...))`
+    whose operands are all in `seen`)."""
+    neg = entry[1] if entry[0] == "not" else ("not", entry)
+    if neg in seen:
+        return True
+    return entry[0] == "not" and entry[1][0] == kind and all(s in seen for s in entry[1][1])
+
+
 def simplify(expr, env=None):
     """Fold constants, `env` bindings, double negations, nested `all`/`any`
-    lists, absorption, and direct `x` / `not(x)` pairs."""
+    lists, absorption, and direct or De Morgan `x` / `not(x)` pairs."""
     kind, payload = expr
     if kind == "const":
         return expr
@@ -333,6 +342,12 @@ def simplify(expr, env=None):
                 seen.add(entry)
                 parts.append(entry)
     other = "any" if kind == "all" else "all"
+    if any(
+        _negated_in(part, kind, seen)
+        or (part[0] == other and all(_negated_in(sub, kind, seen) for sub in part[1]))
+        for part in parts
+    ):
+        return stop
     parts = [part for part in parts if not (part[0] == other and any(s in seen for s in part[1]))]
     if not parts:
         return keep
@@ -931,8 +946,18 @@ def _dag_reaches(layers, target_idx, start_guard, child_guard, env):
     # Tseitin reachability: one auxiliary var per intermediate live node; r_{0,0}=T, r_{depth,target}=T.
     clauses = [query]
     for (k, node_idx), edges in live_edges.items():
-        disj = tuple(g if k == 1 else ("all", (("var", ("$", (k - 1, p))), g)) for p, g in edges)
-        rhs = disj[0] if len(disj) == 1 else ("any", disj)
+        by_prev = {}
+        for p, g in edges:
+            by_prev.setdefault(p, []).append(g)
+        disj = []
+        for p, gs in by_prev.items():
+            g = gs[0] if len(gs) == 1 else simplify(("any", tuple(gs)), env)
+            if k == 1:
+                disj.append(g)
+            else:
+                prev_var = ("var", ("$", (k - 1, p)))
+                disj.append(prev_var if g == CONST_TRUE else ("all", (prev_var, g)))
+        rhs = disj[0] if len(disj) == 1 else ("any", tuple(disj))
         if k == depth:
             clauses.append(rhs)
         else:

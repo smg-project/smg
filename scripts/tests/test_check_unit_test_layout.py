@@ -2339,6 +2339,74 @@ def test_shared_predecessor_conjuncts_factor_before_invariant_size_cutoff(tmp_pa
     assert m_finals == ["tests/suite/m/" + "/".join(["x"] * 6)]
 
 
+def test_redundant_cfg_attr_tautology_does_not_exhaust_sat_budget(tmp_path):
+    p_terms = [f"all(a{i}, b{i})" for i in range(8)]
+    p_pred = f"any({', '.join(p_terms)})"
+    g_pred = "any(all(x, y), all(z, w))"
+    h_pred = "any(all(not(x), not(z)), all(not(y), not(w)))"
+    single = {
+        "tests/suite/main.rs": (
+            f'#[cfg_attr({g_pred}, path = "g")]\n'
+            "mod m0 {\n"
+            f'    #[cfg_attr({p_pred}, path = "s")]\n'
+            "    mod s {\n"
+            f'        #[cfg_attr({h_pred}, path = "h")]\n'
+            "        mod m2 {\n"
+            "            mod cases;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        ),
+        "tests/suite/g/s/h/cases.rs": "",
+    }
+    assert faults(tmp_path / "single", single) == [f"tests/suite/g/s/h/cases.rs: {UNBUILT}"]
+
+    p_ast = layout.simplify(layout.parse_cfg(p_pred, layout.blanked(p_pred)))
+    assert layout.simplify(("any", (p_ast, ("not", p_ast)))) == layout.CONST_TRUE
+    q_pred = f"all({', '.join(f'a{i}' for i in range(8))})"
+    q_ast = layout.simplify(layout.parse_cfg(q_pred, layout.blanked(q_pred)))
+    assert layout.simplify(("all", (q_ast, ("not", q_ast)))) == layout.CONST_FALSE
+
+    p1 = f"any({', '.join(p_terms[:4])})"
+    p2 = f"any({', '.join(p_terms[4:])})"
+    two_branch = {
+        "tests/suite/main.rs": (
+            f'#[cfg_attr({g_pred}, path = "g")]\n'
+            "mod m0 {\n"
+            f'    #[cfg_attr({p1}, path = "s")]\n'
+            f'    #[cfg_attr({p2}, path = "s")]\n'
+            "    mod s {\n"
+            f'        #[cfg_attr({h_pred}, path = "h")]\n'
+            "        mod m2 {\n"
+            "            mod cases;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        ),
+        "tests/suite/g/s/h/cases.rs": "",
+    }
+    assert faults(tmp_path / "two-branch", two_branch) == [f"tests/suite/g/s/h/cases.rs: {UNBUILT}"]
+
+    # Even if edges survive into _dag_reaches, parallel (P, not(P)) edges must not blow SAT budget.
+    triple_unsat = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(any(x, y), path = "g1")]\n'
+            "mod m0 {\n"
+            f'    #[cfg_attr({p_pred}, path = "s")]\n'
+            "    mod s {\n"
+            '        #[cfg_attr(any(not(x), y), path = "g2")]\n'
+            "        mod m1 {\n"
+            '            #[cfg_attr(not(y), path = "h.rs")]\n'
+            "            mod cases;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        ),
+        "tests/suite/g1/s/g2/h.rs": "",
+    }
+    assert faults(tmp_path / "triple", triple_unsat) == [f"tests/suite/g1/s/g2/h.rs: {UNBUILT}"]
+
+
 def test_solver_budget_exhaustion_falls_back_conservatively(tmp_path, monkeypatch):
     # Unsatisfiable 2-variable 4-clause CNF requires branching; SAT_STEP_LIMIT = 0 accepts safely.
     four_clause = {
