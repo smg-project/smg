@@ -155,7 +155,7 @@ struct HeldLoads {
 }
 
 impl HeldLoads {
-    fn render(&self, page: &mut String) {
+    fn render(&self, page: &mut String, leads: bool) {
         let recorder = PrometheusBuilder::new().build_recorder();
         let descriptions = [
             (
@@ -195,7 +195,7 @@ impl HeldLoads {
             recorder.describe_gauge(KeyName::from_const_str(name), None, description.into());
         }
         let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
-        let open = self.for_each_sample(|key, value| {
+        let open = self.for_each_sample(leads, |key, value| {
             recorder.register_gauge(&key, &metadata).set(value);
         });
         recorder
@@ -205,7 +205,7 @@ impl HeldLoads {
     }
 
     /// Returns the count of open breakers ([`breaker_open`]).
-    fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) -> u32 {
+    fn for_each_sample(&self, leads: bool, mut sample: impl FnMut(Key, f64)) -> u32 {
         let workers = self.registry.get_all_with_ids();
         let loads = Arc::clone(&self.loads.borrow());
         let mut overloaded = BTreeMap::<Label, u32>::new();
@@ -217,7 +217,7 @@ impl HeldLoads {
             for model in &models {
                 *overloaded.entry(model.clone()).or_default() += flagged;
             }
-            let stall = worker.stall_reason();
+            let stall = worker.stall_reason().filter(|_| leads);
             let report = loads.report_or_kept_for(&worker);
             if stall.is_none() && report.is_none() {
                 continue;
@@ -966,7 +966,7 @@ impl Metrics {
         write_decide_seconds(decides, &mut page);
         write_match_ratio(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
-            held.render(&mut page);
+            held.render(&mut page, sample.leads);
         }
         if let Some(held) = self.held_kv.get() {
             held.render(&mut page);

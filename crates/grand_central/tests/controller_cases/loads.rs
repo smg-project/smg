@@ -26,12 +26,10 @@ use smg_grand_central::{
     worker_host::{Members, Objects},
 };
 use smg_grpc_client::{vllm_proto, VllmEngineClient};
-use smg_worker::{
-    health::{liveness, overload::OverloadThresholds},
-    runtime::StallReason,
-};
+use smg_worker::{health::overload::OverloadThresholds, runtime::StallReason};
 use tokio::{
-    net::TcpListener,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::JoinSet,
     time::timeout,
@@ -974,12 +972,53 @@ async fn the_serve_renders_kv_index_and_event_series() {
     served.expect("a clean stop");
 }
 
+async fn http_post(addr: SocketAddr, path: &str) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .map_err(|error| format!("connect {addr}: {error}"))?;
+    stream
+        .write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .map_err(|error| error.to_string())?;
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| format!("no status line in {text:?}"))?;
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
+    Ok((status, body))
+}
+
 #[tokio::test]
 async fn the_serve_renders_worker_stalled_when_liveness_vetoes_a_dead_engine() {
     const PATIENCE: Duration = Duration::from_secs(30);
 
     let (addr, stop_engine) = polled_engine(1).await.expect("a polled mock engine");
     let url = format!("http://{addr}");
+    let mock_admin_listener = TcpListener::bind(loopback())
+        .await
+        .expect("mock admin listener");
+    let mock_admin = mock_admin_listener.local_addr().expect("mock admin addr");
+    let (stop_mock_admin, mock_admin_stopped) = oneshot::channel::<()>();
+    let mut mock_admin_tasks = JoinSet::new();
+    mock_admin_tasks.spawn(mock_worker::admin::serve_with_listener_until(
+        Arc::new(mock_worker::config::Config::default()),
+        mock_admin_listener,
+        async move {
+            let _ = mock_admin_stopped.await;
+        },
+    ));
 
     let mut configuration = config();
     configuration.load_poll_interval = Duration::from_secs(1);
@@ -1016,12 +1055,22 @@ async fn the_serve_renders_worker_stalled_when_liveness_vetoes_a_dead_engine() {
             "healthy engine exports no stall series:\n{before}"
         );
 
-        let _ = stop_engine.send(());
-        let stopped_at = Instant::now();
+        let overrides = mock_worker::overrides::for_port(addr.port());
+        let engine_name = format!("grpc:{}", addr.port());
+        overrides.set_serving(false);
+        let (status, body) = http_post(
+            mock_admin,
+            &format!("/admin/fault/{engine_name}/load-fail?status=503"),
+        )
+        .await
+        .expect("inject load failure");
+        assert_eq!(status, 200, "load-fail injection failed: {body}");
+
+        let failed_at = Instant::now();
         while worker.stall_reason() != Some(StallReason::Unreachable) {
             assert!(
-                stopped_at.elapsed() < PATIENCE,
-                "liveness did not veto stopped engine within {PATIENCE:?}"
+                failed_at.elapsed() < PATIENCE,
+                "liveness did not veto failing engine within {PATIENCE:?}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -1034,8 +1083,24 @@ async fn the_serve_renders_worker_stalled_when_liveness_vetoes_a_dead_engine() {
             "missing `{expected}` on controller /metrics:\n{stalled}"
         );
 
-        liveness::on_contact(&worker);
-        assert!(worker.stall_reason().is_none());
+        overrides.set_serving(true);
+        let (status, body) = http_post(
+            mock_admin,
+            &format!("/admin/fault/{engine_name}/load-fail?status=0"),
+        )
+        .await
+        .expect("clear load failure");
+        assert_eq!(status, 200, "load-fail clear failed: {body}");
+
+        let restored_at = Instant::now();
+        while worker.stall_reason().is_some() {
+            assert!(
+                restored_at.elapsed() < PATIENCE,
+                "liveness did not clear veto after engine recovered within {PATIENCE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
         let (status, recovered) = http_get(admin, "/metrics").await.expect("the metrics page");
         assert_eq!(status, 200);
         assert!(
@@ -1047,4 +1112,7 @@ async fn the_serve_renders_worker_stalled_when_liveness_vetoes_a_dead_engine() {
     };
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");
+    let _ = stop_engine.send(());
+    let _ = stop_mock_admin.send(());
+    let _ = mock_admin_tasks.join_next().await;
 }

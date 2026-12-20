@@ -1532,7 +1532,7 @@ mod worker_loads {
                 loads: watch::channel(loads).1,
             };
             let mut keys = BTreeSet::new();
-            held.for_each_sample(|key, _| {
+            held.for_each_sample(true, |key, _| {
                 assert!(
                     keys.insert(key),
                     "a gauge was written twice for {rows} rows and {ranks} ranks"
@@ -2150,6 +2150,47 @@ mod worker_loads {
         expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
         expected.sort_unstable();
         assert_eq!(samples(&rendered), expected);
+    }
+
+    fn scrape_as(metrics: &Metrics, state: State) -> String {
+        metrics.render(
+            || state,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    }
+
+    #[test]
+    fn a_stalled_worker_exports_worker_stalled_only_while_leading() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let dead = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        let stuck = worker("grpc://w:2", WorkerType::Decode, &["m"]);
+        assert!(dead.set_stall(Some(StallReason::Unreachable)));
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        registry.register(dead).expect("dead worker registration");
+        registry.register(stuck).expect("stuck worker registration");
+        let loads = snapshot(&registry, vec![("grpc://w:2".to_owned(), report(3, 5))]);
+        let metrics = metrics_for(&registry, loads);
+
+        let expected = [
+            r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+            r#"smg_worker_stalled{worker="grpc://w:2",reason="wedged"} 1"#,
+        ];
+        assert_eq!(stalled_lines(&scrape_as(&metrics, State::Leader)), expected);
+        for state in [
+            State::Follower,
+            State::Draining,
+            State::Syncing,
+            State::Starting,
+        ] {
+            let page = scrape_as(&metrics, state);
+            assert!(
+                !page.contains("smg_worker_stalled"),
+                "{state:?} replica exported smg_worker_stalled:\n{page}"
+            );
+        }
+        assert_eq!(stalled_lines(&scrape_as(&metrics, State::Leader)), expected);
     }
 }
 
