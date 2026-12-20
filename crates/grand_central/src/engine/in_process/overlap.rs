@@ -1125,7 +1125,7 @@ impl Table {
             && (!self.holds || index.numbers_reused() == self.reused)
     }
 
-    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u16 {
+    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
         let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
         let Some(index) = index.filter(|_| tokens && self.heard_any) else {
@@ -1142,10 +1142,9 @@ impl Table {
         if !self.numbered() {
             return 0;
         }
-        // A request states 8,190 block hashes at the most
-        // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
+        // Counted in the request's own blocks, and stated in tokens here.
         let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
-        u16::try_from(blocks).unwrap_or(u16::MAX)
+        blocks.saturating_mul(facts.block_size)
     }
 
     fn recorded(&self, kind: HashKind, reader: Reader, row: Option<u32>) -> bool {
@@ -2555,7 +2554,7 @@ pub(super) fn deepest_held(
     workers: &[Arc<dyn Worker>],
     ids: &[WorkerId],
     facts: &RequestFacts<'_>,
-) -> u16 {
+) -> u32 {
     debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
     let asked = Asked {
         affinity,
