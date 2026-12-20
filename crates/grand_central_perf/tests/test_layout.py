@@ -23,7 +23,7 @@ PLANTS = (0, 13, 64)
 REPEATS = 2
 # Two counts of one line agree within this many instructions where the cell is steady, and a
 # compare that follows its operands' places moves a count by four or more.
-STEADY, MOVED = 1.0, 2.0
+STEADY, MOVED = 1, 2
 
 
 def gated_cells():
@@ -44,11 +44,11 @@ def gated_cells():
         raise AssertionError(f"CELLS: no in_process pull-request cell {sorted(named - found)}")
 
 
-def moved_line(name, groups):
+def moved_line(name, groups, decisions):
     """The failure line for a cell whose medians under plants differ past MOVED, or None."""
     middles = [statistics.median(group) for group in groups]
-    if max(middles) - min(middles) > MOVED:
-        shown = [round(middle, 1) for middle in middles]
+    if max(middles) - min(middles) > MOVED * decisions:
+        shown = [round(middle / decisions, 1) for middle in middles]
         return f"{name}: {shown}"
     return None
 
@@ -79,11 +79,27 @@ class GatedCells(unittest.TestCase):
         self.assertEqual(picked, ["round-robin"])
 
     def test_moved_line_compares_unrounded_medians_and_rounds_the_message(self):
+        decisions = 40_000
         self.assertEqual(
-            moved_line("round-robin", [[499.0], [501.04]]),
+            moved_line("round-robin", [[19_960_000], [20_041_600]], decisions),
             "round-robin: [499.0, 501.0]",
         )
-        self.assertIsNone(moved_line("round-robin", [[499.0], [501.0]]))
+        self.assertIsNone(moved_line("round-robin", [[19_960_000], [20_040_000]], decisions))
+        self.assertIsNone(
+            moved_line(
+                "round-robin",
+                [[19_968_000, 19_968_000], [20_044_000, 20_052_000]],
+                decisions,
+            )
+        )
+        self.assertEqual(
+            moved_line(
+                "round-robin",
+                [[19_968_000, 19_968_000], [20_044_000, 20_052_001]],
+                decisions,
+            ),
+            "round-robin: [499.2, 501.2]",
+        )
 
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
@@ -116,16 +132,16 @@ class Layout(unittest.TestCase):
         steady, moved = [], []
         for cell, _, (short, long) in cells:
             name = cell["name"]
-            # A decision's count under each plant, once a repeat: the long run less the short.
+            decisions = long - short
+            # Raw instruction differences under each plant, once a repeat: the long run less the short.
             groups = []
             for plant in PLANTS:
                 keys = [(name, plant, repeat) for repeat in range(REPEATS)]
-                more = [totals[*key, long] - totals[*key, short] for key in keys]
-                groups.append([extra / (long - short) for extra in more])
-            if any(max(group) - min(group) > STEADY for group in groups):
+                groups.append([totals[*key, long] - totals[*key, short] for key in keys])
+            if any(max(group) - min(group) > STEADY * decisions for group in groups):
                 continue
             steady.append(name)
-            line = moved_line(name, groups)
+            line = moved_line(name, groups, decisions)
             if line is not None:
                 moved.append(line)
         unread = sorted({cell["name"] for cell, _, _ in cells} - set(steady))
