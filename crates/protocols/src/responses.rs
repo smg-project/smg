@@ -1842,6 +1842,7 @@ impl ReasoningSummary {
 #[serde(untagged)]
 pub enum StringOrContentParts {
     String(String),
+    #[serde(deserialize_with = "crate::kind_read::list")]
     Array(Vec<ResponseContentPart>),
 }
 
@@ -1936,6 +1937,7 @@ pub enum ResponseInputOutputItem {
     Message {
         id: String,
         role: String,
+        #[serde(deserialize_with = "crate::kind_read::list")]
         content: Vec<ResponseContentPart>,
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<String>,
@@ -1951,11 +1953,11 @@ pub enum ResponseInputOutputItem {
         /// strips non-conforming IDs before resending history.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         summary: Vec<SummaryTextContent>,
         #[serde(
             default,
-            deserialize_with = "deserialize_null_as_empty_vec",
+            deserialize_with = "crate::kind_read::list_or_null",
             skip_serializing_if = "Vec::is_empty"
         )]
         content: Vec<ResponseReasoningContent>,
@@ -2624,8 +2626,12 @@ fn simple_input_message(
 }
 
 /// The parts under `field`, each from its buffered value so a refusal names
-/// the part and its field.
+/// the part and its field. Inside [`crate::kind_read::direct`], reads through
+/// `ByKind` directly; any refusal retries outside `direct` to format the path.
 fn content_parts(field: &str, parts: &[Value]) -> Result<Vec<ResponseContentPart>, String> {
+    if crate::kind_read::is_direct() {
+        return crate::kind_read::slice(parts).map_err(|error| error.to_string());
+    }
     parts
         .iter()
         .enumerate()
@@ -2762,6 +2768,7 @@ enum TaggedItem {
     Message {
         id: String,
         role: String,
+        #[serde(deserialize_with = "crate::kind_read::list")]
         content: Vec<ResponseContentPart>,
         status: Option<String>,
         #[serde(default)]
@@ -2771,9 +2778,9 @@ enum TaggedItem {
     Reasoning {
         #[serde(default)]
         id: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         summary: Vec<SummaryTextContent>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         content: Vec<ResponseReasoningContent>,
         #[serde(default)]
         encrypted_content: Option<String>,
@@ -3276,7 +3283,8 @@ pub enum Annotation {
     FilePath { file_id: String, index: u32 },
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+crate::kind_read::by_kind! {
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseContentPart {
@@ -3289,7 +3297,7 @@ pub enum ResponseContentPart {
         logprobs: Option<ChatLogProbs>,
     },
     #[serde(rename = "input_text")]
-    InputText { text: String },
+    InputText { text: String, },
     /// `type: "input_image"` — reference to an image supplied by the client.
     /// Exactly one of `file_id` / `image_url` is typically set; both may be
     /// absent when only `detail` is being conveyed.
@@ -3320,7 +3328,8 @@ pub enum ResponseContentPart {
     /// `type: "refusal"` — model refusal surfaced as a content part (spec's
     /// `ResponseOutputRefusal`).
     #[serde(rename = "refusal")]
-    Refusal { refusal: String },
+    Refusal { refusal: String, },
+}
 }
 
 impl ResponseContentPart {
@@ -3346,25 +3355,29 @@ impl ResponseContentPart {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+crate::kind_read::by_kind! {
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseReasoningContent {
     #[serde(rename = "reasoning_text")]
-    ReasoningText { text: String },
+    ReasoningText { text: String, },
+}
 }
 
+crate::kind_read::by_kind! {
 /// Tagged content element carried in `Reasoning.summary`.
 ///
 /// OpenAI spec: `summary: array of SummaryTextContent { text, type: "summary_text" }`.
 /// Replaces the prior `Vec<String>` wire-type that broke bidirectional
 /// interoperability with spec-compliant clients.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryTextContent {
     #[serde(rename = "summary_text")]
-    SummaryText { text: String },
+    SummaryText { text: String, },
+}
 }
 
 /// MCP Tool information for the mcp_list_tools output item

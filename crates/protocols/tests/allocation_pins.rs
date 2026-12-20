@@ -9,9 +9,11 @@
 //! noise.
 //! The drain of a part the transcription form does not read is pinned by
 //! the bytes it holds at its peak.
-//! The read of one accepted request of each family and of three multi-turn
-//! structured requests through the entry check is counted, in calls and in
-//! bytes asked, printed as a `RESULT` line and pinned at today's calls.
+//! The read of one accepted request of each family, three multi-turn
+//! structured requests, Responses content-part and reasoning shapes, and
+//! 128-part accepted and refused Responses messages through the entry check
+//! is counted, in calls and in bytes asked, printed as a `RESULT` line and
+//! pinned at today's calls.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -667,7 +669,159 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 40);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 40);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 121);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 116);
+}
+
+/// Every `ResponseContentPart`, `SummaryTextContent`, and
+/// `ResponseReasoningContent` variant read through the entry check in both
+/// leading-`type` and sorted-key orders (including nested annotations, enum
+/// `detail` forms, and `function_call_output` arrays).
+#[cfg(feature = "axum")]
+#[test]
+fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
+    use openai_protocol::responses::{
+        ResponseContentPart, ResponseInput, ResponseReasoningContent, ResponsesRequest,
+        StringOrContentParts, SummaryTextContent,
+    };
+
+    const LEADING_TYPE: &str = r#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"},{"type":"input_image","image_url":"https://example.com/a.jpg","detail":"auto"},{"type":"input_file","filename":"a.pdf","detail":"high"},{"type":"refusal","refusal":"no"}]},{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"sum"}],"content":[{"type":"reasoning_text","text":"step"}]},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[{"type":"container_file_citation","container_id":"c1","file_id":"f1","filename":"a.txt","start_index":0,"end_index":4}]}]},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"ok"}]}]}"#;
+    const SORTED_KEYS: &str = r#"{"model":"m","input":[{"content":[{"text":"hello","type":"input_text"},{"detail":"auto","image_url":"https://example.com/a.jpg","type":"input_image"},{"detail":{"high":{}},"file_data":"AA==","file_id":"f1","file_url":"https://example.com/a.pdf","filename":"a.pdf","type":"input_file"},{"refusal":"no","type":"refusal"}],"role":"user","type":"message"},{"content":[{"text":"step","type":"reasoning_text"}],"id":"rs_1","summary":[{"text":"sum","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[{"container_id":"c1","end_index":4,"file_id":"f1","filename":"a.txt","start_index":0,"type":"container_file_citation"}],"text":"done","type":"output_text"}],"id":"msg_1","role":"assistant","type":"message"},{"call_id":"c1","output":[{"text":"ok","type":"input_text"}],"type":"function_call_output"}]}"#;
+
+    let mut results = Vec::new();
+    for (family, body, pinned) in [
+        ("responses-parts-all-variants", LEADING_TYPE, 130),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 153),
+    ] {
+        let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
+            .expect("the responses parts shape is accepted");
+        let ResponseInput::Items(items) = &req.input else {
+            panic!("expected ResponseInput::Items, got {:?}", req.input);
+        };
+        assert_eq!(items.len(), 4);
+        assert!(matches!(
+            &items[0],
+            ResponseInputOutputItem::SimpleInputMessage {
+                content: StringOrContentParts::Array(parts),
+                ..
+            } if matches!(
+                parts.as_slice(),
+                [
+                    ResponseContentPart::InputText { .. },
+                    ResponseContentPart::InputImage { .. },
+                    ResponseContentPart::InputFile { .. },
+                    ResponseContentPart::Refusal { .. },
+                ]
+            )
+        ));
+        assert!(matches!(
+            &items[1],
+            ResponseInputOutputItem::Reasoning { summary, content, .. }
+                if matches!(summary.as_slice(), [SummaryTextContent::SummaryText { .. }])
+                    && matches!(content.as_slice(), [ResponseReasoningContent::ReasoningText { .. }])
+        ));
+        assert!(matches!(
+            &items[2],
+            ResponseInputOutputItem::Message { content, .. }
+                if matches!(content.as_slice(), [ResponseContentPart::OutputText { .. }])
+        ));
+        assert!(matches!(
+            &items[3],
+            ResponseInputOutputItem::FunctionCallOutput {
+                output: StringOrContentParts::Array(parts),
+                ..
+            } if matches!(parts.as_slice(), [ResponseContentPart::InputText { .. }])
+        ));
+        results.push((family, calls, bytes, pinned));
+    }
+    for (family, calls, bytes, pinned) in results {
+        assert_entry_check_pin(family, calls, bytes, pinned);
+    }
+}
+
+/// A 128-part Responses message preallocates its 128-part vector in one shot
+/// (within the 1 MiB cap) and reads sequence-form parts without `Content`
+/// buffering, and a 128-part message whose first part carries an unknown
+/// `type` refuses without preallocating the output vector.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
+    use axum::{
+        body::Body,
+        extract::FromRequest,
+        http::{Request, StatusCode},
+    };
+    use bytes::Bytes;
+    use openai_protocol::{
+        responses::{ResponseInput, ResponsesRequest},
+        validated::ValidatedJson,
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime of one thread");
+    let run = |family: &str, body: Bytes, expect_ok: bool| -> (usize, usize) {
+        let posted = || {
+            Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .expect("the request builds")
+        };
+        let read = |request: Request<Body>| {
+            runtime.block_on(ValidatedJson::<ResponsesRequest>::from_request(
+                request,
+                &(),
+            ))
+        };
+        // Warm outside the counted region, checking the outcome matches.
+        let warm = read(posted());
+        assert_eq!(warm.is_ok(), expect_ok, "{family} warm outcome");
+        let request = posted();
+        let (outcome, calls, bytes) = calls_and_bytes_during(|| read(request));
+        match outcome {
+            Ok(ValidatedJson(req)) => {
+                assert!(expect_ok, "{family} should refuse");
+                let ResponseInput::Items(items) = &req.input else {
+                    panic!("expected ResponseInput::Items");
+                };
+                assert!(matches!(
+                    items.as_slice(),
+                    [ResponseInputOutputItem::Message { content, .. }] if content.len() == 128
+                ));
+            }
+            Err(resp) => {
+                assert!(!expect_ok, "{family} should accept");
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{family} status");
+            }
+        }
+        eprintln!("RESULT family={family} calls={calls} bytes={bytes}");
+        (calls, bytes)
+    };
+
+    let seq_parts: String = (0..128)
+        .map(|i| format!(r#"["input_text","part {i} payload text"]"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let seq_body = Bytes::from(format!(
+        r#"{{"model":"m","input":[{{"type":"message","id":"msg_1","role":"assistant","content":[{seq_parts}]}}]}}"#
+    ));
+    let refusal_tail: String = (0..127)
+        .map(|i| format!(r#"{{"type":"input_text","text":"t{i}"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let refusal_body = Bytes::from(format!(
+        r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"unknown_part","text":"hi"}},{refusal_tail}]}}]}}"#
+    ));
+
+    let (seq_calls, seq_bytes) = run("responses-parts-seq-128", seq_body, true);
+    let (refusal_calls, refusal_bytes) = run("responses-parts-refusal-128", refusal_body, false);
+    assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 532);
+    assert_entry_check_pin(
+        "responses-parts-refusal-128",
+        refusal_calls,
+        refusal_bytes,
+        2155,
+    );
 }
 
 /// The call id of the `index`th call of [`history`].

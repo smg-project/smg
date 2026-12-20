@@ -1,12 +1,13 @@
 //! The read of a list whose items are objects of several kinds, the kind named
-//! by one key: today the `messages` of a chat request, by `role`. Inside
+//! by one key: `ChatCompletionRequest` messages by `role`, and
+//! `ResponsesRequest` content parts and reasoning elements by `type`. Inside
 //! [`direct`] an item is read straight into the variant its kind names; a value
 //! that stands before that key is kept as it was parsed until the kind is
-//! known. An item that is no object and every read outside [`direct`] take the
-//! derived read of the type, which first copies the whole item into a generic
-//! tree. Both read a body into the same value and refuse the same bodies: a
-//! value the variant ignores is parsed before it is dropped, as the derived
-//! read parses it. Every refusal is worded by the derived read.
+//! known. Every read outside [`direct`] takes the derived read of the type,
+//! which first copies the whole item into a generic tree. Both read a body
+//! into the same value and refuse the same bodies: a value the variant ignores
+//! is parsed before it is dropped, as the derived read parses it. Every refusal
+//! is worded by the derived read.
 
 use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
 
@@ -27,10 +28,10 @@ thread_local! {
     static DIRECT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f`, the parse of a body of type `T`, with the direct read of a
-/// message on when `T` is the chat request itself. The caller parses again
+/// Runs `f`, the parse of a body of type `T`, with the direct read on when `T`
+/// is `ChatCompletionRequest` or `ResponsesRequest`. The caller parses again
 /// outside when `f` refuses a body, so that the refusal names the path and the
-/// place of the error as the derived read does. A chat request nested in
+/// place of the error as the derived read does. Either request nested in
 /// another body type may be parsed where a refusal is not retried, so it keeps
 /// the derived read: every other type turns the switch off.
 #[cfg(feature = "axum")]
@@ -44,10 +45,16 @@ pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
         }
     }
 
-    let on =
-        std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>();
+    let on = std::any::TypeId::of::<T>()
+        == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::responses::ResponsesRequest>();
     let _restore = Restore(DIRECT.replace(on));
     f()
+}
+
+pub(crate) fn is_direct() -> bool {
+    DIRECT.get()
 }
 
 pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
@@ -58,6 +65,41 @@ pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     } else {
         Vec::deserialize(deserializer)
     }
+}
+
+pub(crate) fn list_or_null<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    struct Wrap<T>(Vec<T>);
+    impl<'de, T: ByKind + Deserialize<'de>> Deserialize<'de> for Wrap<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            list(deserializer).map(Self)
+        }
+    }
+    Ok(Option::<Wrap<T>>::deserialize(deserializer)?.map_or_else(Vec::new, |w| w.0))
+}
+
+/// Reads each element of an already-parsed slice through [`ByKind`], sharing
+/// one pre-tag scratch buffer across the slice. Reserves the output vector
+/// only after the first element succeeds so a refusal on the first element
+/// allocates no output buffer.
+pub(crate) fn slice<'de, T, I, E>(items: &'de [I]) -> Result<Vec<T>, E>
+where
+    T: ByKind + Deserialize<'de>,
+    &'de I: Deserializer<'de, Error = E>,
+    E: de::Error,
+{
+    let Some((first, rest)) = items.split_first() else {
+        return Ok(Vec::new());
+    };
+    let mut before = Vec::new();
+    let first = Item(&mut before, PhantomData).deserialize(first)?;
+    let mut read = Vec::with_capacity(items.len());
+    read.push(first);
+    for item in rest {
+        read.push(Item(&mut before, PhantomData).deserialize(item)?);
+    }
+    Ok(read)
 }
 
 /// A type whose kind is named by one key of its object: the key, the kind as
@@ -77,6 +119,18 @@ pub(crate) trait ByKind: Sized {
 /// What stands before the kind key in an item: each key and its value.
 type Before<'de> = Vec<(Cow<'de, str>, Held<'de>)>;
 
+/// Bounds capacity preallocation from an untrusted `size_hint` at 1 MiB,
+/// matching serde's cautious preallocation cap.
+const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+
+fn cautious_capacity<T>(hint: Option<usize>) -> usize {
+    if size_of::<T>() == 0 {
+        0
+    } else {
+        hint.unwrap_or(0).min(MAX_PREALLOC_BYTES / size_of::<T>())
+    }
+}
+
 struct List<T>(PhantomData<T>);
 
 impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for List<T> {
@@ -87,7 +141,7 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for List<T> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(cautious_capacity::<T>(seq.size_hint()));
         let mut before = Vec::new();
         while let Some(item) = seq.next_element_seed(Item(&mut before, PhantomData))? {
             items.push(item);
@@ -115,16 +169,35 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for Item<'_, 'de, T> {
         f.write_str(T::EXPECTING)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
-        T::deserialize(SeqAccessDeserializer::new(seq))
+    // Sequence-form items are rare; keeping this arm cold keeps the map fast
+    // path inlined, and reading the tag through `TagSeed` avoids adding a
+    // second caller to `T::Kind::deserialize` while preserving tag strictness.
+    #[cold]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
+        let kind = seq
+            .next_element_seed(TagSeed::<T::Kind>(PhantomData))?
+            .ok_or_else(|| de::Error::missing_field(T::KEY))?;
+        let item = T::of_kind(kind, Strict(SeqAccessDeserializer::new(&mut seq)))?;
+        if seq.next_element_seed(Checked)?.is_some() {
+            return Err(other_kind());
+        }
+        Ok(item)
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
         let mut key = map.next_key_seed(Key)?;
         let before: &mut [(Cow<'de, str>, Held<'de>)] = if key.as_deref() == Some(T::KEY) {
             &mut []
+        } else if key.is_none() {
+            return Err(de::Error::missing_field(T::KEY));
         } else {
             let before = self.0;
+            if let Some(hint) = map.size_hint() {
+                let want = cautious_capacity::<(Cow<'de, str>, Held<'de>)>(Some(hint.max(1)));
+                if before.capacity() < want {
+                    before.reserve_exact(want);
+                }
+            }
             loop {
                 match key {
                     None => return Err(de::Error::missing_field(T::KEY)),
@@ -146,6 +219,39 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for Item<'_, 'de, T> {
                 map,
             }),
         )
+    }
+}
+
+/// Reads an outer sequence-form kind tag without relaxing `deserialize_identifier`
+/// and with a distinct `Deserializer` type so `Item::visit_map` keeps its
+/// single-caller inline of `T::Kind::deserialize`.
+struct TagSeed<K>(PhantomData<K>);
+
+impl<'de, K: Deserialize<'de>> DeserializeSeed<'de> for TagSeed<K> {
+    type Value = K;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<K, D::Error> {
+        K::deserialize(TagOnly(deserializer))
+    }
+}
+
+struct TagOnly<D>(D);
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for TagOnly<D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_identifier(Strict(visitor))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum ignored_any
     }
 }
 
@@ -173,6 +279,10 @@ impl<'de> Visitor<'de> for Key {
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
         Ok(Cow::Owned(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v))
     }
 }
 
@@ -292,8 +402,12 @@ impl<'de> Visitor<'de> for Hold {
         Ok(Held::Str(Cow::Owned(v.to_owned())))
     }
 
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Held<'de>, E> {
+        Ok(Held::Str(Cow::Owned(v)))
+    }
+
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Held<'de>, A::Error> {
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(cautious_capacity::<Held<'de>>(seq.size_hint()));
         while let Some(item) = seq.next_element_seed(Hold)? {
             items.push(item);
         }
@@ -301,7 +415,9 @@ impl<'de> Visitor<'de> for Hold {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Held<'de>, A::Error> {
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(cautious_capacity::<(Cow<'de, str>, Held<'de>)>(
+            map.size_hint(),
+        ));
         while let Some(key) = map.next_key_seed(Key)? {
             entries.push((key, map.next_value_seed(Hold)?));
         }
@@ -362,7 +478,7 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
         deserialize_f64: U64 | I64 | F64;
         deserialize_str: Str;
         deserialize_string: Str;
-        deserialize_identifier: Str;
+        deserialize_identifier: Str | U64;
         deserialize_seq: Seq;
         deserialize_map: Map;
     }
@@ -370,7 +486,15 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
     // No field of an item asks for these: they are refused, not modelled.
     refused! {
         deserialize_i128 deserialize_u128 deserialize_char deserialize_bytes
-        deserialize_byte_buf deserialize_unit
+        deserialize_byte_buf
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, E> {
+        match self.0 {
+            Held::Null => visitor.visit_unit(),
+            Held::Map(ref entries) if entries.is_empty() => visitor.visit_unit(),
+            _ => Err(other_kind()),
+        }
     }
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, E> {
@@ -389,7 +513,9 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
                 Ok(value)
             }
             Held::Map(entries) => {
-                let mut entries = MapDeserializer::<_, E>::new(entries.into_iter());
+                let mut entries = MapDeserializer::<_, E>::new(
+                    entries.into_iter().map(|(k, v)| (Held::Str(k), v)),
+                );
                 let value = visitor.visit_map(&mut entries)?;
                 entries.end()?;
                 Ok(value)
@@ -414,9 +540,12 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Result<V::Value, E> {
+        if name == HELD_LOGPROBS_TOKEN {
+            return visitor.visit_seq(TwoShot(Some(self.0), false, PhantomData));
+        }
         visitor.visit_newtype_struct(self)
     }
 
@@ -449,13 +578,181 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
         self,
         _: &'static str,
         _: &'static [&'static str],
-        _: V,
+        visitor: V,
     ) -> Result<V::Value, E> {
-        Err(other_kind())
+        match self.0 {
+            Held::Str(Cow::Borrowed(v)) => visitor.visit_enum(BorrowedStrDeserializer::new(v)),
+            Held::Str(Cow::Owned(v)) => visitor.visit_enum(v.into_deserializer()),
+            Held::Map(entries) if entries.len() == 1 => {
+                let mut entries = MapDeserializer::<_, E>::new(
+                    entries.into_iter().map(|(k, v)| (Held::Str(k), v)),
+                );
+                let value = visitor.visit_enum(MapAccessDeserializer::new(&mut entries))?;
+                entries.end()?;
+                Ok(value)
+            }
+            _ => Err(other_kind()),
+        }
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, E> {
         visitor.visit_unit()
+    }
+}
+
+/// Borrowed view of a [`Held`] tree for [`TwoShot`]'s first attempt so a
+/// structured variant can be tried without cloning or double-buffering.
+struct RefHeld<'a, 'de, E>(&'a Held<'de>, PhantomData<E>);
+
+impl<'a, 'de, E: de::Error> IntoDeserializer<'de, E> for &'a Held<'de> {
+    type Deserializer = RefHeld<'a, 'de, E>;
+
+    fn into_deserializer(self) -> Self::Deserializer {
+        RefHeld(self, PhantomData)
+    }
+}
+
+impl<'de, E: de::Error> Deserializer<'de> for RefHeld<'_, 'de, E> {
+    type Error = E;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, E> {
+        match self.0 {
+            Held::Null => visitor.visit_unit(),
+            &Held::Bool(v) => visitor.visit_bool(v),
+            &Held::U64(v) => visitor.visit_u64(v),
+            &Held::I64(v) => visitor.visit_i64(v),
+            &Held::F64(v) => visitor.visit_f64(v),
+            &Held::Str(Cow::Borrowed(v)) => visitor.visit_borrowed_str(v),
+            Held::Str(Cow::Owned(v)) => visitor.visit_str(v),
+            Held::Seq(items) => {
+                let mut items = SeqDeserializer::<_, E>::new(items.iter());
+                let value = visitor.visit_seq(&mut items)?;
+                items.end()?;
+                Ok(value)
+            }
+            Held::Map(entries) => {
+                let mut entries =
+                    MapDeserializer::<_, E>::new(entries.iter().map(|(k, v)| (k.as_ref(), v)));
+                let value = visitor.visit_map(&mut entries)?;
+                entries.end()?;
+                Ok(value)
+            }
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, E> {
+        if matches!(self.0, Held::Null) {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, E> {
+        visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+        map struct enum identifier
+    }
+}
+
+const HELD_LOGPROBS_TOKEN: &str = "$kind_read::held_logprobs";
+
+/// Wrapper used inside `by_kind!` generated field structs for
+/// `Option<ChatLogProbs>` fields: preserves `Option`'s missing-field and
+/// sequence-length rules while avoiding double-buffering a pre-tag [`Held`]
+/// value into serde's `Content`.
+pub(crate) struct DirectLogProbs(pub(crate) crate::common::ChatLogProbs);
+
+impl<'de> Deserialize<'de> for DirectLogProbs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_newtype_struct(HELD_LOGPROBS_TOKEN, LogProbsVisitor)
+    }
+}
+
+pub(crate) trait UnwrapField<T> {
+    fn unwrap_field(self) -> T;
+}
+
+impl<T> UnwrapField<T> for T {
+    fn unwrap_field(self) -> T {
+        self
+    }
+}
+
+impl UnwrapField<Option<crate::common::ChatLogProbs>> for Option<DirectLogProbs> {
+    fn unwrap_field(self) -> Option<crate::common::ChatLogProbs> {
+        self.map(|v| v.0)
+    }
+}
+
+#[derive(Deserialize)]
+struct DetailedLogProbs {
+    #[serde(default)]
+    content: Option<Vec<crate::common::ChatLogProbsContent>>,
+    #[serde(default)]
+    refusal: Option<Vec<crate::common::ChatLogProbsContent>>,
+}
+
+struct LogProbsVisitor;
+
+impl<'de> Visitor<'de> for LogProbsVisitor {
+    type Value = DirectLogProbs;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("chat logprobs")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        crate::common::ChatLogProbs::deserialize(d).map(DirectLogProbs)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if let Some(d) = seq.next_element::<DetailedLogProbs>()? {
+            return Ok(DirectLogProbs(crate::common::ChatLogProbs::Detailed {
+                content: d.content,
+                refusal: d.refusal,
+            }));
+        }
+        let raw = seq
+            .next_element::<serde_json::Value>()?
+            .ok_or_else(other_kind)?;
+        Ok(DirectLogProbs(crate::common::ChatLogProbs::Raw(raw)))
+    }
+}
+
+struct TwoShot<'de, E>(Option<Held<'de>>, bool, PhantomData<E>);
+
+impl<'de, E: de::Error> SeqAccess<'de> for TwoShot<'de, E> {
+    type Error = E;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, E> {
+        let Some(held) = self.0.as_ref() else {
+            return Ok(None);
+        };
+        if !self.1 {
+            self.1 = true;
+            // `ChatLogProbs::Detailed` is an untagged struct variant, which
+            // serde matches only on maps (arrays fall through to `Raw`).
+            if !matches!(held, Held::Map(_)) {
+                return Ok(None);
+            }
+            return match seed.deserialize(RefHeld(held, PhantomData::<E>)) {
+                Ok(value) => {
+                    self.0 = None;
+                    Ok(Some(value))
+                }
+                Err(_) => Ok(None),
+            };
+        }
+        seed.deserialize(Replayed(self.0.take().unwrap_or_default(), PhantomData))
+            .map(Some)
     }
 }
 
@@ -487,8 +784,16 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Strict<D> {
         deserialize_i64 deserialize_i128 deserialize_u8 deserialize_u16 deserialize_u32
         deserialize_u64 deserialize_u128 deserialize_f32 deserialize_f64 deserialize_char
         deserialize_str deserialize_string deserialize_bytes deserialize_byte_buf
-        deserialize_option deserialize_unit deserialize_seq deserialize_map
-        deserialize_identifier
+        deserialize_option deserialize_seq deserialize_map
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(UnitOrEmptyMap)?;
+        visitor.visit_unit()
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(StrictIdentifier(Strict(visitor)))
     }
 
     fn deserialize_unit_struct<V: Visitor<'de>>(
@@ -535,11 +840,11 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Strict<D> {
 
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &'static str,
-        variants: &'static [&'static str],
+        _: &'static str,
+        _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, D::Error> {
-        self.0.deserialize_enum(name, variants, Strict(visitor))
+        self.0.deserialize_any(StrictEnum(visitor))
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
@@ -693,6 +998,74 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Strict<A> {
     }
 }
 
+/// Accepts string or `u64` identifiers inside an internally tagged variant,
+/// matching serde's `ContentDeserializer::deserialize_identifier`.
+struct StrictIdentifier<V>(V);
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for StrictIdentifier<V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<V::Value, E> {
+        self.0.visit_str(v)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<V::Value, E> {
+        self.0.visit_u64(v)
+    }
+}
+
+/// Reads an externally tagged enum from strings or single-entry maps, accepting
+/// `{}` beside `null` for a unit variant as serde's `ContentDeserializer` does.
+struct StrictEnum<V>(V);
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for StrictEnum<V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<V::Value, E> {
+        self.0.visit_enum(StrDeserializer::new(v))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<V::Value, A::Error> {
+        let value = self
+            .0
+            .visit_enum(MapAccessDeserializer::new(Strict(&mut map)))?;
+        if map.next_key::<de::IgnoredAny>()?.is_some() {
+            return Err(other_kind());
+        }
+        Ok(value)
+    }
+}
+
+/// Accepts `null` or `{}` for a unit variant inside an internally tagged enum.
+struct UnitOrEmptyMap;
+
+impl<'de> Visitor<'de> for UnitOrEmptyMap {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("unit")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        if map.next_key::<de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
+        }
+        Ok(())
+    }
+}
+
 /// A value that is parsed and dropped.
 struct Checked;
 
@@ -802,10 +1175,13 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Fitted<T> {
 /// of its fields with their serde attributes, read by serde's own derive, so
 /// every field rule stays serde's. An attribute of a field that is not serde's
 /// is left out of that struct; a field written `Option<Vec<T>>` with no serde
-/// attribute is read by [`fitted`]. What the kinds and the fields would not
+/// attribute is read by [`fitted`], and `Option<ChatLogProbs>` is read through
+/// [`DirectLogProbs`]. What the kinds and the fields would not
 /// read as the derive of the enum does is refused at compile time: the enum
-/// and its variants may carry the attributes of `@known` alone (on a variant a
-/// doc comment and `#[serde(rename = "...")]`); an attribute of a field may
+/// may carry the attributes of `@known` alone (enum-level
+/// `#[serde(rename_all = "...")]` is forwarded to the variant identifier) and
+/// each variant those of `@vknown` alone (a doc comment and
+/// `#[serde(rename = "...")]`); an attribute of a field may
 /// neither stand behind `cfg_attr` nor come from another macro as a fragment,
 /// since either could hide a serde attribute; and a field may not stand
 /// behind `cfg`, which that struct would leave out. In a field's type the
@@ -817,8 +1193,26 @@ macro_rules! by_kind {
     (@known #[derive($($derive:tt)*)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known #[serde_with::skip_serializing_none] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known #[serde(tag = $key:literal)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
+    (@known #[serde(rename_all = $case:literal)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known #[serde(rename = $name:literal)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known) => {};
+    (@vknown #[doc = $doc:literal] $($more:tt)*) => { $crate::kind_read::by_kind!(@vknown $($more)*); };
+    (@vknown #[serde(rename = $name:literal)] $($more:tt)*) => { $crate::kind_read::by_kind!(@vknown $($more)*); };
+    (@vknown) => {};
+    (@kind [$($kattr:tt)*] [$($variants:tt)*] #[serde(rename_all = $case:literal)] $($more:tt)*) => {
+        $crate::kind_read::by_kind!(@kind [$($kattr)* #[serde(rename_all = $case)]] [$($variants)*] $($more)*);
+    };
+    (@kind [$($kattr:tt)*] [$($variants:tt)*] #[$($other:tt)*] $($more:tt)*) => {
+        $crate::kind_read::by_kind!(@kind [$($kattr)*] [$($variants)*] $($more)*);
+    };
+    (@kind [$($kattr:tt)*] [$($variants:tt)*]) => {
+        #[derive(serde::Deserialize)]
+        #[serde(variant_identifier)]
+        $($kattr)*
+        pub(crate) enum __ByKindKind {
+            $($variants)*
+        }
+    };
     (@f $ctx:tt [$($done:tt)*] [$($names:ident)*] [$($keep:tt)*] #[serde $s:tt] $($more:tt)*) => {
         $crate::kind_read::by_kind!(@f $ctx [$($done)*] [$($names)*] [$($keep)* #[serde $s]] $($more)*)
     };
@@ -839,6 +1233,11 @@ macro_rules! by_kind {
             [$($done)* #[serde(default, deserialize_with = "crate::kind_read::fitted")] $field: Option<Vec<$item>>,]
             [$($names)* $field] [] $($more)*)
     };
+    (@f $ctx:tt [$($done:tt)*] [$($names:ident)*] [$($keep:tt)*] $field:ident : Option<ChatLogProbs>, $($more:tt)*) => {
+        $crate::kind_read::by_kind!(@f $ctx
+            [$($done)* $($keep)* $field: Option<crate::kind_read::DirectLogProbs>,]
+            [$($names)* $field] [] $($more)*)
+    };
     (@f $ctx:tt [$($done:tt)*] [$($names:ident)*] [$($keep:tt)*] $field:ident : $fty:ty, $($more:tt)*) => {
         $crate::kind_read::by_kind!(@f $ctx [$($done)* $($keep)* $field: $fty,] [$($names)* $field] [] $($more)*)
     };
@@ -848,7 +1247,7 @@ macro_rules! by_kind {
             $($done)*
         }
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
-        Ok($name::$variant { $($names: fields.$names),* })
+        Ok($name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* })
     }};
     (
         $(#[$($emeta:tt)*])*
@@ -864,15 +1263,11 @@ macro_rules! by_kind {
 
         const _: () = {
             $crate::kind_read::by_kind!(@known $(#[$($emeta)*])*);
-            $( $crate::kind_read::by_kind!(@known $(#[$($vmeta)*])*); )*
+            $( $crate::kind_read::by_kind!(@vknown $(#[$($vmeta)*])*); )*
 
             // A field's type is named again inside `of_kind`, where these items
             // are in scope too: they carry names no type of a caller has.
-            #[derive(serde::Deserialize)]
-            #[serde(variant_identifier)]
-            pub(crate) enum __ByKindKind {
-                $( $(#[$($vmeta)*])* $variant ),*
-            }
+            $crate::kind_read::by_kind!(@kind [] [$( $(#[$($vmeta)*])* $variant ),*] $(#[$($emeta)*])*);
 
             impl $crate::kind_read::ByKind for $name {
                 const KEY: &'static str = $crate::kind_read::by_kind!(@key $(#[$($emeta)*])*);
@@ -1031,18 +1426,23 @@ mod tests {
     crate::kind_read::by_kind! {
     #[derive(Debug, PartialEq)]
     #[serde(tag = "kind")]
+    #[serde(rename_all = "snake_case")]
     enum Wrapped {
         #[serde(rename = "numbers")]
         Numbers {
             #[serde{alias = "ids"}]
             list: Vec<u32>,
         },
+        SnakeCase {
+            value: String,
+        },
     }
     }
 
     /// A type other than a chat message is read by its kind. Small numbers held
-    /// before the kind key reach their field, and a serde attribute reaches the
-    /// struct of the fields whatever its brackets: serde reads braces too.
+    /// before the kind key reach their field, a serde attribute reaches the
+    /// struct of the fields whatever its brackets (serde reads braces too), and
+    /// enum-level `rename_all` reaches the variant identifier.
     #[test]
     fn a_wrapped_type_is_read_by_its_kind() {
         use serde::de::DeserializeSeed;
@@ -1051,5 +1451,221 @@ mod tests {
         let read: Result<Wrapped, _> = super::Item(&mut Vec::new(), std::marker::PhantomData)
             .deserialize(&mut serde_json::Deserializer::from_str(body));
         assert_eq!(read.ok(), Some(Wrapped::Numbers { list: vec![1, 2] }));
+
+        let snake = r#"{"value":"ok","kind":"snake_case"}"#;
+        let read: Result<Wrapped, _> = super::Item(&mut Vec::new(), std::marker::PhantomData)
+            .deserialize(&mut serde_json::Deserializer::from_str(snake));
+        assert_eq!(
+            read.ok(),
+            Some(Wrapped::SnakeCase {
+                value: "ok".to_string()
+            })
+        );
+    }
+
+    /// Responses content-part and reasoning-element shapes, read by both
+    /// roads: the same value in one direct pass on accepted bodies, and the
+    /// same entry-check status and error envelope on every refused body.
+    #[tokio::test]
+    async fn responses_parts_and_reasoning_read_as_the_derive_reads_them() {
+        use axum::{body::Body, extract::FromRequest, http::Request};
+
+        use crate::{responses::ResponsesRequest, validated::ValidatedJson};
+
+        let good_parts = [
+            r#"{"type":"input_text","text":"hi"}"#,
+            r#"{"text":"hi","type":"input_text"}"#,
+            r#"{"\u0074ype":"\u0069nput_text","\u0074ext":"hi"}"#,
+            r#"{"type":"input_text","text":"hi","extra":[1,{"k":true}]}"#,
+            r#"{"extra":{"a":null},"text":"hi","type":"input_text"}"#,
+            r#"["input_text","hi"]"#,
+            r#"{"type":"output_text","text":"done"}"#,
+            r#"{"type":"output_text","text":"done","annotations":[{"type":"file_citation","file_id":"f1","filename":"a.txt","index":0},{"type":"url_citation","url":"https://example.com","title":"t","start_index":0,"end_index":4},{"type":"container_file_citation","container_id":"c1","file_id":"f2","filename":"b.txt","start_index":0,"end_index":1},{"type":"file_path","file_id":"f3","index":2}],"logprobs":{"content":[{"token":"a","logprob":-0.5,"bytes":[97],"top_logprobs":[{"token":"a","logprob":-0.5,"bytes":null}]}]}}"#,
+            r#"{"annotations":[{"type":"file_path","file_id":"f3","index":2}],"logprobs":{"content":[{"token":"a","logprob":-0.5,"bytes":[97],"top_logprobs":[]}]},"text":"done","type":"output_text"}"#,
+            r#"{"type":"output_text","text":"done","annotations":[{"type":0,"file_id":"f1","filename":"a.txt","index":0},{"type":1,"url":"https://example.com","title":"t","start_index":0,"end_index":4},{"type":2,"container_id":"c1","file_id":"f2","filename":"b.txt","start_index":0,"end_index":1},{"type":3,"file_id":"f3","index":2}]}"#,
+            r#"{"annotations":[{"file_id":"f1","filename":"a.txt","index":0,"type":0},{"file_id":"f3","index":2,"type":3}],"text":"done","type":"output_text"}"#,
+            r#"{"type":"output_text","text":"done","annotations":[[3,"f1",2]]}"#,
+            r#"{"annotations":[[3,"f1",2]],"text":"done","type":"output_text"}"#,
+            r#"["output_text","done",[{"type":3,"file_id":"f1","index":2}],null]"#,
+            r#"{"logprobs":{"content":[["a",-0.5,null,[]]]},"text":"seq_lp","type":"output_text"}"#,
+            r#"{"logprobs":{"content":"not_a_list","n":18446744073709551615,"neg":-9223372036854775808,"f":-0.0},"text":"raw_obj","type":"output_text"}"#,
+            r#"{"logprobs":{"\u0063ontent":[]},"text":"esc_lp","type":"output_text"}"#,
+            r#"{"logprobs":[1,2,3],"text":"raw","type":"output_text"}"#,
+            r#"{"logprobs":[],"text":"raw_empty","type":"output_text"}"#,
+            r#"{"logprobs":[null],"text":"raw_null","type":"output_text"}"#,
+            r#"{"logprobs":[null,null],"text":"raw_nulls","type":"output_text"}"#,
+            r#"{"logprobs":[[],[]],"text":"raw_nested","type":"output_text"}"#,
+            r#"{"logprobs":[[["a",-0.5,[97],[["b",-1.0,null]]]],null],"text":"raw_tuple","type":"output_text"}"#,
+            r#"{"logprobs":null,"text":"none","type":"output_text"}"#,
+            r#"["output_text","done",[],null]"#,
+            r#"{"type":"input_image"}"#,
+            r#"{"type":"input_image","image_url":"https://example.com/a.png","detail":"auto"}"#,
+            r#"{"detail":"original","file_id":"file_1","image_url":null,"type":"input_image"}"#,
+            r#"{"type":"input_image","detail":{"low":null}}"#,
+            r#"{"detail":{"high":null},"type":"input_image"}"#,
+            r#"{"type":"input_image","detail":{"auto":{}}}"#,
+            r#"{"detail":{"\u0061uto":{}},"type":"input_image"}"#,
+            r#"{"detail":null,"type":"input_image"}"#,
+            r#"["input_image","low",null,"https://example.com/a.png"]"#,
+            r#"{"type":"input_file"}"#,
+            r#"{"type":"input_file","detail":"high","file_data":"AA==","file_id":"f1","file_url":"https://example.com/f.pdf","filename":"f.pdf"}"#,
+            r#"{"detail":"low","filename":"f.pdf","type":"input_file"}"#,
+            r#"{"type":"input_file","detail":{"auto":{}}}"#,
+            r#"{"detail":{"high":{}},"type":"input_file"}"#,
+            r#"{"detail":null,"type":"input_file"}"#,
+            r#"{"type":"refusal","refusal":"cannot comply"}"#,
+            r#"{"refusal":"cannot comply","type":"refusal"}"#,
+            r#"["refusal","cannot comply"]"#,
+        ];
+        let bad_parts = [
+            r"{}",
+            r#"{"text":"hi"}"#,
+            r#"{"type":"input_video","text":"hi"}"#,
+            r#"{"text":"hi","type":"input_video"}"#,
+            r#"{"type":null,"text":"hi"}"#,
+            r#"{"type":7,"text":"hi"}"#,
+            r#"{"type":"input_text"}"#,
+            r#"{"type":"input_text","text":5}"#,
+            r#"{"text":5,"type":"input_text"}"#,
+            r#"{"type":"input_text","text":"a","text":"b"}"#,
+            r#"{"type":"input_text","type":"input_image","text":"a"}"#,
+            r#"{"type":"output_text"}"#,
+            r#"{"type":"output_text","text":"hi","annotations":null}"#,
+            r#"{"annotations":null,"text":"hi","type":"output_text"}"#,
+            r#"{"type":"output_text","text":"hi","annotations":[{"type":"file_citation","index":0}]}"#,
+            r#"{"annotations":[{"type":"file_citation","index":0}],"text":"hi","type":"output_text"}"#,
+            r#"{"type":"input_image","detail":"LOW"}"#,
+            r#"{"detail":"LOW","type":"input_image"}"#,
+            r#"{"type":"input_image","detail":0}"#,
+            r#"{"detail":0,"type":"input_image"}"#,
+            r#"{"type":"input_image","detail":{}}"#,
+            r#"{"detail":{},"type":"input_image"}"#,
+            r#"{"type":"input_image","detail":{"auto":{"x":1}}}"#,
+            r#"{"detail":{"auto":{"x":1}},"type":"input_image"}"#,
+            r#"{"type":"input_image","detail":{"auto":null,"low":null}}"#,
+            r#"{"detail":{"auto":null,"low":null},"type":"input_image"}"#,
+            r#"{"type":"input_file","detail":"original"}"#,
+            r#"{"detail":"original","type":"input_file"}"#,
+            r#"{"type":"refusal"}"#,
+            r#"{"type":"refusal","refusal":5}"#,
+            r"5",
+            r#""hi""#,
+            r"null",
+            r"[]",
+            r#"["input_text"]"#,
+            r#"["output_text","done"]"#,
+        ];
+
+        let mut good_bodies: Vec<String> = Vec::new();
+        let mut bad_bodies: Vec<String> = Vec::new();
+        for part in good_parts {
+            // SimpleInputMessage (content_parts), TaggedItem::Message (list),
+            // untagged fallback SimpleInputMessage and FunctionCallOutput (StringOrContentParts).
+            good_bodies.push(format!(
+                r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{part}]}}]}}"#
+            ));
+            good_bodies.push(format!(
+                r#"{{"model":"m","input":[{{"type":"message","id":"msg_1","role":"assistant","content":[{part}]}}]}}"#
+            ));
+            good_bodies.push(format!(
+                r#"{{"model":"m","input":[{{"type":"message","id":1,"role":"user","content":[{part}]}}]}}"#
+            ));
+            good_bodies.push(format!(
+                r#"{{"model":"m","input":[{{"type":"function_call_output","call_id":"c1","output":[{part}]}}]}}"#
+            ));
+        }
+        for part in bad_parts {
+            bad_bodies.push(format!(
+                r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{part}]}}]}}"#
+            ));
+            bad_bodies.push(format!(
+                r#"{{"model":"m","input":[{{"type":"message","id":"msg_1","role":"assistant","content":[{part}]}}]}}"#
+            ));
+            bad_bodies.push(format!(
+                r#"{{"model":"m","input":[{{"type":"function_call_output","call_id":"c1","output":[{part}]}}]}}"#
+            ));
+        }
+        for item in [
+            r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"s"}],"content":[{"type":"reasoning_text","text":"r"}]}"#,
+            r#"{"type":"reasoning","summary":[{"text":"s","type":"summary_text","extra":1}],"content":[{"text":"r","type":"reasoning_text","extra":2}]}"#,
+            r#"{"type":"reasoning","summary":[["summary_text","s"]],"content":[["reasoning_text","r"]]}"#,
+            r#"{"type":"reasoning","summary":null,"content":null}"#,
+            r#"{"type":"reasoning","summary":[],"content":[]}"#,
+            r#"{"type":"reasoning"}"#,
+            // Items that fall through into serde's Content buffer accept variant index 0.
+            r#"{"type":"function_call_output","call_id":"c1","output":[{"type":0,"text":"ok"}]}"#,
+            r#"{"type":"function_call_output","call_id":"c1","output":[{"text":"ok","type":0}]}"#,
+            r#"{"type":"message","id":"msg_1","role":"assistant","content":[{"type":0,"text":"ok"}]}"#,
+            r#"{"type":"message","id":1,"role":"user","content":[{"type":0,"text":"ok"}]}"#,
+        ] {
+            good_bodies.push(format!(r#"{{"model":"m","input":[{item}]}}"#));
+        }
+        for item in [
+            r#"{"type":"message","role":"user","content":[{"type":0,"text":"ok"}]}"#,
+            r#"{"type":"message","role":"user","content":[[0,"ok"]]}"#,
+            r#"{"type":"message","role":"user","content":[{"type":"output_text","text":"hi","annotations":[{"type":9,"file_id":"f1","index":0}]}]}"#,
+            r#"{"type":"reasoning","summary":[{}]}"#,
+            r#"{"type":"reasoning","summary":[{"type":"other","text":"s"}]}"#,
+            r#"{"type":"reasoning","summary":[{"type":"summary_text"}]}"#,
+            r#"{"type":"reasoning","summary":[{"text":5,"type":"summary_text"}]}"#,
+            r#"{"type":"reasoning","summary":"bad"}"#,
+            r#"{"type":"reasoning","content":[{}]}"#,
+            r#"{"type":"reasoning","content":[{"type":"other","text":"r"}]}"#,
+            r#"{"type":"reasoning","content":[{"type":"reasoning_text"}]}"#,
+            r#"{"type":"reasoning","content":[{"text":5,"type":"reasoning_text"}]}"#,
+            r#"{"type":"reasoning","content":5}"#,
+        ] {
+            bad_bodies.push(format!(r#"{{"model":"m","input":[{item}]}}"#));
+        }
+
+        let read = |body: &str, direct_road: bool| {
+            let parse = || serde_json::from_str::<ResponsesRequest>(body);
+            let parsed = if direct_road {
+                direct::<ResponsesRequest, _>(parse)
+            } else {
+                parse()
+            };
+            parsed
+                .map(|request| format!("{:?}", request.input))
+                .map_err(|e| e.to_string())
+        };
+        let extract = |body: String, content_type: &'static str| async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .expect("request builds");
+            match ValidatedJson::<ResponsesRequest>::from_request(request, &()).await {
+                Ok(ValidatedJson(req)) => Ok(format!("{:?}", req.input)),
+                Err(response) => {
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .expect("error body reads");
+                    Err((status, bytes.to_vec()))
+                }
+            }
+        };
+
+        let mut misplaced = Vec::new();
+        for body in &good_bodies {
+            let (direct_res, derived_res) = (read(body, true), read(body, false));
+            if derived_res.is_err() {
+                misplaced.push(format!("the derive refuses {body}: {derived_res:?}"));
+            }
+            assert_eq!(direct_res, derived_res, "{body}");
+        }
+        for body in &bad_bodies {
+            let (direct_res, derived_res) = (read(body, true), read(body, false));
+            if derived_res.is_ok() {
+                misplaced.push(format!("the derive accepts {body}"));
+            }
+            assert_eq!(direct_res.is_ok(), derived_res.is_ok(), "{body}");
+            let via_direct = extract(body.clone(), "application/json").await;
+            let via_stock = extract(body.clone(), "application/problem+json").await;
+            assert_eq!(via_direct, via_stock, "entry-check refusal differs: {body}");
+        }
+        assert!(misplaced.is_empty(), "in the wrong list: {misplaced:#?}");
     }
 }
