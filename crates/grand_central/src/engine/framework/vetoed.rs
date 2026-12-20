@@ -986,15 +986,10 @@ pub(super) fn paired_decode_with(
 ) -> Decision {
     decode.keep_partners(classes, buf, retry);
     #[cfg(feature = "in-process")]
-    let turned = buf.lifted == LiftedVeto::Overload && !decode.placed && !buf.turnless;
-    #[cfg(feature = "in-process")]
     if let Some(pick) = kept
         .filter(|_| buf.lifted == LiftedVeto::Overload && !decode.placed)
         .and_then(|at| buf.keep_place(decode.profile, decode.facts, decode.rows, at, buf.lifted))
     {
-        if turned {
-            buf.turned = Some(decode.index);
-        }
         return pick;
     }
     #[cfg(not(feature = "in-process"))]
@@ -1003,12 +998,7 @@ pub(super) fn paired_decode_with(
         let trace = trace_of(decode.index, decode.facts, pool, decode.rows, &[], &[]);
         return shed(reason_of(PARTNERS), PARTNERS, trace).of_side(PairSide::Decode);
     }
-    let answer = decode.steered(pool, buf).of_side(PairSide::Decode);
-    #[cfg(feature = "in-process")]
-    if turned && matches!(answer, Decision::Pick(_)) {
-        buf.turned = Some(decode.index);
-    }
-    answer
+    decode.steered(pool, buf).of_side(PairSide::Decode)
 }
 
 #[cfg(test)]

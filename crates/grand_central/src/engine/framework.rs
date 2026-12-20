@@ -1081,6 +1081,8 @@ struct Buffers {
     exclusions: Exclusions,
     #[cfg(feature = "in-process")]
     turned: Option<u16>,
+    #[cfg(feature = "in-process")]
+    partners: u32,
 }
 
 #[cfg(feature = "in-process")]
@@ -1930,7 +1932,10 @@ impl Scratch {
                 self.decode.turned = Some(origin.profile);
                 self.among_first = origin.among_first;
             }
-            None => self.decode.turned = None,
+            None => {
+                self.decode.turned = None;
+                self.decode.partners = 0;
+            }
         }
     }
 
@@ -3110,8 +3115,10 @@ fn run_profile_joined(
     room: &mut Decision,
 ) {
     #[cfg(feature = "in-process")]
-    if !cx.excluded.is_empty() {
-        return pair::decode_asked_again(
+    if cx.excluded.is_empty() {
+        run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
+    } else {
+        pair::decode_asked_again(
             (profile, index),
             (facts, pool, cx),
             set,
@@ -3121,6 +3128,7 @@ fn run_profile_joined(
             room,
         );
     }
+    #[cfg(not(feature = "in-process"))]
     run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
     #[cfg(feature = "in-process")]
     if !buf.turnless && matches!(room, Decision::Pick(p) if p.trace.lifted != LiftedVeto::Liveness)
@@ -5496,8 +5504,6 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
     #[cfg(feature = "in-process")]
-    keeps_first: Box<[bool]>,
-    #[cfg(feature = "in-process")]
     every_retry_turns: bool,
     #[cfg(feature = "in-process")]
     picks_in_order: Box<[bool]>,
@@ -6623,11 +6629,6 @@ impl Engine {
             .map(|profile| profile.picker.takes_turns())
             .collect();
         #[cfg(feature = "in-process")]
-        let keeps_first: Box<[bool]> = profiles
-            .iter()
-            .map(|p| p.picker.takes_turns() && (p.scorers.is_empty() || p.picker.picks_alone()))
-            .collect();
-        #[cfg(feature = "in-process")]
         let some_take_turns = takes_turns.contains(&true);
         #[cfg(feature = "in-process")]
         let orders_by_rows: Box<[bool]> = profiles
@@ -6965,8 +6966,6 @@ impl Engine {
             picks_in_order,
             #[cfg(feature = "in-process")]
             takes_turns,
-            #[cfg(feature = "in-process")]
-            keeps_first,
             #[cfg(feature = "in-process")]
             some_take_turns,
             #[cfg(feature = "in-process")]
@@ -8413,14 +8412,6 @@ impl Engine {
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn names_by_request(&self, model: &str, phase: Phase) -> bool {
         self.resolve(model, phase).is_none() && self.asked_holders(model, phase).is_some()
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn keeps_first(&self, index: u16) -> bool {
-        self.keeps_first
-            .get(usize::from(index))
-            .copied()
-            .unwrap_or(false)
     }
 
     #[cfg(feature = "in-process")]
@@ -9970,6 +9961,10 @@ impl Engine {
                         if let Some(i) = buf.kept_id(candidates, places, owner, sorted) {
                             let c = &candidates[i as usize];
                             if owner != first {
+                                #[cfg(feature = "in-process")]
+                                {
+                                    buf.turned = None;
+                                }
                                 pick.targets.lead(Target {
                                     position: c.position,
                                     id: c.id,
@@ -10250,11 +10245,28 @@ impl Engine {
         let mut targets = Targets::new();
         let picker: &dyn Picker = match assignment {
             Assignment::Delegate => {
+                let p = self.planned_at(index);
+                #[cfg(feature = "in-process")]
+                if buf.partners != 0 && !cx.excluded.is_empty() {
+                    if let Some(pick) = pair::kept_decode(index, p, cx, buf.partners)
+                        .and_then(|at| buf.keep_place(p, facts, candidates, at, LiftedVeto::None))
+                    {
+                        buf.turned = Some(index);
+                        return pick;
+                    }
+                }
                 if let Some(turned) = self.pool_turn(index, facts, pool, set, cx, buf) {
+                    #[cfg(feature = "in-process")]
+                    if buf.partners != 0 {
+                        buf.turned = Some(index);
+                    }
                     return turned;
                 }
-                let p = self.planned_at(index);
                 score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
+                #[cfg(feature = "in-process")]
+                if buf.partners != 0 && !targets.is_empty() {
+                    buf.turned = Some(index);
+                }
                 profile.picker.as_ref()
             }
             Assignment::Random => {

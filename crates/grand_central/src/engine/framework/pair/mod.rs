@@ -147,11 +147,6 @@ mod kept {
             (None, Some(by)) => single_emptied(profile, index, facts, pool, rows, by, buf, None),
             (None, None) => score_survivors(profile, index, facts, pool, rows, buf, None),
         };
-        if !buf.turnless
-            && matches!(room, Decision::Pick(p) if p.trace.lifted != LiftedVeto::Liveness)
-        {
-            buf.turned = Some(index);
-        }
     }
 }
 
@@ -590,7 +585,19 @@ impl Engine {
                     last_shed.is_some(),
                     kept,
                 );
+                #[cfg(feature = "in-process")]
+                if scratch.decode.lifted == LiftedVeto::Overload
+                    && !decode_placed
+                    && !scratch.decode.turnless
+                    && matches!(room, Decision::Pick(_))
+                {
+                    scratch.decode.turned = Some(decode_index);
+                }
             } else if decode_placed {
+                #[cfg(feature = "in-process")]
+                {
+                    scratch.decode.partners = pools.partner_id(class, firsts);
+                }
                 *room = self.placed_side::<true, false>(
                     binding,
                     decode_index,
@@ -604,6 +611,10 @@ impl Engine {
                     Some(&mut decode_full),
                     scratch,
                 );
+                #[cfg(feature = "in-process")]
+                {
+                    scratch.decode.partners = 0;
+                }
             } else {
                 // The partners carry the decode profile's fold, as
                 // the prefill side carries its own. The side's pick

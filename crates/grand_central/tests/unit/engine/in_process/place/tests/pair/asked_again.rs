@@ -2,7 +2,8 @@ use std::{cell::RefCell, collections::BTreeMap, fmt};
 
 use super::*;
 use crate::document::spec::{
-    BindingSpec, Bounds, CanarySpec, Match, PickSpec, PlanName, ProfileNames,
+    BindingSpec, Bounds, CanarySpec, Match, PickSpec, PlanName, ProfileNames, SessionsSpec,
+    ShadowSpec,
 };
 
 fn unfiltered(decode: DecodePick) -> &'static InProcess {
@@ -461,4 +462,81 @@ fn a_canary_on_one_model_keeps_turns_for_other_models_and_skips_switched_profile
         }
     }
     assert!(own.len() >= 20 && in_turn(&own, 3), "{own:?}");
+}
+
+#[test]
+fn a_fresh_decode_pick_on_the_second_attempt_is_kept_by_the_third() {
+    let engine = filtered(DecodePick::WithPrefill, &[], |document| {
+        let prefill = document.profiles.get_mut("prefill").expect("prefill");
+        prefill.pick = PickSpec::Name("passthrough".to_owned());
+        prefill.filter = vec![FilterSpec::Name("not-tried".to_owned())];
+    });
+    let lists = Lists::of(3, 3);
+    let classes = PartnerClasses::number(3, [&[0_u32][..], &[1, 2][..], &[1, 2][..]]);
+    lists.prefills[0].set_status(WorkerStatus::NotReady);
+    lists.prefills[1].set_status(WorkerStatus::NotReady);
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let mut taken = [0; 3];
+    for decode in twelve(engine, &lists, &request) {
+        taken[decode] += 1;
+    }
+    assert_eq!(taken, [0, 6, 6]);
+}
+
+#[test]
+fn a_decode_shadow_does_not_overwrite_the_live_decode_turn_under_overload() {
+    let engine = filtered(DecodePick::WithPrefill, &["not-overloaded"], |document| {
+        let shadow = document.profiles["decode"].clone();
+        document.profiles.insert("shadow_decode".into(), shadow);
+        document.bindings[0].shadow = Some(ShadowSpec::Sides(BTreeMap::from([(
+            "decode".to_owned(),
+            "shadow_decode".to_owned(),
+        )])));
+    });
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    lists.prefills[1].set_status(WorkerStatus::NotReady);
+    for prefill in lists.prefills.iter() {
+        prefill.set_overloaded(true);
+    }
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let taken = twelve(engine, &lists, &request);
+    assert!(in_turn(&taken, 2), "{taken:?}");
+}
+
+#[test]
+fn an_unpinned_session_under_delegate_keeps_its_decode_turn_and_a_pinned_session_keeps_its_pin() {
+    let engine = filtered(DecodePick::WithPrefill, &[], |document| {
+        document.view.headers.push("x-session-id".into());
+        let rule: SessionsSpec = serde_json::from_str(
+            r#"{"sticky_header":"x-session-id","assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
+        )
+        .expect("valid session spec");
+        document.sessions.insert("sticky".into(), rule);
+        document.bindings[0].sessions = Some("sticky".into());
+    });
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    lists.prefills[1].set_status(WorkerStatus::NotReady);
+    let mut taken = Vec::new();
+    for i in 0..12 {
+        let key = format!("sess-{i}");
+        let headers = [("x-session-id", key.as_str())];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        taken.push(lists.places(&placement).1);
+    }
+    assert!(in_turn(&taken, 2), "unpinned sessions: {taken:?}");
+    let headers = [("x-session-id", "sess-0")];
+    let pinned = PlaceRequest {
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    for _ in 0..4 {
+        let placement = engine.place(&pinned).expect("pinned placement");
+        assert_eq!(lists.places(&placement).1, taken[0]);
+    }
 }

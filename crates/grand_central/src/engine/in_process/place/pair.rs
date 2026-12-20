@@ -652,15 +652,8 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     again(engine, request, lists, lent, call, shed, &next)
 }
 
-fn kept_of(
-    engine: Loaded<'_, '_>,
-    lost: Option<((u32, u32), DecodeOrigin)>,
-    lists: &PairLists<'_>,
-) -> Option<DecodeTurn> {
+fn kept_of(lost: Option<((u32, u32), DecodeOrigin)>, lists: &PairLists<'_>) -> Option<DecodeTurn> {
     let ((prefill, place), origin) = lost?;
-    if !engine.document.spec.engine().keeps_first(origin.profile) {
-        return None;
-    }
     let class = *lists.classes.prefills().get(prefill as usize)?;
     let partners_id = lists.classes.partner_id(class, origin.among_first);
     (partners_id != 0).then_some(DecodeTurn {
@@ -787,7 +780,7 @@ pub(super) fn again<'a>(
         }
         _ => *lent,
     };
-    let _lent = Lent::of(kept_of(engine, lost, lists), &call.missed);
+    let _lent = Lent::of(kept_of(lost, lists), &call.missed);
     // The next ask's answer is returned as it is made: a placement is not moved once more.
     let Some(told) = unjudged else {
         return call.again(|call| next(&lent, call));
