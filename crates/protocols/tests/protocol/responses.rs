@@ -5731,3 +5731,166 @@ fn responses_normalize_and_vendor_rules_parity_across_tool_and_text_shapes() {
         "invalid_json_schema"
     );
 }
+
+#[test]
+fn response_input_deserialize_covers_strings_items_size_hint_cap_and_error_paths() {
+    use serde::{
+        de::{
+            value::Error as DeValueError, DeserializeSeed, Deserializer, Error as DeError,
+            SeqAccess, Visitor,
+        },
+        Deserialize,
+    };
+
+    let borrowed: ResponseInput =
+        serde_json::from_str(r#""plain text""#).expect("borrowed string deserializes");
+    assert!(matches!(borrowed, ResponseInput::Text(ref s) if s == "plain text"));
+
+    let escaped: ResponseInput =
+        serde_json::from_str(r#""line1\n\"line2\"""#).expect("escaped string deserializes");
+    assert!(matches!(escaped, ResponseInput::Text(ref s) if s == "line1\n\"line2\""));
+
+    let owned: ResponseInput =
+        serde_json::from_value(json!("owned text")).expect("owned Value string deserializes");
+    assert!(matches!(owned, ResponseInput::Text(ref s) if s == "owned text"));
+
+    let empty: ResponseInput = serde_json::from_str("[]").expect("empty array deserializes");
+    match empty {
+        ResponseInput::Items(items) => {
+            assert!(items.is_empty());
+            assert_eq!(items.capacity(), 0);
+        }
+        ResponseInput::Text(_) => panic!("expected empty items"),
+    }
+
+    let multi: ResponseInput = serde_json::from_str(
+        r#"[
+            {"role":"user","content":"hi"},
+            {"type":"item_reference","id":"item_1"},
+            {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c1","output":"ok"}
+        ]"#,
+    )
+    .expect("multi-item array deserializes");
+    assert!(matches!(multi, ResponseInput::Items(ref items) if items.len() == 4));
+
+    for bad in ["null", "true", "42", "-7", "1.5", "{}"] {
+        let err = serde_json::from_str::<ResponseInput>(bad)
+            .expect_err("non-string non-array input must fail")
+            .to_string();
+        assert!(
+            err.contains("expected a string or an array of input items"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+
+    for malformed in [
+        r#"[{"role":"user","content":1e400}]"#,
+        r#"[{"role":"user","content":"\udc00"}]"#,
+        r#"[{"role":"user","content":"ok"}, 1e400]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ResponseInput>(malformed).is_err(),
+            "malformed JSON must fail: {malformed}"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime builds");
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"m","input":[{"role":"user","content":"ok"},{"type":"message","role":"user","content":[{"type":"unknown_part","text":"x"}]}]}"#,
+            ))
+            .expect("request builds");
+        let resp = rt
+            .block_on(ValidatedJson::<ResponsesRequest>::from_request(req, &()))
+            .err()
+            .expect("invalid second item must return 400");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = rt
+            .block_on(to_bytes(resp.into_body(), usize::MAX))
+            .expect("body reads");
+        let err_json: serde_json::Value = serde_json::from_slice(&body).expect("error JSON parses");
+        assert_eq!(
+            err_json["error"]["param"].as_str(),
+            Some("input[1].content[0].type")
+        );
+    }
+
+    struct HugeHintSeq {
+        remaining: usize,
+        hint: usize,
+    }
+
+    impl<'de> SeqAccess<'de> for HugeHintSeq {
+        type Error = DeValueError;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            self.remaining -= 1;
+            let item = json!({"role": "user", "content": "hi"});
+            seed.deserialize(item).map(Some).map_err(DeError::custom)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            Some(self.hint)
+        }
+    }
+
+    struct HugeHintSeqDe(HugeHintSeq);
+
+    impl<'de> Deserializer<'de> for HugeHintSeqDe {
+        type Error = DeValueError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_seq(self.0)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    let cap_limit = 4096 / size_of::<ResponseInputOutputItem>();
+    for (count, hint) in [(0, usize::MAX), (1, usize::MAX), (1, 1_000_000)] {
+        let parsed = ResponseInput::deserialize(HugeHintSeqDe(HugeHintSeq {
+            remaining: count,
+            hint,
+        }))
+        .expect("huge size_hint sequence deserializes safely");
+        match parsed {
+            ResponseInput::Items(items) => {
+                assert_eq!(items.len(), count);
+                if count == 0 {
+                    assert_eq!(items.capacity(), 0);
+                } else {
+                    assert!(
+                        items.capacity() <= cap_limit,
+                        "capacity {} exceeded 4096 B cap ({cap_limit} items)",
+                        items.capacity()
+                    );
+                }
+            }
+            ResponseInput::Text(_) => panic!("expected items"),
+        }
+    }
+}
