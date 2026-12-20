@@ -18,6 +18,7 @@ use tokio::{
 };
 use tonic::{Status, Streaming};
 
+/// The connector of the made-up protocol, in place of the engine clients' own.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Lines;
 
@@ -53,6 +54,7 @@ fn address_of(base_url: &str) -> &str {
     address.trim_end_matches('/')
 }
 
+/// A connection to one worker of the made-up protocol.
 #[derive(Debug)]
 pub struct Line {
     address: String,

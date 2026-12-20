@@ -9,7 +9,8 @@ use crate::stages::filters::RowTests;
 pub(super) const STAGE_BATCH: usize = 4;
 const _: () = assert!(STAGE_BATCH == 4, "combine_rest splits exactly four columns");
 
-/// Pool size ceiling for multi-column scorer batching; larger pools accumulate one column at a time.
+/// Pool size ceiling for multi-column scorer batching; larger pools accumulate one column at a
+/// time.
 pub(super) const STAGE_BATCH_MAX_ROWS: usize = 2048;
 
 /// Cap per `fill(0.0)` call so glibc stays on vector `memset` instead of byte-wise `rep stosb`.
@@ -17,7 +18,6 @@ const ZERO_CHUNK: usize = 512;
 
 const IOTA_MIN_ROWS: usize = 16;
 
-/// Default [`Filter::retain`] body: scans `candidates` directly when `kept` is `0..candidates.len()`.
 #[inline(always)]
 pub(super) fn retain_rows(
     kept: &mut Vec<u32>,

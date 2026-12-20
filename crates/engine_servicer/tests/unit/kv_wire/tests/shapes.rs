@@ -1,5 +1,6 @@
 //! Events follow msgspec: a map with a `type` tag omitting unset defaulted fields, or the legacy
 //! tag-first array with nil for unset fields.
+//! `grpc_servicer/tests/test_kv_relay.py` expects the same output of the Python relay.
 
 use std::collections::BTreeMap;
 

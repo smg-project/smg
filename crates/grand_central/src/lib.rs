@@ -58,6 +58,8 @@ pub mod worker_host;
 pub struct Draw(u64);
 
 impl Draw {
+    /// A draw from `seed`; the picker draws this way from the decision seed, a stage through
+    /// [`Draw::for_stage`].
     pub const fn new(seed: u64) -> Self {
         Self(seed)
     }
@@ -77,6 +79,7 @@ impl Draw {
         z ^ (z >> 31)
     }
 
+    /// A uniform index below `n` (`0` when `n` is `0`).
     pub fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             return 0;

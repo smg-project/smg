@@ -51,20 +51,27 @@ use crate::{
     },
 };
 
+/// The client for a vLLM EngineCore engine.
 pub type EngineCoreClient = Client<VllmProtocol>;
+/// The per-request output stream for the vLLM EngineCore connector.
 pub type EngineCoreStream = RequestStream<VllmProtocol>;
 pub type TokenSpeedClient = Client<TokenSpeedProtocol>;
+/// The per-request output stream for the TokenSpeed connector.
 pub type TokenSpeedStream = RequestStream<TokenSpeedProtocol>;
 pub type SglangClient = Client<SglangProtocol>;
+/// The per-request output stream for the SGLang connector.
 pub type SglangStream = RequestStream<SglangProtocol>;
+/// The TensorRT-LLM connector.
 pub type TrtllmClient = Client<TrtllmProtocol>;
+/// The per-request output stream for the TensorRT-LLM connector.
 pub type TrtllmStream = RequestStream<TrtllmProtocol>;
 
 /// Runs once the request's frame is queued for the input writer; a refused request never runs it.
 pub type AtSend<'a> = &'a mut (dyn FnMut() + Send);
 
 /// Per-request channels are unbounded on purpose: the dispatcher fans out under the registry lock,
-/// so one slow consumer would stall every request and backpressure would wedge the engine.
+/// so one slow consumer would stall every request and backpressure would wedge the engine. A queued
+/// output carries its request's own id ([`EngineOutput::own_request_id`]), not a step frame's view.
 type OutputSender<O> = mpsc::UnboundedSender<Result<O>>;
 type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<O>>;
 
@@ -782,8 +789,8 @@ fn zero_queue_counts(load: &mut EngineLoad) {
     load.num_waiting_uncached_tokens = load.num_waiting_uncached_tokens.map(|_| 0);
 }
 
-/// Both maps share one mutex: selection (load then in-flight) and release (in-flight then load)
-/// took two mutexes in opposite order and deadlocked.
+/// Both maps share one mutex: selection takes load then in-flight and release the reverse, so two
+/// mutexes would deadlock.
 #[derive(Default)]
 struct RoutingState {
     load: HashMap<u32, ReceivedLoad>,
@@ -1625,6 +1632,8 @@ impl<P: EngineProtocol> ClientInner<P> {
                     *current = next;
                     advanced
                 };
+                // A drain while a handed prompt has no output may have raced its submit, the holder
+                // reading the add after its peers parked. Capped: each round resets the watchdog.
                 if advanced && self.registry.lock().take_rewake() {
                     self.queue_wake(wave, "a prompt pending through a drained wave");
                 }
@@ -1755,12 +1764,16 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     }
 }
 
+/// Direct ZMQ connection to a same-host engine (one or more DP ranks behind one shared transport),
+/// generic over the engine's wire protocol `P`.
 pub struct Client<P: EngineProtocol> {
     inner: Arc<ClientInner<P>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl<P: EngineProtocol> Client<P> {
+    /// Build a client over a connected transport, spawning the input writer, the output loop and
+    /// the dispatcher.
     pub fn new(transport: ConnectedTransport) -> Self {
         let ConnectedTransport {
             engines,
@@ -1928,48 +1941,66 @@ impl<P: EngineProtocol> Client<P> {
         }
     }
 
+    /// The engines connected on this transport.
     pub fn engines(&self) -> &[ConnectedEngine] {
         &self.inner.engines
     }
 
+    /// Whether the connection is still live.
     pub fn is_alive(&self) -> bool {
         self.inner.registry.lock().closed.is_none()
     }
 
+    /// Bound how long a submit, abort or utility call waits for zeromq to accept its frame in the
+    /// local peer queue (`ENGINE_SEND_TIMEOUT` by default).
     pub fn set_send_timeout(&self, timeout: Duration) {
         *self.inner.send_timeout.lock() = timeout;
     }
 
+    /// Bound how long admission to a full zeromq peer queue may stall before the engine is treated
+    /// as dead and the client closes (`ENGINE_INPUT_DEATH_TIMEOUT` by default).
     pub fn set_input_death_timeout(&self, timeout: Duration) {
         *self.inner.input_death_timeout.lock() = timeout;
     }
 
+    /// Bound how long the engine may stay silent with requests in flight, past its prefill
+    /// allowance, before it is treated as dead ([`ENGINE_SILENCE_DEATH_TIMEOUT`] by default).
     pub fn set_silence_death_timeout(&self, timeout: Duration) {
         self.inner.registry.lock().silence_window = timeout;
     }
 
+    /// Set the prefill rate the silence watchdog allows for the prompt tokens the engine has
+    /// accepted ([`ENGINE_PREFILL_TOKENS_PER_SEC`] by default).
     pub fn set_prefill_tokens_per_sec(&self, tokens_per_sec: u64) {
         self.inner.registry.lock().prefill_tokens_per_sec = tokens_per_sec;
     }
 
+    /// Bound the frames and payload bytes of add-requests waiting behind a blocked input, past
+    /// which a new one fails at once with [`Error::EngineInputFull`].
     pub fn set_input_queue_limit(&self, frames: usize, bytes: usize) {
         *self.inner.input_queue_limit.lock() = InputQueueLimit { frames, bytes };
         self.inner.input_budget.released.notify_one();
     }
 
+    /// Bound logical payload bytes queued or being sent by this client (8 GiB by default, capped at
+    /// usize::MAX).
     pub fn set_input_byte_limit(&self, bytes: usize) {
         self.inner.input_byte_limit.store(bytes, Ordering::Relaxed);
     }
 
+    /// The latest per-rank load for one engine index (DP routing signal), if any batch has been
+    /// seen from it yet.
     pub fn engine_load(&self, engine_index: u32) -> Option<EngineLoad> {
         self.engine_load_observation(engine_index)
             .map(|(load, _)| load)
     }
 
+    /// A receiver woken on each change to the cached engine loads and on connection shutdown.
     pub fn load_updates(&self) -> watch::Receiver<()> {
         self.inner.load_changed.subscribe()
     }
 
+    /// The rank's latest load and when this client received it.
     pub fn engine_load_observation(
         &self,
         engine_index: u32,
@@ -1989,6 +2020,8 @@ impl<P: EngineProtocol> Client<P> {
         Some((load, received_at))
     }
 
+    /// The KV-transfer samples each rank reported since the last call, sorted by engine index, with
+    /// no entry for a rank that reported none.
     pub fn take_kv_transfer(&self) -> Vec<(u32, KvTransferStats)> {
         let taken = std::mem::take(&mut self.inner.routing.lock().kv_transfer);
         let mut reports: Vec<(u32, KvTransferStats)> = taken
@@ -2030,20 +2063,27 @@ impl<P: EngineProtocol> Client<P> {
         Some(self.inner.output_clock.elapsed().saturating_sub(since))
     }
 
+    /// When the engine last sent an output batch of any kind (a token, a completion, a stats-only
+    /// step), to the millisecond; `None` before the first.
     pub fn last_output_at(&self) -> Option<Instant> {
         let millis = self.inner.last_output_ms.load(Ordering::Relaxed);
         (millis > 0).then(|| self.inner.output_clock + Duration::from_millis(millis))
     }
 
+    /// Whether the engine reports every scheduler step: it has sent a stats-only step, or
+    /// [`Self::note_reports_steps`] was called.
     pub fn reports_steps(&self) -> bool {
         self.inner.steps_reported.load(Ordering::Relaxed)
     }
 
+    /// Mark the engine as reporting every scheduler step, for a launcher that knows its scheduler
+    /// statistics are on, so [`Self::reports_steps`] holds before the first stats-only step.
     pub fn note_reports_steps(&self) {
         self.inner.steps_reported.store(true, Ordering::Relaxed);
         self.inner.loads_moved();
     }
 
+    /// Keep the KV-transfer samples the engines report from now on, for [`Self::take_kv_transfer`].
     pub fn keep_kv_transfer(&self) {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
     }
@@ -2059,6 +2099,8 @@ impl<P: EngineProtocol> Client<P> {
         let _ = self.inner.load_signal.set(signal);
     }
 
+    /// Never moves [`Self::last_output_at`]: a health probe waits for the engine to speak on its
+    /// wire.
     pub fn note_progress(&self) {
         let now = Instant::now();
         self.inner
@@ -2071,6 +2113,8 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.loads_moved();
     }
 
+    /// Prompt tokens of the requests the engine has accepted that have produced no output yet: its
+    /// prefill work in hand.
     pub fn prefill_pending_tokens(&self) -> u64 {
         self.inner.registry.lock().prefill_pending_tokens()
     }
@@ -2091,6 +2135,8 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_inner(request, extra_aux_frames, false).await
     }
 
+    /// [`submit_with_aux`](Self::submit_with_aux) running `at_send` once the request's frame is
+    /// queued for the input writer: a request refused here before that never runs it.
     pub async fn submit_with_aux_at_send(
         &self,
         request: P::Request,
@@ -2272,6 +2318,7 @@ impl<P: EngineProtocol> Client<P> {
         })
     }
 
+    /// Explicitly abort an in-flight request on its selected engine.
     pub async fn abort(&self, engine_id: &EngineId, request_id: &str) -> Result<()> {
         if let Some(done) =
             self.inner
@@ -2282,12 +2329,16 @@ impl<P: EngineProtocol> Client<P> {
         Ok(())
     }
 
+    /// Send one engine a message under the protocol's add frame that the engine consumes itself:
+    /// nothing answers it, and no stream or in-flight slot is taken.
     pub async fn notify(&self, engine_id: &EngineId, payload: Vec<u8>) -> Result<()> {
         self.inner
             .send_to_engine(engine_id, P::add_frame(), payload, Vec::new())
             .await
     }
 
+    /// Send one engine a message it consumes itself under a request-type frame of the caller's
+    /// choosing, with `aux_frames` after the payload; nothing answers it.
     pub async fn send_typed(
         &self,
         engine_id: &EngineId,
@@ -2299,6 +2350,8 @@ impl<P: EngineProtocol> Client<P> {
             .await
     }
 
+    /// [`send_typed`](Self::send_typed) running `at_send` once the frame is queued for the input
+    /// writer: a frame refused here before that never runs it.
     pub async fn send_typed_at_send(
         &self,
         engine_id: &EngineId,
@@ -2320,6 +2373,7 @@ impl<P: EngineProtocol> Client<P> {
 }
 
 impl Client<TokenSpeedProtocol> {
+    /// Submit a generation tagged with `session_id` as its cache owner.
     pub async fn submit_with_cache_session(
         &self,
         request: <TokenSpeedProtocol as EngineProtocol>::Request,
@@ -2329,6 +2383,8 @@ impl Client<TokenSpeedProtocol> {
             .await
     }
 
+    /// [`submit_with_cache_session`](Self::submit_with_cache_session) running `at_send` once the
+    /// request's frame is queued for the input writer.
     pub async fn submit_with_cache_session_at_send(
         &self,
         request: <TokenSpeedProtocol as EngineProtocol>::Request,
@@ -2347,6 +2403,8 @@ impl Client<TokenSpeedProtocol> {
         .await
     }
 
+    /// Enqueue a control call before any subsequent submit, without waiting for the engine on the
+    /// caller's path.
     pub fn queue_utility<'a>(
         &self,
         engine_id: &EngineId,
@@ -2468,6 +2526,8 @@ fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(30 * 365 * 24 * 60 * 60)
 }
 
+/// The default prefill rate the silence watchdog allows the engine: a lower bound for a healthy
+/// engine, not an estimate of its speed.
 pub const ENGINE_PREFILL_TOKENS_PER_SEC: u64 = 2_000;
 
 const DRAIN_REWAKES_PER_PROMPT: u8 = 3;
@@ -2878,6 +2938,7 @@ impl<P: EngineProtocol> Drop for SubmitGuard<'_, P> {
     }
 }
 
+/// Stream of outputs for one submitted request.
 pub struct RequestStream<P: EngineProtocol> {
     request_id: String,
     caller_id: Option<String>,
@@ -2889,10 +2950,13 @@ pub struct RequestStream<P: EngineProtocol> {
 }
 
 impl<P: EngineProtocol> RequestStream<P> {
+    /// The id the caller submitted this request under, which may differ from the id on the wire.
     pub fn request_id(&self) -> &str {
         self.caller_id.as_deref().unwrap_or(&self.request_id)
     }
 
+    /// The data-parallel rank the request went to (the engine's index, see
+    /// [`EngineId::engine_index`]); `None` for an engine whose identity names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.engine_id.engine_index()
     }

@@ -851,7 +851,6 @@ fn validate_verbosity(verbosity: &str) -> Result<(), validator::ValidationError>
 fn validate_chat_cross_parameters(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
-    // 1. Validate logprobs dependency
     if req.top_logprobs.is_some() && !req.logprobs {
         return Err(invalid_at(
             "top_logprobs",
@@ -927,8 +926,7 @@ fn validate_chat_cross_parameters(
             .map_err(|error| on_field(error, "response_format"))?;
     }
 
-    // 7. A function has a name. The rule stands ahead of the choice's, so
-    //    the unnamed tool is the one refused whatever `tool_choice` says
+    // Ahead of the `tool_choice` check, so an unnamed tool is refused whatever `tool_choice` says.
     for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
         if tool.function.name.is_empty() {
             let field = format!("tools[{index}].function.name");
@@ -969,11 +967,8 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 11. Provider-profile contract rules, selected from the model id. Both
-    //     token limits at once are judged there: the request keeps whichever
-    //     the client wrote and `output_token_cap` reads `max_completion_tokens`
-    //     first, the precedence the serving engines apply themselves; only
-    //     OpenAI's own contract refuses the pair.
+    // Both token limits at once are judged here: `output_token_cap` reads `max_completion_tokens`
+    // first, as the serving engines do; only OpenAI's own contract refuses the pair.
     provider.validate_chat(req)?;
 
     Ok(())
@@ -1284,10 +1279,6 @@ impl Normalizable for ChatCompletionRequest {
         }
     }
 }
-
-// ============================================================================
-// GenerationRequest Trait Implementation
-// ============================================================================
 
 impl GenerationRequest for ChatCompletionRequest {
     fn rid(&self) -> Option<&str> {

@@ -243,8 +243,8 @@ impl Item {
         }
     }
 
-    /// The whitespace is what Python's `str.strip` removes, so trimming the state beside the marker
-    /// drops the same text the pattern takes.
+    /// Whether this is optional whitespace, which is what Python's `str.strip` removes, so trimming
+    /// the state beside the marker drops the same text the pattern takes.
     pub(super) fn is_slack(&self) -> bool {
         match self {
             Self::Run {
@@ -531,7 +531,8 @@ impl Lowering<'_> {
         self.then(branches, &ways, true)
     }
 
-    /// The order the module tries them: every way after one branch before the next branch.
+    /// Each branch followed by each way, then by nothing when `optional`, in the order the module
+    /// tries them: every way after one branch before the next branch.
     fn then(&mut self, branches: Branches, ways: &Branches, optional: bool) -> Branches {
         let mut out = Vec::new();
         for branch in branches {

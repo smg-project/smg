@@ -22,6 +22,7 @@ pub mod tensor;
 
 pub use frame_str::FrameStr;
 
+/// Dynamic msgpack value for schema positions that are preserved but not strongly typed.
 pub type OpaqueValue = Value;
 
 /// Upstream appends fields, so a newer engine sends a longer positional array than `T` declares,
@@ -71,6 +72,8 @@ where
     Ok(items.into_iter().map(|item| item.0).collect())
 }
 
+/// Encode a Rust value into msgpack using named fields (map encoding for structs; positional arrays
+/// come from `serde_tuple`-derived types).
 pub fn encode_msgpack<T>(value: &T) -> Result<Vec<u8>>
 where
     T: Serialize + fmt::Debug,
@@ -78,6 +81,8 @@ where
     encode_msgpack_with_capacity(value, 0)
 }
 
+/// [`encode_msgpack`] into a buffer with `capacity` bytes reserved up front, so a value that fits
+/// costs one allocation.
 pub fn encode_msgpack_with_capacity<T>(value: &T, capacity: usize) -> Result<Vec<u8>>
 where
     T: Serialize + fmt::Debug,
@@ -183,6 +188,8 @@ fn decode_value_preview(bytes: &[u8]) -> String {
     }
 }
 
+/// Decode a msgpack payload with a [`DeserializeSeed`], for a decoder that needs a fact known only
+/// at run time.
 pub fn decode_msgpack_seed<'de, S>(bytes: &'de [u8], seed: S) -> Result<S::Value>
 where
     S: DeserializeSeed<'de>,
@@ -195,6 +202,7 @@ where
         })
 }
 
+/// Decode a msgpack payload into a typed value; a failure carries a dynamic value preview.
 pub fn decode_msgpack<T>(bytes: &[u8]) -> Result<T>
 where
     T: for<'de> Deserialize<'de>,
@@ -205,6 +213,7 @@ where
     })
 }
 
+/// Decode a msgpack payload into a dynamic value for diagnostics and tests.
 pub fn decode_value(bytes: &[u8]) -> Result<Value> {
     Ok(rmpv::decode::read_value(&mut Cursor::new(bytes))?)
 }

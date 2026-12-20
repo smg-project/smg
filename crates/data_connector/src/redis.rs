@@ -535,7 +535,7 @@ async fn read_on_to_cursor<R: LinkReads + Send>(
         .checked_rem(step)
         .map_or(step, |past| (tied.before - past).max(step));
     // As many links before the cursor as share its score, or more, means the cursor was written
-    // again behind the score read; where they fill a step or more, that read is skipped.
+    // again behind the score read; where they fill a step or more, the read at `place` is skipped.
     let past_the_links = tied.before >= tied.links && tied.links >= step;
     if place > step && !past_the_links {
         let on = reads.links(Some(cursor), count, place).await?;
@@ -556,7 +556,8 @@ async fn read_on_to_cursor<R: LinkReads + Send>(
 }
 
 /// The read answers whether the list ended: `true` only where the index holds no link behind the
-/// last link read and that link is the last row listed.
+/// last link read and that link is the last row listed, or, with no link read, none behind the
+/// cursor.
 async fn list_walk<R: LinkReads + Send>(
     reads: &mut R,
     mut after: Option<String>,
@@ -1781,7 +1782,7 @@ fn store_if_open_script() -> String {
     store_script(true)
 }
 
-/// KEYS[1] the hash, KEYS[2..] output-item keys then the identifier index; ARGV[1] object field,
+/// KEYS[1] the hash, KEYS[2..] output-item keys then any identifier index; ARGV[1] object field,
 /// [2] tenant field, [3] `=`tenant, [4] id, [5] retention s, [6] entry score, [7..] fields.
 fn store_script(check_open: bool) -> String {
     let open = if check_open {

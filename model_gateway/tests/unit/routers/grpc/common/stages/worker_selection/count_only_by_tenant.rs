@@ -12,6 +12,7 @@ fn counting_each_tenant_to(amount: u32) -> PolicySpec {
 #[tokio::test]
 async fn a_limit_by_tenant_its_controller_counts_under_count_only_refuses_no_grpc_request() {
     const BUDGET: u32 = 3;
+    // Past the budget and the one refill (one in 20 s) that fits in `WITHIN`.
     const ANSWERED: u64 = 5;
     let served = served_under(counting_each_tenant_to(BUDGET)).await;
     let (app, stage) = single_under(&served, "grpc://127.0.0.1:8443").await;

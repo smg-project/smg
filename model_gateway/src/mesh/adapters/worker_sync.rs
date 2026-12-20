@@ -645,6 +645,8 @@ impl WorkerSyncAdapter {
         states_match(&stored, state)
     }
 
+    /// Publishes `state` under the worker's mesh key; the caller passes the registry's current
+    /// state.
     pub fn on_worker_changed(&self, worker_id: &str, state: &WorkerState) {
         match bincode::serialize(state) {
             Ok(bytes) => self.workers.put(&format!("{PREFIX}{worker_id}"), bytes),

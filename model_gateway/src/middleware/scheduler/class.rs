@@ -17,10 +17,14 @@ pub enum Class {
 impl Class {
     pub const ALL: [Class; 4] = [Self::Bulk, Self::Default, Self::Interactive, Self::System];
 
+    /// Parses a priority header value, trimmed and ignoring ASCII case; an unknown value gives
+    /// `Default`.
     pub fn parse_header(value: &str) -> Class {
         Self::lookup(value).unwrap_or(Self::Default)
     }
 
+    /// Parses a class name as [`Self::parse_header`] does, but errors on an unknown name, such as a
+    /// typo in `--priority-scheduler-default-max-class`.
     pub fn parse_name(value: &str) -> Result<Class, UnknownClassName> {
         Self::lookup(value).ok_or_else(|| UnknownClassName(value.trim().to_owned()))
     }

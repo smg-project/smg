@@ -1433,7 +1433,7 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .expect("a hung engine's send ends at the dial bound")
             .expect("a hung engine is sent");
         assert_eq!(class, Class::Timeout, "a hung engine answers nothing");
-        // Session frames apply in order, so the next lease's release on this session follows all
+        // Session frames apply in order, so this release of an id never issued follows all
         // preceding reports.
         harness
             .client()

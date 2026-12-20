@@ -34,6 +34,8 @@ use crate::{
 #[path = "../../../tests/unit/engine/framework/encode/tests/mod.rs"]
 mod tests;
 
+/// The encode pool of a pair decision: the model's encoders, open or not, and the columns the
+/// encode side reads, each by a row's index in its pool.
 #[derive(Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct EncodePool<'a> {
@@ -50,6 +52,7 @@ pub struct EncodePool<'a> {
     pub(crate) limit: Option<&'a dyn Fn(usize) -> u32>,
 }
 
+/// The encode items of a request and what it asks for them.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct EncodeItems<'a> {
@@ -78,6 +81,8 @@ impl Asked {
 }
 
 impl EncodeItems<'_> {
+    /// Whether the request's decode is held to the decodes that take images: by its demand, or by
+    /// its references where `pixels` holds.
     #[must_use]
     pub const fn holds_decode_to_images(&self, pixels: bool) -> bool {
         self.decode_images || (self.references && pixels)
@@ -89,6 +94,7 @@ impl EncodeItems<'_> {
     }
 }
 
+/// Where an encode-pair decision puts each placed key's encoder.
 #[derive(Debug, Default)]
 pub struct EncodePlaced {
     encoders: Vec<Target>,
@@ -112,6 +118,7 @@ impl EncodePlaced {
         self.one
     }
 
+    /// Each named encoder with the run of the request's items it takes, in the encoders' order.
     pub fn runs(&self, items: usize) -> impl Iterator<Item = (&Target, Range<usize>)> + '_ {
         let (named, chunks) = (self.encoders.iter().enumerate(), self.encoders.len());
         named.map(move |(at, encoder)| (encoder, cut_at(items, chunks, at)))
@@ -122,8 +129,8 @@ impl EncodePlaced {
         self.one = false;
     }
 
-    /// Its reader empties it first ([`Self::clear`]) and writes the encoders in the keys' order, as
-    /// a decision in process does.
+    /// The caller that reads a link's answer empties it first ([`Self::clear`]) and writes the
+    /// encoders in the keys' order, as a decision in process does.
     #[cfg(feature = "follower")]
     pub(crate) fn room(&mut self, one: bool) -> &mut Vec<Target> {
         self.one = one;
@@ -555,6 +562,8 @@ fn turned_away(reason: ShedReason, stage: &'static str, bare: Trace) -> Decision
 }
 
 impl Engine {
+    /// The pair's two sides are held to no wire and no demand here: the caller judges a demand of
+    /// them before this call.
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair entry's inputs and the encode side's"

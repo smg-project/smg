@@ -20,6 +20,7 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
+/// A picker that takes the first survivor in the host's order.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Passthrough;

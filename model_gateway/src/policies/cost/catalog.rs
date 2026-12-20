@@ -1,5 +1,6 @@
 use super::{default, policy::WorkerSelectionPolicy};
 
+/// Name of the selection policy used when none is configured: the cache-aware decision.
 pub const DEFAULT_POLICY: &str = default::POLICY_NAME;
 
 pub const POLICY_NAMES: &[&str] = &[default::POLICY_NAME];
@@ -10,10 +11,14 @@ pub enum CatalogError {
     Unknown(String),
 }
 
+/// The default policy at the given cache-aware temperature; it takes no parameters and cannot fail
+/// to build.
 pub fn default_policy(selection_temperature: f32) -> WorkerSelectionPolicy {
     default::policy(selection_temperature)
 }
 
+/// Builds the selection policy named `name`, or fails with [`CatalogError::Unknown`] for a name not
+/// in [`POLICY_NAMES`].
 pub fn build(
     name: &str,
     selection_temperature: f32,

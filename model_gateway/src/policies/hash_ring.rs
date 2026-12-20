@@ -61,6 +61,8 @@ fn vnodes_for(url: &str, url_index: u32) -> impl Iterator<Item = (u64, u32)> + '
 }
 
 impl HashRing {
+    /// Builds a ring over `urls`, keeping only the first occurrence of a repeated URL so it gains
+    /// no extra weight.
     pub fn new<I>(urls: I) -> Self
     where
         I: IntoIterator,
@@ -92,6 +94,7 @@ impl HashRing {
         }
     }
 
+    /// Returns a ring over `urls` with the same virtual nodes as [`Self::new`] builds for them.
     pub fn updated<I>(&self, urls: I) -> Self
     where
         I: IntoIterator,
@@ -196,6 +199,7 @@ impl HashRing {
         )
     }
 
+    /// Find the first healthy URL clockwise at or after the key, checking each worker at most once.
     pub fn find_healthy_url<F>(&self, key: &str, is_healthy: F) -> Option<&str>
     where
         F: Fn(&str) -> bool,
@@ -233,6 +237,7 @@ impl HashRing {
         self.entries.is_empty()
     }
 
+    /// Returns the number of virtual nodes on the ring, not the number of workers.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -262,6 +267,8 @@ impl LentRing for HashRing {
     }
 }
 
+/// Grand Central takes the key position modulo the eligible workers, as
+/// `ConsistentHashingPolicy::find_by_consistent_hash` does without a ring.
 /// In the engine's prefix profile a head with a position but no match falls to fewest in flight;
 /// omitting the position would send the head to the engine's own ring.
 #[derive(Debug)]

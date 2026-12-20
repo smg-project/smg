@@ -173,6 +173,8 @@ impl SglangDecisionAdapter {
         &self.request
     }
 
+    /// Drops the mapped request once it is serialized for dispatch; [`Self::request`] then returns
+    /// `null`.
     pub fn release_request(&mut self) {
         self.request = Value::Null;
     }

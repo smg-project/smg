@@ -147,6 +147,7 @@ fn shared(build: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
     }
 }
 
+/// A lock on a file no longer at `path` protects no build, so the name is checked under the lock.
 fn locked(file: File, path: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
     let locking = || format!("locking {}", path.display());
     let Some(held) = Held::shared(file, wait).with_context(locking)? else {
@@ -260,7 +261,8 @@ pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) 
     Ok(())
 }
 
-/// Choose a number above the largest present; the current build stays until its successor is named.
+/// A number above the largest present: the current build stands until its successor is named, so
+/// a reader of the published name never waits on a staged build's lock.
 fn staged(out: &Path) -> Result<(PathBuf, Held)> {
     let builds = out.join(BUILDS);
     fs::create_dir_all(&builds).with_context(|| format!("creating {}", builds.display()))?;
@@ -286,6 +288,7 @@ fn staged(out: &Path) -> Result<(PathBuf, Held)> {
 
 fn programs_into(tree: &Path, target: Option<&Path>, table: &Table, stage: &Path) -> Result<()> {
     for (name, program) in &table.programs {
+        // One command a program, as a single command would unify the programs' features.
         // Disable incremental compilation so `[build] incremental = true` or a caller's env cannot
         // override `[profile.bench]` and skew instruction counts.
         let mut cargo = Command::new("cargo");
@@ -355,6 +358,7 @@ fn superseded(out: &Path, keep: &Path) {
         let Ok(file) = OpenOptions::new().write(true).open(build.join(HELD)) else {
             continue;
         };
+        // `_held`, never `_`: the lock is held through the removal to exclude readers.
         if let Ok(Some(_held)) = Held::alone(file) {
             let _ = fs::remove_dir_all(&build);
         }
@@ -436,6 +440,7 @@ pub fn build_base(repo: &Path, rev: &str, out: &Path, target: Option<&Path>) -> 
         git(repo, &["worktree", "remove", "--force", &src_text])?;
     }
     git(repo, &["worktree", "add", "--detach", &src_text, &commit])?;
+    // Declared after `_held`, so the lock outlives this worktree's removal on drop.
     let worktree = Worktree {
         repo: repo.to_path_buf(),
         dir: src,

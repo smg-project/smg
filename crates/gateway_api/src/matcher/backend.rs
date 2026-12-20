@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::filter::RouteFilter;
 use crate::ObjectKey;
 
+/// The protocol a pool's endpoints speak (`spec.appProtocol`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AppProtocol {
     #[default]
@@ -10,6 +11,7 @@ pub enum AppProtocol {
     H2c,
 }
 
+/// A resolved Service or InferencePool backend, with the filters for requests sent to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendTarget {
     Service {
@@ -27,6 +29,7 @@ pub enum BackendTarget {
 }
 
 impl BackendTarget {
+    /// The namespace and name of the backend.
     pub fn key(&self) -> ObjectKey {
         match self {
             Self::Service {
@@ -38,6 +41,7 @@ impl BackendTarget {
         }
     }
 
+    /// The filters applied only to requests sent to this backend.
     pub fn filters(&self) -> &[RouteFilter] {
         match self {
             Self::Service { filters, .. } | Self::InferencePool { filters, .. } => filters,
@@ -69,6 +73,7 @@ pub struct WeightedBackends {
 }
 
 impl WeightedBackends {
+    /// Supply backends in rule order.
     pub fn new(backends: Vec<WeightedBackend>) -> Self {
         let total = backends.iter().map(|b| u64::from(b.weight)).sum();
         Self { backends, total }

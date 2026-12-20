@@ -5,6 +5,7 @@
 
 use crate::store::workers::WorkerStatus;
 
+/// Outcome of [`MemoryStore::gateway_veto_noted`](crate::store::MemoryStore::gateway_veto_noted).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VetoWrite {
     Written,
@@ -13,6 +14,7 @@ pub enum VetoWrite {
     NoRow,
 }
 
+/// Outcome and status at the time `MemoryStore::status_told` judged the write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HealthWrite {
     Moved {
@@ -27,6 +29,7 @@ pub enum HealthWrite {
 }
 
 impl HealthWrite {
+    /// Returns the previous status first, then the new one, only for a transition.
     pub fn moved(self) -> Option<(WorkerStatus, WorkerStatus)> {
         match self {
             Self::Moved { from, to } => Some((from, to)),
@@ -34,6 +37,7 @@ impl HealthWrite {
         }
     }
 
+    /// The status at judgment, or `None` for a stale write or a missing row.
     pub fn stands(self) -> Option<WorkerStatus> {
         match self {
             Self::Moved { to: status, .. } | Self::Stood(status) => Some(status),

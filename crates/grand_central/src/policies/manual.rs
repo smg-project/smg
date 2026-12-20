@@ -40,8 +40,8 @@ pub(crate) fn view_headers() -> Vec<String> {
     vec![MANUAL_SESSION_HEADER.into()]
 }
 
-/// The picker itself ranks nothing: asked to pick, as a side's shadow asks its profile beside a
-/// side its profile ran, it declines.
+/// Ranks nothing, as the sessions rule places ([`Picker::by_assignment`]): asked to pick, as a
+/// side's shadow asks its profile beside a side its profile ran, it declines.
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Manual;

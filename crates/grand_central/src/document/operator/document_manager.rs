@@ -113,7 +113,8 @@ pub(crate) type Validate =
 #[cfg(feature = "controller")]
 pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
 
-/// A missing or zero `generation` requests the next number; other sources ignore the line.
+/// Under `Claim` and `Next` a missing or zero `generation` requests the next number; other lines
+/// ignore it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Line {
     Claim,
@@ -316,6 +317,8 @@ fn dry_run_with(
     })
 }
 
+/// Predicts an apply of `document` against the host's running spec `standing`, as
+/// [`DocumentManager::dry_run`] does, with no spec store.
 pub fn dry_run_against(
     standing: &AppliedSpec,
     stages: &StageRegistry,
@@ -371,6 +374,7 @@ fn no_spec_store() -> SpecRejected {
 /// Generation, digest and host requirements. `None` means the document was unchanged.
 type Written = (u64, Digest, Option<Vec<NeedsRow>>);
 
+/// Manages one policy source and, for a spec store, owns its directory and rollback history.
 pub struct DocumentManager {
     store: Arc<MemoryStore>,
     catalog: Arc<StageRegistry>,
@@ -381,6 +385,7 @@ pub struct DocumentManager {
     /// Serializes writers from the standing read through validation, file writes and entry.
     /// Document readers never take this lock.
     applying: Mutex<Option<SpecStore>>,
+    /// Held through a bind so a dry run reads the standing generation and source rule together.
     binding: Mutex<()>,
     dir: OnceLock<Arc<File>>,
     /// Ascending by generation; writers hold `applying` at bind and on writes.
@@ -443,6 +448,7 @@ impl DocumentManager {
         self
     }
 
+    /// Apply a source document at startup or reload unless a spec store is bound.
     pub fn apply(&self, document: Vec<u8>, format: Format) -> Result<ApplyOutcome, SpecRejected> {
         self.apply_where(document, format, |_| None, publish_local)
     }
@@ -814,6 +820,8 @@ impl DocumentManager {
         })
     }
 
+    /// Under one apply lock, check `expected` against the standing digest unless empty, then
+    /// validate, persist and only then publish.
     pub fn enforce(
         &self,
         expected: &str,
@@ -832,6 +840,8 @@ impl DocumentManager {
         Ok(self.enforced(standing, before, written))
     }
 
+    /// Writes the standing document with the candidate's differing profiles as shadows under
+    /// `audit/`, with [`Self::enforce`]'s guard and write order; the candidate serves no requests.
     pub fn audit(
         &self,
         expected: &str,
@@ -927,6 +937,8 @@ impl DocumentManager {
         }
     }
 
+    /// Read `wanted` from the bound spec store and write it as in [`Self::enforce`], without a
+    /// digest guard.
     pub fn roll_back(&self, wanted: u64) -> Result<EnforceOutcome, EnforceRefused> {
         let mut applying = self.applying.lock();
         let Some(dir) = applying.as_mut() else {
@@ -1067,6 +1079,7 @@ impl DocumentManager {
         Ok((generation, digest, Some(after)))
     }
 
+    /// The number and the digest the store runs, from one load.
     pub fn standing(&self) -> (u64, Option<Digest>) {
         let world = self.store.snapshot();
         (world.spec().generation(), world.spec().digest())
@@ -1093,12 +1106,13 @@ impl DocumentManager {
         }
     }
 
+    /// Whether a spec store is bound, which [`Self::enforce`] and [`Self::roll_back`] need.
     pub fn writable(&self) -> bool {
         self.dir.get().is_some()
     }
 
-    /// Publication swaps the document before listing its file, so an in-flight generation cannot
-    /// appear as retained.
+    /// Hold `held` across the list read: publication swaps the document before listing its file,
+    /// so an in-flight generation cannot appear as retained.
     pub fn status(&self) -> Option<Status> {
         let held = self.held.lock();
         let writable = self.writable();

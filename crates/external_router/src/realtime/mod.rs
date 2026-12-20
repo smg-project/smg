@@ -22,11 +22,13 @@ pub struct RealtimeLabels {
 }
 
 impl RealtimeLabels {
+    /// Labels for the OpenAI router relaying to an external provider.
     pub const OPENAI: Self = Self {
         router: metrics_labels::ROUTER_OPENAI,
         backend: metrics_labels::BACKEND_EXTERNAL,
     };
 
+    /// Labels for the HTTP router relaying to a local self-hosted worker.
     pub const HTTP: Self = Self {
         router: metrics_labels::ROUTER_HTTP,
         backend: metrics_labels::BACKEND_REGULAR,

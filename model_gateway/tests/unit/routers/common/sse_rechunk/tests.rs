@@ -1852,8 +1852,8 @@ fn assert_one_frame_is_cut_in_place(frame: &str) {
 }
 
 /// One large delta is cut where it lies: moving the waiting tail to the buffer's front on each cut
-/// would cost about N * N / (2 * slice) moved bytes for a single feed, which never yields to the
-/// runtime.
+/// would cost about N * N / (2 * slice) moved bytes for a delta of N bytes in a single feed, which
+/// never yields to the runtime.
 #[test]
 fn the_slices_of_one_large_delta_are_cut_in_place() {
     assert_one_frame_is_cut_in_place(&content_event(&"é".repeat(16_000)));

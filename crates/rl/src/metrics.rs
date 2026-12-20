@@ -33,6 +33,7 @@ const KNOWN_OPS: &[&str] = &[
     "health",
 ];
 
+/// Register the descriptions of the RL metrics with the metrics recorder.
 pub fn init_rl_metrics() {
     describe_counter!(
         CONTROL_CALLS,
@@ -46,6 +47,8 @@ pub fn init_rl_metrics() {
     describe_histogram!(FANOUT_DURATION, "Wall time of one RL fan-out request");
 }
 
+/// Bounded metric label for an engine path: the whole path when it is a single known operation,
+/// else `other`.
 pub fn op_label(path: &str) -> &'static str {
     KNOWN_OPS
         .iter()

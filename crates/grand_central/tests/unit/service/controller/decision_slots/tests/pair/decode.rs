@@ -207,6 +207,7 @@ async fn a_decode_call_on_a_lease_at_an_earlier_terms_mark_says_no_word() {
     let answer = bed.ask(call(3, id)).await;
     assert_eq!(answer.term, 2);
     assert_eq!(sides_of(&answer), [(id, proto::Side::Decode, 0)]);
+    // The same decider's next answer gives the absence of a term signal its meaning.
     let next = bed.ask(pair_frame(4, false)).await;
     assert_eq!(sides_of(&next)[0].0, 2 << 32 | 1);
     assert!(words.try_recv().is_err(), "a call mints no id");

@@ -29,6 +29,8 @@ impl GrpcSendPolicy for PoolTlsPolicyGuard {
 
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
 
+/// A stream of batches carrying an engine's load records, from a remote RPC or a native engine's
+/// cached reports.
 pub type LoadRecordStream =
     Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
 
@@ -47,6 +49,7 @@ impl EngineConnectionCache {
         }
     }
 
+    /// The current connection cell, pinned for one acquisition, probe or handshake.
     pub fn load_full(&self) -> Arc<ConnectionCell> {
         self.slot.load().load_full()
     }
@@ -75,6 +78,7 @@ impl FailedConnects {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).0
     }
 
+    /// The reason of the last connect that failed, where one failed since `count` was read.
     pub fn since(&self, count: u64) -> Option<String> {
         let failed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         (failed.0 != count).then(|| failed.1.clone())
@@ -90,15 +94,19 @@ impl FailedConnects {
     }
 }
 
+/// The error a gRPC or ZMQ worker built without an [`EngineConnector`] gives when asked to connect;
+/// it names the two ways to give the worker one.
 pub const NO_ENGINE_CONNECTOR: &str = "the worker was built without an engine connector: \
     hand one to its builder, or build it through the host's name for the builder";
 
+/// An engine's answer to an admin call: whether it succeeded, and the engine's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminAnswer {
     pub success: bool,
     pub message: String,
 }
 
+/// An engine's answer to a health call: whether it is healthy, and the engine's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthAnswer {
     pub healthy: bool,
@@ -107,12 +115,17 @@ pub struct HealthAnswer {
 
 const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
+/// The calls the worker runtime makes on a worker's connection to its engine, over gRPC or ZMQ.
 #[async_trait]
 pub trait EngineConnection: Any + Send + Sync {
+    /// Whether the engine's wire carries the admin calls: the cache flush and the profile start and
+    /// stop.
     fn carries_admin_calls(&self) -> bool;
 
+    /// Whether the connection still serves.
     fn is_alive(&self) -> bool;
 
+    /// The size of a connected ZMQ group when a request can address every rank, else `None`.
     fn routable_zmq_ranks(&self) -> Option<usize> {
         None
     }
@@ -121,22 +134,31 @@ pub trait EngineConnection: Any + Send + Sync {
     /// either verdict says the engine speaks this connection's wire.
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status>;
 
+    /// Ask the engine whether it is healthy: the verdict of [`Self::health_answer`].
     async fn health_check(&self) -> Result<bool, tonic::Status> {
         self.health_answer().await.map(|answer| answer.healthy)
     }
 
+    /// Read the engine's load report.
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status>;
 
+    /// Flush the engine's KV cache; `timeout_s` is the wait the engine is asked to honor.
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status>;
 
+    /// Start a profiling run on the engine with the worker's `options`.
     async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status>;
 
+    /// Stop the profiling run in flight on the engine.
     async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status>;
 
+    /// The labels the engine reports of the model it serves.
     async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status>;
 
+    /// The labels the engine reports of itself, its server info.
     async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status>;
 
+    /// The KV transfer engine id among [`Self::server_labels`]; `None` when the engine reports
+    /// none.
     async fn kv_engine_id(&self) -> Result<Option<String>, tonic::Status> {
         let mut labels = self.server_labels().await?;
         Ok(labels
@@ -144,13 +166,17 @@ pub trait EngineConnection: Any + Send + Sync {
             .filter(|id| !id.is_empty()))
     }
 
+    /// Subscribe to the engine's KV cache events from `start_seq` on.
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,
     ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
 
+    /// Subscribe to the engine's load records alone, no events.
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status>;
 
+    /// Subscribe to the engine's load records for the worker of DP rank `_dp_rank`; a rank-aware
+    /// source can limit its work to that rank.
     async fn subscribe_load_records_for(
         &self,
         _dp_rank: Option<usize>,
@@ -160,12 +186,16 @@ pub trait EngineConnection: Any + Send + Sync {
 }
 
 impl dyn EngineConnection {
+    /// This connection as the host's concrete client type `T`, sharing its allocation, or `None`
+    /// when the connection is of another type.
     pub fn downcast_arc<T: EngineConnection>(self: Arc<Self>) -> Option<Arc<T>> {
         let any: Arc<dyn Any + Send + Sync> = self;
         any.downcast().ok()
     }
 }
 
+/// What the ZMQ handshake needs to know of a worker: where it listens, what it serves, the role it
+/// was registered with and the handshake's bounds.
 #[derive(Debug)]
 pub struct ZmqLink {
     pub base_url: String,
@@ -183,6 +213,8 @@ pub struct ZmqLink {
 /// call is dropped where it waits, so it must be safe to cancel.
 #[async_trait]
 pub trait LoadSource: Send + Sync {
+    /// Read the load report of the worker's engine for every rank it has, in the shape
+    /// [`EngineConnection::get_loads`] gives.
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status>;
 }
 
@@ -196,12 +228,15 @@ pub trait LoadSource: Send + Sync {
 /// without KV events, and their load polled.
 #[async_trait]
 pub trait EngineConnector: fmt::Debug + Send + Sync {
+    /// Connect to the gRPC server of an engine of `runtime` at `base_url`.
     async fn connect_grpc(
         &self,
         base_url: &str,
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String>;
 
+    /// [`Self::connect_grpc`] with what the dial brings beside the address: the worker's API key,
+    /// which the connection sends on every call.
     async fn connect_grpc_with(
         &self,
         base_url: &str,
@@ -211,10 +246,16 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         self.connect_grpc(base_url, runtime).await
     }
 
+    /// Run the ZMQ handshake for `link` and check the role each engine declared against the
+    /// worker's.
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String>;
 
+    /// Dial the gRPC address `base_url` once and ask the server there nothing, with `timeout` as
+    /// the bound of the connect.
     async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String>;
 
+    /// Asked at an HTTP worker's first load poll and kept for its life, `None` included; a late ask
+    /// is dropped at the poll's deadline, so it must be safe to cancel.
     async fn http_load_source(
         &self,
         _base_url: &str,
@@ -224,10 +265,14 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
     }
 }
 
+/// The connector a builder gives a worker it was handed none for.
 pub trait ConnectorDefault {
+    /// The connector, or `None` for a builder without a default.
     fn default_connector() -> Option<Arc<dyn EngineConnector>>;
 }
 
+/// No default: a gRPC or ZMQ worker built without a connector refuses its connect with
+/// [`NO_ENGINE_CONNECTOR`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoConnector;
 

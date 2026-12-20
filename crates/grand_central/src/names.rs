@@ -7,6 +7,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+/// The names of the presets, each a whole profile.
 pub const PRESETS: [&str; 10] = [
     "random",
     "round_robin",

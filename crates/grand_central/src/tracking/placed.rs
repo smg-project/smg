@@ -34,6 +34,8 @@ use crate::{
     },
 };
 
+/// What a route states of its request for the engine alone, beyond what the host's own inputs
+/// hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stated {
@@ -49,11 +51,13 @@ pub struct Stated {
 }
 
 impl Stated {
+    /// A record that states nothing, for a caller that parsed no body.
     #[inline]
     pub fn nothing() -> Self {
         Self::default()
     }
 
+    /// A record that states only the body's output limit `limit` (`None`: none).
     #[inline]
     pub fn of_limit(limit: Option<u32>) -> Self {
         Self {
@@ -62,6 +66,8 @@ impl Stated {
         }
     }
 
+    /// This record for a request of the tenant whose fingerprint is `tenant` (zero: none), at the
+    /// priority band `priority` its host states (zero: none).
     #[inline]
     #[must_use]
     pub fn of_caller(mut self, tenant: u64, priority: i32) -> Self {
@@ -70,6 +76,7 @@ impl Stated {
         self
     }
 
+    /// This record with the output limit `limit` where it is `Some`, and its own limit otherwise.
     #[inline]
     #[must_use]
     pub fn limited(mut self, limit: Option<u32>) -> Self {
@@ -79,6 +86,7 @@ impl Stated {
         self
     }
 
+    /// This record for a request whose body its host sizes at `tokens` tokens over all its prompts.
     #[inline]
     #[must_use]
     pub fn sized(mut self, tokens: u32) -> Self {
@@ -87,6 +95,7 @@ impl Stated {
     }
 }
 
+/// A selected prefill/decode pair: each worker as a [`Placed`], and the prefill worker's runtime.
 #[non_exhaustive]
 pub struct PlacedPair {
     pub prefill: Placed,
@@ -95,6 +104,7 @@ pub struct PlacedPair {
 }
 
 impl PlacedPair {
+    /// The pair of the answers `prefill` and `decode`, with the prefill worker's runtime.
     #[inline(always)]
     pub fn of(prefill: Placed, decode: Placed, runtime: RuntimeType) -> Self {
         Self {
@@ -104,6 +114,8 @@ impl PlacedPair {
         }
     }
 
+    /// The pair the engine placed, each worker with its own side of the placement where it has one;
+    /// `None` where the placement holds no decode worker or decode side.
     pub fn by_engine(placement: Placement<'_>, stated: Stated) -> Option<Self> {
         // The prefill carries the count for whichever leg goes out first.
         #[cfg(feature = "follower")]
@@ -129,7 +141,6 @@ impl PlacedPair {
         let prefill = Arc::clone(&placement.worker);
         let decode = placement.decode.clone()?;
         let runtime = prefill.metadata().spec.runtime_type;
-        // Bound by itself first, or asked through `?`, a side is copied whole once more on the way.
         let sides = placement.kept().pair_sides();
         let prefill_side = Box::new(sides.0);
         #[expect(
@@ -151,6 +162,8 @@ impl PlacedPair {
     }
 }
 
+/// A worker a placement picked, as the placement functions answer it: the request's worker, and
+/// what the request's load guard takes from the answer ([`Placed::guard`]).
 #[derive(Debug)]
 pub struct Placed {
     worker: Arc<dyn Worker>,
@@ -478,12 +491,14 @@ impl Owed {
     }
 }
 
-/// The function that hands a leg to its transport calls [`Self::count`]; a path that returns ahead
-/// of every send counts nothing, a send that fails to connect is counted.
+/// The count a request owes at its send: the function that hands a leg to its transport calls
+/// [`Self::count`], so a path that returns before any send counts nothing, and a send that fails
+/// to connect is counted.
 #[cfg(feature = "follower")]
 #[derive(Debug, Default)]
 pub struct CountAtSend(Option<Owing>);
 
+/// [`CountAtSend`] with no count to make: a host that runs under no controller.
 #[cfg(not(feature = "follower"))]
 #[derive(Debug, Default)]
 pub struct CountAtSend(());
@@ -516,6 +531,8 @@ impl CountAtSend {
         }
     }
 
+    /// This count, for `legs` legs that go out apart, such as a batch's sub-requests: the first of
+    /// them to call [`Self::count`] makes it.
     #[cfg(feature = "follower")]
     pub fn legs(self, legs: usize) -> impl Iterator<Item = Self> + Send {
         let shared = self.0.map(|owing| match owing {
@@ -525,6 +542,8 @@ impl CountAtSend {
         (0..legs).map(move |_| Self(shared.clone().map(Owing::Shared)))
     }
 
+    /// A share of this count, for a leg that goes out beside the legs this value goes on to: the
+    /// first of them to call [`Self::count`] makes it.
     #[must_use]
     pub fn share(&mut self) -> Self {
         let mut shares = std::mem::take(self).legs(2);
@@ -532,6 +551,7 @@ impl CountAtSend {
         shares.next().unwrap_or_default()
     }
 
+    /// `legs` counts that make nothing, one for each leg.
     #[cfg(not(feature = "follower"))]
     #[expect(clippy::unused_self, reason = "the same call as under `follower`")]
     pub fn legs(self, legs: usize) -> impl Iterator<Item = Self> + Send {
@@ -760,6 +780,8 @@ impl Placed {
         placed
     }
 
+    /// The answer for a request the engine placed: its worker, the engine's side where the engine
+    /// is owed the request's events, and the routing value.
     #[inline]
     pub fn by_engine(
         worker: Arc<dyn Worker>,
@@ -824,6 +846,8 @@ impl Placed {
         }
     }
 
+    /// This answer, owing the count of a placement its host made in its controller's stead
+    /// ([`Placement::without_controller`]): its request's send makes it ([`Self::take_count`]).
     #[cfg(feature = "follower")]
     #[inline]
     #[must_use]
@@ -868,6 +892,8 @@ impl Placed {
         self
     }
 
+    /// The count this answer owes, for the line that hands its request to the transport
+    /// ([`CountAtSend::count`]).
     #[inline]
     pub fn take_count(&self) -> CountAtSend {
         match self.engine.as_deref() {
@@ -876,11 +902,15 @@ impl Placed {
         }
     }
 
+    /// A load guard made from this handle keeps no placement: the request's guard comes from
+    /// [`Self::guard`].
     #[inline]
     pub fn worker(&self) -> &Arc<dyn Worker> {
         &self.worker
     }
 
+    /// What the request stated for the engine alone ([`Stated`]) at the decision that made this
+    /// answer; only a pair's decode the engine placed holds more than nothing.
     #[inline]
     pub fn stated(&self) -> Stated {
         match self.engine.as_deref() {
@@ -889,6 +919,7 @@ impl Placed {
         }
     }
 
+    /// This answer with the session id `issued` holds, where it holds one.
     #[must_use]
     pub fn issuing(mut self, issued: &IssuedSession<'_>) -> Self {
         let Some((id, under)) = issued.issued() else {
@@ -927,12 +958,16 @@ impl Placed {
         std::str::from_utf8(&issued.id).ok()
     }
 
+    /// The header the issued id goes back under: the one the request's binding reads the id from,
+    /// as the call that issued it named the header.
     #[must_use]
     pub fn issued_session_header(&self) -> Option<&str> {
         let issued = self.engine.as_deref()?.engine()?.named.issued()?;
         Some(&issued.under)
     }
 
+    /// The request's load guard on the placed worker: it raises the worker's load now and lowers it
+    /// when it is dropped.
     #[inline]
     pub fn guard(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
@@ -953,6 +988,8 @@ impl Placed {
         }
     }
 
+    /// [`Self::guard`] for a caller that keeps nothing else of the answer: the worker's handle
+    /// moves into the guard.
     #[cfg(any(test, feature = "test-util"))]
     #[inline]
     pub fn into_guard(self, key: Option<&str>) -> WorkerLoadGuard {
@@ -973,6 +1010,8 @@ impl Placed {
         }
     }
 
+    /// The request went out under `ahead`, a guard [`Self::ahead`] made: the engine hears the
+    /// dispatch now, and the returned guard's drop ends the placement's side.
     #[inline]
     pub fn sent(&self, ahead: WorkerLoadGuard) -> WorkerLoadGuard {
         debug_assert!(
@@ -985,6 +1024,8 @@ impl Placed {
         }
     }
 
+    /// Whether this answer, sent as a pair's decode behind its prefill, still needs its ask
+    /// ([`Self::decode_again`]) and its send said apart from its guard ([`Self::sent`]).
     #[inline]
     pub fn owed_behind_prefill(&self) -> bool {
         match self.engine.as_deref() {
@@ -995,6 +1036,8 @@ impl Placed {
         }
     }
 
+    /// The handle on the end of the request this answer placed, from `ask` where the engine is owed
+    /// the request's events, else an empty one.
     #[inline]
     pub fn end_of(&self, ask: impl FnOnce() -> RequestEnd) -> RequestEnd {
         match self.engine.as_deref() {
@@ -1006,6 +1049,7 @@ impl Placed {
         }
     }
 
+    /// Whether the request this answer placed tells the engine its end.
     #[inline]
     pub fn tells_end(&self) -> bool {
         match self.engine.as_deref() {
@@ -1025,6 +1069,8 @@ impl Placed {
         }
     }
 
+    /// This answer's worker, what it still owes its send ([`Unsent`]) and its count, for a pair's
+    /// prefill whose load guard is made ahead of its send under the route's key.
     #[inline]
     pub fn unsent(self) -> (Arc<dyn Worker>, Option<Unsent>, CountAtSend) {
         let Some(kept) = self.engine.as_deref() else {
@@ -1038,6 +1084,7 @@ impl Placed {
         }
     }
 
+    /// The worker alone, for a caller that sends it no request: a bench's placement, a test.
     #[cfg(any(test, feature = "test-util"))]
     #[inline]
     pub fn into_worker(self) -> Arc<dyn Worker> {
@@ -1060,6 +1107,8 @@ impl Placed {
     }
 }
 
+/// What is left of an answer's engine side when its worker's handle goes on ahead of the send
+/// ([`Placed::unsent`]): the engine's side of the request and the routing value the engine names.
 #[derive(Debug)]
 pub struct Unsent(KeptSlot);
 
@@ -1401,6 +1450,7 @@ impl Placed {
         placed
     }
 
+    /// Whether this answer keeps a side of the engine's placement that no guard took yet.
     #[cfg(any(test, feature = "test-util"))]
     pub fn keeps_side(&self) -> bool {
         match self.engine.as_deref() {

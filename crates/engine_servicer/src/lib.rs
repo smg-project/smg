@@ -16,6 +16,7 @@ pub mod kv_wire;
 mod load_report;
 mod load_stream;
 mod load_tracker;
+/// SGLang managed worker APIs.
 pub mod managed {
     pub use crate::sglang::{encoder, native, ManagedConfig};
 }
@@ -84,10 +85,12 @@ pub(crate) fn grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<Du
     })
 }
 
-/// A hard engine start sends nothing between its first and last handshake message; the lifecycle
+/// An engine start sends nothing between its first and last handshake message; the lifecycle
 /// owner's liveness notes let a healthy start outlast this bound, up to the ceiling.
 pub const DEFAULT_ENGINE_STARTUP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// The most a servicer's engine start may take however alive the engine is: a bound on an engine
+/// that stays alive without ever completing its handshake.
 pub const DEFAULT_ENGINE_STARTUP_CEILING: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// A hard engine death sends nothing over the wire, so silence is the only sign of it; pending
@@ -95,5 +98,7 @@ pub const DEFAULT_ENGINE_STARTUP_CEILING: Duration = Duration::from_secs(4 * 60 
 pub const DEFAULT_ENGINE_SILENCE_TIMEOUT: Duration =
     engine_zmq_client::ENGINE_SILENCE_DEATH_TIMEOUT;
 
+/// The slowest prefill rate the engine-silence bound allows a healthy engine for its pending prompt
+/// tokens: a bound, not an estimate of how fast it prefills.
 pub const DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC: u64 =
     engine_zmq_client::ENGINE_PREFILL_TOKENS_PER_SEC;

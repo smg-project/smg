@@ -148,8 +148,8 @@ fn object(side: &str, at: usize, role: WorkerType, member: &Member) -> Arc<dyn W
     Arc::new(object)
 }
 
-/// Two workers pair when their transports are equal or one of them names none, and never on two
-/// known runtimes.
+/// Two workers pair unless both name a transport and the two differ, or both name a runtime and
+/// the two differ.
 fn partners(row: &Row) -> Vec<[Vec<u32>; 2]> {
     let apart = row.wire.as_deref() == Some("grpc");
     let known = |one: Option<&str>, other: Option<&str>| match (one, other) {

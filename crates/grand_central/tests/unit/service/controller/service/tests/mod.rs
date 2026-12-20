@@ -851,7 +851,8 @@ fn a_replica_whose_fence_is_open_names_itself_under_the_fences_term() {
         answer("", "", 0, false)
     );
 
-    // Time it from the later of the supplied instant and the clock reading when the write returns.
+    // On this empty shared lease, the first renewal opens the fence after one renew deadline,
+    // timed from the later of the supplied instant and the clock reading when the write returns.
     let took = Instant::now() + ElectionSettings::default().renew_period;
     assert_eq!(
         elector.tick(took).expect("the take"),

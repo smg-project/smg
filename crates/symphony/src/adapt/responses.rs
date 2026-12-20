@@ -12,6 +12,7 @@ use serde::{de::IgnoredAny, Serialize};
 use super::fold::{fold, Call};
 use crate::event::{Event, FinishReason};
 
+/// A whole output as the Responses API reports it: the items and the response status.
 #[derive(Clone, Debug)]
 pub struct Output {
     /// The output items: from [`output`], in OpenAI's order (reasoning, message, then the calls as
@@ -21,6 +22,7 @@ pub struct Output {
     pub incomplete_details: Option<IncompleteDetails>,
 }
 
+/// The output of the response `response_id`, folded from a whole event sequence.
 pub fn output<'a, 'd: 'a>(
     response_id: &str,
     events: impl IntoIterator<Item = &'a Event<'d>>,
@@ -127,6 +129,7 @@ pub enum StreamEvent {
     },
 }
 
+/// A content part as a stream event carries it: a message's text part or a reasoning text.
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum Part {
@@ -169,6 +172,7 @@ enum Record {
 }
 
 impl Stream {
+    /// A stream for the response `response_id`, with no item open; the first item gets index zero.
     pub fn new(response_id: &str) -> Self {
         Self {
             response_id: response_id.to_string(),
@@ -182,6 +186,7 @@ impl Stream {
         }
     }
 
+    /// Appends the stream events `event` produces to `out`, in order.
     pub fn feed(&mut self, event: &Event<'_>, out: &mut Vec<StreamEvent>) -> Option<Output> {
         match event {
             Event::Content(text) | Event::Malformed { text, .. } => self.content(&text.text, out),
@@ -198,6 +203,8 @@ impl Stream {
         None
     }
 
+    /// Completes every open item and returns the [`Output`] for a stream that ends without
+    /// `Finish`: the response and its items still in progress.
     pub fn close(&mut self, out: &mut Vec<StreamEvent>) -> Output {
         self.end(None, out)
     }

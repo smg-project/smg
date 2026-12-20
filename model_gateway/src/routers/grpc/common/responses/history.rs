@@ -114,8 +114,8 @@ pub(crate) async fn load_history(
         }
     }
 
-    // The caller's `request` stays untouched for persistence, so later turns can replay these
-    // items.
+    // The caller's `request` stays untouched for persistence, so later turns can replay its
+    // `additional_tools` and `agent_message` items.
     lower_responses_request_for_local_backend(&mut loaded)?;
     if continues && loaded.tool_choice.is_none() {
         loaded.normalize();
@@ -216,8 +216,8 @@ fn replayed_parts(mut item: ResponseInputOutputItem) -> ResponseInputOutputItem 
     item
 }
 
-/// Such rows are left out at load, not refused later: the gateway wrote them itself, and a
-/// continuation could not be carried on until the client deletes them.
+/// Kinds neither conversion takes as input are left out at load, not refused later: the gateway
+/// wrote them itself, and a continuation could not be carried on until the client deletes them.
 fn unreplayed_kind(item: &ResponseInputOutputItem) -> Option<&'static str> {
     match item {
         ResponseInputOutputItem::ImageGenerationCall { .. } => Some("image_generation_call"),

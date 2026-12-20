@@ -403,6 +403,7 @@ impl Vetoes {
     }
 }
 
+/// Everything the store publishes together, as one publication left it.
 pub struct StoreSnapshot {
     origin: Instant,
     #[cfg(feature = "controller")]
@@ -446,6 +447,7 @@ impl StoreSnapshot {
         self.samples_decisions
     }
 
+    /// `at` in the store's clock: microseconds since the store's origin.
     pub fn micros(&self, at: Instant) -> u64 {
         micros(self.origin, at)
     }

@@ -19,8 +19,11 @@ use tracing::warn;
 
 use crate::{config::types::RouterConfig, routers::error::create_error};
 
+/// Error code of a body whose client made no progress for the stall timeout.
 pub const REQUEST_BODY_STALLED: &str = "request_body_stalled";
+/// Error code of a body still incomplete at the request timeout.
 pub const REQUEST_BODY_TIMEOUT: &str = "request_body_timeout";
+/// Error code of a body that crossed the payload limit (`max_payload_size`).
 pub const REQUEST_BODY_TOO_LARGE: &str = "request_body_too_large";
 
 pub(crate) fn request_body_too_large_response() -> Response {
@@ -44,6 +47,7 @@ const STALLED: u8 = 1;
 const TIMED_OUT: u8 = 2;
 const TOO_LARGE: u8 = 3;
 
+/// The stall and total timeouts that bound reading a request body, taken from the router config.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestBodyTimeouts {
     /// `None` disables the stall watchdog.

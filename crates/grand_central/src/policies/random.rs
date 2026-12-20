@@ -23,6 +23,8 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
+/// A picker that draws its pick and alternates uniformly, without replacement, from the survivors
+/// by the decision seed.
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Random;

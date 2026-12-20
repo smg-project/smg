@@ -773,6 +773,8 @@ fn an_allowed_entry_is_prefixed_only_where_a_member_alone_holds_its_name() {
         ("first_member", "functions.first_member"),
         ("passed_member", "functions.passed_member"),
     ];
+    // 0 stays under `SEARCHED_ALLOWED_NAMES`; 9, 12 and 20 take the one-by-one loop alone, the set
+    // loop then that one, and the set loop until the members run out.
     for padding in [0, 9, 12, 20] {
         let padded = (0..padding).map(|index| format!("undeclared_{index}"));
         let asked: Vec<String> = ENTRIES

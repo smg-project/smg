@@ -28,6 +28,7 @@ pub struct GatewaySpec {
     pub tls: Option<GatewayTlsConfig>,
 }
 
+/// One logical endpoint of a Gateway.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Listener {
@@ -94,6 +95,7 @@ pub struct GatewayTlsConfig {
     pub frontend: Option<FrontendTLSConfig>,
 }
 
+/// Client certificate validation (mTLS) for the Gateway's HTTPS listeners (GEP-91).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontendTLSConfig {
@@ -111,6 +113,7 @@ pub struct TLSPortConfig {
     pub tls: TLSConfig,
 }
 
+/// Frontend TLS settings for all HTTPS listeners or one port.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TLSConfig {
@@ -134,6 +137,7 @@ pub struct FrontendTLSValidation {
     pub mode: Option<String>,
 }
 
+/// TLS the Gateway uses toward its backends (GEP-3155).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayBackendTls {

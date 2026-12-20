@@ -97,6 +97,7 @@ pub async fn priority_admission_middleware(
 
     if let Some(bucket) = &state.rate_limiter {
         if bucket.try_take(1.0).is_err() {
+            // Counted as a rate-limit refusal only, not as a scheduler rejection.
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
             return SchedulerError::QueueFull.into_response();
         }
