@@ -34,15 +34,14 @@ impl KvTables {
 
     #[cfg(feature = "controller")]
     pub(crate) fn drop_block_size_shard_before_epoch_bump(&self, model: &str) {
-        let mut table = self.table.lock();
-        if table.block_sizes.remove(model).is_some() {
-            let shard = &self.sizes_view.0[super::block_size_shard(model)];
-            let mut next = (**shard.load()).clone();
-            next.remove(model);
-            shard.store(Arc::new(next));
-            self.block_sizes_count
-                .store(table.block_sizes.len(), Ordering::Release);
-        }
+        let epoch = self.block_sizes_epoch();
+        self.forget_block_size(model);
+        assert_eq!(
+            self.block_sizes_epoch(),
+            epoch.wrapping_add(1),
+            "forget_block_size should remove the model and advance block_sizes_epoch"
+        );
+        self.block_sizes_epoch.store(epoch, Ordering::Release);
     }
 
     #[cfg(feature = "controller")]
