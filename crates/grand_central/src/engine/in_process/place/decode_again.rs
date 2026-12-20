@@ -10,7 +10,7 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target, PREFILL_GONE, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
-        framework::admission::booked::Key,
+        framework::admission::booked::BookingKey,
         in_process::{
             encode::EncodeLists, hold, lists::LentList, single, InProcess, LendsLists, WorkerLists,
         },
@@ -88,7 +88,7 @@ impl InProcess {
         };
         let stands_again = |held: &HeldDecision<'_>| {
             if let Some(key) = lease_events::booked(held.decision, held.lease) {
-                engine.decode_stands_again(key);
+                engine.decode_stands_again((held.lease.generation, key));
             }
         };
         let first = held.decision().trace().lifted;
@@ -108,10 +108,10 @@ impl InProcess {
         }
     }
 
-    /// Restore the booking under the document in force.
+    /// Restore the booking in the pair's own document.
     #[cold]
     #[inline(never)]
-    fn decode_stands_again(&self, key: Key) {
+    fn decode_stands_again(&self, key: BookingKey) {
         let document = self.in_force();
         hold::decode_stands_again(self.under(&document), key);
     }

@@ -617,6 +617,8 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         engine_under(workers, &document)
     };
     policies.set_engine(engine);
+    // Yield so the engine reads the registry before dispatch; a worker's join clears sends
+    // counted before it.
     tokio::task::yield_now().await;
 }
 

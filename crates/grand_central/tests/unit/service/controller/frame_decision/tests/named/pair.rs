@@ -903,8 +903,8 @@ fn a_prefill_none_of_whose_partners_meets_a_demand_takes_no_number() {
         let store = pair_store(RING, TURNS);
         let objects = holder(&store);
         // The lone prefill and the first decode offer one KV transport, the other three workers
-        // another, so a decode with a different transport is no partner under the stock pair's
-        // pairing.
+        // another. No worker states a protocol, so a decode with a different transport is no
+        // partner under the stock pair's pairing.
         let member = |name: &'static str, role, transport: &str, (window, decoding)| {
             let stated = DemandFacts {
                 window,
@@ -1012,8 +1012,8 @@ fn a_prefill_that_fails_a_demand_opens_no_pair_for_the_decodes_number() {
         let store = pair_store(TURNS, RING);
         let objects = holder(&store);
         // The first prefill and the first decode offer one KV transport, the other two workers
-        // another, so a decode with a different transport is no partner under the stock pair's
-        // pairing.
+        // another. No worker states a protocol, so a decode with a different transport is no
+        // partner under the stock pair's pairing.
         let member = |name: &str, role, transport: &str, runtime| {
             let stated = DemandFacts {
                 runtime,

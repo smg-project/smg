@@ -23,8 +23,9 @@ where
     }
 }
 
-/// Upstreams may omit request fields; fill missing, null or empty values. Use the request's `store`
-/// (default `true`) even if the upstream disagrees.
+/// The request's `store` (default `true`) and its `conversation`, if any, override the upstream's.
+/// [`rewrite_streaming_block`] and `apply_event_transformations_inplace` repeat the `store` and
+/// `previous_response_id` rules.
 pub(super) fn patch_response_with_request_metadata(
     response_json: &mut Value,
     original_body: &ResponsesRequest,
@@ -223,7 +224,6 @@ pub(super) fn response_tool_to_value(tool: &ResponseTool) -> Option<Value> {
     }
 }
 
-/// For function-only requests, skip rebuilding `tools` and `tool_choice`.
 pub(super) fn restore_original_tools(
     resp: &mut Value,
     original_body: &ResponsesRequest,

@@ -286,6 +286,7 @@ fn the_balance_rule_spills_to_every_row_of_the_least_booked_worker() {
     );
     book(&scorer, &candidates, 2, 100, SECOND);
 
+    // 3,000 is worker 101's size: worker 100's rows lead only by the spill.
     scorer.score(
         &prefill("m", 3_000, SECOND),
         &candidates,

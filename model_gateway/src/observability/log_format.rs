@@ -1,5 +1,6 @@
-//! [`JsonLine`] and [`TextLine`] match the stock `tracing_subscriber` formats except that
-//! sanitizing escapes CR and LF in values and extends escaping to all fields.
+//! With file and line numbers on, [`JsonLine`] matches the stock `flatten_event` JSON and
+//! [`TextLine`] the stock full format, except that sanitizing escapes CR and LF in values and
+//! extends escaping to all fields.
 
 use std::{fmt, fmt::Write as _, io};
 
@@ -30,6 +31,7 @@ const COMPACTED_ABOVE: usize = 2048;
 
 const MOST_KEYS: usize = 32;
 
+/// A log timer that writes the UTC time in [`TIME_FORMAT`] without parsing a pattern per line.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UtcSeconds;
 
@@ -107,6 +109,7 @@ pub struct JsonLine<T = UtcSeconds> {
 }
 
 impl JsonLine {
+    /// The JSON line format, timed by [`UtcSeconds`].
     pub fn new() -> Self {
         Self { timer: UtcSeconds }
     }
@@ -719,6 +722,7 @@ pub struct TextLine<T = UtcSeconds> {
 }
 
 impl TextLine {
+    /// The text line format, timed by [`UtcSeconds`].
     pub fn new() -> Self {
         Self { timer: UtcSeconds }
     }

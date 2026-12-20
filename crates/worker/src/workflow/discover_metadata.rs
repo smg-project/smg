@@ -16,6 +16,8 @@ use crate::{
     worker::EngineDial,
 };
 
+/// Reads what a local worker's engine reports about itself into `discovered_labels`, over HTTP or
+/// gRPC.
 pub struct DiscoverMetadataStep;
 
 #[async_trait]

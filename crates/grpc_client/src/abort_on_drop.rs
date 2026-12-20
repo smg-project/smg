@@ -19,11 +19,15 @@ use crate::request_deadline::RequestDeadline;
 /// Version 1 puts only ranked candidates in vLLM output rows, even short ones.
 pub const RANKED_LOGPROBS_HEADER: &str = "smg-vllm-ranked-logprobs";
 
+/// The longest a deferred abort waits for the stream's first item before it aborts anyway.
 pub const DEFERRED_ABORT_MAX_WAIT: Duration = Duration::from_secs(30);
 
 const RELEASE_DRAIN_MAX_WAIT: Duration = Duration::from_secs(30);
 
+/// A client that aborts a request by id, which a dropped [`AbortOnDropStream`] calls to cancel its
+/// request.
 pub trait AbortOnDropClient: Clone + Send + Sync + 'static {
+    /// Abort `request_id` on the worker; a dropped stream's detached cleanup task awaits it.
     fn abort_for_drop(
         self,
         request_id: String,
@@ -52,6 +56,8 @@ struct StreamState<T: Send + 'static, C: AbortOnDropClient> {
 }
 
 impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
+    /// Wrap `response` so that dropping it before completion aborts `request_id` through `client`;
+    /// it starts without a deadline or abort deferral.
     pub fn new(response: impl Into<Response<Streaming<T>>>, request_id: String, client: C) -> Self {
         debug!("Created AbortOnDropStream for request {}", request_id);
         let response = response.into();
@@ -76,6 +82,7 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
         }
     }
 
+    /// Whether the servicer explicitly marks its candidate rows as rank-only.
     pub fn has_ranked_output_logprobs(&self) -> bool {
         self.state.ranked_output_logprobs
     }
@@ -88,10 +95,12 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
         self
     }
 
+    /// Apply [`Self::with_deadline`] in place so wrappers can keep their existing boxes.
     pub fn set_deadline(&mut self, deadline: RequestDeadline) {
         self.state.deadline = Some((deadline, Box::pin(tokio::time::sleep_until(deadline.at()))));
     }
 
+    /// Limit the drain that runs alongside the abort to `bound` (default 30 s).
     #[must_use]
     pub fn with_release_drain_bound(mut self, bound: Duration) -> Self {
         self.state.release_drain_bound = bound;
@@ -106,6 +115,8 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
         self
     }
 
+    /// Like [`Self::defer_abort_until_first_item`], with the wait limited to the smaller of `bound`
+    /// and [`DEFERRED_ABORT_MAX_WAIT`].
     #[must_use]
     pub fn defer_abort_within(mut self, bound: Duration) -> Self {
         self.state.defer_abort_until_first_item = true;
@@ -113,6 +124,7 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
         self
     }
 
+    /// Call after successful completion to suppress the abort and ignore any later deadline.
     pub fn mark_completed(&self) {
         // Pair with the acquire in `release` so it sees completion before starting cleanup.
         self.state.aborted.store(true, Ordering::Release);
@@ -184,8 +196,9 @@ impl<T: Send + 'static, C: AbortOnDropClient> StreamState<T, C> {
     }
 }
 
-/// h2 remembers up to 50 local resets for one second; over 1024 internal resets sends GOAWAY
-/// (`ENHANCE_YOUR_CALM`) and fails all in-flight calls on the connection.
+/// Drop resets a still-open stream. h2 remembers up to 50 local resets for one second, a later
+/// frame on a forgotten one is an internal reset, and over 1024 of those send GOAWAY
+/// (`ENHANCE_YOUR_CALM`), failing all in-flight calls on the connection.
 async fn release_by_draining<T>(stream: Option<Streaming<T>>, bound: Duration, request_id: &str) {
     let Some(mut stream) = stream else {
         return;

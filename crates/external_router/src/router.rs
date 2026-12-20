@@ -134,9 +134,12 @@ pub trait ExternalRouter: Send + Sync + Debug {
     }
 }
 
+/// The future a router constructor returns.
 pub type BuildFuture =
     Pin<Box<dyn Future<Output = Result<Arc<dyn ExternalRouter>, String>> + Send>>;
 
+/// How the gateway knows one external router: its identity, the providers it takes, whether this
+/// build carries it, and how to build it.
 #[derive(Debug, Clone, Copy)]
 pub struct ExternalRouterSpec {
     pub router_id: &'static str,
@@ -158,6 +161,7 @@ impl ExternalRouterSpec {
         }
     }
 
+    /// The error message saying this build lacks the router and which Cargo feature adds it.
     pub fn not_compiled(&self) -> String {
         format!(
             "{} routing is not compiled into this build; rebuild with the `{}` Cargo feature",
@@ -166,12 +170,14 @@ impl ExternalRouterSpec {
     }
 }
 
+/// Router ids of the built-in external routers.
 pub mod ids {
     pub const OPENAI: &str = "http-openai";
     pub const ANTHROPIC: &str = "http-anthropic";
     pub const GEMINI: &str = "http-gemini";
 }
 
+/// The specs of the built-in routers, whether or not this build carries them.
 pub mod known {
     use openai_protocol::worker::ProviderType;
 
@@ -183,6 +189,8 @@ pub mod known {
     #[cfg(feature = "openai")]
     use crate::openai::OpenAIRouter;
 
+    /// The OpenAI-compatible router: OpenAI, xAI and custom providers, and the fallback for
+    /// external workers that name no provider.
     pub const OPENAI: ExternalRouterSpec = ExternalRouterSpec {
         router_id: ids::OPENAI,
         backend: "openai",
@@ -216,6 +224,7 @@ pub mod known {
         build: gemini_build,
     };
 
+    /// Every built-in router, in resolution order.
     pub fn all() -> [ExternalRouterSpec; 3] {
         [OPENAI, ANTHROPIC, GEMINI]
     }
@@ -284,10 +293,12 @@ pub mod known {
     }
 }
 
+/// Every external router this build carries.
 pub fn builtin_routers() -> Vec<ExternalRouterSpec> {
     known::all().into_iter().filter(|s| s.compiled).collect()
 }
 
+/// The router that `--backend <name>` selects alone, compiled in or not.
 pub fn spec_for_backend(backend: &str) -> Option<ExternalRouterSpec> {
     known::all().into_iter().find(|s| s.backend == backend)
 }
@@ -308,6 +319,7 @@ pub fn home_among(
     }
 }
 
+/// The built-in router that takes workers of `provider`, compiled in or not.
 pub fn spec_for_provider(provider: Option<&ProviderType>) -> Option<ExternalRouterSpec> {
     home_among(&known::all(), provider)
 }

@@ -188,6 +188,7 @@ impl RowRemainder {
         }
     }
 
+    /// The row a write hands the store as before: its registered models, not a card refresh's.
     pub(super) fn row_before(&self, worker: &dyn Worker) -> WorkerRow {
         let mut row = self.row(worker);
         row.facts.models = self.models.to_vec();

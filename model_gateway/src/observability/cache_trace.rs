@@ -1,5 +1,5 @@
 //! Opt-in routing evidence, scoped to one pipeline run across async retries; epochs are withdrawn
-//! after a health failure and do not identify a request's DP replica.
+//! after a health failure, and several epochs do not identify a request's DP replica.
 
 use std::{
     cell::RefCell,

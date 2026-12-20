@@ -19,6 +19,7 @@ pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
+/// Start at the row's status without host aliases, credentials or an engine connector.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
     Arc::new(builder(row, &HashMap::new()).build())
 }

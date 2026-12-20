@@ -1,13 +1,3 @@
-//! A worker's report that the engine could not continue the request under
-//! its constraint (the status every wire ends such a request with) is one
-//! explicit answer at the gateway: a 422 under the code `constraint_failed`,
-//! the type a client reads for its own request, the retry layer replaying
-//! nothing (one call per client request on the only worker, with a budget of
-//! five), the worker's breaker untouched and the worker in rotation. The same
-//! whether the report comes before the call opens, before the first token or
-//! after some tokens; a streamed response the report cuts after its first
-//! tokens ends with the error event under the same code, then `[DONE]`.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -41,23 +31,15 @@ use ts::generate_response::Response as GenResp;
 use crate::common;
 
 const MODEL: &str = "constraint-failure-model";
-/// The engine's own words, as the wires keep them.
 const ENGINE_WORDS: &str = "the scheduler aborted the request: Aborted";
 
-/// When the worker reports the failure.
 #[derive(Clone, Copy, Debug)]
 enum ReportAt {
-    /// The call itself fails: the report in the trailers of a stream that
-    /// never opened (a servicer that aborts before its first message).
     Call,
-    /// The call opens and the stream's first item is the report.
     FirstItem,
-    /// The stream delivers this many tokens, then the report.
     AfterTokens(u32),
 }
 
-/// A worker whose engine could not continue every request under its
-/// constraint, reporting it at `report_at`; every call counted.
 struct ConstraintFailingWorker {
     report_at: ReportAt,
     calls: Arc<AtomicUsize>,
@@ -98,8 +80,6 @@ impl TokenSpeedAnswers for ConstraintFailingWorker {
     }
 }
 
-/// One answer of the router: the status, the content type, the
-/// `x-smg-error-code` header and the body (JSON, or the SSE text).
 struct Answer {
     status: StatusCode,
     content_type: String,
@@ -112,7 +92,6 @@ impl Answer {
         serde_json::from_str(&self.body).unwrap_or(Value::Null)
     }
 
-    /// The `data:` payloads of an SSE body, in order.
     fn sse_payloads(&self) -> Vec<String> {
         self.body
             .lines()
@@ -122,11 +101,6 @@ impl Answer {
     }
 }
 
-/// A router with one gRPC worker reporting the constraint failure at
-/// `report_at`, a breaker that opens on the worker's first failure (so one
-/// wrong charge shows) and a retry budget of five; `requests` chat requests
-/// through it (streamed or not), in order; the calls the worker saw; the
-/// worker as the router sees it.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -270,11 +244,6 @@ fn assert_constraint_failed_body(answer: &Answer, name: &str) {
     );
 }
 
-/// Five requests the engine could not continue under their constraint, the
-/// report arriving at each point of the stream, are each answered a 422
-/// `constraint_failed` with the engine's words, cost the worker one call each
-/// under a retry budget of five, and leave its breaker closed and the worker
-/// in rotation.
 #[tokio::test]
 async fn a_constraint_failure_is_one_unprocessable_answer_and_one_call() {
     for report_at in [
@@ -297,10 +266,6 @@ async fn a_constraint_failure_is_one_unprocessable_answer_and_one_call() {
     }
 }
 
-/// A streamed request the report cuts after its first tokens ends with the
-/// error event under the same code (the type a client reads for its own
-/// request), then `[DONE]`; a streamed request refused before the call
-/// opened is the JSON answer, as any worker rejection of a stream is.
 #[tokio::test]
 async fn a_streamed_constraint_failure_ends_with_the_error_event_under_its_code() {
     let (answers, calls, worker) = answers_of(ReportAt::AfterTokens(2), true, 3).await;

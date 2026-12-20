@@ -368,8 +368,8 @@ fn build_pool() -> Result<ThreadPool, Failure> {
                  size)"
             ))
         })?;
-    // A worker names its thread when it first runs; one broadcast returns once every worker has
-    // run.
+    // A worker names its thread only when it first runs; the broadcast returns once every worker
+    // has run, so each thread carries its name when the pool is returned.
     pool.broadcast(|_| ());
     Ok(pool)
 }

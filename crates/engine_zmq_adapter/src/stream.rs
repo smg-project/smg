@@ -16,6 +16,8 @@ use crate::{
     trtllm::TrtllmGenerateStream, vllm::VllmGenerateStream,
 };
 
+/// A generate stream over one engine request per choice, merged into one stream of vLLM-proto
+/// responses.
 pub struct ZmqGenerateStream {
     subs: SubStreams,
     deadline: Option<StreamDeadline>,
@@ -209,6 +211,7 @@ impl ZmqGenerateStream {
         Poll::Ready(Some(Err(deadline.status())))
     }
 
+    /// No-op for tonic API compatibility.
     #[expect(
         clippy::unused_self,
         reason = "kept for API parity with the tonic abort-on-drop streams"
@@ -430,6 +433,7 @@ pub trait FrontendFinish {
     fn complete_with_matched_stop(&mut self, matched: String) -> vllm::GenerateResponse;
 }
 
+/// The parts of a stream's state that finishing the stream reads and writes, borrowed together.
 pub struct FinishParts<'a> {
     pub(crate) state: &'a mut StreamState,
     pub(crate) index: u32,
@@ -443,6 +447,7 @@ pub(crate) mod finish {
     use super::FinishParts;
 
     pub trait Parts {
+        /// The engine's terminal `Complete`, parked for the next poll.
         fn parked(&self) -> Option<&vllm::GenerateResponse>;
         fn finish_parts(&mut self) -> FinishParts<'_>;
     }

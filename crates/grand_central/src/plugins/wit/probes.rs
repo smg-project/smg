@@ -209,6 +209,8 @@ pub(crate) fn all() -> Vec<Probe> {
     ]
 }
 
+/// One line for each probe whose struct and WIT descriptor differ in fields, order or types (the
+/// WIT-only fields in front); empty when none differs.
 pub fn drift() -> Vec<String> {
     let mut drift = Vec::new();
     for probe in all() {

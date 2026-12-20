@@ -50,7 +50,7 @@ fn held_by(holder: &str, term: u64, duration_ms: u64) -> LeaseRecord {
 
 impl Elector {
     /// `at` must be a renew deadline or more ahead of the clock, because the wait is dated by the
-    /// clock where it is past the instant handed.
+    /// clock where the clock is past the instant handed.
     pub(crate) fn lead_at(&mut self, at: Instant) {
         if self.alone {
             let take = self.tick(at).expect("the take");

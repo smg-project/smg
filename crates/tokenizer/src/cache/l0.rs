@@ -1,28 +1,5 @@
-//! L0: the exact-match cache from an input text to its token ids.
-//!
-//! An entry is the text's plain ids (4 bytes per token; nothing else the encoding carried is
-//! kept). Memory is the texts, the ids and a fixed per-entry overhead, bounded by entries and by
-//! bytes. An input that would take more than a quarter of the byte budget on its own is not cached.
-//!
-//! The map is keyed on a 64-bit keyed hash (foldhash, seeded per cache) of the text and the
-//! `add_special_tokens` flag, computed once per request: a [`L0Cache::lookup`] that misses hands
-//! it to the [`L0Cache::fill`] that follows, and the map's own hasher passes it through. A hit is
-//! never taken on the hash alone: the entry's text is compared byte for byte, so two texts with
-//! one hash can cost the later one its slot, never a wrong answer.
-//!
-//! Eviction is approximate LRU by sampling: [`EVICTION_SAMPLE_SIZE`] entries are drawn uniformly
-//! from an index of all keys and the least recently used of them goes. Uniform sampling gives the
-//! approximation its guarantee (an eviction hits the oldest tenth of the cache with probability
-//! 1 - 0.9^8, about 57 %) and keeps a hot set that recurs every few seconds resident under a
-//! stream of cold inserts. Recency is counted in fills: a fill stamps its entry with the next tick
-//! of a clock and a hit stamps its entry with the clock as it reads, so a hit does not advance the
-//! clock every caller shares, and entries hit between two fills tie.
-//!
-//! Reads take no lock beyond the map's shard; inserts and evictions serialize on the index, which
-//! they keep consistent with the map. A hit reads an entry of at most
-//! [`L0_HIT_READ_HELD_MAX_IDS`] ids while the shard is held, so the caller takes what it needs (a
-//! copy of the ids, a shared handle) without a handle of its own; a longer entry is read on a
-//! handle of its own once the shard is released.
+//! L0: the exact-match cache from an input text to its token ids. A hit compares the entry's text
+//! byte for byte, so a hash collision can cost a slot, never a wrong answer.
 
 use std::{
     hash::{BuildHasher, BuildHasherDefault, Hasher},
@@ -37,7 +14,6 @@ use dashmap::DashMap;
 use super::{activity::L0, sampler::Sampler};
 use crate::traits::{Encoding, TokenIdType};
 
-/// Entries sampled per eviction; the oldest of them is removed.
 const EVICTION_SAMPLE_SIZE: usize = 8;
 /// What an entry costs beyond its text and ids: the map slot, the value and
 /// its timestamp, the shared ids, the index entry.
@@ -48,8 +24,7 @@ pub(super) const L0_HIT_READ_HELD_MAX_IDS: usize = 4 * 1024;
 /// Byte budget when a caller gives none (`L0Cache::new`).
 pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-/// The map's hasher. Its keys are key hashes already (see [`L0Cache::key`]),
-/// so a key passes through unchanged.
+/// Its keys are key hashes already (see [`L0Cache::key`]), so a key passes through unchanged.
 #[derive(Default, Clone, Copy)]
 struct PassThrough(u64);
 
@@ -61,8 +36,7 @@ impl Hasher for PassThrough {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        // The map's keys are `u64`s and arrive through `write_u64`; anything
-        // else is folded in so the hasher stays total.
+        // Keys arrive through `write_u64`; anything else is folded in so the hasher stays total.
         for &byte in bytes {
             self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
         }
@@ -80,19 +54,14 @@ struct CachedEntry {
     add_special_tokens: bool,
     encoding: Arc<Encoding>,
     last_accessed: AtomicU64,
-    /// The bytes this entry counts against the budget.
     bytes: usize,
 }
 
-/// What a [`L0Cache::lookup`] found: what its reader took from the entry, or
-/// what the [`L0Cache::fill`] after a miss needs.
 pub(crate) enum L0Lookup<T> {
     Hit(T),
     Miss(L0Miss),
 }
 
-/// A miss: the key the lookup computed, carried to [`L0Cache::fill`] so the
-/// text is hashed once per request.
 #[derive(Debug)]
 pub(crate) struct L0Miss {
     hash: u64,
@@ -100,12 +69,10 @@ pub(crate) struct L0Miss {
 }
 
 pub struct L0Cache {
-    /// Entries by key hash.
     map: DashMap<u64, CachedEntry, BuildHasherDefault<PassThrough>>,
     /// The key of every entry, for uniform eviction sampling. Also the lock
     /// that serializes inserts and evictions.
     index: Mutex<Vec<u64>>,
-    /// The keyed hash of texts, seeded for this cache.
     keys: foldhash::fast::RandomState,
     max_entries: usize,
     max_bytes: usize,
@@ -114,7 +81,6 @@ pub struct L0Cache {
     hits: AtomicU64,
     misses: AtomicU64,
     access_counter: AtomicU64,
-    /// The eviction sampler's generator.
     sampler: Sampler,
 }
 
@@ -124,8 +90,8 @@ impl L0Cache {
         Self::with_limits(max_entries, DEFAULT_MAX_BYTES)
     }
 
-    /// A cache of at most `max_entries` entries and `max_bytes` bytes (texts,
-    /// ids and per-entry overhead).
+    /// A cache of at most `max_entries` entries and `max_bytes` bytes (texts, ids and per-entry
+    /// overhead).
     pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         let initial = max_entries.min(1024);
         Self {
@@ -143,7 +109,6 @@ impl L0Cache {
         }
     }
 
-    /// The key of a text under a flag: one pass over the bytes.
     #[inline]
     fn key(&self, text: &str, add_special_tokens: bool) -> u64 {
         let mut hasher = self.keys.build_hasher();
@@ -152,23 +117,19 @@ impl L0Cache {
         hasher.finish()
     }
 
-    /// The stamp of a new entry: the next tick of the eviction clock. Only
-    /// fills advance the clock.
+    /// Only fills advance the eviction clock.
     #[inline]
     fn next_timestamp(&self) -> u64 {
         self.access_counter.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// The stamp of a hit: the eviction clock as it reads, no read-modify-write
-    /// of a line every caller shares.
+    /// A hit reads the eviction clock without a read-modify-write of a line every caller shares.
     #[inline]
     fn hit_timestamp(&self) -> u64 {
         self.access_counter.load(Ordering::Relaxed)
     }
 
-    /// The cached encoding of a text under `add_special_tokens`, handed to `read`, or the miss that
-    /// [`L0Cache::fill`] completes once the text is encoded. A hit is an entry whose text equals
-    /// `text` byte for byte. `read` runs while the map's shard is held for an entry of at most
+    /// `read` runs while the map's shard is held for an entry of at most
     /// [`L0_HIT_READ_HELD_MAX_IDS`] ids, and on a handle of its own after release for a longer one.
     #[inline]
     pub(crate) fn lookup<T>(
@@ -216,10 +177,7 @@ impl L0Cache {
         }
     }
 
-    /// Removes the least recently used of [`EVICTION_SAMPLE_SIZE`] entries
-    /// drawn uniformly from the index (every entry when the cache holds no
-    /// more than that; the rule is the sampler's, [`Sampler::oldest`]). The
-    /// caller holds the index lock.
+    /// The caller holds the index lock.
     fn evict_one(&self, index: &mut Vec<u64>) {
         let Some(position) = self
             .sampler
@@ -239,10 +197,8 @@ impl L0Cache {
         }
     }
 
-    /// Caches the ids of the text a [`L0Cache::lookup`] missed on, under the
-    /// key that lookup computed: `text` must be the text given to it. The
-    /// text is copied once, into the entry. An entry that would exceed a
-    /// quarter of the byte budget is not cached.
+    /// `text` must be the text given to the lookup that produced `miss`; an entry over a quarter of
+    /// the byte budget is not cached.
     pub(crate) fn fill(&self, miss: L0Miss, text: &str, ids: Vec<TokenIdType>) {
         let L0Miss {
             hash,
@@ -263,10 +219,8 @@ impl L0Cache {
             .index
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // What the slot holds: the same text (a concurrent miss filled it
-        // first; replaced below) or, under the same hash, another text, which
-        // keeps its slot so that every key stays one entry in the map and in
-        // the index.
+        // The slot holds the same text (filled first by a concurrent miss; replaced below) or
+        // another text under the same hash, which keeps its slot so each key stays one entry.
         let replacing = match self.map.get(&hash) {
             Some(resident)
                 if resident.add_special_tokens == add_special_tokens && *resident.text == *text =>
@@ -296,8 +250,7 @@ impl L0Cache {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Caches the ids of `value`; nothing else is kept. The request path uses `L0Cache::lookup` and
-    /// `L0Cache::fill`, which hash the text once between them.
+    /// Caches the ids of `value`; nothing else is kept.
     pub fn insert(&self, key: String, add_special_tokens: bool, value: Encoding) {
         let ids = value.into_token_ids();
         let miss = L0Miss {
@@ -372,7 +325,6 @@ mod tests {
         Encoding::Plain(tokens)
     }
 
-    /// Fills `text` with `ids` ids through a lookup that misses.
     fn filled(cache: &L0Cache, text: &str, ids: usize) {
         let L0Lookup::Miss(miss) = cache.lookup(text, false, Arc::clone) else {
             panic!("an empty cache misses");
@@ -380,8 +332,7 @@ mod tests {
         cache.fill(miss, text, vec![7; ids]);
     }
 
-    /// Whether the shard of `text`'s entry is held: a write probe of the same
-    /// key is refused while a read guard of the shard stands.
+    /// A write probe of the same key is refused while a read guard of the shard stands.
     fn shard_is_held(cache: &L0Cache, text: &str) -> bool {
         match cache.map.try_get_mut(&cache.key(text, false)) {
             TryResult::Locked => true,
@@ -430,7 +381,6 @@ mod tests {
         let text = "a text hit late";
         filled(&cache, text, 3);
         let key = cache.key(text, false);
-        // A hit that read the clock before a later hit stamped the entry.
         let newer = cache.hit_timestamp() + 5;
         cache
             .map
@@ -492,7 +442,6 @@ mod tests {
         cache.insert("a".to_string(), false, mock_encoding(vec![1]));
         cache.insert("b".to_string(), false, mock_encoding(vec![2]));
 
-        // Should evict when adding third
         cache.insert("c".to_string(), false, mock_encoding(vec![3]));
 
         assert_eq!(cache.len(), 2);
@@ -506,7 +455,6 @@ mod tests {
         cache.insert("b".to_string(), false, mock_encoding(vec![2]));
         assert_eq!(cache.len(), 2);
 
-        // An entry under the other flag counts against the same bound.
         cache.insert("c".to_string(), true, mock_encoding(vec![3]));
         assert_eq!(cache.len(), 2, "total entries must not exceed max_entries");
     }
@@ -575,8 +523,6 @@ mod tests {
         assert!(Arc::ptr_eq(&arc1, &arc2));
     }
 
-    /// Approximate LRU keeps an entry that every request hits (a system prompt) while one-off
-    /// inserts are evicted.
     #[test]
     fn test_lru_eviction_keeps_frequently_accessed() {
         let cache = L0Cache::new(4);
@@ -592,7 +538,6 @@ mod tests {
         cache.insert("query_3".to_string(), false, mock_encoding(vec![3]));
         assert_eq!(cache.len(), 4);
 
-        // Each request hits the system prompt, then inserts a one-off query.
         for i in 4..12 {
             let result = cache.get("system_prompt", false);
             assert!(
@@ -622,8 +567,6 @@ mod tests {
         );
     }
 
-    /// Verify that entries without any get() access are evicted before
-    /// entries that have been accessed, even when inserted in the same order.
     #[test]
     fn test_lru_eviction_prefers_untouched_entries() {
         let cache = L0Cache::new(3);
@@ -634,7 +577,6 @@ mod tests {
 
         let _ = cache.get("keep_me", false);
 
-        // Eviction must pick a stale entry, not keep_me.
         cache.insert("new_entry".to_string(), false, mock_encoding(vec![4]));
 
         assert_eq!(cache.len(), 3);
@@ -734,9 +676,6 @@ mod tests {
 
     #[test]
     fn a_hot_set_survives_turnover() {
-        // 100 entries, a hot set of 10 touched every five inserts, 20,000 cold
-        // inserts: 200 turnovers of the cache. With uniform sampling a hot key
-        // is never the oldest of eight; the hot set stays.
         let cache = L0Cache::new(100);
         let hot: Vec<String> = (0..10).map(|i| format!("hot{i}")).collect();
         for key in &hot {
@@ -768,7 +707,6 @@ mod tests {
             panic!("the filled text hits");
         };
         assert_eq!(hit.token_ids(), &[5, 6, 7]);
-        // The other flag value is another key.
         assert!(matches!(
             cache.lookup(text, false, Arc::clone),
             L0Lookup::Miss(_)
@@ -779,8 +717,6 @@ mod tests {
 
     #[test]
     fn texts_that_differ_in_one_byte_are_distinct_entries() {
-        // Long texts whose difference sits at the end or in the middle: each
-        // is its own entry and only its own text hits it.
         let cache = L0Cache::new(10);
         let base = "the same long paragraph, repeated ".repeat(400);
         let variants = [
@@ -812,8 +748,6 @@ mod tests {
 
     #[test]
     fn a_fill_for_a_text_filled_meanwhile_replaces_it_once() {
-        // Two misses on one text (two threads encoding it at once), two fills:
-        // one entry, counted once, holding the later ids.
         let cache = L0Cache::with_limits(10, 100_000);
         let text = "shared prompt";
         let L0Lookup::Miss(first) = cache.lookup(text, false, Arc::clone) else {
@@ -832,10 +766,7 @@ mod tests {
 
     #[test]
     fn two_texts_under_one_key_keep_the_resident_and_never_cross() {
-        // A 64-bit collision cannot be produced on demand, so the misses are
-        // forged with one key: the later text is not cached, the resident
-        // keeps its slot, and a lookup of either text by its real key never
-        // returns the other's ids.
+        // A 64-bit collision cannot be produced on demand, so the misses are forged with one key.
         let cache = L0Cache::new(10);
         let forged = |hash| L0Miss {
             hash,
@@ -855,8 +786,6 @@ mod tests {
 
     #[test]
     fn eviction_tracks_entries_by_key() {
-        // Entries filled through lookup/fill evict like inserted ones: the
-        // index holds one key per entry, and removing a victim frees its bytes.
         let cache = L0Cache::with_limits(3, 1 << 20);
         for i in 0..6u32 {
             let text = format!("prompt {i}");

@@ -9,6 +9,7 @@ const MAX_TOOL_LABELS: usize = 1024;
 
 static TOOL_LABELS: Lazy<BoundedLabels> = Lazy::new(|| BoundedLabels::new(MAX_TOOL_LABELS));
 
+/// The MCP tool name as a metric label: interned, or `other` once `MAX_TOOL_LABELS` names are held.
 pub fn intern_tool_label(tool_name: &str) -> Arc<str> {
     TOOL_LABELS.intern(tool_name)
 }
@@ -134,14 +135,26 @@ pub mod metrics_labels {
     /// failure; the client reads a 422 `constraint_failed`.
     pub const ERROR_CONSTRAINT: &str = "constraint_error";
 
-    // The set is fixed; a failure outside it counts as `other`.
+    // The `reason` label set is fixed; a failure outside it counts as `other`.
+    /// The call or the stream ran past its time bound: the worker answered DEADLINE_EXCEEDED, a
+    /// side was silent past its liveness bound, an upstream call timed out (a 504 or 408).
     pub const REASON_DEADLINE: &str = "deadline";
+    /// The connection to the worker failed under the call: an HTTP/2 or socket fault, a cancel from
+    /// the worker's side, a connect failure, or a relayed body cut short (a 502).
     pub const REASON_TRANSPORT_DISCONNECT: &str = "transport_disconnect";
+    /// The engine finished the request with an error of its own.
     pub const REASON_ENGINE_ERROR: &str = "engine_error";
+    /// The worker answered INTERNAL (not the engine's own report), UNKNOWN or DATA_LOSS, or a 500
+    /// of its own.
     pub const REASON_ENGINE_INTERNAL: &str = "engine_internal";
+    /// The worker answered UNAVAILABLE or a 503 of its own.
     pub const REASON_ENGINE_UNAVAILABLE: &str = "engine_unavailable";
+    /// The worker pushed the request back for capacity (RESOURCE_EXHAUSTED, a 429 of its own).
     pub const REASON_OVERLOADED: &str = "overloaded";
+    /// The gateway's own tenant rate limit refused the request.
     pub const REASON_RATE_LIMITED: &str = "rate_limited";
+    /// The gateway shed the request on a capacity bound of its own (overload protection, a full
+    /// prefill admission queue, or another cap it holds).
     pub const REASON_OVERLOAD_SHED: &str = "overload_shed";
     /// The request waited longer than an admission bound inside the gateway:
     /// the selection queue's timeout, or the prefill admission queue's.
@@ -153,12 +166,21 @@ pub mod metrics_labels {
     /// processing, a compatible prefill/decode pair): a configuration
     /// verdict, not a pool state.
     pub const REASON_NO_CAPABLE_WORKER: &str = "no_capable_worker";
+    /// No worker serves the model the request named.
     pub const REASON_MODEL_NOT_FOUND: &str = "model_not_found";
+    /// The request's own fault: a 400, INVALID_ARGUMENT, FAILED_PRECONDITION, OUT_OF_RANGE, missing
+    /// or malformed credentials.
     pub const REASON_INVALID_REQUEST: &str = "invalid_request";
+    /// The request's media failed (a reference the worker could not fetch within its budget, an
+    /// item over the size limit).
     pub const REASON_MEDIA_FAULT: &str = "media_fault";
+    /// The engine could not continue the request under the request's own constraint.
     pub const REASON_CONSTRAINT_FAILED: &str = "constraint_failed";
+    /// The worker answered, but its answer could not be read.
     pub const REASON_BAD_RESPONSE: &str = "bad_response";
+    /// The gateway's own processing failed.
     pub const REASON_INTERNAL: &str = "internal";
+    /// A failure that fits none of the other `REASON_*` values.
     pub const REASON_OTHER: &str = "other";
 }
 
@@ -188,6 +210,8 @@ pub fn error_reason_for_refused_selection(status: StatusCode) -> &'static str {
     }
 }
 
+/// The kept metric handles of the router's own series, with the worker crate's handle helpers
+/// re-exported.
 pub mod handles {
     use std::cell::RefCell;
 
@@ -221,6 +245,7 @@ pub mod handles {
     }
 }
 
+/// Recorders for the metrics a router emits.
 pub struct Metrics;
 
 impl Metrics {
@@ -301,6 +326,8 @@ impl Metrics {
             );
         });
     }
+    /// Record a router error: its class (`error_type`) and the cause behind it (`reason`, one of
+    /// the `metrics_labels::REASON_*` values).
     pub fn record_router_error(
         router_type: &'static str,
         backend_type: &'static str,

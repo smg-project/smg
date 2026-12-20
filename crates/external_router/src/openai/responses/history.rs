@@ -171,8 +171,7 @@ async fn check_conversation_visible(
     }
 }
 
-/// Fetch one extra item to avoid cutting a conversation exactly at the limit; after a cut or with
-/// hidden rows, omit outputs whose calls are missing.
+/// The extra item fetched tells a cut window from a conversation of exactly the limit.
 async fn conversation_window_items(
     components: &ResponsesComponents,
     conv_id: &ConversationId,

@@ -91,6 +91,7 @@ impl ListenerScheme {
     }
 }
 
+/// Header add/set/remove mutations matching Gateway API `HTTPHeaderFilter`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeaderMutations {
     pub set: Vec<(HeaderName, HeaderValue)>,
@@ -99,6 +100,7 @@ pub struct HeaderMutations {
 }
 
 impl HeaderMutations {
+    /// Applies `set`, then `add`, then `remove` to `headers`.
     pub fn apply(&self, headers: &mut HeaderMap) {
         for (name, value) in &self.set {
             headers.insert(name.clone(), value.clone());
@@ -112,6 +114,7 @@ impl HeaderMutations {
     }
 }
 
+/// Configuration for [`ServiceProxy`] and [`ServiceProxyClient`].
 #[derive(Clone, Debug)]
 pub struct ServiceProxyConfig {
     pub default_timeout: Option<Duration>,
@@ -141,10 +144,12 @@ impl Default for ServiceProxyConfig {
     }
 }
 
+/// Physical upstream target and per-route forwarding options.
 #[derive(Clone, Debug)]
 pub struct ProxyTarget {
     /// A root path `"/"` with no query preserves the incoming raw path and query without
-    /// dot-segment normalization; an explicit path or query takes precedence.
+    /// dot-segment normalization; an explicit path or query takes precedence, and an explicit
+    /// path with no query still carries the incoming query.
     pub upstream_url: Url,
     pub listener_scheme: ListenerScheme,
     pub host_override: Option<String>,
@@ -156,6 +161,8 @@ pub struct ProxyTarget {
 }
 
 impl ProxyTarget {
+    /// Creates a target with default (no-op) header mutations, HTTP listener scheme, and no
+    /// overrides.
     pub fn new(upstream_url: Url) -> Self {
         Self {
             upstream_url,
@@ -167,6 +174,7 @@ impl ProxyTarget {
         }
     }
 
+    /// Sets the trusted downstream [`ListenerScheme`] for this target.
     pub fn with_listener_scheme(mut self, scheme: ListenerScheme) -> Self {
         self.listener_scheme = scheme;
         self
@@ -613,6 +621,7 @@ struct PreparedTargets {
     logical_host: HeaderValue,
 }
 
+/// Reusable hyper HTTP/1.1 & HTTP/2 client for [`ServiceProxy`].
 #[derive(Clone)]
 pub struct ServiceProxyClient {
     connector: HttpsConnector<HttpConnector>,
@@ -637,11 +646,15 @@ impl fmt::Debug for ServiceProxyClient {
 }
 
 impl ServiceProxyClient {
+    /// Builds a client for plaintext HTTP/1.1 and for HTTPS, where ALPN picks HTTP/1.1 or HTTP/2,
+    /// honoring `config`.
     pub fn new(config: &ServiceProxyConfig) -> io::Result<Self> {
         let connector = build_default_connector(config)?;
         Ok(build_proxy_client(config, connector, false, true))
     }
 
+    /// Builds an HTTP/2 prior-knowledge (`h2c` / `h2`) client honoring `config`, suitable for
+    /// cleartext HTTP/2 and gRPC upstream services.
     pub fn http2_prior_knowledge(config: &ServiceProxyConfig) -> io::Result<Self> {
         let connector = build_default_connector(config)?;
         Ok(build_proxy_client(config, connector, true, true))
@@ -972,6 +985,7 @@ fn connect_timeout_error() -> ConnectorError {
     ))
 }
 
+/// Streaming L7 reverse proxy for generic HTTP/1.1 & HTTP/2 upstream services.
 #[derive(Clone, Debug)]
 pub struct ServiceProxy {
     client: ServiceProxyClient,
@@ -979,15 +993,19 @@ pub struct ServiceProxy {
 }
 
 impl ServiceProxy {
+    /// Builds a [`ServiceProxy`] using the default hyper/rustls client configured from `config`.
     pub fn new(config: ServiceProxyConfig) -> io::Result<Self> {
         let client = ServiceProxyClient::new(&config)?;
         Ok(Self { client, config })
     }
 
+    /// Builds a [`ServiceProxy`] backed by a caller-provided [`ServiceProxyClient`].
     pub fn with_client(client: ServiceProxyClient, config: ServiceProxyConfig) -> Self {
         Self { client, config }
     }
 
+    /// Builds a [`ServiceProxy`] configured with a custom rustls [`ClientConfig`] and optional
+    /// fixed TLS [`ServerName`].
     pub fn with_tls_config(
         config: ServiceProxyConfig,
         tls_config: Arc<ClientConfig>,
@@ -997,6 +1015,8 @@ impl ServiceProxy {
         Self { client, config }
     }
 
+    /// Builds a reusable per-backend TLS [`ServiceProxyClient`] inheriting this proxy's connect
+    /// timeout and connection-pool settings.
     pub fn build_tls_client(
         &self,
         tls_config: Arc<ClientConfig>,
@@ -1005,10 +1025,14 @@ impl ServiceProxy {
         ServiceProxyClient::with_tls_config(&self.config, tls_config, server_name)
     }
 
+    /// Forwards `req` to `target` with this proxy's default client; a failure comes back as an
+    /// error response.
     pub async fn forward(&self, req: Request<Body>, target: &ProxyTarget) -> Response<Body> {
         self.forward_with_client(&self.client, req, target).await
     }
 
+    /// Forwards `req` to `target` with `client`, such as a per-backend TLS or HTTP/2
+    /// prior-knowledge client; a failure comes back as an error response.
     pub async fn forward_with_client(
         &self,
         client: &ServiceProxyClient,
@@ -1488,8 +1512,8 @@ pub(crate) fn strip_request_hop_by_hop_headers(headers: &HeaderMap) -> HeaderMap
     filtered
 }
 
-/// Also removes SMG's internal `X-SMG-Error-Code` marker so upstream backends cannot spoof gateway
-/// error codes.
+/// Besides hop-by-hop headers, removes SMG's internal `X-SMG-Error-Code` marker so upstream
+/// backends cannot spoof gateway error codes.
 pub(crate) fn strip_response_hop_by_hop_headers_in_place(headers: &mut HeaderMap) {
     let connection_tokens = collect_connection_tokens(headers);
     let framed_by_transfer_coding = headers.contains_key(TRANSFER_ENCODING);

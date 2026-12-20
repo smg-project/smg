@@ -28,6 +28,7 @@ fn length_finish(prompt_tokens: u32, output: &str) -> proto::GenerateResponse {
 fn spec(max_tokens: u32, prompt_tokens: u32, context_window: Option<u32>) -> MessagesResponseSpec {
     let mut spec = messages_spec(false);
     spec.max_tokens = max_tokens;
+    // Two short of the engine's count, so a window judged on the rendered count fails a case.
     spec.prompt_tokens = prompt_tokens.saturating_sub(2);
     spec.context_window = context_window;
     spec

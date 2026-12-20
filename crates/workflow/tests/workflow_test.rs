@@ -2316,8 +2316,8 @@ async fn a_step_that_skips_in_its_attempt_reads_skipped() {
     );
 }
 
-/// The engine reads the cancel once in its scheduler and once in the step's attempt loop; the
-/// cancel lands between that second read and the attempt's start.
+/// The engine's first cancel read is its scheduler's before it dispatches the step, its second the
+/// step's before the first attempt; the cancel lands between that second read and the attempt.
 #[derive(Clone)]
 struct CancelAfterTheStepsRead {
     inner: InMemoryStore<TestWorkflowData>,

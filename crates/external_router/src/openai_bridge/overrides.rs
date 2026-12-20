@@ -5,6 +5,8 @@ use openai_protocol::responses::ResponseTool;
 use serde_json::Value;
 use smg_mcp::BuiltinToolType;
 
+/// The non-null fields, `type` left out, of the request's declaration of the hosted tool `kind`;
+/// `None` when it declared no such tool or no field.
 pub fn extract_hosted_tool_overrides(
     tools: &[ResponseTool],
     kind: BuiltinToolType,
@@ -25,6 +27,7 @@ pub fn extract_hosted_tool_overrides(
     }
 }
 
+/// Merges `overrides` into the model's tool-call `arguments`; an override wins on a shared key.
 pub fn apply_hosted_tool_overrides(arguments: &mut Value, overrides: &Value) {
     let Value::Object(args_map) = arguments else {
         return;

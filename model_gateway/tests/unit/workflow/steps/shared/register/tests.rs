@@ -328,6 +328,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
     let url = "http://worker:8080";
     let registry = Arc::new(WorkerRegistry::new());
     let mut router_config = RouterConfig::default();
+    // Off the default, so a model left with the default's retries fails the last check.
     router_config.retry.max_retries += 2;
     let app_context = app_context_for_tests(router_config, Arc::clone(&registry));
     let gateway = app_context.router_config.effective_retry_config();

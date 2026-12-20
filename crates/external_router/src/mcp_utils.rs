@@ -18,6 +18,7 @@ use crate::{
     worker::redacted_url,
 };
 
+/// Default maximum tool loop iterations (safety limit).
 pub const DEFAULT_MAX_ITERATIONS: usize = 10;
 
 /// `None` means no restriction. Any explicit `read_only` exposes no tools: without `readOnlyHint`
@@ -33,6 +34,7 @@ pub fn project_allowed_tools(value: Option<&McpAllowedTools>) -> Option<Vec<Stri
     })
 }
 
+/// An MCP server that a request names, as input to [`connect_mcp_servers`].
 pub struct McpServerInput {
     pub label: String,
     pub url: Option<String>,
@@ -41,6 +43,8 @@ pub struct McpServerInput {
     pub allowed_tools: Option<Vec<String>>,
 }
 
+/// Connect each input's HTTP(S) URL, or bind a connected server by label when the URL is absent,
+/// and return the bindings that succeeded.
 pub async fn connect_mcp_servers(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -142,6 +146,7 @@ pub async fn connect_mcp_servers(
     mcp_servers
 }
 
+/// A built-in tool's configured MCP target and output format.
 #[derive(Debug, Clone)]
 pub struct BuiltinToolRouting {
     pub builtin_type: BuiltinToolType,
@@ -150,6 +155,7 @@ pub struct BuiltinToolRouting {
     pub response_format: ResponseFormat,
 }
 
+/// Return routes only for requested built-ins with a configured MCP server.
 pub fn collect_builtin_routing(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -206,6 +212,7 @@ pub fn request_uses_mcp_routing(tools: &[ResponseTool]) -> bool {
         || !extract_builtin_types(tools).is_empty()
 }
 
+/// Function names the request declares itself; a namespace member is `namespace.name`.
 pub fn collect_user_function_names(request: &ResponsesRequest) -> HashSet<String> {
     request
         .tools
@@ -230,7 +237,8 @@ pub fn collect_user_function_names(request: &ResponsesRequest) -> HashSet<String
         .collect()
 }
 
-/// Returns `None` if neither source provides a binding.
+/// Bind the servers of `inputs` plus the configured server of each type in `builtin_types`; `None`
+/// when nothing is bound.
 pub async fn ensure_mcp_servers(
     orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -272,6 +280,8 @@ pub async fn ensure_mcp_servers(
     }
 }
 
+/// Bind the MCP servers and built-in tool servers that Responses `tools` need, via
+/// [`ensure_mcp_servers`]; `None` when nothing is bound.
 pub async fn ensure_request_mcp_client(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,

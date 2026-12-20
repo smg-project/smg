@@ -23,6 +23,7 @@ use crate::{
     },
 };
 
+/// The three stages a profile may bind a plugin as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Filter,
@@ -30,21 +31,32 @@ pub enum Stage {
     Pick,
 }
 
+/// The plugin gave no answer the stage can use, so the stage takes its fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fallback;
 
+/// A plugin bound to one profile, as its stage adapters read it: the decision opened through
+/// [`DecisionScope`] answers all three stages.
 pub trait BoundPlugin: DecisionScope + 'static {
+    /// The plugin's name: the trace and a shed carry it as the stage.
     fn name(&self) -> &'static str;
+    /// What a stage does when the plugin does not answer and the stage has no fallback.
     fn failure(&self) -> Failure;
+    /// What the host must feed for the plugin's stages to mean anything.
     fn needs(&self) -> Needs;
+    /// The kinds of lifecycle event the plugin's row lists: the adapter that forwards the lifecycle
+    /// hands those and no other.
     fn observes(&self) -> EventSet;
     /// `true` for the first scorer or picker made through one binder, so an event reaches the
     /// plugin once at most through them.
     fn take_observer(&self) -> bool;
+    /// The profile binds the plugin as `stage`: an adapter says so when it is made.
     fn bound_to(&self, stage: Stage) {
         let _ = stage;
     }
+    /// The filter's answer: `kept` keeps the positions the plugin kept.
     fn retain(&self, facts: &RequestFacts<'_>, kept: &mut Vec<u32>) -> Result<(), Fallback>;
+    /// Whether the plugin's filter keeps the row at `position`.
     fn keep(&self, facts: &RequestFacts<'_>, position: u32) -> Result<bool, Fallback>;
     /// The result carries the plugin's tie band, or [`TieBand::NORMALIZED`] if the plugin left it
     /// unset.
@@ -54,6 +66,8 @@ pub trait BoundPlugin: DecisionScope + 'static {
         kept: &[u32],
         out: &mut [f32],
     ) -> Result<TieBand, Fallback>;
+    /// The picker's answer over the survivors (`scores[i]` belongs to `kept[i]`): one surviving
+    /// position.
     fn pick(&self, facts: &RequestFacts<'_>, kept: &[u32], scores: &[f32])
         -> Result<u32, Fallback>;
     fn observe_issued(&self, lease: &Lease, decision: &Decision);
@@ -70,11 +84,18 @@ pub trait BoundPlugin: DecisionScope + 'static {
     fn observe_signal(&self, signal: &Signal<'_>);
 }
 
+/// A loaded plugin as a stage catalog takes it
+/// ([`StageRegistry::plugin`](crate::stages::StageRegistry::plugin)).
 pub trait Loaded: Send + Sync + 'static {
+    /// What the plugin binds to one place of a profile.
     type Bound: BoundPlugin;
+    /// The name the plugin was loaded under: a document names the plugin by it.
     fn name(&self) -> &'static str;
+    /// The kinds of lifecycle event the plugin's row lists.
     fn observes(&self) -> EventSet;
+    /// One engine build's hold on the plugin: each call of it makes a bound set for one profile.
     fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<Self::Bound>>;
+    /// Whether the plugin said, when it was loaded, that it serves a stage of `kind`.
     fn serves(&self, kind: StageKind) -> bool {
         let _ = kind;
         true
@@ -145,6 +166,7 @@ impl<B: BoundPlugin> Forwards<B> {
     }
 }
 
+/// Whether the first target of `decision`'s pick names no worker.
 /// A controller lends such a pick with one issue alone: a pair's decode side restored from a
 /// gateway's pages, whose record names no prefill worker.
 fn names_no_prefill(decision: &Decision) -> bool {
@@ -216,6 +238,7 @@ impl<B: BoundPlugin> PluginFilter<B> {
         }
     }
 
+    /// A soft filter steps aside when it would empty the pool.
     pub fn soft(mut self, soft: bool) -> Self {
         self.soft = soft;
         self
@@ -279,6 +302,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
     }
 }
 
+/// The plugin's `score` stage.
 #[derive(Debug)]
 pub struct PluginScorer<B> {
     bound: Arc<B>,
@@ -356,6 +380,8 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
     }
 }
 
+/// The plugin's `pick` stage: the plugin names one surviving position, the host ranks the
+/// alternates behind it by the combined scores.
 #[derive(Debug)]
 pub struct PluginPicker<B> {
     bound: Arc<B>,

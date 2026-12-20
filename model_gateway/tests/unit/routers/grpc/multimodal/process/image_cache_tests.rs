@@ -1099,6 +1099,7 @@ async fn a_one_image_request_views_the_cached_wire() {
             config: &config.config,
         })
         .unwrap();
+    // Not BFloat16: under it even one image takes the batch cache, not the per-image one.
     let wire = Some(EncoderDtype::Float16);
     let ctx = context(&components, &config, spec, model, model, wire, None);
     let uncached = preprocess_batch(&batch, &ctx, None).await.unwrap();

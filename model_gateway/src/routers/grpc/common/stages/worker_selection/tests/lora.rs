@@ -167,7 +167,6 @@ async fn lora_initial_selection_and_retry_stay_on_sglang_in_a_mixed_pool() {
             .unwrap();
     }
     let stage = regular_stage(Arc::clone(&registry));
-    // A salted request keys its namespace by the salt and the adapter.
     for (request, selector, salt) in [
         (RequestType::Generate(Arc::new(serde_json::from_value(serde_json::json!({
             "model": "test-model", "text": "hi", "lora_path": "adapter", "cache_salt": "tenant-salt"

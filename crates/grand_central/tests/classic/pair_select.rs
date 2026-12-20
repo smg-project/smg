@@ -1,5 +1,5 @@
-//! Two workers of two known runtimes never pair, on either wire, because the recorder builds its
-//! index under the lenient pairing mode.
+//! Two workers of two different known runtimes never pair, on either wire, because the recorder
+//! builds its index under the lenient pairing mode.
 
 use serde::Deserialize;
 use serde_json::Value;

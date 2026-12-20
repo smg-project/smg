@@ -6,7 +6,10 @@ pub(crate) use super::framework::admission::booked::{booked, key, DECODE_POOL, F
 use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
-    framework::{admission::booked::Key, Engine, Issuing, Stated},
+    framework::{
+        admission::{booked::Key, Admitted},
+        Engine, Issuing, Stated,
+    },
     view::{tokens_or_text, Session, WorkerId},
 };
 use crate::tracking::{
@@ -451,25 +454,16 @@ fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) ->
     let Some(engine) = hearers.issuing else {
         return;
     };
-    let ends_prefill = matches!(side, None | Some(Side::Prefill));
-    // A decode that stood chosen leaves with its prefill too, or
-    // with a release that names it alone.
-    let ends_decode = matches!(side, None | Some(Side::Decode)) || (chosen && ends_prefill);
+    let (pools, leaves) = released_pools(side, chosen);
+    let (ends_prefill, ends_decode) = (pools & FIRST_POOL != 0, pools & DECODE_POOL != 0);
     let decode = decode.filter(|_| ends_decode);
     if I::BOOKS {
         // Each side the release ends books no part from here. The
         // booking ends ahead of the stages' words: a stage that
         // panics at one leaves none.
-        if ends_prefill && !ends_decode {
-            // The prefill's release alone, its decode not chosen: the
-            // decodes' part leaves as at the prefill's end (`Issuing::left`),
-            // one given up by name included; an issued kept decode's stays.
-            engine.unbooked(held, FIRST_POOL);
+        engine.unbooked(held, pools);
+        if leaves {
             engine.left(held);
-        } else {
-            let first = if ends_prefill { FIRST_POOL } else { 0 };
-            let second = if ends_decode { DECODE_POOL } else { 0 };
-            engine.unbooked(held, first | second);
         }
     }
     if ends_prefill {
@@ -483,6 +477,66 @@ fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) ->
     }
     if let Some(decode) = decode.filter(|_| !chosen) {
         engine.released_stages(&decode, reason);
+    }
+}
+
+/// The pools a pair's release naming `side` ends its booking on, one for each side it ends, and
+/// whether the decodes' part then leaves as at the prefill's end ([`Issuing::left`]): at the
+/// prefill's release alone, where one given up by name leaves and an issued kept decode's stays.
+fn released_pools(side: Option<Side>, chosen: bool) -> (u8, bool) {
+    let ends_prefill = matches!(side, None | Some(Side::Prefill));
+    // A decode that stood chosen leaves with its prefill too.
+    let ends_decode = matches!(side, None | Some(Side::Decode)) || (chosen && ends_prefill);
+    let first = if ends_prefill { FIRST_POOL } else { 0 };
+    let second = if ends_decode { DECODE_POOL } else { 0 };
+    (first | second, ends_prefill && !ends_decode)
+}
+
+/// What a word told behind a later document ends of its request's booking: the key, the pools
+/// ended, and whether the decodes' part leaves as at the prefill's end. `None` for a word that
+/// ends no part, so the caller reads no index and enters no catch.
+#[cold]
+pub(crate) fn ends_behind(held: &HeldDecision<'_>, said: Said) -> Option<(Key, u8, bool)> {
+    let pair = match held.lease.side {
+        Side::Single => false,
+        Side::Prefill => true,
+        Side::Decode | Side::Encode => return None,
+    };
+    let (pools, leaves) = match said {
+        Said::Dispatched(dispatch, _) => match (pair, dispatch.side) {
+            (false, _) | (true, Side::Prefill) => (FIRST_POOL, false),
+            (true, Side::Decode) => (DECODE_POOL, false),
+            (true, Side::Single | Side::Encode) => return None,
+        },
+        Said::Completed(outcome) if pair && outcome.side == Side::Prefill => (0, true),
+        Said::Completed(_) => return None,
+        Said::Released(..) if !pair => (FIRST_POOL, false),
+        Said::Released(side, _) => match released_pools(side, held.decode.chosen) {
+            (0, false) => return None,
+            ended => ended,
+        },
+    };
+    Some((booked(held.decision, held.lease)?, pools, leaves))
+}
+
+/// Ends what [`ends_behind`] found of a request's booking in `admitted`, its lease's own
+/// document's, as [`single`] and [`pair`] do. A dispatch ends its side's part with no send:
+/// the engine in force counts that send.
+#[cold]
+#[inline(never)]
+pub(crate) fn unbooked_behind(
+    admitted: &Admitted,
+    held: &HeldDecision<'_>,
+    said: Said,
+    (key, pools, leaves): (Key, u8, bool),
+) {
+    match said {
+        Said::Dispatched(..) => admitted.unbook(key, pools),
+        Said::Completed(_) => {}
+        Said::Released(..) => admitted.ended(held, pools),
+    }
+    if leaves {
+        admitted.left(held);
     }
 }
 

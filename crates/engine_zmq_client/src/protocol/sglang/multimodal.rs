@@ -19,7 +19,9 @@ use crate::{
     protocol::positional::{drain_trailing, next_field},
 };
 
+/// The name the plugin declares the field order of the scheduler's multimodal payload under.
 pub const MULTIMODAL_PROCESSOR_OUTPUT_NAME: &str = "MultimodalProcessorOutput";
+/// The name the plugin declares the field order of one item of that payload under.
 pub const MULTIMODAL_DATA_ITEM_NAME: &str = "MultimodalDataItem";
 
 /// The scheduler fills the slots after `im_token_id` with its defaults (an `array_like` struct
@@ -27,6 +29,8 @@ pub const MULTIMODAL_DATA_ITEM_NAME: &str = "MultimodalDataItem";
 pub const PROCESSOR_OUTPUT_WIRE_FIELDS: [&str; 4] =
     ["mm_items", "input_ids", "padded_input_ids", "im_token_id"];
 
+/// The leading `MultimodalProcessorOutput` fields sent for videos: through `video_token_id`, so the
+/// scheduler replaces the video placeholders.
 pub const VIDEO_PROCESSOR_OUTPUT_WIRE_FIELDS: [&str; 9] = [
     "mm_items",
     "input_ids",
@@ -39,6 +43,7 @@ pub const VIDEO_PROCESSOR_OUTPUT_WIRE_FIELDS: [&str; 9] = [
     "video_token_id",
 ];
 
+/// The scheduler's field order of `MultimodalDataItem`, as this encoder fills it.
 pub const DATA_ITEM_WIRE_FIELDS: [&str; 9] = [
     "modality",
     "hash",
@@ -54,7 +59,8 @@ pub const DATA_ITEM_WIRE_FIELDS: [&str; 9] = [
 /// Must match SGLang's `msgpack_utils._MSGPACK_EXT_TORCH_TENSOR`.
 const EXT_TORCH_TENSOR: i8 = 2;
 /// Payload is the msgpack list `[shape, dtype, index]`, the index one-based; kept above the
-/// engine's own extension types (1 through 5), which the plugin hands to the engine's hook.
+/// engine's own extension types (1 through 5), which the plugin hands to the engine's hook. An
+/// extension, not a plain list: the scheduler's decoder hooks every extension but no plain value.
 pub const EXT_TENSOR_FRAME: i8 = 100;
 /// `MultimodalInputFormat.NORMAL`: the processor's raw features, not precomputed embeddings.
 const FORMAT_NORMAL: u8 = 1;
@@ -71,6 +77,7 @@ const DTYPES: [(&str, usize); 6] = [
     ("uint32", 4),
 ];
 
+/// The element size of a dtype name this wire carries; `None` for any other.
 pub fn dtype_element_size(dtype: &str) -> Option<usize> {
     DTYPES
         .iter()
@@ -253,6 +260,8 @@ impl TensorFields for SglangWireTensor {
     }
 }
 
+/// One multimodal item, sent as the scheduler's `MultimodalDataItem` positional array in
+/// [`DATA_ITEM_WIRE_FIELDS`] order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SglangWireMmItem {
     pub modality: SglangWireModality,
@@ -332,6 +341,8 @@ impl<'de> Deserialize<'de> for SglangWireMmItem {
     }
 }
 
+/// The request's multimodal payload, sent as the leading fields of the scheduler's
+/// `MultimodalProcessorOutput`: through `im_token_id`, or through `video_token_id` for videos.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SglangWireMmInputs {
     pub mm_items: Vec<SglangWireMmItem>,

@@ -20,6 +20,7 @@ pub struct WorkerData {
 }
 
 impl WorkerData {
+    /// The host's worker data from its parts, unchecked.
     #[must_use]
     pub fn of(
         registry: Arc<dyn Members>,

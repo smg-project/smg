@@ -9,7 +9,7 @@ use super::{
 };
 use crate::config::PowerOfTwoLoadMetric;
 
-/// Power-of-two choices: score two distinct healthy workers sampled uniformly like
+/// Power-of-two choices: sample two distinct healthy workers uniformly and score them like
 /// [`LeastLoadPolicy`]; `LeastRequests` and `ResidentTokens` walk every eligible worker on every
 /// pick.
 #[derive(Debug)]
@@ -39,8 +39,8 @@ fn fewest_of_pair<'a>(workers: &[Arc<dyn Worker>], pair: &'a [usize; 2]) -> &'a 
     }
 }
 
-/// A lower count starts the list over and an equal one joins it, in one pass, so concurrent
-/// dispatches cannot empty the result.
+/// Each count is read once (a lower one starts the list over, an equal one joins it), so
+/// concurrent dispatches cannot empty the result.
 fn fewest_in_flight(workers: &[Arc<dyn Worker>], candidates: &[usize]) -> Vec<usize> {
     let mut fewest = usize::MAX;
     let mut ties = Vec::new();

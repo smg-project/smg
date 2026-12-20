@@ -263,8 +263,8 @@ impl Measure {
         ..Self::NONE
     };
 
-    /// A share of the load limit's whole ceiling and the part: far over what its additions round
-    /// by, far under any part.
+    /// What a sum of the judgment may be off by, as a share of the whole ceiling and the part: far
+    /// over what its additions round by, far under any part.
     const ROUNDING: f64 = 1e-9;
 
     #[inline(always)]
@@ -622,6 +622,10 @@ pub(crate) enum Key {
     Lease(u64),
 }
 
+/// A booking as a word names it apart from its lease: the lease's generation, whose document
+/// keeps the booking, and the booking's key in that document's table.
+pub(crate) type BookingKey = (u64, Key);
+
 /// The pool of a plan's one list, and of a pair's prefills, as a booking
 /// on an admission's load limits names its pools: the pool a single's word or a
 /// prefill's ends a booking on.
@@ -841,7 +845,8 @@ impl Admitted {
         [first, second]
     }
 
-    /// Where the part did not stand on that worker, the caller counts the send on its worker.
+    /// Returns whether the part stood on `went`; where it did not, the caller counts the send on
+    /// its worker.
     pub(crate) fn sent_booked(
         &self,
         key: Key,
@@ -879,7 +884,7 @@ impl Admitted {
     /// Ends the booking under `key` on those of `pools` it still books:
     /// its part leaves their load limits. A pool ends once, whatever word says
     /// it again, and a key that keeps no booking ends nothing: a lease of
-    /// an earlier document's engine, or a request that booked none. What
+    /// another document's engine, or a request that booked none. What
     /// the limits charged the request stands until its own end.
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
         self.end(key, pools, false);

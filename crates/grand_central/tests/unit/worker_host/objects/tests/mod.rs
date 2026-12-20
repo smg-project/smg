@@ -660,7 +660,7 @@ pub(crate) fn stored_chain(
     })
 }
 
-/// `chain` and `contents` must match `stored_chain`.
+/// `chain` and `contents` must be the `sequence` and `contents` given to `stored_chain`.
 #[cfg(feature = "controller")]
 pub(crate) fn stored_state_group(
     tables: &KvTables,

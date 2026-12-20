@@ -6,7 +6,8 @@ use super::*;
 use crate::test_support::{ready_worker, BasicWorkerBuilder, WorkerRegistry};
 
 /// Runs `step` on another thread, stops it on the worker's publish lock once `reached` is true, and
-/// sets the worker overloaded there. Returns whether the set took.
+/// sets the worker overloaded there where the edge lock is free, else once `step` has ended.
+/// Returns whether the set took.
 fn set_overloaded_mid_step(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
