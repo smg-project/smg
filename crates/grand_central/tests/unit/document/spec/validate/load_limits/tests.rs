@@ -391,7 +391,8 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
-    // Apply the `mean_prefill_tokens` floor (default 1,024) to both, then cap at the prompt size.
+    // Apply the `mean_prefill_tokens` floor (default 1,024) to requests and sends, then cap at the
+    // prompt size.
     let left = || json!({ "single": [{ "limit": 4000, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let load_limits_of = |applied: &AppliedSpec| {
         let admitted = applied.engine().admitted();

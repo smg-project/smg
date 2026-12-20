@@ -1,6 +1,7 @@
 //! The worker's wire types: what a worker is on the gateway's admin API and in its registry, the
 //! model card a worker serves, and the entry a card becomes in a model listing.
 
+/// Default model identifier used when no model is specified.
 pub const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "runtime")]
@@ -37,6 +38,8 @@ pub mod worker;
 #[cfg(feature = "workflow")]
 pub mod workflow;
 
+/// The messages every engine's gRPC service shares (`proto/common.proto`, package
+/// `smg.grpc.common`).
 #[cfg(feature = "proto")]
 pub mod common_proto {
     #![allow(

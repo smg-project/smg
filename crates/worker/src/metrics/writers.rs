@@ -27,6 +27,7 @@ pub const KV_EVENT_APPLY_SECONDS: &str = "smg_kv_event_apply_seconds";
 static STRING_INTERNER: Lazy<DashMap<String, Arc<str>, FxBuildHasher>> =
     Lazy::new(|| DashMap::with_hasher(FxBuildHasher));
 
+/// Intern a string, returning a cheaply-cloneable `Arc<str>`.
 pub fn intern_string(s: &str) -> Arc<str> {
     if let Some(entry) = STRING_INTERNER.get(s) {
         return Arc::clone(entry.value());
@@ -54,17 +55,22 @@ pub fn interner_size() -> usize {
     STRING_INTERNER.len()
 }
 
+/// Whether `s` is a label the interner holds.
 #[cfg(any(test, feature = "test-util"))]
 pub fn is_interned(s: &str) -> bool {
     STRING_INTERNER.contains_key(s)
 }
 
+/// The handles a worker's request, circuit-breaker and engine-load records go through, held by what
+/// writes them (the worker, its breaker, its routing-key load), so a record hashes no address.
 pub struct WorkerHandles {
     url: String,
     kept: ArcSwap<handles::Kept>,
 }
 
 impl WorkerHandles {
+    /// An empty set for the worker at `url`: a handle is built by the first record that needs it,
+    /// so the series that exist are the ones written.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
@@ -72,6 +78,7 @@ impl WorkerHandles {
         }
     }
 
+    /// The worker URL the set's series carry.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -439,6 +446,7 @@ mod handles {
     }
 }
 
+/// Describes the series this module writes.
 pub fn describe_series() {
     describe_gauge!(
         "smg_worker_pool_size",
@@ -715,6 +723,7 @@ pub fn describe_series() {
     );
 }
 
+/// The chain index's shape and memory as [`Metrics::set_kv_index_chain_stats`] publishes them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KvIndexChainStats {
     pub runs_live: usize,
@@ -728,9 +737,12 @@ pub struct KvIndexChainStats {
     pub cap_refusals: usize,
 }
 
+/// The worker's metric writers.
 pub struct Metrics;
 
 impl Metrics {
+    /// Count a PD rendezvous failure by `side`, the worker type whose rendezvous failed, and
+    /// `phase`, the step that failed.
     pub fn record_pd_rendezvous_failure(side: &'static str, phase: &'static str) {
         counter!(
             "smg_pd_rendezvous_failures_total",
@@ -765,11 +777,13 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Set the count of workers a model currently has vetoed by the absolute overload guard.
     pub fn set_workers_overloaded(model_id: &str, count: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_workers_overloaded", "model" => model).set(count as f64);
     }
 
+    /// A request dispatched to a worker (each attempt, each PD side), counted at the send.
     pub fn record_worker_request(worker: &dyn Worker) {
         let (worker_url, model_id) = (worker.url(), worker.model_id());
         let Some(kept) = worker.metric_handles().and_then(WorkerHandles::kept) else {
@@ -791,6 +805,8 @@ impl Metrics {
         }
     }
 
+    /// A worker registered: its request counter exists from zero, so a worker that gets no traffic
+    /// shows as such instead of being absent.
     pub fn init_worker_requests(worker_url: &str, model_id: &str) {
         Self::worker_requests(worker_url, intern_model_label(model_id)).increment(0);
     }
@@ -853,6 +869,7 @@ impl Metrics {
         );
     }
 
+    /// Flip the liveness veto gauge for a worker; count the transition when the veto is set.
     pub fn set_worker_stalled(worker_url: &str, reason: &'static str, stalled: bool) {
         let worker = intern_string(worker_url);
         gauge!(
@@ -880,6 +897,8 @@ impl Metrics {
         .set(tokens as f64);
     }
 
+    /// Set one `smg_worker_state` series of a worker: 1 on the state and reason it is on, 0 on the
+    /// pair it left.
     pub fn set_worker_state(
         worker_url: &str,
         state: &'static str,
@@ -979,6 +998,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Count a KV event stream connecting, the first time and at every reconnect.
     pub fn record_kv_event_subscription(worker_url: &str) {
         counter!(
             "smg_kv_event_subscriptions_total",
@@ -987,6 +1007,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Count a KV event stream that failed after it connected, by the error's gRPC status code.
     pub fn record_kv_event_stream_error(worker_url: &str, error: &'static str) {
         counter!(
             "smg_kv_event_stream_errors_total",
@@ -996,11 +1017,15 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Set whether a worker's backend serves no KV events (`UNIMPLEMENTED` or a latched
+    /// `FAILED_PRECONDITION` relay failure).
     pub fn set_kv_events_unavailable(worker_url: &str, unavailable: bool) {
         gauge!("smg_kv_events_unavailable", "worker" => intern_string(worker_url))
             .set(if unavailable { 1.0 } else { 0.0 });
     }
 
+    /// Count the named values a pushed load record or a polled answer stated that the report
+    /// dropped at a bound.
     pub fn record_engine_load_values_dropped(worker_url: &str, dropped: usize) {
         counter!(
             "smg_engine_load_values_dropped_total",
@@ -1009,6 +1034,7 @@ impl Metrics {
         .increment(dropped as u64);
     }
 
+    /// One load-monitor tick decision for a worker (see `PollMode`).
     pub fn record_engine_load_poll(worker_url: &str, mode: &'static str) {
         counter!(
             "smg_engine_load_polls_total",
@@ -1026,6 +1052,7 @@ impl Metrics {
         }
     }
 
+    /// Count a KV event batch by what the subscriber did with it.
     pub fn record_kv_event_batch(worker_url: &str, disposition: &'static str) {
         Self::with_kv_event_handles(worker_url, |kept| {
             Self::count_kv_event_batch(kept, worker_url, disposition);
@@ -1052,6 +1079,8 @@ impl Metrics {
         );
     }
 
+    /// Record one batch's KV-event series through one lookup of the worker's handles: applied
+    /// blocks, lag, disposition, and the apply time and index-blocks gauge when given.
     #[expect(
         clippy::too_many_arguments,
         reason = "combines the batch's four event metrics with apply latency and index blocks into one TLS handle lookup"
@@ -1119,6 +1148,7 @@ impl Metrics {
             .increment(1);
     }
 
+    /// Count a sequence gap and the batches it skipped.
     pub fn record_kv_event_gap(worker_url: &str, outcome: &'static str, missed: u64) {
         let worker_interned = intern_string(worker_url);
         counter!(
@@ -1133,6 +1163,7 @@ impl Metrics {
         }
     }
 
+    /// Count the batches of a gap that no replay will bring, its pending replay dropped.
     pub fn record_kv_event_missed_batches(worker_url: &str, missed: u64) {
         if missed > 0 {
             counter!("smg_kv_event_missed_batches_total", "worker" => intern_string(worker_url))
@@ -1140,6 +1171,7 @@ impl Metrics {
         }
     }
 
+    /// Count a rank resync (its index state dropped) by reason.
     pub fn record_kv_event_resync(worker_url: &str, reason: &'static str) {
         counter!(
             "smg_kv_event_resyncs_total",
@@ -1149,6 +1181,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Observe how old a batch was when it was applied.
     pub fn record_kv_event_lag(worker_url: &str, seconds: f64) {
         Self::with_kv_event_handles(worker_url, |kept| {
             Self::observe_kv_event_lag(kept, worker_url, seconds);
@@ -1163,6 +1196,8 @@ impl Metrics {
             .record(seconds);
     }
 
+    /// Count the blocks an applied batch's events named (`stored` or `removed`), before the
+    /// monitor's tier and group filters: the rate the index is offered.
     pub fn record_kv_event_blocks(worker_url: &str, op: &'static str, blocks: usize) {
         Self::with_kv_event_handles(worker_url, |kept| {
             Self::count_kv_event_blocks(kept, worker_url, op, blocks);
@@ -1187,6 +1222,8 @@ impl Metrics {
             .increment(blocks as u64);
     }
 
+    /// Count the stores a batch placed without their parent (as new chains from the root) and the
+    /// blocks they carried.
     pub fn record_kv_event_parentless(worker_url: &str, stores: u64, blocks: u64) {
         let worker = intern_string(worker_url);
         counter!("smg_kv_event_parentless_stores_total", "worker" => worker.clone())
@@ -1194,6 +1231,8 @@ impl Metrics {
         counter!("smg_kv_event_parentless_blocks_total", "worker" => worker).increment(blocks);
     }
 
+    /// Count the stores a batch had declined at an arena cap (a run's fan-out or length) and the
+    /// blocks they left out of the index.
     pub fn record_kv_event_cap_refused(worker_url: &str, stores: u64, blocks: u64) {
         let worker = intern_string(worker_url);
         counter!("smg_kv_event_cap_refused_stores_total", "worker" => worker.clone())
@@ -1201,6 +1240,8 @@ impl Metrics {
         counter!("smg_kv_event_cap_refused_blocks_total", "worker" => worker).increment(blocks);
     }
 
+    /// Count the stores a batch left out of the index as narrower than the worker's block of
+    /// record, and the blocks they carried.
     pub fn record_kv_event_sub_block(worker_url: &str, stores: u64, blocks: u64) {
         let worker = intern_string(worker_url);
         counter!("smg_kv_event_sub_block_stores_total", "worker" => worker.clone())
@@ -1208,12 +1249,14 @@ impl Metrics {
         counter!("smg_kv_event_sub_block_blocks_total", "worker" => worker).increment(blocks);
     }
 
+    /// Time to apply one batch to the index.
     pub fn record_kv_event_apply(worker_url: &str, seconds: f64) {
         Self::with_kv_event_handles(worker_url, |kept| {
             Self::observe_kv_event_apply(kept, worker_url, seconds);
         });
     }
 
+    /// Set the count of the worker's ranks whose index may be stale.
     pub fn set_kv_event_degraded_ranks(worker_url: &str, count: usize) {
         gauge!("smg_kv_event_degraded_ranks", "worker" => intern_string(worker_url))
             .set(count as f64);
@@ -1226,12 +1269,15 @@ impl Metrics {
         });
     }
 
+    /// Publish a model's KV index size: memberships across workers and distinct entries.
     pub fn set_kv_index_size(model_id: &str, memberships: usize, entries: usize) {
         let model = intern_string(model_id);
         gauge!("smg_kv_index_memberships", "model" => model.clone()).set(memberships as f64);
         gauge!("smg_kv_index_entries", "model" => model).set(entries as f64);
     }
 
+    /// Publish the chain index's shape and memory for a model, from the counters its holder copied:
+    /// live runs and blocks, arena and slab bytes, moved hashes and engine conflicts.
     pub fn set_kv_index_chain_stats(model_id: &str, stats: &KvIndexChainStats) {
         let model = intern_string(model_id);
         gauge!("smg_kv_index_runs_live", "model" => model.clone()).set(stats.runs_live as f64);
@@ -1259,6 +1305,7 @@ impl Metrics {
         .set(state_code as f64);
     }
 
+    /// Record circuit breaker state transition.
     pub fn record_worker_cb_transition(worker: &str, from: &'static str, to: &'static str) {
         let worker_interned = intern_string(worker);
         counter!(
@@ -1270,6 +1317,8 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Publish a circuit breaker transition counter at zero, so the series exists before the
+    /// breaker first makes that transition.
     pub fn init_worker_cb_transition(worker: &str, from: &'static str, to: &'static str) {
         let worker_interned = intern_string(worker);
         counter!(
@@ -1281,6 +1330,8 @@ impl Metrics {
         .absolute(0);
     }
 
+    /// Count a circuit breaker outcome of `worker`, through the handle it keeps when handles are
+    /// kept.
     pub fn record_worker_cb_outcome(worker: &WorkerHandles, outcome: &'static str) {
         Self::count_worker_cb_outcome(worker.kept().as_deref().map(Arc::as_ref), worker, outcome);
     }
@@ -1331,6 +1382,8 @@ impl Metrics {
         }
     }
 
+    /// Record an open circuit breaker put on trial (half-open) by the worker's return to health
+    /// rather than by its timeout.
     pub fn record_worker_cb_health_readmission(worker: &str) {
         let worker_interned = intern_string(worker);
         counter!(
@@ -1340,6 +1393,8 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Publish the health-readmission counter at zero, so the series exists before the worker's
+    /// first return.
     pub fn init_worker_cb_health_readmissions(worker: &str) {
         let worker_interned = intern_string(worker);
         counter!(
@@ -1349,6 +1404,7 @@ impl Metrics {
         .absolute(0);
     }
 
+    /// Set circuit breaker consecutive failures.
     pub fn set_worker_cb_consecutive_failures(worker: &WorkerHandles, count: u32) {
         Self::set_worker_gauge(
             worker,
@@ -1358,6 +1414,7 @@ impl Metrics {
         );
     }
 
+    /// Set circuit breaker consecutive successes.
     pub fn set_worker_cb_consecutive_successes(worker: &WorkerHandles, count: u32) {
         Self::set_worker_gauge(
             worker,
@@ -1381,6 +1438,8 @@ impl Metrics {
         )
     }
 
+    /// Re-export a worker's `GetLoads` snapshot as `smg_engine_*` gauges: every current rank
+    /// (`!verdict_excluded`) the report carries.
     pub fn record_engine_load(
         worker: &dyn Worker,
         model_id: &str,
@@ -1416,6 +1475,8 @@ impl Metrics {
         }
     }
 
+    /// Re-export one rank's figures as its `smg_engine_*` gauges, unless the rank is
+    /// `verdict_excluded`.
     pub fn record_engine_rank_load(
         worker: &dyn Worker,
         model_id: &str,
@@ -1572,6 +1633,8 @@ impl Metrics {
         }
     }
 
+    /// A worker registered at `worker_url`: its series record again if the address was retired by
+    /// an earlier removal.
     pub fn worker_registered(worker_url: &str) {
         let _registering = handles::REGISTRATION.lock();
         if series::installed().is_some_and(|store| store.activate(worker_url)) {
@@ -1579,12 +1642,16 @@ impl Metrics {
         }
     }
 
+    /// `worker` was replaced at `worker_url`: a later removal of the address also drops its writes
+    /// until no handle holds it.
     pub fn worker_replaced(worker_url: &str, worker: Weak<dyn Worker>) {
         if let Some(store) = series::installed() {
             store.replaced(worker_url, worker);
         }
     }
 
+    /// Drops the series labelled `worker_url`, whose registration was removed, and its later
+    /// writes until the address registers again or no handle holds `worker`.
     pub fn remove_worker_metrics(worker_url: &str, worker: Weak<dyn Worker>) {
         if let Some(store) = series::installed() {
             store.retire(worker_url, worker);

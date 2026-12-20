@@ -70,6 +70,7 @@ fn append_new_ids<T: Copy + Eq + Hash>(ids: &mut Vec<T>, new_ids: impl IntoItera
     }
 }
 
+/// The TokenSpeed equivalent of [`take_vllm_string_stops`].
 pub fn take_tokenspeed_string_stops(
     params: &mut tokenspeed_proto::SamplingParams,
     tokenizer: Option<&Arc<dyn Tokenizer>>,
@@ -79,6 +80,8 @@ pub fn take_tokenspeed_string_stops(
     stops
 }
 
+/// Remove and return the stop strings for the caller to match, adding each single-token stop's id
+/// to `stop_token_ids`.
 pub fn take_vllm_string_stops(
     params: &mut vllm::SamplingParams,
     tokenizer: Option<&Arc<dyn Tokenizer>>,

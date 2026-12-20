@@ -14,6 +14,7 @@ use crate::{
     tracking::lease::{Lease, ReleaseReason, Said, Side},
 };
 
+/// The state of a single's lease or of one side of a pair's lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LeaseState {
@@ -29,16 +30,19 @@ pub enum LeaseState {
 }
 
 impl LeaseState {
+    /// Whether this is a pair's decode side chosen but not yet issued ([`LeaseState::Chosen`]).
     pub const fn is_chosen(self) -> bool {
         matches!(self, Self::Chosen)
     }
 
+    /// Whether the lease is issued or dispatched, so a later frame can still move it.
     pub const fn is_live(self) -> bool {
         matches!(self, Self::Issued | Self::Dispatched { .. })
     }
 
     pub const ISSUED: Self = Self::Issued;
 
+    /// Whether the lease still waits for its dispatch.
     pub fn is_issued(self) -> bool {
         matches!(self, Self::Issued)
     }
@@ -64,6 +68,7 @@ impl PickRecord {
     #[cfg(feature = "controller")]
     const ISSUE_COUNTED: u8 = 1 << 2;
 
+    /// What a record keeps of the pick `targets`.
     pub fn of(targets: &Targets) -> Self {
         let mut picked = Self::default();
         for (target, rank) in targets.iter().zip(picked.ranks.iter_mut()) {
@@ -114,6 +119,8 @@ impl PickRecord {
         self
     }
 
+    /// What a pair's decode side keeps of the pick `targets`: the decode of each target behind the
+    /// first and every target's decode rank.
     pub fn of_decodes(targets: &Targets) -> Self {
         let mut picked = Self::default();
         let decodes = || targets.iter().map(|target| target.pair.unwrap_or_default());
@@ -163,6 +170,8 @@ pub struct DecodeSide {
 }
 
 impl DecodeSide {
+    /// The worker and the rank a `Dispatched` on the side names by its target `index`: the side's
+    /// target at its own index, else the decode of the pick's target at that index.
     pub fn target_at(&self, index: u8) -> Option<(WorkerId, u16)> {
         self.picked.at(self.target, self.target_index, index)
     }
@@ -194,6 +203,7 @@ impl DecodeSide {
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct DecodeMark;
 
+/// One lease as the store holds it: a single's whole, or the prefill part of a pair's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_structs,
@@ -253,6 +263,8 @@ pub struct Sides {
 }
 
 impl Sides {
+    /// The worker and the rank a `Dispatched` on `side` names by its target `index`: on a pair's
+    /// decode side the decode of that target, else [`LeaseRecord::target_at`].
     pub fn target_of(&self, side: Side, index: u8) -> Option<(WorkerId, u16)> {
         match self.decode {
             Some(decode) if side == Side::Decode => decode.target_at(index),
@@ -271,6 +283,8 @@ impl Sides {
         places.find_map(|(at, held)| (held == named).then_some(at))
     }
 
+    /// The lease on `side` and that side's state; a pair's lease answers `None` for a side other
+    /// than prefill or decode.
     pub fn side(&self, side: Side) -> Option<(Lease, LeaseState)> {
         let record = &self.record;
         let Some(decode) = self.decode else {
@@ -348,6 +362,8 @@ impl Sides {
         targets
     }
 
+    /// Calls `told` with a single's lease for `said` as a host holding its decision would lend it
+    /// ([`HeldDecision`]); `None` for a pair's lease or a dispatch to no recorded target.
     #[inline]
     pub fn with_held_single<R>(
         &self,
@@ -397,6 +413,8 @@ impl Sides {
         }))
     }
 
+    /// Calls `told` with a pair's lease as a host holding its decision would lend it
+    /// ([`HeldDecision`]), its parts as they stood before `said`; does nothing for a single's.
     pub fn with_held_pair(&self, said: Said, mut told: impl FnMut(&HeldDecision<'_>, Said)) {
         let Some(decode) = &self.decode else {
             return;
@@ -477,6 +495,7 @@ impl Sides {
         let named_chosen = side.chosen && matches!(said, Said::Released(Some(Side::Decode), _));
         let ends_decode = ends(Side::Decode) && (decode.state.is_live() || named_chosen);
         if ends_prefill && ends_decode {
+            // Lent once, as said: the session table then hears both sides ahead of any stage.
             let pick = first_alone(decode.target);
             lend(&pick, lease.target_index, target, said);
             return;
@@ -595,6 +614,7 @@ const fn lent_pick(targets: Targets, generation: u64) -> Decision {
     })
 }
 
+/// Why a lease was not recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LeaseRefused {
@@ -604,7 +624,8 @@ pub enum LeaseRefused {
     Duplicate,
     /// Equal terms say the term itself mints no more.
     Unminted { lease: u64, store: u64 },
-    /// Taken once a claim settles it; a store of one file never refuses so.
+    /// The id's file is not settled yet; the lease is taken once a claim settles it. A store of one
+    /// file never refuses so.
     Unclaimed,
     /// Controller only: neither the decision's world nor the store lists a side's worker, the store
     /// at the decision's term or a decode call's lease still taking a decode. No id minted.

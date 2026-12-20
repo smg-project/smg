@@ -9,6 +9,8 @@ use crate::engine::{
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
+/// Ask it only of a list of two rows or more with no engine's ranks, every worker of which
+/// stands: there no row is refused, so the draw's pick is [`decide`]'s.
 pub(crate) fn pick_drawn(
     engine: &Engine,
     pool: &PoolRecords,
@@ -190,6 +192,8 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
+        // The word is read only where the pass kept every row; held to places, it keeps them all
+        // only where the places are the whole list, every row written then.
         if engine.turns_a_set() {
             self.say_whole(rows, scratch);
         }
@@ -338,8 +342,8 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     let decide = move |buffers: &mut Buffers| {
         let (rows, scratch) = buffers.ready::<true>(live);
         let unsaid = pool.facts(live, false);
-        // A draw is asked only where no filter refuses a row (else its pick may differ from the
-        // pass's), of no session key and no list with ranks.
+        // Under the draw floor, a draw is asked only where no filter refuses a row (else its pick
+        // may differ from the pass's), of no session key and no list with ranks.
         let drawn = if RETRY {
             match pool.retried(engine, workers, live, facts, &unsaid, cx) {
                 ControlFlow::Break(decision) => return decision,

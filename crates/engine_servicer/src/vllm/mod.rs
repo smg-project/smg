@@ -43,6 +43,7 @@ pub(crate) const SERVER_TYPE: &str = "vllm-grpc";
 const WIRE: &str = "vllm";
 const HEALTHY: &str = "Health";
 
+/// What `GetModelInfo` reports.
 #[derive(Debug, Clone, Default)]
 pub struct VllmModelInfo {
     pub model_path: String,
@@ -153,6 +154,7 @@ pub(super) fn ranks_launched_here(
     data_parallel_size_local.or_else(|| (locality == EndpointLocality::CrossHostTcp).then_some(0))
 }
 
+/// How to bind, where the engine dials in, and what to advertise.
 #[derive(Clone)]
 pub struct VllmServicerConfig {
     pub servicer: ServicerConfig,
@@ -222,16 +224,20 @@ impl State {
     }
 }
 
+/// A running Rust vLLM servicer.
 pub struct VllmServicerServer {
     server: servicer::Server,
     state: Arc<State>,
 }
 
 impl VllmServicerServer {
+    /// Validate, bind, and serve on a dedicated runtime thread.
     pub fn start(config: VllmServicerConfig) -> Result<Self, ServicerError> {
         Self::start_inner(config, None)
     }
 
+    /// [`Self::start`] with a tokenizer the caller already loaded, used instead of loading one from
+    /// `tokenizer_dir`.
     pub fn start_with_tokenizer(
         config: VllmServicerConfig,
         tokenizer: Arc<dyn Tokenizer>,
@@ -312,10 +318,12 @@ impl VllmServicerServer {
         Ok(Self { server, state })
     }
 
+    /// The bound `ip:port`.
     pub fn address(&self) -> String {
         self.server.address()
     }
 
+    /// The metrics listener's bound `ip:port`; `None` when none was asked for.
     pub fn metrics_address(&self) -> Option<String> {
         self.server.metrics_address()
     }
@@ -324,10 +332,13 @@ impl VllmServicerServer {
         self.server.running()
     }
 
+    /// Whether the engine handshake completed.
     pub fn engine_ready(&self) -> bool {
         self.state.shared.engine_ready()
     }
 
+    /// Report a sign of life from the engine process while the handshake runs: the lifecycle owner
+    /// that launched it calls this each time it polls the process and finds it alive.
     pub fn note_engine_alive(&self) {
         self.state.shared.note_engine_alive();
     }
@@ -336,6 +347,8 @@ impl VllmServicerServer {
         self.server.last_error()
     }
 
+    /// Announce SERVING (`true`) or drain (`false`): health flips at once, new admission closes
+    /// while in-flight streams keep running until `stop`.
     pub fn set_serving(&self, serving: bool) {
         self.state.shared.set_serving(serving);
     }
@@ -353,10 +366,13 @@ impl VllmServicerServer {
         self.state.shared.kv_relay_subscribed()
     }
 
+    /// Admitted requests still preprocessing, streaming, or unwinding an abort.
     pub fn active_requests(&self) -> usize {
         self.state.shared.registry.active()
     }
 
+    /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are
+    /// cancelled with it (which aborts their engine requests).
     pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
         self.server.stop(&self.state.shared, timeout)
     }

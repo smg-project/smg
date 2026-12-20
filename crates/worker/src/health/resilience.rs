@@ -10,6 +10,8 @@ pub const DEFAULT_RETRYABLE_STATUS_CODES: &[u16] = &[408, 429, 500, 502, 503, 50
 /// a fault by default, indistinguishable from an outage.
 pub const DEFAULT_CAPACITY_STATUS_CODES: &[u16] = &[429];
 
+/// Resilience configuration for a worker: `RouterConfig` defaults merged with
+/// `WorkerSpec.resilience` overrides.
 #[derive(Debug, Clone)]
 pub struct ResolvedResilience {
     pub retry: RetryConfig,
@@ -108,6 +110,8 @@ fn bit(table: &[u64; 16], code: u16) -> Option<bool> {
         .map(|word| (word >> (code % 64)) & 1 == 1)
 }
 
+/// Merge the router's retry and circuit-breaker defaults with a worker's overrides into its
+/// resilience and circuit-breaker configs.
 pub fn resolve_resilience(
     base_retry: &RetryConfig,
     base_cb: &CircuitBreakerConfig,

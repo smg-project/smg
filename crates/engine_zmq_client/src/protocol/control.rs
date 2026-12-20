@@ -18,6 +18,8 @@ pub const CONTROL_REPLY_SLIM_TAG: &str = "ControlReplySlim";
 /// its replies.
 pub const CONTROL_REPLY_WIRE_FIELDS: [&str; 4] = ["call_id", "success", "message", "engine_index"];
 
+/// The answer to a control call (`ControlReplySlim`) on a slim wire: the scheduler's
+/// `success`/`message` for the call id the client issued.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ControlReplySlim {
     pub call_id: i64,

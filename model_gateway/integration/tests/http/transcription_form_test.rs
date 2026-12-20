@@ -1,6 +1,3 @@
-//! A `/v1/audio/transcriptions` form through the HTTP router: the worker's
-//! form carries the text fields the gateway's types do not model.
-
 use std::sync::Arc;
 
 use axum::{
@@ -15,10 +12,8 @@ use tower::ServiceExt;
 
 use crate::common;
 
-/// The router rebuilds the worker's form from the parsed request, so a field
-/// reaches the worker only if the parse keeps it: `include[]` (the logprobs a
-/// transcription model returns) and `chunking_strategy` ride beside the
-/// modeled fields.
+/// The router rebuilds the worker's form from the parsed request, so a field reaches the worker
+/// only if the parse keeps it.
 #[tokio::test]
 async fn a_transcription_form_reaches_the_worker_with_the_fields_the_type_does_not_model() {
     let recorder = RequestRecorder::new();

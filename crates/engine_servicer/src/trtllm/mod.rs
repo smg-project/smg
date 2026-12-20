@@ -25,10 +25,13 @@ use crate::{
     ServicerConfig, ServicerError,
 };
 
+/// The gRPC service name, as the health service reports it.
 pub const SERVICE_NAME: &str = "trtllm.TrtllmService";
 const WIRE: &str = "trtllm";
 const HEALTHY: &str = "OK";
 
+/// The model and server facts `GetModelInfo` and `GetServerInfo` report, as TensorRT-LLM's LLM API
+/// arguments and tokenizer give them.
 #[derive(Debug, Clone, Default)]
 pub struct TrtllmModelInfo {
     pub model_path: String,
@@ -52,7 +55,7 @@ pub struct TrtllmModelInfo {
     /// when the launcher cannot tell).
     pub guided_decoding_backend: String,
     /// `older` for an xgrammar that predates the `optional`, `plus`, `star` and `token` nodes and
-    /// refuses a tag carrying one; empty when nothing is known.
+    /// refuses a tag carrying one; empty otherwise.
     pub structural_tag_vocabulary: String,
     pub max_running_requests: i32,
     pub kv_events_endpoint: String,
@@ -92,6 +95,7 @@ pub(super) fn constrained_decoding_start(model: &TrtllmModelInfo) -> &'static st
     }
 }
 
+/// How to bind, where the engines dial in, and what to advertise.
 #[derive(Debug, Clone)]
 pub struct TrtllmServicerConfig {
     pub servicer: ServicerConfig,
@@ -127,6 +131,7 @@ impl WireState for State {
     }
 }
 
+/// A running Rust TensorRT-LLM servicer.
 pub struct TrtllmServicerServer {
     server: servicer::Server,
     state: Arc<State>,
@@ -196,10 +201,12 @@ impl TrtllmServicerServer {
         Ok(Self { server, state })
     }
 
+    /// The bound `ip:port`.
     pub fn address(&self) -> String {
         self.server.address()
     }
 
+    /// The metrics listener's bound `ip:port`; `None` when none was asked for.
     pub fn metrics_address(&self) -> Option<String> {
         self.server.metrics_address()
     }
@@ -208,10 +215,13 @@ impl TrtllmServicerServer {
         self.server.running()
     }
 
+    /// Whether the engine handshake completed.
     pub fn engine_ready(&self) -> bool {
         self.state.shared.engine_ready()
     }
 
+    /// Resets the handshake's silence bound (`engine_startup_timeout`), up to its ceiling; call it
+    /// each time the engine process is found alive.
     pub fn note_engine_alive(&self) {
         self.state.shared.note_engine_alive();
     }
@@ -220,10 +230,14 @@ impl TrtllmServicerServer {
         self.server.last_error()
     }
 
+    /// Announce SERVING (`true`) or drain (`false`): health flips at once, new admission closes
+    /// while in-flight streams keep running until `stop`.
     pub fn set_serving(&self, serving: bool) {
         self.state.shared.set_serving(serving);
     }
 
+    /// Holds (`false`) or releases (`true`) readiness: health flips as with `set_serving`, and
+    /// while held only warm-up requests (`smg-warmup-<nonce>-<n>`, else `smg-warmup-<n>`) get in.
     pub fn set_ready(&self, ready: bool) {
         self.state.shared.set_ready(ready);
     }
@@ -234,10 +248,13 @@ impl TrtllmServicerServer {
         self.state.shared.kv_relay_subscribed()
     }
 
+    /// Admitted requests still preprocessing, streaming, or unwinding an abort.
     pub fn active_requests(&self) -> usize {
         self.state.shared.registry.active()
     }
 
+    /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are
+    /// cancelled with it (which aborts their engine requests).
     pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
         self.server.stop(&self.state.shared, timeout)
     }

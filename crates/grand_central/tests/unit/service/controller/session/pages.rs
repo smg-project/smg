@@ -634,6 +634,7 @@ async fn a_stream_that_waits_for_its_pages_ends_at_the_step_that_finds_the_fence
     bed.leads(1);
     let mut session = open(bed.addr).await;
     session.send(counting(1)).await;
+    // The Hello is read, and the session waits for a page.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(bed.elector.release().expect("the release"));
     bed.step("", 1);

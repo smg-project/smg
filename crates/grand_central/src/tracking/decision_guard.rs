@@ -1,5 +1,7 @@
 //! A decision as its host holds it, from the answer to the end of the request. A lease is reported
-//! once on every path, and a handle dropped with a report owed says it.
+//! once on every path, and a handle dropped with a report owed says it. Before a dispatch a drop
+//! says [`ReleaseReason::Abandoned`], so a host whose client left releases with
+//! [`ReleaseReason::ClientGone`] before it lets the handle go.
 
 #[cfg(feature = "in-process")]
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -125,6 +127,7 @@ pub(super) fn micros(span: Duration) -> u32 {
     u32::try_from(span.as_micros()).unwrap_or(u32::MAX)
 }
 
+/// One decision held by its host from the answer to the end of the request.
 pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     arm: Arm<D>,
     decided: DecideOutcome,
@@ -139,6 +142,8 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
 }
 
 impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
+    /// Asks `door`, on the calling thread, to decide `gateway`'s `request` at `now`, and holds the
+    /// decision until the request ends.
     pub fn decide<'r>(
         door: D,
         gateway: GatewayId,
@@ -159,6 +164,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         ))
     }
 
+    /// [`DecisionGuard::decide`] for a request that `maker` builds from the world the door decides
+    /// under ([`Decides::decide_under`]).
     pub fn decide_under<M: RequestMaker>(
         door: D,
         gateway: GatewayId,
@@ -173,6 +180,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Ok(Self::holding(door, gateway, decided, later, now))
     }
 
+    /// Holds `decided`, a whole answer the host got from `door` at `now`; `later` says whether the
+    /// answer leaves the decode for later.
     pub fn holding(
         door: D,
         gateway: GatewayId,
@@ -253,7 +262,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// If the door sheds, the handle answers the first pick's decision: this answer does not tell a
-    /// shed from a pick, but [`Self::decode_chosen`] does.
+    /// shed from a pick, but [`Self::decode_chosen`] does (`true` behind a shed).
     pub fn decide_decode<'r>(
         &mut self,
         request: &Request<'r>,
@@ -265,6 +274,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.decide_decode_under(request, now)
     }
 
+    /// [`Self::decide_decode`] for a request its host makes from the world the call decides under
+    /// ([`Decides::decide_decode_under`]).
     pub fn decide_decode_under<M: RequestMaker>(
         &mut self,
         maker: &M,
@@ -295,9 +306,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if self.decided.lease.is_none() {
             return refused(DecodeRefused::NoLease);
         }
-        // A decode owed nothing beside a prefill still owed ended, or was given up while chosen
-        // with no report owed: a file still holds that one chosen and would issue a booking nobody
-        // reports.
+        // Refuses as a file of leases would, in its order. A decode owed nothing beside a prefill
+        // still owed ended, or was given up chosen with no report owed: a file holding it chosen
+        // would issue a booking nobody reports.
         match (self.decided.pair(), self.owed, self.decode) {
             (false, ..) => return refused(DecodeRefused::NotChosen),
             (true, Owed::Nothing, Owed::Nothing | Owed::Later { .. }) => {
@@ -396,6 +407,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
+    /// Whether a pair's decode is still to be picked by [`Self::decide_decode`]: its request asked
+    /// for a later decode and the first pick booked none.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         #[cfg(feature = "follower")]
@@ -405,6 +418,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         matches!(self.decode, Owed::Later { .. })
     }
 
+    /// The lease filed for the pick (for a pair, its prefill side's); `None` where none was filed.
     #[must_use]
     pub fn lease(&self) -> Option<&Leased> {
         self.decided.lease.as_ref()
@@ -533,6 +547,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Some(target)
     }
 
+    /// Takes the decode of target `index` after the prefill dispatch; `None` where no decode waits
+    /// or the target cannot take it.
     pub fn take_decode(&mut self, index: usize) -> Option<Target> {
         if matches!(self.owed, Owed::Dispatch { .. }) || !self.decode.waits() {
             return None;
@@ -580,11 +596,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// A dispatch said after the deadline ended the lease books it again only while the
-    /// controller's file remembers that end (120 seconds, among its last 4,096 ends).
+    /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {
         self.owed = self.dispatch(self.owed, self.target.id, now);
     }
 
+    /// The host sent the decode to the target it took, at `now`.
     pub fn dispatched_decode(&mut self, now: Instant) {
         // A side a decode call took out is nobody's to book: a word now could name a pick its host
         // has not read, or meet a side its controller ended.
@@ -615,7 +632,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.say(lease, Side::Encode, Said::Dispatched(dispatch, now), now);
     }
 
-    /// Always inlined: under a hint the body left the line, and every leased request paid a call.
     #[inline(always)]
     fn dispatch(&self, owed: Owed, worker: WorkerId, now: Instant) -> Owed {
         let Owed::Dispatch {
@@ -673,6 +689,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
+    /// Gives up every side at `now`, under `reason`, in one release if both sides of a pair are
+    /// issued and still owe dispatch.
     pub fn released(&mut self, reason: ReleaseReason, now: Instant) {
         if let (Owed::Dispatch { lease, side, .. }, Owed::Dispatch { .. }) =
             (self.owed, self.decode)
@@ -686,6 +704,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.released_decode(reason, now);
     }
 
+    /// Gives up the decode side alone.
     pub fn released_decode(&mut self, reason: ReleaseReason, now: Instant) {
         self.decode = self.release(self.decode, reason, now);
     }
@@ -765,6 +784,7 @@ impl KeptAsk {
 
 #[cfg(feature = "follower")]
 impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
+    /// One decision of the controller behind `link` for `request`, asked at `now` and held.
     pub async fn asked(
         link: &Link,
         request: &Request<'_>,
@@ -774,6 +794,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::asked_naming(link, request, None, now, budget).await
     }
 
+    /// [`Self::asked`] for a request that may name its worker.
     pub async fn asked_naming(
         link: &Link,
         request: &Request<'_>,
@@ -788,6 +809,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::answered(link, frame, now, budget, &mut false, |_, _| Ok(())).await
     }
 
+    /// [`Self::asked`] for an encode request at the prefill phase: the frame states `items`, and
+    /// `placed` gets each item's encoder from the answer, in the keys' order.
     pub async fn asked_encode(
         link: &Link,
         request: &Request<'_>,
@@ -799,6 +822,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::asked_encode_naming(link, request, items, None, placed, now, budget).await
     }
 
+    /// [`Self::asked_encode`] for an encode request that may name its worker: `named` as
+    /// [`Self::asked_naming`] takes it, and `None` asked as [`Self::asked_encode`] asks it.
     pub async fn asked_encode_naming(
         link: &Link,
         request: &Request<'_>,
@@ -823,6 +848,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::answered(link, (asked, left_out), now, budget, &mut false, beside).await
     }
 
+    /// Asks the controller over the link for the decode of a handle from [`Self::asked`]; call it
+    /// while the prefill is dispatched and held and the decode stands chosen.
     pub async fn asked_decode(
         &mut self,
         request: &Request<'_>,

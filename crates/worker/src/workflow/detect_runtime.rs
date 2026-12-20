@@ -257,6 +257,7 @@ async fn detect_http_runtime(
     }
 }
 
+/// Detects the runtime a local worker runs, or takes the one its spec declares.
 pub struct DetectRuntimeStep;
 
 #[async_trait]

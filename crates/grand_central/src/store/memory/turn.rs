@@ -1,5 +1,8 @@
 //! The store's leases, one file per decider behind its own mutex (its turn); lock one turn at a
-//! time, before other store locks except the restore lock.
+//! time, before other store locks except the restore lock. Under a turn a holder may take a
+//! stage's lock, the engine's sessions table, the journal's lock and the worker objects' lock, and
+//! a restore the workers', health's and loads' tables in that order; no path holding one of these
+//! then locks a turn.
 
 use std::{
     fmt,
@@ -247,6 +250,8 @@ impl DerefMut for Turn<'_> {
     }
 }
 
+/// What a look says of its thread's watch ([`AtWork::look`]): whether it holds, and whether the
+/// look applied a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LookOutcome {
@@ -257,6 +262,7 @@ pub enum LookOutcome {
     Fed,
 }
 
+/// A decider's place at its file ([`MemoryStore::at_work`]).
 pub struct AtWork {
     store: Arc<MemoryStore>,
     file: usize,
@@ -265,12 +271,16 @@ pub struct AtWork {
 }
 
 impl AtWork {
+    /// Applies the frames handed to this thread's file if its turn is free; a decider calls it for
+    /// each request before the decision reads the rows' counts.
     pub fn apply(&self) {
         if let Some(mut turn) = self.store.files[self.file].try_take() {
             self.store.applied(self.file, &mut turn);
         }
     }
 
+    /// Applies what waits at this thread's file and at each watched file, for a decision under a
+    /// stage that [`refuses_by_reports`](crate::engine::Filter::refuses_by_reports).
     pub fn apply_waiting(&self) {
         drop(self.store.turn_of(self.file));
         let files = 0..self.store.files.len();
@@ -295,6 +305,8 @@ impl AtWork {
         }
     }
 
+    /// Called when the thread has no job: leaves its work, applies what was handed and says whether
+    /// its watch holds and so whether it owes the file another look ([`LookOutcome`]).
     #[must_use = "a thread that keeps its watch owes its file the next look"]
     pub fn look(&mut self) -> LookOutcome {
         if self.working {
@@ -328,6 +340,8 @@ impl AtWork {
         found
     }
 
+    /// The thread waits for its next job and owes its file no look: it ends a watch it keeps and
+    /// clears its mark, and what was handed since its last lock is applied before it waits.
     pub fn rest(&mut self) {
         if self.working || self.watching {
             self.working = false;
@@ -367,6 +381,8 @@ impl fmt::Debug for AtWork {
     }
 }
 
+/// A stream's hand at the leases' files: what its frames say of its gateway's leases goes through
+/// it ([`MemoryStore::hand`]), each frame to the file its lease's id names.
 #[derive(Debug)]
 pub struct Hand {
     gateway: GatewayId,
@@ -374,6 +390,7 @@ pub struct Hand {
 }
 
 impl Hand {
+    /// Opens a stream's hand for `gateway`'s frames.
     #[must_use]
     pub fn new(gateway: GatewayId) -> Self {
         Self {
@@ -382,6 +399,7 @@ impl Hand {
         }
     }
 
+    /// The gateway whose leases the hand's frames name.
     pub fn gateway(&self) -> GatewayId {
         self.gateway
     }
@@ -443,6 +461,8 @@ impl Deref for Files {
 }
 
 impl MemoryStore {
+    /// The frames a file's ring holds: past them a hand waits until a holder applied before it
+    /// writes its own.
     pub const HANDOVER: usize = 1_024;
 
     pub(crate) fn file_of(&self, lease: LeaseId) -> usize {
@@ -502,6 +522,8 @@ impl MemoryStore {
         }
     }
 
+    /// How many lifecycle calls of a lease panicked and were caught, so that no request lost its
+    /// decision and no thread ended.
     pub fn lifecycle_faults(&self) -> u64 {
         self.files.faults.load(Relaxed) & !STREAK
     }
@@ -512,6 +534,8 @@ impl MemoryStore {
         }
     }
 
+    /// Marks the calling thread at work at its file and returns its place, which a decider holds
+    /// from a job to an empty queue.
     pub fn at_work(self: &Arc<Self>) -> AtWork {
         // The place exists before its thread's mark does: a first lock
         // that unwinds drops the place, which clears the mark.
@@ -583,8 +607,8 @@ impl MemoryStore {
         self.files.restores.try_read()
     }
 
-    /// The mark is the least sum of ring length and the count taken, read in that order to include
-    /// frames being applied.
+    /// The caller keeps `marks` across its polls; a file's mark is the least sum of ring length and
+    /// the count taken, read in that order to include frames being applied.
     #[cfg(feature = "controller")]
     pub(crate) fn applied_through(&self, marks: &mut Vec<u64>) -> bool {
         marks.resize(self.files.len(), u64::MAX);
@@ -721,6 +745,8 @@ impl MemoryStore {
         self.applied(at, &mut turn)
     }
 
+    /// Ends a stream's hand: each file it handed to is settled once more, so its frames are applied
+    /// or left to the thread at work there.
     pub fn hand_back(&self, hand: Hand) {
         for (chunk, bits) in hand.handed.iter().enumerate() {
             let mut bits = bits.load(Relaxed);

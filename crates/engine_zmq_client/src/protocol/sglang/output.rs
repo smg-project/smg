@@ -25,6 +25,8 @@ pub const BATCH_TOKEN_ID_SLIM_OUTPUT_TAG: &str = "BatchTokenIDSlimOutput";
 /// The msgspec tag for [`BatchEmbeddingSlimOutput`] (element 0 on the wire).
 pub const BATCH_EMBEDDING_SLIM_OUTPUT_TAG: &str = "BatchEmbeddingSlimOutput";
 
+/// What a request stopped on: the scheduler reports the matched stop token id or stop string in its
+/// finish reason, and the plugin forwards it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MatchedStop {
@@ -32,6 +34,7 @@ pub enum MatchedStop {
     Text(String),
 }
 
+/// A batch of per-request token outputs from one scheduler step.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchTokenIDSlimOutput {
     pub rids: Vec<FrameStr>,
@@ -205,6 +208,7 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
     Ok(batch)
 }
 
+/// One request's slice of a [`BatchTokenIDSlimOutput`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SglangOutput {
     pub request_id: FrameStr,
@@ -262,7 +266,7 @@ impl EngineOutput for SglangOutput {
 }
 
 impl BatchTokenIDSlimOutput {
-    /// Errors if the columns are ragged.
+    /// Splits the batch into one [`SglangOutput`] per request; errors if the columns are ragged.
     pub fn into_outputs(self) -> Result<Vec<SglangOutput>> {
         let n = self.rids.len();
         let columns = [
@@ -388,6 +392,8 @@ impl BatchTokenIDSlimOutput {
     }
 }
 
+/// The plugin's per-step batch for embedding requests: each request's pooled vector, counts and
+/// finish (`stop` or `abort`), plus the scheduler's load.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchEmbeddingSlimOutput {
     pub rids: Vec<String>,
@@ -470,6 +476,7 @@ fn read_embedding_batch_after_tag<'de, A: SeqAccess<'de>>(
 }
 
 impl BatchEmbeddingSlimOutput {
+    /// One finished [`SglangOutput`] per request; an `abort` carries no vector.
     pub fn into_outputs(self) -> Result<Vec<SglangOutput>> {
         let n = self.rids.len();
         let columns = [
@@ -516,6 +523,7 @@ impl BatchEmbeddingSlimOutput {
     }
 }
 
+/// One output message on the wire, told apart by its tag.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SglangWireOutput {
     Tokens(Box<BatchTokenIDSlimOutput>),

@@ -153,6 +153,7 @@ impl Open {
 #[derive(Default)]
 struct Opens([Open; 4]);
 
+/// One engine build's hold on a plugin.
 #[derive(Debug)]
 pub struct Binder {
     pub(super) plugin: Arc<Plugin>,
@@ -201,6 +202,8 @@ impl Plugin {
     }
 }
 
+/// A plugin bound to one profile: the profile's three stage adapters share it, so one decision
+/// constructs one `decision` resource per phase whichever stages the profile asks of the plugin.
 pub struct PluginBinding {
     plugin: Arc<Plugin>,
     opens: ThreadLocal<RefCell<Opens>>,
@@ -457,8 +460,8 @@ impl PluginBinding {
         }
         walk.returned = true;
         let emptied = plugin.emptied.get_or_default().replace(false);
-        // A shadow run's request waits behind this close, so the rebuild runs only where the
-        // decision still holds `init`'s whole frame.
+        // A shadow run's request waits behind this close, so there the rebuild runs only where
+        // the decision still holds `init`'s whole frame.
         let rebuilds = emptied
             && (!framework::ShadowRun::on_this_thread() || on_thread.take_whole(INIT_FRAME_MICROS));
         drop(on_thread);

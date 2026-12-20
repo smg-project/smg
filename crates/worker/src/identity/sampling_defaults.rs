@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+/// Worker label carrying backend-reported model sampling defaults as JSON.
 pub const DEFAULT_SAMPLING_PARAMS_LABEL: &str = "default_sampling_params_json";
 
 /// Covers only true sampling defaults; length limits such as `max_new_tokens` are ignored even when
@@ -27,11 +28,14 @@ impl SamplingDefaults {
             && self.repetition_penalty.is_none()
     }
 
+    /// The sampling defaults a JSON object sets, or `None` when it sets none of them.
     pub fn from_json_str(json: &str) -> Result<Option<Self>, serde_json::Error> {
         let defaults: Self = serde_json::from_str(json)?;
         Ok((!defaults.is_empty()).then_some(defaults))
     }
 
+    /// The JSON object rewritten with only the defaults it sets, in fixed order, or `None` when it
+    /// sets none.
     pub fn canonical_json_from_str(json: &str) -> Result<Option<String>, String> {
         let Some(defaults) = Self::from_json_str(json)
             .map_err(|e| format!("failed to parse sampling defaults JSON: {e}"))?

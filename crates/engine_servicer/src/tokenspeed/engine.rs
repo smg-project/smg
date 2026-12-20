@@ -8,7 +8,7 @@ use openai_protocol::worker::RuntimeType;
 use super::State;
 use crate::engine_link::{self, load_tokenizer_once, ConnectInputs, PeerWords};
 
-/// The tokenizer is loaded first because string stops need it.
+/// The tokenizer is loaded first: the connected scheduler adopts its EOS, and string stops need it.
 pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
     load_tokenizer_once(&state.tokenizer, state.shared.tokenizer_dir.as_deref()).await;
 

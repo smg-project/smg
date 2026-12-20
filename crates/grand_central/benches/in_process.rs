@@ -10,8 +10,7 @@
 //!     --cell power_of_two --workers 64 --callers 1 --decisions 1000000
 //! ```
 //!
-//! By default each caller makes `--decisions` timed turns after warm-up. See `Run` for flags,
-//! `threads` for `--seconds`, `composed` for `--profile` and `rebuilt` for `--rebuild`.
+//! By default each caller makes `--decisions` timed turns after warm-up.
 //! Use a quiet machine for timings. For instructions per decision, run Callgrind twice
 //! with one caller and `--upkeep-thread 0` to avoid allocator lock variation. Divide
 //! the instruction difference by the `--decisions` difference to cancel fixed setup

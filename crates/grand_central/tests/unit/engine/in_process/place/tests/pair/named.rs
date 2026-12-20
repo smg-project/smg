@@ -521,7 +521,7 @@ fn a_pair_held_to_its_prefill_alone_names_the_side_of_the_list_its_rule_emptied(
     assert_eq!(both, (on_prefills(), 9), "its prefill, every decode");
 
     // The first ask's walk reads the named prefill and a decode for each of its two targets, the
-    // fifth to the eighth ask; the rule refuses there per leg.
+    // fifth to the eighth ask; there the rule refuses the prefill alone or the decodes alone.
     let apart = |walk_loses_prefill: bool| {
         let lists = Lists::of(2, 2);
         let classes = lists.every();
@@ -1074,6 +1074,7 @@ fn a_pair_whose_number_counts_no_prefill_is_not_held_ahead_of_its_first_ask() {
         retry_after_secs: 1,
         side: None,
     });
+    // Five asks: a pair held ahead would ask the prefill a sixth time.
     assert_eq!((placed(engine, &lists, &request), asked.get()), (ruled, 5));
 }
 

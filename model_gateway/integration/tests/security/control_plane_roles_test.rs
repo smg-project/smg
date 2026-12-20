@@ -1,8 +1,3 @@
-//! Control-plane role matrix on the production route table: `admin` reaches
-//! every route, `user` the read-only ones, and no or an unknown key none;
-//! the gated routes, mounted only behind control-plane authentication, are
-//! the server's own list and `admin` alone reaches them.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -24,7 +19,6 @@ use crate::common::{
 pub(super) const ADMIN_KEY: &str = "matrix-admin-key";
 const USER_KEY: &str = "matrix-user-key";
 
-/// Read-only control-plane routes: the `user` role reaches them.
 const READ_ROUTES: &[(&str, &str)] = &[
     ("GET", "/inflight"),
     ("GET", "/workers"),
@@ -34,7 +28,6 @@ const READ_ROUTES: &[(&str, &str)] = &[
     ("GET", "/wasm"),
 ];
 
-/// Mutating control-plane routes: `admin` only.
 const WRITE_ROUTES: &[(&str, &str)] = &[
     ("POST", "/flush_cache"),
     ("POST", "/workers"),
@@ -87,7 +80,6 @@ pub(super) async fn status(
         .status()
 }
 
-/// Past authentication and authorization: whatever the handler answers.
 fn reached_the_handler(status: StatusCode) -> bool {
     status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN
 }
@@ -135,8 +127,6 @@ async fn control_plane_role_matrix() {
         );
     }
 
-    // The gated routes: the server's own list, mounted here because
-    // control-plane authentication is configured; `admin` alone reads them.
     assert!(!GATED_ROUTES.is_empty(), "the gated group has a member");
     for (method, path) in GATED_ROUTES {
         assert_eq!(
@@ -154,8 +144,6 @@ async fn control_plane_role_matrix() {
             StatusCode::FORBIDDEN,
             "{method} {path} with the user key"
         );
-        // The gate passed, the route answers for itself (a reload with no
-        // file configured is a 409 here; its own test has the 200).
         let admin = status(&app, method, path, Some(ADMIN_KEY)).await;
         assert!(
             !matches!(
