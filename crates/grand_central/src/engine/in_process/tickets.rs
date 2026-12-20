@@ -1837,6 +1837,7 @@ impl Tickets {
         self.admit_with_aged(asked, room, rooms, now).0
     }
 
+    /// [`Self::admit`], also reporting the model and aged flag of a passed booked turn.
     #[inline(never)]
     pub(crate) fn admit_with_aged(
         &self,
@@ -1844,13 +1845,13 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
-    ) -> (Admitted, bool) {
+    ) -> (Admitted, Option<(Arc<str>, bool)>) {
         #[cfg(test)]
         tests::run_at_the_file();
         let mut locked = self.file.lock();
         let file = &mut *locked;
         if rooms.number() < file.under || of_an_older_term(asked.minted_under, file.led) {
-            return (Admitted::Passed { booked: None }, false);
+            return (Admitted::Passed { booked: None }, None);
         }
         let mut paid = asked
             .ticket
@@ -1881,7 +1882,7 @@ impl Tickets {
                         max_wait_micros: u32::try_from(left.as_micros()).unwrap_or(u32::MAX),
                         filed: false,
                     },
-                    false,
+                    None,
                 );
             }
             // Its own at its turn, or a ticket that is not its own.
@@ -1900,7 +1901,7 @@ impl Tickets {
                         ticket.taken_up(room, now, asked.seed);
                         let booked = Some((ticket.part, ticket.pools));
                         file.spare_waiters.keep(ticket.waiter);
-                        return (Admitted::Passed { booked }, aged);
+                        return (Admitted::Passed { booked }, Some((ticket.model, aged)));
                     }
                     let end = if own {
                         TicketEnd::Turn
@@ -1912,7 +1913,7 @@ impl Tickets {
                     if own {
                         drop(locked);
                         self.seek_deferred(deferred, now);
-                        return (Admitted::Passed { booked: None }, false);
+                        return (Admitted::Passed { booked: None }, None);
                     }
                     deferred_left = deferred;
                 }
@@ -2089,7 +2090,7 @@ impl Tickets {
                         filed,
                         deferred_left,
                     );
-                    return (res, false);
+                    return (res, None);
                 }
                 if entries.own_filing() {
                     file.lines_up((id, band), asked, room, rooms.number(), now);
@@ -2119,7 +2120,7 @@ impl Tickets {
             deferred_left.filter(|DeferredSeek(id, _, _)| locked.still_waiting(*id));
         drop(locked);
         self.seek_deferred(deferred_left, now);
-        (answer, false)
+        (answer, None)
     }
 
     /// The rest of a filing under entries that may evict (`can_preempt`), after
@@ -2868,6 +2869,23 @@ impl Tickets {
             file.wake_all(rooms, now)
         };
         self.seek_all(deferred, now);
+    }
+
+    /// Wakes only `room`'s order for `model` when `under` is still the spec in force.
+    pub(crate) fn wake_one(&self, model: &str, room: &Arc<LoadLimits>, under: u64, now: Instant) {
+        #[cfg(test)]
+        tests::run_at_the_file();
+        let deferred = {
+            let mut file = self.file.lock();
+            if file.tickets.is_empty() || under != file.under {
+                return;
+            }
+            let (admission, ages) = (room.name(), room.entries().ages());
+            file.wake(admission, model, &**room, ages, under, now);
+            file.deferred_for(admission, model, &**room, under, now)
+                .map(|id| DeferredSeek(id, under, Arc::clone(room)))
+        };
+        self.seek_deferred(deferred, now);
     }
 
     /// Every order is woken here, since no load-limit event fires on time alone.

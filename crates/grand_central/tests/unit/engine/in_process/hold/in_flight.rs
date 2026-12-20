@@ -6751,3 +6751,214 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         }
     }
 }
+
+fn two_model_spec(model_a: &str, a_limits: Value, model_b: &str, b_limits: Value) -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "obs": {
+                "load_limits": a_limits,
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
+                }
+            },
+            "unobs": {
+                "load_limits": b_limits,
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": model_a }, "profile": "p", "admission": "obs" },
+            { "match": { "model": model_b }, "profile": "p", "admission": "unobs" }
+        ]
+    }))
+    .expect("two-model policy spec")
+}
+
+/// Ending a booked turn on observable model A wakes A's next waiter without setting global
+/// `Admitted::owes` or refreshing unrelated unobservable model B.
+#[tokio::test]
+async fn ending_a_booked_turn_wakes_only_its_own_order_and_skips_unrelated_unobservable_models() {
+    let spec = two_model_spec(
+        "model-a",
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] }),
+        "model-b",
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+    );
+    let engine = counting_hosted(&spec);
+    let workers = pool(2);
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
+    let members_a = PublishedList::new(list_a);
+    let custom_b = smg_worker::test_support::without_runtime_state(Arc::clone(&workers[1]));
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom_b)]);
+    let members_b = PublishedList::new(list_b);
+    let place_a = |ticket: Option<Ticket>| {
+        let req = PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of("model-a", WorkerLists::Single(members_a.lent()))
+        };
+        engine.place(&req)
+    };
+    let place_b = |ticket: Option<Ticket>| {
+        let req = PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of("model-b", WorkerLists::Single(members_b.lent()))
+        };
+        engine.place(&req)
+    };
+
+    drop(place_b(None).expect("staffs unobservable model-b"));
+    let classic_b = Placed::from(Arc::clone(&custom_b)).guard(None);
+    let Err(Unplaced::Held(tb)) = place_b(None) else {
+        panic!("model-b must hold at 1/1");
+    };
+    let mut turn_b = pin!(engine.turn(tb));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn_b.as_mut().poll(&mut noop_cx).is_pending());
+
+    let p1 = place_a(None).expect("a slot 1");
+    let p2 = place_a(None).expect("a slot 2");
+    let Err(Unplaced::Held(t1)) = place_a(None) else {
+        panic!("a ticket 1");
+    };
+    let Err(Unplaced::Held(t2)) = place_a(None) else {
+        panic!("a ticket 2");
+    };
+    let mut turn_t1 = pin!(engine.turn(t1));
+    let mut turn_t2 = pin!(engine.turn(t2));
+    drop(p1);
+    drop(p2);
+    assert_eq!(turn_t1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    assert!(turn_t2.as_mut().poll(&mut noop_cx).is_pending());
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    assert!(
+        !admitted.takes_owed(),
+        "no owed wake before ending model-a's turn"
+    );
+    let rechecks = Arc::new(AtomicU32::new(0));
+    let rechecks_hook = Arc::clone(&rechecks);
+    at_the_unobservable_recheck(move |_| {
+        rechecks_hook.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let placed_t1 = place_a(Some(t1)).expect("t1 takes its turn");
+    assert_eq!(
+        rechecks.load(Ordering::SeqCst),
+        0,
+        "ending observable model-a's turn must not refresh unrelated unobservable model-b"
+    );
+    assert_eq!(
+        turn_t2.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "ending model-a's turn must still wake model-a's next waiting ticket"
+    );
+    assert!(
+        !admitted.takes_owed(),
+        "quiet turn release must not set shared Admitted::owes"
+    );
+
+    drop(placed_t1);
+    drop(place_a(Some(t2)).expect("t2 places"));
+    drop(classic_b);
+}
+
+/// Ending a turn on unobservable model A refreshes and wakes A while leaving unrelated
+/// unobservable model B untouched.
+#[tokio::test]
+async fn ending_an_unobservable_turn_wakes_only_its_own_order() {
+    let spec = two_model_spec(
+        "model-a",
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        "model-b",
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+    );
+    let engine = counting_hosted(&spec);
+    let workers = pool(2);
+    let custom_a = smg_worker::test_support::without_runtime_state(Arc::clone(&workers[0]));
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom_a)]);
+    let members_a = PublishedList::new(list_a);
+    let custom_b = smg_worker::test_support::without_runtime_state(Arc::clone(&workers[1]));
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom_b)]);
+    let members_b = PublishedList::new(list_b);
+    let place_a = |ticket: Option<Ticket>| {
+        let req = PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of("model-a", WorkerLists::Single(members_a.lent()))
+        };
+        engine.place(&req)
+    };
+    let place_b = |ticket: Option<Ticket>| {
+        let req = PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of("model-b", WorkerLists::Single(members_b.lent()))
+        };
+        engine.place(&req)
+    };
+
+    drop(place_a(None).expect("staffs model-a"));
+    drop(place_b(None).expect("staffs model-b"));
+    let classic_b = Placed::from(Arc::clone(&custom_b)).guard(None);
+    let Err(Unplaced::Held(tb)) = place_b(None) else {
+        panic!("model-b must hold at 1/1");
+    };
+    let mut turn_b = pin!(engine.turn(tb));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn_b.as_mut().poll(&mut noop_cx).is_pending());
+
+    let g1 = Placed::from(Arc::clone(&custom_a)).guard(None);
+    let g2 = Placed::from(Arc::clone(&custom_a)).guard(None);
+    let Err(Unplaced::Held(t1)) = place_a(None) else {
+        panic!("a ticket 1");
+    };
+    let Err(Unplaced::Held(t2)) = place_a(None) else {
+        panic!("a ticket 2");
+    };
+    let mut turn_t1 = pin!(engine.turn(t1));
+    let mut turn_t2 = pin!(engine.turn(t2));
+    drop(g1);
+    drop(g2);
+    engine.sweep(Instant::now());
+    assert_eq!(turn_t1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    assert!(turn_t2.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Drop model-b's guard without sweeping: only a refresh of model-b can wake tb.
+    drop(classic_b);
+    let placed_t1 = place_a(Some(t1)).expect("t1 places at 1/2");
+    let doc = engine.in_force();
+    let room_a = Rooms::room(&*doc, "obs", "model-a", FIRST).expect("room-a");
+    assert!(
+        !room_a.unbooking_closed(),
+        "unbook hold must clear after model-a's turn ends"
+    );
+    assert_eq!(
+        turn_t2.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "ending unobservable model-a's turn must wake model-a's next waiter"
+    );
+    assert!(
+        turn_b.as_mut().poll(&mut noop_cx).is_pending(),
+        "ending model-a's turn must not refresh or wake unrelated model-b"
+    );
+
+    drop(placed_t1);
+    drop(place_a(Some(t2)).expect("t2 places"));
+    engine.sweep(Instant::now());
+    assert_eq!(turn_b.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    drop(place_b(Some(tb)).expect("tb places after sweep"));
+}

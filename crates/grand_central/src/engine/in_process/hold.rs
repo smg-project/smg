@@ -93,6 +93,7 @@ pub(super) struct Booking<'m> {
     turn: bool,
     /// Whether the ticket's turn booked starved on `load_limits`.
     aged: bool,
+    model: Option<Arc<str>>,
 }
 
 impl Booking<'_> {
@@ -105,11 +106,12 @@ impl Booking<'_> {
         }
     }
 
-    fn release_turn(&mut self) {
+    fn release_turn(&mut self) -> bool {
         if self.turn {
             self.turn = false;
-            self.load_limits.unbook(self.pools);
+            return self.load_limits.unbook_quiet(self.pools);
         }
+        false
     }
 }
 
@@ -198,12 +200,16 @@ impl Booking<'_> {
             let _ = admitted.recheck_unobservable_in_flight(load_limits);
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
-        self.release_turn();
+        let released = self.release_turn();
         if let Some(admitted) = admitted {
             let _ = admitted.recheck_unobservable_in_flight(load_limits);
         }
         hold.finish();
-        if turn || reads_in_flight {
+        if let Some(model) = self.model.as_deref() {
+            if (released || reads_in_flight) && load_limits.has_waiters() {
+                own.wake_one(own.document, load_limits, model);
+            }
+        } else if !turn && reads_in_flight {
             own.wake_owed(own.document);
         }
     }
@@ -652,6 +658,7 @@ fn passed<'m>(
         pools,
         turn,
         aged: false,
+        model: None,
     };
     if load_limits.prices_sends() {
         return Step::Booked(booking);
@@ -748,7 +755,7 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let (admitted, aged) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    let (admitted, turned) = own.tickets.admit_with_aged(&asked, room, own.document, now);
     match admitted {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
@@ -771,7 +778,10 @@ fn filed<'m>(
         tickets::Admitted::Passed { booked } => {
             match passed(load_limits, facts, asker.ticket.is_none(), booked, true) {
                 Step::Booked(mut b) => {
-                    b.aged = aged;
+                    if let Some((model, aged)) = turned {
+                        b.aged = aged;
+                        b.model = Some(model);
+                    }
                     Step::Booked(b)
                 }
                 other => other,
