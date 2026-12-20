@@ -7110,3 +7110,76 @@ async fn wake_one_skips_unobservable_refresh_when_last_waiter_leaves_before_lock
     drop(placed_t1);
     drop(place(Some(t2)).expect("t2 places"));
 }
+
+/// When `wake_one` finds an empty order under the lock, it clears any stale `WAITS` bit without
+/// refreshing the unobservable room.
+#[tokio::test]
+async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        8,
+    );
+    let engine = counting_hosted(&spec);
+    let raw = pool(1);
+    let custom = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom)]);
+    let members = PublishedList::new(list);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs unobservable worker"));
+    let g1 = Placed::from(Arc::clone(&custom)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("ticket must hold at 1/1");
+    };
+    let mut turn_t1 = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    drop(g1);
+    engine.sweep(Instant::now());
+    assert_eq!(turn_t1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+    let rechecks = Arc::new(AtomicU32::new(0));
+    let rechecks_hook = Arc::clone(&rechecks);
+    at_the_unobservable_recheck(move |_| {
+        rechecks_hook.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // Stale WAITS while turned t1 is still in file.tickets and the order is empty.
+    room.waits(true);
+    assert!(room.has_waiters());
+    engine
+        .tickets
+        .wake_one((&room, MODEL), &*doc, Instant::now());
+    assert!(
+        !room.has_waiters(),
+        "wake_one must clear a stale WAITS flag when the order is empty"
+    );
+    assert_eq!(rechecks.load(Ordering::SeqCst), 0);
+
+    // Also clear stale WAITS when file.tickets itself is empty.
+    drop(place(Some(t1)).expect("t1 places"));
+    rechecks.store(0, Ordering::SeqCst);
+    let rechecks_hook = Arc::clone(&rechecks);
+    at_the_unobservable_recheck(move |_| {
+        rechecks_hook.fetch_add(1, Ordering::SeqCst);
+    });
+    room.waits(true);
+    assert!(room.has_waiters());
+    engine
+        .tickets
+        .wake_one((&room, MODEL), &*doc, Instant::now());
+    assert!(
+        !room.has_waiters(),
+        "wake_one must clear a stale WAITS flag when file.tickets is empty"
+    );
+    assert_eq!(rechecks.load(Ordering::SeqCst), 0);
+}

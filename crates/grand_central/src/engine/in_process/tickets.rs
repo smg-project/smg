@@ -2882,16 +2882,18 @@ impl Tickets {
         let under = rooms.number();
         let deferred = {
             let mut file = self.file.lock();
-            if file.tickets.is_empty() || under != file.under || !room.has_waiters() {
+            if under != file.under || !room.has_waiters() {
                 return;
             }
             let admission = room.name();
-            let has_waiting = file
-                .held
-                .get(admission)
-                .and_then(|held| held.orders.get(model))
-                .is_some_and(|order| !order.is_empty());
+            let has_waiting = !file.tickets.is_empty()
+                && file
+                    .held
+                    .get(admission)
+                    .and_then(|held| held.orders.get(model))
+                    .is_some_and(|order| !order.is_empty());
             if !has_waiting {
+                room.waits(false);
                 return;
             }
             rooms.refresh_unobservable_limits(room);
