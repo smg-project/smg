@@ -169,6 +169,16 @@ CHECKS: dict[str, Check] = {
             "`kubectl -n monitoring get pods | grep prometheus`. The monitor recovers on its own.",
         ),
         Check(
+            "node_discovery_gap",
+            "WARN",
+            "H100 node left 8-GPU discovery",
+            "An H100 node with an open state alert disappeared from 8-GPU discovery (for example "
+            "it now exposes fewer than 8 GPUs or was replaced). Its open issues are held open "
+            "because the monitor cannot confirm they cleared.",
+            "Check `kubectl get node <node>` and its GPU capacity. If the node was removed or "
+            "replaced, close its open `ci-node-health` issues by hand.",
+        ),
+        Check(
             "node_cordoned",
             "WARN",
             "H100 node cordoned",
@@ -856,9 +866,13 @@ def plan_ops(
 def apply_ops(gh: GitHub, ops: list[Op], dry_run: bool) -> None:
     """Perform (or, in dry-run mode, print) the planned issue operations."""
     errors: list[str] = []
+    failed_updates: set[int] = set()
     for op in ops:
         label = f"{op.kind} #{op.number}" if op.number else op.kind
         mode = "dry-run" if dry_run else "apply"
+        if not dry_run and op.kind == "comment" and op.number in failed_updates:
+            print(f"::warning::{label} {op.key}: skipped because its issue update failed")
+            continue
         print(f"[{mode}] {label} {op.key}: {op.title or op.body[:80]!r}")
         if dry_run:
             continue
@@ -875,6 +889,8 @@ def apply_ops(gh: GitHub, ops: list[Op], dry_run: bool) -> None:
                     {"body": op.body, "state": "closed", "state_reason": "completed"},
                 )
         except GitHubError as exc:
+            if op.kind == "update" and op.number is not None:
+                failed_updates.add(op.number)
             msg = f"{label} {op.key}: {exc}"
             print(f"::error::{msg}")
             errors.append(msg)
@@ -902,8 +918,8 @@ def ensure_label(gh: GitHub, dry_run: bool) -> None:
             raise
 
 
-def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, datetime]]]:
-    """Open monitor issues as state, plus the latest close time per check key and scope."""
+def _open_issue_states(gh: GitHub) -> list[IssueState]:
+    """Open monitor issues as state."""
     open_states = []
     for issue in gh.paginate("issues", None, {"labels": ISSUE_LABEL, "state": "open"}):
         if "pull_request" in issue:
@@ -911,6 +927,12 @@ def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, date
         state = parse_issue(issue)
         if state is not None:
             open_states.append(state)
+    return open_states
+
+
+def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, datetime]]]:
+    """Open monitor issues as state, plus the latest close time per check key and scope."""
+    open_states = _open_issue_states(gh)
     recently_closed: dict[str, dict[str, datetime]] = {}
     closed = gh.paginate(
         "issues",
@@ -1083,38 +1105,31 @@ def main(argv: list[str] | None = None) -> int:
     runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
 
     try:
-        open_states, recently_closed = issue_states(gh)
+        early_open = _open_issue_states(gh)
     except GitHubError as exc:
         print(f"::error::{exc}")
         return 2
 
     open_prom_nodes = {
-        node for state in open_states if state.key in PROM_CHECK_KEYS for node in state.nodes
+        node for state in early_open if state.key in PROM_CHECK_KEYS for node in state.nodes
     }
     discovered_nodes: set[str] | None = None
+    prom_res: list[Finding] = []
     prom_ok = True
     try:
         discovered_nodes = h100_nodes(prom)
-        missing_nodes = sorted(open_prom_nodes - discovered_nodes)
         query_nodes = discovered_nodes | open_prom_nodes
-        findings.extend(prom_findings(prom, query_nodes))
-        if missing_nodes:
-            prom_ok = False
-            msg = (
-                f"H100 node discovery omitted node(s) with open alerts: {', '.join(missing_nodes)}"
-            )
-            print(f"::error::{msg}")
-            findings.append(Finding(CHECKS["monitor_blind"], "prometheus", msg[:200]))
+        prom_res = prom_findings(prom, query_nodes)
+        findings.extend(prom_res)
         try:
             rows = fleet_rows(prom, query_nodes)
         except PromError as exc:
             prom_ok = False
-            print(f"::error::{exc}")
-            findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
+            print(f"::error::fleet summary failed: {exc}")
     except PromError as exc:
         prom_ok = False
         discovered_nodes = None
-        evaluated -= PROM_CHECK_KEYS
+        evaluated -= PROM_CHECK_KEYS | {"node_discovery_gap"}
         print(f"::error::{exc}")
         findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
 
@@ -1122,19 +1137,36 @@ def main(argv: list[str] | None = None) -> int:
         gh_findings, stats = github_findings(gh, now)
         findings.extend(gh_findings)
         ensure_label(gh, args.dry_run)
-        ops = plan_ops(
-            open_states,
-            group_by_check(findings),
-            now,
-            run_url,
-            docs_url=_docs_url(args.repo),
-            evaluated=evaluated,
-            recently_closed=recently_closed,
-            evaluated_nodes=discovered_nodes,
-        )
+        open_states, recently_closed = issue_states(gh)
     except GitHubError as exc:
         print(f"::error::{exc}")
         return 2
+
+    if discovered_nodes is not None:
+        live_prom = {(f.check.key, f.scope) for f in prom_res}
+        held_by_node: dict[str, set[str]] = {}
+        for state in open_states:
+            if state.key not in PROM_CHECK_KEYS or CHECKS[state.key].event:
+                continue
+            for node in state.nodes:
+                if node not in discovered_nodes and (state.key, node) not in live_prom:
+                    held_by_node.setdefault(node, set()).add(state.key)
+        for node, keys in sorted(held_by_node.items()):
+            prom_ok = False
+            detail = f"omitted from 8-GPU discovery; open alert(s) held: {', '.join(sorted(keys))}"
+            print(f"::error::{node}: {detail}")
+            findings.append(Finding(CHECKS["node_discovery_gap"], node, detail[:200]))
+
+    ops = plan_ops(
+        open_states,
+        group_by_check(findings),
+        now,
+        run_url,
+        docs_url=_docs_url(args.repo),
+        evaluated=evaluated,
+        recently_closed=recently_closed,
+        evaluated_nodes=discovered_nodes,
+    )
 
     write_ok = True
     try:

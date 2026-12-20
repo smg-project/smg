@@ -1089,12 +1089,15 @@ def test_main_partial_node_discovery_preserves_dropped_node_alerts_and_reports_b
     assert set(by_key) == {
         ("update", 10, "disk_full"),
         ("update", 13, "node_cordoned"),
-        ("create", None, "monitor_blind"),
+        ("create", None, "node_discovery_gap"),
         ("close", 12, "node_not_ready"),
     }
     assert rc == 1
     assert "/raid 92% used" in by_key[("update", 10, "disk_full")].body
-    assert "10.0.98.28" in by_key[("create", None, "monitor_blind")].body
+    gap_op = by_key[("create", None, "node_discovery_gap")]
+    assert gap_op.title == "[node-health][WARN] H100 node left 8-GPU discovery: 10.0.98.28"
+    assert "gpu_hot, node_cordoned" in gap_op.body
+    assert "disk_full" not in gap_op.body
     cordon_op = by_key[("update", 13, "node_cordoned")]
     assert cordon_op.title == "[node-health][WARN] H100 node cordoned: 10.0.121.183, 10.0.98.28"
     assert cordon_op.body.count("| 10.0.121.183 |") == 1
@@ -1142,13 +1145,14 @@ def test_plan_ops_does_not_close_or_drop_unevaluated_prom_nodes(mod):
     )
 
 
-def test_main_fleet_rows_error_keeps_prom_findings_and_reports_blind(mod, monkeypatch):
+def test_main_fleet_rows_error_keeps_prom_findings_and_coverage(mod, monkeypatch, capsys):
     ops = []
     monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
     first = datetime.now(UTC) - timedelta(hours=5)
     cordon = _issue(mod, 13, "node_cordoned", first, first, nodes=["10.0.98.28", "10.0.121.183"])
+    disk = _issue(mod, 14, "disk_full", first, first, nodes=["10.0.121.183"])
 
     class FleetFailProm(FakeProm):
         def query(self, promql: str) -> list[dict]:
@@ -1174,28 +1178,30 @@ def test_main_fleet_rows_error_keeps_prom_findings_and_reports_blind(mod, monkey
                 "actions/runs": {"workflow_runs": []},
                 **NO_ACTIVE_RUNS,
                 **NO_ISSUES,
-                "issues?state=open": [cordon],
+                "issues?state=open": [cordon, disk],
             }
         ),
     )
     assert mod.main(["--dry-run", "--repo", "x/y"]) == 1
     by_key = {(op.kind, op.number, op.key): op for op in ops}
-    assert set(by_key) == {("update", 13, "node_cordoned"), ("create", None, "monitor_blind")}
+    assert set(by_key) == {("update", 13, "node_cordoned"), ("close", 14, "disk_full")}
     cordon_op = by_key[("update", 13, "node_cordoned")]
     assert cordon_op.title == "[node-health][WARN] H100 node cordoned: 10.0.98.28"
     assert cordon_op.body.count("| 10.0.98.28 |") == 1
     assert "10.0.121.183" not in cordon_op.body
+    assert "::error::fleet summary failed:" in capsys.readouterr().out
 
 
 def test_plan_ops_event_update_preserves_earlier_unacknowledged_nodes(mod):
     first = NOW - timedelta(hours=5)
+    discovered = {"10.0.1.1", "10.0.1.2"}
     state = mod.parse_issue(
         _issue(mod, 3, "gpu_xid", first, first, last_comment=first, nodes=["10.0.1.1"])
     )
     active = mod.group_by_check(
         [_finding(mod, "gpu_xid", "10.0.1.2", "gpu3: 2 XID change(s) in the last hour")]
     )
-    ops = mod.plan_ops([state], active, NOW, "https://run/20")
+    ops = mod.plan_ops([state], active, NOW, "https://run/20", evaluated_nodes=discovered)
     assert [(o.kind, o.number) for o in ops] == [("update", 3)]
     assert ops[0].title == "[node-health][CRIT] GPU XID error: 10.0.1.1, 10.0.1.2"
     assert f"| 10.0.1.1 | earlier event (unacknowledged) | {mod._fmt(first)} |" in ops[0].body
@@ -1209,7 +1215,7 @@ def test_plan_ops_event_update_preserves_earlier_unacknowledged_nodes(mod):
     again = mod.group_by_check(
         [_finding(mod, "gpu_xid", "10.0.1.1", "gpu0: 1 XID change(s) in the last hour")]
     )
-    ops2 = mod.plan_ops([parsed], again, later, "https://run/21")
+    ops2 = mod.plan_ops([parsed], again, later, "https://run/21", evaluated_nodes=discovered)
     assert [(o.kind, o.number) for o in ops2] == [("update", 3), ("comment", 3)]
     assert ops2[0].title == "[node-health][CRIT] GPU XID error: 10.0.1.1, 10.0.1.2"
     assert ops2[0].body.count("| 10.0.1.1 |") == 1
@@ -1440,3 +1446,261 @@ def test_ensure_label_ignores_only_http_422_status(mod, monkeypatch):
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", raise_real_422)
     mod.ensure_label(mod.GitHub("x/y", "tok"), dry_run=False)
+
+
+def test_main_real_outage_opens_monitor_blind_while_discovery_gap_is_open(mod, monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    first = datetime.now(UTC) - timedelta(hours=5)
+    hot = _issue(mod, 11, "gpu_hot", first, first, nodes=["10.0.98.28"])
+
+    # Step 1: 10.0.98.28 leaves 8-GPU discovery while #11 stays open -> opens gap alert #50.
+    ops1 = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops1.extend(planned))
+    monkeypatch.setattr(
+        mod,
+        "Prom",
+        lambda *a, **k: FakeProm({mod.H100_NODES_QUERY: [_sample({"node": "10.0.121.183"}, 8)]}),
+    )
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {
+                "actions/runs": {"workflow_runs": []},
+                **NO_ACTIVE_RUNS,
+                **NO_ISSUES,
+                "issues?state=open": [hot],
+            }
+        ),
+    )
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == 1
+    assert len(ops1) == 1 and ops1[0].kind == "create"
+    # Backdate the opened gap issue past CLOSE_AFTER so a Prometheus outage would close it if
+    # node_discovery_gap remained evaluated.
+    gap_state = mod.parse_issue({"number": 50, "body": ops1[0].body})
+    assert gap_state is not None
+    gap_issue = _issue(mod, 50, gap_state.key, first, first, nodes=list(gap_state.nodes))
+
+    # Step 2: Prometheus actually goes down while #50 is open -> must create a NEW monitor_blind
+    # issue instead of editing #50, and must not close #50 or #11.
+    class DeadProm:
+        def __init__(self, *a, **k):
+            pass
+
+        def query(self, promql):
+            raise mod.PromError("connection refused")
+
+    ops2 = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops2.extend(planned))
+    monkeypatch.setattr(mod, "Prom", DeadProm)
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {
+                "actions/runs": {"workflow_runs": []},
+                **NO_ACTIVE_RUNS,
+                **NO_ISSUES,
+                "issues?state=open": [gap_issue, hot],
+            }
+        ),
+    )
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == 1
+    assert [(op.kind, op.number, op.key) for op in ops2] == [("create", None, "monitor_blind")]
+
+    # Step 3: 10.0.98.28 returns to discovery (or #11 is closed) -> gap issue #50 closes.
+    ops3 = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops3.extend(planned))
+    monkeypatch.setattr(
+        mod,
+        "Prom",
+        lambda *a, **k: FakeProm(
+            {
+                mod.H100_NODES_QUERY: [
+                    _sample({"node": "10.0.121.183"}, 8),
+                    _sample({"node": "10.0.98.28"}, 8),
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {
+                "actions/runs": {"workflow_runs": []},
+                **NO_ACTIVE_RUNS,
+                **NO_ISSUES,
+                "issues?state=open": [gap_issue, hot],
+            }
+        ),
+    )
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == 0
+    assert [(op.kind, op.number, op.key) for op in ops3] == [
+        ("close", 50, "node_discovery_gap"),
+        ("close", 11, "gpu_hot"),
+    ]
+
+
+def test_main_omitted_node_with_only_live_alerts_does_not_open_discovery_gap(mod, monkeypatch):
+    ops = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    first = datetime.now(UTC) - timedelta(hours=5)
+    npd = _issue(mod, 20, "npd_condition", first, first, nodes=["10.0.98.28"])
+    prom = FakeProm(
+        {
+            mod.H100_NODES_QUERY: [_sample({"node": "10.0.121.183"}, 8)],
+            _promql(mod, "npd_condition"): [
+                _sample({"node": "10.0.98.28", "condition": "GpuCount"}, 1)
+            ],
+        }
+    )
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {
+                "actions/runs": {"workflow_runs": []},
+                **NO_ACTIVE_RUNS,
+                **NO_ISSUES,
+                "issues?state=open": [npd],
+            }
+        ),
+    )
+    rc = mod.main(["--dry-run", "--repo", "x/y"])
+    assert [(op.kind, op.number, op.key) for op in ops] == [("update", 20, "npd_condition")]
+    assert rc == 0
+
+
+@pytest.mark.parametrize("xid_firing", [False, True], ids=["quiet", "new xid"])
+def test_main_omitted_event_node_does_not_raise_discovery_gap_but_still_tracks_new_xid(
+    mod, monkeypatch, xid_firing
+):
+    ops = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    first = datetime.now(UTC) - timedelta(hours=5)
+    xid = _issue(mod, 3, "gpu_xid", first, first, last_comment=first, nodes=["10.0.98.28"])
+    table = {mod.H100_NODES_QUERY: [_sample({"node": "10.0.121.183"}, 8)]}
+    if xid_firing:
+        table[_promql(mod, "gpu_xid")] = [_sample({"Hostname": "10.0.98.28", "gpu": "1"}, 1)]
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: FakeProm(table))
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {
+                "actions/runs": {"workflow_runs": []},
+                **NO_ACTIVE_RUNS,
+                **NO_ISSUES,
+                "issues?state=open": [xid],
+            }
+        ),
+    )
+    rc = mod.main(["--dry-run", "--repo", "x/y"])
+    expected = [("update", 3, "gpu_xid")] if xid_firing else []
+    assert [(op.kind, op.number, op.key) for op in ops] == expected
+    assert rc == 0
+
+
+def test_main_refreshes_issue_states_before_reconciliation_after_mid_run_close(mod, monkeypatch):
+    ops = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    now = datetime.now(UTC)
+    first = now - timedelta(hours=5)
+    xid_a = _issue(mod, 7, "gpu_xid", first, first, last_comment=first, nodes=["10.0.1.1"])
+    closed_a = {**xid_a, "closed_at": _ts(now)}
+
+    class MidRunCloseGitHub(FakeGitHub):
+        def __init__(self, table):
+            super().__init__(table)
+            self.open_reads = 0
+
+        def get(self, path, params=None):
+            if self.key(path, params) == "issues?state=open":
+                self.open_reads += 1
+                if self.open_reads >= 2:
+                    self.table["issues?state=open"] = []
+                    self.table["issues?state=closed"] = [closed_a]
+            return super().get(path, params)
+
+    gh = MidRunCloseGitHub(
+        {
+            "actions/runs": {"workflow_runs": []},
+            **NO_ACTIVE_RUNS,
+            **NO_ISSUES,
+            "issues?state=open": [xid_a],
+        }
+    )
+    prom = FakeProm(
+        {
+            mod.H100_NODES_QUERY: [
+                _sample({"node": "10.0.1.1"}, 8),
+                _sample({"node": "10.0.1.2"}, 8),
+            ],
+            _promql(mod, "gpu_xid"): [
+                _sample({"Hostname": "10.0.1.1", "gpu": "0"}, 1),
+                _sample({"Hostname": "10.0.1.2", "gpu": "3"}, 1),
+            ],
+        }
+    )
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
+    monkeypatch.setattr(mod, "GitHub", lambda *a, **k: gh)
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == 0
+    assert [(op.kind, op.number, op.key) for op in ops] == [("create", None, "gpu_xid")]
+    assert ops[0].title == "[node-health][CRIT] GPU XID error: 10.0.1.2"
+
+
+def test_apply_ops_skips_comment_when_its_update_failed_and_continues_other_ops(mod, capsys):
+    class FailingUpdateGitHub(FakeGitHub):
+        def patch(self, path, body):
+            if path == "issues/7":
+                raise mod.GitHubError("PATCH issues/7 -> 502: bad gateway", status=502)
+            return super().patch(path, body)
+
+    gh = FailingUpdateGitHub({})
+    ops = [
+        mod.Op("update", 7, "gpu_xid", "t7", "b7"),
+        mod.Op("comment", 7, "gpu_xid", "", "still firing 7"),
+        mod.Op("create", None, "disk_full", "disk title", "b1"),
+        mod.Op("update", 8, "gpu_xid", "t8", "b8"),
+        mod.Op("comment", 8, "gpu_xid", "", "still firing 8"),
+    ]
+    with pytest.raises(mod.GitHubError) as exc_info:
+        mod.apply_ops(gh, ops, dry_run=False)
+    assert gh.writes == [
+        ("POST", "issues", {"title": "disk title", "body": "b1", "labels": [mod.ISSUE_LABEL]}),
+        ("PATCH", "issues/8", {"title": "t8", "body": "b8"}),
+        ("POST", "issues/8/comments", {"body": "still firing 8"}),
+    ]
+    assert "1 of 5" in str(exc_info.value)
+    out = capsys.readouterr().out
+    assert "::warning::comment #7 gpu_xid:" in out
+
+
+def test_prom_query_parses_success_and_rejects_malformed_payloads(mod, monkeypatch):
+    expected = [{"metric": {"node": "10.0.98.28"}, "value": [1, "8"]}]
+    ok_payload = json.dumps({"status": "success", "data": {"result": expected}}).encode()
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(ok_payload))
+    assert mod.Prom("http://127.0.0.1:1").query("up") == expected
+
+    bad_payloads = [
+        None,
+        [],
+        {"status": "error", "error": "bad query"},
+        {"status": "success", "data": {}},
+        {"status": "success", "data": None},
+        {"status": "success", "data": {"result": {}}},
+    ]
+    for bad in bad_payloads:
+        raw = json.dumps(bad).encode()
+        monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, raw=raw, **k: io.BytesIO(raw))
+        with pytest.raises(mod.PromError):
+            mod.Prom("http://127.0.0.1:1").query("up")
