@@ -121,7 +121,9 @@ fn decode_prices_active_kv_after_credit_release() {
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
     let at = Instant::now() + Duration::from_millis(2);
     COUNT_WAITS.set(Vec::new());
+    DECODE_UNACCOUNTED.set(Vec::new());
     let mut storage = None;
+    let mut deferred_storage = None;
     for third in [Some(128_000), Some(0), None] {
         let records = PoolRecords::new(&workers, &spec, &clock);
         let reports = [
@@ -182,6 +184,13 @@ fn decode_prices_active_kv_after_credit_release() {
             assert!(waits.capacity() >= workers.len());
             assert_eq!(*storage.get_or_insert(waits.as_ptr()), waits.as_ptr());
             COUNT_WAITS.set(waits);
+            let deferred = DECODE_UNACCOUNTED.take();
+            assert!(deferred.capacity() >= workers.len());
+            assert_eq!(
+                *deferred_storage.get_or_insert(deferred.as_ptr()),
+                deferred.as_ptr()
+            );
+            DECODE_UNACCOUNTED.set(deferred);
             assert_eq!(all[0] > all[1], third == Some(0));
             if third.is_none() {
                 assert_eq!(
@@ -253,10 +262,253 @@ fn decode_transfer_counts_once_while_waiting_and_running() {
             unsized_requests: 0,
         };
         assert_eq!(
-            ll.owed_row(&row, 0, sent, 1024.0, Some(33_792)),
+            ll.owed_row(&row, 0, sent, 1024.0, Some((33_792, 1024.0))),
             expected + 256.0
         );
     }
+}
+
+#[test]
+fn decode_unaccounted_requests_price_at_the_pools_active_kv_mean_across_all_paths() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let make_decode = |at: u32, in_flight: u32, running: u32, slot: Option<u32>| {
+        let mut row = candidate(at, in_flight);
+        row.role = Role::Decode;
+        row.decode_slot = slot.and_then(std::num::NonZeroU32::new);
+        row.load = Some(report(running, 0));
+        row.load_sampled_at_micros = 1_000;
+        row
+    };
+
+    let mut page = [0u32; DECODE_PAGE];
+    page[0] = 450_000;
+    page[1] = 600_000;
+    page[2] = 0;
+    let view = DecodeKv {
+        pages: &[Arc::new(page)],
+        covered: true,
+    };
+    let facts = RequestFacts {
+        decode_kv: Some(&view),
+        ..Default::default()
+    };
+
+    let pair = [make_decode(0, 5, 3, Some(1)), make_decode(1, 4, 4, Some(2))];
+    let mut pair_scores = [0.0f32; 2];
+    ll.score(&facts, &pair, &[0, 1], &mut pair_scores);
+    assert_eq!(
+        pair_scores,
+        [0.0, 1.0],
+        "reported pair: 4 reported (600k) beats 3 reported (450k) plus 2 unaccounted (300k)"
+    );
+
+    let triple = [
+        make_decode(0, 5, 3, Some(1)),
+        make_decode(1, 4, 4, Some(2)),
+        make_decode(2, 2, 0, Some(3)),
+    ];
+    let mut full_scores = [0.0f32; 3];
+    ll.score(&facts, &triple, &[0, 1, 2], &mut full_scores);
+    assert!(
+        full_scores[2] > full_scores[1] && full_scores[1] > full_scores[0],
+        "drained worker with 2 unaccounted (300k) < 4 reported (600k) < 3 reported + 2 unaccounted (750k): {full_scores:?}"
+    );
+
+    let drained_heavy = [
+        make_decode(0, 5, 0, Some(3)),
+        make_decode(1, 4, 4, Some(2)),
+        make_decode(2, 4, 4, Some(2)),
+    ];
+    let mut heavy_scores = [0.0f32; 3];
+    ll.score(&facts, &drained_heavy, &[0, 1, 2], &mut heavy_scores);
+    assert_eq!(
+        heavy_scores,
+        [0.0, 1.0, 1.0],
+        "drained worker with 5 unaccounted (750k) yields to reporting peers (600k)"
+    );
+
+    let mut front_page = [0u32; DECODE_PAGE];
+    front_page[0] = 0;
+    front_page[1] = 100_000;
+    front_page[2] = 300_000;
+    let front_view = DecodeKv {
+        pages: &[Arc::new(front_page)],
+        covered: true,
+    };
+    let front_facts = RequestFacts {
+        decode_kv: Some(&front_view),
+        ..Default::default()
+    };
+    let front_pool = [
+        make_decode(0, 1, 0, Some(1)),
+        make_decode(1, 1, 1, Some(2)),
+        make_decode(2, 1, 1, Some(3)),
+    ];
+    let mut front_scores = [0.0f32; 2];
+    let (_, front) = ll.score_front(
+        &front_facts,
+        &front_pool,
+        &[0, 1, 2],
+        &[0, 1],
+        &mut front_scores,
+    );
+    assert_eq!(front, ScoreFront::Unsaid);
+    assert_eq!(
+        front_scores,
+        [0.0, 1.0],
+        "score_front reads kept pool active kv mean (200k), not asked-only mean (100k)"
+    );
+
+    let mut mixed_page = [0u32; DECODE_PAGE];
+    mixed_page[0] = 150_000;
+    mixed_page[1] = 1_000;
+    let mixed_view = DecodeKv {
+        pages: &[Arc::new(mixed_page)],
+        covered: true,
+    };
+    let mixed_facts = RequestFacts {
+        decode_kv: Some(&mixed_view),
+        ..Default::default()
+    };
+    let mixed_pool = [make_decode(0, 1, 1, Some(1)), make_decode(1, 3, 1, Some(2))];
+    let mut mixed_scores = [0.0f32; 2];
+    ll.score(&mixed_facts, &mixed_pool, &[0, 1], &mut mixed_scores);
+    assert_eq!(
+        mixed_scores,
+        [1.0, 0.0],
+        "short peer with 2 unaccounted requests (152,048) yields to long peer (150,000)"
+    );
+}
+
+#[test]
+fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_coverage_and_other_roles(
+) {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let make_row = |at: u32, role: Role, in_flight: u32, running: u32, slot: Option<u32>| {
+        let mut row = candidate(at, in_flight);
+        row.role = role;
+        row.decode_slot = slot.and_then(std::num::NonZeroU32::new);
+        row.load = Some(report(running, 0));
+        row.load_sampled_at_micros = 1_000;
+        row
+    };
+
+    let mut page = [0u32; DECODE_PAGE];
+    page[0] = 0;
+    page[1] = 800;
+    page[2] = 450_000;
+    page[3] = 300_000;
+    let covered = DecodeKv {
+        pages: &[Arc::new(page)],
+        covered: true,
+    };
+    let covered_facts = RequestFacts {
+        decode_kv: Some(&covered),
+        ..Default::default()
+    };
+
+    let cold = [
+        make_row(0, Role::Decode, 2, 0, Some(1)),
+        make_row(1, Role::Decode, 1, 0, Some(1)),
+    ];
+    let mut scores = [0.0f32; 2];
+    ll.score(&covered_facts, &cold, &[0, 1], &mut scores);
+    assert_eq!(
+        scores,
+        [0.0, 1.0],
+        "cold start (reported == 0) ranks by unaccounted count at mean_prefill_tokens"
+    );
+
+    let short = [
+        make_row(0, Role::Decode, 6, 4, Some(2)),
+        make_row(1, Role::Decode, 5, 5, Some(2)),
+    ];
+    ll.score(&covered_facts, &short, &[0, 1], &mut scores);
+    assert_eq!(
+        scores,
+        [0.0, 1.0],
+        "short context below mean_prefill_tokens keeps unaccounted floor at 1024"
+    );
+
+    let uncovered = DecodeKv {
+        pages: &[Arc::new(page)],
+        covered: false,
+    };
+    let uncovered_facts = RequestFacts {
+        decode_kv: Some(&uncovered),
+        ..Default::default()
+    };
+    let mixed_coverage = [
+        make_row(0, Role::Decode, 6, 3, Some(3)),
+        make_row(1, Role::Decode, 5, 5, Some(4)),
+        make_row(2, Role::Decode, 7, 7, None),
+    ];
+    let mut mixed_scores = [0.0f32; 3];
+    ll.score(
+        &uncovered_facts,
+        &mixed_coverage,
+        &[0, 1, 2],
+        &mut mixed_scores,
+    );
+    assert_eq!(
+        mixed_scores,
+        [0.5, 1.0, 0.0],
+        "unmeasured decode peer reverts deferred row 0 from placeholder/kv to count pricing (5 < 6 < 7)"
+    );
+
+    let mut short_queue_page = [0u32; DECODE_PAGE];
+    short_queue_page[0] = 128;
+    let short_queue_view = DecodeKv {
+        pages: &[Arc::new(short_queue_page)],
+        covered: true,
+    };
+    let short_queue_facts = RequestFacts {
+        decode_kv: Some(&short_queue_view),
+        ..Default::default()
+    };
+    let queued_row = |at: u32, in_flight: u32, waiting_tokens: u32| {
+        let mut row = candidate(at, in_flight);
+        row.role = Role::Decode;
+        row.decode_slot = std::num::NonZeroU32::new(1);
+        row.load = Some(LoadRow {
+            running: 0,
+            queued: u32::from(waiting_tokens > 0),
+            waiting_uncached_tokens: waiting_tokens,
+            ..LoadRow::default()
+        });
+        row.load_sampled_at_micros = 1_000;
+        row
+    };
+    let short_queue_pool = [queued_row(0, 2, 128), queued_row(1, 1, 900)];
+    ll.score(&short_queue_facts, &short_queue_pool, &[0, 1], &mut scores);
+    assert_eq!(
+        scores,
+        [0.0, 1.0],
+        "short queued prompt (128) plus 1 unaccounted floored at 1024 (1152) exceeds 900"
+    );
+
+    for role in [Role::Single, Role::Prefill] {
+        let pool = [
+            make_row(0, role, 4, 3, Some(3)),
+            make_row(1, role, 8, 8, Some(4)),
+        ];
+        ll.score(&covered_facts, &pool, &[0, 1], &mut scores);
+        assert_eq!(
+            scores,
+            [1.0, 0.0],
+            "{role:?} keeps count-based unaccounted pricing over active kv"
+        );
+    }
+
+    let extreme = [
+        make_row(0, Role::Decode, u32::MAX, 1, Some(4)),
+        make_row(1, Role::Decode, 1, 1, Some(4)),
+    ];
+    ll.score(&covered_facts, &extreme, &[0, 1], &mut scores);
+    assert!(
+        scores.iter().all(|s| s.is_finite()),
+        "extreme unaccounted counts stay finite: {scores:?}"
+    );
 }
 
 #[test]

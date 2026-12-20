@@ -530,4 +530,42 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn power_of_two_prices_decode_unaccounted_requests_by_active_kv_mean() {
+        use smg_worker::identity::basic::WorkerType;
+
+        use crate::routers::common::snapshot::test_support::worker_of;
+
+        let policy = PowerOfTwoPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers = ["http://d0:1", "http://d1:2"].map(|url| worker_of(url, WorkerType::Decode));
+        for _ in 0..5 {
+            workers[0].increment_load();
+        }
+        for _ in 0..4 {
+            workers[1].increment_load();
+        }
+        let decode_load = |running: i32, active: f64| WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: false,
+            loads: vec![SchedulerLoadSnapshot {
+                num_running_reqs: running,
+                max_total_num_tokens: 1_000_000,
+                token_usage: 0.9,
+                active_token_usage: Some(active),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        feed.publish(&HashMap::from([
+            (workers[0].url().to_owned(), decode_load(3, 0.45)),
+            (workers[1].url().to_owned(), decode_load(4, 0.60)),
+        ]));
+        assert_eq!(
+            policy.select_worker(&workers, &SelectWorkerInfo::default()),
+            Some(1),
+            "power_of_two must avoid decode worker with 450k reported plus 2 unaccounted (300k)"
+        );
+    }
 }
