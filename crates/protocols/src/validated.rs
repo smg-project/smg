@@ -1049,6 +1049,73 @@ fn json_rejection(err: JsonRejection) -> Response {
 }
 
 #[cfg(feature = "axum")]
+type BoxedExtractFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<ValidatedJson<T>, Response>> + Send>>;
+
+#[cfg(feature = "axum")]
+enum ExtractStart<T> {
+    Plain(Body),
+    Cold(BoxedExtractFuture<T>),
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_encoded_request<T>(req: Request) -> ExtractStart<T>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    match gunzipped(req) {
+        Ok(decoded) if has_plain_json_content_type(&decoded) => {
+            ExtractStart::Plain(axum::RequestExt::into_limited_body(decoded))
+        }
+        Ok(decoded) => cold_non_plain_json::<T>(decoded),
+        Err(message) => ExtractStart::Cold(Box::pin(std::future::ready(Err(
+            with_accept_encoding_identity(rejection(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "json_parse_error",
+                None,
+                message,
+            )),
+        )))),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_non_plain_json<T>(req: Request) -> ExtractStart<T>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    ExtractStart::Cold(Box::pin(async move {
+        json_type_taken(req.headers().get(CONTENT_TYPE).cloned())
+            .await
+            .map_err(json_rejection)?;
+        let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
+            .await
+            .map_err(json_rejection)?;
+        if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+            return read_on_pool(bytes, stock::<T>).await;
+        }
+        checked(stock(&bytes)?)
+    }))
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_read_on_pool<T>(
+    bytes: Bytes,
+    parse: fn(&[u8]) -> Result<T, Response>,
+) -> BoxedExtractFuture<T>
+where
+    T: Validate + Normalizable + Send + 'static,
+{
+    Box::pin(read_on_pool(bytes, parse))
+}
+
+#[cfg(feature = "axum")]
 impl<S, T> FromRequest<S> for ValidatedJson<T>
 where
     T: DeserializeOwned + Validate + Normalizable + Send + 'static,
@@ -1056,67 +1123,31 @@ where
 {
     type Rejection = Response;
 
-    // A plain fn that returns its block: the block holds the request once,
-    // where an async fn holds the request argument and its binding both, in
-    // the future axum allocates for every call.
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "an async fn keeps a by-value argument twice in its state machine (the captured argument and the rebound local); the async move block holds each once"
-    )]
+    // Header checks and `into_limited_body` run before `async move` so `req`
+    // and cold futures stay out of the inline future state machine.
+    #[inline(always)]
     fn from_request(
-        mut req: Request,
+        req: Request,
         _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let start = if undecodable_content_encoding(&req).is_some() {
+            cold_encoded_request::<T>(req)
+        } else if has_plain_json_content_type(&req) {
+            ExtractStart::Plain(axum::RequestExt::into_limited_body(req))
+        } else {
+            cold_non_plain_json::<T>(req)
+        };
         async move {
-            // A body under `gzip` alone is decoded as it is read below, see
-            // [`gunzipped`]; any other coding, or more than one, is the 415.
-            // The request is bound anew only here: a request without the
-            // header is not moved.
-            if undecodable_content_encoding(&req).is_some() {
-                req = gunzipped(req).map_err(|message| {
-                    with_accept_encoding_identity(rejection(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "json_parse_error",
-                        None,
-                        message,
-                    ))
-                })?;
+            match start {
+                ExtractStart::Plain(body) => {
+                    let bytes = read_body_bytes(body).await.map_err(json_rejection)?;
+                    if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+                        return cold_read_on_pool(bytes, typed::<T>).await;
+                    }
+                    checked(typed(&bytes)?)
+                }
+                ExtractStart::Cold(fut) => fut.await,
             }
-            // A body under the plain `application/json` content type is read
-            // and parsed once, directly; axum's extractor parses it a second
-            // time only when that fails, so that the rejection names the path
-            // of the failing field as before. (axum's extractor always parses
-            // with path tracking, a chain of allocations per nested value: 118
-            // of a tool-heavy chat request's 2,652 allocation calls, measured
-            // 2026-10-21.) Any other content type is decided, read and parsed
-            // as axum's extractor does, which decides what it accepts and how
-            // it refuses.
-            let data = if has_plain_json_content_type(&req) {
-                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
-                    .await
-                    .map_err(json_rejection)?;
-                // A body long enough to hold this thread for milliseconds is
-                // read on the blocking pool; every other one here, as before.
-                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
-                    return read_on_pool(bytes, typed::<T>).await;
-                }
-                typed(&bytes)?
-            } else {
-                // Boxed: axum's extractor future is the largest of the three
-                // here, and only a body under another content type takes it.
-                Box::pin(json_type_taken(req.headers().get(CONTENT_TYPE).cloned()))
-                    .await
-                    .map_err(json_rejection)?;
-                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
-                    .await
-                    .map_err(json_rejection)?;
-                // From the same bound on the blocking pool, as above.
-                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
-                    return read_on_pool(bytes, stock::<T>).await;
-                }
-                stock(&bytes)?
-            };
-            checked(data)
         }
     }
 }
@@ -1497,6 +1528,10 @@ mod tests {
         assert!(
             ours < axums,
             "the extractor future holds {ours} bytes, the axum Json future {axums}"
+        );
+        assert!(
+            ours <= 184,
+            "ValidatedJson::from_request future grew past 184 bytes: {ours}"
         );
     }
 
