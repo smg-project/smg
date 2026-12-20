@@ -1438,8 +1438,6 @@ fn context_window_from(labels: &[(&str, &str)]) -> Option<u32> {
     build_model_card("m", &spec, &labels_of(labels), &HashMap::new()).context_length
 }
 
-/// A context-window label that holds no number gives way to the next label
-/// that holds one, as a running-window label does.
 #[test]
 fn a_context_window_label_with_no_number_gives_way_to_the_next_label() {
     assert_eq!(
@@ -1448,7 +1446,6 @@ fn a_context_window_label_with_no_number_gives_way_to_the_next_label() {
     );
 }
 
-/// A label of 0 states no window, and gives way to the next label as well.
 #[test]
 fn a_context_window_label_of_zero_gives_way_to_the_next_label() {
     assert_eq!(
@@ -1457,9 +1454,6 @@ fn a_context_window_label_of_zero_gives_way_to_the_next_label() {
     );
 }
 
-/// Between two labels that hold a number the labels' order still decides, a
-/// number wider than the card's type is no number, and labels that hold no
-/// number give no window.
 #[test]
 fn the_first_context_window_label_that_holds_a_number_decides() {
     for (first, second, window) in [
