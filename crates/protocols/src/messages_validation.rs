@@ -220,12 +220,10 @@ fn turn_role(role: &Role) -> Option<TurnRole> {
     }
 }
 
-/// Returns the next user or assistant turn in `messages` at or after `pos` as
-/// `(role, start, slice)`, combining consecutive same-role messages while treating
-/// `Role::System` as transparent. `start` indexes the turn's first user or assistant
-/// message; `slice` runs up to the next turn (or the end of `messages`), so it also
-/// holds any `Role::System` messages between or after the turn's messages, which
-/// every reader of the slice must skip.
+/// Returns the next user or assistant turn at or after `pos` as `(role, start, slice)`,
+/// combining consecutive same-role messages with `Role::System` transparent. `start` indexes
+/// the first non-system message; `slice` runs up to the next turn (or the end of `messages`)
+/// and holds any `Role::System` messages between or after the turn's messages, which readers skip.
 fn next_turn(messages: &[InputMessage], pos: usize) -> Option<(TurnRole, usize, &[InputMessage])> {
     let (offset, role) = messages
         .get(pos..)?
@@ -919,9 +917,6 @@ mod tests {
         assert!(still_missing.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_b"), "{still_missing}");
     }
 
-    /// Inline single-id pairing, leading or interleaved `system` messages, repeated ids after
-    /// spilling to the map, and multi-id refusals preserve exact error messages, message
-    /// indices, and duplicate-id ordering.
     #[test]
     fn tool_pairing_preserves_refusals_across_inline_and_interleaved_system_turns() {
         accepted(json!({"messages": [

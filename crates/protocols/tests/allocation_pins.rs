@@ -781,10 +781,6 @@ fn reading_the_text_of_message_evidence_allocates_once() {
     assert_eq!((none.as_str(), calls), ("", 0), "no text, no buffer");
 }
 
-/// Validating an accepted Messages request without `tools` whose turns have zero
-/// or one pending `tool_use` allocates nothing: tool pairing walks turns as
-/// slices over `messages`, iterates `tool_use` blocks lazily, and holds a single
-/// pending id inline.
 #[test]
 fn validating_messages_tool_pairing_with_at_most_one_pending_call_allocates_nothing() {
     use openai_protocol::messages::CreateMessageRequest;
@@ -809,7 +805,6 @@ fn validating_messages_tool_pairing_with_at_most_one_pending_call_allocates_noth
     }))
     .expect("the request deserializes");
 
-    // Warm: what the first validation of a thread sets up is not the pin's.
     req.validate().expect("the request is valid");
     let (result, calls) = allocations_during(|| req.validate());
     result.expect("the request is valid");
@@ -820,16 +815,13 @@ fn validating_messages_tool_pairing_with_at_most_one_pending_call_allocates_noth
     );
 }
 
-/// Validating an accepted Messages request without `tools` whose single
-/// assistant turn has multiple distinct `tool_use` calls allocates once: the
-/// spilled `HashMap` is pre-sized from the remaining `tool_use` blocks and
-/// does not rehash as they are inserted.
 #[test]
 fn validating_messages_tool_pairing_with_many_pending_calls_allocates_once() {
     use openai_protocol::messages::CreateMessageRequest;
     use validator::Validate;
 
-    let calls_count = 32usize;
+    // 29 is one past what a 32-bucket table holds (28), so a map sized even one id short regrows.
+    let calls_count = 29usize;
     let uses: Vec<Value> = (0..calls_count)
         .map(|i| {
             json!({"type": "tool_use", "id": format!("toolu_{i:02}"), "name": "f", "input": {}})
@@ -851,7 +843,6 @@ fn validating_messages_tool_pairing_with_many_pending_calls_allocates_once() {
     }))
     .expect("the request deserializes");
 
-    // Warm: what the first validation of a thread sets up is not the pin's.
     req.validate().expect("the request is valid");
     let (result, calls) = allocations_during(|| req.validate());
     result.expect("the request is valid");
