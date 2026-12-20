@@ -85,6 +85,8 @@ pub(crate) struct RequestInput {
     pub streaming: bool,
     pub tenant_request_meta: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
+    /// Maps each `chat_request.messages` index to its caller `input` index (same length when set).
+    pub message_index_map: Option<Arc<Vec<Option<usize>>>>,
 }
 
 pub(crate) enum RequestType {
@@ -1065,6 +1067,7 @@ impl RequestContext {
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
+                message_index_map: None,
             },
             components,
             state: ProcessingState::default(),
@@ -1086,6 +1089,7 @@ impl RequestContext {
             streaming,
             tenant_request_meta,
             rate_limit_cell,
+            message_index_map: _,
         } = self.input;
         // Native `/generate` callers may leave the model field empty, so the resolved id is
         // preferred there.
