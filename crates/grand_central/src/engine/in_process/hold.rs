@@ -627,7 +627,7 @@ const fn unheld(facts: &RequestFacts<'_>) -> Carried {
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
-        held_blocks: facts.held_blocks,
+        held_tokens: facts.held_tokens,
         under: None,
     }
 }
@@ -727,7 +727,7 @@ fn filed<'m>(
         minted_under: asker.minted_under,
         holds: asker.holds,
         gateway: asker.gateway,
-        held_blocks: facts.held_blocks,
+        held_tokens: facts.held_tokens,
     };
     let trace = Trace {
         seed: facts.seed,

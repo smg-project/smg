@@ -193,7 +193,7 @@ async fn a_controllers_answer_takes_the_place_of_the_hosts_own_ticket() {
     let ended = host.engine.turn(second).await;
     assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
     assert!(began.elapsed() < LEFT, "the wait of the host's own ticket");
-    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
 
     let own = own_ticket(&host, &mut peer, &request).await;
     host.engine.give_up(own, ReleaseReason::ClientGone);

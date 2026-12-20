@@ -675,6 +675,332 @@ fn shared_echoed_id_does_not_merge_receipts_or_pass_attempts() {
 }
 
 #[test]
+fn attempts_fails_when_an_unowned_receipt_could_belong_to_a_zero_receipt_answer() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    let id1 = receipts.issue("burst", 0, None, false, None, None);
+    let id2 = receipts.issue("burst", 1, None, false, None, None);
+    receipts.ingest([
+        Receipt {
+            worker: "p1".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: None,
+        },
+        Receipt {
+            worker: "d1".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: None,
+        },
+    ]);
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "burst".to_string(),
+            vec![
+                Answer {
+                    id: id1.clone(),
+                    ..answer(200, Some("d1"), 2)
+                },
+                Answer {
+                    id: id2,
+                    ..answer(200, Some("d1"), 2)
+                },
+            ],
+        )]),
+        receipts,
+        ..Seen::default()
+    };
+    let expected = vec![format!(
+        "`burst`: answer 1 (id `{id1}`) has no receipts while a receipt of `p1` matches no \
+         request (x-request-id None, id \"\"), so `attempts` cannot tell its receipts apart"
+    )];
+    assert_eq!(
+        findings_of(
+            &seen,
+            "  - answers: { of: burst, status: 200, attempts: 0 }"
+        ),
+        expected
+    );
+    assert_eq!(
+        findings_of(
+            &seen,
+            "  - answers: { of: burst, status: 200, attempts: { max: 1 } }"
+        ),
+        expected
+    );
+
+    // Unowned receipts of another send do not fail a send whose answers have their own.
+    let mut mixed = Receipts::default();
+    let _warm = mixed.issue("warm", 0, None, false, None, None);
+    let t1 = mixed.issue("trial", 0, None, false, None, None);
+    let t2 = mixed.issue("trial", 1, None, false, None, None);
+    mixed.ingest([
+        Receipt {
+            worker: "p1".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: None,
+        },
+        Receipt {
+            worker: "p1".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some(t1.clone()),
+        },
+        Receipt {
+            worker: "d1".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 210,
+            request_id: String::new(),
+            x_request_id: Some(t1.clone()),
+        },
+        Receipt {
+            worker: "p2".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 300,
+            request_id: String::new(),
+            x_request_id: Some(t2.clone()),
+        },
+        Receipt {
+            worker: "d2".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 310,
+            request_id: String::new(),
+            x_request_id: Some(t2.clone()),
+        },
+    ]);
+    let seen_mixed = Seen {
+        answers: BTreeMap::from([(
+            "trial".to_string(),
+            vec![
+                Answer {
+                    id: t1,
+                    ..answer(200, Some("d1"), 2)
+                },
+                Answer {
+                    id: t2,
+                    ..answer(200, Some("d2"), 2)
+                },
+            ],
+        )]),
+        receipts: mixed,
+        ..Seen::default()
+    };
+    assert_eq!(
+        findings_among(
+            PAIR,
+            &seen_mixed,
+            "  - answers: { of: trial, status: 200, attempts: 2 }"
+        ),
+        Vec::<String>::new()
+    );
+
+    // Shared receipts from another send are not unowned, even for a zero-attempt refusal.
+    let mut shared = Receipts::default();
+    shared.issue("warm", 0, None, false, Some("warm"), None);
+    shared.issue("warm", 1, None, false, Some("warm"), None);
+    let refused_id = shared.issue("refused", 0, None, false, None, None);
+    shared.ingest([
+        Receipt {
+            worker: "p1".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("warm".to_string()),
+        },
+        Receipt {
+            worker: "p2".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("warm".to_string()),
+        },
+    ]);
+    let seen_shared = Seen {
+        answers: BTreeMap::from([(
+            "refused".to_string(),
+            vec![Answer {
+                id: refused_id,
+                ..answer(429, None, 1)
+            }],
+        )]),
+        receipts: shared,
+        ..Seen::default()
+    };
+    assert_eq!(
+        findings_of(
+            &seen_shared,
+            "  - answers: { of: refused, status: 429, attempts: 0 }"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn attempts_and_in_turn_fail_on_ambiguity_when_an_empty_grpc_rid_batch_collides() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
+    let u3 = "01945a2b-1234-7def-89ab-cdef01234569";
+    let u4 = "01945a2b-1234-7def-89ab-cdef0123456a";
+    let u5 = "01945a2b-1234-7def-89ab-cdef0123456b";
+
+    let mut receipts = Receipts::default();
+    let batch = receipts.issue("batch", 0, None, false, None, Some(""));
+    let claim0 = receipts.issue("claim", 0, None, false, Some("-p0"), None);
+    let claim1 = receipts.issue("claim", 1, None, false, Some("-p1"), None);
+    let trial = receipts.issue("trial", 0, None, false, None, None);
+    let mk = |worker: &str, seq: u64, wire: String| Receipt {
+        worker: worker.to_string(),
+        role: None,
+        seq,
+        arrived_unix_ns: seq * 10,
+        request_id: wire,
+        x_request_id: None,
+    };
+    receipts.ingest([
+        mk("p1", 1, format!("-p0-{u1}")),
+        mk("d1", 2, format!("-p0-{u1}")),
+        mk("p2", 3, format!("-p1-{u2}")),
+        mk("d1", 4, format!("-p1-{u2}")),
+        mk("p2", 5, format!("-p0-{u3}")),
+        mk("d2", 6, format!("-p0-{u3}")),
+        mk("p1", 7, format!("-p1-{u4}")),
+        mk("d2", 8, format!("-p1-{u4}")),
+        mk("p1", 9, format!("{trial}-{u5}")),
+        mk("d1", 10, format!("{trial}-{u5}")),
+    ]);
+    let seen = Seen {
+        answers: BTreeMap::from([
+            (
+                "batch".to_string(),
+                vec![Answer {
+                    id: batch.clone(),
+                    ..answer(200, Some("d1"), 2)
+                }],
+            ),
+            (
+                "claim".to_string(),
+                vec![
+                    Answer {
+                        id: claim0,
+                        ..answer(200, Some("d1"), 2)
+                    },
+                    Answer {
+                        id: claim1,
+                        ..answer(200, Some("d2"), 2)
+                    },
+                ],
+            ),
+            (
+                "trial".to_string(),
+                vec![Answer {
+                    id: trial,
+                    ..answer(200, Some("d1"), 2)
+                }],
+            ),
+        ]),
+        receipts,
+        ..Seen::default()
+    };
+
+    let on_batch = findings_among(
+        PAIR,
+        &seen,
+        "  - answers: { of: batch, status: 200, attempts: 0 }",
+    );
+    assert_eq!(on_batch.len(), 1, "{on_batch:?}");
+    assert!(
+        on_batch[0].contains("ambiguous request id") && on_batch[0].contains(&batch),
+        "{on_batch:?}"
+    );
+
+    let on_claim = findings_among(
+        PAIR,
+        &seen,
+        "  - answers: { of: claim, status: 200, attempts: 2 }",
+    );
+    assert_eq!(on_claim.len(), 1, "{on_claim:?}");
+    assert!(
+        on_claim[0].contains("ambiguous request id") && on_claim[0].contains("-p0"),
+        "{on_claim:?}"
+    );
+
+    let on_claim_turn = findings_among(
+        PAIR,
+        &seen,
+        "  - answers: { of: claim, status: 200, in_turn: true }",
+    );
+    assert_eq!(on_claim_turn.len(), 1, "{on_claim_turn:?}");
+    assert!(
+        on_claim_turn[0].contains("ambiguous request id") && on_claim_turn[0].contains("-p0"),
+        "{on_claim_turn:?}"
+    );
+
+    assert_eq!(
+        findings_among(
+            PAIR,
+            &seen,
+            "  - answers: { of: trial, status: 200, attempts: 2 }"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn regular_grpc_empty_rid_warmup_does_not_fail_unrelated_refusal_attempts() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    let _warm = receipts.issue("warm", 0, None, false, None, Some(""));
+    let refused = receipts.issue("refused", 0, None, false, None, None);
+    receipts.ingest([Receipt {
+        worker: "w1".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: String::new(),
+        x_request_id: None,
+    }]);
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "refused".to_string(),
+            vec![Answer {
+                id: refused,
+                ..answer(429, None, 1)
+            }],
+        )]),
+        receipts,
+        ..Seen::default()
+    };
+    assert_eq!(
+        findings_among(
+            "[{ name: w1, wire: grpc }]",
+            &seen,
+            "  - answers: { of: refused, status: 429, attempts: 0 }"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn a_metric_with_of_reads_the_named_program_or_each_gateway_alone() {
     let seen = Seen {
         gateways: vec!["g1".to_string(), "g2".to_string()],
