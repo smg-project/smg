@@ -564,10 +564,31 @@ fn chat_completion_request_deserialize_covers_all_fields_defaults_and_refusals()
     let full: Value = serde_json::from_str(full_text).unwrap();
     let from_str: ChatCompletionRequest = serde_json::from_str(full_text).unwrap();
     let from_slice: ChatCompletionRequest = serde_json::from_slice(full_text.as_bytes()).unwrap();
-    let from_value: ChatCompletionRequest = serde_json::from_value(full).unwrap();
+    let from_value: ChatCompletionRequest = serde_json::from_value(full.clone()).unwrap();
     let ser_str = serde_json::to_value(&from_str).unwrap();
     assert_eq!(ser_str, serde_json::to_value(&from_slice).unwrap());
     assert_eq!(ser_str, serde_json::to_value(&from_value).unwrap());
+    // Independently assert every one of the 52 known fields and 2 unknown keys survived
+    // deserialization against the raw input JSON (accounting for `reasoning_effort: 3 -> "3"`).
+    let ser_obj = ser_str
+        .as_object()
+        .expect("serialized request is an object");
+    for (key, expected) in full.as_object().expect("input is an object") {
+        let actual = ser_obj
+            .get(key)
+            .unwrap_or_else(|| panic!("field `{key}` dropped during deserialization"));
+        if key == "reasoning_effort" {
+            assert_eq!(actual, &json!("3"), "field `{key}`");
+        } else if let (Some(a), Some(e)) = (actual.as_f64(), expected.as_f64()) {
+            assert_eq!(a as f32, e as f32, "field `{key}`");
+        } else {
+            assert_eq!(actual, expected, "field `{key}`");
+        }
+    }
+    assert_eq!(
+        from_str.modalities.as_deref(),
+        Some(&["text".to_string()][..])
+    );
     assert_eq!(from_str.reasoning_effort.as_deref(), Some("3"));
     assert!(
         !from_str.skip_special_tokens && !from_str.separate_reasoning && !from_str.stream_reasoning
@@ -581,9 +602,9 @@ fn chat_completion_request_deserialize_covers_all_fields_defaults_and_refusals()
         vec!["ext_first", "ext_second"]
     );
 
-    // Duplicate unknown keys keep the last value while preserving first-seen key order.
+    // Duplicate unknown keys keep the last value while preserving insertion (not sorted) order.
     let dup_unknown: ChatCompletionRequest = serde_json::from_str(
-        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"a":1,"b":2,"a":3}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"z":1,"a":2,"z":3}"#,
     )
     .expect("duplicate unknown keys keep last value");
     assert_eq!(
@@ -592,11 +613,21 @@ fn chat_completion_request_deserialize_covers_all_fields_defaults_and_refusals()
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        vec!["a", "b"]
+        vec!["z", "a"]
     );
-    assert_eq!(dup_unknown.other["a"], json!(3));
+    assert_eq!(dup_unknown.other["z"], json!(3));
 
-    // Duplicate known keys (including null-then-value and bools) are refused.
+    // Optional key before `messages` and `model` exercises the second loop's required-field arms.
+    let opt_first: ChatCompletionRequest = serde_json::from_str(
+        r#"{"stream":true,"messages":[{"role":"user","content":"hi"}],"model":"m"}"#,
+    )
+    .expect("optional key before required fields parses");
+    assert!(opt_first.stream);
+    assert_eq!(opt_first.model, "m");
+    assert_eq!(opt_first.messages.len(), 1);
+
+    // Duplicate known keys (including null-then-value, bools, and required keys after optional
+    // keys in the second loop) are refused.
     for (body, field) in [
         (r#"{"model":"a","model":"b","messages":[]}"#, "model"),
         (r#"{"model":"a","messages":[],"messages":[]}"#, "messages"),
@@ -608,6 +639,14 @@ fn chat_completion_request_deserialize_covers_all_fields_defaults_and_refusals()
             r#"{"model":"a","messages":[],"logprobs":false,"logprobs":true}"#,
             "logprobs",
         ),
+        (
+            r#"{"temperature":1,"model":"a","messages":[],"messages":[]}"#,
+            "messages",
+        ),
+        (
+            r#"{"temperature":1,"model":"a","model":"b","messages":[]}"#,
+            "model",
+        ),
     ] {
         let err = serde_json::from_str::<ChatCompletionRequest>(body)
             .expect_err("duplicate known key must fail")
@@ -618,7 +657,8 @@ fn chat_completion_request_deserialize_covers_all_fields_defaults_and_refusals()
         );
     }
 
-    // Missing required fields check `messages` before `model`, and non-maps name the struct.
+    // Missing required fields check `messages` before `model` in both loops, and non-maps name
+    // the struct.
     assert!(serde_json::from_str::<ChatCompletionRequest>("{}")
         .unwrap_err()
         .to_string()
@@ -628,6 +668,18 @@ fn chat_completion_request_deserialize_covers_all_fields_defaults_and_refusals()
             .unwrap_err()
             .to_string()
             .contains("missing field `model`")
+    );
+    assert!(
+        serde_json::from_str::<ChatCompletionRequest>(r#"{"temperature":1,"messages":[]}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("missing field `model`")
+    );
+    assert!(
+        serde_json::from_str::<ChatCompletionRequest>(r#"{"temperature":1,"model":"m"}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("missing field `messages`")
     );
     for bad in ["[]", "\"text\"", "123", "null"] {
         let err = serde_json::from_str::<ChatCompletionRequest>(bad)

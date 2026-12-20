@@ -387,7 +387,8 @@ impl MessageContent {
 
 /// A request to the chat completions route: the conversation so far, the model,
 /// and the sampling, tool, response-format and streaming parameters, validated
-/// together before dispatch.
+/// together before dispatch. `Deserialize` is hand-written in
+/// `chat_request_optional_fields!` and ignores field `#[serde(...)]` rules.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Default, Validate, schemars::JsonSchema)]
 #[validate(schema(function = "validate_chat_cross_parameters"))]
@@ -700,6 +701,7 @@ impl<'de> de::DeserializeSeed<'de> for ReasoningEffortSeed {
 
 /// Overwrites a default-initialized field that the seen-field bitmask proves
 /// has not been written yet, skipping a dead drop check without `unsafe`.
+/// Callers must only target heap-free default slots; `mem::forget` skips drops.
 #[inline(always)]
 fn write_fresh_field<T>(slot: &mut T, value: T) {
     std::mem::forget(std::mem::replace(slot, value));
@@ -823,8 +825,9 @@ macro_rules! chat_request_optional_fields {
             }
         }
 
-        // Compile-time exhaustiveness guard: adding or renaming any field on
-        // `ChatCompletionRequest` fails to compile until the table above is updated.
+        // Compile-time exhaustiveness guard for field additions, renames, or removals.
+        // It does not see field `#[serde(...)]` attributes, and `Deserialize` reads
+        // none: mirror any `default`, `deserialize_with`, `alias`, or `rename` here.
         #[expect(
             deprecated,
             reason = "exhaustiveness guard covers deprecated wire fields"
