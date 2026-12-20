@@ -25,6 +25,7 @@ use super::{
 };
 use crate::{
     config::types::PolicyConfig,
+    observability::cache_trace,
     routers::{
         common::placement::hold::{
             engine_under, holding_spec, lending_engine_under, limited_spec, until,
@@ -519,7 +520,7 @@ async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answe
         request.extensions_mut().insert(caller);
         let answered = async {
             let refusal = router.selection_refusal("m", "m", None, miss);
-            HandedBackRefusal::carry(&mut request, "m", refusal);
+            HandedBack::carry_refusal(&mut request, "m", refusal);
             if leaves {
                 let left = router.worker_registry.remove_by_url("http://127.0.0.1:9");
                 assert!(left.is_some(), "m's worker leaves");
@@ -554,7 +555,7 @@ async fn a_retryable_refusal_handed_back_is_answered_without_a_retry() {
         .extensions_mut()
         .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
     let refusal = SelectionRefusal::Ready(pool_unavailable("No eligible workers in InferencePool"));
-    HandedBackRefusal::carry(&mut request, "m", refusal);
+    HandedBack::carry_refusal(&mut request, "m", refusal);
     let caller = request.extensions().get::<TenantRequestMeta>().cloned();
     let caller = caller.expect("the chat's caller");
     let mut chat = asking("hello", false);
@@ -568,6 +569,541 @@ async fn a_retryable_refusal_handed_back_is_answered_without_a_retry() {
     );
     assert_eq!(answered, carried);
     assert_eq!(taken.load(Ordering::SeqCst), 0, "no second placement");
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn capturing_worker(status: StatusCode) -> (String, Arc<parking_lot::Mutex<Vec<Value>>>) {
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let capture = Arc::clone(&seen);
+    let answer = move |body: Bytes| {
+        let capture = Arc::clone(&capture);
+        async move {
+            let parsed: Value = serde_json::from_slice(&body).expect("a JSON request body");
+            capture.lock().push(parsed);
+            (
+                status,
+                [(CONTENT_TYPE, "application/json")],
+                r#"{"choices":[]}"#,
+            )
+                .into_response()
+        }
+    };
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(answer.clone()))
+        .route("/generate", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("the stub serves");
+    });
+    (format!("http://{address}"), seen)
+}
+
+async fn holding_rpm_on(router: &Router, rpm: u32) {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "share": 1.0,
+                "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+                "rate_limits": [{ "by": "tenant", "requests_per_minute": rpm, "mode": "enforce" }],
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 3, "max": 3 },
+                    "queues": [{ "priority": 0, "size": 1, "timeout_ms": 60_000 }],
+                },
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }],
+    }))
+    .expect("a holding rate-limit policy spec");
+    let engine = engine_under(&router.worker_registry, &spec);
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+}
+
+fn place_ahead_for(router: &Router, tenant: &str) -> placement::Placed {
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    let caller = TenantRequestMeta::new(TenantKey::new(tenant));
+    let stated = policies
+        .callers()
+        .states(placement::Stated::nothing(), Some(&caller));
+    placement::OwnPlacer(policies.engine())
+        .select_single(
+            workers,
+            policies,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            || stated,
+        )
+        .expect("the load limit has room")
+}
+
+async fn wait_and_hand_back(
+    router: &Router,
+    mut request: Request,
+    route: &'static str,
+    tenant: &str,
+    on_ticket: impl FnOnce() + Send,
+) -> (TenantRequestMeta, Bytes, Vec<String>) {
+    request
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new(tenant)));
+    let ahead = place_ahead_for(router, "auth:ahead");
+    let waiting = router.route_streaming_request(request, route, false);
+    let mutate = async move {
+        until("the streamed request's ticket", || {
+            counted(router) == (1, 1)
+        })
+        .await;
+        on_ticket();
+        drop(ahead);
+    };
+    let ((handed_back, rows), ()) = tokio::join!(with_rows("smg_router_", waiting), mutate);
+    let handed_back = handed_back.expect_err("the request goes back to be read");
+    let caller = handed_back
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("the request's caller");
+    let body = handed_back
+        .into_body()
+        .collect()
+        .await
+        .expect("the unread body")
+        .to_bytes();
+    (caller, body, rows)
+}
+
+#[tokio::test]
+async fn a_placement_handed_back_by_a_second_model_is_reused_without_double_charging_rate_limit() {
+    let (url_m, seen_m) = capturing_worker(StatusCode::OK).await;
+    let (url_other, seen_other) = capturing_worker(StatusCode::OK).await;
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url_m, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+
+    let mut chat = asking("hello", false);
+    chat.model = "m".to_owned();
+    let (caller, body, rows) = wait_and_hand_back(
+        &router,
+        streamed(&chat),
+        "/v1/chat/completions",
+        "auth:caller",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of(&url_other, "other")));
+        },
+    )
+    .await;
+    assert_eq!(
+        rows,
+        [r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#]
+    );
+    let booking_held = line(&router);
+
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let (answer, decisions) = cache_trace::scope(true, async {
+        let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+        (answer, cache_trace::captured_selections())
+    })
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        booking_held,
+        [(1.0, 1.0)],
+        "the admitted booking stays held across handback"
+    );
+    assert!(decisions.is_empty(), "no second placement: {decisions:?}");
+    let _ = answer.into_body().collect().await.expect("the answer body");
+    assert_eq!(
+        router
+            .worker_registry
+            .get_by_url(&url_m)
+            .expect("m worker")
+            .load(),
+        0
+    );
+    until("a load limit that reads no send", || {
+        line(&router) == [(0.0, 1.0)]
+    })
+    .await;
+    assert_eq!(seen_m.lock().len(), 1);
+    assert!(seen_other.lock().is_empty());
+
+    let second_caller = TenantRequestMeta::new(TenantKey::new("auth:caller"));
+    let second = router
+        .route_chat(None, &second_caller, Arc::new(asking("second", false)), "m")
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
+}
+
+#[tokio::test]
+async fn a_placement_handed_back_by_a_mutating_worker_is_reused_and_mutates_the_body() {
+    let (dp_url, seen_dp) = capturing_worker(StatusCode::OK).await;
+    let plain_url = "http://127.0.0.1:9";
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(plain_url, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+
+    let dp_worker = BasicWorkerBuilder::new(&dp_url)
+        .worker_type(WorkerType::Regular)
+        .health_config(no_health_check())
+        .dp_config(0, 2)
+        .models(vec![ModelCard::new("m")])
+        .build();
+    let (caller, body, rows) = wait_and_hand_back(
+        &router,
+        streamed(&asking("hello", false)),
+        "/v1/chat/completions",
+        "auth:dp-chat",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(dp_worker));
+            assert!(router.worker_registry.remove_by_url(plain_url).is_some());
+        },
+    )
+    .await;
+    assert_eq!(
+        rows,
+        [r#"smg_router_request_body_path_total{path="buffered",reason="worker_mutates_body"} 1"#]
+    );
+    let booking_held = line(&router);
+
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let (answer, decisions) = cache_trace::scope(true, async {
+        let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+        (answer, cache_trace::captured_selections())
+    })
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        booking_held,
+        [(1.0, 1.0)],
+        "the admitted booking stays held across handback"
+    );
+    assert!(decisions.is_empty(), "no second placement: {decisions:?}");
+    let _ = answer.into_body().collect().await.expect("the answer body");
+    until("a load limit that reads no send", || {
+        line(&router) == [(0.0, 1.0)]
+    })
+    .await;
+    {
+        let received = seen_dp.lock();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0]["data_parallel_rank"], json!(0));
+    }
+
+    let second_caller = TenantRequestMeta::new(TenantKey::new("auth:dp-chat"));
+    let second = router
+        .route_chat(None, &second_caller, Arc::new(asking("second", false)), "m")
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
+}
+
+#[tokio::test]
+async fn a_model_less_generate_handed_back_by_a_mutating_worker_reuses_its_placement() {
+    let (dp_url, seen_dp) = capturing_worker(StatusCode::OK).await;
+    let plain_url = "http://127.0.0.1:9";
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(plain_url, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+
+    let raw = br#"{"text":"hello"}"#;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/generate")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, raw.len())
+        .body(Body::from(&raw[..]))
+        .expect("a generate request");
+    let dp_worker = BasicWorkerBuilder::new(&dp_url)
+        .worker_type(WorkerType::Regular)
+        .health_config(no_health_check())
+        .dp_config(0, 2)
+        .models(vec![ModelCard::new("m")])
+        .build();
+    let (caller, body, rows) = wait_and_hand_back(&router, req, "/generate", "auth:dp-gen", || {
+        router
+            .worker_registry
+            .register_or_replace(Arc::new(dp_worker));
+        assert!(router.worker_registry.remove_by_url(plain_url).is_some());
+    })
+    .await;
+    assert_eq!(
+        rows,
+        [r#"smg_router_request_body_path_total{path="buffered",reason="worker_mutates_body"} 1"#]
+    );
+
+    let gen_req: GenerateRequest = serde_json::from_slice(&body).expect("the generate body");
+    assert_eq!(gen_req.model, UNKNOWN_MODEL_ID);
+    let (answer, decisions) = cache_trace::scope(true, async {
+        let answer = router
+            .route_generate(None, &caller, gen_req, UNKNOWN_MODEL_ID)
+            .await;
+        (answer, cache_trace::captured_selections())
+    })
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(decisions.is_empty(), "no second placement: {decisions:?}");
+    let _ = answer.into_body().collect().await.expect("the answer body");
+    until("a load limit that reads no send", || {
+        line(&router) == [(0.0, 1.0)]
+    })
+    .await;
+    {
+        let received = seen_dp.lock();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0]["data_parallel_rank"], json!(0));
+    }
+
+    let second_caller = TenantRequestMeta::new(TenantKey::new("auth:dp-gen"));
+    let second_body: GenerateRequest = serde_json::from_slice(raw).expect("the generate body");
+    let second = router
+        .route_generate(None, &second_caller, second_body, UNKNOWN_MODEL_ID)
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
+}
+
+#[tokio::test]
+async fn a_placement_handed_back_is_dropped_when_the_body_names_another_or_unserved_model() {
+    let (url_m, seen_m) = capturing_worker(StatusCode::OK).await;
+    let (url_other, seen_other) = capturing_worker(StatusCode::OK).await;
+
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url_m, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 2).await;
+    let mut chat_other = asking("hello", false);
+    chat_other.model = "other".to_owned();
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed(&chat_other),
+        "/v1/chat/completions",
+        "auth:other-body",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of(&url_other, "other")));
+        },
+    )
+    .await;
+    let booking_held = line(&router);
+    let chat_other: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let (answer, decisions) = cache_trace::scope(true, async {
+        let answer = router
+            .route_chat(None, &caller, Arc::new(chat_other), "other")
+            .await;
+        (answer, cache_trace::captured_selections())
+    })
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(booking_held, [(1.0, 1.0)]);
+    assert_eq!(decisions.len(), 1, "another served model places fresh");
+    let _ = answer.into_body().collect().await.expect("the answer body");
+    assert!(seen_m.lock().is_empty());
+    assert_eq!(seen_other.lock().len(), 1);
+    until("both rooms release", || {
+        line(&router).iter().all(|&(used, _)| used == 0.0)
+    })
+    .await;
+
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url_m, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+    let mut chat_unserved = asking("hello", false);
+    chat_unserved.model = "unserved".to_owned();
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed(&chat_unserved),
+        "/v1/chat/completions",
+        "auth:unserved-body",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of(&url_other, "other")));
+        },
+    )
+    .await;
+    let booking_held = line(&router);
+    let chat_unserved: ChatCompletionRequest =
+        serde_json::from_slice(&body).expect("the chat body");
+    let (answer, decisions) = cache_trace::scope(true, async {
+        let answer = router
+            .route_chat(None, &caller, Arc::new(chat_unserved), "unserved")
+            .await;
+        (answer, cache_trace::captured_selections())
+    })
+    .await;
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    assert_eq!(booking_held, [(1.0, 1.0)]);
+    assert!(
+        decisions.is_empty(),
+        "unserved model is not placed again: {decisions:?}"
+    );
+    assert!(seen_m.lock().is_empty());
+    assert_eq!(line(&router), [(0.0, 1.0)]);
+}
+
+#[tokio::test]
+async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback() {
+    let (ext_url, seen_ext) = capturing_worker(StatusCode::OK).await;
+    let (reg_url, seen_reg) = capturing_worker(StatusCode::OK).await;
+    let plain_url = "http://127.0.0.1:9";
+
+    for second_model in [false, true] {
+        let mut router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![worker_of(plain_url, "m")],
+        );
+        router.retry_config.max_retries = 1;
+        router.enable_igw = true;
+        holding_rpm_on(&router, 2).await;
+
+        let external = BasicWorkerBuilder::new(&ext_url)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new("m")])
+            .build();
+        let (caller, body, rows) = wait_and_hand_back(
+            &router,
+            streamed(&asking("hello", false)),
+            "/v1/chat/completions",
+            "auth:igw",
+            || {
+                router
+                    .worker_registry
+                    .register_or_replace(Arc::new(external));
+                if second_model {
+                    router
+                        .worker_registry
+                        .register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+                }
+                assert!(router.worker_registry.remove_by_url(plain_url).is_some());
+            },
+        )
+        .await;
+        let expected_reason = if second_model {
+            "model_ambiguous"
+        } else {
+            "model_selection"
+        };
+        assert_eq!(
+            rows,
+            [format!(
+                r#"smg_router_request_body_path_total{{path="buffered",reason="{expected_reason}"}} 1"#
+            )]
+        );
+        assert_eq!(
+            line(&router),
+            [(0.0, 1.0)],
+            "external IGW placement drops immediately (second_model={second_model})"
+        );
+
+        assert!(router.worker_registry.remove_by_url(&ext_url).is_some());
+        router
+            .worker_registry
+            .register_or_replace(Arc::new(worker_of(&reg_url, "m")));
+        let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+        let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+    assert!(seen_ext.lock().is_empty());
+    assert_eq!(seen_reg.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn a_carried_placement_is_consumed_once_and_does_not_repeat_on_retry() {
+    let (fail_url, seen_fail) = capturing_worker(StatusCode::BAD_GATEWAY).await;
+    let (ok_url, seen_ok) = capturing_worker(StatusCode::OK).await;
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&fail_url, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    router.retry_config.initial_backoff_ms = 1;
+    router.retry_config.max_backoff_ms = 1;
+    holding_rpm_on(&router, 2).await;
+
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed(&asking("hello", false)),
+        "/v1/chat/completions",
+        "auth:retry",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+        },
+    )
+    .await;
+    assert_eq!(line(&router), [(1.0, 1.0)]);
+
+    router.retry_config.max_retries = 2;
+    router
+        .worker_registry
+        .register_or_replace(Arc::new(worker_of(&ok_url, "m")));
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let (answer, decisions) = cache_trace::scope(true, async {
+        let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+        (answer, cache_trace::captured_selections())
+    })
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(decisions.len(), 1, "only the retry places fresh");
+    let _ = answer.into_body().collect().await.expect("the answer body");
+    assert_eq!(seen_fail.lock().len(), 1);
+    assert_eq!(seen_ok.lock().len(), 1);
+    until("a load limit that reads no send", || {
+        line(&router).iter().all(|&(used, _)| used == 0.0)
+    })
+    .await;
 }
 
 pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
