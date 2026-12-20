@@ -656,8 +656,7 @@ impl Booking {
         if !member.owns_slot() {
             return self.sent_taken_over(
                 member,
-                left,
-                release_in_flight,
+                (left, release_in_flight),
                 generation,
                 went,
                 (part, held),
@@ -682,12 +681,10 @@ impl Booking {
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn sent_taken_over(
         &self,
         member: &Since,
-        left: i64,
-        release_in_flight: bool,
+        (left, release_in_flight): (i64, bool),
         generation: u64,
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),

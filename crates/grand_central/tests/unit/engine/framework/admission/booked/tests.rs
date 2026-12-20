@@ -245,6 +245,8 @@ fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
             tx_active: AtomicU32::new(0),
             tx_epoch: AtomicU64::new(0),
             rejudge: AtomicBool::new(false),
+            worker: (worker.0, worker.1, 1),
+            report_at: AtomicU64::new(0),
             load_panicked: AtomicBool::new(false),
         }),
         unobservable: false,
