@@ -59,12 +59,12 @@ pub(crate) async fn start_kv_stream(
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
-    fn warn_on_cache_aware_without_kv_events(
+    fn warn_on_zmq_without_kv_events(
         model_id: &str,
         worker: &Arc<dyn Worker>,
-        cache_aware: bool,
+        needs_kv_events: bool,
     ) {
-        if cache_aware && *worker.connection_mode() == ConnectionMode::Zmq {
+        if needs_kv_events && *worker.connection_mode() == ConnectionMode::Zmq {
             warn!(
                 "Model {model_id} needs KV events, but ZMQ worker {} has no KV-event stream; \
                  its cache events are not indexed",
@@ -181,7 +181,7 @@ impl UpdatePoliciesStep {
                 .worker_needs_kv_events(worker.as_ref());
             start_kv_stream(app_context, worker, needs_kv_events).await;
 
-            Self::warn_on_cache_aware_without_kv_events(&model_id, worker, needs_kv_events);
+            Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
 
             if !updated_models.contains(&model_id) {
                 updated_models.push(model_id);
@@ -674,7 +674,7 @@ mod tests {
     #[traced_test]
     #[test]
     fn zmq_worker_needing_kv_events_warns_that_kv_events_are_missing() {
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("ipc:///tmp/smg-zmq/a.ipc", ConnectionMode::Zmq),
             true,
@@ -688,15 +688,15 @@ mod tests {
     }
 
     #[test]
-    fn kv_event_capable_and_non_cache_aware_workers_stay_quiet() {
+    fn grpc_workers_and_zmq_workers_needing_no_kv_events_stay_quiet() {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("grpc://worker:8080", ConnectionMode::Grpc),
             true,
         );
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("ipc:///tmp/smg-zmq/a.ipc", ConnectionMode::Zmq),
             false,
