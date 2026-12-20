@@ -13,7 +13,7 @@ use smg_worker::{
 };
 
 use super::{
-    super::{stood, url, MODEL},
+    super::{counted, stood, url, MODEL},
     *,
 };
 use crate::{
@@ -22,17 +22,17 @@ use crate::{
         decision::{LimitAmount, ADMISSION_LIMIT},
         decision_engine::DecisionRefused,
         framework::{
-            admission::{DECODES, FIRST},
+            admission::{AdmissionResult, DECODES, FIRST},
             EncodeItems, EncodePlaced, Filter,
         },
         in_process::single::tests::{keyed_by_block, lending},
         view::{Candidate, Constraints, Identity},
-        EncodeLists, EncoderFacts, Prompt, PromptEntry, TokenKey,
+        EncodeLists, EncoderFacts, HeaderRead, Prompt, PromptEntry, TokenKey,
     },
     stages::registry::StageRegistry,
     store::EncodeHandoff,
     tracking::{
-        lease::{Outcome, TransportClass, DISPATCH_TTL},
+        lease::{Outcome, ReleaseReason, TransportClass, DISPATCH_TTL},
         Placement,
     },
 };
@@ -250,6 +250,20 @@ async fn single_non_sized_unwind_after_admit_preserves_paid_and_expires() {
 
     let placed = place(Some(ticket)).expect("retry must reuse paid status on exhausted budget");
     assert_eq!(limit_judged(engine), (2, 0), "no double charge on retry");
+    assert!(
+        !engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+        "normal completion must pop taken-paid without restoring to charged_here"
+    );
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        1,
+        "restored retries must not inflate passed admission count"
+    );
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        1,
+        "ticket hold must be counted once"
+    );
     drop(placed);
 
     let (doc_ctrl, armed_ctrl, catalog_ctrl) = with_panic_filter(
@@ -849,4 +863,98 @@ async fn single_estimated_cached_unwind_after_admit_does_not_double_untrue_or_ch
         .expect("retry succeeds without double-charging");
     assert_eq!(spent(), [3.0 * whole, 0.0]);
     drop(placed);
+}
+
+struct PanickingHeaders(Arc<AtomicBool>);
+
+impl HeaderRead for PanickingHeaders {
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        if name == "x-explain-id" {
+            assert!(
+                !self.0.swap(false, Ordering::SeqCst),
+                "simulated explain header panic"
+            );
+            return Some(b"req-after");
+        }
+        None
+    }
+}
+
+#[tokio::test]
+async fn sampling_header_panic_after_keep_does_not_fault_or_double_charge() {
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let (mut doc, _, catalog) = with_panic_filter(stock("round_robin"), load_limits, 2);
+    doc.explain.sample = 1;
+    let engine = make_engine(&doc, &catalog);
+    let members = PublishedList::new(pool(1));
+    let header_panics = Arc::new(AtomicBool::new(false));
+    let headers = PanickingHeaders(Arc::clone(&header_panics));
+    let place = |ticket: Option<Ticket>, explain_id: Option<&'static str>| {
+        engine.place(&PlaceRequest {
+            headers: &headers,
+            explain_id,
+            explain_id_header: Some("x-explain-id"),
+            ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+
+    let hold_one = place(None, Some("req-setup")).expect("first fills 1/1");
+    let Err(Unplaced::Held(ticket)) = place(None, Some("req-setup")) else {
+        panic!("second must queue at 1/1");
+    };
+    assert_eq!(limit_judged(engine), (2, 0));
+
+    drop(hold_one);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    header_panics.store(true, Ordering::SeqCst);
+    let placed = place(Some(ticket), None)
+        .expect("sampling header panic must not fault a completed decision or lose paid state");
+    assert!(!header_panics.load(Ordering::SeqCst));
+    assert_eq!(limit_judged(engine), (2, 0));
+    assert!(engine.explained(b"req-after").is_none());
+    drop(placed);
+    assert_eq!(held(engine), (vec![0.0], 0));
+}
+
+#[tokio::test]
+async fn give_up_after_unwind_clears_restored_paid_record() {
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let (doc, armed, catalog) = with_panic_filter(stock("round_robin"), load_limits, 2);
+    let engine = make_engine(&doc, &catalog);
+    let members = PublishedList::new(pool(1));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let hold_one = place(None).expect("first fills 1/1");
+    let Err(Unplaced::Held(ticket)) = place(None) else {
+        panic!("second must queue at 1/1");
+    };
+    drop(hold_one);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    armed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        place(Some(ticket)).err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted))
+    );
+    assert!(engine.tickets.turned_for(ticket.id, MODEL, FIRST));
+
+    engine.give_up(ticket, ReleaseReason::Abandoned);
+    assert!(
+        !engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+        "give_up must clear restored paid record from charged_here"
+    );
+    let after = place(Some(ticket)).map(|_| ());
+    assert!(shed_by_limit(&after), "{after:?}");
 }

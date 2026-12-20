@@ -2,8 +2,10 @@ use std::{cell::RefCell, mem, sync::Arc, thread, time::Instant};
 
 use rustc_hash::FxHashMap;
 
+#[cfg(any(test, feature = "controller"))]
+use super::Stands;
 use super::{
-    Asked, Counts, GatewayId, Room, Rooms, SpareWaiters, Stands, Ticket, TicketEnd, Tickets,
+    Asked, Carried, Counts, GatewayId, Room, Rooms, SpareWaiters, Ticket, TicketEnd, Tickets,
     DISPATCH_TTL,
 };
 
@@ -25,16 +27,15 @@ pub(crate) struct Paid {
     counts: Counts,
     /// Kept when its end is counted: a request whose turn came starved is never put out.
     starved: bool,
+    /// Set on unwind-restored turns whose admission decision was already counted once.
+    unwound: bool,
 }
 
 impl Paid {
-    pub(super) fn from_turned(ticket: Ticket, spares: &mut SpareWaiters) -> Option<Self> {
+    pub(super) fn from_turned(ticket: Ticket, turned: Instant, spares: &mut SpareWaiters) -> Self {
         let deadline = ticket.waiter.deadline;
         spares.keep(ticket.waiter);
-        let Stands::Turned(turned, _) = ticket.stands else {
-            return None;
-        };
-        Some(Self {
+        Self {
             under: ticket.under,
             filed_under: ticket.filed_under,
             cached: ticket.charged_cached,
@@ -49,7 +50,21 @@ impl Paid {
             deadline,
             counts: Counts::Nothing,
             starved: ticket.starved,
-        })
+            unwound: true,
+        }
+    }
+
+    pub(in crate::engine::in_process) fn carried(&self, seed: u64, now: Instant) -> Carried {
+        let waited = self
+            .turned
+            .unwrap_or(now)
+            .saturating_duration_since(self.issued);
+        Carried {
+            seed,
+            waited,
+            held_tokens: self.held_tokens,
+            under: Some(self.under),
+        }
     }
 
     fn is_of(&self, gateway: GatewayId, admission: &str, model: &str, pools: u8) -> bool {
@@ -59,6 +74,10 @@ impl Paid {
 
     pub(super) fn owed(&self) -> bool {
         self.counts != Counts::Nothing
+    }
+
+    pub(super) fn returned(&self) -> bool {
+        self.owed() || self.unwound
     }
 
     pub(super) fn starved(&self) -> bool {
@@ -117,6 +136,7 @@ impl ChargedHere {
                 deadline: ticket.waiter.deadline,
                 counts: ticket.counts,
                 starved: ticket.starved,
+                unwound: false,
             };
             Some((id, paid))
         };
@@ -234,6 +254,8 @@ impl ChargedHere {
 }
 
 thread_local! {
+    /// Strict LIFO stack paired with `!Send` `Booking`: every [`push_taken`] is popped once by
+    /// `Booking::end_turn` or `Booking::drop_turn` on the same thread.
     static TAKEN: RefCell<Vec<(Arc<Tickets>, u64, Paid)>> = const { RefCell::new(Vec::new()) };
 }
 

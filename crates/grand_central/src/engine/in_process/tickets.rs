@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 use tracing::info;
 
 pub(super) use self::charged_here::{clear_taken_cached, pop_taken, push_taken};
+/// Ticket removed by [`Tickets::admit_with_aged`]: optional booked-turn `(model, aged)`, ID, and `Paid` record.
 pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
 use self::{
     best_fit::BestFit,
@@ -1888,7 +1889,8 @@ impl Tickets {
         self.admit_with_aged(asked, room, rooms, now).0
     }
 
-    /// [`Self::admit`], also reporting the model and aged flag of a passed booked turn.
+    /// [`Self::admit`], also returning the removed ticket's booked-turn `(model, aged)` (if any),
+    /// ID, and `Paid` record (`Counts::Nothing`) to restore into [`ChargedHere`] on unwind.
     #[inline(never)]
     pub(crate) fn admit_with_aged(
         &self,
@@ -1921,8 +1923,11 @@ impl Tickets {
         let kept = asked
             .ticket
             .filter(|id| paid.is_some() || (older(id) && free(id)));
-        let returned = paid.as_ref().is_some_and(Paid::owed);
-        let listable = asked.ticket.is_none() || paid.as_ref().is_some_and(|paid| !paid.starved());
+        let owed = paid.as_ref().is_some_and(Paid::owed);
+        let returned = paid.as_ref().is_some_and(Paid::returned);
+        let listable = asked
+            .ticket
+            .is_none_or(|id| !put_back(id) && paid.as_ref().is_some_and(|p| !p.starved()));
         let mut deferred_left = None;
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
@@ -1942,7 +1947,10 @@ impl Tickets {
                     // A granted ticket is the request's if model and pools match. The
                     // request had its turn: no admission holds it again, whichever one the
                     // spec now names.
-                    let own = plan && matches!(ticket.stands, Stands::Turned(..));
+                    let turned_at = match ticket.stands {
+                        Stands::Turned(at, _) if plan => Some(at),
+                        _ => None,
+                    };
                     // The turn's booking goes to the request only if it is on the request's own
                     // room.
                     let on = room.number();
@@ -1951,26 +1959,25 @@ impl Tickets {
                         Stands::Turned(_, TurnBooking::Aged(of)) if of == on => Some(true),
                         _ => None,
                     };
-                    if let Some(aged) = booked.filter(|_| own) {
+                    if let (Some(at), Some(aged)) = (turned_at, booked) {
                         ticket.taken_up(room, now, asked.seed);
                         let booked = Some((ticket.part, ticket.pools));
                         let model = Arc::clone(&ticket.model);
-                        let extra = Paid::from_turned(ticket, &mut file.spare_waiters)
-                            .map(|p| (Some((model, aged)), id, p));
+                        let paid = Paid::from_turned(ticket, at, &mut file.spare_waiters);
+                        let extra = Some((Some((model, aged)), id, paid));
                         return (Admitted::Passed { booked }, extra);
                     }
-                    let end = if own {
+                    let end = if turned_at.is_some() {
                         TicketEnd::Turn
                     } else {
                         TicketEnd::Client
                     };
                     let deferred = file.left(&ticket, emptied, (end, now), rooms, now);
-                    if own {
-                        let extra = Paid::from_turned(ticket, &mut file.spare_waiters)
-                            .map(|p| (None, id, p));
+                    if let Some(at) = turned_at {
+                        let paid = Paid::from_turned(ticket, at, &mut file.spare_waiters);
                         drop(locked);
                         self.seek_deferred(deferred, now);
-                        return (Admitted::Passed { booked: None }, extra);
+                        return (Admitted::Passed { booked: None }, Some((None, id, paid)));
                     }
                     file.spare_waiters.keep(ticket.waiter);
                     deferred_left = deferred;
@@ -2136,9 +2143,9 @@ impl Tickets {
                     waiter,
                 },
             );
-            if entries.files_apart() && !back {
+            if entries.files_apart() && !back && !put_back(id) {
                 if entries.puts_out() {
-                    let filed = (id, band, wait, !returned);
+                    let filed = (id, band, wait, !owed);
                     let res = self.sought_behind(
                         locked,
                         asked,
@@ -2159,7 +2166,7 @@ impl Tickets {
             Admitted::Held {
                 id,
                 max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
-                filed: !returned,
+                filed: !owed,
             }
         };
         // Decided at once, a returned request ends its dropped ticket: as a turn where it passes,

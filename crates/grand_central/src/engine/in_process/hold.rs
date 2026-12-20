@@ -3,6 +3,7 @@
 
 use std::{
     cell::Cell,
+    marker::PhantomData,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -90,13 +91,16 @@ pub(super) enum Step<'m> {
 const TURN: u8 = 1;
 const AGED: u8 = 2;
 const PAID: u8 = 4;
+
 pub(super) struct Booking<'m> {
     load_limits: &'m Arc<LoadLimits>,
     part: Part,
     pools: u8,
     /// The order's model while this booking holds a turn on `pools`.
     turn: Option<Arc<str>>,
+    /// Bit flags: `TURN` (booked turn), `AGED` (starved headroom), `PAID` (owns top `TAKEN` entry).
     flags: u8,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Booking<'_> {
@@ -693,6 +697,7 @@ fn passed<'m>(
         pools,
         flags: if turn.is_some() { TURN } else { 0 },
         turn,
+        _not_send: PhantomData,
     };
     if load_limits.prices_sends() {
         return Step::Booked(booking);
@@ -791,24 +796,24 @@ fn filed<'m>(
     let room = &**load_limits;
     let (admitted, extra) = own.tickets.admit_with_aged(&asked, room, own.document, now);
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
-    let with_paid = |step| match taken_paid {
-        None => step,
-        Some((id, paid)) => {
+    let with_paid = |step, taken_paid| match (taken_paid, step) {
+        (Some((id, paid)), Step::Booked(mut b)) => {
             tickets::push_taken(Arc::clone(&own.object.tickets), id, paid);
-            Step::Booked(match step {
-                Step::Booked(mut b) => {
-                    b.flags |= PAID;
-                    b
-                }
-                Step::Go | Step::Answer(_) => Booking {
-                    load_limits,
-                    part: Part::default(),
-                    pools: 0,
-                    turn: None,
-                    flags: PAID,
-                },
+            b.flags |= PAID;
+            Step::Booked(b)
+        }
+        (Some((id, paid)), Step::Go) => {
+            tickets::push_taken(Arc::clone(&own.object.tickets), id, paid);
+            Step::Booked(Booking {
+                load_limits,
+                part: Part::default(),
+                pools: 0,
+                turn: None,
+                flags: PAID,
+                _not_send: PhantomData,
             })
         }
+        (_, step) => step,
     };
     match admitted {
         // A new arrival's pass is counted, whatever ticket it stated but
@@ -819,20 +824,24 @@ fn filed<'m>(
             listable,
         } => {
             if booked.is_some() && room.hold().entries.puts_out() {
-                offered(room, listable, (part, booked_on), facts);
+                let carried = taken_paid
+                    .as_ref()
+                    .map_or_else(|| unheld(facts), |(_, p)| p.carried(facts.seed, now));
+                offered(room, listable, (part, booked_on), facts.priority, carried);
             }
-            with_paid(passed(
+            let step = passed(
                 load_limits,
                 facts,
                 first_answer(&asked, asker.ticket, returned),
                 booked,
                 None,
-            ))
+            );
+            with_paid(step, taken_paid)
         }
         tickets::Admitted::Passed { booked } => {
             let (model, aged) = turned.map_or((None, false), |(model, aged)| (Some(model), aged));
             let step = passed(load_limits, facts, asker.ticket.is_none(), booked, model);
-            match with_paid(step) {
+            match with_paid(step, taken_paid) {
                 Step::Booked(mut b) => {
                     b.flags |= u8::from(aged) * AGED;
                     Step::Booked(b)
@@ -905,10 +914,11 @@ fn offered(
     load_limits: &LoadLimits,
     listable: bool,
     (part, pools): (Part, u8),
-    facts: &RequestFacts<'_>,
+    priority: i32,
+    carried: Carried,
 ) {
     if listable && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, facts.priority, unheld(facts));
+        put_out::offer(load_limits, part, pools, priority, carried);
     }
 }
 
@@ -1249,7 +1259,7 @@ pub(super) fn single_charged<'a>(
                 // Clear the ticket's stored cached estimate before `untrued`, so a resubmission of
                 // the same ticket cannot apply the same correction a second time.
                 let should_untrue = match self.ticket {
-                    Some(id) => self.tickets.take_charged_cached(id) != Some(0),
+                    Some(id) => self.tickets.take_charged_cached(id).is_some_and(|c| c != 0),
                     None => true,
                 };
                 if should_untrue {

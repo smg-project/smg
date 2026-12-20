@@ -1,13 +1,17 @@
 //! Each thread counts independently; a change of spec number or generation resets the count.
 
-use std::{cell::Cell, time::Instant};
+use std::{
+    cell::Cell,
+    panic::{catch_unwind, AssertUnwindSafe},
+    time::Instant,
+};
 
 use super::{with_shadow::Beside, InProcess, Loaded, PoolMembers};
 use crate::engine::{
     decision::Decision,
     decision_engine::{AlonePick, DecideOutcome, Request, RequestMaker},
     explain::{shadow::Shadowed, DecisionRecord, SampleCount},
-    framework::Engine,
+    framework::{release, Engine},
     records,
     view::Phase,
 };
@@ -42,6 +46,15 @@ fn found_by<'m>(maker: &'m impl RequestMaker, own_id: &'m [u8]) -> &'m [u8] {
     }
 }
 
+/// Sampling runs behind an already-committed decision; isolate host callback panics.
+#[cold]
+#[inline(never)]
+fn sampled(record: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(record)) {
+        release(payload);
+    }
+}
+
 #[inline(always)]
 pub(super) fn whole(
     own: Loaded<'_, '_>,
@@ -52,7 +65,7 @@ pub(super) fn whole(
     beside: Option<Beside>,
 ) {
     if own.document.samples {
-        made_and_counted(own, maker, request, at, written, beside);
+        sampled(|| made_and_counted(own, maker, request, at, written, beside));
     }
 }
 
@@ -82,7 +95,7 @@ pub(super) fn noted(
     binding_at: Option<usize>,
 ) {
     if own.document.samples {
-        asked_and_counted(own, maker, at, written, binding_at);
+        sampled(|| asked_and_counted(own, maker, at, written, binding_at));
     }
 }
 
