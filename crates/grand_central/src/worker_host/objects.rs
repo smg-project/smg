@@ -17,6 +17,8 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "controller")]
+use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use smg_worker::{
@@ -29,7 +31,7 @@ use smg_worker::{
 #[cfg(feature = "in-process")]
 use smg_worker::{labels, worker::WorkerType};
 #[cfg(feature = "controller")]
-use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
+use smg_worker::{load::state::LoadSnapshot, registry::worker_model_ids, UNKNOWN_MODEL_ID};
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
@@ -282,6 +284,8 @@ pub struct Objects<G> {
     /// alone, and under it nothing is taken.
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
+    #[cfg(feature = "controller")]
+    pub(crate) last_loads: ArcSwapOption<(Arc<LoadSnapshot>, Instant)>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -351,6 +355,8 @@ impl<G: Generation> Objects<G> {
             staged: Mutex::new(Staged::default()),
             #[cfg(feature = "in-process")]
             rings: Mutex::new(Vec::new()),
+            #[cfg(feature = "controller")]
+            last_loads: ArcSwapOption::empty(),
         }
     }
 

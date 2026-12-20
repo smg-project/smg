@@ -126,6 +126,7 @@ mod busy;
 mod canary_holders;
 mod each_worker;
 pub(crate) mod encode;
+mod ended;
 #[path = "deciders/faults.rs"]
 mod faults;
 mod fence;

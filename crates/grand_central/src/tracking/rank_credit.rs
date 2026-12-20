@@ -782,12 +782,14 @@ impl RankCredit {
         }
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn needs_report(&self, delay_micros: u64) -> bool {
+        self.done.load(Ordering::Acquire) >> DONE_BITS == 0
+            || self.told_delay().load(Ordering::Acquire) != delay_micros
+    }
+
     #[cold]
     #[inline(never)]
-    #[cfg_attr(
-        not(all(test, feature = "controller")),
-        expect(dead_code, reason = "wired by least-load completion credit")
-    )]
     pub(crate) fn release_counting(&self, through_micros: u64, publication: u64) -> u32 {
         self.release_through(through_micros);
         let done = self.done.load(Ordering::Acquire);
@@ -798,10 +800,6 @@ impl RankCredit {
     }
 
     #[inline(always)]
-    #[cfg_attr(
-        not(all(test, feature = "controller")),
-        expect(dead_code, reason = "wired by least-load completion credit")
-    )]
     pub(crate) fn sent_now(&self) -> SentCredit {
         self.sent_behind(&self.held_word())
     }

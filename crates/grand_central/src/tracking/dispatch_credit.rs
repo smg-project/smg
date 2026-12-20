@@ -126,10 +126,6 @@ impl DispatchCredit {
     }
 
     #[cfg(feature = "in-process")]
-    #[cfg_attr(
-        not(all(test, feature = "controller")),
-        expect(dead_code, reason = "wired by least-load profile")
-    )]
     pub(crate) fn count_ended(&self) {
         debug_assert!(
             self.follows.get().is_none(),
@@ -143,13 +139,7 @@ impl DispatchCredit {
         self.counts_ended.get().is_some()
     }
 
-    /// Records `rank`'s newest report under the active generation's `delay_micros`, creating a
-    /// row when `present()` confirms membership so a report ahead of the first dispatch is kept.
     #[cfg(feature = "controller")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by controller load teller")
-    )]
     pub(crate) fn reported(
         &self,
         rank: (WorkerId, u16),
@@ -157,27 +147,25 @@ impl DispatchCredit {
         sampled: impl FnOnce() -> u64,
         delay_micros: u64,
         told_micros: u64,
-        present: impl FnOnce() -> bool,
     ) {
         if let Some(row) = self.credits().tally.load().get(&rank) {
-            row.count_behind(publication, sampled, delay_micros, told_micros);
-            return;
-        }
-        if publication == 0 {
-            return;
-        }
-        if let Some(row) = self.credits().entry_if(rank, present) {
             row.count_behind(publication, sampled, delay_micros, told_micros);
         }
     }
 
     #[cfg(feature = "controller")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by controller lease words")
-    )]
-    pub(crate) fn completed(&self, rank: (WorkerId, u16), sent_micros: u64, ended_micros: u64) {
+    pub(crate) fn completed(
+        &self,
+        rank: (WorkerId, u16),
+        sent_micros: u64,
+        ended_micros: u64,
+        delay_micros: u64,
+        seed: impl FnOnce() -> Option<(u64, u64, u64)>,
+    ) {
         if let Some(row) = self.credits().tally.load().get(&rank) {
+            if let Some((p, s, t)) = row.needs_report(delay_micros).then(seed).flatten() {
+                row.count_behind(p, || s, delay_micros, t);
+            }
             row.completed(sent_micros, ended_micros);
         }
     }
@@ -674,10 +662,6 @@ pub(crate) struct UnlimitedPass<'a> {
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
 
-    #[cfg_attr(
-        not(all(test, feature = "controller")),
-        expect(dead_code, reason = "wired by least-load completion credit")
-    )]
     fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)>;
 }
 

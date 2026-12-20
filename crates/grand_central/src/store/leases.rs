@@ -67,6 +67,8 @@ impl PickRecord {
     const UNTAKEN: u8 = 1 << 1;
     #[cfg(feature = "controller")]
     const ISSUE_COUNTED: u8 = 1 << 2;
+    #[cfg(feature = "controller")]
+    const RESTORED: u8 = 1 << 3;
 
     /// What a record keeps of the pick `targets`.
     pub fn of(targets: &Targets) -> Self {
@@ -94,6 +96,18 @@ impl PickRecord {
     #[cfg(feature = "controller")]
     pub(crate) const fn untaken(&self) -> bool {
         self.marks & Self::UNTAKEN != 0
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) const fn restored(&self) -> bool {
+        self.marks & Self::RESTORED != 0
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) const fn as_restored(mut self) -> Self {
+        self.marks |= Self::RESTORED;
+        self
     }
 
     #[cfg(feature = "controller")]

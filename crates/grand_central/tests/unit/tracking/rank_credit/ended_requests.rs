@@ -246,31 +246,3 @@ fn lower_oldest_publishes_oldest_micros_before_release_from() {
     first.join().expect("first lane finished");
     assert_eq!(row.sent_through(200).requests, 0);
 }
-
-#[test]
-fn a_membership_check_leaves_nothing_pending() {
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    use crate::tracking::lease::Membership;
-
-    let tally = Credits::default();
-    assert!(tally.entry_if((WorkerId(1), 0), || false).is_none());
-    assert!(tally.dropped.lock().pending.is_empty());
-
-    assert!(tally.entry_if((WorkerId(2), 0), || true).is_some());
-    assert!(tally.dropped.lock().pending.is_empty());
-
-    let gone = (WorkerId(3), 0);
-    let checked = tally.entry_if(gone, || {
-        tally.membership(&Membership::Removed(gone.0));
-        true
-    });
-    assert!(checked.is_none());
-    assert!(tally.dropped.lock().pending.is_empty());
-
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        let _ = tally.entry_if((WorkerId(4), 0), || panic!("simulated unwind"));
-    }));
-    assert!(panicked.is_err());
-    assert!(tally.dropped.lock().pending.is_empty());
-}

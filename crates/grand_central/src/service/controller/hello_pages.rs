@@ -371,7 +371,7 @@ impl Asserted {
             gateway,
             request: self.request,
             target: self.lease.booked,
-            picked: PickRecord::of(&targets),
+            picked: PickRecord::of(&targets).as_restored(),
             decode: None,
             untold: false,
             term: self.term,
@@ -415,7 +415,7 @@ impl Asserted {
         };
         DecodeSide {
             target: self.lease.booked,
-            picked: PickRecord::of_decodes(&targets),
+            picked: PickRecord::of_decodes(&targets).as_restored(),
             session: self.lease.session,
             session_verdict: SessionVerdict::None,
             state,
