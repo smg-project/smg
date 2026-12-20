@@ -1,5 +1,5 @@
 #[cfg(feature = "in-process")]
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kv_index::{
     salt::{request_content_hashes_with_seed, request_text_hashes_with_seed},
@@ -43,9 +43,11 @@ pub struct PromptHashes {
     /// In characters where the spec reads a request's size; `0` otherwise, and for token ids.
     prompt_chars: u32,
     prompt_bytes: u32,
-    /// The count [`Self::held_blocks`] reads, stored plus one so `0` means none was taken.
+    /// The count [`Self::held_tokens`] reads, present when `held_set` is true.
     #[cfg(feature = "in-process")]
     held: AtomicU32,
+    #[cfg(feature = "in-process")]
+    held_set: AtomicBool,
 }
 
 impl PromptHashes {
@@ -68,6 +70,8 @@ impl PromptHashes {
             prompt_bytes: 0,
             #[cfg(feature = "in-process")]
             held: AtomicU32::new(0),
+            #[cfg(feature = "in-process")]
+            held_set: AtomicBool::new(false),
         }
     }
 
@@ -90,6 +94,8 @@ impl PromptHashes {
             prompt_bytes: prompt_bytes_of(None, Some(text)),
             #[cfg(feature = "in-process")]
             held: AtomicU32::new(0),
+            #[cfg(feature = "in-process")]
+            held_set: AtomicBool::new(false),
         }
     }
 
@@ -211,19 +217,16 @@ impl PromptHashes {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn held_blocks(&self) -> Option<u16> {
-        let kept = self.held.load(Ordering::Relaxed).checked_sub(1)?;
-        u16::try_from(kept).ok()
+    pub(crate) fn held_tokens(&self) -> Option<u32> {
+        self.held_set
+            .load(Ordering::Acquire)
+            .then(|| self.held.load(Ordering::Relaxed))
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn keep_held_blocks(&self, blocks: u16) {
-        self.held.store(u32::from(blocks) + 1, Ordering::Relaxed);
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) const fn block_size(&self) -> u32 {
-        self.block_size
+    pub(crate) fn keep_held_tokens(&self, tokens: u32) {
+        self.held.store(tokens, Ordering::Relaxed);
+        self.held_set.store(true, Ordering::Release);
     }
 
     /// The prompt's size in tokens: `stated`, or the hashing's own count where `stated` is `0`, as
