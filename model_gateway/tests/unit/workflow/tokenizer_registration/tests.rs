@@ -1496,7 +1496,8 @@ fn bundle_cache_releases_each_archive_after_its_engines_last_supplier() {
     let single_bundle = encoding_only_bundle();
     cache.record(
         single_key,
-        (true, Some(Arc::clone(&single_bundle))),
+        true,
+        Some(Arc::clone(&single_bundle)),
         keep_more,
     );
     assert!(cache.entries.is_empty());
@@ -1508,7 +1509,8 @@ fn bundle_cache_releases_each_archive_after_its_engines_last_supplier() {
     let shared_bundle = encoding_only_bundle();
     cache.record(
         shared_key.clone(),
-        (true, Some(Arc::clone(&shared_bundle))),
+        true,
+        Some(Arc::clone(&shared_bundle)),
         keep_more,
     );
     assert_eq!(cache.entries.len(), 1);
@@ -1523,7 +1525,7 @@ fn bundle_cache_releases_each_archive_after_its_engines_last_supplier() {
     let fail_key = engine_identity(failing_a.as_ref());
     let (hit, keep_more) = cache.take(&fail_key, true);
     assert!(hit.is_none() && keep_more);
-    cache.record(fail_key.clone(), (true, None), keep_more);
+    cache.record(fail_key.clone(), true, None, keep_more);
     assert_eq!(cache.entries.len(), 1);
     let (hit, keep_more) = cache.take(&fail_key, true);
     assert!(!keep_more && matches!(hit, Some(None)));
@@ -1701,6 +1703,76 @@ async fn a_tls_policy_recovery_mid_fetch_still_deduplicates_engine_rpcs() {
     assert_eq!(engine_calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn a_stale_tls_candidate_does_not_evict_a_cached_engine_bundle() {
+    use std::collections::HashMap;
+
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid = template(&dir, "valid");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) =
+        spawn_tokenizer_engine(Arc::clone(&calls), Some(bundle_rendering("built_in")), None).await;
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_ok = InferencePoolKey::new("ml", "ok").unwrap();
+    let pool_stale = InferencePoolKey::new("ml", "stale").unwrap();
+    tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool_ok.clone()]));
+
+    let current_first = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(0, 3)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template("/no/such/c1.jinja"))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool_ok.clone(),
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let stale_mid = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(1, 3)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template("/no/such/c2.jinja"))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool_stale,
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let current_last = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template(&valid))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool_ok,
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Pending)
+        .build();
+
+    let workers = WorkerRegistry::new();
+    workers.register(Arc::new(current_first)).unwrap();
+    workers.register(Arc::new(stale_mid)).unwrap();
+    workers.register(Arc::new(current_last)).unwrap();
+
+    let entry = registered(&app_context(workers), worker_job(Some(&valid))).await;
+    server.abort();
+
+    assert_eq!(rendered(&entry), "valid");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 fn tekken_bundle_breaking_jinja_marking() -> Arc<StreamBundle> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -1760,6 +1832,75 @@ async fn under_remote_code_a_tekken_marking_failure_falls_over_to_a_compatible_s
     assert_eq!(rendered(&entry), "hello");
     assert_eq!(tekken_calls.load(Ordering::SeqCst), 1);
     assert_eq!(hf_calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn under_remote_code_a_transient_template_read_error_does_not_fall_over_to_a_peer() {
+    use std::{io::Write, process::Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let jobs_path = dir.path().join("jobs.jinja");
+    let restored_path = dir.path().join("restored.jinja");
+    std::fs::write(&jobs_path, "ok").unwrap();
+    std::fs::write(&restored_path, "ok").unwrap();
+    let jobs = jobs_path.to_str().unwrap().to_owned();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (addr, server) = serve(CountingTokenizerEngine {
+        calls: Arc::default(),
+        bundle: Some(encoding_only_bundle()),
+        expected_api_key: None,
+        never_answers: None,
+        pause: Some((Arc::clone(&entered), Arc::clone(&release))),
+    })
+    .await;
+    let own: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m").with_chat_template(&jobs))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let (peer, peer_calls) = supplier(Some(encoding_only_bundle()), None).await;
+    let app_context = under_remote_code([own, peer]);
+
+    let load = failed(&app_context, worker_job(Some(&jobs)));
+    tokio::pin!(load);
+    tokio::select! {
+        () = entered.notified() => {}
+        err = &mut load => panic!("load ended before GetTokenizer paused: {err}"),
+    }
+
+    std::fs::remove_file(&jobs_path).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&jobs_path)
+        .status()
+        .unwrap()
+        .success());
+    let writer_jobs = jobs_path.clone();
+    let writer = std::thread::spawn(move || {
+        let mut pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&writer_jobs)
+            .unwrap();
+        pipe.write_all(b"{% broken").unwrap();
+        std::fs::rename(&restored_path, &writer_jobs).unwrap();
+    });
+    release.notify_one();
+
+    let error = load.await;
+    writer.join().unwrap();
+    server.abort();
+
+    assert!(error.contains("Failed to add template"), "{error}");
+    assert!(error.contains(&jobs), "{error}");
+    assert_eq!(peer_calls.load(Ordering::SeqCst), 0);
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
 }
 
 #[tokio::test]

@@ -533,21 +533,8 @@ struct TokenizerWorkerKey {
     dial_auth: Result<Option<Arc<str>>, ()>,
 }
 
-fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
-    let dial_auth = if is_tls_policy_current(worker) {
-        EngineDial::for_worker(worker)
-            .map(|dial| dial.shared_api_key().cloned())
-            .map_err(|_| ())
-    } else {
-        Err(())
-    };
-    TokenizerWorkerKey {
-        base_url: worker.base_url().to_owned(),
-        runtime: worker.metadata().spec.runtime_type,
-        dial_auth,
-    }
-}
-
+/// Stays the same when the pool's TLS policy changes, unlike [`tokenizer_worker_key`]:
+/// [`BundleCache`] counts candidates by it and checks the policy per candidate.
 fn engine_identity(worker: &dyn Worker) -> TokenizerWorkerKey {
     let dial_auth = EngineDial::for_worker(worker)
         .map(|dial| dial.shared_api_key().cloned())
@@ -557,6 +544,14 @@ fn engine_identity(worker: &dyn Worker) -> TokenizerWorkerKey {
         runtime: worker.metadata().spec.runtime_type,
         dial_auth,
     }
+}
+
+fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
+    let mut key = engine_identity(worker);
+    if !is_tls_policy_current(worker) {
+        key.dial_auth = Err(());
+    }
+    key
 }
 
 const LOAD_STEP_TIMEOUT: Duration = Duration::from_secs(300);
@@ -646,11 +641,14 @@ async fn with_deadline<T>(
     }
 }
 
-type CacheEntry = (bool, Option<Arc<StreamBundle>>);
+type FetchedBundle = (
+    TokenizerWorkerKey,
+    Result<Arc<StreamBundle>, Option<String>>,
+);
 
 struct BundleCache {
     remaining: std::collections::HashMap<TokenizerWorkerKey, usize>,
-    entries: std::collections::HashMap<TokenizerWorkerKey, CacheEntry>,
+    entries: std::collections::HashMap<TokenizerWorkerKey, Option<Arc<StreamBundle>>>,
     engines_tried: usize,
 }
 
@@ -679,34 +677,38 @@ impl BundleCache {
             *n = n.saturating_sub(1);
             *n > 0
         });
-        let entry = if keep {
-            self.entries.get(key).cloned()
-        } else {
-            self.entries.remove(key)
-        };
-        (
-            entry.and_then(|(cached_tls, b)| (cached_tls == tls).then_some(b)),
-            keep,
-        )
+        if !keep {
+            let removed = self.entries.remove(key);
+            return (tls.then_some(removed).flatten(), false);
+        }
+        (tls.then(|| self.entries.get(key).cloned()).flatten(), true)
     }
 
-    fn record(&mut self, key: TokenizerWorkerKey, entry: CacheEntry, keep: bool) {
-        self.engines_tried += 1;
-        if keep {
-            self.entries.insert(key, entry);
+    fn record(
+        &mut self,
+        key: TokenizerWorkerKey,
+        tls: bool,
+        bundle: Option<Arc<StreamBundle>>,
+        keep: bool,
+    ) {
+        if tls || !self.entries.contains_key(&key) {
+            self.engines_tried += 1;
+        }
+        if keep && tls {
+            self.entries.insert(key, bundle);
         }
     }
 
     async fn fetch_for(
         &mut self,
         worker: &dyn Worker,
-        key: &TokenizerWorkerKey,
         deadline: Option<tokio::time::Instant>,
-    ) -> Option<Result<Arc<StreamBundle>, Option<String>>> {
+    ) -> Option<FetchedBundle> {
+        let key = engine_identity(worker);
         let tls = is_tls_policy_current(worker);
-        match self.take(key, tls) {
-            (Some(Some(cached)), _) => Some(Ok(cached)),
-            (Some(None), _) => Some(Err(None)),
+        match self.take(&key, tls) {
+            (Some(Some(cached)), _) => Some((key, Ok(cached))),
+            (Some(None), _) => Some((key, Err(None))),
             (None, keep) => {
                 let runtime = worker.metadata().spec.runtime_type;
                 info!(
@@ -717,8 +719,8 @@ impl BundleCache {
                 let fetched = with_deadline(deadline, fetch_bundle(worker))
                     .await?
                     .map(Arc::new);
-                self.record(key.clone(), (tls, fetched.as_ref().ok().cloned()), keep);
-                Some(fetched.map_err(Some))
+                self.record(key.clone(), tls, fetched.as_ref().ok().cloned(), keep);
+                Some((key, fetched.map_err(Some)))
             }
         }
     }
@@ -818,11 +820,10 @@ async fn fetch_tokenizer_from_worker(
             break;
         }
         let runtime = worker.metadata().spec.runtime_type;
-        let key = engine_identity(worker.as_ref());
         let limit = deferred.is_some().then_some(fallback_deadline);
-        let bundle = match bundles.fetch_for(worker.as_ref(), &key, limit).await {
-            Some(Ok(bundle)) => bundle,
-            Some(Err(failure)) => {
+        let (key, bundle) = match bundles.fetch_for(worker.as_ref(), limit).await {
+            Some((key, Ok(bundle))) => (key, bundle),
+            Some((_, Err(failure))) => {
                 if let Some(failure) = failure {
                     keep_first(failure);
                 }
@@ -875,15 +876,13 @@ async fn fetch_tokenizer_from_worker(
                     "worker {} (runtime: {runtime}, chat template: {tpl}) {e}",
                     worker.redacted_url()
                 );
-                if let Some(path) = chat_template_path.filter(|_| {
-                    for_worker
-                        && trust_remote_code
-                        && template_err
-                        && effective == chat_template_path
-                }) {
-                    if validate_job_template(path).await.is_err() {
-                        return Err(failure);
-                    }
+                if for_worker
+                    && trust_remote_code
+                    && template_err
+                    && job_names_template
+                    && effective == chat_template_path
+                {
+                    return Err(failure);
                 }
                 if !load_warned {
                     load_warned = true;

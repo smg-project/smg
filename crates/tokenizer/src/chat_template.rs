@@ -5736,7 +5736,9 @@ impl ChatTemplateState {
         if let Some(env) = &self.env {
             let source = env.get_template("chat")?.source().to_owned();
             if let Cow::Owned(marked) = marks::mark_controls(&source, controls) {
-                self.env = Some(build_environment(marked)?);
+                self.env = Some(build_environment(marked).map_err(|e| {
+                    anyhow!("Failed to compile chat template after marking control tokens: {e}")
+                })?);
             }
         }
         self.marked = true;
