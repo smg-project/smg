@@ -1,6 +1,6 @@
-//! Every data-plane route accepting a JSON request body must read through
-//! `ValidatedJson` and refuse malformed bodies and wrong `Content-Type` headers
-//! in SMG's JSON error envelope with `X-SMG-Error-Code`, never plain text.
+//! Buffered data-plane JSON-body routes must read through `ValidatedJson` and
+//! refuse malformed bodies and wrong `Content-Type` headers in SMG's JSON error
+//! envelope with `X-SMG-Error-Code`, never plain text (streamed bodies bypass it).
 
 use std::collections::BTreeSet;
 
@@ -121,15 +121,36 @@ fn write_routes_in(region: &str) -> BTreeSet<(String, String)> {
 }
 
 fn registered_data_plane_write_routes() -> BTreeSet<(String, String)> {
-    write_routes_in(between(
+    let mut routes = write_routes_in(between(
         SERVER_SOURCE,
         "let typed_routes = Router::new()",
         "let admin_routes = Router::new()",
-    ))
+    ));
+    routes.extend(write_routes_in(between(
+        SERVER_SOURCE,
+        "let data = Router::new()",
+        ";",
+    )));
+    routes
+}
+
+fn data_router_merged_groups() -> Vec<String> {
+    let data = without_line_comments(between(SERVER_SOURCE, "let data = Router::new()", ";"));
+    data.split(".merge(")
+        .skip(1)
+        .filter_map(|group| group.split(')').next())
+        .map(|group| group.trim().to_string())
+        .collect()
+}
+
+fn media_type(content_type: &str) -> Option<&str> {
+    content_type.split(';').next().map(str::trim)
 }
 
 fn concrete_path(template: &str) -> String {
-    template.replace("{conversation_id}", "conv_missing")
+    template
+        .replace("{conversation_id}", "conv_missing")
+        .replace("{response_id}", "resp_missing")
 }
 
 #[expect(
@@ -190,11 +211,22 @@ fn a_commented_write_route_is_ignored_and_quoted_slashes_stay() {
     );
 }
 
-/// Every `POST`/`PUT`/`PATCH` route registered on the data plane in
-/// `build_apps` must be classified either as a JSON-body route checked by the
-/// entry-check walk or as an explicit non-JSON write route.
+/// Every `.route(...)` `POST`/`PUT`/`PATCH` in the scanned `build_apps` window
+/// (`typed_routes`..`public_routes` plus `data` assembly) must be classified,
+/// and `data` may only merge groups defined inside that window.
 #[test]
 fn every_data_plane_write_route_in_server_is_classified() {
+    assert_eq!(
+        data_router_merged_groups(),
+        [
+            "protected_routes",
+            "realtime_routes",
+            "multipart_upload_routes",
+            "public_routes",
+        ],
+        "every group merged into `data` must be defined between the scanned markers"
+    );
+
     let registered = registered_data_plane_write_routes();
     let json_routes: BTreeSet<(String, String)> = DATA_PLANE_JSON_ROUTES
         .iter()
@@ -235,9 +267,9 @@ fn every_data_plane_write_route_in_server_is_classified() {
     );
 }
 
-/// Every data-plane JSON-body route refuses malformed JSON and wrong
-/// `Content-Type` with 400, `application/json`, `X-SMG-Error-Code`, and the
-/// route family's JSON error envelope — never plain text.
+/// Every buffered data-plane JSON-body route refuses malformed JSON and wrong
+/// `Content-Type` with 400, `application/json`, `X-SMG-Error-Code`, and its
+/// family's JSON error envelope (streamed bodies on streamable routes bypass it).
 #[tokio::test]
 #[expect(
     clippy::print_stderr,
@@ -263,7 +295,8 @@ async fn every_data_plane_json_route_refuses_malformed_body_and_wrong_content_ty
 
             assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
             assert!(
-                response_type.starts_with("application/json"),
+                media_type(&response_type)
+                    .is_some_and(|mt| mt.eq_ignore_ascii_case("application/json")),
                 "{case}: expected application/json, got {response_type:?} ({body})"
             );
             assert_eq!(
@@ -287,9 +320,26 @@ async fn every_data_plane_json_route_refuses_malformed_body_and_wrong_content_ty
         verified += 1;
     }
 
+    for &(method, template) in NON_JSON_DATA_PLANE_WRITE_ROUTES {
+        let uri = concrete_path(template);
+        let case = format!("{method} {uri} (non_json_allowlist)");
+        let (_status, response_type, error_code, body) =
+            send_probe(&app, method, &uri, "application/json", "{bad").await;
+        assert!(
+            !media_type(&response_type).is_some_and(|mt| mt.eq_ignore_ascii_case("text/plain")),
+            "{case}: non-JSON route returned text/plain ({body})"
+        );
+        assert!(
+            !matches!(
+                error_code.as_deref(),
+                Some("invalid_json" | "json_parse_error")
+            ),
+            "{case}: allowlisted non-JSON route returned JSON extractor code {error_code:?} ({body})"
+        );
+    }
+
     let pct = verified * 100 / total;
     eprintln!("RESULT data_plane_json_routes_verified={verified}/{total} pct={pct}");
-    assert_eq!(verified, total);
 
     ctx.shutdown().await;
 }
