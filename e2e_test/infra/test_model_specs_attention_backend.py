@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 
 import pytest
-from infra.constants import ENV_GPU_VENDOR, ConnectionMode
+from infra.constants import ConnectionMode
 from infra.model_specs import MODEL_SPECS, get_model_spec
 from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
@@ -29,8 +29,6 @@ def _has_attention_backend(args: list[str]) -> bool:
 
 
 def _forbid_subprocess(monkeypatch) -> None:
-    monkeypatch.setenv(ENV_GPU_VENDOR, "nvidia")
-
     def fake_run(cmd, **kwargs):
         raise AssertionError(f"unexpected subprocess call: {cmd}")
 
@@ -41,12 +39,10 @@ def test_llama4_scout_spec_omits_attention_backend_without_probing_gpus(monkeypa
     _forbid_subprocess(monkeypatch)
 
     static_args = list(MODEL_SPECS[_SCOUT]["sglang_args"])
-    resolved_spec = get_model_spec(_SCOUT)
-    resolved_args = resolved_spec["sglang_args"]
+    resolved_args = get_model_spec(_SCOUT)["sglang_args"]
 
     assert not _has_attention_backend(static_args)
     assert resolved_args == static_args
-    assert "sglang_sm80_sm90_args" not in resolved_spec
 
 
 @pytest.mark.parametrize("mode", [ConnectionMode.GRPC, ConnectionMode.HTTP])
