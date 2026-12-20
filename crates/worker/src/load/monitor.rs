@@ -469,6 +469,7 @@ struct PushedFile {
     queued: bool,
     pruned: u64,
     pruned_attested: u64,
+    pruned_at: Option<Instant>,
 }
 
 fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
@@ -650,6 +651,7 @@ impl PushedFile {
             queued: false,
             pruned: 0,
             pruned_attested: 0,
+            pruned_at: None,
         }
     }
 
@@ -734,7 +736,8 @@ impl PushedFile {
             .iter()
             .zip(&self.samples)
             .filter(|(row, sample)| {
-                !row.is_placeholder && sample.pushed_width > 0 && sample.pushed_width != width
+                let verified = sample.verification.verified_width();
+                !row.is_placeholder && verified > 0 && verified != width
             })
             .filter_map(|(_, sample)| sample.received)
             .min();
@@ -743,7 +746,7 @@ impl PushedFile {
             row.dp_rank != dp_rank
                 && !row.is_placeholder
                 && !sample.verdict_excluded
-                && sample.pushed_width == width
+                && sample.verification.verified_width() == width
                 && sample.received.is_some_and(|at| at >= cutoff)
         };
         let keep_siblings = self
@@ -751,14 +754,18 @@ impl PushedFile {
             .loads
             .iter()
             .zip(&self.samples)
-            .filter(|(row, sample)| is_live_sibling(row, sample))
+            .filter(|(row, sample)| {
+                row.dp_rank != dp_rank
+                    && (sample.received.is_some_and(|at| at > received_at)
+                        || is_live_sibling(row, sample))
+            })
             .count()
             < width;
         let (mut pruned, mut pruned_attested) = (0_u64, 0_u64);
         self.retain_rows(|row, sample| {
             let keep = row.dp_rank == dp_rank
-                || (keep_siblings && is_live_sibling(row, sample))
-                || (!keep_siblings && sample.received.is_some_and(|at| at > received_at));
+                || sample.received.is_some_and(|at| at > received_at)
+                || (keep_siblings && is_live_sibling(row, sample));
             if !keep {
                 let bit = rank_bit(row.dp_rank);
                 pruned |= bit;
@@ -768,8 +775,14 @@ impl PushedFile {
             }
             keep
         });
-        self.pruned |= pruned;
-        self.pruned_attested |= pruned_attested;
+        if pruned != 0 {
+            self.pruned |= pruned;
+            self.pruned_attested |= pruned_attested;
+            self.pruned_at = Some(
+                self.pruned_at
+                    .map_or(received_at, |prev| prev.max(received_at)),
+            );
+        }
     }
 
     fn restore_pruned_from_poll(
@@ -1302,6 +1315,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 file.coverage.observed |= bit;
                 file.pruned &= !bit;
                 file.pruned_attested &= !bit;
+                if file.pruned == 0 {
+                    file.pruned_at = None;
+                }
                 if let Some(width) = advertised.filter(|&width| width > 0) {
                     stated.pushed_width = width as usize;
                 }
@@ -1358,9 +1374,10 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|file| file.pushed_by(worker))
         {
-            file.samples
-                .iter_mut()
-                .for_each(|s| s.verification = RankVerification::Unattested);
+            for sample in &mut file.samples {
+                sample.verification = RankVerification::Unattested;
+                sample.placeholder_since = None;
+            }
             file.pruned_attested = 0;
             file.sync_rank_count();
         }
@@ -1628,10 +1645,16 @@ impl<G: Generation> WorkerMonitor<G> {
         let retained = file.report.loads.len();
         let departed = retained < on_file;
         let mut cleared_pruned = false;
-        if file.pruned != 0 && !stale_version && same_members && (width.complete || remapped) {
+        if file.pruned != 0
+            && !stale_version
+            && same_members
+            && (width.complete || remapped)
+            && file.pruned_at.is_none_or(|at| asked > at)
+        {
             file.restore_pruned_from_poll(load, received, version, polled_verified_width);
             file.pruned = 0;
             file.pruned_attested = 0;
+            file.pruned_at = None;
             cleared_pruned = true;
         }
         if file.pusher.dp_rank().is_none() {
@@ -1647,7 +1670,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let report = &mut file.report;
         if departed || cleared_pruned {
             if let Some(classic) = &self.classic {
-                classic.retain_receipts(file.pusher.url(), report);
+                classic.retain_receipts(file.pusher.url(), report, file.pruned);
             }
         }
         if pushed > 0 {
@@ -10133,6 +10156,324 @@ mod native_loads_tests {
             )],
         ));
         assert_eq!(w2.stall_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn placeholder_remap_reconnect_resets_placeholder_timing_and_sibling_evidence() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            vllm_grpc(b).overload(OverloadUpdate {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+        };
+
+        let w = reg_worker(&reg, "grpc://ph-reconnect-stale-sib.invalid:50051", ov_vllm);
+        mon.apply_pushed_load(&w, 2, &engine_load(0, 0, 0, Some(0)), t0);
+        mon.apply_pushed_load(
+            &w,
+            3,
+            &engine_load(10, 10, 32, Some(2)),
+            t0 + Duration::from_secs(1),
+        );
+        assert!(w.is_overloaded());
+        mon.reset_pushed_verification(&w);
+        for rank in [1, 2] {
+            mon.apply_pushed_load(
+                &w,
+                rank,
+                &engine_load(0, 0, 0, Some(0)),
+                t0 + Duration::from_secs(2),
+            );
+        }
+        mon.apply_pushed_load(
+            &w,
+            2,
+            &engine_load(5, 0, 32, Some(2)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.apply_pushed_load(
+            &w,
+            1,
+            &engine_load(5, 0, 32, Some(2)),
+            t0 + Duration::from_secs(4),
+        );
+        mon.flush_pushed();
+        let after = snapshot_of(&mon, &w);
+        assert_eq!(ranks_of(&after), [1, 2]);
+        assert_eq!(shape(&after), (2, 3, false));
+        assert_eq!(after.total_waiting_reqs(), 0);
+        assert!(!w.is_overloaded());
+
+        let overlap = reg_worker(&reg, "grpc://ph-old-overlap-sib.invalid:50051", ov_vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&overlap, rank, &engine_load(40, 0, 64, Some(2)), t0);
+        }
+        mon.flush_pushed();
+        mon.apply_pushed_load(
+            &overlap,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(1),
+        );
+        mon.apply_pushed_load(
+            &overlap,
+            1,
+            &engine_load(30, 10, 48, Some(2)),
+            t0 + Duration::from_secs(2),
+        );
+        assert!(overlap.is_overloaded());
+        mon.apply_pushed_load(
+            &overlap,
+            2,
+            &engine_load(40, 0, 64, Some(2)),
+            t0 + Duration::from_millis(2500),
+        );
+        mon.apply_pushed_load(
+            &overlap,
+            0,
+            &engine_load(30, 0, 48, Some(2)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.flush_pushed();
+        let conservative = snapshot_of(&mon, &overlap);
+        assert_eq!(ranks_of(&conservative), [0]);
+        assert_eq!(shape(&conservative), (1, 4, false));
+        assert!(mon.has_receipt(overlap.url(), 1));
+        mon.apply_pushed_load(
+            &overlap,
+            1,
+            &engine_load(30, 10, 48, Some(2)),
+            t0 + Duration::from_secs(4),
+        );
+        mon.flush_pushed();
+        let recovered = snapshot_of(&mon, &overlap);
+        assert_eq!(ranks_of(&recovered), [0, 1]);
+        assert!(overlap.is_overloaded());
+    }
+
+    #[tokio::test]
+    async fn placeholder_remap_preserves_newer_receipt_advertising_different_width() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            vllm_grpc(b).overload(OverloadUpdate {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+        };
+
+        let w = reg_worker(&reg, "grpc://ph-newer-diff-width.invalid:50051", ov_vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w, rank, &engine_load(40, 0, 64, Some(2)), t0);
+        }
+        mon.flush_pushed();
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(1),
+        );
+        mon.apply_pushed_load(
+            &w,
+            1,
+            &engine_load(30, 10, 48, Some(3)),
+            t0 + Duration::from_secs(3),
+        );
+        assert!(w.is_overloaded());
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(30, 0, 48, Some(2)),
+            t0 + Duration::from_secs(2),
+        );
+        mon.flush_pushed();
+        let after = snapshot_of(&mon, &w);
+        assert_eq!(ranks_of(&after), [0, 1]);
+        assert!(w.is_overloaded());
+        assert_eq!(after.total_waiting_reqs(), 10);
+    }
+
+    #[tokio::test]
+    async fn placeholder_shrink_pre_prune_poll_cannot_resurrect_departed_ranks() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            vllm_grpc(b).overload(OverloadUpdate {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+        };
+
+        let w = reg_worker(&reg, "grpc://ph-pre-prune-poll.invalid:50051", ov_vllm);
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w, rank, &engine_load(10, 0, 32, Some(4)), t0);
+        }
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w, rank, &engine_load(20, 10, 32, Some(4)), t0);
+        }
+        mon.flush_pushed();
+        assert!(w.is_overloaded());
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(1),
+        );
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(5, 0, 16, Some(2)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.apply_pushed_load(
+            &w,
+            1,
+            &engine_load(5, 0, 16, Some(2)),
+            t0 + Duration::from_secs(4),
+        );
+        mon.flush_pushed();
+        assert_eq!(ranks_of(&snapshot_of(&mon, &w)), [0, 1]);
+        assert!(!w.is_overloaded());
+
+        let mut old_poll = dp_poll(4, &[0, 1, 2, 3], 1000);
+        for row in &mut old_poll.loads {
+            row.max_running_requests = 32;
+            if row.dp_rank >= 2 {
+                row.num_running_reqs = 20;
+                row.num_waiting_reqs = 10;
+            }
+        }
+        let run = mon.polls.lock().run;
+        assert!(mon.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(&w),
+            vec![PollAnswer::new(
+                t0 + Duration::from_secs(2),
+                None,
+                vec![(Arc::clone(&w), Some(old_poll))],
+            )],
+        ));
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(6, 0, 16, Some(2)),
+            t0 + Duration::from_secs(5),
+        );
+        mon.flush_pushed();
+        let after = snapshot_of(&mon, &w);
+        assert_eq!(ranks_of(&after), [0, 1]);
+        assert_eq!(after.total_waiting_reqs(), 0);
+        assert!(!w.is_overloaded());
+
+        let mut confirm = dp_poll(2, &[0, 1], 1000);
+        for row in &mut confirm.loads {
+            row.num_running_reqs = 6;
+            row.max_running_requests = 16;
+        }
+        assert!(mon.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(&w),
+            vec![PollAnswer::new(
+                t0 + Duration::from_secs(6),
+                None,
+                vec![(Arc::clone(&w), Some(confirm))],
+            )],
+        ));
+        let settled = snapshot_of(&mon, &w);
+        assert_eq!(ranks_of(&settled), [0, 1]);
+        assert_eq!(shape(&settled), (2, 2, true));
+        assert_eq!(settled.verified_dp_rank_count(), Some(2));
+        assert!(!mon.has_receipt(w.url(), 2));
+        assert!(!mon.has_receipt(w.url(), 3));
+    }
+
+    #[tokio::test]
+    async fn placeholder_shrink_mixed_poll_preserves_pruned_survivor_receipt_until_confirmation() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+
+        let w = reg_worker(&reg, "grpc://ph-mixed-poll-pruned.invalid:50051", vllm_grpc);
+        for rank in 0..4 {
+            mon.apply_pushed_load(&w, rank, &engine_load(10, 0, 32, Some(4)), t0);
+        }
+        mon.flush_pushed();
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(0, 0, 0, Some(0)),
+            t0 + Duration::from_secs(1),
+        );
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(5, 0, 16, Some(2)),
+            t0 + Duration::from_secs(2),
+        );
+        mon.apply_pushed_load(
+            &w,
+            2,
+            &engine_load(5, 0, 16, Some(2)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.apply_pushed_load(
+            &w,
+            3,
+            &engine_load(5, 0, 16, Some(2)),
+            t0 + Duration::from_secs(5),
+        );
+
+        let mut poll1 = dp_poll(2, &[0, 1], 1000);
+        poll1.loads[0].num_running_reqs = 5;
+        poll1.loads[0].max_running_requests = 16;
+        poll1.loads[1].num_running_reqs = 15;
+        poll1.loads[1].max_running_requests = 16;
+        let run = mon.polls.lock().run;
+        assert!(mon.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(&w),
+            vec![PollAnswer::new(
+                t0 + Duration::from_secs(4),
+                None,
+                vec![(Arc::clone(&w), Some(poll1.clone()))],
+            )],
+        ));
+        assert!(mon.has_receipt(w.url(), 1));
+        assert!(!mon.has_receipt(w.url(), 2));
+
+        assert!(mon.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(&w),
+            vec![PollAnswer::new(
+                t0 + Duration::from_secs(6),
+                None,
+                vec![(Arc::clone(&w), Some(poll1))],
+            )],
+        ));
+        assert!(mon.has_receipt(w.url(), 1));
+        assert!(!mon.has_receipt(w.url(), 3));
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &engine_load(7, 0, 16, Some(2)),
+            t0 + Duration::from_secs(12),
+        );
+        mon.flush_pushed();
+        let after = snapshot_of(&mon, &w);
+        assert_eq!(ranks_of(&after), [0, 1]);
+        assert_eq!(shape(&after), (2, 2, true));
+        assert_eq!(after.total_running_reqs(), 22);
+        assert_eq!(
+            mon.poll_mode_for(&w, t0 + Duration::from_secs(13), Duration::from_secs(10)),
+            PollMode::Fallback
+        );
     }
 }
 

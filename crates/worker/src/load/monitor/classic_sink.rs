@@ -167,13 +167,14 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
-    pub(super) fn retain_receipts(&self, url: &str, report: &WorkerLoadResponse) {
+    pub(super) fn retain_receipts(&self, url: &str, report: &WorkerLoadResponse, keep_mask: u64) {
         if let Some(times) = self.pushed_at.lock().get_mut(url) {
             times.retain(|rank, _| {
-                report
-                    .loads
-                    .binary_search_by_key(rank, |row| row.dp_rank)
-                    .is_ok()
+                keep_mask & super::rank_bit(*rank) != 0
+                    || report
+                        .loads
+                        .binary_search_by_key(rank, |row| row.dp_rank)
+                        .is_ok()
             });
         }
     }
