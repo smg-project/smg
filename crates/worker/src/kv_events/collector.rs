@@ -336,7 +336,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 return;
             }
             let filed = handles.key_of(&url).map(str::to_owned);
-            let again = filed.as_ref().is_some_and(|key| handles.holds(key, worker));
+            let again = filed
+                .as_ref()
+                .is_some_and(|key| handles.holds_kind(key, worker, kind));
             // The member that the registry has replaced leaves as at its
             // removal, and the object given joins on a later turn.
             if let Some(old) = filed.as_ref().filter(|_| !again) {
@@ -884,6 +886,28 @@ impl<H: KvEventHost> KvEventCollector<H> {
         };
         if matches!(settled, Settled::Stop(_)) {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
+        }
+        self.finish_removal(&key, settled).await;
+    }
+
+    /// Ends an active subscription held by `worker` while it remains registered.
+    pub async fn stop_worker_stream(&self, worker: &Arc<dyn Worker>) {
+        let url = worker.url();
+        let (key, settled) = {
+            let mut handles = self.worker_handles.lock().await;
+            let Some(key) = handles
+                .key_of(url)
+                .filter(|k| handles.holds(k, worker))
+                .map(str::to_owned)
+            else {
+                return;
+            };
+            handles.leave(&key, url);
+            let settled = Self::settle(&mut handles, &self.start(), &key, true);
+            (key, settled)
+        };
+        if matches!(settled, Settled::Stop(_)) {
+            info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a worker whose stream was turned off");
         }
         self.finish_removal(&key, settled).await;
     }
@@ -1488,6 +1512,44 @@ mod tests {
             "the stream started for the object stays"
         );
         assert!(!logs_contain("Ending the KV event subscription"));
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_worker_added_switches_subscription_kind_for_same_worker_and_stop_ends_it() {
+        let collector = Arc::new(new_collector());
+        let worker = unconnected_grpc_worker();
+        let url = worker.url().to_string();
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Loads)
+            .await;
+        let loads_id = collector.slot_ids(&url).await.0.expect("loads stream");
+
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        let events_id = collector.slot_ids(&url).await.0.expect("events stream");
+        assert_ne!(events_id, loads_id, "kind change restarts subscription");
+
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        assert_eq!(
+            collector.slot_ids(&url).await.0,
+            Some(events_id),
+            "same kind keeps subscription"
+        );
+
+        let other = unconnected_grpc_worker();
+        collector.stop_worker_stream(&other).await;
+        assert_eq!(
+            collector.slot_ids(&url).await.0,
+            Some(events_id),
+            "different worker object does not stop active stream"
+        );
+
+        collector.stop_worker_stream(&worker).await;
+        assert_eq!(collector.slot_ids(&url).await, (None, None));
         collector.stop().await;
     }
 

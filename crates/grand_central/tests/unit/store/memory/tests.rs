@@ -147,7 +147,7 @@ impl MemoryStore {
         row.revision += 1;
         let change = MembershipChange::Relabelled { id: row.id };
         let seen = Some(before.revision);
-        let fits = self.follow_objects(change, Some(row), seen, Some(&mut before), None);
+        let fits = self.follow_objects(change, Some(&mut row), seen, Some(&mut before), None);
         fits.then_some(change)
     }
 
@@ -164,9 +164,10 @@ impl MemoryStore {
         mut before: WorkerRow,
     ) -> Option<MembershipChange> {
         let now = Instant::now();
-        let (change, row) = WorkerRow::laid_over(facts, Some(&before), Registrant::Control, now);
+        let (change, mut row) =
+            WorkerRow::laid_over(facts, Some(&before), Registrant::Control, now);
         let seen = Some(before.revision);
-        let fits = self.follow_objects(change, Some(row), seen, Some(&mut before), None);
+        let fits = self.follow_objects(change, Some(&mut row), seen, Some(&mut before), None);
         fits.then_some(change)
     }
 }

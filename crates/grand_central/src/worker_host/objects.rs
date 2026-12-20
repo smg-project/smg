@@ -19,6 +19,8 @@ use std::{
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "controller")]
+use smg_worker::worker::ConnectionMode;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
@@ -30,6 +32,7 @@ use smg_worker::{
 use smg_worker::{labels, worker::WorkerType};
 #[cfg(feature = "controller")]
 use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
+use tokio::sync::watch;
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
@@ -282,6 +285,8 @@ pub struct Objects<G> {
     /// alone, and under it nothing is taken.
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
+    signals_changed: watch::Sender<u64>,
+    signals_reset: Mutex<HashSet<ObjectId>>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -351,6 +356,8 @@ impl<G: Generation> Objects<G> {
             staged: Mutex::new(Staged::default()),
             #[cfg(feature = "in-process")]
             rings: Mutex::new(Vec::new()),
+            signals_changed: watch::Sender::new(0),
+            signals_reset: Mutex::new(HashSet::new()),
         }
     }
 
@@ -510,6 +517,93 @@ impl<G: Generation> Objects<G> {
             laid += 1;
         }
         laid
+    }
+
+    pub(crate) fn subscribe_event_signals(&self) -> watch::Receiver<u64> {
+        self.signals_changed.subscribe()
+    }
+
+    pub(crate) fn take_signals_reset(&self) -> HashSet<ObjectId> {
+        std::mem::take(&mut *self.signals_reset.lock())
+    }
+
+    /// Reconciles discovery gRPC workers' cache-event signal and KV-index lanes in place under the
+    /// active spec, without rewriting membership rows or rebuilding registry objects.
+    #[cfg(feature = "controller")]
+    pub(crate) fn restate_event_signals(&self, store: &MemoryStore) -> usize {
+        use super::{membership_writer::phase_of, object::role};
+        use crate::engine::view::WireModes;
+
+        let _turn = self.turn.lock();
+        let world = store.snapshot();
+        let engine = world.spec().engine();
+        let mut changes = Vec::new();
+        for (oid, laid) in &self.held.read().rows {
+            let (rem, w) = (&laid.remainder, laid.object.as_ref());
+            if !matches!(&rem.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
+                || !rem.wire_modes.contains(WireModes::GRPC)
+                || *w.connection_mode() != ConnectionMode::Grpc
+                || w.status() == ObjectStatus::Draining
+            {
+                continue;
+            }
+            let phase = phase_of(role(*w.worker_type()));
+            let mut wanted = false;
+            w.any_model(&mut |card| {
+                wanted = engine.needs_for(&card.id, phase).events;
+                true
+            });
+            if wanted != rem.signals.events {
+                changes.push((rem.standing.row, oid.clone(), rem.dp_rank, wanted));
+            }
+        }
+        if changes.is_empty() {
+            return 0;
+        }
+        // Disable rank 0 first and enable higher ranks first so every lane stands before rank 0 streams.
+        changes.sort_unstable_by_key(|&(_, _, r, on)| {
+            (u8::from(on), if on { u16::MAX - r } else { r })
+        });
+        let mut moved = 0;
+        let mut reset = Vec::new();
+        let mut held = self.held.write();
+        for (row_id, oid, rank, wanted) in changes {
+            let Some(standing) = held
+                .rows
+                .get(&oid)
+                .filter(|s| s.object.status() != ObjectStatus::Draining)
+                .cloned()
+            else {
+                continue;
+            };
+            let mut remainder = (*standing.remainder).clone();
+            remainder.signals.events = wanted;
+            let dialed = self.dials_row(remainder.reachable_from);
+            let laid = Laid {
+                remainder: Arc::new(remainder),
+                ..standing
+            };
+            let updated = dialed.then(|| laid.remainder.row(laid.object.as_ref()));
+            held.objects
+                .entry(row_id)
+                .and_modify(|entry| entry.1 = laid.clone());
+            if !wanted && rank == 0 {
+                reset.push(oid.clone());
+            }
+            held.rows.insert(oid, laid);
+            if let (Some(tables), Some(row)) = (&held.tables, &updated) {
+                tables.member(row);
+            }
+            moved += 1;
+        }
+        drop(held);
+        if !reset.is_empty() {
+            self.signals_reset.lock().extend(reset);
+        }
+        if moved > 0 {
+            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        moved
     }
 
     /// The registry the objects stand in.

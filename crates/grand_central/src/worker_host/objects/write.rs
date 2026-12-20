@@ -37,9 +37,10 @@ impl<G: Generation> Objects<G> {
         let _turn = self.turn.lock();
         let standing = self.row_under(&facts.key);
         let seen = standing.as_ref().map(|row| row.revision);
-        let (change, row) = WorkerRow::laid_over(facts, standing.as_ref(), maker, Instant::now());
+        let (change, mut row) =
+            WorkerRow::laid_over(facts, standing.as_ref(), maker, Instant::now());
         let mut before = standing.and_then(|standing| self.row_before(standing.id));
-        self.lay_decided(store, change, &row, seen, before.as_mut(), term)
+        self.lay_decided(store, change, &mut row, seen, before.as_mut(), term)
     }
 
     /// Write `patch` over the row `id` where its object was built at `revision`.
@@ -78,8 +79,9 @@ impl<G: Generation> Objects<G> {
         let mut before = self.row_before(id);
         patch.laid_on(&mut row.facts);
         row.revision += 1;
+        let seen = Some(revision);
         let change = MembershipChange::Relabelled { id };
-        self.lay_decided(store, change, &row, Some(revision), before.as_mut(), term)
+        self.lay_decided(store, change, &mut row, seen, before.as_mut(), term)
     }
 
     /// Returns the revision the probe's outcome is judged over; `None` where the outcome is stale
@@ -145,7 +147,7 @@ impl<G: Generation> Objects<G> {
         &self,
         store: &MemoryStore,
         change: MembershipChange,
-        row: &WorkerRow,
+        row: &mut WorkerRow,
         seen: Option<u64>,
         before: Option<&mut WorkerRow>,
         term: Option<u64>,
@@ -174,7 +176,7 @@ impl<G: Generation> Objects<G> {
         if next_life {
             self.leaving.fetch_add(1, Release);
         }
-        let told = store.follow_objects(change, Some(row.clone()), seen, before, term);
+        let told = store.follow_objects(change, Some(row), seen, before, term);
         if told {
             self.put(row, built, old);
         }

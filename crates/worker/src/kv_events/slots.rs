@@ -147,6 +147,20 @@ impl<T> Slots<T> {
             .is_some_and(|member| std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)))
     }
 
+    pub(super) fn holds_kind(
+        &self,
+        key: &str,
+        worker: &Arc<dyn Worker>,
+        kind: SubscriptionKind,
+    ) -> bool {
+        self.engines
+            .get(key)
+            .and_then(|slot| slot.members.get(worker.url()))
+            .is_some_and(|m| {
+                m.kind == kind && std::ptr::addr_eq(m.worker.as_ptr(), Arc::as_ptr(worker))
+            })
+    }
+
     pub(super) fn wants(&self, key: &str, held: Held<'_>) -> Option<Wanted> {
         self.engines.get(key)?.wants(held)
     }

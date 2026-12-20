@@ -190,7 +190,7 @@ pub(crate) fn asks_events_under(facts: &WorkerFacts, store: &MemoryStore) -> boo
     store.deciding(|world| asks_events(facts, world.spec().engine()))
 }
 
-fn asks_events(facts: &WorkerFacts, engine: &Engine) -> bool {
+pub(crate) fn asks_events(facts: &WorkerFacts, engine: &Engine) -> bool {
     facts.wire_modes.contains(WireModes::GRPC)
         && facts
             .models
@@ -198,7 +198,7 @@ fn asks_events(facts: &WorkerFacts, engine: &Engine) -> bool {
             .is_some_and(|model| engine.needs_for(model, phase_of(facts.role)).events)
 }
 
-const fn phase_of(role: Role) -> Phase {
+pub(crate) const fn phase_of(role: Role) -> Phase {
     match role {
         Role::Single => Phase::Single,
         Role::Prefill => Phase::Prefill,

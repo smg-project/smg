@@ -202,7 +202,7 @@ impl Discovery {
                 .get(&HttpPoolConfig::default(), false)
                 .map_err(|reason| refuse(dial.flag(), reason))?;
         }
-        let signals = EventSignals::new(objects, store, Arc::clone(&door));
+        let signals = EventSignals::new(objects, store);
         let timing = settings.timing();
         let jobs =
             Jobs::new(objects, door, overload, timing, dial, host.owed()).map_err(|error| {

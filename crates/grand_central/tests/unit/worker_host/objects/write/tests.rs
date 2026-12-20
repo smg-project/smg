@@ -496,29 +496,29 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
     let store = &replica.store;
     let id = replica.upsert(facts(1, "gold")).expect("registered").id();
     replica.objects.connect_row(store, id, 1);
-    let stale = replica
+    let mut stale = replica
         .objects
         .told_row_under(store, A)
         .map(|row| WorkerRow {
-            status: WorkerStatus::Pending,
             revision: 2,
+            status: WorkerStatus::Pending,
             ..row
         });
     let mut standing = stale.clone();
     let relabelled = MembershipChange::Relabelled { id };
     let mut before = replica.objects.read_row_under(A);
-    assert!(store.follow_objects(relabelled, stale, Some(1), before.as_mut(), None));
+    assert!(store.follow_objects(relabelled, stale.as_mut(), Some(1), before.as_mut(), None));
     let status = |id: WorkerId| store.told().status(id);
     assert_eq!(status(id), Some(WorkerStatus::Ready));
     let now = Instant::now();
-    let (change, next) = WorkerRow::laid_over(
+    let (change, mut next) = WorkerRow::laid_over(
         facts(2, "gold"),
         standing.as_ref(),
         Registrant::Control,
         now,
     );
     assert_eq!(next.status, WorkerStatus::Pending, "as the holder read it");
-    assert!(store.follow_objects(change, Some(next), Some(2), standing.as_mut(), None));
+    assert!(store.follow_objects(change, Some(&mut next), Some(2), standing.as_mut(), None));
     assert_eq!(status(id), None, "the old life left");
     assert_eq!(status(change.id()), Some(WorkerStatus::Pending));
     let (_, laid, left) = replica.last();
@@ -968,11 +968,11 @@ fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
     type Other = fn(&MemoryStore, &WorkerRow);
     fn lay(replica: &Replica, next: WorkerFacts, read: &WorkerRow) -> Option<MembershipChange> {
         let now = Instant::now();
-        let (change, row) = WorkerRow::laid_over(next, Some(read), Registrant::Control, now);
+        let (change, mut row) = WorkerRow::laid_over(next, Some(read), Registrant::Control, now);
         let seen = Some(read.revision);
         replica
             .objects
-            .lay_decided(&replica.store, change, &row, seen, None, None)
+            .lay_decided(&replica.store, change, &mut row, seen, None, None)
     }
     let writes: [(&str, Write); 4] = [
         ("a registration in place", |replica, read| {
@@ -985,7 +985,7 @@ fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
             let change = MembershipChange::Relabelled { id: read.id };
             replica
                 .objects
-                .lay_decided(&replica.store, change, &read, seen, None, None)
+                .lay_decided(&replica.store, change, &mut read, seen, None, None)
         }),
         ("a key's next life", |replica, read| {
             lay(replica, facts(2, "gold"), &read)

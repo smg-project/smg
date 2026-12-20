@@ -61,6 +61,7 @@ pub(crate) use loads::monitor_with_writer;
 pub use members::Members;
 #[cfg(feature = "in-process")]
 pub use members::{EncodeColumns, OpenAdmission};
+pub(crate) use membership_writer::asks_events;
 #[cfg(feature = "controller")]
 pub(crate) use membership_writer::{
     asks_events_under, awaits_connect, drain, keep_engine_id, lay, lay_one, lay_ready, stating,

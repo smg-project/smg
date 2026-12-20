@@ -14,7 +14,7 @@ use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 
 #[cfg(feature = "worker-host")]
-use crate::engine::view::fingerprint;
+use crate::engine::view::{fingerprint, WireModes};
 #[cfg(feature = "controller")]
 use crate::engine::{
     explain::shadow::{ShadowCount, ShadowsRead},
@@ -40,6 +40,11 @@ use crate::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
     },
+};
+#[cfg(feature = "worker-host")]
+use crate::{
+    store::Registrant,
+    worker_host::{asks_events, DISCOVERY},
 };
 
 mod blocks;
@@ -1306,7 +1311,7 @@ impl MemoryStore {
     pub(crate) fn follow_objects(
         &self,
         change: MembershipChange,
-        mut row: Option<WorkerRow>,
+        mut row: Option<&mut WorkerRow>,
         seen: Option<u64>,
         before: Option<&mut WorkerRow>,
         term: Option<u64>,
@@ -1324,12 +1329,22 @@ impl MemoryStore {
         if over.map(Row::revision) != seen {
             return false;
         }
-        if let (Some(row), Some(over)) = (&mut row, over) {
+        if let (Some(row), Some(over)) = (row.as_deref_mut(), over) {
             if !matches!(change, MembershipChange::Replaced { .. }) {
                 (row.status, row.overloaded) = over.health();
             }
         }
-        self.decided(workers, Instant::now(), change, row, before, Door::Handed)
+        if let (Some(row), Some(_)) = (row.as_deref_mut(), term) {
+            if matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
+                && row.facts.wire_modes.contains(WireModes::GRPC)
+                && row.status != WorkerStatus::Draining
+            {
+                row.facts.signals.events =
+                    asks_events(&row.facts, self.world.load().spec().engine());
+            }
+        }
+        let laid = row.map(|row| row.clone());
+        self.decided(workers, Instant::now(), change, laid, before, Door::Handed)
     }
 
     pub(crate) fn status_told(

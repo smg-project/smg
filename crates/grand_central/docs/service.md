@@ -428,27 +428,22 @@ The stock image holds neither command, so the provider cannot start there: run i
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them.
   The spec is asked for the worker's first model, in the phase of the worker's role.
 
-- Behind a spec applied later, the leader's discovery states that word again for the rows it made.
-  A row whose word moved is written once in place, with its id.
-  Each replica then starts the worker's stream again: with its cache events, or with its load records alone.
+- Behind a spec applied later, each replica updates that word and its cache-event lanes in place for the rows discovery made, with no per-worker membership write or worker object rebuild.
+  Each replica then reconciles the worker's stream: with its cache events, or with its load records alone.
 
-- The apply is answered ahead of those writes.
-  Until the pass reaches a row, the row shows its old word.
+- The apply answers after updating the rows in place; no membership epoch advances and no gateway watch receives a per-worker relabel.
   A new leader passes when its discovery starts.
   A row that a `RegisterWorker` call registered keeps the word its call stated.
 
-- Each such pass runs once more one check interval later, and then no more.
-  A row the first pass left, or did not read, waits that interval.
-  One the second leaves waits for the next spec applied or the next start.
+- Each discovery pass runs once more one check interval later, and then no more.
+  A row the first pass did not read waits that interval.
   The log line says whether one more follows: `once_more`.
 
 - A data-parallel worker stands as one row a rank, and its rank 0 row holds the engine's one stream.
-  The pass turns the rows above rank 0 on before the rank 0 row, and off after it.
-  So a stream starts only once every rank's row takes its events.
+  The pass enables the rows above rank 0 before the rank 0 row, and disables rank 0 first.
+  So every rank's lane exists in the index before rank 0 starts its cache-event stream.
 
-- Each such write lays the worker's object again, as any write in place does.
-  The leader probes the worker at once, and drops its last load report and asks again.
-  A spec that moves every found worker's word does so for each of them.
+- Updating the signal in place keeps each worker's existing object, health checks, and latest load report intact.
 
 - A found gRPC worker's row states a context window: the widest its model cards state, where each card states one above 0.
   A worker on another wire, or with a card that states none, states none of its own.

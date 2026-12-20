@@ -3,13 +3,12 @@ use std::{
     future::{self, Future},
     mem,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicUsize, Ordering::Relaxed},
         Arc,
     },
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
 use smg_service_discovery::{DiscoveryConfig, FileDiscoveryConfig, Roles, RuntimeDiscoveryConfig};
 use smg_worker::{
     common_proto::{kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch},
@@ -18,6 +17,7 @@ use smg_worker::{
         port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
         KvEventHost,
     },
+    load::monitor::WorkerMonitor,
 };
 use tokio::{
     sync::watch,
@@ -34,14 +34,16 @@ use super::{
     EventSignals, Passed,
 };
 use crate::{
-    document::operator::test_support::Logged,
+    document::{operator::test_support::Logged, PolicySpec},
     engine::view::{WireModes, WorkerId},
     service::{
         controller::{
             decision_slots::tests::{holder, preset},
+            policy::generations::{Format, Generations},
             principal::Principal,
             replication::{
                 election::{ElectionObservation, LeasePlace},
+                standby::Lag,
                 tests::journaled_from,
             },
             workers::membership::{MembershipCalls, ReplicaMembershipWriter},
@@ -49,10 +51,11 @@ use crate::{
         elector::{ElectionSettings, Elector},
         replication::{Event, Log},
     },
+    stages::registry::StageRegistry,
     store::{MemoryStore, Position, Registrant, WorkerFacts, WorkerRow},
     worker_host::{
-        KvFeed, KvHost, Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
-        Objects, Over, Precondition, Remover, RowRevision, DISCOVERY,
+        load_monitor, KvFeed, KvHost, Members, MembershipWriteOutcome, MembershipWriteRefused,
+        MembershipWriter, Objects, Over, Precondition, Remover, RowRevision, DISCOVERY,
     },
 };
 
@@ -61,23 +64,17 @@ const STREAMS: &str = "grpc://10.0.0.1:9000";
 const OTHER: &str = "grpc://10.0.0.2:9000";
 const CALLED: &str = "grpc://10.0.0.3:9000";
 const PLAIN: &str = "http://10.0.0.4:8000";
-const RANKED: &str = "grpc://10.0.0.5:9000";
 const MODEL: &str = "served";
 const WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(1);
 const PAUSE: Duration = Duration::from_secs(30);
 const INTERVAL: Duration = Duration::from_secs(1);
 const BOUND: usize = 1_024;
-
-type Ahead = Box<dyn FnMut(usize) + Send>;
-
-type Behind = Box<dyn FnMut(&str) + Send>;
+const FLEET: usize = 512;
 
 struct Asked {
     door: ReplicaMembershipWriter,
     turns: AtomicUsize,
-    ahead: Mutex<Option<Ahead>>,
-    behind: Mutex<Option<Behind>>,
 }
 
 impl MembershipWriter for Asked {
@@ -88,16 +85,8 @@ impl MembershipWriter for Asked {
         url: &str,
         state: &dyn Fn(Option<&WorkerFacts>) -> WorkerFacts,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        let turn = self.turns.fetch_add(1, Relaxed) + 1;
-        if let Some(ahead) = self.ahead.lock().as_mut() {
-            ahead(turn);
-        }
-        let wrote = self.door.found(maker, expect, url, state);
-        let laid = !matches!(wrote, Err(_) | Ok(MembershipWriteOutcome::Unmoved(_)));
-        if let Some(behind) = self.behind.lock().as_mut().filter(|_| laid) {
-            behind(url);
-        }
-        wrote
+        self.turns.fetch_add(1, Relaxed);
+        self.door.found(maker, expect, url, state)
     }
 
     fn found_rows(
@@ -134,7 +123,6 @@ struct Bed {
     objects: Arc<Objects<Members>>,
     log: Arc<Log>,
     door: Arc<Asked>,
-    leads: Arc<AtomicBool>,
     signals: EventSignals,
 }
 
@@ -149,34 +137,20 @@ impl Bed {
             0,
             Arc::clone(&objects),
         );
-        let leads = Arc::new(AtomicBool::new(true));
-        let leading = {
-            let leads = Arc::clone(&leads);
-            move || {
-                if leads.load(Relaxed) {
-                    Ok(TERM)
-                } else {
-                    Err(Status::failed_precondition("this replica does not lead"))
-                }
-            }
-        };
         let door = Arc::new(Asked {
             door: ReplicaMembershipWriter::new(
                 Arc::new(calls),
                 Principal::replica("controller-a"),
-                leading,
+                || Ok::<u64, Status>(TERM),
             ),
             turns: AtomicUsize::new(0),
-            ahead: Mutex::new(None),
-            behind: Mutex::new(None),
         });
-        let signals = EventSignals::new(&objects, &store, Arc::<Asked>::clone(&door));
+        let signals = EventSignals::new(&objects, &store);
         Self {
             store,
             objects,
             log,
             door,
-            leads,
             signals,
         }
     }
@@ -237,10 +211,6 @@ impl Bed {
         }
     }
 
-    fn rank_asks(&self, engine: &str, rank: usize) -> bool {
-        self.asks(&rank_url(engine, rank))
-    }
-
     fn relabel(&self, url: &str, value: &str) {
         relabel(&self.objects, &self.store, url, value);
     }
@@ -266,28 +236,11 @@ impl Bed {
         (self.turns(), self.store.epoch(), self.log.head().seq)
     }
 
-    fn ahead(&self, writer: impl FnMut(usize) + Send + 'static) {
-        *self.door.ahead.lock() = Some(Box::new(writer));
-    }
-
-    fn behind(&self, case: impl FnMut(&str) + Send + 'static) {
-        *self.door.behind.lock() = Some(Box::new(case));
-    }
-
     fn enter(&self, name: &str, generation: u64) {
         enter(&self.store, name, generation);
     }
 
     fn hand(&self, follower: &Follower, after: Position) -> Position {
-        self.hand_each(follower, after, &mut |_| {})
-    }
-
-    fn hand_each(
-        &self,
-        follower: &Follower,
-        after: Position,
-        behind: &mut dyn FnMut(&WorkerRow),
-    ) -> Position {
         let mut at = after;
         let mut entries = Vec::new();
         loop {
@@ -304,14 +257,10 @@ impl Bed {
                 } = entry.event
                 {
                     let row = row.map(Arc::unwrap_or_clone);
-                    let stated = row.clone();
                     let took = follower
                         .objects
                         .follow_at(&follower.store, at, epoch, change, row);
                     assert!(took, "the follower takes the leader's write");
-                    if let Some(stated) = &stated {
-                        behind(stated);
-                    }
                 }
             }
         }
@@ -322,6 +271,7 @@ struct Follower {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
     feed: KvFeed<Members>,
+    _monitor: Option<Arc<WorkerMonitor<Members>>>,
 }
 
 impl Follower {
@@ -333,7 +283,27 @@ impl Follower {
             store,
             objects,
             feed,
+            _monitor: None,
         }
+    }
+
+    fn with_loads() -> Self {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let feed = KvFeed::new(Arc::clone(&objects));
+        let monitor = load_monitor(&objects, Duration::from_secs(60));
+        feed.set_loads_wanted(&monitor);
+        Self {
+            store,
+            objects,
+            feed,
+            _monitor: Some(monitor),
+        }
+    }
+
+    fn enter(&self, name: &str, generation: u64) {
+        enter(&self.store, name, generation);
+        self.objects.restate_event_signals(&self.store);
     }
 
     async fn streams(&self, url: &str) -> bool {
@@ -379,12 +349,6 @@ impl Streams {
         let tables = self.objects.kv_tables().expect("the holder's tables");
         tables.indexed_blocks(row, rank)
     }
-}
-
-fn starts(row: &WorkerRow) -> Option<&str> {
-    let facts = &row.facts;
-    let starts = facts.dp_size > 1 && facts.dp_rank == 0 && facts.signals.events;
-    starts.then_some(facts.engine.as_str())
 }
 
 fn chunk() -> BatchFacts {
@@ -434,10 +398,7 @@ fn discovery(url: &str) -> Registrant {
 }
 
 fn moved(moved: usize) -> Passed {
-    Passed {
-        moved,
-        ..Passed::default()
-    }
+    Passed { moved }
 }
 
 async fn polled(mut running: impl Future<Output = Infallible> + Unpin, times: usize) {
@@ -462,7 +423,6 @@ async fn served(mut serving: impl Future<Output = ()> + Unpin, times: usize) {
 
 struct Lines {
     written: Logged,
-    /// A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
     _beside: Dispatch,
     _kept: DefaultGuard,
 }
@@ -505,7 +465,7 @@ fn leading(bed: &Bed, told: watch::Receiver<u64>) -> (Discovery, Elector) {
         check_interval_secs: INTERVAL.as_secs(),
     });
     let settings = RuntimeDiscoveryConfig::from_config(&source, Some(Roles::Regular));
-    let signals = EventSignals::new(&bed.objects, &bed.store, Arc::<Asked>::clone(&bed.door));
+    let signals = EventSignals::new(&bed.objects, &bed.store);
     let task = Discovery {
         settings: settings.expect("a file source"),
         host: Arc::new(Host::new(Arc::clone(&bed.objects), None)),
@@ -535,23 +495,34 @@ async fn an_apply_that_reads_the_index_turns_each_found_rows_word() {
     let first = bed.row(STREAMS);
     assert!(!first.facts.signals.events);
     let place = bed.log.first().expect("the log is its store's history");
-    let place = bed.hand(&follower, place);
+    bed.hand(&follower, place);
     let object = follower.objects.object(first.id).expect("its object");
+    let before_obj = bed.object(STREAMS);
 
     let written = bed.store.epoch();
-    assert_eq!(bed.signals.pass().await, Ok(moved(0)));
+    assert_eq!(bed.signals.pass(), moved(0));
     assert_eq!((bed.turns(), bed.store.epoch()), (0, written));
 
     bed.enter("cache_aware", 1);
-    assert_eq!(bed.signals.pass().await, Ok(moved(2)));
-    assert_eq!(bed.turns(), 2);
+    assert_eq!(bed.signals.pass(), moved(2));
+    assert_eq!((bed.turns(), bed.store.epoch()), (0, written));
     let asking = bed.row(STREAMS);
     assert!(asking.facts.signals.events && bed.asks(OTHER));
+    assert!(Arc::ptr_eq(&bed.object(STREAMS), &before_obj));
     assert_eq!(
-        (asking.id, asking.facts.incarnation, &asking.maker),
-        (first.id, first.facts.incarnation, &first.maker)
+        (
+            asking.id,
+            asking.facts.incarnation,
+            &asking.maker,
+            asking.revision
+        ),
+        (
+            first.id,
+            first.facts.incarnation,
+            &first.maker,
+            first.revision
+        )
     );
-    assert_eq!(asking.revision, first.revision + 1);
 
     follower
         .following(async {
@@ -559,12 +530,9 @@ async fn an_apply_that_reads_the_index_turns_each_found_rows_word() {
                 !follower.streams(STREAMS).await,
                 "no stream of an unasked row"
             );
-            bed.hand(&follower, place);
+            follower.enter("cache_aware", 1);
             let laid = follower.objects.row_of(&object).expect("the object's row");
-            assert!(
-                laid.facts.signals.events,
-                "the object is laid again, in place"
-            );
+            assert!(laid.facts.signals.events, "the row's signal turned on");
             while !follower.streams(STREAMS).await {
                 sleep(POLL).await;
             }
@@ -572,8 +540,8 @@ async fn an_apply_that_reads_the_index_turns_each_found_rows_word() {
         .await;
 
     let written = bed.store.epoch();
-    assert_eq!(bed.signals.pass().await, Ok(moved(0)));
-    assert_eq!((bed.turns(), bed.store.epoch()), (2, written));
+    assert_eq!(bed.signals.pass(), moved(0));
+    assert_eq!((bed.turns(), bed.store.epoch()), (0, written));
 }
 
 #[tokio::test]
@@ -581,21 +549,26 @@ async fn an_apply_that_reads_no_index_turns_the_word_back_and_the_stream_ends() 
     let bed = Bed::new();
     let follower = Follower::new();
     bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
-    bed.enter("cache_aware", 1);
-    assert_eq!(bed.signals.pass().await, Ok(moved(1)));
     let place = bed.log.first().expect("the log is its store's history");
+    bed.hand(&follower, place);
 
     follower
         .following(async {
-            let place = bed.hand(&follower, place);
+            follower.enter("cache_aware", 1);
             while !follower.streams(STREAMS).await {
                 sleep(POLL).await;
             }
 
-            bed.enter("least_load", 2);
-            assert_eq!(bed.signals.pass().await, Ok(moved(1)));
-            assert!(!bed.asks(STREAMS));
-            bed.hand(&follower, place);
+            follower.enter("least_load", 2);
+            assert!(
+                !follower
+                    .objects
+                    .read_row_under(STREAMS)
+                    .expect("the row")
+                    .facts
+                    .signals
+                    .events
+            );
             while follower.feed.collector().slot_ids(STREAMS).await != (None, None) {
                 sleep(POLL).await;
             }
@@ -611,7 +584,7 @@ async fn a_control_calls_row_and_a_row_on_another_wire_take_no_turn() {
     bed.enter("cache_aware", 1);
     let written = bed.store.epoch();
 
-    assert_eq!(bed.signals.pass().await, Ok(moved(0)));
+    assert_eq!(bed.signals.pass(), moved(0));
     assert_eq!((bed.turns(), bed.store.epoch()), (0, written));
     assert!(!bed.asks(CALLED) && !bed.asks(PLAIN));
 }
@@ -631,77 +604,9 @@ async fn a_draining_row_is_left() {
     bed.enter("cache_aware", 1);
     let written = bed.store.epoch();
 
-    assert_eq!(bed.signals.pass().await, Ok(moved(0)));
+    assert_eq!(bed.signals.pass(), moved(0));
     assert_eq!((bed.turns(), bed.store.epoch()), (0, written));
     assert!(!bed.asks(STREAMS));
-}
-
-#[tokio::test]
-async fn a_generation_told_during_a_pass_asks_one_more_pass() {
-    let bed = Bed::new();
-    for url in [STREAMS, OTHER] {
-        bed.lay(url, WireModes::GRPC, discovery(url));
-    }
-    bed.enter("cache_aware", 1);
-    let (entered, told) = watch::channel(1_u64);
-    let running = bed.signals.run(told, PAUSE);
-    tokio::pin!(running);
-
-    polled(&mut running, 8).await;
-    assert!(
-        bed.asks(STREAMS) && bed.asks(OTHER),
-        "the term's first pass"
-    );
-    assert_eq!(bed.turns(), 2);
-
-    bed.enter("least_load", 2);
-    polled(&mut running, 8).await;
-    assert!(bed.asks(STREAMS) && bed.asks(OTHER), "a pass with no word");
-
-    entered.send(2).expect("the task holds the watch");
-    let store = Arc::clone(&bed.store);
-    bed.ahead(move |turn| {
-        if turn == 4 {
-            enter(&store, "cache_aware", 3);
-            entered.send(3).expect("the task holds the watch");
-        }
-    });
-    polled(&mut running, 16).await;
-    // Five turns mean generation 2 wrote one row before generation 3 restored it.
-    assert!(
-        bed.asks(STREAMS) && bed.asks(OTHER),
-        "the last generation's"
-    );
-    assert_eq!(bed.turns(), 5);
-}
-
-#[tokio::test]
-async fn a_lead_lost_in_a_pass_ends_it_and_the_next_lead_settles_the_rest() {
-    let bed = Bed::new();
-    for url in [STREAMS, OTHER] {
-        bed.lay(url, WireModes::GRPC, discovery(url));
-    }
-    bed.enter("cache_aware", 1);
-    let leads = Arc::clone(&bed.leads);
-    bed.ahead(move |turn| leads.store(turn < 2, Relaxed));
-
-    let ended = bed.signals.pass().await;
-    assert!(
-        matches!(&ended, Err(why) if why.contains("does not lead")),
-        "{ended:?}"
-    );
-    assert_eq!(bed.turns(), 2);
-    assert!(bed.asks(STREAMS) != bed.asks(OTHER), "one row was written");
-
-    let leads = Arc::clone(&bed.leads);
-    bed.ahead(move |_| leads.store(true, Relaxed));
-    bed.leads.store(true, Relaxed);
-    let (_entered, told) = watch::channel(1_u64);
-    let running = bed.signals.run(told, PAUSE);
-    tokio::pin!(running);
-    polled(&mut running, 8).await;
-    assert!(bed.asks(STREAMS) && bed.asks(OTHER));
-    assert_eq!(bed.turns(), 3);
 }
 
 #[tokio::test]
@@ -710,9 +615,11 @@ async fn a_row_patched_since_its_registration_keeps_the_patch() {
     bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
     bed.relabel(STREAMS, "gold");
     let patched = bed.row(STREAMS);
+    let written = bed.store.epoch();
     bed.enter("cache_aware", 1);
 
-    assert_eq!(bed.signals.pass().await, Ok(moved(1)));
+    assert_eq!(bed.signals.pass(), moved(1));
+    assert_eq!(bed.store.epoch(), written);
     let asking = bed.row(STREAMS);
     let mut expected = patched.facts.clone();
     expected.signals.events = true;
@@ -721,47 +628,11 @@ async fn a_row_patched_since_its_registration_keeps_the_patch() {
         asking.facts.labels.get("tier").map(String::as_str),
         Some("gold")
     );
-    assert_eq!(
-        (asking.id, asking.revision),
-        (patched.id, patched.revision + 1)
-    );
+    assert_eq!((asking.id, asking.revision), (patched.id, patched.revision));
 }
 
 #[tokio::test]
-async fn a_row_another_writer_moved_under_the_pass_is_asked_once_more() {
-    let bed = Bed::new();
-    bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
-    bed.enter("cache_aware", 1);
-    let (objects, store) = (Arc::clone(&bed.objects), Arc::clone(&bed.store));
-    bed.ahead(move |turn| {
-        if turn == 1 {
-            relabel(&objects, &store, STREAMS, "gold");
-        }
-    });
-
-    assert_eq!(bed.signals.pass().await, Ok(moved(1)));
-    assert_eq!(bed.turns(), 2);
-    let asking = bed.row(STREAMS);
-    assert!(asking.facts.signals.events);
-    assert_eq!(
-        asking.facts.labels.get("tier").map(String::as_str),
-        Some("gold")
-    );
-
-    bed.enter("least_load", 2);
-    let (objects, store) = (Arc::clone(&bed.objects), Arc::clone(&bed.store));
-    bed.ahead(move |turn| relabel(&objects, &store, STREAMS, &format!("turn-{turn}")));
-    let left = Passed {
-        moving: 1,
-        ..Passed::default()
-    };
-    assert_eq!(bed.signals.pass().await, Ok(left));
-    assert_eq!(bed.turns(), 4);
-    assert!(bed.asks(STREAMS), "the next pass states it");
-}
-
-#[tokio::test]
-async fn a_pass_at_the_indexs_bound_asks_one_turn_and_one_write_a_moved_word() {
+async fn a_pass_at_the_indexs_bound_reconciles_all_rows_without_membership_epochs() {
     let bed = Bed::new();
     let urls: Vec<_> = (0..BOUND)
         .map(|row| format!("grpc://10.1.{}.{}:9000", row / 256, row % 256))
@@ -772,20 +643,20 @@ async fn a_pass_at_the_indexs_bound_asks_one_turn_and_one_write_a_moved_word() {
     let standing: Vec<_> = urls.iter().map(|url| bed.object(url)).collect();
 
     let before = bed.counted();
-    assert_eq!(bed.signals.pass().await, Ok(moved(0)));
+    assert_eq!(bed.signals.pass(), moved(0));
     assert_eq!(bed.counted(), before);
 
     bed.enter("cache_aware", 1);
-    let (turns, epoch, logged) = bed.counted();
-    assert_eq!(bed.signals.pass().await, Ok(moved(BOUND)));
-    let rows = u64::try_from(BOUND).expect("a count of rows");
-    assert_eq!(bed.counted(), (turns + BOUND, epoch + rows, logged + rows));
+    let after_enter = bed.counted();
+    assert_eq!(bed.signals.pass(), moved(BOUND));
+    assert_eq!(bed.counted(), after_enter);
     let laid_again = urls
         .iter()
         .zip(&standing)
         .filter(|(url, before)| !Arc::ptr_eq(&bed.object(url), before))
         .count();
-    assert_eq!(laid_again, BOUND);
+    assert_eq!(laid_again, 0);
+    assert!(urls.iter().all(|url| bed.asks(url)));
 }
 
 #[tokio::test]
@@ -794,124 +665,32 @@ async fn an_engines_rank_0_row_takes_the_signal_last_and_loses_it_first() {
     let follower = Follower::new();
     let engines = bed.engines_listed_both_ways();
     let place = bed.log.first().expect("the log is its store's history");
-    let place = bed.hand(&follower, place);
+    bed.hand(&follower, place);
     let taken = vec![[BatchOutcome::Applied; 2]; engines.len()];
     let upper = |engine: &String| bed.row(&rank_url(engine, 1)).id;
 
-    // Offer the initial snapshot at the rank 0 write so later writes cannot hide an ordering bug.
     bed.enter("cache_aware", 1);
-    let leader = Arc::new(Streams::over(&bed.objects));
-    let written = Arc::new(Mutex::new(Vec::new()));
-    let answered = Arc::new(Mutex::new(Vec::new()));
-    bed.behind({
-        let leader = Arc::clone(&leader);
-        let (written, answered) = (Arc::clone(&written), Arc::clone(&answered));
-        move |url| {
-            written.lock().push(url.to_owned());
-            let row = leader.objects.read_row_under(url).expect("the row");
-            if let Some(engine) = starts(&row) {
-                answered.lock().push(leader.snapshot(engine));
-            }
-        }
-    });
-    assert_eq!(bed.signals.pass().await, Ok(moved(2 * engines.len())));
-    assert_eq!(*answered.lock(), taken, "the leader's lanes");
-    let order = mem::take(&mut *written.lock());
+    assert_eq!(bed.signals.pass(), moved(2 * engines.len()));
+    let leader = Streams::over(&bed.objects);
+    let answered: Vec<_> = engines.iter().map(|e| leader.snapshot(e)).collect();
+    assert_eq!(answered, taken, "the leader's lanes");
     for engine in &engines {
-        let at = |rank| order.iter().position(|url| *url == rank_url(engine, rank));
-        let (lower, higher) = (at(0).expect("written"), at(1).expect("written"));
-        assert!(higher < lower, "rank 1 of {engine} takes the signal first");
         assert_eq!(leader.blocks(upper(engine), 1), 1, "{engine} on the leader");
     }
 
+    follower.enter("cache_aware", 1);
     let streams = Streams::over(&follower.objects);
-    let mut answered = Vec::new();
-    bed.hand_each(&follower, place, &mut |row| {
-        if let Some(engine) = starts(row) {
-            answered.push(streams.snapshot(engine));
-        }
-    });
+    let answered: Vec<_> = engines.iter().map(|e| streams.snapshot(e)).collect();
     assert_eq!(answered, taken, "the follower's lanes");
     for engine in &engines {
         assert_eq!(streams.blocks(upper(engine), 1), 1, "{engine} followed");
     }
 
     bed.enter("least_load", 2);
-    assert_eq!(bed.signals.pass().await, Ok(moved(2 * engines.len())));
-    let order = mem::take(&mut *written.lock());
+    assert_eq!(bed.signals.pass(), moved(2 * engines.len()));
     for engine in &engines {
-        let at = |rank| order.iter().position(|url| *url == rank_url(engine, rank));
-        let (lower, higher) = (at(0).expect("written"), at(1).expect("written"));
-        assert!(lower < higher, "rank 0 of {engine} loses the signal first");
+        assert_eq!(leader.blocks(upper(engine), 1), 0, "{engine} cleared");
     }
-}
-
-#[tokio::test]
-async fn a_pass_that_ends_between_an_engines_rows_leaves_rank_0_without_the_signal() {
-    let bed = Bed::new();
-    bed.lay_ranks(RANKED);
-    let lost = |ended: Result<Passed, String>| {
-        assert!(
-            matches!(&ended, Err(why) if why.contains("does not lead")),
-            "{ended:?}"
-        );
-    };
-
-    bed.enter("cache_aware", 1);
-    let leads = Arc::clone(&bed.leads);
-    bed.ahead(move |turn| leads.store(turn != 2, Relaxed));
-    lost(bed.signals.pass().await);
-    assert!(
-        bed.rank_asks(RANKED, 1) && !bed.rank_asks(RANKED, 0),
-        "rank 1 alone took the signal"
-    );
-    assert_eq!(bed.signals.pass().await, Ok(moved(1)));
-    assert!(bed.rank_asks(RANKED, 0));
-
-    bed.enter("least_load", 2);
-    let leads = Arc::clone(&bed.leads);
-    bed.ahead(move |turn| leads.store(turn != 5, Relaxed));
-    lost(bed.signals.pass().await);
-    assert!(
-        !bed.rank_asks(RANKED, 0) && bed.rank_asks(RANKED, 1),
-        "rank 0 alone lost the signal"
-    );
-    assert_eq!(bed.signals.pass().await, Ok(moved(1)));
-    assert!(!bed.rank_asks(RANKED, 1));
-    assert_eq!(bed.turns(), 6);
-}
-
-#[tokio::test]
-async fn a_row_is_held_back_while_a_row_of_its_engine_waits_for_its_write() {
-    let bed = Bed::new();
-    bed.lay_ranks(RANKED);
-    let (lower, upper) = (rank_url(RANKED, 0), rank_url(RANKED, 1));
-    let waits = Passed {
-        moving: 1,
-        held: 1,
-        ..Passed::default()
-    };
-    let moving = |url: &str| {
-        let (objects, store) = (Arc::clone(&bed.objects), Arc::clone(&bed.store));
-        let url = url.to_owned();
-        move |turn: usize| relabel(&objects, &store, &url, &format!("turn-{turn}"))
-    };
-
-    bed.enter("cache_aware", 1);
-    bed.ahead(moving(&upper));
-    assert_eq!(bed.signals.pass().await, Ok(waits));
-    assert_eq!(bed.turns(), 2, "no turn for the rank 0 row");
-    assert!(!bed.asks(&lower) && !bed.asks(&upper));
-
-    bed.ahead(|_| {});
-    assert_eq!(bed.signals.pass().await, Ok(moved(2)));
-    assert!(bed.asks(&lower) && bed.asks(&upper));
-
-    bed.enter("least_load", 2);
-    bed.ahead(moving(&lower));
-    assert_eq!(bed.signals.pass().await, Ok(waits));
-    assert_eq!(bed.turns(), 6, "no turn for the rank 1 row");
-    assert!(bed.asks(&lower) && bed.asks(&upper));
 }
 
 #[tokio::test]
@@ -949,68 +728,6 @@ async fn a_term_passes_while_its_provider_starts_and_while_it_runs() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_row_a_pass_left_is_written_one_check_interval_later_and_no_pass_follows() {
-    let lines = Lines::kept();
-    let bed = Bed::new();
-    bed.lay_ranks(RANKED);
-    let (lower, upper) = (rank_url(RANKED, 0), rank_url(RANKED, 1));
-    bed.enter("cache_aware", 1);
-    let (objects, store) = (Arc::clone(&bed.objects), Arc::clone(&bed.store));
-    let patched = upper.clone();
-    bed.ahead(move |turn| {
-        if turn <= 2 {
-            relabel(&objects, &store, &patched, &format!("turn-{turn}"));
-        }
-    });
-    let (_entered, told) = watch::channel(1_u64);
-    let running = bed.signals.run(told, PAUSE);
-    tokio::pin!(running);
-
-    polled(&mut running, 8).await;
-    assert_eq!(
-        bed.turns(),
-        2,
-        "two asks for the moved row, none for rank 0"
-    );
-    assert!(!bed.asks(&lower) && !bed.asks(&upper), "both rows are left");
-    let said = lines.passes();
-    let [first] = said.as_slice() else {
-        panic!("one line of the first pass: {said:?}");
-    };
-    for word in ["moving=1", "held=1", "once_more=true"] {
-        assert!(first.contains(word), "{word} in {first}");
-    }
-
-    time::advance(PAUSE - POLL).await;
-    polled(&mut running, 8).await;
-    assert_eq!(bed.turns(), 2, "no pass ahead of the interval");
-
-    time::advance(POLL).await;
-    polled(&mut running, 8).await;
-    assert!(bed.asks(&lower) && bed.asks(&upper), "the second pass");
-    assert_eq!(bed.turns(), 4);
-    let said = lines.passes();
-    let [second] = said.as_slice() else {
-        panic!("one line of the second pass: {said:?}");
-    };
-    for word in ["moved=2", "held=0", "once_more=false"] {
-        assert!(second.contains(word), "{word} in {second}");
-    }
-
-    // Apply silently so a stray third pass would visibly flip the signals.
-    bed.enter("least_load", 2);
-    for _ in 0..2 {
-        time::advance(PAUSE).await;
-        polled(&mut running, 8).await;
-    }
-    assert!(
-        bed.asks(&lower) && bed.asks(&upper),
-        "no pass at two intervals"
-    );
-    assert_eq!(bed.turns(), 4);
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_generation_told_in_the_wait_passes_at_once_and_once_more_behind_it() {
     let bed = Bed::new();
     bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
@@ -1019,30 +736,26 @@ async fn a_generation_told_in_the_wait_passes_at_once_and_once_more_behind_it() 
     let running = bed.signals.run(told, PAUSE);
     tokio::pin!(running);
     polled(&mut running, 8).await;
-    assert_eq!(
-        (bed.asks(STREAMS), bed.turns()),
-        (true, 1),
-        "the first pass"
-    );
+    assert!(bed.asks(STREAMS), "the first pass");
 
     time::advance(PAUSE - POLL).await;
     bed.enter("least_load", 2);
     entered.send(2).expect("the task holds the watch");
     polled(&mut running, 8).await;
-    assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "at once");
+    assert!(!bed.asks(STREAMS), "at once");
 
     // Change the spec silently so a pass at the superseded deadline would be visible.
     bed.enter("cache_aware", 3);
     time::advance(POLL).await;
     polled(&mut running, 8).await;
-    assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "no pass");
+    assert!(!bed.asks(STREAMS), "no pass");
 
     time::advance(PAUSE - POLL - POLL).await;
     polled(&mut running, 8).await;
-    assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "not yet");
+    assert!(!bed.asks(STREAMS), "not yet");
     time::advance(POLL).await;
     polled(&mut running, 8).await;
-    assert_eq!((bed.asks(STREAMS), bed.turns()), (true, 3), "its second");
+    assert!(bed.asks(STREAMS), "its second");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1057,9 +770,11 @@ async fn a_second_pass_that_finds_each_signal_standing_asks_nothing_and_says_no_
     let running = bed.signals.run(told, PAUSE);
     tokio::pin!(running);
     polled(&mut running, 8).await;
-    assert_eq!(lines.passes().len(), 1, "the first pass wrote two rows");
+    let said = lines.passes();
+    assert_eq!(said.len(), 1, "the first pass moved two rows");
+    assert!(said[0].contains("moved=2") && said[0].contains("once_more=true"));
     let written = bed.counted();
-    assert_eq!(written.0, 2);
+    assert_eq!(written.0, 0);
 
     time::advance(PAUSE).await;
     polled(&mut running, 8).await;
@@ -1087,11 +802,11 @@ async fn a_row_the_first_pass_did_not_read_is_written_by_the_second() {
     bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
     time::advance(PAUSE - POLL).await;
     polled(&mut running, 8).await;
-    assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 0));
+    assert!(!bed.asks(STREAMS));
 
     time::advance(POLL).await;
     polled(&mut running, 8).await;
-    assert_eq!((bed.asks(STREAMS), bed.turns()), (true, 1));
+    assert!(bed.asks(STREAMS));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1107,20 +822,16 @@ async fn a_term_passes_once_more_its_check_interval_behind_a_pass() {
     tokio::pin!(serve);
 
     served(&mut serve, 16).await;
-    assert_eq!(
-        (bed.asks(STREAMS), bed.turns()),
-        (true, 1),
-        "the first pass"
-    );
+    assert!(bed.asks(STREAMS), "the first pass");
     bed.lay(OTHER, WireModes::GRPC, discovery(OTHER));
 
     time::advance(INTERVAL - POLL).await;
     served(&mut serve, 16).await;
-    assert_eq!((bed.asks(OTHER), bed.turns()), (false, 1), "not yet");
+    assert!(!bed.asks(OTHER), "not yet");
 
     time::advance(POLL).await;
     served(&mut serve, 16).await;
-    assert_eq!((bed.asks(OTHER), bed.turns()), (true, 2), "the second pass");
+    assert!(bed.asks(OTHER), "the second pass");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1136,11 +847,7 @@ async fn a_term_that_ends_in_the_wait_passes_no_more() {
     tokio::pin!(serve);
 
     served(&mut serve, 16).await;
-    assert_eq!(
-        (bed.asks(STREAMS), bed.turns()),
-        (true, 1),
-        "the first pass"
-    );
+    assert!(bed.asks(STREAMS), "the first pass");
     bed.lay(OTHER, WireModes::GRPC, discovery(OTHER));
 
     elector
@@ -1151,5 +858,248 @@ async fn a_term_that_ends_in_the_wait_passes_no_more() {
 
     time::advance(INTERVAL).await;
     served(&mut serve, 16).await;
-    assert_eq!((bed.asks(OTHER), bed.turns()), (false, 1), "no pass");
+    assert!(!bed.asks(OTHER), "no pass");
+}
+
+#[tokio::test]
+async fn reload_into_cache_aware_at_512_workers_does_not_emit_n_membership_epochs() {
+    let bed = Bed::new();
+    let urls: Vec<_> = (0..FLEET)
+        .map(|row| format!("grpc://10.3.{}.{}:9000", row / 256, row % 256))
+        .collect();
+    for url in &urls {
+        bed.lay(url, WireModes::GRPC, discovery(url));
+    }
+    let standing: Vec<_> = urls.iter().map(|url| bed.object(url)).collect();
+
+    bed.enter("cache_aware", 1);
+    let epoch_before = bed.store.epoch();
+    let seq_before = bed.log.head().seq;
+    #[cfg(feature = "test-util")]
+    let builds_before = bed.objects.registry().fleet_builds();
+
+    let started = Instant::now();
+    assert_eq!(bed.signals.pass(), moved(FLEET));
+    let elapsed = started.elapsed();
+
+    let epoch_delta = bed.store.epoch() - epoch_before;
+    let seq_delta = bed.log.head().seq - seq_before;
+    #[cfg(feature = "test-util")]
+    let builds_delta = bed.objects.registry().fleet_builds() - builds_before;
+    let replaced = urls
+        .iter()
+        .zip(&standing)
+        .filter(|(url, before)| !Arc::ptr_eq(&bed.object(url), before))
+        .count();
+
+    assert!(urls.iter().all(|url| bed.asks(url)));
+    #[cfg(feature = "test-util")]
+    assert!(
+        epoch_delta <= 1 && seq_delta <= 1 && builds_delta <= 1 && replaced == 0,
+        "expected <= 1 epoch/log/build and 0 replacements at {FLEET} workers, got epoch_delta={epoch_delta}, seq_delta={seq_delta}, builds_delta={builds_delta}, replaced={replaced}, elapsed={elapsed:?}"
+    );
+    #[cfg(not(feature = "test-util"))]
+    assert!(
+        epoch_delta <= 1 && seq_delta <= 1 && replaced == 0,
+        "expected <= 1 epoch/log and 0 replacements at {FLEET} workers, got epoch_delta={epoch_delta}, seq_delta={seq_delta}, replaced={replaced}, elapsed={elapsed:?}"
+    );
+
+    bed.enter("least_load", 2);
+    let epoch_before_off = bed.store.epoch();
+    let seq_before_off = bed.log.head().seq;
+    assert_eq!(bed.signals.pass(), moved(FLEET));
+    assert_eq!(bed.store.epoch(), epoch_before_off);
+    assert_eq!(bed.log.head().seq, seq_before_off);
+    assert!(urls.iter().all(|url| !bed.asks(url)));
+}
+
+#[tokio::test]
+async fn generations_reload_at_512_workers_publishes_once_with_zero_membership_epochs() {
+    let bed = Bed::new();
+    let urls: Vec<_> = (0..FLEET)
+        .map(|row| format!("grpc://10.4.{}.{}:9000", row / 256, row % 256))
+        .collect();
+    for url in &urls {
+        bed.lay(url, WireModes::GRPC, discovery(url));
+    }
+    let lag = Lag::new(Duration::ZERO).1;
+    let generations = Generations::stating(
+        Arc::clone(&bed.store),
+        Arc::new(StageRegistry::builtin()),
+        Arc::clone(&bed.objects),
+        None,
+        lag,
+    );
+    let yaml = serde_yaml::to_string(&PolicySpec::preset("cache_aware").expect("preset"))
+        .expect("serialize preset");
+
+    let epoch_before = bed.store.epoch();
+    let seq_before = bed.log.head().seq;
+    #[cfg(feature = "test-util")]
+    let builds_before = bed.objects.registry().fleet_builds();
+
+    generations
+        .apply(yaml.into_bytes(), Format::Yaml)
+        .expect("apply cache_aware");
+
+    assert_eq!(bed.store.epoch() - epoch_before, 0);
+    assert_eq!(bed.log.head().seq - seq_before, 1);
+    #[cfg(feature = "test-util")]
+    assert_eq!(bed.objects.registry().fleet_builds() - builds_before, 1);
+    assert!(urls.iter().all(|url| bed.asks(url)));
+    assert_eq!(bed.signals.pass(), moved(0));
+}
+
+#[tokio::test]
+async fn kv_feed_switches_same_worker_between_loads_and_events_and_restarts_on_flap() {
+    let bed = Bed::new();
+    let follower = Follower::with_loads();
+    bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
+    let place = bed.log.first().expect("log start");
+    bed.hand(&follower, place);
+    let before = follower
+        .objects
+        .registry()
+        .get_by_url(STREAMS)
+        .expect("worker");
+
+    follower
+        .following(async {
+            while !follower.streams(STREAMS).await {
+                sleep(POLL).await;
+            }
+            let loads_slot = follower
+                .feed
+                .collector()
+                .slot_ids(STREAMS)
+                .await
+                .0
+                .expect("loads slot");
+
+            follower.enter("cache_aware", 1);
+            let mut events_slot = loads_slot;
+            while events_slot == loads_slot {
+                sleep(POLL).await;
+                if let (Some(id), None) = follower.feed.collector().slot_ids(STREAMS).await {
+                    events_slot = id;
+                }
+            }
+            assert!(Arc::ptr_eq(
+                &follower
+                    .objects
+                    .registry()
+                    .get_by_url(STREAMS)
+                    .expect("worker"),
+                &before
+            ));
+
+            // Rapidly toggle off then back on before KvFeed wakes to prove the stream restarts for the new lane.
+            follower.enter("least_load", 2);
+            follower.enter("cache_aware", 3);
+            let mut restarted = events_slot;
+            while restarted == events_slot {
+                sleep(POLL).await;
+                if let (Some(id), None) = follower.feed.collector().slot_ids(STREAMS).await {
+                    restarted = id;
+                }
+            }
+
+            follower.enter("least_load", 4);
+            let mut back_to_loads = restarted;
+            while back_to_loads == restarted {
+                sleep(POLL).await;
+                if let (Some(id), None) = follower.feed.collector().slot_ids(STREAMS).await {
+                    back_to_loads = id;
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn leader_write_after_generation_carries_active_spec_event_signal() {
+    let bed = Bed::new();
+    bed.enter("cache_aware", 1);
+    let place = bed.log.head();
+    let facts = WorkerFacts {
+        key: STREAMS.to_owned(),
+        engine: STREAMS.to_owned(),
+        models: vec![MODEL.to_owned()],
+        wire_modes: WireModes::GRPC,
+        ..WorkerFacts::default()
+    };
+    let wrote = bed
+        .objects
+        .upsert_under(&bed.store, facts, discovery(STREAMS), Some(TERM));
+    assert!(wrote.is_some());
+    assert!(bed.asks(STREAMS));
+
+    let mut entries = Vec::new();
+    bed.log
+        .read(place, usize::MAX, &mut entries)
+        .expect("read log");
+    let logged = entries.iter().find_map(|entry| match &entry.event {
+        Event::Member { row: Some(row), .. } if row.facts.key == STREAMS => Some(row),
+        _ => None,
+    });
+    assert!(
+        logged.expect("logged member").facts.signals.events,
+        "journaled row matches active generation"
+    );
+}
+
+#[tokio::test]
+async fn dp_engine_with_loads_keeps_rank_1_stream_intact_across_reloads() {
+    let bed = Bed::new();
+    let follower = Follower::with_loads();
+    let engine = "grpc://10.5.0.1:9000";
+    bed.lay_ranks(engine);
+    let place = bed.log.first().expect("log start");
+    bed.hand(&follower, place);
+    let r0 = rank_url(engine, 0);
+    let r1 = rank_url(engine, 1);
+
+    follower
+        .following(async {
+            while !follower.streams(&r0).await || !follower.streams(&r1).await {
+                sleep(POLL).await;
+            }
+            let initial_r0 = follower.feed.collector().slot_ids(&r0).await.0;
+            follower.enter("cache_aware", 1);
+            while follower.feed.collector().slot_ids(&r0).await.0 == initial_r0
+                || follower.feed.collector().slot_ids(&r0).await.0.is_none()
+                || follower.feed.collector().slot_ids(&r1).await.0.is_none()
+            {
+                sleep(POLL).await;
+            }
+            let r1_slot = follower
+                .feed
+                .collector()
+                .slot_ids(&r1)
+                .await
+                .0
+                .expect("rank 1 loads slot");
+
+            // Lay another worker and trigger a signal reconcile while rank 1 stays on Loads.
+            let extra = WorkerFacts {
+                key: OTHER.to_owned(),
+                engine: OTHER.to_owned(),
+                models: vec![MODEL.to_owned()],
+                wire_modes: WireModes::GRPC,
+                ..WorkerFacts::default()
+            };
+            follower
+                .objects
+                .upsert(&follower.store, extra, discovery(OTHER));
+            assert_eq!(follower.objects.restate_event_signals(&follower.store), 1);
+            while !follower.streams(OTHER).await {
+                sleep(POLL).await;
+            }
+            assert_eq!(
+                follower.feed.collector().slot_ids(&r1).await.0,
+                Some(r1_slot),
+                "rank 1 loads stream is not spuriously restarted"
+            );
+        })
+        .await;
 }
