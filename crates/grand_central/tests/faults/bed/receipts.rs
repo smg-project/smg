@@ -14,7 +14,7 @@ use tonic::Status;
 use super::{
     leader_picks, local_pick, promotion_after, same_fleet,
     unit::{lease_at, receipt, received},
-    Decisions, Recovery, Replication, PACE,
+    Decisions, KillAttempt, KillSkip, Recovery, Replication, PACE,
 };
 use crate::{load::gateway_index, net::loopback, replicas::ROOM};
 
@@ -250,7 +250,14 @@ async fn a_slow_clock_sample_needs_a_fresh_renewal_before_dating_placements() {
             .await
             .expect("the signal fits the renewal window");
         assert_eq!(sent, allowed, "renewal {renewal}, paused {pause_us} µs");
-        assert_eq!(sample.is_some(), allowed);
+        match (allowed, pause_us) {
+            (true, _) => assert!(matches!(sample, KillAttempt::Killed(_))),
+            (false, 0) => assert!(matches!(sample, KillAttempt::Unchanged)),
+            (false, _) => assert!(matches!(
+                sample,
+                KillAttempt::Skipped(KillSkip::SampledLate)
+            )),
+        }
     }
 }
 

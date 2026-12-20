@@ -25,8 +25,8 @@ use tokio::{net::TcpListener as Listener, sync::Notify, task::JoinSet, time};
 
 use super::{
     check_exit, gateway_ports, on_free_ports, promotion_after, start_leader, Decisions, Fleet,
-    Interval, KillAt, LeaseRead, Process, Receipt, Receipts, Recovery, Replication, Usage, Worker,
-    NUMBERS, PACE, PORT_TAKEN, TERMS_FROM,
+    Interval, KillAt, KillAttempt, KillSkip, LeaseRead, Process, Receipt, Receipts, Recovery,
+    Replication, Usage, Worker, LOAD_POLL, LOAD_POLL_MS, NUMBERS, PACE, PORT_TAKEN, TERMS_FROM,
 };
 use crate::{net::loopback, replicas::ROOM};
 
@@ -614,11 +614,56 @@ async fn the_kill_requires_both_overload_and_a_renewal_of_the_agreed_lease() {
             )
             .await;
         assert_eq!(
-            result.map(|kill| kill.is_some()).map_err(|_| ()),
+            result
+                .map(|kill| matches!(kill, KillAttempt::Killed(_)))
+                .map_err(|_| ()),
             expected,
             "{holder} {term} acquired {acquired} renewed {renewed}"
         );
         assert_eq!(sent, expected == Ok(true));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_that_empties_before_a_worker_arrival_aborts_the_kill() {
+    use std::cell::Cell;
+
+    for (before, after, expected) in [(1, 0, false), (2, 1, true)] {
+        let mut last = lease_read(10);
+        let deadline = last.started + ROOM;
+        let held = Cell::new(before);
+        let overload = async {
+            let page = format!(
+                "smg_policy_admission_held{{admission=\"gate\"}} {}\n",
+                held.get()
+            );
+            crate::load::held_over_room(&page, "gate").map(|_| ())
+        };
+        let in_flight = async {
+            time::advance(Duration::from_millis(10)).await;
+            assert_eq!(held.replace(after), before);
+        };
+        let mut sent = false;
+        let result = last
+            .try_kill(
+                Duration::ZERO,
+                deadline,
+                || Ok(lease_read(11)),
+                (overload, in_flight),
+                ready(UNIX_EPOCH),
+                async {
+                    sent = true;
+                    Ok(())
+                },
+            )
+            .await;
+        assert_eq!(
+            matches!(result, Ok(KillAttempt::Killed(_))),
+            expected,
+            "held {before} -> {after}: {result:?}"
+        );
+        assert_eq!(result.is_err(), !expected, "held {before} -> {after}");
+        assert_eq!(sent, expected, "held {before} -> {after}");
     }
 }
 
@@ -634,7 +679,7 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
             (1, 0, 1, 1, false),
             (3_500, 0, 2, 2, false),
             (1, 0, 2, 2, false),
-            (1, 40, 3, 3, false),
+            (1, 30, 3, 3, false),
             (1, 0, 4, 4, false),
             (1, 0, 5, 6, false),
             (1, 0, 6, 6, false),
@@ -662,10 +707,11 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
                 .await
                 .expect("the signal fits");
             assert_eq!(sent, allowed, "{at:?}, lease {value}, gap {gap} ms");
-            assert_eq!(
-                sample.map(|(_, _, age)| age),
-                allowed.then_some(ms(gap + reading) + delay)
-            );
+            let age = match sample {
+                KillAttempt::Killed((_, _, age)) => Some(age),
+                KillAttempt::Unchanged | KillAttempt::Skipped(_) => None,
+            };
+            assert_eq!(age, allowed.then_some(ms(gap + reading) + delay));
         }
     }
 }
@@ -673,22 +719,26 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
 #[tokio::test(start_paused = true)]
 async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
     let ms = Duration::from_millis;
-    for (at, target) in [(KillAt::AfterRenewal, 0), (KillAt::BeforeRenewal, 760)] {
+    assert_eq!(LOAD_POLL.as_millis().to_string(), LOAD_POLL_MS);
+    for (at, target) in [(KillAt::AfterRenewal, 0), (KillAt::BeforeRenewal, 715)] {
         let delay = at.delay(ElectionSettings::default());
         assert_eq!(delay, ms(target));
-        for (gap, late, scrape, wait, signal, remaining, expected) in [
-            (40, 0, 0, 0, 0, 1_000, Some(40)),
-            (41, 0, 0, 0, 0, 1_000, None),
-            (5, 35, 0, 0, 0, 1_000, Some(40)),
-            (5, 36, 0, 0, 0, 1_000, None),
-            (1, 3_500, 0, 0, 0, 5_000, None),
-            (5, 0, 34, 0, 0, 1_000, Some(39)),
-            (5, 0, 36, 0, 0, 1_000, None),
-            (5, 0, 34, 151, 0, 1_000, Some(190)),
-            (5, 0, 34, 152, 0, 1_000, None),
-            (1, 0, 0, 0, 19, 1_000, Some(1)),
-            (1, 0, 0, 0, 400, 1_000, Some(1)),
-            (2, 0, 0, 0, 0, 1, None),
+        for (gap, late, wait, scrape, wall_ms, signal, remaining, expected) in [
+            (30, 0, 0, 0, 0, 0, 1_000, Ok(30)),
+            (31, 0, 0, 0, 0, 0, 1_000, Err(KillSkip::ReadLate)),
+            (5, 25, 0, 0, 0, 0, 1_000, Ok(30)),
+            (5, 26, 0, 0, 0, 0, 1_000, Err(KillSkip::ReadLate)),
+            (1, 3_500, 0, 0, 0, 0, 5_000, Err(KillSkip::ReadLate)),
+            (5, 0, 195, 0, 0, 0, 1_000, Ok(200)),
+            (5, 0, 196, 0, 0, 0, 1_000, Err(KillSkip::Idle)),
+            (5, 0, 0, 35, 0, 0, 1_000, Ok(40)),
+            (5, 0, 0, 36, 0, 0, 1_000, Err(KillSkip::OverloadUnread)),
+            (5, 0, 0, 34, 2, 0, 1_000, Err(KillSkip::SampledLate)),
+            (5, 0, 195, 35, 0, 0, 1_000, Ok(235)),
+            (5, 0, 195, 36, 0, 0, 1_000, Err(KillSkip::OverloadUnread)),
+            (1, 0, 0, 0, 0, 19, 1_000, Ok(1)),
+            (1, 0, 0, 0, 0, 400, 1_000, Ok(1)),
+            (2, 0, 0, 0, 0, 0, 1, Err(KillSkip::ReadLate)),
         ] {
             if delay.is_zero() && late != 0 {
                 continue;
@@ -707,8 +757,13 @@ async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
                     time::advance(ms(wait)).await;
                 }
             };
+            let wall = async {
+                if wall_ms > 0 {
+                    time::advance(ms(wall_ms)).await;
+                }
+                UNIX_EPOCH
+            };
             let mut sent = false;
-            let wall = ready(UNIX_EPOCH);
             let kill = async {
                 sent = true;
                 time::advance(ms(signal)).await;
@@ -718,16 +773,31 @@ async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
                 last.try_kill(delay, deadline, || Ok(lease_read(1)), (overload, in_flight), wall, kill),
                 time::advance(delay + ms(late))
             );
-            let sample = result.expect("a kill, or a wait for another renewal");
-            assert_eq!(sent, expected.is_some());
-            if let Some((call, _, _)) = &sample {
-                assert_eq!(*call.end() - *call.start(), ms(signal));
-            }
+            let attempt = result.expect("a kill, or a wait for another renewal");
             assert_eq!(
-                sample.map(|(_, _, age)| age),
-                expected.map(|age| ms(age) + delay),
-                "{at:?}, gap {gap}, late {late}, scrape {scrape}, wait {wait}, signal {signal}"
+                sent,
+                expected.is_ok(),
+                "{at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}, wall_ms {wall_ms}, signal {signal}, attempt {attempt:?}"
             );
+            match (attempt, expected) {
+                (KillAttempt::Killed((call, _, age)), Ok(want)) => {
+                    assert_eq!(*call.end() - *call.start(), ms(signal));
+                    assert_eq!(
+                        age,
+                        ms(want) + delay,
+                        "{at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}, signal {signal}"
+                    );
+                }
+                (KillAttempt::Skipped(why), Err(want)) => {
+                    assert_eq!(
+                        why, want,
+                        "{at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}, wall_ms {wall_ms}"
+                    );
+                }
+                (other, want) => panic!(
+                    "expected {want:?}, got {other:?} for {at:?}, gap {gap}, late {late}, wait {wait}, scrape {scrape}"
+                ),
+            }
         }
     }
 }

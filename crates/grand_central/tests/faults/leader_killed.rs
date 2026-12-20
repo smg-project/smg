@@ -14,8 +14,8 @@ use tokio::time;
 
 use crate::{
     bed::{
-        load_poll, local_pick, Controllers, Decisions, Fleet, Gateway, KillAt, Recovery,
-        Replication, OUTLASTS_SIGNAL, PACE,
+        local_pick, Controllers, Decisions, Fleet, Gateway, KillAt, Recovery, Replication,
+        LOAD_POLL, OUTLASTS_SIGNAL, PACE,
     },
     load::{held_over_room, Load, WriteTimes, REQUEST_WAIT},
     net::http_get,
@@ -345,7 +345,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         let addresses = gateways.each_ref().map(Gateway::address);
         let load = Load::start(addresses, STEADY_RATE);
         let started = Instant::now();
-        while !decisions(&gateways)
+        while !decisions(&gateways, "waiting for leader")
             .await
             .iter()
             .all(|decided| decided.by_controller() > 0)
@@ -362,12 +362,12 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         load.until_answered(ANSWERS_PER_BATCH)
             .await
             .expect("the first batch under overload");
-        let under_load = decisions(&gateways).await;
+        let under_load = decisions(&gateways, "before second overload batch").await;
         load.until_answered(ANSWERS_PER_BATCH)
             .await
             .expect("the next batch under overload");
         // Selections only rise, so the gateways' are read here, ahead of the kill's window.
-        let served = decisions(&gateways).await;
+        let served = decisions(&gateways, "before kill").await;
         let overload = async |admin| {
             let (status, page) = http_get(admin, "/metrics").await?;
             if status != 200 {
@@ -385,7 +385,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         let earliest = *leads_between(controllers.election(), false, renewal_age)
             .expect("the lease was live at the kill")
             .start();
-        let before = baseline(killed + earliest, decisions(&gateways))
+        let before = baseline(killed + earliest, decisions(&gateways, "takeover baseline"))
             .await
             .expect("both baselines precede any possible takeover");
         let acquired_after = controllers
@@ -419,7 +419,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             .expect("the new leader places requests for both gateways through drain");
         let answered = first[0].max(first[1]);
         let ended = Instant::now();
-        let totals = decisions(&gateways).await;
+        let totals = decisions(&gateways, "after drain").await;
         let (led_after, took_unsynced) = controllers
             .promotion_after(killed_wall)
             .await
@@ -500,12 +500,11 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             attempt,
         )
         .expect("the takeover time and sync state");
-        let periods = registered_after.map_or(deadline + REDIALS_WITHIN, |when| {
-            when + PROVEN_WITHIN + ASKS_AGAIN_WITHIN
-        });
         // One worker stay plus load poll if the other gateway fills all slots; renew_deadline for host load.
-        let place = HOLD + load_poll();
-        let answered_within = periods + place + controllers.election().renew_deadline;
+        let slack = HOLD + LOAD_POLL + controllers.election().renew_deadline;
+        let answered_within = registered_after.map_or(deadline + REDIALS_WITHIN, |when| {
+            when + PROVEN_WITHIN + ASKS_AGAIN_WITHIN + slack
+        });
         for entry in first {
             let answered = entry - killed;
             assert!(
@@ -642,10 +641,23 @@ async fn baseline(
     Ok(before)
 }
 
-async fn decisions(gateways: &[Gateway; 2]) -> [Decisions; 2] {
-    let (left, right) = tokio::try_join!(gateways[0].decisions(), gateways[1].decisions())
-        .expect("both gateways' metrics");
-    [left, right]
+async fn decisions_within(
+    phase: &str,
+    read: impl Future<Output = Result<(Decisions, Decisions), String>>,
+) -> Result<[Decisions; 2], String> {
+    let (left, right) = time::timeout(ROOM, read)
+        .await
+        .map_err(|_| format!("{phase}: both gateways' metrics timed out in {ROOM:?}"))?
+        .map_err(|error| format!("{phase}: {error}"))?;
+    Ok([left, right])
+}
+
+async fn decisions(gateways: &[Gateway; 2], phase: &str) -> [Decisions; 2] {
+    decisions_within(phase, async {
+        tokio::try_join!(gateways[0].decisions(), gateways[1].decisions())
+    })
+    .await
+    .expect("both gateways' metrics")
 }
 
 fn controller_selections(count: u32) -> Decisions {
@@ -834,6 +846,17 @@ fn each_gateway_needs_both_the_leader_share_and_the_local_limit_after_recovery()
             "{controller} controller, {local} local"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_gateway_scrape_times_out_naming_its_phase() {
+    let error = decisions_within("before kill", std::future::pending())
+        .await
+        .expect_err("a stalled scrape must time out");
+    assert!(
+        error.contains("before kill") && error.contains("timed out"),
+        "{error}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
