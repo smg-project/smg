@@ -5202,11 +5202,11 @@ const OWNED_MAP_LINEAR_MAX: usize = 16;
 /// Pass `Lazy` for `HuggingFaceTokenizer` and `Hashed` for `TiktokenTokenizer`; message rewrites
 /// in `render_with_continuation` (and `TemplateInputs` on `Renderer::Jinja`, not
 /// `Renderer::KimiK25Tools`) switch the request to `Lazy`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum WideOwnedMessage {
     /// Wrap the message lazily in [`OwnedMessage`].
     Lazy,
-    /// Convert the message with `Value::from_serialize` unless rewritten.
+    /// Convert messages wider than [`OWNED_MAP_LINEAR_MAX`] with `Value::from_serialize`.
     Hashed,
 }
 
@@ -5304,10 +5304,10 @@ impl OwnedMessage {
     fn value(message: JsonValue, wide: WideOwnedMessage) -> Value {
         match message {
             JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
-                Value::from_object(OwnedMessage {
+                Value::from_object(OwnedMessage::new(
                     fields,
-                    values: [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
-                })
+                    [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+                ))
             }
             JsonValue::Object(fields)
                 if matches!(wide, WideOwnedMessage::Hashed)
@@ -5316,10 +5316,10 @@ impl OwnedMessage {
                 Value::from_serialize(&fields)
             }
             JsonValue::Object(fields) => {
-                let values = iter::repeat_with(OnceLock::new)
+                let values: Box<[OnceLock<Value>]> = iter::repeat_with(OnceLock::new)
                     .take(fields.len())
                     .collect();
-                Value::from_object(Self { fields, values })
+                Value::from_object(Self::new(fields, values))
             }
             other => json_to_value(&other),
         }
@@ -5331,6 +5331,16 @@ impl OwnedMessage {
 }
 
 impl<S: AsRef<[OnceLock<Value>]>> OwnedMessage<S> {
+    fn new(fields: serde_json::Map<String, JsonValue>, values: S) -> Self {
+        assert!(
+            values.as_ref().len() >= fields.len(),
+            "OwnedMessage slot storage ({}) shorter than fields ({})",
+            values.as_ref().len(),
+            fields.len()
+        );
+        Self { fields, values }
+    }
+
     fn field(&self, key: &str) -> Option<Value> {
         let (index, (_, json)) = self
             .fields
@@ -5370,14 +5380,17 @@ impl<S: AsRef<[OnceLock<Value>]> + Send + Sync + 'static> Object for OwnedMessag
     /// looks no key up.
     fn enumerate(self: &Arc<Self>) -> Enumerator {
         self.mapped_rev_key_value_enumerator(|this| {
-            Box::new(this.fields.iter().zip(this.values.as_ref().iter()).map(
-                |((name, json), cell)| {
-                    (
-                        Value::from(name.as_str()),
-                        cell.get_or_init(|| OwnedMessage::convert(json)).clone(),
-                    )
-                },
-            ))
+            Box::new(
+                this.fields
+                    .iter()
+                    .zip(this.values.as_ref()[..this.fields.len()].iter())
+                    .map(|((name, json), cell)| {
+                        (
+                            Value::from(name.as_str()),
+                            cell.get_or_init(|| OwnedMessage::convert(json)).clone(),
+                        )
+                    }),
+            )
         })
     }
 
@@ -6402,6 +6415,16 @@ impl ChatTemplateState {
         // as a one-item text part list (`_parse_chat_message_content`: a `str`
         // becomes `[{"type": "text", "text": ...}]`, and in that format the
         // parts stay dicts), so such a template always takes its parts branch.
+        fn apply_message_rewrite(
+            messages: &mut Cow<'_, [JsonValue]>,
+            wide: &mut WideOwnedMessage,
+            rewrite: impl FnOnce(&mut Cow<'_, [JsonValue]>) -> bool,
+        ) {
+            if rewrite(messages) {
+                *wide = WideOwnedMessage::Lazy;
+            }
+        }
+
         // Render the same way, so that a template whose two branches differ (a
         // separator after every part, a truthiness check on the content)
         // produces the engine's prompt for string content too. A tool result
@@ -6409,11 +6432,15 @@ impl ChatTemplateState {
         // joins a result's text parts back into one, a newline between them.
         // Messages the caller handed over are wrapped where they stand;
         // borrowed ones are copied first, and only when one needs the rewrite.
-        if self.content_format == ChatTemplateContentFormat::OpenAI
-            && messages.iter().any(needs_text_part_wrap)
-        {
-            wrap_string_content_in_place(messages.to_mut());
-            wide = WideOwnedMessage::Lazy;
+        if self.content_format == ChatTemplateContentFormat::OpenAI {
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if msgs.iter().any(needs_text_part_wrap) {
+                    wrap_string_content_in_place(msgs.to_mut());
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // A template without a `root` branch (the MiniMax templates before
@@ -6425,20 +6452,28 @@ impl ChatTemplateState {
         // Before the developer step, so a developer message merged next
         // comes after the root's text.
         if !self.root_role_supported {
-            if let Some(rewritten) = root_messages_as_system(&messages) {
-                messages = Cow::Owned(rewritten);
-                wide = WideOwnedMessage::Lazy;
-            }
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if let Some(rewritten) = root_messages_as_system(msgs) {
+                    *msgs = Cow::Owned(rewritten);
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // A template without a `developer` branch renders nothing for a
         // developer message; the engine's renderer hands such a template the message
         // as a system message, and so does this one (`tools` on it dropped).
         if !self.developer_role_supported {
-            if let Some(rewritten) = developer_messages_as_system(&messages) {
-                messages = Cow::Owned(rewritten);
-                wide = WideOwnedMessage::Lazy;
-            }
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if let Some(rewritten) = developer_messages_as_system(msgs) {
+                    *msgs = Cow::Owned(rewritten);
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // Apply the thinking preference under the template's own toggle key

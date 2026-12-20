@@ -583,7 +583,7 @@ impl<'a> TemplateInputs<'a> {
         ))
     }
 
-    /// Whether mark stripping or control-span marking copied `messages` into a new vector.
+    /// Whether mark stripping or control-span marking rewrote `messages`.
     pub(crate) fn messages_rewritten(&self) -> bool {
         self.messages_rewritten
     }

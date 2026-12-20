@@ -1152,7 +1152,8 @@ impl TiktokenTokenizer {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
-        let (text, continued_final_message) = self.render_with_controls(messages, params, &[])?;
+        let (text, continued_final_message) =
+            self.render_with_controls(messages, params, &[], WideOwnedMessage::Hashed)?;
         // A marked render (see `controls`) is the flat prompt once its marks
         // are gone.
         let text = if self.uses_marked_render() {
@@ -1169,6 +1170,7 @@ impl TiktokenTokenizer {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         control_spans: &[ControlSpan],
+        wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
         let marked_jinja = self.chat_template.marked()
             && matches!(self.renderer, Renderer::Jinja | Renderer::KimiK25Tools);
@@ -1210,7 +1212,7 @@ impl TiktokenTokenizer {
         let wide = if inputs.messages_rewritten() {
             WideOwnedMessage::Lazy
         } else {
-            WideOwnedMessage::Hashed
+            wide
         };
         match self.renderer {
             Renderer::Jinja => self.chat_template.apply_messages(messages, params, wide),
@@ -1277,11 +1279,12 @@ impl TiktokenTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
+        wide: WideOwnedMessage,
     ) -> Result<ChatTemplateOutput> {
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let (mut marked, continued_final_message) =
-            self.render_with_controls(messages, params, control_spans)?;
+            self.render_with_controls(messages, params, control_spans, wide)?;
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
             marked.push_str(&marks::strip(prefix));
@@ -1402,13 +1405,21 @@ impl TiktokenTokenizer {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+        wide: WideOwnedMessage,
     ) -> Result<ChatTemplateOutput> {
         let Renderer::KimiXtml(model) = self.renderer else {
             // A marked template or native marked renderer (see `controls`):
             // the prompt is encoded by segments, so that a control spelling
             // typed in a message stays text.
             if self.uses_marked_render() {
-                return self.apply_marked_with_encoding(messages, params, assistant_prefix, &[]);
+                return self.apply_marked_with_encoding(
+                    messages,
+                    params,
+                    assistant_prefix,
+                    control_spans,
+                    wide,
+                );
             }
             let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
             let (mut text, continued_final_message) =
@@ -2195,7 +2206,13 @@ impl TokenizerTrait for TiktokenTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        self.apply_with_encoding(Cow::Borrowed(messages), params, assistant_prefix)
+        self.apply_with_encoding(
+            Cow::Borrowed(messages),
+            params,
+            assistant_prefix,
+            &[],
+            WideOwnedMessage::Hashed,
+        )
     }
 
     fn apply_chat_template_with_encoding_owned(
@@ -2204,7 +2221,13 @@ impl TokenizerTrait for TiktokenTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        self.apply_with_encoding(Cow::Owned(messages), params, assistant_prefix)
+        self.apply_with_encoding(
+            Cow::Owned(messages),
+            params,
+            assistant_prefix,
+            &[],
+            WideOwnedMessage::Hashed,
+        )
     }
 
     fn apply_chat_template_with_encoding_and_controls(
@@ -2214,15 +2237,13 @@ impl TokenizerTrait for TiktokenTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        if !matches!(self.renderer, Renderer::KimiXtml(_)) && self.uses_marked_render() {
-            return self.apply_marked_with_encoding(
-                Cow::Owned(messages),
-                params,
-                assistant_prefix,
-                control_spans,
-            );
-        }
-        self.apply_with_encoding(Cow::Owned(messages), params, assistant_prefix)
+        self.apply_with_encoding(
+            Cow::Owned(messages),
+            params,
+            assistant_prefix,
+            control_spans,
+            WideOwnedMessage::Lazy,
+        )
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
@@ -4996,8 +5017,6 @@ mod tests {
         assert_eq!(tokenizer.max_token_id(), Some(100276));
     }
 
-    /// Owned Tiktoken chat rendering matches borrowed rendering across marked and unmarked
-    /// templates, tools, kwargs, prefixes, part lists, unread fields, and errors.
     #[test]
     fn tiktoken_owned_entry_matches_borrowed_across_modes() {
         let vocab = full_byte_tiktoken_model();
@@ -5101,27 +5120,40 @@ mod tests {
                                 prefix,
                             )
                             .unwrap();
-                        assert_eq!(owned.text, borrowed.text);
+                        let marked = tok.chat_template.marked();
                         assert_eq!(
-                            owned.continued_final_message,
-                            borrowed.continued_final_message
+                            owned.text, borrowed.text,
+                            "marked={marked} add_gen={add_gen} use_tools={use_tools} prefix={prefix:?}"
                         );
-                        assert_eq!(owned.generation_prompt, borrowed.generation_prompt);
+                        assert_eq!(
+                            owned.continued_final_message, borrowed.continued_final_message,
+                            "marked={marked} add_gen={add_gen} use_tools={use_tools} prefix={prefix:?}"
+                        );
+                        assert_eq!(
+                            owned.generation_prompt, borrowed.generation_prompt,
+                            "marked={marked} add_gen={add_gen} use_tools={use_tools} prefix={prefix:?}"
+                        );
                         match (borrowed.encoding, owned.encoding) {
                             (PromptEncoding::FromText, PromptEncoding::FromText) => {}
                             (PromptEncoding::Deferred(jb), PromptEncoding::Deferred(jo)) => {
                                 assert_eq!(
                                     jo.run().unwrap().token_ids(),
-                                    jb.run().unwrap().token_ids()
+                                    jb.run().unwrap().token_ids(),
+                                    "marked={marked} add_gen={add_gen} use_tools={use_tools} prefix={prefix:?}"
                                 );
                             }
-                            _ => panic!("encoding variant differed"),
+                            _ => panic!(
+                                "encoding variant differed: marked={marked} add_gen={add_gen} use_tools={use_tools} prefix={prefix:?}"
+                            ),
                         }
                         if prefix.is_none() {
                             let flat = tok
                                 .apply_chat_template(&messages, mk_params(add_gen, pb, &kw))
                                 .unwrap();
-                            assert_eq!(flat, owned.text);
+                            assert_eq!(
+                                flat, owned.text,
+                                "marked={marked} add_gen={add_gen} use_tools={use_tools}"
+                            );
                         }
                     }
                 }
@@ -5144,12 +5176,15 @@ mod tests {
             let eo = tok
                 .apply_chat_template_with_encoding_owned(bad, ChatTemplateParams::default(), None)
                 .unwrap_err();
-            assert_eq!(eo.to_string(), eb.to_string());
+            assert_eq!(
+                eo.to_string(),
+                eb.to_string(),
+                "marked={}",
+                tok.chat_template.marked()
+            );
         }
     }
 
-    /// Wide messages past the linear-scan cap render identically through owned and borrowed
-    /// Tiktoken entries under keyed iteration, with raw and prepared tools (reused and fresh).
     #[test]
     fn tiktoken_owned_wide_message_matches_borrowed() {
         let vocab = full_byte_tiktoken_model();
@@ -5212,18 +5247,29 @@ mod tests {
             let owned_fresh = tok
                 .apply_chat_template_with_encoding_owned(wide_messages.clone(), fresh_params, None)
                 .unwrap();
-            assert_eq!(owned_reused.text, borrowed.text);
-            assert_eq!(owned_fresh.text, borrowed.text);
-            assert!(owned_reused.text.ends_with(&format!("LAST=63|{plain_msg}")));
+            assert_eq!(
+                owned_reused.text, borrowed.text,
+                "with_tools={with_tools} owned_reused"
+            );
+            assert_eq!(
+                owned_fresh.text, borrowed.text,
+                "with_tools={with_tools} owned_fresh"
+            );
+            assert!(
+                owned_reused.text.ends_with(&format!("LAST=63|{plain_msg}")),
+                "with_tools={with_tools}"
+            );
             if with_tools {
-                assert_eq!(fresh.kept_tojson_texts(), vec![1]);
+                assert_eq!(
+                    fresh.kept_tojson_texts(),
+                    vec![1],
+                    "with_tools={with_tools}"
+                );
             }
         }
         assert_eq!(reused.kept_tojson_texts(), vec![1]);
     }
 
-    /// A tekken-loaded tokenizer with Kimi K2.5 architecture marks its template, keeps marking
-    /// across `set_chat_template`, and triggers `TemplateInputs::messages_rewritten` on marks.
     #[test]
     fn tekken_kimi_k25_marks_template_and_rewrites_marked_messages() {
         let dir = tekken::testing::dir_with(&tekken::testing::minimal());
