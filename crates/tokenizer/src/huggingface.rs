@@ -715,6 +715,7 @@ struct EncoderCore {
     /// [`Self::pipeline`] where the load built none. Boxed: a tokenizer
     /// nobody asks holds a pointer for it.
     whole: OnceLock<Box<HfTokenizer>>,
+    has_flagged_added: OnceLock<bool>,
 }
 
 /// The vocabulary of a BPE section whose model the load did not build (one
@@ -754,6 +755,7 @@ impl EncoderCore {
             model_max_id,
             vocabulary,
             whole: OnceLock::new(),
+            has_flagged_added: OnceLock::new(),
         }
     }
 
@@ -924,6 +926,12 @@ impl EncoderCore {
     }
 
     fn has_flagged_control(&self, text: &str, controls: &[Range<usize>]) -> bool {
+        if !*self
+            .has_flagged_added
+            .get_or_init(|| self.added_entries().any(|(_, flagged)| flagged))
+        {
+            return false;
+        }
         let decoder = self
             .tokenizer
             .get_added_vocabulary()
@@ -931,7 +939,7 @@ impl EncoderCore {
         controls.iter().any(|range| {
             self.token_to_id(&text[range.clone()])
                 .and_then(|id| decoder.get(&id))
-                .is_some_and(|t| t.lstrip || t.rstrip || t.single_word)
+                .is_some_and(|t| t.lstrip || t.rstrip || t.single_word || t.normalized)
         })
     }
 
@@ -4179,7 +4187,8 @@ impl HuggingFaceTokenizer {
         // The matchers read the raw text: under a pipeline that matches an
         // added token after normalization the prompt is encoded by segments.
         let flat_encode_is_segment_encode = !self.core.matches_after_normalization()
-            && !self.core.has_flagged_control(&text, &controls)
+            && !(matches!(self.renderer, Renderer::Jinja)
+                && self.core.has_flagged_control(&text, &controls))
             && match kept {
                 Some(kept) => self
                     .core

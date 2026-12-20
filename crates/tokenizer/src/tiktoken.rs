@@ -1138,7 +1138,7 @@ impl TiktokenTokenizer {
         }
     }
 
-    /// Whether [`Self::render`] writes control tokens between marks (`marks::START`
+    /// Whether [`Self::render_with_controls`] writes control tokens between marks (`marks::START`
     /// and `marks::END`), either because the Jinja template was compiled marked or
     /// because the native Mistral v15 renderer emits marked controls directly.
     fn uses_marked_render(&self) -> bool {
@@ -1243,6 +1243,9 @@ impl TiktokenTokenizer {
     }
 
     fn has_prefix_shadowed_control(&self, text: &str, controls: &[std::ops::Range<usize>]) -> bool {
+        if self.native.is_some() {
+            return false;
+        }
         controls.iter().any(|range| {
             let spelling = &text[range.clone()];
             spelling
@@ -1283,9 +1286,7 @@ impl TiktokenTokenizer {
             (None, _) => controls.is_empty(),
         } && !self
             .has_prefix_shadowed_control(&text, &controls)
-            && !(self.checkpoint_pieces
-                && may_cut(&text)
-                && checkpoint_cuts_control(&text, &controls));
+            && !(self.checkpoint_pieces && may_cut(&text) && !controls.is_empty());
         let encoding = if flat_encode_is_segment_encode {
             PromptEncoding::FromText
         } else {
@@ -1306,16 +1307,25 @@ impl TiktokenTokenizer {
             let checkpoint_pieces = self.checkpoint_pieces;
             PromptEncoding::Deferred(EncodeJob::new(move || {
                 let mut ids = Vec::with_capacity(ids_capacity(&segments));
+                let allowed = bpe.special_tokens();
                 let empty = HashSet::new();
                 for (seg, exact_id) in segments.iter().zip(exact_ids) {
                     if let Some(id) = exact_id {
                         ids.push(id);
-                    } else if checkpoint_pieces && may_cut(&seg.text) {
+                    } else if !seg.allow_special && checkpoint_pieces && may_cut(&seg.text) {
                         for p in self::checkpoint_pieces(&seg.text) {
                             encode_piece(&bpe, native.as_deref(), &empty, p, false, &mut ids)?;
                         }
                     } else {
-                        encode_piece(&bpe, native.as_deref(), &empty, &seg.text, false, &mut ids)?;
+                        let recognized = if seg.allow_special { &allowed } else { &empty };
+                        encode_piece(
+                            &bpe,
+                            native.as_deref(),
+                            recognized,
+                            &seg.text,
+                            seg.allow_special,
+                            &mut ids,
+                        )?;
                     }
                 }
                 Ok(Encoding::Tiktoken(ids))
@@ -1633,14 +1643,6 @@ fn last_run_start(window: &str, from: usize, reach: usize) -> Option<usize> {
         start = from + at;
     }
     None
-}
-
-fn checkpoint_cuts_control(text: &str, controls: &[std::ops::Range<usize>]) -> bool {
-    let mut off = 0;
-    checkpoint_pieces(text).into_iter().any(|p| {
-        off += p.len();
-        off < text.len() && controls.iter().any(|c| c.start < off && off < c.end)
-    })
 }
 
 /// Piecewise encode for a segmented prompt: control pieces with special
@@ -4972,5 +4974,67 @@ mod tests {
         assert_eq!(&mixed_ids[..2], &[301, 300]);
         assert_eq!(*mixed_ids.last().unwrap(), 302);
         assert_eq!(mixed_ids.iter().filter(|&&id| id == 302).count(), 1);
+    }
+
+    #[test]
+    fn kimi_l1_prefix_cache_suffix_cannot_split_trusted_control() {
+        use crate::cache::{CacheConfig, CachedTokenizer};
+
+        let mut model = full_byte_tiktoken_model();
+        model.push_str(&format!("{} 256\n", STANDARD.encode([0xE4, 0xB8])));
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+                "303": {"content": "<a>", "special": false},
+                "304": {"content": "<b>", "special": true},
+            },
+            "eos_token": "</s:x>",
+            "chat_template": builds_its_controls(),
+        });
+        let dir = write_tiktoken_dir(
+            &model,
+            &config.to_string(),
+            Some(r#"{"model_type": "kimi_k2"}"#),
+        );
+        let cached = CachedTokenizer::new(
+            Arc::new(TiktokenTokenizer::from_dir(dir.path()).unwrap()),
+            CacheConfig {
+                enable_l0: false,
+                enable_l1: true,
+                ..CacheConfig::default()
+            },
+        );
+        let warmup = cached
+            .apply_chat_template_with_encoding(
+                &[serde_json::json!({"role": "assistant", "content": "aaaa"})],
+                ChatTemplateParams::default(),
+                None,
+            )
+            .unwrap();
+        let _ = cached.encode(&warmup.text, false).unwrap();
+
+        let pad = 24_985;
+        let content = format!("{}<b>", "a".repeat(pad));
+        let rendered = cached
+            .apply_chat_template_with_encoding_and_controls(
+                vec![
+                    serde_json::json!({"role": "assistant", "content": "aaaa"}),
+                    serde_json::json!({"role": "user", "content": content}),
+                ],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 1,
+                    range: pad..pad + 3,
+                }],
+            )
+            .unwrap();
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("long marked Kimi prompt must defer so L1 splicing cannot split controls");
+        };
+        let ids = job.run().unwrap().into_token_ids();
+        assert_eq!(ids.iter().filter(|&&id| id == 304).count(), 1);
     }
 }

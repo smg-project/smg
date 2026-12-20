@@ -1478,15 +1478,15 @@ mod tests {
             }],
         );
         check_err(
-            vec![json!({"role": "user", "content": "[INST]"})],
+            vec![json!({"role": "user", "content": "[INST][INST]"})],
             &[
                 ControlSpan {
                     message: 0,
-                    range: 0..4,
+                    range: 0..12,
                 },
                 ControlSpan {
                     message: 0,
-                    range: 2..6,
+                    range: 6..12,
                 },
             ],
         );
@@ -1564,5 +1564,88 @@ mod tests {
             PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
         };
         assert_eq!(repr_ids.iter().filter(|&&id| id == 10).count(), 1);
+    }
+
+    #[test]
+    fn tojson_ensure_ascii_rejects_non_ascii_trusted_control_instead_of_substituting() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (10, "[é]"),
+                (11, r"[\u00e9]"),
+            ]),
+            12,
+            272,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ messages[0].content | tojson(ensure_ascii=true) }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let span_len = "[é]".len();
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "[é]"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..span_len,
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "escaped non-ASCII control must fail instead of substituting another control ID"
+        );
+    }
+
+    #[test]
+    fn deferred_marked_segment_with_extra_text_keeps_control_id() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace(']', ']!') }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![json!({"role": "user", "content": "[IMG] [IMG]"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("typed [IMG] must force deferred encoding");
+        };
+        let encoded = job.run().unwrap().into_token_ids();
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
     }
 }

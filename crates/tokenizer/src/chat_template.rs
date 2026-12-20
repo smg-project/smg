@@ -34,7 +34,11 @@ use minijinja::{
 };
 use rustc_hash::FxHashSet;
 use serde::Serialize;
-use serde_json::{self, ser::Formatter, Value as JsonValue};
+use serde_json::{
+    self,
+    ser::{CharEscape, CompactFormatter, Formatter},
+    Value as JsonValue,
+};
 
 use crate::{
     encoders::marks, native::AddedTokens, python_chat::PythonChatRenderer, traits::SpecialTokens,
@@ -1622,6 +1626,8 @@ struct PythonJsonFormatter<'a> {
     indent: Option<&'a [u8]>,
     separators: JsonSeparators,
     ensure_ascii: bool,
+    preserve_marks: bool,
+    in_mark: bool,
 }
 
 impl<'a> PythonJsonFormatter<'a> {
@@ -1636,6 +1642,8 @@ impl<'a> PythonJsonFormatter<'a> {
             indent,
             separators,
             ensure_ascii,
+            preserve_marks: PRESERVE_MARKS.with(std::cell::Cell::get),
+            in_mark: false,
         }
     }
 
@@ -1695,20 +1703,52 @@ impl Drop for PreserveMarks {
 }
 
 impl Formatter for PythonJsonFormatter<'_> {
+    fn write_char_escape<W>(&mut self, writer: &mut W, char_escape: CharEscape) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if self.in_mark {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tojson cannot escape characters inside a control token",
+            ));
+        }
+        CompactFormatter.write_char_escape(writer, char_escape)
+    }
+
     fn write_string_fragment<W>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
         if !self.ensure_ascii {
+            if self.preserve_marks && marks::has_marks(fragment) {
+                for ch in fragment.chars() {
+                    if ch == marks::START {
+                        self.in_mark = true;
+                    } else if ch == marks::END {
+                        self.in_mark = false;
+                    }
+                }
+            }
             return writer.write_all(fragment.as_bytes());
         }
 
-        let preserve_marks = PRESERVE_MARKS.with(std::cell::Cell::get);
         for ch in fragment.chars() {
-            if ch.is_ascii() || (preserve_marks && matches!(ch, marks::START | marks::END)) {
+            if self.preserve_marks && matches!(ch, marks::START | marks::END) {
+                self.in_mark = ch == marks::START;
                 let mut buf = [0; 4];
                 writer.write_all(ch.encode_utf8(&mut buf).as_bytes())?;
                 continue;
+            }
+            if ch.is_ascii() {
+                writer.write_all(&[ch as u8])?;
+                continue;
+            }
+            if self.in_mark {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "tojson(ensure_ascii=true) cannot escape non-ASCII control token",
+                ));
             }
 
             let code = ch as u32;
@@ -3860,15 +3900,21 @@ fn write_python_str(out: &mut dyn std::fmt::Write, text: &str) -> std::fmt::Resu
     // escape; printable ASCII, the common case, is one run.
     let mut plain = 0;
     let preserve_marks = PRESERVE_MARKS.with(std::cell::Cell::get);
+    let mut in_mark = false;
     for (at, c) in text.char_indices() {
+        if preserve_marks && matches!(c, marks::START | marks::END) {
+            in_mark = c == marks::START;
+            continue;
+        }
         let code = c as u32;
         if (0x20..0x7f).contains(&code) && c != '\\' && c != quote {
             continue;
         }
-        if code >= 0x80
-            && (python_printable(c) || (preserve_marks && matches!(c, marks::START | marks::END)))
-        {
+        if code >= 0x80 && python_printable(c) {
             continue;
+        }
+        if in_mark {
+            return Err(std::fmt::Error);
         }
         out.write_str(&text[plain..at])?;
         match c {

@@ -245,3 +245,33 @@ fn flagged_trusted_control_forces_deferred_encoding_and_emits_control_id() {
     };
     assert_eq!(job.run().unwrap().into_token_ids(), [1, 3, 12, 18, 13, 4]);
 }
+
+#[test]
+fn normalized_trusted_control_without_normalizer_forces_deferred_and_emits_id() {
+    use crate::traits::ControlSpan;
+
+    let conversion = TOKENIZER_JSON
+        .replace(
+            r#""special": true}],"#,
+            r#""special": true},
+        {"id": 18, "content": "[INST]b", "single_word": false, "lstrip": false, "rstrip": false, "normalized": true, "special": true}],"#,
+        )
+        .replace(r#"">": 17}"#, r#"">": 17, "[INST]b": 18}"#);
+    let temp = TempDir::new().unwrap();
+    let tok = checkpoint_of(temp.path(), &conversion, true);
+    let rendered = tok
+        .apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "[INST]b"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..7,
+            }],
+        )
+        .unwrap();
+    let PromptEncoding::Deferred(job) = rendered.encoding else {
+        panic!("normalized control without normalizer must force deferred encoding");
+    };
+    assert_eq!(job.run().unwrap().into_token_ids(), [1, 3, 18, 4]);
+}
