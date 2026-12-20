@@ -41,8 +41,17 @@ pub(super) fn slots_available_to(
         .saturating_sub(unavailable_to_us)
 }
 
+fn capacity_of(capacity_and_resizes: u64) -> u16 {
+    (capacity_and_resizes & 0xFFFF) as u16
+}
+
+fn after_resize(capacity_and_resizes: u64, new_capacity: u16) -> u64 {
+    (capacity_and_resizes & !0xFFFF).wrapping_add(1 << 16) | u64::from(new_capacity)
+}
+
 pub struct SlotPool {
-    capacity: AtomicU16,
+    /// Capacity in the low 16 bits, the count of resizes above them.
+    capacity_and_resizes: AtomicU64,
     inflight_packed: AtomicU64,
     reserved: [AtomicU16; 4],
 }
@@ -51,7 +60,7 @@ impl SlotPool {
     /// Supply reservations in [`Class::ALL`] order.
     pub fn new(capacity: u16, reserved: [u16; 4]) -> Self {
         Self {
-            capacity: AtomicU16::new(capacity),
+            capacity_and_resizes: AtomicU64::new(u64::from(capacity)),
             inflight_packed: AtomicU64::new(0),
             reserved: reserved.map(AtomicU16::new),
         }
@@ -62,19 +71,21 @@ impl SlotPool {
     }
 
     pub fn capacity(&self) -> u16 {
-        self.capacity.load(Ordering::Acquire)
+        capacity_of(self.capacity_and_resizes.load(Ordering::Acquire))
     }
 
-    /// Capacity and reservations are separate atomics. Publish reservations first on growth
-    /// so new slots aren't exposed before higher classes can claim their share. On shrink,
-    /// lower capacity first. `slots_available_to` saturates, so temporary excess reservations
-    /// can restrict admissions without creating extra headroom.
+    /// Publish reservations first on growth so new slots aren't exposed before higher classes
+    /// can claim their share. On shrink, lower capacity first, so a reader that loads a new
+    /// reservation also sees the resize in `limits`. `slots_available_to` saturates,
+    /// so temporary excess reservations can restrict admissions without creating extra headroom.
     pub fn resize(&self, new_capacity: u16, new_reserved: [u16; 4]) {
-        if new_capacity > self.capacity() {
+        let current = self.capacity_and_resizes.load(Ordering::Acquire);
+        let resized = after_resize(current, new_capacity);
+        if new_capacity > capacity_of(current) {
             self.store_reserved(new_reserved);
-            self.capacity.store(new_capacity, Ordering::Release);
+            self.capacity_and_resizes.store(resized, Ordering::Release);
         } else {
-            self.capacity.store(new_capacity, Ordering::Release);
+            self.capacity_and_resizes.store(resized, Ordering::Release);
             self.store_reserved(new_reserved);
         }
     }
@@ -91,7 +102,18 @@ impl SlotPool {
         note = "use `resize`, which orders the capacity and reservation writes"
     )]
     pub fn set_capacity(&self, new_capacity: u16) -> u16 {
-        self.capacity.swap(new_capacity, Ordering::AcqRel)
+        let mut current = self.capacity_and_resizes.load(Ordering::Acquire);
+        loop {
+            match self.capacity_and_resizes.compare_exchange_weak(
+                current,
+                after_resize(current, new_capacity),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(previous) => return capacity_of(previous),
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     pub fn reserved(&self, class: Class) -> u16 {
@@ -106,13 +128,18 @@ impl SlotPool {
         self.reserved[class as usize].store(new_reserved, Ordering::Release);
     }
 
-    fn snapshot_reserved(&self) -> [u16; 4] {
-        [
-            self.reserved[0].load(Ordering::Relaxed),
-            self.reserved[1].load(Ordering::Relaxed),
-            self.reserved[2].load(Ordering::Relaxed),
-            self.reserved[3].load(Ordering::Relaxed),
-        ]
+    /// Reread when a resize lands between the loads, so capacity from before a shrink never
+    /// meets the shrink's reservations. Acquire keeps the second load of capacity after them.
+    fn limits(&self) -> (u16, [u16; 4]) {
+        loop {
+            let before = self.capacity_and_resizes.load(Ordering::Acquire);
+            #[cfg(test)]
+            between_reads::run(self);
+            let reserved = self.reserved.each_ref().map(|r| r.load(Ordering::Acquire));
+            if self.capacity_and_resizes.load(Ordering::Acquire) == before {
+                return (capacity_of(before), reserved);
+            }
+        }
     }
 
     /// Return `false` when the reservation guard leaves no headroom. Reread capacity and
@@ -121,8 +148,7 @@ impl SlotPool {
         let lane = class as usize;
         let mut cur = self.inflight_packed.load(Ordering::Acquire);
         loop {
-            let capacity = self.capacity.load(Ordering::Acquire);
-            let reserved = self.snapshot_reserved();
+            let (capacity, reserved) = self.limits();
             let mut counts = unpack(cur);
             if slots_available_to(counts, reserved, capacity, class) == 0 {
                 return false;
@@ -147,7 +173,7 @@ impl SlotPool {
         let lane = class as usize;
         let mut cur = self.inflight_packed.load(Ordering::Acquire);
         loop {
-            let capacity = self.capacity.load(Ordering::Acquire);
+            let capacity = self.capacity();
             let mut counts = unpack(cur);
             let used_total: u16 = counts.iter().copied().fold(0, u16::saturating_add);
             if used_total >= capacity {
@@ -187,6 +213,28 @@ impl SlotPool {
                 Ok(_) => return,
                 Err(observed) => cur = observed,
             }
+        }
+    }
+}
+
+/// Lets a test land a resize between a reader's loads of capacity and of reservations.
+#[cfg(test)]
+mod between_reads {
+    use std::cell::Cell;
+
+    use super::SlotPool;
+
+    thread_local! {
+        static RESIZE: Cell<Option<(u16, [u16; 4])>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn resize_to(new_capacity: u16, new_reserved: [u16; 4]) {
+        RESIZE.set(Some((new_capacity, new_reserved)));
+    }
+
+    pub(super) fn run(pool: &SlotPool) {
+        if let Some((new_capacity, new_reserved)) = RESIZE.take() {
+            pool.resize(new_capacity, new_reserved);
         }
     }
 }

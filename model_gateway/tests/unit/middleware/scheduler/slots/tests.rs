@@ -139,6 +139,25 @@ fn test_try_acquire_ignoring_reservations_honors_live_capacity_shrink() {
     );
 }
 
+/// Two Bulk slots held: the limits before and after each resize leave Bulk none.
+#[test]
+fn test_try_acquire_across_a_resize_admits_no_more_than_either_side() {
+    let eight = (8, [0, 0, 3, 3]);
+    let four = (4, [0, 0, 1, 1]);
+    for (name, (capacity, reserved), (new_capacity, new_reserved)) in
+        [("shrink", eight, four), ("grow", four, eight)]
+    {
+        let pool = SlotPool::new(capacity, reserved);
+        assert!(pool.try_acquire(Class::Bulk) && pool.try_acquire(Class::Bulk));
+        between_reads::resize_to(new_capacity, new_reserved);
+        assert!(
+            !pool.try_acquire(Class::Bulk),
+            "{name}: Bulk took a slot that neither limits leave it"
+        );
+        assert_eq!(pool.capacity(), new_capacity, "{name}: the resize landed");
+    }
+}
+
 #[test]
 fn test_release_saturates_at_zero() {
     // Defensive: an extra release shouldn't underflow the lane.
