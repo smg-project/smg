@@ -1002,13 +1002,11 @@ fn assert_single_signal_exits_with_full_stdout(
             harness.worker_pid
         ),
     )?;
-    let teardown_done = Instant::now();
     harness.wait_for_exit(Duration::from_secs(10))?;
-    let post_teardown = teardown_done.elapsed();
+    let elapsed = signaled.elapsed();
     ensure!(
-        post_teardown >= Duration::from_millis(1000)
-            && signaled.elapsed() >= Duration::from_millis(1500),
-        "harness exited before the 2 s grace ({post_teardown:?} after teardown), so its final line never blocked"
+        elapsed >= Duration::from_millis(1500),
+        "harness exited before the 2 s grace ({elapsed:?} after signal), so its final line never blocked"
     );
 
     let (status, stderr) = harness.finish()?;

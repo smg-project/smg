@@ -614,7 +614,8 @@ impl Signals {
     }
 
     /// Drops any signal that came during teardown, so it cannot cut the final lines
-    /// short, and gives those lines `STOP_REPORT_GRACE` to be written.
+    /// short, and gives those lines `STOP_REPORT_GRACE` to be written. Call it after
+    /// every run, failed ones too: a run can take the signal and still return `Err`.
     async fn finish_stop(&mut self) {
         let Some((signal, None)) = self.stopped else {
             return;

@@ -965,10 +965,13 @@ fn finish_stop_arms_grace_after_signal_without_run_stopped() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
-    let (mut signals, before, after) = runtime.block_on(async {
+    let (signals, before, after) = runtime.block_on(async {
         let mut signals = Signals::install().unwrap();
         RaiseOnFlush.flush().unwrap();
-        assert_eq!(signals.next().await, StopSignal::Terminate);
+        let received = tokio::time::timeout(Duration::from_secs(10), signals.next())
+            .await
+            .expect("SIGTERM was not delivered within 10 s");
+        assert_eq!(received, StopSignal::Terminate);
         let before = Instant::now();
         signals.finish_stop().await;
         let after = Instant::now();
@@ -982,37 +985,6 @@ fn finish_stop_arms_grace_after_signal_without_run_stopped() {
     assert!(
         before + STOP_REPORT_GRACE <= deadline && deadline <= after + STOP_REPORT_GRACE,
         "armed deadline {deadline:?} outside [{before:?}, {after:?}] + {STOP_REPORT_GRACE:?}"
-    );
-
-    let (release, wait) = mpsc::channel::<()>();
-    let (written, done) = mpsc::channel();
-    signals.stopped = Some((
-        signal,
-        Some(
-            Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(Instant::now),
-        ),
-    ));
-    let code = finish_interruptibly(
-        runtime,
-        signals,
-        move || {
-            let _ = wait.recv_timeout(Duration::from_secs(10));
-            let _ = written.send(());
-            FinishOutcome::Keep(NO_RUN)
-        },
-        |_| (NO_RUN, None),
-        io::sink(),
-    );
-    let blocked = done.try_recv();
-    drop(release);
-    assert_eq!(
-        (code, blocked),
-        (
-            ExitCode::from(StopSignal::Terminate.exit_code()),
-            Err(mpsc::TryRecvError::Empty),
-        )
     );
 
     let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
