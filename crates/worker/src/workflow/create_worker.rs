@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
@@ -28,7 +32,9 @@ use crate::{
     model_card::ModelCard,
     model_type::ModelType,
     registry::WorkerOrigin,
-    worker::{ConstrainedDecoding, GrammarStart, HealthCheckConfig, WorkerSpec, WorkerType},
+    worker::{
+        ConstrainedDecoding, GrammarStart, HealthCheckConfig, WorkerModels, WorkerSpec, WorkerType,
+    },
     UNKNOWN_MODEL_ID,
 };
 
@@ -95,7 +101,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             model_id
         };
 
-        let model_card = build_model_card(model_id, config, &labels, &settings.model_aliases);
+        let model_cards = build_model_cards(model_id, config, &labels, &settings.model_aliases);
         let runtime_type = match context.data.detected_runtime_type.as_deref() {
             Some(s) => s.parse::<RuntimeType>().unwrap_or(config.runtime_type),
             None => config.runtime_type,
@@ -215,7 +221,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             .into_iter()
             .map(|dp| {
                 let mut builder: BasicWorkerBuilder = BasicWorkerBuilder::from_spec(spec.clone())
-                    .model(model_card.clone())
+                    .models(model_cards.clone())
                     .connection_mode(*connection_mode)
                     .engine_connector(host.engine_connector())
                     .runtime_type(runtime_type)
@@ -495,7 +501,49 @@ pub fn build_model_card(
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
-    let mut card = card_from_labels(config.models.find(model_id), model_id, labels);
+    enrich_model_card(
+        config.models.find(model_id),
+        model_id,
+        labels,
+        model_aliases,
+    )
+}
+
+fn build_model_cards(
+    model_id: &str,
+    config: &WorkerSpec,
+    labels: &HashMap<String, String>,
+    model_aliases: &HashMap<String, String>,
+) -> WorkerModels {
+    let primary = build_model_card(model_id, config, labels, model_aliases);
+    let configured = config.models.all();
+    if configured.len() <= 1 {
+        return WorkerModels::Single(Box::new(primary));
+    }
+
+    let mut cards = Vec::with_capacity(configured.len());
+    cards.push(primary);
+    let mut seen = HashSet::with_capacity(configured.len() - 1);
+    for card in &configured[1..] {
+        if card.id != cards[0].id && seen.insert(card.id.as_str()) {
+            cards.push(enrich_model_card(
+                Some(card),
+                &card.id,
+                labels,
+                model_aliases,
+            ));
+        }
+    }
+    cards.into()
+}
+
+fn enrich_model_card(
+    operator_card: Option<&ModelCard>,
+    model_id: &str,
+    labels: &HashMap<String, String>,
+    model_aliases: &HashMap<String, String>,
+) -> ModelCard {
+    let mut card = card_from_labels(operator_card, model_id, labels);
 
     // Attach each new alias once. The map names an alias once, so only the card's own
     // aliases (searched here) can repeat one.

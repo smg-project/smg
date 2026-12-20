@@ -1494,3 +1494,297 @@ async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
         );
     }
 }
+
+#[tokio::test]
+async fn create_local_worker_preserves_and_enriches_secondary_model_cards() {
+    let settings = RegistrationSettings {
+        model_aliases: alias_map(&[
+            ("prim-alias", "primary-model"),
+            ("sec-alias", "secondary-model"),
+            ("sec-own", "secondary-model"),
+            ("secondary-model", "secondary-model"),
+            ("other-alias", "other-model"),
+        ]),
+        ..registration_settings()
+    };
+    let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+
+    let primary = ModelCard::new("primary-model")
+        .with_context_length(16384)
+        .with_tool_parser("hermes");
+    let secondary = ModelCard::new("secondary-model")
+        .with_display_name("Secondary Model")
+        .with_alias("sec-own")
+        .with_model_type(ModelType::EMBEDDINGS)
+        .with_tokenizer_path("/tok/secondary")
+        .with_chat_template("sec-template")
+        .with_reasoning_parser("qwen")
+        .with_provider(ProviderType::OpenAI);
+
+    let mut spec = WorkerSpec::new("http://worker-multi:8000");
+    spec.models = WorkerModels::Multi(vec![primary, secondary]);
+
+    let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[
+        ("served_model_name", "engine-ignored"),
+        ("model_type", "llama"),
+        ("architectures", r#"["LlamaForCausalLM"]"#),
+        ("max_model_len", "32768"),
+        ("tokenizer_path", "/tok/shared"),
+        ("tool_parser", "json"),
+        ("reasoning_parser", "deepseek"),
+        ("supports_vision", "true"),
+        ("dp_size", "2"),
+    ]);
+    data.dp_info = dp_info_from_labels(&data.discovered_labels).unwrap();
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+
+    let workers = ctx.data.actual_workers.as_ref().unwrap();
+    assert_eq!(workers.len(), 2);
+
+    for worker in workers {
+        assert!(matches!(
+            worker.metadata().spec.models,
+            WorkerModels::Multi(_)
+        ));
+        assert_eq!(worker.model_id(), "primary-model");
+
+        let models = worker.models();
+        assert_eq!(models.len(), 2);
+
+        let first = &models[0];
+        assert_eq!(first.id, "primary-model");
+        assert_eq!(first.aliases, ["prim-alias"]);
+        assert_eq!(first.context_length, Some(16384));
+        assert_eq!(first.tokenizer_path.as_deref(), Some("/tok/shared"));
+        assert_eq!(first.tool_parser.as_deref(), Some("hermes"));
+        assert_eq!(first.reasoning_parser.as_deref(), Some("deepseek"));
+        assert_eq!(first.hf_model_type.as_deref(), Some("llama"));
+        assert_eq!(first.architectures, ["LlamaForCausalLM"]);
+        assert_eq!(first.model_type, ModelType::LLM | ModelType::VISION);
+
+        let second = &models[1];
+        assert_eq!(second.id, "secondary-model");
+        assert_eq!(second.display_name.as_deref(), Some("Secondary Model"));
+        assert_eq!(second.aliases, ["sec-own", "sec-alias"]);
+        assert_eq!(second.provider, Some(ProviderType::OpenAI));
+        assert_eq!(second.chat_template.as_deref(), Some("sec-template"));
+        assert_eq!(second.context_length, Some(32768));
+        assert_eq!(second.tokenizer_path.as_deref(), Some("/tok/secondary"));
+        assert_eq!(second.tool_parser.as_deref(), Some("json"));
+        assert_eq!(second.reasoning_parser.as_deref(), Some("qwen"));
+        assert_eq!(second.hf_model_type.as_deref(), Some("llama"));
+        assert_eq!(second.architectures, ["LlamaForCausalLM"]);
+        assert_eq!(second.model_type, ModelType::EMBEDDINGS | ModelType::VISION);
+
+        assert!(worker.supports_model("primary-model"));
+        assert!(worker.supports_model("prim-alias"));
+        assert!(worker.supports_model("secondary-model"));
+        assert!(worker.supports_model("sec-own"));
+        assert!(worker.supports_model("sec-alias"));
+        assert_eq!(worker.context_length("primary-model"), Some(16384));
+        assert_eq!(worker.context_length("secondary-model"), Some(32768));
+        assert_eq!(
+            worker.known_card_provider("secondary-model"),
+            Some(Some(ProviderType::OpenAI))
+        );
+    }
+
+    let registry = WorkerRegistry::new();
+    registry.register(Arc::clone(&workers[0])).unwrap();
+    assert_eq!(registry.get_by_model("primary-model").len(), 1);
+    assert_eq!(registry.get_by_model("secondary-model").len(), 1);
+    assert_eq!(registry.get_by_model("sec-own").len(), 1);
+    assert_eq!(registry.get_by_model("sec-alias").len(), 1);
+    assert_eq!(
+        registry.resolve_model_alias("sec-alias").as_deref(),
+        Some("secondary-model")
+    );
+}
+
+#[tokio::test]
+async fn create_local_worker_deduplicates_cards_and_keeps_alias_overlapping_secondary() {
+    async fn run(
+        models: WorkerModels,
+        mode: ConnectionMode,
+        model_path: Option<&str>,
+    ) -> Arc<dyn Worker> {
+        let settings = RegistrationSettings {
+            model_path: model_path.map(str::to_string),
+            ..registration_settings()
+        };
+        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+        let url = match mode {
+            ConnectionMode::Zmq => "ipc:///tmp/worker-dedup.ipc",
+            _ => "http://worker-dedup:8000",
+        };
+        let mut spec = WorkerSpec::new(url);
+        spec.models = models;
+        let mut ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            local_data(spec, mode, Arc::clone(&host)),
+        );
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        ctx.data.actual_workers.unwrap().remove(0)
+    }
+
+    let worker = run(
+        WorkerModels::Multi(vec![
+            ModelCard::new("a").with_context_length(1024),
+            ModelCard::new("b").with_context_length(2048),
+            ModelCard::new("a").with_context_length(9999),
+            ModelCard::new("c"),
+            ModelCard::new("b").with_context_length(8888),
+        ]),
+        ConnectionMode::Http,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        worker.metadata().spec.models,
+        WorkerModels::Multi(_)
+    ));
+    let models = worker.models();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(models[0].context_length, Some(1024));
+    assert_eq!(models[1].context_length, Some(2048));
+
+    let collapsed = run(
+        WorkerModels::Multi(vec![
+            ModelCard::new("a").with_context_length(1024),
+            ModelCard::new("a").with_context_length(2048),
+        ]),
+        ConnectionMode::Http,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        collapsed.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    assert_eq!(collapsed.models().len(), 1);
+    assert_eq!(collapsed.models()[0].context_length, Some(1024));
+
+    let alias_overlap = run(
+        WorkerModels::Multi(vec![
+            ModelCard::new("a").with_alias("b"),
+            ModelCard::new("b").with_context_length(4096),
+        ]),
+        ConnectionMode::Http,
+        None,
+    )
+    .await;
+    let models = alias_overlap.models();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(models[0].aliases, ["b"]);
+    assert_eq!(models[1].context_length, Some(4096));
+
+    let zmq_distinct = run(
+        WorkerModels::Multi(vec![
+            ModelCard::new(UNKNOWN_MODEL_ID),
+            ModelCard::new("secondary").with_context_length(4096),
+        ]),
+        ConnectionMode::Zmq,
+        Some("/models/local"),
+    )
+    .await;
+    let models = zmq_distinct.models();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["/models/local", "secondary"]
+    );
+    assert_eq!(models[1].context_length, Some(4096));
+
+    let zmq_matching = run(
+        WorkerModels::Multi(vec![
+            ModelCard::new(UNKNOWN_MODEL_ID),
+            ModelCard::new("/models/local").with_context_length(4096),
+        ]),
+        ConnectionMode::Zmq,
+        Some("/models/local"),
+    )
+    .await;
+    assert!(matches!(
+        zmq_matching.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    let models = zmq_matching.models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "/models/local");
+    assert_eq!(models[0].context_length, Some(4096));
+}
+
+#[tokio::test]
+async fn create_local_worker_handles_single_and_empty_spec_models() {
+    async fn run(models: WorkerModels, discovered: &[(&str, &str)]) -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new("http://worker-single:8000");
+        spec.models = models;
+        let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+        data.discovered_labels = labels_of(discovered);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        ctx.data.actual_workers.unwrap().remove(0)
+    }
+
+    let wildcard = run(
+        WorkerModels::Wildcard,
+        &[
+            ("served_model_name", "discovered-m"),
+            ("max_model_len", "4096"),
+        ],
+    )
+    .await;
+    assert!(matches!(
+        wildcard.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    let models = wildcard.models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "discovered-m");
+    assert_eq!(models[0].context_length, Some(4096));
+
+    let single = run(
+        WorkerModels::Single(Box::new(ModelCard::new("only-m").with_alias("o"))),
+        &[("max_model_len", "8192")],
+    )
+    .await;
+    assert!(matches!(
+        single.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    let models = single.models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "only-m");
+    assert_eq!(models[0].aliases, ["o"]);
+    assert_eq!(models[0].context_length, Some(8192));
+
+    let empty_multi = run(
+        WorkerModels::Multi(vec![]),
+        &[("served_model_name", "from-empty")],
+    )
+    .await;
+    assert!(matches!(
+        empty_multi.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    let models = empty_multi.models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "from-empty");
+}
