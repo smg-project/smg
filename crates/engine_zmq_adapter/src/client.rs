@@ -3395,39 +3395,52 @@ mod tests {
             EngineId,
         };
 
-        for (pair, named) in [
+        let explicit = || {
+            vec![
+                "add".to_string(),
+                "abort".to_string(),
+                "control".to_string(),
+            ]
+        };
+        for (specs, named) in [
             (
-                [
-                    (EngineId::from_engine_index(4), 0_u32),
-                    (EngineId::from(b"opaque-r1"), 1),
+                vec![
+                    (EngineId::from_engine_index(4), 0_u32, Vec::new()),
+                    (EngineId::from(b"opaque-r1"), 1, Vec::new()),
                 ],
                 EngineId::from(b"opaque-r1"),
             ),
             (
-                [
-                    (EngineId::from_engine_index(1), 1_u32),
-                    (EngineId::from(b"opaque-r0"), 0),
+                vec![
+                    (EngineId::from_engine_index(1), 1_u32, Vec::new()),
+                    (EngineId::from(b"opaque-r0"), 0, Vec::new()),
                 ],
                 EngineId::from(b"opaque-r0"),
             ),
             (
-                [
-                    (EngineId::from(b"opaque-a"), 0_u32),
-                    (EngineId::from(b"opaque-b"), 1),
+                vec![
+                    (EngineId::from(b"opaque-a"), 0_u32, Vec::new()),
+                    (EngineId::from(b"opaque-b"), 1, Vec::new()),
                 ],
                 EngineId::from(b"opaque-a"),
             ),
+            (
+                vec![(EngineId::from(b"opaque-solo"), 0_u32, explicit())],
+                EngineId::from(b"opaque-solo"),
+            ),
         ] {
+            let count = specs.len();
             let dir = tempfile::tempdir().unwrap();
             let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
             let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-            let peers = futures::future::join_all(pair.into_iter().map(|(id, rank)| {
+            let peers = futures::future::join_all(specs.into_iter().map(|(id, rank, kinds)| {
                 connect_to_frontend(
                     &hs,
                     id,
                     EngineCoreReadyResponse {
-                        data_parallel_size: 2,
+                        data_parallel_size: count as u64,
                         data_parallel_rank: rank,
+                        request_types: kinds,
                         ..default_ready_response()
                     },
                 )
@@ -3437,7 +3450,7 @@ mod tests {
                 &hs,
                 &inp,
                 &out,
-                2,
+                count,
                 "test-model".into(),
                 EosTokenIds::default(),
                 RuntimeType::TokenSpeed,
@@ -3458,8 +3471,8 @@ mod tests {
                 "{msg}"
             );
             assert!(
-                msg.contains(&format!("{named:?}")) || msg.contains("opaque-"),
-                "{msg}"
+                msg.contains(&format!("{named:?}")),
+                "{named:?} not named: {msg}"
             );
         }
     }
@@ -3470,9 +3483,8 @@ mod tests {
             mock_engine::{connect_to_frontend, default_ready_response},
             EngineId,
         };
-        use smg_grpc_client::{
-            common_proto as common, tokenspeed_encoder_proto as enc, tokenspeed_proto as ts,
-        };
+
+        use crate::tokenspeed::tests::encode_proto;
 
         let dir = tempfile::tempdir().unwrap();
         let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
@@ -3498,46 +3510,12 @@ mod tests {
         let client = client.expect("opaque encode-only TokenSpeed peer connects");
         let (mut engine_in, _engine_out) = engine.expect("mock encode peer").split();
 
-        let req = enc::EncodeRequest {
-            request_id: "enc-1".to_string(),
-            mm_inputs: Some(ts::MultimodalInputs {
-                items: vec![ts::MultimodalItem {
-                    modality: common::Modality::Image as i32,
-                    content_hash: 7u64.to_le_bytes().to_vec(),
-                    encoder_input: Some(ts::TensorData {
-                        dtype: "bfloat16".to_string(),
-                        shape: vec![3, 2],
-                        payload: Some(ts::tensor_data::Payload::Inline(
-                            (0u8..12).collect::<Vec<_>>().into(),
-                        )),
-                    }),
-                    model_specific_tensors: [(
-                        "vit_grid".to_string(),
-                        ts::TensorData {
-                            dtype: "uint32".to_string(),
-                            shape: vec![1, 3],
-                            payload: Some(ts::tensor_data::Payload::Inline(
-                                vec![1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0].into(),
-                            )),
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                    placeholders: vec![ts::PlaceholderRange {
-                        offset: 1,
-                        length: 3,
-                    }],
-                    placeholder_token_id: Some(9),
-                }],
-            }),
-            items: vec![enc::EncodeItemAssignment { bootstrap_room: 41 }],
-        };
         let rendezvous = EncodeRendezvous {
             bootstrap_host: "127.0.0.1".to_string(),
             bootstrap_port: 9000,
         };
         client
-            .encode_tokenspeed(req, &rendezvous)
+            .encode_tokenspeed(encode_proto(41), &rendezvous)
             .await
             .expect("encode dispatches to opaque peer");
         let frames = engine_in.recv_frames().await.expect("encode frame arrives");

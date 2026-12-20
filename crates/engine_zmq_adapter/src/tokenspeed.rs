@@ -1159,7 +1159,7 @@ pub(crate) fn normalize_finish_reason(reason: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use engine_zmq_client::mock_engine::default_ready_response;
     use openai_protocol::worker::RuntimeType;
 
@@ -3235,7 +3235,9 @@ mod tests {
         engine_task.await.unwrap();
     }
 
-    fn encode_proto(room: i64) -> smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest {
+    pub(crate) fn encode_proto(
+        room: i64,
+    ) -> smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest {
         use smg_grpc_client::tokenspeed_encoder_proto::{EncodeItemAssignment, EncodeRequest};
 
         let tensor = |dtype: &str, shape: Vec<u32>, bytes: Vec<u8>| tokenspeed_proto::TensorData {
