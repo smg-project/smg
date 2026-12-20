@@ -1,7 +1,15 @@
-use std::{collections::HashMap, io, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
 use hyper_util::rt::TokioIo;
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    task::JoinHandle,
+};
 use tonic::transport::{Channel, Endpoint, Server};
 use tower::service_fn;
 
@@ -18,6 +26,16 @@ pub async fn bind_node() -> (TcpListener, SocketAddr) {
     let addr = listener.local_addr().unwrap();
     tracing::debug!("Bound node to {}", addr);
     (listener, addr)
+}
+
+/// Holds a loopback port bound without listening so dials fail and no other test can bind it.
+pub fn bind_non_listening() -> (TcpSocket, SocketAddr) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .unwrap();
+    let addr = socket.local_addr().unwrap();
+    (socket, addr)
 }
 
 pub fn node_state(name: &str, addr: SocketAddr) -> NodeState {

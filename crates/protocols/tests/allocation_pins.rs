@@ -12,8 +12,8 @@
 //! The read of one accepted request of each family and of three multi-turn
 //! structured requests through the entry check is counted, in calls and in
 //! bytes asked, printed as a `RESULT` line and pinned at today's calls.
-//! A separate executable, so it can declare the counting allocator the pins
-//! need.
+//! Messages tool pairing is pinned at no allocation with at most one pending call a turn, and at
+//! one with many. A separate executable, so it can declare the counting allocator the pins need.
 
 #![expect(
     clippy::print_stderr,
@@ -401,7 +401,7 @@ fn reading_a_responses_request_through_the_entry_check() {
 fn reading_a_messages_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::messages::CreateMessageRequest>(
         "messages",
-        6,
+        4,
         r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"Hello, world"}]}"#,
     )
     .expect("the body is accepted");
@@ -622,7 +622,7 @@ fn reading_structured_requests_through_the_entry_check() {
     ));
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 40);
-    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 33);
+    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
     assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 121);
 }
 
@@ -776,6 +776,87 @@ fn reading_the_text_of_message_evidence_allocates_once() {
 
     let (none, calls) = read(json!([{"role": "user", "content": [image, empty]}]));
     assert_eq!((none.as_str(), calls), ("", 0), "no text, no buffer");
+}
+
+#[test]
+fn validating_messages_tool_pairing_with_at_most_one_pending_call_allocates_nothing() {
+    use openai_protocol::messages::CreateMessageRequest;
+    use validator::Validate;
+
+    let req: CreateMessageRequest = serde_json::from_value(json!({
+        "model": "m",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Check the weather."}]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Checking."},
+                {"type": "tool_use", "id": "toolu_01", "name": "get_weather", "input": {"city": "Boston"}}
+            ]},
+            {"role": "system", "content": "stay brief"},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_01", "content": "18 C"}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_02", "name": "get_weather", "input": {"city": "Boston"}},
+                {"type": "tool_use", "id": "toolu_02", "name": "get_weather", "input": {"city": "Boston"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_02", "content": "18 C"}
+            ]},
+            {"role": "assistant", "content": [{"type": "text", "text": "It is 18 C."}]},
+            {"role": "user", "content": "Thanks"}
+        ]
+    }))
+    .expect("the request deserializes");
+
+    req.validate().expect("the request is valid");
+    let (result, calls) = allocations_during(|| req.validate());
+    result.expect("the request is valid");
+    eprintln!("allocation calls per messages validation with 0/1 pending tool call: {calls}");
+    assert_eq!(
+        calls, 0,
+        "tool pairing with at most one pending call per turn allocates nothing"
+    );
+}
+
+#[test]
+fn validating_messages_tool_pairing_with_many_pending_calls_allocates_once() {
+    use openai_protocol::messages::CreateMessageRequest;
+    use validator::Validate;
+
+    // 29 is one past what a 32-bucket table holds (28), so a map sized even one id short regrows.
+    let calls_count = 29usize;
+    let uses: Vec<Value> = (0..calls_count)
+        .map(|i| {
+            json!({"type": "tool_use", "id": format!("toolu_{i:02}"), "name": "f", "input": {}})
+        })
+        .collect();
+    let results: Vec<Value> = (0..calls_count)
+        .map(|i| {
+            json!({"type": "tool_result", "tool_use_id": format!("toolu_{i:02}"), "content": "ok"})
+        })
+        .collect();
+    let req: CreateMessageRequest = serde_json::from_value(json!({
+        "model": "m",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": uses},
+            {"role": "user", "content": results}
+        ]
+    }))
+    .expect("the request deserializes");
+
+    req.validate().expect("the request is valid");
+    let (result, calls) = allocations_during(|| req.validate());
+    result.expect("the request is valid");
+    eprintln!(
+        "allocation calls per messages validation with {calls_count} pending tool calls: {calls}"
+    );
+    assert_eq!(
+        calls, 1,
+        "tool pairing with multiple pending calls pre-sizes one HashMap without rehashing"
+    );
 }
 
 #[cfg(feature = "axum")]

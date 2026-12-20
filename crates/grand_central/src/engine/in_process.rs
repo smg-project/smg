@@ -57,7 +57,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -89,7 +89,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, Admitted, AheadState, FirstPass},
+        admission::{booked, AheadState, FirstPass},
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
@@ -171,8 +171,8 @@ impl fmt::Debug for InFlightWakeFn {
     }
 }
 
-/// A document's generation beside its admissions, which the engine keeps no document alive by.
-type KeptAdmitted = (u64, Weak<Admitted>);
+/// A document's generation beside its booking table, which outlives it while it holds a booking.
+type KeptBookings = (u64, Arc<booked::Bookings>);
 
 /// Built once at gateway startup. The engine keeps stage state such as rotations and sent
 /// prefixes. Worker lists stay with the host. Health, vetoes and live in-flight counts stay on
@@ -200,9 +200,9 @@ pub struct InProcess {
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
     first: FirstPass,
-    /// What [`Self::keep_admitted`] keeps, each value published whole: a word reads it with no
-    /// lock. Unset until a document keeps a booking, and again behind an apply that finds none.
-    admitted_under: ArcSwapOption<Vec<KeptAdmitted>>,
+    /// What [`Self::keep_bookings`] keeps, published whole so readers take no lock.
+    /// Unset until a document keeps a booking, and again behind an apply that finds none.
+    bookings_under: ArcSwapOption<Vec<KeptBookings>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -683,7 +683,7 @@ impl InProcess {
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
             first,
-            admitted_under: ArcSwapOption::empty(),
+            bookings_under: ArcSwapOption::empty(),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -698,38 +698,46 @@ impl InProcess {
             digest,
             sheds: sheds::Sheds::new(),
         };
-        engine.keep_admitted(&engine.document.load());
+        engine.keep_bookings(&engine.document.load());
         engine
     }
 
-    /// Keeps `document`'s admissions, where they keep a booking, for the words of its leases
-    /// told behind a later document, and lets go of each document that is gone. One writer at a
-    /// time reads the value it replaces: the engine's start, then each apply under `telling`.
-    fn keep_admitted(&self, document: &InForce) {
+    /// Keeps `document`'s booking table while it lives or still holds a booking; drops empty
+    /// tables of gone documents. Single writer: startup, then each apply under `telling`.
+    fn keep_bookings(&self, document: &InForce) {
         let admitted = document.spec.engine().admitted().filter(|on| on.holds());
-        let kept = self.admitted_under.load();
+        let kept = self.bookings_under.load();
         if admitted.is_none() && kept.is_none() {
             return;
         }
         #[cfg(test)]
         tests::run_keeping_admitted();
         let live = kept.as_deref().into_iter().flatten();
-        let live = live.filter(|(_, of)| of.strong_count() != 0).cloned();
-        let added = admitted.map(|on| (document.spec.generation(), Arc::downgrade(on)));
+        let live = live
+            .filter(|(g, table)| {
+                // Count > 1 means Admitted still owns its clone (or a reader holds one briefly).
+                let alive = Arc::strong_count(table) > 1;
+                let survives = !alive && table.has_bookings();
+                if survives {
+                    tracing::debug!(generation = *g, "orphaned booking table kept");
+                }
+                alive || survives
+            })
+            .cloned();
+        let added = admitted.map(|on| (document.spec.generation(), on.shared_bookings()));
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
-        self.admitted_under
+        self.bookings_under
             .store((!next.is_empty()).then(|| Arc::new(next)));
     }
 
-    /// The admissions of the document of `generation` while that document lives: `None` where
-    /// it kept no booking, and where it is gone and its bookings with it.
-    fn admitted_of(&self, generation: u64) -> Option<Arc<Admitted>> {
+    /// The booking table of `generation` while its document lives or still holds a booking.
+    fn bookings_of(&self, generation: u64) -> Option<Arc<booked::Bookings>> {
         #[cfg(test)]
         tests::looked_up();
-        let kept = self.admitted_under.load();
+        let kept = self.bookings_under.load();
         let found = kept.as_deref()?.iter().find(|(of, _)| *of == generation)?;
-        found.1.upgrade()
+        Some(Arc::clone(&found.1))
     }
 
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.
@@ -973,8 +981,8 @@ impl InProcess {
             }
             // The lease's own document keeps its booking: it ends there, ahead of the stages.
             if let Some(end) = lease_events::ends_behind(held, said) {
-                if let Some(admitted) = self.admitted_of(held.lease.generation) {
-                    self.word_caught(|| lease_events::unbooked_behind(&admitted, held, said, end));
+                if let Some(table) = self.bookings_of(held.lease.generation) {
+                    self.word_caught(|| lease_events::unbooked_behind(&table, held, said, end));
                 }
             }
             let stood = document.stood_at(held.lease.generation);
@@ -2622,7 +2630,7 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
-        self.admitted_swept(now);
+        let _deferred = self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
         self.listings.swept();
         #[cfg(feature = "follower")]

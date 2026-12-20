@@ -9,8 +9,6 @@ use crate::engine::decision_engine::HeldDecision;
 use crate::engine::view::Session;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
-#[cfg(all(doc, feature = "in-process"))]
-use crate::{document::spec::Needs, engine::sticky_sessions::SessionTable};
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -621,14 +619,14 @@ impl Issuing for &Engine {
     #[inline(always)]
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.ended(held, pools);
+            admitted.bookings().ended(held, pools);
         }
     }
 
     #[inline(always)]
     fn left(self, held: &HeldDecision<'_>) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.left(held);
+            admitted.bookings().left(held);
         }
     }
 

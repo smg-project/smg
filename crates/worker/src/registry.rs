@@ -41,7 +41,7 @@ use crate::{
     model_card::ModelCard,
     registry::event::{WorkerEvent, WorkerSignal},
     settings::RetryConfig,
-    worker::{WorkerGroupKey, WorkerStatus},
+    worker::{ProviderType, WorkerGroupKey, WorkerStatus},
     UNKNOWN_MODEL_ID,
 };
 
@@ -393,6 +393,9 @@ pub struct WorkerRegistry<G> {
 
     overload_edges: Arc<AtomicU64>,
 
+    /// Per-scope external readiness epochs with an in-flight writer count in the low 20 bits.
+    external_readiness_generation: Box<[AtomicU64; READINESS_SLOTS]>,
+
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
     retry_overrides_allowing: AtomicUsize,
@@ -461,6 +464,7 @@ impl<G: Generation> WorkerRegistry<G> {
             overload_shed: Arc::new(AtomicBool::new(false)),
             overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
+            external_readiness_generation: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
@@ -776,6 +780,63 @@ impl<G: Generation> WorkerRegistry<G> {
     /// removal or replacement.
     pub fn overload_edges(&self) -> u64 {
         self.overload_edges.load(Ordering::Relaxed)
+    }
+
+    /// O(1) readiness token for external workers matching `scope`; `None` while a matching
+    /// transition is in flight. Unchanged by card-only refreshes and non-matching transitions.
+    pub fn external_readiness_generation(&self, scope: ExternalReadinessScope) -> Option<u64> {
+        let load = |p: usize| {
+            let seq = self.external_readiness_generation[scope.0 + p].load(Ordering::Acquire);
+            (seq & (READINESS_EPOCH_STEP - 1) == 0).then_some(seq >> READINESS_IN_FLIGHT_BITS)
+        };
+        if scope.1 == ALL_PROVIDERS_MASK {
+            return load(ANY_PROV);
+        }
+        (0..ANY_PROV)
+            .filter(|&p| scope.1 & (1 << p) != 0)
+            .try_fold(0u64, |sum, p| Some(sum.wrapping_add(load(p)?)))
+    }
+
+    /// Every status write to a registered worker goes through here, or the external readiness
+    /// token misses a `Ready` edge.
+    fn set_worker_status(
+        &self,
+        worker: &dyn Worker,
+        predecessor: Option<&dyn Worker>,
+        new_status: WorkerStatus,
+    ) {
+        let _guard = ((worker.status() == WorkerStatus::Ready)
+            != (new_status == WorkerStatus::Ready))
+            .then(|| {
+                let (mut touched, mut len) = ([0u16; 32], 0usize);
+                for w in [Some(worker), predecessor].into_iter().flatten() {
+                    if w.metadata().spec.runtime_type != RuntimeType::External {
+                        continue;
+                    }
+                    let (wt, cm, prov) = (
+                        wt_slot(*w.worker_type()),
+                        cm_slot(*w.connection_mode()),
+                        prov_slot(w.default_provider()),
+                    );
+                    for wi in [wt, ANY_WT] {
+                        for ci in [cm, ANY_CM] {
+                            for ri in 0..=usize::from(w.is_realtime_capable()) {
+                                for pi in [prov, ANY_PROV] {
+                                    let idx = readiness_slot(wi, ci, ri, pi);
+                                    if !touched[..len].contains(&(idx as u16)) {
+                                        touched[len] = idx as u16;
+                                        len += 1;
+                                        self.external_readiness_generation[idx]
+                                            .fetch_add(READINESS_EPOCH_STEP + 1, Ordering::AcqRel);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ReadinessTransitionGuard(&self.external_readiness_generation, touched, len)
+            });
+        worker.set_status(new_status);
     }
 
     pub(crate) fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -1594,17 +1655,20 @@ impl<G: Generation> WorkerRegistry<G> {
             };
             // Promotions to Ready wait until routing indexes are updated, so no live index lists a
             // failed predecessor as Ready under its old models.
+            let set_status = |status| {
+                self.set_worker_status(new_worker.as_ref(), Some(old_worker.as_ref()), status);
+            };
             match status_policy {
                 ReplacementStatus::Inherit => {}
                 ReplacementStatus::StartAnew { clear_drain } => {
                     reset_probes();
                     if clear_drain || new_worker.status() != WorkerStatus::Draining {
-                        new_worker.set_status(WorkerStatus::Pending);
+                        set_status(WorkerStatus::Pending);
                     }
                 }
                 ReplacementStatus::AdmitRegistration { clear_drain } => {
                     if clear_drain && new_worker.status() == WorkerStatus::Draining {
-                        new_worker.set_status(WorkerStatus::Pending);
+                        set_status(WorkerStatus::Pending);
                     } else if new_worker.status() == WorkerStatus::Failed
                         && intended_status != WorkerStatus::Failed
                     {
@@ -1612,7 +1676,7 @@ impl<G: Generation> WorkerRegistry<G> {
                         if intended_status == WorkerStatus::Ready {
                             promote_to_ready = true;
                         } else {
-                            new_worker.set_status(intended_status);
+                            set_status(intended_status);
                         }
                     }
                 }
@@ -1722,7 +1786,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         if promote_to_ready {
-            new_worker.set_status(WorkerStatus::Ready);
+            self.set_worker_status(new_worker.as_ref(), None, WorkerStatus::Ready);
             Self::on_status_changed(&new_worker, WorkerStatus::Ready);
         }
 
@@ -1820,7 +1884,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let (result, candidate_status) = f(&worker);
         let transition = match candidate_status {
             Some(new_status) if new_status != old_status => {
-                worker.set_status(new_status);
+                self.set_worker_status(worker.as_ref(), None, new_status);
                 Self::on_status_changed(&worker, new_status);
                 self.announce(WorkerEvent::StatusChanged {
                     worker_id: worker_id.clone(),
@@ -1836,9 +1900,9 @@ impl<G: Generation> WorkerRegistry<G> {
         Some((result, transition))
     }
 
-    fn demote_before_removal(worker: &Arc<dyn Worker>) {
+    fn demote_before_removal(&self, worker: &Arc<dyn Worker>) {
         if worker.status() == WorkerStatus::Ready {
-            worker.set_status(WorkerStatus::NotReady);
+            self.set_worker_status(worker.as_ref(), None, WorkerStatus::NotReady);
         }
     }
 
@@ -2150,7 +2214,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let (removed, mut update) =
             self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
                 if let Some(worker) = &leaving {
-                    Self::demote_before_removal(worker);
+                    self.demote_before_removal(worker);
                 }
             });
         if let Some(worker) = removed {
@@ -2970,6 +3034,91 @@ impl<G: Generation> WorkerRegistry<G> {
 impl<G: Generation> Default for WorkerRegistry<G> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+const READINESS_IN_FLIGHT_BITS: u32 = 20;
+const READINESS_EPOCH_STEP: u64 = 1u64 << READINESS_IN_FLIGHT_BITS;
+const ANY_WT: usize = 4;
+const ANY_CM: usize = 3;
+const RT_SLOTS: usize = 2;
+const NAMED_PROVIDERS: [ProviderType; 4] = [
+    ProviderType::OpenAI,
+    ProviderType::XAI,
+    ProviderType::Anthropic,
+    ProviderType::Gemini,
+];
+const CUSTOM_PROV: usize = NAMED_PROVIDERS.len() + 1;
+const ANY_PROV: usize = CUSTOM_PROV + 1;
+const ALL_PROVIDERS_MASK: u8 = (1 << ANY_PROV) - 1;
+const READINESS_SLOTS: usize = (ANY_WT + 1) * (ANY_CM + 1) * RT_SLOTS * (ANY_PROV + 1);
+
+const fn readiness_slot(wt: usize, cm: usize, rt: usize, prov: usize) -> usize {
+    (((wt * (ANY_CM + 1) + cm) * RT_SLOTS + rt) * (ANY_PROV + 1)) + prov
+}
+
+/// Eligibility scope for [`WorkerRegistry::external_readiness_generation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalReadinessScope(usize, u8);
+
+impl ExternalReadinessScope {
+    /// Scope matching external workers that pass the request's non-model eligibility filters.
+    pub fn new(
+        worker_type: Option<WorkerType>,
+        connection_mode: Option<ConnectionMode>,
+        require_realtime_capable: bool,
+        takes_provider: impl Fn(Option<&ProviderType>) -> bool,
+        include_custom_providers: bool,
+    ) -> Self {
+        let mut providers = (u8::from(takes_provider(None)) << prov_slot(None))
+            | (u8::from(include_custom_providers) << CUSTOM_PROV);
+        for prov in &NAMED_PROVIDERS {
+            providers |= u8::from(takes_provider(Some(prov))) << prov_slot(Some(prov));
+        }
+        let wt = worker_type.map_or(ANY_WT, wt_slot);
+        let cm = connection_mode.map_or(ANY_CM, cm_slot);
+        Self(
+            readiness_slot(wt, cm, usize::from(require_realtime_capable), 0),
+            providers,
+        )
+    }
+}
+
+const fn wt_slot(wt: WorkerType) -> usize {
+    match wt {
+        WorkerType::Regular => 0,
+        WorkerType::Prefill => 1,
+        WorkerType::Decode => 2,
+        WorkerType::Encode => 3,
+    }
+}
+
+const fn cm_slot(cm: ConnectionMode) -> usize {
+    match cm {
+        ConnectionMode::Http => 0,
+        ConnectionMode::Grpc => 1,
+        ConnectionMode::Zmq => 2,
+    }
+}
+
+const fn prov_slot(provider: Option<&ProviderType>) -> usize {
+    match provider {
+        None => 0,
+        Some(ProviderType::OpenAI) => 1,
+        Some(ProviderType::XAI) => 2,
+        Some(ProviderType::Anthropic) => 3,
+        Some(ProviderType::Gemini) => 4,
+        Some(ProviderType::Custom(_)) => CUSTOM_PROV,
+    }
+}
+
+struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 32], usize);
+
+impl Drop for ReadinessTransitionGuard<'_> {
+    fn drop(&mut self) {
+        for &idx in &self.1[..self.2] {
+            self.0[idx as usize].fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
