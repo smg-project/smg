@@ -60,9 +60,9 @@ use crate::{
     policies::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
-        policy_filters_unavailable_workers, policy_reads_hash_ring, CacheNamespace,
-        LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo, UnderController,
-        WorkerRole,
+        policy_filters_unavailable_workers, policy_misses_only_on_availability,
+        policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
+        SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -1211,18 +1211,27 @@ fn select_among(
     }
 }
 
+fn target_worker_index(headers: Option<&HeaderMap>) -> Option<usize> {
+    header_utils::extract_target_worker(headers)?
+        .parse::<usize>()
+        .ok()
+}
+
 fn target_declined(keeps_target: bool, headers: Option<&HeaderMap>, len: usize) -> bool {
-    keeps_target
-        && header_utils::extract_target_worker(headers)
-            .and_then(|s| s.parse::<usize>().ok())
-            .is_none_or(|i| i >= len)
+    keeps_target && target_worker_index(headers).is_none_or(|i| i >= len)
 }
 
 #[derive(Clone, Copy)]
 enum FallbackMode<'a> {
     Retry,
-    Declined,
+    Targeted(&'a Arc<dyn Worker>),
     Resolve { tried: &'a [String] },
+}
+
+#[derive(Clone, Copy)]
+struct Fallback<'a> {
+    mode: FallbackMode<'a>,
+    read: overload::VetoRead,
 }
 
 fn select_pass(
@@ -1304,8 +1313,12 @@ fn select_pass(
         FallbackMode::Retry
     };
     if available.is_empty() {
+        let fallback = Fallback {
+            mode,
+            read: overload::VetoRead::Published,
+        };
         return veto_fallback(
-            registry, policies, &policy, model_id, candidates, &mut info, mode,
+            registry, policies, &policy, model_id, candidates, &mut info, fallback,
         );
     }
     // The name goes with the list itself: whatever narrowed the candidates handed on a list at
@@ -1313,16 +1326,35 @@ fn select_pass(
     info.named = whole.filter(|named| std::ptr::eq(&named.list[..], available));
 
     let Some(idx) = policies.select_worker_for_model(&policy, model_id, available, &info) else {
-        if target_declined(keeps_target, inputs.headers, available.len()) {
-            return Err(Miss::TargetDeclined);
+        if keeps_target {
+            let Some(targeted) =
+                target_worker_index(inputs.headers).and_then(|idx| available.get(idx))
+            else {
+                return Err(Miss::TargetDeclined);
+            };
+            let fallback = Fallback {
+                mode: FallbackMode::Targeted(targeted),
+                read: overload::VetoRead::Live,
+            };
+            return veto_fallback(
+                registry, policies, &policy, model_id, candidates, &mut info, fallback,
+            );
         }
-        let mode = if policy_filters_unavailable_workers(policy.as_ref()) || info.overload_lifted {
-            mode
+        if !(policy_misses_only_on_availability(policy.as_ref()) || info.overload_lifted) {
+            return Err(Miss::Declined);
+        }
+        // Recover by the read the policy judged by: the allowlisted policies and a lifted veto
+        // read `routing_state()`, the rest read live facts, so a lagging publish cannot hand
+        // recovery a worker the policy just rejected.
+        let read = if !policy_filters_unavailable_workers(policy.as_ref()) && !info.overload_lifted
+        {
+            overload::VetoRead::Live
         } else {
-            FallbackMode::Declined
+            overload::VetoRead::Published
         };
+        let fallback = Fallback { mode, read };
         return veto_fallback(
-            registry, policies, &policy, model_id, candidates, &mut info, mode,
+            registry, policies, &policy, model_id, candidates, &mut info, fallback,
         );
     };
     let selected = available[idx].clone();
@@ -1354,7 +1386,7 @@ fn veto_fallback(
     model_id: &str,
     candidates: &[Arc<dyn Worker>],
     info: &mut SelectWorkerInfo<'_>,
-    mode: FallbackMode<'_>,
+    fallback: Fallback<'_>,
 ) -> Result<Arc<dyn Worker>, Miss> {
     use overload::VetoOutcome;
     let outcome = overload::evaluate_veto_miss(
@@ -1363,10 +1395,20 @@ fn veto_fallback(
         STAGE_SELECTION,
         registry.overload_shed_enabled(),
         info.overload_lifted,
-        matches!(mode, FallbackMode::Resolve { .. }),
+        matches!(
+            fallback.mode,
+            FallbackMode::Resolve { .. } | FallbackMode::Targeted(_)
+        ),
+        fallback.read,
     );
-    let selected = match (outcome, mode) {
+    let selected = match (outcome, fallback.mode) {
         (VetoOutcome::Steered(w), _) => w,
+        (VetoOutcome::AvailableNow(picked, _), FallbackMode::Targeted(targeted)) => {
+            match picked.into_iter().find(|w| Arc::ptr_eq(w, targeted)) {
+                Some(worker) => worker,
+                None => return Err(Miss::TargetDeclined),
+            }
+        }
         (VetoOutcome::AvailableNow(mut picked, any_unvetoed), FallbackMode::Resolve { tried }) => {
             let keeps_target = strict_target(policy.as_ref(), info.headers);
             if !tried.is_empty() && !keeps_target {
@@ -1395,9 +1437,7 @@ fn veto_fallback(
         }
         (VetoOutcome::AllOverloaded, _) => return Err(Miss::AllOverloaded),
         (VetoOutcome::AvailableNow(..), FallbackMode::Retry) => return Err(Miss::AvailableNow),
-        (VetoOutcome::Unavailable, _) | (VetoOutcome::AvailableNow(..), FallbackMode::Declined) => {
-            return Err(Miss::Declined);
-        }
+        (VetoOutcome::Unavailable, _) => return Err(Miss::Declined),
     };
     Metrics::record_worker_selection(
         metrics_labels::WORKER_REGULAR,
