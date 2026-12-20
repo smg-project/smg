@@ -836,7 +836,10 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
     );
     assert_eq!(findings.len(), 2, "{findings:?}");
     assert!(findings[0].contains("passed 4"), "{findings:?}");
-    assert!(findings[1].contains("tenant `ip`"), "{findings:?}");
+    assert!(
+        findings[1].contains("tenant `ip:127.0.0.1`"),
+        "{findings:?}"
+    );
 
     // Three routed for `red` trips the per-tenant window.
     let red_over = Seen {
@@ -905,6 +908,89 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
         &fill
     )
     .is_empty());
+}
+
+/// What the rate limit rule finds under the one limit `limit` of an admission, where each caller
+/// of `routed` routed its count of requests within 100 ms. A caller sends its name as its tenant
+/// header, which the gateway trusts where `trusts` says so.
+fn found_under(limit: Value, trusts: bool, routed: &[(&str, u64)]) -> Vec<String> {
+    let spec = json!({
+        "admissions": { "rpm": { "rate_limits": [limit] } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "rpm" }],
+    });
+    let (mut script, mut expect) = (String::new(), String::new());
+    for (name, count) in routed {
+        let header = format!("headers: {{ x-smg-tenant-id: {name} }}");
+        script += &format!("  - send: {{ as: {name}, count: {count}, {header} }}\n");
+        expect += &format!("  - answers: {{ of: {name}, status: 200 }}\n");
+    }
+    let gateway = if trusts {
+        "gateway: { args: [--trust-tenant-header] }"
+    } else {
+        ""
+    };
+    let cell = rate_cell(gateway, &script, &expect);
+    let answers = routed
+        .iter()
+        .map(|(name, count)| ((*name).to_string(), burst(0, *count)));
+    let seen = Seen {
+        answers: answers.collect(),
+        ..Seen::default()
+    };
+    let passed: u64 = routed.iter().map(|(_, count)| count).sum();
+    let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+    page.extend(rl_rows("rpm", "0", passed as f64));
+    let fill = |text: &str, _: u32| text.to_string();
+    let window = Duration::from_millis(100);
+    rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &page)],
+        window,
+        None,
+        &fill,
+    )
+}
+
+#[test]
+fn a_named_tenant_is_held_to_its_own_requests_a_minute() {
+    let limit = json!({
+        "requests_per_minute": 2,
+        "mode": "enforce",
+        "tenants": { "header:red": { "requests_per_minute": 3 } },
+    });
+    let found =
+        |red: u64, blue: u64| found_under(limit.clone(), true, &[("red", red), ("blue", blue)]);
+
+    // `red` routes its own three a minute, and `blue` the limit's two.
+    assert_eq!(found(3, 2), Vec::<String>::new());
+    let over = found(4, 2);
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].contains("tenant `header:red`"), "{over:?}");
+    let over = found(3, 3);
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].contains("tenant `header:blue`"), "{over:?}");
+}
+
+/// The gateway keys a caller that states no trusted tenant by its address, the bed's loopback:
+/// an entry under that key gives the caller its own number.
+#[test]
+fn a_caller_with_no_trusted_tenant_is_held_by_the_gateways_key_for_its_address() {
+    let limit = json!({
+        "requests_per_minute": 2,
+        "mode": "enforce",
+        "tenants": { "ip:127.0.0.1": { "requests_per_minute": 5 } },
+    });
+    let found = |count: u64| found_under(limit.clone(), false, &[("red", count)]);
+
+    assert_eq!(found(3), Vec::<String>::new());
+    // Six are over its five: in its window, and on the limit's counter.
+    let over = found(6);
+    assert_eq!(over.len(), 2, "{over:?}");
+    let held = "routed 6 requests for tenant `ip:127.0.0.1`";
+    assert!(over[1].contains(held), "{over:?}");
+    assert!(over[1].ends_with("above the window limit of 5"), "{over:?}");
 }
 
 #[test]
@@ -1680,7 +1766,7 @@ fn a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent() 
     // A limit by tenant is held on answers only where a page says that every request was
     // counted. No page is left of the process that the restart ended: of three answers under
     // each process, over a limit of two, the later three alone are a finding.
-    let later = "rate limit: admission `ten` rate_limit `0` routed 3 requests for tenant `ip` in \
+    let later = "rate limit: admission `ten` rate_limit `0` routed 3 requests for tenant `ip:127.0.0.1` in \
                  0.030 s, above the window limit of 2";
     assert_eq!(check(&spec(false, 2), 3, 3, 2.0), [later]);
     let earlier = check(&spec(false, 2), 3, 2, 2.0);
@@ -2945,7 +3031,10 @@ fn non_ascii_direct_tenant_header_falls_back_to_ip_without_hiding_request_id_pre
         findings[0].contains("passed 2") && findings[0].contains("at most 1 tenant(s)"),
         "{findings:?}"
     );
-    assert!(findings[1].contains("for tenant `ip`"), "{findings:?}");
+    assert!(
+        findings[1].contains("for tenant `ip:127.0.0.1`"),
+        "{findings:?}"
+    );
 
     // An unreadable request-ID header still counts as present and wins ID selection, leaving
     // `x-smg-tenant-id: blue team` untouched. Because `blue team` contains a space, it is valid as
