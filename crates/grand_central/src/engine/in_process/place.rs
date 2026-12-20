@@ -803,7 +803,7 @@ impl InProcess {
         self.turn_of(ticket.id)
     }
 
-    /// A ticket that is on file no more gives nothing up, so a second call is safe.
+    /// Releases a ticket on file or its restored paid record; a second call is a no-op.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
         #[cfg(feature = "follower")]
         {

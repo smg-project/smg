@@ -368,7 +368,6 @@ async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_wo
             spec["bindings"][0]["labels"] = json!(["tier=gold"]);
         }
         if by_queue {
-            spec["view"]["max_report_age_ms"] = json!(60_000);
             spec["admissions"] = json!({"batch": {"load_limits": {
                 "single": [{"limit": 1, "metrics": [{"name": "load.queued"}]}]
             }}});

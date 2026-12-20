@@ -46,8 +46,7 @@ fn sends_alone(capacity: u32) -> Value {
 
 fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
     let load_limits = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = admitting(stock("round_robin"), 1, load_limits);
-    document.view.max_report_age_ms = Some(15_000);
+    let document = admitting(stock("round_robin"), 1, load_limits);
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -410,8 +409,7 @@ fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit()
         let profile = document.profiles.get_mut("least_load");
         let profile = profile.expect("the preset's profile");
         (profile.sent_ttl_ms, profile.sent_report_delay_ms) = (ttl_ms, delay_ms);
-        let mut document = admitting(document, 1, load_limits());
-        document.view.max_report_age_ms = Some(15_000);
+        let document = admitting(document, 1, load_limits());
         let engine = hosted(&document);
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));
@@ -850,8 +848,7 @@ fn requests_sent_in_turn_do_not_fill_a_limit_of_one_on_running_and_sends() {
             "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
         }]
     });
-    let mut document = stock("round_robin");
-    document.view.max_report_age_ms = Some(15_000);
+    let document = stock("round_robin");
     let engine = holding(document, load_limits);
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1006,7 +1003,6 @@ fn ended_send_after_worker_join_reopens_under_zero_report_at() {
     let spec: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
-        "view": { "max_report_age_ms": 15000 },
         "profiles": {
             "p": {
                 "filter": ["healthy"],

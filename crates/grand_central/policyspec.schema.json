@@ -161,16 +161,6 @@
           "maximum": 8190,
           "default": 4096
         },
-        "max_report_age_ms": {
-          "description": "With this limit in milliseconds set, `least-load`, `resident-work`,\n`least-cost` and the KV-pressure gates of `prefix-affinity` and\n`warmup-slice` treat older reports as missing. A report exactly at\nthe limit still counts. Registered stages can use their build context's\n`load_report_reader()` for the same bound or read rows at any age.\nLoad limits reject older `load.` readings. A standalone controller's\nworker thresholds can still use them. Plugins interpret report age\nthemselves. Omit this field to use reports of any age.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 1,
-          "maximum": 3599999
-        },
         "labels": {
           "description": "The worker labels a stage may read, each a selector of one label\nkey: `key` (the worker carries the label, whatever its value) or\n`key=value` (it carries the label with that value), split at the\nfirst `=`. A worker's row holds one bit for each selector it meets,\nin this order. At most 64; empty for none.",
           "type": "array",
@@ -389,7 +379,7 @@
           "pattern": "^[!-~]*$"
         },
         "max_age_ms": {
-          "description": "A value older than this reads as no value: 1 to 3,599,999, the\nbound of the view's `max_report_age_ms`. A store's clock keeps one\nhour, and a sample older than that stands at the clock's origin:\nunder a longer limit it would read as fresh. Absent: a value does\nnot end by its age.",
+          "description": "A value older than this reads as no value: 1 to 3,599,999.\nA store's clock keeps one hour, and a sample older than that stands\nat the clock's origin: under a longer limit it would read as fresh.\nAbsent: a value does not end by its age.",
           "type": [
             "integer",
             "null"
@@ -1694,7 +1684,7 @@
           "maxItems": 4
         },
         "load_limits": {
-          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nAn expired record, or one lacking a required value, closes the limit.\nA worker with no record, joining or withdrawn, is vetoed only by\nlimits that read no report. Only limits counting sends can hold requests.",
+          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nA record lacking a required value closes the limit.\nA worker with no record, joining or withdrawn, is vetoed only by\nlimits that read no report. Only limits counting sends can hold requests.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
@@ -1896,7 +1886,7 @@
       "type": "object",
       "properties": {
         "limit": {
-          "description": "Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared\n`signal.<name>` (positive values are clamped to that range), or `load.max_running`.\nThe running window comes from the latest fresh report or the registration label.\nA worker with neither has capacity under this limit. The engine warns once and\ncounts it in `smg_policy_admission_load_limit_workers_without_window`. Required.",
+          "description": "Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared\n`signal.<name>` (positive values are clamped to that range), or `load.max_running`.\nThe running window comes from the latest report or the registration label.\nA worker with neither has capacity under this limit. The engine warns once and\ncounts it in `smg_policy_admission_load_limit_workers_without_window`. Required.",
           "anyOf": [
             {
               "$ref": "#/$defs/Capacity",
