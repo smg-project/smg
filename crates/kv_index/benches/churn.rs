@@ -9,11 +9,11 @@
 //! concurrency, and the lookups' service time is what is measured.
 //!
 //! Every `--sample-every-requests` requests a row is recorded: lookup p50/p99/p999, runs walked
-//! per lookup (mean and p99), runs live, blocks live and the mean run length, the split counters
-//! by cause, the mergeable adjacent pairs found by a debug walk (a run with one child, equal
-//! coverage, no prefix holder of its own on the child), arena and header bytes, and the events
-//! applied; and the index is checked against the reference indexer on a sample of queries. The
-//! series goes to the file named by `--json`, when one is given.
+//! per lookup (mean and p99), runs live, blocks live, mean run length, split counters by cause,
+//! mergeable adjacent pairs, arena/slab/header bytes, `/proc/self/status` `VmRSS`/`VmHWM`, and
+//! events applied; unless `--no-reference` is set, queries are checked against the reference
+//! indexer. `--json` writes the series and post-warmup `VmRSS` slope; `--no-reference` emits
+//! `RESULT` for `vm_hwm_mib` when readable.
 
 #![expect(clippy::print_stdout)]
 
@@ -92,6 +92,9 @@ struct Args {
     final_exact_samples: usize,
     #[arg(long, default_value = "20261006")]
     seed: u64,
+    /// Skip allocating and checking the reference indexer so process RSS excludes it.
+    #[arg(long)]
+    no_reference: bool,
     /// Write the sample series and the run's figures to this file; without it nothing is
     /// written (the bench also runs under `cargo test --all-targets`, in the crate directory).
     #[arg(long)]
@@ -99,6 +102,69 @@ struct Args {
     /// Passed by `cargo bench`; ignored.
     #[arg(long, hide = true)]
     bench: bool,
+}
+
+const KIB_PER_MIB: f64 = 1024.0;
+const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+
+#[derive(Clone, Copy, Debug)]
+struct ProcMemory {
+    vm_rss_kib: u64,
+    vm_hwm_kib: u64,
+}
+
+impl ProcMemory {
+    fn vm_rss_mib(self) -> f64 {
+        self.vm_rss_kib as f64 / KIB_PER_MIB
+    }
+
+    fn vm_hwm_mib(self) -> f64 {
+        self.vm_hwm_kib as f64 / KIB_PER_MIB
+    }
+}
+
+fn parse_status_kib(contents: &str, key: &str) -> Option<u64> {
+    let line = contents.lines().find(|line| line.starts_with(key))?;
+    let rest = line.strip_prefix(key)?;
+    let mut parts = rest.split_whitespace();
+    let value = parts.next()?.parse::<u64>().ok()?;
+    match parts.next() {
+        Some("kB") => Some(value),
+        _ => None,
+    }
+}
+
+fn read_proc_memory() -> Result<ProcMemory, String> {
+    let contents = std::fs::read_to_string("/proc/self/status")
+        .map_err(|err| format!("failed to read /proc/self/status: {err}"))?;
+    let vm_rss_kib = parse_status_kib(&contents, "VmRSS:")
+        .ok_or_else(|| "VmRSS missing from /proc/self/status".to_owned())?;
+    let vm_hwm_kib = parse_status_kib(&contents, "VmHWM:")
+        .ok_or_else(|| "VmHWM missing from /proc/self/status".to_owned())?;
+    Ok(ProcMemory {
+        vm_rss_kib,
+        vm_hwm_kib,
+    })
+}
+
+/// OLS slope of `VmRSS` (KiB per million requests) over the second half of samples.
+fn rss_slope_kib_per_mreq(samples: &[(u64, u64)]) -> Option<f64> {
+    let tail = &samples[samples.len() / 2..];
+    if tail.len() < 2 {
+        return None;
+    }
+    let n = tail.len() as f64;
+    let x_mean = tail.iter().map(|&(req, _)| req as f64 / 1e6).sum::<f64>() / n;
+    let y_mean = tail.iter().map(|&(_, rss)| rss as f64).sum::<f64>() / n;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    for &(req, rss) in tail {
+        let dx = req as f64 / 1e6 - x_mean;
+        let dy = rss as f64 - y_mean;
+        sxx += dx * dx;
+        sxy += dx * dy;
+    }
+    (sxx > 0.0).then_some(sxy / sxx)
 }
 
 fn percentile(sorted: &[u64], num: usize, den: usize) -> u64 {
@@ -154,12 +220,17 @@ fn main() -> anyhow::Result<()> {
         seed: args.seed,
     };
     let index = ShardedChainIndex::new(args.shards.max(1), args.max_workers);
-    let mut reference = ReferenceIndexer::new();
+    let mut reference = (!args.no_reference).then(ReferenceIndexer::new);
     let mut churn = Churn::new(cfg.clone(), &index);
     let divergence_points = churn.pool.divergence_points();
     let pool_blocks: usize = churn.pool.chains.iter().map(|c| c.contents.len()).sum();
+    let mode_label = if args.no_reference {
+        ", no reference"
+    } else {
+        ""
+    };
     println!(
-        "churn: {} workers, {} chains ({} blocks, {} divergence points), cache {} blocks per worker, free order {:?}, {} shards, {} requests{}",
+        "churn: {} workers, {} chains ({} blocks, {} divergence points), cache {} blocks per worker, free order {:?}, {} shards, {} requests{}{}",
         args.workers,
         args.chains,
         pool_blocks,
@@ -169,16 +240,33 @@ fn main() -> anyhow::Result<()> {
         args.shards.max(1),
         args.requests,
         args.minutes.map_or(String::new(), |m| format!(" over {m} minutes")),
+        mode_label,
     );
     let pace = args
         .minutes
         .map(|m| Duration::from_secs_f64(m * 60.0 / args.requests.max(1) as f64));
+    let sample_every = args.sample_every_requests.max(1);
     let started = Instant::now();
     let mut window = Window::default();
     let mut series = Vec::new();
     let mut exact_failures = Vec::new();
+    let mut rss_samples = Vec::new();
+    let mut last_proc_mem: Option<ProcMemory> = None;
+    let mut proc_status_noticed = false;
+    let mut record_proc_mem = |res: Result<ProcMemory, String>| -> Option<ProcMemory> {
+        match res {
+            Ok(mem) => Some(mem),
+            Err(err) => {
+                if !proc_status_noticed {
+                    println!("churn: notice: {err}; reporting '-' for RSS/HWM and omitting RESULT");
+                    proc_status_noticed = true;
+                }
+                None
+            }
+        }
+    };
     for request in 1..=args.requests {
-        let report = churn.step(&index, Some(&mut reference));
+        let report = churn.step(&index, reference.as_mut());
         window.add(&report);
         if let Some(pace) = pace {
             if request % 1000 == 0 {
@@ -189,11 +277,18 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        if request % args.sample_every_requests == 0 || request == args.requests {
+        if request % sample_every == 0 || request == args.requests {
             let stats = index.stats();
+            let proc_mem = record_proc_mem(read_proc_memory());
+            if let Some(mem) = proc_mem {
+                rss_samples.push((request, mem.vm_rss_kib));
+            }
+            last_proc_mem = proc_mem;
             let (mergeable_pairs, mergeable_blocks) = index.debug_mergeable();
-            let exact = churn.check_exact(&index, &reference, args.exact_samples);
-            if let Err(message) = &exact {
+            let exact = reference
+                .as_ref()
+                .map(|reference| churn.check_exact(&index, reference, args.exact_samples));
+            if let Some(Err(message)) = &exact {
                 exact_failures.push(format!("request {request}: {message}"));
             }
             let mut lookups = std::mem::take(&mut window.lookup_ns);
@@ -201,7 +296,7 @@ fn main() -> anyhow::Result<()> {
             let mut walked = std::mem::take(&mut window.walked);
             walked.sort_unstable();
             let n = lookups.len().max(1) as f64;
-            let row = json!({
+            let mut row = json!({
                 "requests": request,
                 "elapsed_s": started.elapsed().as_secs_f64(),
                 "lookup_p50_us": percentile(&lookups, 50, 100) as f64 / 1e3,
@@ -237,10 +332,44 @@ fn main() -> anyhow::Result<()> {
                 "refused_blocks": window.refused,
                 "cap_refusals": stats.cap_refusals,
                 "restarts": churn.restarts,
-                "exact": exact.is_ok(),
+                "exact": exact.as_ref().map(Result::is_ok),
             });
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("runs_allocated".to_owned(), json!(stats.runs_allocated));
+                obj.insert("runs_free".to_owned(), json!(stats.runs_free));
+                obj.insert("arena_free_bytes".to_owned(), json!(stats.arena_free_bytes));
+                obj.insert(
+                    "arena_chunk_bytes".to_owned(),
+                    json!(stats.arena_chunk_bytes),
+                );
+                obj.insert(
+                    "vm_rss_kib".to_owned(),
+                    json!(proc_mem.map(|m| m.vm_rss_kib)),
+                );
+                obj.insert(
+                    "vm_hwm_kib".to_owned(),
+                    json!(proc_mem.map(|m| m.vm_hwm_kib)),
+                );
+                obj.insert(
+                    "vm_rss_mib".to_owned(),
+                    json!(proc_mem.map(ProcMemory::vm_rss_mib)),
+                );
+                obj.insert(
+                    "vm_hwm_mib".to_owned(),
+                    json!(proc_mem.map(ProcMemory::vm_hwm_mib)),
+                );
+            }
+            let rss_col =
+                proc_mem.map_or_else(|| "-".to_owned(), |m| format!("{:.2}", m.vm_rss_mib()));
+            let hwm_col =
+                proc_mem.map_or_else(|| "-".to_owned(), |m| format!("{:.2}", m.vm_hwm_mib()));
+            let exact_col = match &exact {
+                Some(Ok(())) => "true",
+                Some(Err(_)) => "false",
+                None => "-",
+            };
             println!(
-                "{:>9} req {:7.1}s lookup p50 {:6.2} p99 {:7.2} us walked mean {:5.2} p99 {:3} | runs live {:7} blocks live {:9} mean len {:6.1} | splits branch {} hole {} mid-run {} holders {} died {} mergeable {} ({} blocks) | stored {} removed {} healed {} refused {} | exact {}",
+                "{:>9} req {:7.1}s lookup p50 {:6.2} p99 {:7.2} us walked mean {:5.2} p99 {:3} | runs live {:7} (alloc {} free {}) blocks live {:9} mean len {:6.1} | arena {:.2} chunk {:.2} free {:.2} slab {:.2} MiB | rss {} hwm {} MiB | splits branch {} hole {} mid-run {} holders {} died {} mergeable {} ({} blocks) | stored {} removed {} healed {} refused {} | exact {}",
                 request,
                 row["elapsed_s"].as_f64().unwrap_or(0.0),
                 row["lookup_p50_us"].as_f64().unwrap_or(0.0),
@@ -248,8 +377,16 @@ fn main() -> anyhow::Result<()> {
                 row["runs_walked_mean"].as_f64().unwrap_or(0.0),
                 row["runs_walked_p99"].as_u64().unwrap_or(0),
                 stats.runs_live,
+                stats.runs_allocated,
+                stats.runs_free,
                 stats.blocks_live,
                 row["mean_run_len"].as_f64().unwrap_or(0.0),
+                stats.arena_bytes as f64 / BYTES_PER_MIB,
+                stats.arena_chunk_bytes as f64 / BYTES_PER_MIB,
+                stats.arena_free_bytes as f64 / BYTES_PER_MIB,
+                stats.slab_bytes as f64 / BYTES_PER_MIB,
+                rss_col,
+                hwm_col,
                 stats.splits_by_branch,
                 stats.splits_by_hole,
                 stats.splits_by_mid_run_store,
@@ -261,15 +398,23 @@ fn main() -> anyhow::Result<()> {
                 window.removed,
                 window.healed,
                 window.refused,
-                exact.is_ok(),
+                exact_col,
             );
             std::io::stdout().flush().ok();
             series.push(row);
             window = Window::default();
         }
     }
-    let final_exact = churn.check_exact(&index, &reference, args.final_exact_samples);
-    if let Err(message) = &final_exact {
+    let final_proc_mem = if series.is_empty() {
+        record_proc_mem(read_proc_memory())
+    } else {
+        last_proc_mem
+    };
+    let vm_rss_slope = rss_slope_kib_per_mreq(&rss_samples);
+    let final_exact = reference
+        .as_ref()
+        .map(|reference| churn.check_exact(&index, reference, args.final_exact_samples));
+    if let Some(Err(message)) = &final_exact {
         exact_failures.push(format!("final: {message}"));
     }
     let result = json!({
@@ -290,21 +435,36 @@ fn main() -> anyhow::Result<()> {
             "requests": args.requests,
             "minutes": args.minutes,
             "seed": args.seed,
+            "no_reference": args.no_reference,
             "pool_blocks": pool_blocks,
             "divergence_points": divergence_points,
         },
         "series": series,
+        "vm_rss_kib": final_proc_mem.map(|m| m.vm_rss_kib),
+        "vm_hwm_kib": final_proc_mem.map(|m| m.vm_hwm_kib),
+        "vm_rss_mib": final_proc_mem.map(ProcMemory::vm_rss_mib),
+        "vm_hwm_mib": final_proc_mem.map(ProcMemory::vm_hwm_mib),
+        "vm_rss_slope_kib_per_mreq": vm_rss_slope,
         "exact_failures": exact_failures,
-        "final_exact": final_exact.is_ok(),
+        "final_exact": final_exact.as_ref().map(Result::is_ok),
         "elapsed_s": started.elapsed().as_secs_f64(),
     });
     if let Some(out) = &args.json {
         std::fs::write(out, serde_json::to_vec_pretty(&result)?)?;
     }
+    let final_rss_col =
+        final_proc_mem.map_or_else(|| "-".to_owned(), |m| format!("{:.2}", m.vm_rss_mib()));
+    let final_hwm_col =
+        final_proc_mem.map_or_else(|| "-".to_owned(), |m| format!("{:.2}", m.vm_hwm_mib()));
+    let slope_col = vm_rss_slope.map_or_else(|| "-".to_owned(), |s| format!("{s:+.2}"));
+    let final_exact_col = match &final_exact {
+        Some(Ok(())) => "ok",
+        Some(Err(_)) => "FAILED",
+        None => "skipped",
+    };
     println!(
-        "churn done in {:.1} s; final exactness {}{}",
+        "churn done in {:.1} s; vm_rss {final_rss_col} MiB, vm_hwm {final_hwm_col} MiB, vm_rss_slope {slope_col} KiB/Mreq; final exactness {final_exact_col}{}",
         started.elapsed().as_secs_f64(),
-        if final_exact.is_ok() { "ok" } else { "FAILED" },
         if exact_failures.is_empty() {
             String::new()
         } else {
@@ -321,5 +481,13 @@ fn main() -> anyhow::Result<()> {
         exact_failures.len(),
         exact_failures[0]
     );
+    if args.no_reference {
+        if let Some(mem) = final_proc_mem {
+            println!(
+                "RESULT metric=vm_hwm_mib value={:.4} unit=MiB",
+                mem.vm_hwm_mib()
+            );
+        }
+    }
     Ok(())
 }
