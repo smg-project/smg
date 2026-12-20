@@ -1,3 +1,7 @@
+//! The allocation calls of one `/metrics` scrape with the series of 8, 64 and 512 workers. A count
+//! must repeat on the next scrape and stay within `SCRAPE_LIMITS`; the time is printed only.
+//! `cargo test -p smg-worker --all-features --test scrape_allocations -- --nocapture` prints both.
+
 #![cfg(feature = "test-util")]
 #![expect(clippy::print_stderr, reason = "report the measured allocation counts")]
 
