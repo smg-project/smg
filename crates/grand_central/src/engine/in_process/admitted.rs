@@ -209,7 +209,12 @@ impl PoolMembers {
         };
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
-        let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
+        let list = (
+            &self.workers,
+            records.ids(),
+            (labels != 0).then_some(cut),
+            records.places_by_id().is_some(),
+        );
         let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
         (Some((load_limits, every)), woke)
     }

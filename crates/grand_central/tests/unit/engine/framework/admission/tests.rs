@@ -98,7 +98,7 @@ impl Admitted {
         self.staffed_into(
             load_limits,
             pool,
-            listed,
+            (listed.0, listed.1, listed.2, false),
             loads,
             (clock, now),
             &mut deferred,

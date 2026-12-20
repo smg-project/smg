@@ -13,13 +13,13 @@ use std::{
 };
 
 use smg_worker::{
-    identity::basic::Worker,
+    identity::basic::{RequestCompletionSink, Worker},
     test_support::{ready_worker, without_runtime_state},
 };
 
 use super::{
     index::index_matches_bindings, load_limit, measure, worker_id, Admitted, DecisionClock,
-    LoadLimitRule, LoadLimits, Role, WorkerId, WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
+    LoadLimitRule, LoadLimits, Role, WorkerId, WorkerVerdict, COUNT_ONLY, MODEL, QUEUED,
 };
 use crate::{
     engine::framework::admission::{object, Held, WorkerLoad},
@@ -156,8 +156,7 @@ struct PanicFixture {
 
 impl PanicFixture {
     fn new() -> Self {
-        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-        let mut admitted = Admitted::new(3, max_age);
+        let mut admitted = Admitted::new(3);
         admitted.admit(
             "plain",
             (i32::MIN, -1),
@@ -665,7 +664,7 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
     let id_b = worker_id(&*b_new);
     let key_a = (id_a, 0);
 
-    let _keep = f.staff(&f.sized_a, &[id_a], &[Arc::clone(&a_old)]);
+    let keep_old = f.staff(&f.sized_a, &[id_a], &[Arc::clone(&a_old)]);
 
     let armed = Arc::new(AtomicBool::new(true));
     let _hook = arm_read_panic(&b_new, ReadKind::RuntimeState, &armed);
@@ -705,5 +704,88 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
         f.now,
     );
     assert!(f.admitted.kept.lock().workers[&key_a].holds(&a_second));
+    assert!(index_matches_bindings(&f.admitted));
+
+    drop(keep_old);
+    let a_temp = ready_worker("http://dup-a-temp:8000", MODEL);
+    drop(f.staff(&f.sized_a, &[id_a], &[Arc::clone(&a_temp)]));
+    assert!(f.admitted.kept.lock().workers[&key_a].holds(&a_temp));
+
+    let armed_first = Arc::new(AtomicBool::new(true));
+    let _hook_first = arm_read_panic(&a_first, ReadKind::RuntimeState, &armed_first);
+    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    armed_first.store(false, SeqCst);
+    assert_eq!(
+        deferred.faults(),
+        0,
+        "sweep must restore the winning last duplicate without reading skipped duplicates"
+    );
+    drop(deferred);
+    assert!(
+        f.admitted.kept.lock().workers[&key_a].holds(&a_second),
+        "sweep must restore the winning last duplicate after temporary replacement drops"
+    );
+    assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn restore_panic_defers_replacement_worker_drop_after_kept_unlocks() {
+    #[derive(Debug)]
+    struct ReentrantWorkerDrop {
+        admitted: &'static Admitted,
+        at: Instant,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+
+    impl RequestCompletionSink for ReentrantWorkerDrop {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for ReentrantWorkerDrop {
+        fn drop(&mut self) {
+            assert!(
+                !self.admitted.kept.is_locked(),
+                "failed restore replacement must drop after kept unlocks"
+            );
+            let _ = self.admitted.swept(&DecisionClock::new(), self.at);
+            self.dropped_unlocked.store(true, SeqCst);
+        }
+    }
+
+    let f: &'static PanicFixture = Box::leak(Box::new(PanicFixture::new()));
+    let stand = ready_worker("http://drop-stand:8000", MODEL);
+    let temp = ready_worker("http://drop-temp:8000", MODEL);
+    let id = worker_id(&*stand);
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    stand.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
+        admitted: &f.admitted,
+        at: f.now + Duration::from_secs(2),
+        dropped_unlocked: Arc::clone(&dropped_unlocked),
+    })));
+
+    let stand_list = f.staff(&f.sized_a, &[id], &[Arc::clone(&stand)]);
+    let target = object(&stand) as usize;
+    drop(stand);
+    drop(f.staff(&f.sized_a, &[id], &[Arc::clone(&temp)]));
+
+    let hold_list = RefCell::new(Some(stand_list));
+    let _hook = on_worker_runtime_state(move |w| {
+        if matches_target(w, target) {
+            drop(hold_list.borrow_mut().take());
+            panic_any("injected runtime_state panic after host drops list");
+        }
+    });
+
+    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(deferred.faults(), 1);
+    assert!(
+        !dropped_unlocked.load(SeqCst),
+        "replacement worker must wait for DeferredDrops to drop"
+    );
+    drop(deferred);
+    assert!(
+        dropped_unlocked.load(SeqCst),
+        "replacement worker must drop unlocked and allow reentrant sweep"
+    );
     assert!(index_matches_bindings(&f.admitted));
 }

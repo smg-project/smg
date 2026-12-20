@@ -1999,3 +1999,66 @@ async fn a_panicking_restore_counts_upkeep_fault_on_join_and_sweep_and_still_pla
         "worker A's published membership must still enforce sent.in_flight after worker B panics"
     );
 }
+
+#[test]
+fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skipped_duplicates() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use crate::engine::framework::admission::on_worker_runtime_state;
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec = holding(stock("round_robin"), 1, load_limits, 8);
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let first = ready_worker("http://dup-eng:8000", MODEL);
+    let second = ready_worker("http://dup-eng:8000", MODEL);
+    let temp = ready_worker("http://dup-eng:8000", MODEL);
+    let first_target = Arc::as_ptr(&first).cast::<()>() as usize;
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_hook = Arc::clone(&armed);
+    let _hook = on_worker_runtime_state(move |w| {
+        if armed_hook.load(SeqCst) && (w as *const dyn Worker).cast::<()>() as usize == first_target
+        {
+            std::panic::panic_any("skipped duplicate runtime_state must not be read");
+        }
+    });
+
+    let dup_list = PublishedList::new(Arc::from([Arc::clone(&first), Arc::clone(&second)]));
+    let req_dup = request(-100, 0, None, WorkerLists::Single(dup_list.lent()));
+    drop(
+        engine
+            .place(&req_dup)
+            .expect("duplicate-url list joins using last worker"),
+    );
+    assert_eq!(engine.upkeep_faults(), 0);
+
+    let temp_list = PublishedList::new(Arc::from([Arc::clone(&temp)]));
+    let req_temp = request(-100, 0, None, WorkerLists::Single(temp_list.lent()));
+    drop(
+        engine
+            .place(&req_temp)
+            .expect("temporary list replaces binding"),
+    );
+    drop(temp_list);
+
+    engine.upkeep(Instant::now() + std::time::Duration::from_secs(1));
+    assert_eq!(
+        engine.upkeep_faults(),
+        0,
+        "sweep must restore last duplicate without touching skipped first duplicate"
+    );
+
+    second.increment_load();
+    let held_after = engine.place(&req_dup);
+    second.decrement_load();
+    assert!(
+        matches!(held_after, Err(Unplaced::Held(_))),
+        "restored second worker must enforce sent.in_flight"
+    );
+    armed.store(false, SeqCst);
+}

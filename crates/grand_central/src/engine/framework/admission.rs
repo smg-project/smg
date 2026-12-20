@@ -1858,6 +1858,7 @@ impl Held {
     }
 
     /// Replaces the registration, returning the old one to drop after the pass publishes.
+    /// `resolved` is `Some(r)` when pre-read (`Some(None)` means no runtime), or `None` to read here.
     fn stand_as_with(
         &mut self,
         new: Self,
@@ -1882,6 +1883,7 @@ impl Held {
         old.worker
     }
 
+    /// `resolved` is `Some(r)` when pre-read (`Some(None)` means no runtime), or `None` to read here.
     fn join_with(
         &mut self,
         load_limits: &Arc<LoadLimits>,
@@ -2144,6 +2146,7 @@ fn commit_rebind(
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
 ) -> Arc<dyn Worker> {
+    debug_assert!(runtime.is_some() || !held.reads_in_flight());
     let old_valid = held.valid_through;
     if held.filed != incoming.filed {
         unindex_url(by_url, &held.filed, key);
@@ -2608,16 +2611,30 @@ impl Admitted {
     /// A list joins the pool's live lists on first use. When the host hears reports, use
     /// the latest publication across request, admission task and pool for each worker.
     /// Only label matches contribute reports and sends. Supply their positions in ascending
-    /// order as `cut`, or `None` for the whole list.
+    /// order as `cut` (or `None` for all), and `unique_ids` when `ids` has no repeats.
     pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
+        (workers, ids, cut, unique_ids): (&Workers, &[WorkerId], Option<&[u32]>, bool),
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
     ) -> bool {
+        let ranks = workers
+            .iter()
+            .map(|worker| stated_rank(&metadata_of(&**worker).spec));
+        let of_the_cut = |place: &u32| cut.is_none_or(|cut| cut.binary_search(place).is_ok());
+        let keys = (0..).zip(ids.iter().copied().zip(ranks));
+        let listed = keys.zip(workers.iter());
+        let mut members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
+        if !unique_ids && members.len() > 1 {
+            let mut seen = FxHashSet::with_capacity_and_hasher(members.len(), Default::default());
+            members.reverse();
+            members.retain(|((_, key), _)| seen.insert(*key));
+            members.reverse();
+        }
+        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2632,26 +2649,11 @@ impl Admitted {
         else {
             return false;
         };
-        let ranks = workers
-            .iter()
-            .map(|worker| stated_rank(&metadata_of(&**worker).spec));
-        let of_the_cut = |place: &u32| cut.is_none_or(|cut| cut.binary_search(place).is_ok());
-        let keys = (0..).zip(ids.iter().copied().zip(ranks));
-        let listed = keys.zip(workers.iter());
-        let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
-        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
         let joining_reads_if = pool == 0 && load_limits.reads_in_flight();
-        let mut last_at: FxHashMap<Key, usize> = FxHashMap::default();
-        for (at, ((_, key), _)) in members.iter().enumerate() {
-            last_at.insert(*key, at);
-        }
         // Complete all fallible worker reads before mutating or retiring any membership.
-        let mut actions = Vec::with_capacity(last_at.len());
-        for (at, ((_, key), worker)) in members.into_iter().enumerate() {
-            if last_at.get(&key) != Some(&at) {
-                continue;
-            }
+        let mut actions = Vec::with_capacity(members.len());
+        for ((_, key), worker) in members {
             if let Some(existing) = held.get(&key) {
                 if !existing.holds(worker) {
                     let p = prepare_rebind(worker, joining_reads_if || existing.reads_in_flight());
@@ -2667,6 +2669,7 @@ impl Admitted {
             }
         }
         for (key, incoming, runtime) in actions {
+            debug_assert!(runtime.is_some() || !joining_reads_if);
             if let Some(entry) = held.get_mut(&key) {
                 if let Some(incoming) = incoming {
                     // The last list asked wins; a whole pass can restore another once it drops.
@@ -2928,7 +2931,10 @@ impl Admitted {
                     prepare_rebind(replacement, needs_runtime)
                 })) {
                     Ok(rebind) => prepared.push((key, rebind)),
-                    Err(payload) => deferred.payloads.push(payload),
+                    Err(payload) => {
+                        deferred.workers.push(Arc::clone(replacement));
+                        deferred.payloads.push(payload);
+                    }
                 }
             }
             for (key, rebind) in prepared {
