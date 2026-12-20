@@ -364,12 +364,12 @@ impl LoadLimitRule {
         self.added_live(load, ReadMode::Admit)
     }
 
-    fn added_for_usage(&self, load: &WorkerLoad) -> f64 {
-        self.added_live(load, ReadMode::Usage)
+    fn added_for_usage(&self, load: &WorkerLoad, warned: &AtomicBool) -> f64 {
+        self.added_live(load, ReadMode::Usage(warned))
     }
 
     #[inline(always)]
-    fn added_live(&self, load: &WorkerLoad, mode: ReadMode) -> f64 {
+    fn added_live(&self, load: &WorkerLoad, mode: ReadMode<'_>) -> f64 {
         let (requests, tokens, left) = load.on.read();
         let in_flight = if self.terms.in_flight == 0.0 {
             0.0
@@ -974,8 +974,6 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// Bounds the usage-scrape load-panic warning to once per scrape failure episode.
-    usage_panic_warned: AtomicBool,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1112,10 +1110,10 @@ fn live_count(count: i64) -> f64 {
 }
 
 #[derive(Clone, Copy)]
-enum ReadMode {
+enum ReadMode<'a> {
     Admit,
     Restate,
-    Usage,
+    Usage(&'a AtomicBool),
 }
 
 #[inline(never)]
@@ -1162,13 +1160,15 @@ impl WorkerLoad {
     }
 
     #[inline(always)]
-    fn read_in_flight(&self, mode: ReadMode) -> i64 {
+    fn read_in_flight(&self, mode: ReadMode<'_>) -> i64 {
         let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
             return self.unsent_in_flight.load(SeqCst);
         };
         let retry = matches!(mode, ReadMode::Restate);
-        let usage = matches!(mode, ReadMode::Usage);
-        let usage_warned = usage.then_some(&self.usage_panic_warned);
+        let usage_warned = match mode {
+            ReadMode::Usage(warned) => Some(warned),
+            ReadMode::Admit | ReadMode::Restate => None,
+        };
         let mut spins = 0_u32;
         loop {
             let was_panicked = self.load_panicked.load(SeqCst);
@@ -1194,8 +1194,10 @@ impl WorkerLoad {
                     if was_panicked {
                         self.load_panicked.store(false, SeqCst);
                     }
-                    if usage && self.usage_panic_warned.load(Relaxed) {
-                        self.usage_panic_warned.store(false, Relaxed);
+                    if let Some(warned) = usage_warned {
+                        if warned.load(Relaxed) {
+                            warned.store(false, Relaxed);
+                        }
                     }
                     return guards.saturating_add(unsent);
                 }
@@ -1475,6 +1477,8 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
+    /// Bounds the usage-scrape load-panic warning to once per scrape failure episode per worker.
+    usage_panic_warned: AtomicBool,
     of: Vec<Member>,
 }
 
@@ -1490,6 +1494,7 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
+            usage_panic_warned: AtomicBool::new(false),
             of: Vec::new(),
         }
     }
@@ -1781,7 +1786,6 @@ impl Held {
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
                 load_panicked: AtomicBool::new(false),
-                usage_panic_warned: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
@@ -1850,7 +1854,8 @@ impl Held {
                 if rule.unbound(*cap) {
                     held.2 += 1;
                 } else {
-                    let total = used + rule.added_for_usage(&member.since.load);
+                    let total =
+                        used + rule.added_for_usage(&member.since.load, &self.usage_panic_warned);
                     held.0 += if total.is_finite() { total } else { *cap };
                     held.1 += cap;
                 }

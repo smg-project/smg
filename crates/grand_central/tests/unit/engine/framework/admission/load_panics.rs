@@ -3,6 +3,7 @@
 
 use std::{
     cell::RefCell,
+    iter::once,
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
     sync::{
@@ -18,9 +19,9 @@ use smg_worker::{
 };
 
 use super::{
-    load_limit, look, measure, queued_and_sent, room_holding, worker_id, Admitted, BandEntries,
-    DecisionClock, DispatchCredit, Hold, Key, Lease, LoadLimitRule, Part, Room, SentSettings, Side,
-    Target, COUNT_ONLY, FIRST, MAX_AGE, MODEL,
+    load_limit, look, measure, one_rank_load_reqs_only, queued_and_sent, room_holding, worker_id,
+    Admitted, BandEntries, DecisionClock, DispatchCredit, Hold, Key, Lease, LoadLimitRule,
+    LoadSnapshot, Part, Room, SentSettings, Side, Target, COUNT_ONLY, FIRST, MAX_AGE, MODEL,
 };
 use crate::{
     engine::framework::admission::{
@@ -702,5 +703,75 @@ fn a_concurrent_recovery_during_payload_drop_does_not_suppress_the_next_warning(
             .count(),
         1,
         "next failure episode still warns after recovery during payload drop: {second_log}"
+    );
+}
+
+#[test]
+fn a_worker_shared_by_two_admissions_warns_once_per_failed_scrape_and_resets_on_recovery() {
+    let w = ready_worker("http://user:secret@10.0.0.1:8000/v1?token=topsecret", MODEL);
+    let redacted = w.redacted_url().to_owned();
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let ids = vec![worker_id(&*w)];
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "alpha",
+        (i32::MIN, -1),
+        vec![live(0, 10.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit("beta", (i32::MIN, -1), vec![live(0, 20.0)], COUNT_ONLY, [1]);
+    let limits_a = admitted.load_limits(0, MODEL).expect("alpha");
+    let limits_b = admitted.load_limits(1, MODEL).expect("beta");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.sampled_at = Some(start);
+    let loads = LoadSnapshot::from_loads_for_test(once((w.url().to_owned(), report)).collect());
+    let list = (&workers, &*ids, None);
+    admitted.staffed(&limits_a, 0, list, Some(&loads), &clock, start);
+    admitted.staffed(&limits_b, 0, list, Some(&loads), &clock, start);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) {
+            panic_any("shared worker scrape panic");
+        }
+    });
+    let mut told = Vec::new();
+    let first_log = logged(|| {
+        admitted.uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
+    });
+    assert_eq!(told, [(10.0, 10.0, 1), (20.0, 20.0, 1)]);
+    let first_warns: Vec<_> = first_log
+        .lines()
+        .filter(|l| l.contains("a worker's load read panicked during a usage scrape"))
+        .collect();
+    assert_eq!(
+        first_warns.len(),
+        1,
+        "shared worker emits one warning across both admissions: {first_log}"
+    );
+    assert!(first_warns[0].contains(&redacted));
+    assert!(!first_log.contains("secret") && !first_log.contains("topsecret"));
+
+    armed.store(false, SeqCst);
+    told.clear();
+    admitted.uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
+    assert_eq!(told, [(0.0, 10.0, 1), (0.0, 20.0, 1)]);
+
+    armed.store(true, SeqCst);
+    let second_log = logged(|| {
+        admitted.uses(|_| {});
+    });
+    assert_eq!(
+        second_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked during a usage scrape"))
+            .count(),
+        1,
+        "second scrape episode warns once across both admissions: {second_log}"
     );
 }
