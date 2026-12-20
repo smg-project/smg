@@ -441,6 +441,27 @@ fn a_cell_states_the_sizes_outside_which_its_bench_refuses_a_pool() {
     }
 }
 
+/// A count follows no layout only while the bench compares short strings by its own routine.
+/// `tests/test_layout.py` reads a built bench, and this the source every build takes.
+#[test]
+fn the_in_process_bench_defines_its_own_compare_of_short_strings() {
+    let loaded = concat!(
+        "#[cfg(all(\n",
+        "    target_os = \"linux\",\n",
+        "    target_env = \"gnu\",\n",
+        "    not(target_feature = \"crt-static\")\n",
+        "))]\n",
+        "#[path = \"common/short_compare.rs\"]\n",
+        "mod short_compare;",
+    );
+    assert!(BENCH.contains(loaded));
+    let routine = include_str!("../../../../grand_central/benches/common/short_compare.rs");
+    for name in ["memcmp", "bcmp"] {
+        let defined = format!("#[no_mangle]\nunsafe extern \"C\" fn {name}(");
+        assert!(routine.contains(&defined), "{name}");
+    }
+}
+
 #[test]
 fn the_default_presets_cells_cover_a_holder_in_a_tree_one_in_an_index_and_none() {
     let table = Table::current().expect("the current table");
