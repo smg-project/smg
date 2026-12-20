@@ -191,8 +191,6 @@ impl GossipController {
                         log::debug!("No peer address available to connect");
                         continue;
                     };
-                    let repeat_join =
-                        matches!(target.key, PeerKey::Join(i) if !join.unprobed.contains(&i));
                     let outcome = Self::dial_with_backoff(
                         &mut retry_managers,
                         &target.key,
@@ -221,7 +219,10 @@ impl GossipController {
                                 "Error connecting to peer {} (attempt {}): {}. Next retry in {:?}",
                                 peer.name, attempt, error, next_delay
                             );
-                            if repeat_join && self.has_another_member() {
+                            if matches!(target.key, PeerKey::Join(_))
+                                && attempt > 1
+                                && self.has_another_member()
+                            {
                                 log::debug!("{msg}");
                             } else {
                                 log::warn!("{msg}");
@@ -551,7 +552,13 @@ impl GossipController {
         }
         log::debug!("Received NodeUpdate through the relay: {:?}", node_update);
         let recorded = Self::record_in_table_with(state, self_name, probe, node_update, membership);
-        Some(recorded.is_some_and(|entry| status_of(&entry) == NodeStatus::Alive))
+        let self_alive = node_update.name == self_name && node_update.status() == NodeStatus::Alive;
+        let has_other_live = self_alive
+            && state
+                .read()
+                .iter()
+                .any(|(name, node)| name != self_name && is_live(node));
+        Some(has_other_live || recorded.is_some_and(|entry| status_of(&entry) == NodeStatus::Alive))
     }
 
     async fn record_answer(&self, probe: &Probe<'_>, node_update: NodeUpdate) -> bool {
@@ -627,13 +634,15 @@ impl GossipController {
         {
             Ok(node_update) => {
                 let answered = node_update.name.clone();
+                let status = node_update.status();
+                let self_alive = answered == self.self_name && status == NodeStatus::Alive;
                 let live = self.record_answer(&probe, node_update).await;
-                if matches!(target.key, PeerKey::Join(_)) && !live && answered != self.self_name {
+                if matches!(target.key, PeerKey::Join(_)) && !live && !self_alive {
                     return Err(anyhow::anyhow!(
-                        "Join peer {peer_name} at {peer_addr} answered as {answered}, not live"
+                        "Join peer {peer_name} at {peer_addr} answered as {answered} ({status:?}), not recorded live"
                     ));
                 }
-                live || matches!(target.key, PeerKey::Join(_))
+                live || (self_alive && self.has_another_member())
             }
             Err(e) => {
                 if matches!(target.key, PeerKey::Join(_)) {
