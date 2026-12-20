@@ -220,12 +220,19 @@ impl LoadLimits {
     /// and an order that waits is owed a wake ([`Self::owe`]): its next
     /// ticket may take the turn.
     pub(crate) fn unbook(&self, pools: u8) {
+        if self.unbook_quiet(pools) {
+            self.owe();
+        }
+    }
+
+    /// [`Self::unbook`] without setting the shared `owes` flag. Returns whether a turn was released.
+    pub(crate) fn unbook_quiet(&self, pools: u8) -> bool {
         if self.before_count() {
             self.first.finish(self.number, false);
         }
         let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
         if on == 0 {
-            return;
+            return false;
         }
         for (pool, room) in self.pools.iter().enumerate() {
             if on & (1 << pool) != 0 {
@@ -235,7 +242,12 @@ impl LoadLimits {
         if self.latch.load(SeqCst) & self.hold.entries.every_level() != 0 {
             self.latched();
         }
-        self.owe();
+        true
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.latch.load(SeqCst) & WAITS != 0
     }
 }
 
