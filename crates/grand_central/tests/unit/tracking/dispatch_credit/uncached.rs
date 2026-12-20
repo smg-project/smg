@@ -1,9 +1,3 @@
-//! With `spill.uncached_credit` on `prefix-affinity`, a profile counts the remaining prefill
-//! on sized sends, as in the classic policy. Subtract held prompt tokens, apply the profile's
-//! `least-load` mean prefill floor (the default if omitted), then cap at the original size.
-//! Both the profile and the `sent.uncached_tokens` limit count sends in full on decode
-//! (no prefill) or when the decision states no holding.
-
 use super::*;
 
 fn credited(floor: Option<u32>) -> PolicySpec {
@@ -22,7 +16,6 @@ fn credited(floor: Option<u32>) -> PolicySpec {
     .expect("a document")
 }
 
-/// `held` is the number of prompt tokens the decision says this worker holds.
 fn send_held(engine: &Engine, row: &Candidate, side: Side, tokens: u32, held: u32) {
     let lease = Lease {
         issued_micros: START,
@@ -55,7 +48,6 @@ fn under_the_uncached_credit_a_send_to_a_holder_counts_what_is_left_to_prefill()
     }
 }
 
-/// The profile leaves unsized requests whole for each reader to price.
 #[test]
 fn under_the_uncached_credit_a_decodes_send_and_an_unsized_one_count_as_they_did() {
     let (engine, sent) = counting(credited(Some(100)));
@@ -83,7 +75,6 @@ fn the_uncached_credits_floor_is_the_mean_prefill_of_the_profiles_least_load() {
     }
 }
 
-/// When no count credits held tokens, the inline and two-count paths skip the holding read.
 #[test]
 fn a_profile_without_the_uncached_credit_counts_a_send_whole_and_asks_no_holding() {
     let lease = Lease {
@@ -121,7 +112,6 @@ fn a_profile_without_the_uncached_credit_counts_a_send_whole_and_asks_no_holding
     }
 }
 
-/// Both counts receive each send. Only one uses the holding, which the engine reads once per send.
 #[test]
 fn two_profiles_that_differ_in_the_uncached_credit_read_two_counts() {
     let credited = credited(Some(100));
@@ -168,8 +158,6 @@ fn two_profiles_that_differ_in_the_uncached_credit_read_two_counts() {
     assert_eq!(asked.get(), 1);
 }
 
-/// Both counts receive each send and share a floor. For text alone, only the limit applies
-/// the same subtraction, floor and cap to the estimate of `bytes / 4` tokens.
 #[cfg(feature = "in-process")]
 fn credited_under_a_load_limit() -> PolicySpec {
     let mut document = credited(Some(100));
@@ -227,7 +215,6 @@ fn a_load_limits_own_count_takes_a_send_of_text_by_its_bytes_less_the_holding() 
     }
 }
 
-/// A host reporting a dispatch through `on_dispatched` supplies no holding.
 #[test]
 fn a_dispatch_a_host_tells_the_engine_itself_counts_whole_under_the_uncached_credit() {
     let (engine, sent) = counting(credited(Some(100)));

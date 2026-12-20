@@ -54,25 +54,17 @@ fn ingest_matches_http_headers_grpc_suffixes_retries_and_unmatched() {
     let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
     let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
     receipts.ingest([
-        // Retry of http_id: arrives at b after a, fed out of order to check sorting.
         receipt("b", 1, 200, "", Some(&http_id)),
         receipt("a", 1, 100, "", Some(&http_id)),
-        // Regular gRPC with -{uuid}.
         receipt("a", 2, 300, &format!("{grpc_id}-{u1}"), None),
-        // Disaggregated pair and fan-out sub-request suffixes.
         receipt("p", 1, 400, &format!("{pair_id}-{u1}-prefill"), None),
         receipt("d", 1, 500, &format!("{pair_id}-{u1}-0"), None),
-        // Encode push handoff suffix.
         receipt("e", 1, 600, &format!("{encode_id}-{u1}-encode-{u2}"), None),
-        // Batch completion sub-request.
         receipt("a", 3, 700, &format!("{batch_id}-p0-{u1}"), None),
-        // gRPC request keyed by body `rid`.
         receipt("a", 4, 800, "talk-99", None),
         // Literal ID ending in `-0` must match itself, not strip `-0`.
         receipt("a", 5, 900, &format!("{user_dash_zero}-{u1}"), None),
-        // Direct-to-worker request.
         receipt("a", 6, 950, "", Some(&direct_id)),
-        // Unknown receipt goes to `unmatched`.
         receipt("b", 2, 999, "stray-id", None),
     ]);
 
@@ -289,7 +281,6 @@ fn deserialized_receipts_preserve_shared_grpc_wire_id_ambiguity() {
     );
     assert!(round_tripped.ambiguity(&http_only).is_none());
 
-    // Namespace isolation must still hold after deserialization too.
     let mut isolated = Receipts::default();
     isolated.issue("dup", 0, None, false, Some("shared"), None);
     isolated.issue("dup", 1, None, false, Some("shared"), None);

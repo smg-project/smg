@@ -169,3 +169,31 @@ async fn a_relayed_preemption_header_on_an_admitted_stream_keeps_the_permit() {
     drop(body);
     assert_eq!(sched.inflight_for_test(Class::Default), 0);
 }
+
+/// A relayed preemption header on a 200 keeps the permit when this
+/// scheduler preempted the request first, so the edge ends the stream
+/// before its first frame.
+#[tokio::test]
+async fn a_relayed_preemption_header_on_a_locally_preempted_200_keeps_the_permit() {
+    let sched = scheduler();
+    let p = permit(&sched, "req-relayed-preempted");
+    assert!(p.handle().try_mark_preempted(), "the scheduler won the CAS");
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(HEADER_X_SMG_PREEMPTED, "true")
+        .body(Body::from("data: x\n\n"))
+        .expect("response");
+    carry_permit(&mut response, p);
+    assert_eq!(
+        sched.inflight_for_test(Class::Default),
+        1,
+        "the permit rides on the 200's body"
+    );
+    let mut body = at_the_edge(response).into_body();
+    assert!(
+        body.frame().await.is_none(),
+        "the edge ends the preempted stream without its frame"
+    );
+    drop(body);
+    assert_eq!(sched.inflight_for_test(Class::Default), 0);
+}

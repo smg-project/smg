@@ -1,5 +1,3 @@
-//! An `answers` entry: what the answers to one send must be.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -12,7 +10,6 @@ use crate::{
     script::{Answer, Seen},
 };
 
-/// One send's answers against what the cell expects of them.
 pub(super) fn answers(
     want: &Answers,
     got: &[Answer],
@@ -21,8 +18,6 @@ pub(super) fn answers(
     findings: &mut Vec<String>,
 ) {
     let of = want.of.as_str();
-    // The rules below read the answers that came: a request that got none
-    // is a finding of its own.
     match &want.status {
         Statuses::Every(status) => findings.extend(broken(
             of,
@@ -195,8 +190,6 @@ pub(super) fn answers(
     }
 }
 
-/// Checks `ended_before` (`before == true`) or `ended_after` (`before == false`)
-/// against the target send's recorded end instants.
 fn end_order(
     of: &str,
     got: &[Answer],
@@ -248,7 +241,6 @@ fn end_order(
     }
 }
 
-/// Recorded end instants of the send or status subset `target` names.
 /// `None` inside the list means an open request stood open until the script ended.
 fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, String> {
     match target {
@@ -338,11 +330,6 @@ fn prefill_out_of_turn(
     ))
 }
 
-/// The first answer, counted from 1, that breaks the turns, in request
-/// order, by the worker of each answer. With n the number of distinct workers
-/// named: the first n answers each name a different worker; every later
-/// answer names the worker of the answer n before it; an answer that names no
-/// worker breaks the turns at its own place.
 fn out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
     let round = tally(workers.iter().flatten()).len();
     let mut served = BTreeSet::new();
@@ -359,7 +346,6 @@ fn out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
     None
 }
 
-/// A send's answers against a count for each status.
 fn statuses(of: &str, counts: &BTreeMap<u16, Bound>, got: &[Answer], findings: &mut Vec<String>) {
     let carried = tally(got.iter().map(|answer| answer.status));
     for (status, bound) in counts {
@@ -385,13 +371,11 @@ fn statuses(of: &str, counts: &BTreeMap<u16, Bound>, got: &[Answer], findings: &
     }
 }
 
-/// Whole seconds elapsed from `mark` to `ended_at`, rounded up.
 fn whole_seconds_since(ended_at: Duration, mark: Duration) -> u64 {
     let elapsed = ended_at.saturating_sub(mark);
     elapsed.as_secs() + u64::from(elapsed.subsec_nanos() > 0)
 }
 
-/// Whether a header of an answer meets its rule.
 fn header_holds(
     rule: &HeaderRule,
     value: Option<&String>,
@@ -419,7 +403,6 @@ fn header_holds(
     }
 }
 
-/// A header's rule in words, for a finding.
 fn in_words(rule: &HeaderRule) -> String {
     let loose = match rule {
         HeaderRule::Is(value) => return format!("it is `{value}`"),

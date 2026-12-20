@@ -37,10 +37,8 @@ use symphony::{
     formats::Table, Declared, Engine, EngineFinish, Event, Events, Input, MalformedReason, Parser,
 };
 
-/// The variable that names the tree `bellwether unpack` writes.
 pub const ENV: &str = "BELLWETHER_FIXTURES";
 
-/// The families a table's slices come in, in the order the rows and seeds list them.
 pub const FAMILIES: [&str; 5] = [
     "plain",
     "one_call",
@@ -49,14 +47,10 @@ pub const FAMILIES: [&str; 5] = [
     "malformed",
 ];
 
-/// The hand-written sets every group records, read in this order where the tree holds them.
 pub const HAND_WRITTEN_SETS: [&str; 2] = ["common", "turns"];
 
-/// A table that stands for a call syntax, the bellwether group whose recorded outputs it reads,
-/// the prompt its template leaves (the turn's opener, then the bytes that open or close the
-/// thought when the request leaves thinking on, or turns it off (`enable_thinking: false`); a
-/// template with no switch, or no thought, writes the same for both), and the terminal that
-/// closes one call in the table, before which the malformed slice is cut.
+/// `thinking_on` and `thinking_off` are the prompt tail after the opener when thinking is left on
+/// or turned off (`enable_thinking: false`); `call_close` closes one call.
 pub struct Group {
     pub table: &'static str,
     pub slug: &'static str,
@@ -66,10 +60,7 @@ pub struct Group {
     pub call_close: &'static str,
 }
 
-/// The eight tables and their groups: the groups bellwether recorded first, one per call syntax,
-/// whose prompts the corpus harness replays (`tests/bellwether_parse_fixtures.rs`).
 pub const GROUPS: [Group; 8] = [
-    // Qwen3: the model writes its own `<think>`; thinking off closes an empty thought in the prompt.
     Group {
         table: "qwen3",
         slug: "qwen3-8b",
@@ -78,7 +69,6 @@ pub const GROUPS: [Group; 8] = [
         thinking_off: "<think>\n\n</think>\n\n",
         call_close: "</tool_call>",
     },
-    // Qwen 3.5: the prompt opens the thought, or closes an empty one when thinking is off.
     Group {
         table: "qwen3_tagged",
         slug: "qwen3.5-27b",
@@ -87,7 +77,6 @@ pub const GROUPS: [Group; 8] = [
         thinking_off: "<think>\n\n</think>\n\n",
         call_close: "</tool_call>",
     },
-    // GLM 5.3: the prompt always opens the thought.
     Group {
         table: "glm",
         slug: "glm-5.3-flash",
@@ -96,7 +85,6 @@ pub const GROUPS: [Group; 8] = [
         thinking_off: "<think>\n",
         call_close: "</tool_call>",
     },
-    // DeepSeek V4.1: the prompt opens the thought, or closes an empty one when thinking is off.
     Group {
         table: "deepseek_v4.1",
         slug: "deepseek-v4.1-flash",
@@ -105,7 +93,6 @@ pub const GROUPS: [Group; 8] = [
         thinking_off: "<think>\n\n</think>\n\n",
         call_close: "</｜DSML｜ invoke>",
     },
-    // Kimi K3: the turn of messages opens with the thought, whatever the request says.
     Group {
         table: "kimi_k3",
         slug: "kimi-k3",
@@ -114,7 +101,6 @@ pub const GROUPS: [Group; 8] = [
         thinking_off: "<|open|>think<|sep|>\n",
         call_close: "<|close|>call<|sep|>",
     },
-    // MiniMax M3: the model writes `<mm:think>` itself, or closes an empty thought at once.
     Group {
         table: "minimax_m3",
         slug: "minimax-m3",
@@ -123,7 +109,6 @@ pub const GROUPS: [Group; 8] = [
         thinking_off: "",
         call_close: "</invoke>",
     },
-    // Gemma 4: the model writes its thought channel itself.
     Group {
         table: "gemma4",
         slug: "gemma-4-e4b-it",
@@ -132,7 +117,6 @@ pub const GROUPS: [Group; 8] = [
         thinking_off: "",
         call_close: "<tool_call|>",
     },
-    // LFM2.5: the model writes its own `<think>`.
     Group {
         table: "lfm2.5",
         slug: "lfm2.5-1.2b-instruct",
@@ -143,7 +127,6 @@ pub const GROUPS: [Group; 8] = [
     },
 ];
 
-/// One recorded output slice of a table family: the prompt's tail that places it and the output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slice {
     pub family: String,
@@ -151,21 +134,16 @@ pub struct Slice {
     pub output: String,
 }
 
-/// What the tree gave: the slices found, by table, and one notice per group the tree has not
-/// recorded, which the caller prints and goes on without.
 pub struct Recorded {
     pub slices: Vec<(Table, Slice)>,
     pub missing: Vec<String>,
 }
 
-/// The tree [`ENV`] names, or None when the variable is not set.
 pub fn root() -> Option<PathBuf> {
     std::env::var_os(ENV).map(PathBuf::from)
 }
 
-/// The slices of every group recorded under `root`, in the order of [`GROUPS`] and [`FAMILIES`].
-/// A group whose parse sets are not under `root` is a notice, not an error; a set that is there
-/// and cannot be read is an error naming the file.
+/// A group whose parse sets are not under `root` is a notice, not an error.
 pub fn recorded(root: &Path) -> Result<Recorded, String> {
     let mut slices = Vec::new();
     let mut missing = Vec::new();
@@ -208,7 +186,6 @@ pub fn recorded(root: &Path) -> Result<Recorded, String> {
     Ok(Recorded { slices, missing })
 }
 
-/// One parse case as bellwether records it, in the fields read here.
 #[derive(Deserialize)]
 struct Case {
     #[serde(default)]
@@ -230,7 +207,6 @@ struct Kwargs {
 
 #[derive(Deserialize)]
 struct Reference {
-    /// The output, as the model writes it after the prompt.
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
@@ -261,7 +237,6 @@ struct Function {
 }
 
 impl Case {
-    /// The names of the tools the message's calls name, in order, each once.
     fn tool_names(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for call in self
@@ -278,7 +253,6 @@ impl Case {
         names
     }
 
-    /// Whether the request turns thinking off, which places the prompt's tail.
     fn thinking_off(&self) -> bool {
         self.request
             .chat_template_kwargs
@@ -315,8 +289,6 @@ impl Message {
 }
 
 impl Call {
-    /// Whether the call carries an argument: its arguments, the JSON string the parser returns or
-    /// the object it decodes to, are not empty.
     fn has_arguments(&self) -> bool {
         match &self.function.arguments {
             Some(Value::String(text)) => {
@@ -330,7 +302,6 @@ impl Call {
     }
 }
 
-/// The cases of one set file, in its order.
 fn read_cases(path: &Path) -> Result<Vec<Case>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     text.lines()
@@ -390,16 +361,8 @@ fn select(group: &Group, table: Table, cases: &[Case], terminals: &[String]) -> 
     picked
 }
 
-/// How many trailing characters of a call's body a cut may take before the search gives up: a
-/// table that forgives that much at its close has no malformed slice from this call.
 const CUT_AT_MOST: usize = 8;
 
-/// The one call's output with the fewest trailing characters of its call's body cut that make
-/// `table` report the call malformed: the characters that are not whitespace before the last
-/// `call_close` in it, the terminal that closes the call (not a message's or a list's close after
-/// it, nor a separator the table ignores), taken away one more at a time and the output replayed
-/// through the table after each. None when the output holds no call close, nothing before it, or
-/// no cut of [`CUT_AT_MOST`] characters that the table reports.
 fn malformed(table: Table, one_call: &Slice, tools: &[String], call_close: &str) -> Option<String> {
     let output = one_call.output.as_str();
     let close = output.rfind(call_close)?;
@@ -419,10 +382,8 @@ fn malformed(table: Table, one_call: &Slice, tools: &[String], call_close: &str)
     None
 }
 
-/// Whether `table` reports a malformed call in `output` after `prompt`: the output fed whole and
-/// ended with a stop, any `Malformed` event but one for a tool the request did not declare (the
-/// slice's tools are declared by name, their parameters an open object, so a reader typed by the
-/// declaration reads the arguments as written).
+/// Any `Malformed` event counts except one for an undeclared tool; the slice's tools are declared
+/// by name with open-object parameters, so arguments are read as written.
 fn reads_malformed(table: Table, prompt: &str, output: &str, tools: &[String]) -> bool {
     let declared: Vec<Tool> = tools
         .iter()
