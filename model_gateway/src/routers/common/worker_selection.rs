@@ -85,6 +85,11 @@ fn model_inventory_unavailable() -> Response {
     )
 }
 
+/// Only workers the router takes, so a caller's key stays within its provider.
+fn router_takes(router: Option<&ExternalRouterSpec>, worker: &Arc<dyn Worker>) -> bool {
+    router.is_none_or(|router| router.takes(worker.default_provider()))
+}
+
 impl<'a> WorkerSelector<'a> {
     pub fn new(registry: &'a WorkerRegistry) -> Self {
         Self { registry }
@@ -197,8 +202,7 @@ impl<'a> WorkerSelector<'a> {
         let auth = extract_auth_header(req.router.as_ref().and(req.headers), None);
         // Only eligible workers leave a miss unconfirmed; card refreshes keep the same members Arc.
         let fleet = self.registry.global_generation();
-        let router = req.router.as_ref();
-        let in_scope = |w: &Arc<dyn Worker>| router.is_none_or(|r| r.takes(w.default_provider()));
+        let in_scope = |w: &Arc<dyn Worker>| router_takes(req.router.as_ref(), w);
         let eligible = |w: &Arc<dyn Worker>| {
             Self::matches_worker_filters(w, req)
                 && (!req.require_realtime_capable || w.is_realtime_capable())
@@ -230,7 +234,9 @@ impl<'a> WorkerSelector<'a> {
                 )
             } else if complete && {
                 let after = self.registry.global_generation();
-                (!saw_unhealthy && Arc::ptr_eq(fleet.members(), after.members())) || {
+                if !saw_unhealthy && Arc::ptr_eq(fleet.members(), after.members()) {
+                    could_serve.iter().all(|w| w.is_healthy())
+                } else {
                     let mut now: Vec<_> = after
                         .pool(RoutingPool::External)
                         .iter()
@@ -339,8 +345,6 @@ impl<'a> WorkerSelector<'a> {
         })
     }
 
-    /// Only include workers the router takes, so a caller's key stays
-    /// within its provider.
     fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
         self.registry
             .get_routing_workers()
@@ -348,7 +352,7 @@ impl<'a> WorkerSelector<'a> {
             .filter(|worker| {
                 worker.metadata().spec.runtime_type == RuntimeType::External
                     && worker.is_healthy()
-                    && router.is_none_or(|router| router.takes(worker.default_provider()))
+                    && router_takes(router, worker)
             })
             .cloned()
             .collect()
@@ -2124,7 +2128,9 @@ mod tests {
 
         let registry = Arc::new(WorkerRegistry::new());
         let second = provider_worker("http://127.0.0.1:19992", "openai", "other-model");
-        let second_id = registry.register(second).expect("register second worker");
+        let second_id = registry
+            .register(Arc::clone(&second))
+            .expect("register second worker");
         registry.transition_status(&second_id, WorkerStatus::NotReady);
 
         let listing = {
@@ -2137,12 +2143,9 @@ mod tests {
         };
         let app = axum::Router::new().route("/v1/models", get(listing));
         let (addr, server) = spawn_stub_server(app).await;
+        let first = provider_worker(&format!("http://{addr}"), "openai", "declared-model");
         registry
-            .register(provider_worker(
-                &format!("http://{addr}"),
-                "openai",
-                "declared-model",
-            ))
+            .register(Arc::clone(&first))
             .expect("register first worker");
 
         let before = registry.global_generation();
@@ -2157,6 +2160,92 @@ mod tests {
         let after = registry.global_generation();
         server.abort();
 
+        assert!(first.supports_model("listed-model"));
+        assert!(second.is_healthy());
+        assert!(Arc::ptr_eq(before.members(), after.members()));
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn a_miss_with_an_eligible_worker_staying_unhealthy_answers_model_not_found() {
+        use axum::{routing::get, Json};
+        use smg_worker::worker::WorkerStatus;
+
+        let registry = WorkerRegistry::new();
+        let second = provider_worker("http://127.0.0.1:19993", "openai", "other-model");
+        let second_id = registry
+            .register(Arc::clone(&second))
+            .expect("register second worker");
+        registry.transition_status(&second_id, WorkerStatus::NotReady);
+
+        let app = axum::Router::new().route(
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "listed-model"}]})) }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+        let first = provider_worker(&format!("http://{addr}"), "openai", "declared-model");
+        registry
+            .register(Arc::clone(&first))
+            .expect("register first worker");
+
+        let before = registry.global_generation();
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("no worker lists the model");
+        let after = registry.global_generation();
+        server.abort();
+
+        assert!(first.supports_model("listed-model"));
+        assert!(!second.is_healthy());
+        assert!(Arc::ptr_eq(before.members(), after.members()));
+        assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
+    }
+
+    #[tokio::test]
+    async fn a_miss_behind_an_eligible_worker_demoted_during_refresh_answers_inventory_unavailable()
+    {
+        use axum::{routing::get, Json};
+        use smg_worker::worker::WorkerStatus;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let first_id: Arc<std::sync::OnceLock<smg_worker::registry::WorkerId>> =
+            Arc::new(std::sync::OnceLock::new());
+        let listing = {
+            let registry = Arc::clone(&registry);
+            let first_id = Arc::clone(&first_id);
+            move || {
+                let id = first_id.get().expect("worker registered before refresh");
+                registry.transition_status(id, WorkerStatus::NotReady);
+                std::future::ready(Json(serde_json::json!({"data": [{"id": "missing-model"}]})))
+            }
+        };
+        let app = axum::Router::new().route("/v1/models", get(listing));
+        let (addr, server) = spawn_stub_server(app).await;
+        let first = provider_worker(&format!("http://{addr}"), "openai", "declared-model");
+        let id = registry
+            .register(Arc::clone(&first))
+            .expect("register worker");
+        first_id.set(id).expect("set worker id");
+
+        let before = registry.global_generation();
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("demoted worker cannot serve the request");
+        let after = registry.global_generation();
+        server.abort();
+
+        assert!(first.supports_model("missing-model"));
+        assert!(!first.is_healthy());
         assert!(Arc::ptr_eq(before.members(), after.members()));
         assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
     }
