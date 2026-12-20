@@ -1166,3 +1166,145 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");
 }
+
+#[tokio::test]
+async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_sent_report_delay_ms(
+) {
+    const GATEWAY: &str = "gw-override-delay";
+    const MODEL: &str = "model-a";
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    for name in ["gateway", "control"] {
+        controller
+            .identity_as_told(name)
+            .expect("a listener of the configuration");
+    }
+    controller.spec_store(dir.path()).await.expect("spec store");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let key = "http://w0.fleet:8000".to_owned();
+    let stated = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        max_running: Some(256),
+        ..WorkerFacts::default()
+    };
+    let worker = ready(&holder, &store, stated).expect("a ready worker");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let ctrl_addr = addresses
+            .of(Scope::Control)
+            .expect("control scope is mounted");
+        let gw_addr = addresses
+            .of(Scope::Gateway)
+            .expect("gateway scope is mounted");
+        let mut control = GrandCentralClient::connect(format!("http://{ctrl_addr}"))
+            .await
+            .expect("control listener accepts");
+        let mut gateway = GrandCentralClient::connect(format!("http://{gw_addr}"))
+            .await
+            .expect("gateway listener accepts");
+
+        let spec = r#"{
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "p1": {
+                    "filter": ["healthy"],
+                    "score": ["least-load"],
+                    "pick": "best",
+                    "sent_report_delay_ms": 100
+                },
+                "p2": { "filter": ["healthy"], "pick": "random" }
+            },
+            "admissions": {
+                "adm": {
+                    "load_limits": {
+                        "single": [{
+                            "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                            "limit": 2.0
+                        }]
+                    },
+                    "scheduler": {
+                        "mode": "enforce",
+                        "retry_after_s": { "min": 1, "max": 5 },
+                        "queues": [{ "size": 4, "timeout_ms": 100 }]
+                    }
+                }
+            },
+            "bindings": [{
+                "match": { "model": "*" },
+                "plan": "single",
+                "profile": "p1",
+                "admission": "adm",
+                "override": "allowed"
+            }]
+        }"#;
+        let mut apply_req = proto::ApplyRequest::default();
+        apply_req.document = spec.as_bytes().to_vec();
+        "json".clone_into(&mut apply_req.format);
+        apply_req.mode = proto::ApplyMode::Enforce.into();
+        let applied = control
+            .apply_policy_spec(stating(Some("admin"), apply_req))
+            .await
+            .expect("apply RPC succeeds")
+            .into_inner();
+        assert!(applied.accepted, "spec accepted: {applied:?}");
+
+        let (frames, sent) = mpsc::channel(4);
+        let mut session = gateway
+            .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("session stream opens")
+            .into_inner();
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
+        frames
+            .send({
+                let mut built = GatewayFrame::default();
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
+            })
+            .await
+            .expect("hello sent");
+        let _ = timeout(Duration::from_secs(5), session.message())
+            .await
+            .expect("welcome within timeout")
+            .expect("welcome frame");
+
+        let (asks, rx) = mpsc::channel(4);
+        let mut answers = gateway
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(rx)))
+            .await
+            .expect("decide stream opens")
+            .into_inner();
+        let mut req = DecideRequest::default();
+        req.request_id = b"override-p2".to_vec();
+        let mut facts = RequestFacts::default();
+        facts.model = MODEL.to_owned();
+        facts.budget_micros = 5_000_000;
+        req.facts = Some(facts);
+        req.named_profile = b"p2".to_vec();
+        asks.send(req).await.expect("decide request sent");
+
+        let (picked, _) = named(&mut answers)
+            .await
+            .expect("override p2 picks instead of shedding");
+        assert_eq!(picked, Ok(vec![worker.0]));
+
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}

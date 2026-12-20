@@ -477,3 +477,64 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
     let plain = engine.place(&request).expect("a placement");
     assert_eq!(labels(&plain), ("p", Some("q")));
 }
+
+#[test]
+fn a_named_pair_profile_is_kept_when_prefill_sets_sent_report_delay_ms_under_a_load_limit() {
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "score": ["least-load"],
+                "pick": "best",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" },
+            "alt": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let placed = engine
+        .place_overriding(&request, b"alt")
+        .expect("pair override alt places");
+    assert_eq!(labels(&placed), ("alt", Some("alt")));
+    assert_eq!(
+        engine.place_overriding(&request, b"nobody").err(),
+        Some(DECLINED)
+    );
+}

@@ -364,8 +364,8 @@ impl AppliedSpec {
             let Some(spec) = named.spec.as_mut() else {
                 return true;
             };
-            spec.keep_from(self);
             spec.engine.share_admitted(&self.engine);
+            spec.keep_from(self);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
             kept.len() == own.len()
                 && kept
