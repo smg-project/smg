@@ -1067,3 +1067,137 @@ async fn the_identifier_index_expires_with_the_responses_it_indexes() {
         .await
         .expect("delete response");
 }
+
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
+    let Some(url) = test_redis_url() else {
+        return;
+    };
+    let resp = redis_bundle(&url)
+        .await
+        .expect("failed to initialize Redis storage")
+        .response_storage;
+    let client = redis::Client::open(url.as_str()).expect("client");
+    let mut server = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+
+    let missing_id = ResponseId::from(format!("resp_missing_{}", StoredResponse::new(None).id.0));
+    resp.expire_response(&missing_id, Duration::from_secs(600))
+        .await
+        .expect("expire missing response");
+    assert_eq!(
+        pttl(&mut server, &format!("response:{}", missing_id.0)).await,
+        -2
+    );
+
+    let (stored, msg_id, rs_id) = response_with_output_items();
+    let id = resp.store_response(stored).await.expect("store response");
+    let keys = [
+        format!("response:{}", id.0),
+        format!("output_item:{msg_id}"),
+        format!("output_item:{rs_id}"),
+    ];
+    resp.expire_response(&id, Duration::from_secs(600))
+        .await
+        .expect("tighten to 600 s");
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left > 0 && left <= 600_000, "{key}: {left} ms");
+    }
+
+    resp.expire_response(&id, Duration::from_secs(300))
+        .await
+        .expect("tighten to 300 s");
+    let mut before = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left > 0 && left <= 300_000, "{key}: {left} ms");
+        before.push(left);
+    }
+
+    resp.expire_response(&id, Duration::from_secs(600))
+        .await
+        .expect("later 600 s call");
+    for (key, prev) in keys.iter().zip(&before) {
+        let after = pttl(&mut server, key).await;
+        assert!(
+            after > 0 && after <= *prev,
+            "{key} extended from {prev} ms to {after} ms"
+        );
+    }
+
+    for key in &keys {
+        let _: () = redis::cmd("PEXPIRE")
+            .arg(key)
+            .arg(1_300)
+            .query_async(&mut server)
+            .await
+            .expect("seed 1300 ms PEXPIRE");
+    }
+    resp.expire_response(&id, Duration::from_secs(1))
+        .await
+        .expect("tighten 1300 ms to 1000 ms");
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(
+            left > 0 && left <= 1_000,
+            "{key}: expected <= 1000 ms, got {left} ms"
+        );
+    }
+
+    resp.expire_response(&id, Duration::ZERO)
+        .await
+        .expect("clamp Duration::ZERO to 1 ms");
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left == -2 || (0..=1).contains(&left), "{key}: {left} ms");
+    }
+    resp.delete_response(&id).await.expect("delete response");
+
+    let no_ttl_cfg = RedisConfig {
+        url,
+        pool_max: 2,
+        op_timeout_secs: RedisConfig::default_op_timeout_secs(),
+        schema: None,
+        retention_days: None,
+    };
+    let no_ttl_resp = create_storage(StorageFactoryConfig {
+        backend: &HistoryBackend::Redis,
+        oracle: None,
+        postgres: None,
+        redis: Some(&no_ttl_cfg),
+        memory: None,
+        hook: None,
+    })
+    .await
+    .expect("initialize no-retention Redis storage")
+    .response_storage;
+    let (persist, p_msg, p_rs) = response_with_output_items();
+    let persist_id = no_ttl_resp
+        .store_response(persist)
+        .await
+        .expect("store persistent response");
+    let persist_keys = [
+        format!("response:{}", persist_id.0),
+        format!("output_item:{p_msg}"),
+        format!("output_item:{p_rs}"),
+    ];
+    for key in &persist_keys {
+        assert_eq!(pttl(&mut server, key).await, -1, "{key}");
+    }
+    no_ttl_resp
+        .expire_response(&persist_id, Duration::from_secs(600))
+        .await
+        .expect("set 600 s on persistent response");
+    for key in &persist_keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left > 0 && left <= 600_000, "{key}: {left} ms");
+    }
+    no_ttl_resp
+        .delete_response(&persist_id)
+        .await
+        .expect("delete persistent response");
+}

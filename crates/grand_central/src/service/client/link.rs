@@ -388,6 +388,16 @@ impl Link {
         self.shared.lets_go(id);
     }
 
+    /// [`Self::lets_go`] and queues `frame` under one lock, ahead of any late answer for `id`.
+    pub(crate) fn lets_go_with(&self, id: u64, frame: gateway_frame::Frame) {
+        self.shared.lets_go_with(id, Some(frame));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_after_lets_go(hook: impl FnOnce(u64) + 'static) -> session::test_hook::Clear {
+        session::test_hook::on_after_lets_go(hook)
+    }
+
     pub(crate) fn forgets(&self, id: u64) {
         self.shared.forgets(id);
     }
