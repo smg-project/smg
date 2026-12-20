@@ -313,3 +313,178 @@ fn older_timed_write_does_not_discard_newer_queued_stamp_across_unrelated_flush(
     assert_eq!(side(NOW + 301 * MS), nobody);
     assert_eq!(bed.affinity.left_out(), 0);
 }
+
+#[test]
+fn older_duplicate_timed_write_does_not_evict_queued_predictions() {
+    use crate::document::spec::ScoreSpec;
+
+    let spec = paired_as(|mut document| {
+        for profile in document.profiles.values_mut() {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    prefix.accounting_ttl_ms = Some(200);
+                }
+            }
+        }
+        document
+    });
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let other = hashes_of(&prompt(900_000, 1));
+    store(&index, 0, &other);
+    store(&index, 1, &other);
+    let bed = Bed::new(affinity, spec, 3);
+    let prompts: Vec<PromptHashes> = (1..=8_u32).map(|n| prompt(n * 10_000, 4)).collect();
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let p8_old_facts = request(&prompts[7], 7, NOW);
+                let (p8_old_filled, p8_old_read) = bed.column(&p8_old_facts, Phase::Prefill);
+                let p8_old_read = p8_old_read.expect("the record speaks for a prefill");
+
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                {
+                    let _reader = record.predictor.read();
+                    for asked in &prompts {
+                        let facts = request(asked, 7, NOW + 100 * MS);
+                        let (filled, read) = bed.column(&facts, Phase::Prefill);
+                        let read = read.expect("the record speaks for a prefill");
+                        record_by_column(
+                            &bed.pool,
+                            Phase::Prefill,
+                            &facts,
+                            read,
+                            &filled,
+                            bed.ids[1],
+                        );
+                    }
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &p8_old_facts,
+                        p8_old_read,
+                        &p8_old_filled,
+                        bed.ids[1],
+                    );
+                }
+                assert_eq!(
+                    bed.affinity.left_out(),
+                    0,
+                    "older duplicate must not evict P1 from retry queue"
+                );
+                let trigger = prompt(800_000, 4);
+                let trigger_facts = request(&trigger, 7, NOW + 150 * MS);
+                let (filled, read) = bed.column(&trigger_facts, Phase::Prefill);
+                record_by_column(
+                    &bed.pool,
+                    Phase::Prefill,
+                    &trigger_facts,
+                    read.expect("record speaks"),
+                    &filled,
+                    bed.ids[0],
+                );
+            })
+            .join()
+            .expect("worker thread");
+    });
+
+    let side = |asked: &PromptHashes, now: u64| {
+        held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
+    };
+    let sent = [(0, 0), (0, 4), (0, 0)];
+    assert_eq!(
+        side(&prompts[0], NOW + 250 * MS),
+        sent,
+        "P1 must survive and commit after older P8 duplicate"
+    );
+    assert_eq!(side(&prompts[7], NOW + 250 * MS), sent);
+    assert_eq!(bed.affinity.left_out(), 0);
+}
+
+#[test]
+fn older_longer_timed_write_preserves_committed_stamps_behind_newer_queued_prefix() {
+    use crate::document::spec::ScoreSpec;
+
+    let spec = paired_as(|mut document| {
+        for profile in document.profiles.values_mut() {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    prefix.accounting_ttl_ms = Some(200);
+                }
+            }
+        }
+        document
+    });
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let other = hashes_of(&prompt(900_000, 1));
+    store(&index, 0, &other);
+    store(&index, 1, &other);
+    let bed = Bed::new(affinity, spec, 3);
+
+    let p16 = prompt(1_000, 16);
+    let p17 = prompt(1_000, 17);
+    let p18 = prompt(1_000, 18);
+    let p19 = prompt(1_000, 19);
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let f19 = request(&p19, 7, NOW);
+                let (c19, r19) = bed.column(&f19, Phase::Prefill);
+                let r19 = r19.expect("record speaks");
+
+                let f17 = request(&p17, 7, NOW + 50 * MS);
+                let (c17, r17) = bed.column(&f17, Phase::Prefill);
+                record_by_column(
+                    &bed.pool,
+                    Phase::Prefill,
+                    &f17,
+                    r17.expect("record speaks"),
+                    &c17,
+                    bed.ids[1],
+                );
+
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                {
+                    let f18 = request(&p18, 7, NOW + 100 * MS);
+                    let (c18, r18) = bed.column(&f18, Phase::Prefill);
+                    let _reader = record.predictor.read();
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &f18,
+                        r18.expect("record speaks"),
+                        &c18,
+                        bed.ids[1],
+                    );
+                }
+
+                record_by_column(&bed.pool, Phase::Prefill, &f19, r19, &c19, bed.ids[1]);
+            })
+            .join()
+            .expect("worker thread");
+    });
+
+    let side = |asked: &PromptHashes, now: u64| {
+        held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
+    };
+    let nobody = [(0, 0); 3];
+    assert_eq!(
+        side(&p16, NOW + 201 * MS),
+        [(0, 0), (0, 16), (0, 0)],
+        "committed 16-block prefix at 50 ms must not be backdated to 0 ms"
+    );
+    assert_eq!(side(&p16, NOW + 250 * MS), [(0, 0), (0, 16), (0, 0)]);
+    assert_eq!(side(&p16, NOW + 251 * MS), nobody);
+    assert_eq!(side(&p18, NOW + 300 * MS), [(0, 0), (0, 18), (0, 0)]);
+    assert_eq!(side(&p18, NOW + 301 * MS), nobody);
+    assert_eq!(bed.affinity.left_out(), 0);
+}

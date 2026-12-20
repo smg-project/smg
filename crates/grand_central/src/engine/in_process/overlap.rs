@@ -499,10 +499,10 @@ impl Affinity {
                 (record, None)
             } else {
                 let gone = records.remove(model);
-                self.count_gone(gone.iter());
                 if let Some(old) = &gone {
                     old.left.fetch_add(1, Ordering::Release);
                 }
+                self.count_gone(gone.iter());
                 let left = self.left_past.load(Ordering::Relaxed);
                 let flushes = Arc::clone(&self.flushes);
                 let record = Arc::new(PrefixRecord::new(bound(size), left, flushes, boundaries));
@@ -2158,6 +2158,13 @@ impl WaitingWrite {
     }
 }
 
+enum Leading {
+    None,
+    Taken(usize),
+    Older(usize),
+    Covered,
+}
+
 /// The calling thread's writes of a record that met a held lock, so no decision waits for that
 /// lock; until written only the thread's own reads see them.
 #[derive(Default)]
@@ -2197,20 +2204,44 @@ impl Waiting {
         target: WorkerId,
         epochs: (u64, u64),
         stamp: Option<u32>,
-    ) -> Option<usize> {
-        let found = self.writes.iter().enumerate().find(|(_, write)| {
+    ) -> Leading {
+        let mut found: Option<(usize, usize, bool)> = None;
+        let mut newer = false;
+        for (at, write) in self.writes.iter().enumerate() {
             let last = write.keys.last();
             let leads = last.is_some_and(|key| keys.get(write.keys.len() - 1) == Some(key));
-            leads && write.target == target && std::ptr::eq(&*write.record, record)
-        });
-        let (at, kept) = found?;
-        let kept_live = record.stands(kept.target, (kept.left, kept.flush));
-        if kept_live && (!record.stands(target, epochs) || kept.newer_than(stamp)) {
-            return None;
+            if !leads || write.target != target || !std::ptr::eq(&*write.record, record) {
+                continue;
+            }
+            let live = record.stands(write.target, (write.left, write.flush));
+            if live && write.newer_than(stamp) {
+                newer = true;
+                if write.keys.len() == keys.len() {
+                    return Leading::Covered;
+                }
+            }
+            if found.is_none_or(|(_, len, _)| write.keys.len() > len) {
+                found = Some((at, write.keys.len(), live));
+            }
+        }
+        let Some((at, _, kept_live)) = found else {
+            return Leading::None;
+        };
+        if kept_live {
+            if !record.stands(target, epochs) {
+                return Leading::None;
+            }
+            if self.writes[at].newer_than(stamp) {
+                return Leading::Older(self.writes[at].done);
+            }
         }
         let write = self.writes.remove(at);
         self.spare.push(write.keys);
-        kept_live.then_some(write.done)
+        match (kept_live, newer) {
+            (false, _) => Leading::None,
+            (true, true) => Leading::Older(write.done),
+            (true, false) => Leading::Taken(write.done),
+        }
     }
 
     fn keep(
@@ -2302,14 +2333,24 @@ fn write_behind<S: Stamp>(
 ) {
     let Buffers { keys, waiting, .. } = buffers;
     let epochs = (read.left, read.flush);
-    let waited = waiting.take_leading(record, keys, target, epochs, stamp.stated());
     let named = if held && !read.waits {
         read.blocks as usize
     } else {
         0
     };
-    let known = named.max(waited.unwrap_or(0));
-    let done = record.write(keys, known, target, read.tick, epochs, stamp);
+    let (known, older) = match waiting.take_leading(record, keys, target, epochs, stamp.stated()) {
+        Leading::None => (named, false),
+        Leading::Taken(done) => (named.max(done), false),
+        Leading::Covered => {
+            waiting.write_on(read.tick);
+            return;
+        }
+        Leading::Older(done) => (named.max(done), true),
+    };
+    let done = match (older, stamp.stated()) {
+        (true, Some(at)) => record.write(keys, known, target, read.tick, epochs, Kept(at)),
+        _ => record.write(keys, known, target, read.tick, epochs, stamp),
+    };
     if let Some(done) = done.filter(|&done| done < keys.len()) {
         waiting.keep(record, keys, done, target, *read, stamp.stated());
     } else {

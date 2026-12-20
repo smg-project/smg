@@ -469,7 +469,20 @@ fn rekeying_invalidates_replaced_record_before_membership_clears_flush_epochs() 
                 });
                 bed.affinity.forget_prefixes(&[bed.ids[0]]);
                 let moved = [2 * BLOCK, 4 * BLOCK];
-                let _new = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+                let new_record = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+                let old_left = old.left.load(Ordering::Acquire);
+                let new_left = new_record.left.load(Ordering::Acquire);
+                assert!(
+                    old_left < new_left,
+                    "retired record epoch ({old_left}) must stay strictly below replacement ({new_left})"
+                );
+                assert!(
+                    !new_record.stands(
+                        bed.ids[0],
+                        (old_left, new_record.flushed_at.load(Ordering::Acquire)),
+                    ),
+                    "epoch sampled from retired record must not pass replacement stands check"
+                );
                 bed.affinity.forget(bed.ids[1]);
 
                 assert!(
