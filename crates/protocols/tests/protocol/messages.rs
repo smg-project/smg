@@ -87,13 +87,17 @@ fn a_custom_tool_name_cannot_be_empty() {
     assert!(valid.validate().is_ok());
 }
 
-fn assert_json_serializers_agree<T: Serialize>(value: &T) -> serde_json::Result<String> {
+fn assert_json_serializers_agree<T: Serialize + serde::de::DeserializeOwned>(
+    value: &T,
+) -> serde_json::Result<String> {
     let s = serde_json::to_string(value)?;
     assert_eq!(serde_json::to_vec(value)?, s.as_bytes());
     let val = serde_json::to_value(value)?;
     assert_eq!(serde_json::to_string(&val)?, s);
     let pretty = serde_json::to_string_pretty(value)?;
     assert_eq!(pretty, serde_json::to_string_pretty(&val)?);
+    let back: T = serde_json::from_str(&s)?;
+    assert_eq!(serde_json::to_string(&back)?, s);
     Ok(s)
 }
 
@@ -183,11 +187,34 @@ fn messages_response_usage_content_block_and_stream_event_direct_serialize_parit
             container: None,
         };
         let s = assert_json_serializers_agree(&msg).unwrap();
-        assert!(s.contains(&format!(
-            r#""stop_reason":{expected_reason},"stop_sequence":null,"stop_details":null,"usage":"#
-        )));
-        assert!(s.ends_with(r#","container":null}"#));
+        assert_eq!(
+            s,
+            format!(
+                r#"{{"id":"msg_1","type":"message","role":"assistant","content":[{{"type":"text","text":"hi"}}],"model":"m","stop_reason":{expected_reason},"stop_sequence":null,"stop_details":null,"usage":{{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}},"service_tier":"standard","inference_geo":"not_available"}},"container":null}}"#
+            )
+        );
     }
+
+    // Full golden Message with every nullable key populated (Some).
+    let populated_msg = Message {
+        id: "msg_full".to_string(),
+        message_type: "message".to_string(),
+        role: "assistant".to_string(),
+        content: vec![ContentBlock::Text {
+            text: "done".to_string(),
+            citations: None,
+        }],
+        model: "m".to_string(),
+        stop_reason: Some(StopReason::StopSequence),
+        stop_sequence: Some("\nEND".to_string()),
+        stop_details: Some(json!({"type": "refusal", "category": "cyber"})),
+        usage: Usage::from_counts(3, 4),
+        container: Some(json!({"id": "cntr_1", "expires_at": "2026-12-21T00:00:00Z"})),
+    };
+    assert_eq!(
+        assert_json_serializers_agree(&populated_msg).unwrap(),
+        r#"{"id":"msg_full","type":"message","role":"assistant","content":[{"type":"text","text":"done"}],"model":"m","stop_reason":"stop_sequence","stop_sequence":"\nEND","stop_details":{"type":"refusal","category":"cyber"},"usage":{"input_tokens":3,"output_tokens":4,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"service_tier":"standard","inference_geo":"not_available"},"container":{"id":"cntr_1","expires_at":"2026-12-21T00:00:00Z"}}"#
+    );
 
     // All 11 ContentBlock variants, 3 ToolUseCaller variants, 5 ContentBlockDelta, 8 MessageStreamEvent.
     let citation = Citation::CharLocation(CharLocationCitation {
@@ -439,5 +466,497 @@ fn messages_response_usage_content_block_and_stream_event_direct_serialize_parit
         },
     };
     let start_s = assert_json_serializers_agree(&start).unwrap();
-    assert!(start_s.starts_with(r#"{"type":"message_start","message":{"id":"m1","#));
+    assert_eq!(
+        start_s,
+        r#"{"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"m","stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"service_tier":"standard","inference_geo":"not_available"},"container":null}}"#
+    );
+}
+
+#[test]
+fn messages_direct_serialize_preserves_non_json_option_and_enum_data_model() {
+    use std::fmt;
+
+    use serde::{
+        de::{self, Deserialize, Deserializer, IntoDeserializer, SeqAccess, Visitor},
+        ser::{self, SerializeMap, SerializeSeq, SerializeStruct, Serializer},
+    };
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Tok {
+        Bool(bool),
+        U32(u32),
+        Str(String),
+        None,
+        Some,
+        UnitVariant(&'static str, u32, &'static str),
+        SeqStart(usize),
+        StructStart(&'static str, usize),
+        Field(&'static str),
+        SkipField(&'static str),
+        StructEnd,
+    }
+
+    #[derive(Debug)]
+    struct SerDeErr(String);
+    impl fmt::Display for SerDeErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for SerDeErr {}
+    impl ser::Error for SerDeErr {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+    impl de::Error for SerDeErr {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct Rec(Vec<Tok>);
+    impl Serializer for &mut Rec {
+        type Ok = ();
+        type Error = SerDeErr;
+        type SerializeSeq = Self;
+        type SerializeTuple = ser::Impossible<(), SerDeErr>;
+        type SerializeTupleStruct = ser::Impossible<(), SerDeErr>;
+        type SerializeTupleVariant = ser::Impossible<(), SerDeErr>;
+        type SerializeMap = Self;
+        type SerializeStruct = Self;
+        type SerializeStructVariant = ser::Impossible<(), SerDeErr>;
+
+        fn serialize_bool(self, v: bool) -> Result<(), SerDeErr> {
+            self.0.push(Tok::Bool(v));
+            Ok(())
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_i64(self, _: i64) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_u32(self, v: u32) -> Result<(), SerDeErr> {
+            self.0.push(Tok::U32(v));
+            Ok(())
+        }
+        fn serialize_u64(self, _: u64) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_f32(self, _: f32) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_char(self, _: char) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_str(self, v: &str) -> Result<(), SerDeErr> {
+            self.0.push(Tok::Str(v.to_owned()));
+            Ok(())
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_none(self) -> Result<(), SerDeErr> {
+            self.0.push(Tok::None);
+            Ok(())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), SerDeErr> {
+            self.0.push(Tok::Some);
+            value.serialize(self)
+        }
+        fn serialize_unit(self) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_unit_variant(
+            self,
+            name: &'static str,
+            variant_index: u32,
+            variant: &'static str,
+        ) -> Result<(), SerDeErr> {
+            self.0.push(Tok::UnitVariant(name, variant_index, variant));
+            Ok(())
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            value: &T,
+        ) -> Result<(), SerDeErr> {
+            value.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, SerDeErr> {
+            self.0.push(Tok::SeqStart(len.unwrap_or(0)));
+            Ok(self)
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, SerDeErr> {
+            Ok(self)
+        }
+        fn serialize_struct(
+            self,
+            name: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, SerDeErr> {
+            self.0.push(Tok::StructStart(name, len));
+            Ok(self)
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, SerDeErr> {
+            Err(SerDeErr("unsupported".into()))
+        }
+    }
+    impl SerializeSeq for &mut Rec {
+        type Ok = ();
+        type Error = SerDeErr;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), SerDeErr> {
+            value.serialize(&mut **self)
+        }
+        fn end(self) -> Result<(), SerDeErr> {
+            Ok(())
+        }
+    }
+    impl SerializeMap for &mut Rec {
+        type Ok = ();
+        type Error = SerDeErr;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), SerDeErr> {
+            key.serialize(&mut **self)
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), SerDeErr> {
+            value.serialize(&mut **self)
+        }
+        fn end(self) -> Result<(), SerDeErr> {
+            Ok(())
+        }
+    }
+    impl SerializeStruct for &mut Rec {
+        type Ok = ();
+        type Error = SerDeErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), SerDeErr> {
+            self.0.push(Tok::Field(key));
+            value.serialize(&mut **self)
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), SerDeErr> {
+            self.0.push(Tok::SkipField(key));
+            Ok(())
+        }
+        fn end(self) -> Result<(), SerDeErr> {
+            self.0.push(Tok::StructEnd);
+            Ok(())
+        }
+    }
+
+    // Strict positional non-JSON deserializer (bincode-style: reads Option tags & enum indices).
+    struct PosDe<'a> {
+        toks: &'a [Tok],
+        pos: usize,
+    }
+    impl<'a> PosDe<'a> {
+        fn next(&mut self) -> Result<&'a Tok, SerDeErr> {
+            let t = self
+                .toks
+                .get(self.pos)
+                .ok_or_else(|| SerDeErr("eof".into()))?;
+            self.pos += 1;
+            Ok(t)
+        }
+    }
+    impl<'de> Deserializer<'de> for &mut PosDe<'de> {
+        type Error = SerDeErr;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, SerDeErr> {
+            Err(SerDeErr(
+                "positional deserializer forbids deserialize_any".into(),
+            ))
+        }
+        fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerDeErr> {
+            match self.next()? {
+                Tok::U32(v) => visitor.visit_u32(*v),
+                other => Err(SerDeErr(format!("expected U32, got {other:?}"))),
+            }
+        }
+        fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerDeErr> {
+            match self.next()? {
+                Tok::Str(s) => visitor.visit_str(s),
+                other => Err(SerDeErr(format!("expected Str, got {other:?}"))),
+            }
+        }
+        fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerDeErr> {
+            self.deserialize_str(visitor)
+        }
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerDeErr> {
+            match self.next()? {
+                Tok::None => visitor.visit_none(),
+                Tok::Some => visitor.visit_some(self),
+                other => Err(SerDeErr(format!("expected Option tag, got {other:?}"))),
+            }
+        }
+        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerDeErr> {
+            let len = match self.next()? {
+                Tok::SeqStart(n) => *n,
+                other => return Err(SerDeErr(format!("expected SeqStart, got {other:?}"))),
+            };
+            struct Seq<'a, 'de> {
+                de: &'a mut PosDe<'de>,
+                rem: usize,
+            }
+            impl<'de> SeqAccess<'de> for Seq<'_, 'de> {
+                type Error = SerDeErr;
+                fn next_element_seed<T: de::DeserializeSeed<'de>>(
+                    &mut self,
+                    seed: T,
+                ) -> Result<Option<T::Value>, SerDeErr> {
+                    if self.rem == 0 {
+                        return Ok(None);
+                    }
+                    self.rem -= 1;
+                    seed.deserialize(&mut *self.de).map(Some)
+                }
+            }
+            visitor.visit_seq(Seq { de: self, rem: len })
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            expected_name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, SerDeErr> {
+            match self.next()? {
+                Tok::StructStart(name, len) if *name == expected_name && *len == fields.len() => {}
+                other => {
+                    return Err(SerDeErr(format!(
+                        "expected StructStart({expected_name}, {}), got {other:?}",
+                        fields.len()
+                    )));
+                }
+            }
+            struct StructSeq<'a, 'de> {
+                de: &'a mut PosDe<'de>,
+                fields: &'static [&'static str],
+                idx: usize,
+            }
+            impl<'de> SeqAccess<'de> for StructSeq<'_, 'de> {
+                type Error = SerDeErr;
+                fn next_element_seed<T: de::DeserializeSeed<'de>>(
+                    &mut self,
+                    seed: T,
+                ) -> Result<Option<T::Value>, SerDeErr> {
+                    let Some(&expected_key) = self.fields.get(self.idx) else {
+                        return Ok(None);
+                    };
+                    self.idx += 1;
+                    match self.de.next()? {
+                        Tok::Field(k) if *k == expected_key => {
+                            seed.deserialize(&mut *self.de).map(Some)
+                        }
+                        other => Err(SerDeErr(format!(
+                            "expected Field({expected_key}), got {other:?}"
+                        ))),
+                    }
+                }
+            }
+            let out = visitor.visit_seq(StructSeq {
+                de: self,
+                fields,
+                idx: 0,
+            })?;
+            match self.next()? {
+                Tok::StructEnd => Ok(out),
+                other => Err(SerDeErr(format!("expected StructEnd, got {other:?}"))),
+            }
+        }
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            expected_name: &'static str,
+            _variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, SerDeErr> {
+            let idx = match self.next()? {
+                Tok::UnitVariant(name, idx, _) if *name == expected_name => *idx,
+                other => {
+                    return Err(SerDeErr(format!(
+                        "expected UnitVariant({expected_name}), got {other:?}"
+                    )));
+                }
+            };
+            visitor.visit_enum(idx.into_deserializer())
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u64 f32 f64 char bytes byte_buf unit
+            unit_struct newtype_struct tuple tuple_struct map identifier ignored_any
+        }
+    }
+
+    // 1. Fully populated Usage (mask 127) must round-trip positionally with Some tags on every Option.
+    let full_usage = Usage {
+        input_tokens: 12,
+        output_tokens: 9,
+        cache_creation_input_tokens: Some(3),
+        cache_read_input_tokens: Some(4),
+        cache_creation: Some(CacheCreation {
+            ephemeral_5m_input_tokens: 5,
+            ephemeral_1h_input_tokens: 6,
+        }),
+        server_tool_use: Some(ServerToolUsage {
+            web_search_requests: 2,
+        }),
+        service_tier: Some("standard".to_string()),
+        inference_geo: Some("not_available".to_string()),
+        output_tokens_details: Some(OutputTokensDetails { thinking_tokens: 8 }),
+    };
+    let mut rec = Rec(Vec::new());
+    full_usage.serialize(&mut rec).unwrap();
+    let mut de = PosDe {
+        toks: &rec.0,
+        pos: 0,
+    };
+    let back_usage = Usage::deserialize(&mut de).expect("mask-127 Usage positional round-trip");
+    assert_eq!(de.pos, rec.0.len());
+    assert_eq!(
+        serde_json::to_string(&back_usage).unwrap(),
+        serde_json::to_string(&full_usage).unwrap()
+    );
+
+    // 2. Sparse Usage (mask 0) emits SkipField for omitted Option fields.
+    let mut rec_sparse = Rec(Vec::new());
+    Usage::from_counts(1, 2).serialize(&mut rec_sparse).unwrap();
+    assert!(rec_sparse.0.contains(&Tok::SkipField("server_tool_use")));
+    assert!(rec_sparse
+        .0
+        .contains(&Tok::SkipField("output_tokens_details")));
+
+    // 3. Message with every StopReason variant encodes UnitVariant (not bare Str) and round-trips.
+    for (idx, (reason, variant)) in [
+        (StopReason::EndTurn, "end_turn"),
+        (StopReason::MaxTokens, "max_tokens"),
+        (StopReason::StopSequence, "stop_sequence"),
+        (StopReason::ToolUse, "tool_use"),
+        (StopReason::PauseTurn, "pause_turn"),
+        (StopReason::Refusal, "refusal"),
+        (
+            StopReason::ModelContextWindowExceeded,
+            "model_context_window_exceeded",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let msg = Message {
+            id: "msg_1".to_string(),
+            message_type: "message".to_string(),
+            role: "assistant".to_string(),
+            content: vec![],
+            model: "m".to_string(),
+            stop_reason: Some(reason.clone()),
+            stop_sequence: Some("STOP".to_string()),
+            stop_details: None,
+            usage: full_usage.clone(),
+            container: None,
+        };
+        let mut r = Rec(Vec::new());
+        msg.serialize(&mut r).unwrap();
+        assert!(r
+            .0
+            .contains(&Tok::UnitVariant("StopReason", idx as u32, variant)));
+        let mut d = PosDe { toks: &r.0, pos: 0 };
+        let back = Message::deserialize(&mut d).expect("Message positional round-trip");
+        assert_eq!(d.pos, r.0.len());
+        assert_eq!(back.stop_reason, Some(reason));
+        assert_eq!(back.stop_sequence.as_deref(), Some("STOP"));
+    }
+
+    // 4. ContentBlock optional fields preserve Some markers and skip_field on None.
+    let mut r_tr_some = Rec(Vec::new());
+    ContentBlock::ToolReference {
+        tool_name: "calc".to_string(),
+        description: Some("math".to_string()),
+    }
+    .serialize(&mut r_tr_some)
+    .unwrap();
+    assert!(r_tr_some
+        .0
+        .windows(2)
+        .any(|w| w == [Tok::Field("description"), Tok::Some]));
+
+    let mut r_tr_none = Rec(Vec::new());
+    ContentBlock::ToolReference {
+        tool_name: "calc".to_string(),
+        description: None,
+    }
+    .serialize(&mut r_tr_none)
+    .unwrap();
+    assert!(r_tr_none.0.contains(&Tok::SkipField("description")));
+
+    let mut r_txt_some = Rec(Vec::new());
+    ContentBlock::Text {
+        text: "hi".to_string(),
+        citations: Some(vec![]),
+    }
+    .serialize(&mut r_txt_some)
+    .unwrap();
+    assert!(r_txt_some
+        .0
+        .windows(2)
+        .any(|w| w == [Tok::Field("citations"), Tok::Some]));
+
+    let mut r_txt_none = Rec(Vec::new());
+    ContentBlock::Text {
+        text: "hi".to_string(),
+        citations: None,
+    }
+    .serialize(&mut r_txt_none)
+    .unwrap();
+    assert!(r_txt_none.0.contains(&Tok::SkipField("citations")));
 }

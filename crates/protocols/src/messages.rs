@@ -2210,7 +2210,7 @@ impl Serialize for Message {
             "role" => &SerSlot::<2, _>(role.as_str()),
             "content" => &SerContentSlice(content),
             "model" => &SerSlot::<3, _>(model.as_str()),
-            "stop_reason" => &SerSlot::<4, _>(stop_reason.as_ref().map(StopReason::as_str)),
+            "stop_reason" => &SerSlot::<4, _>(stop_reason.as_ref()),
             "stop_sequence" => &SerSlot::<5, _>(stop_sequence.as_deref()),
             "stop_details" => &SerSlot::<6, _>(stop_details.as_ref()),
             "usage" => &SerSlot::<34, _>(usage),
@@ -2321,8 +2321,10 @@ fn serialize_cold_content_block<S: serde::Serializer>(
                 .serialize_struct("ContentBlock", 2 + usize::from(description.is_some()))?;
             s.serialize_field("type", "tool_reference")?;
             s.serialize_field("tool_name", tool_name)?;
-            if let Some(d) = description {
-                s.serialize_field("description", d)?;
+            if description.is_some() {
+                s.serialize_field("description", description)?;
+            } else {
+                s.skip_field("description")?;
             }
             s.end()
         }
@@ -2357,8 +2359,10 @@ impl Serialize for ContentBlock {
                     .serialize_struct("ContentBlock", 2 + usize::from(citations.is_some()))?;
                 s.serialize_field("type", &SerSlot::<8, _>("text"))?;
                 s.serialize_field("text", &SerSlot::<9, _>(text.as_str()))?;
-                if let Some(c) = citations {
-                    s.serialize_field("citations", c)?;
+                if citations.is_some() {
+                    s.serialize_field("citations", citations)?;
+                } else {
+                    s.skip_field("citations")?;
                 }
                 s.end()
             }
@@ -2460,21 +2464,6 @@ pub enum StopReason {
     ModelContextWindowExceeded,
 }
 
-impl StopReason {
-    #[inline]
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::EndTurn => "end_turn",
-            Self::MaxTokens => "max_tokens",
-            Self::StopSequence => "stop_sequence",
-            Self::ToolUse => "tool_use",
-            Self::PauseTurn => "pause_turn",
-            Self::Refusal => "refusal",
-            Self::ModelContextWindowExceeded => "model_context_window_exceeded",
-        }
-    }
-}
-
 /// Billing and rate-limit usage.
 ///
 /// The public API writes the cache counters, the cache-creation breakdown,
@@ -2522,21 +2511,19 @@ pub struct Usage {
 }
 
 #[repr(transparent)]
-struct SerOptCacheCreation<'a>(Option<&'a CacheCreation>);
+struct SerCacheCreation<'a>(&'a CacheCreation);
 
-impl Serialize for SerOptCacheCreation<'_> {
+impl Serialize for SerCacheCreation<'_> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            Some(CacheCreation {
-                ephemeral_5m_input_tokens,
-                ephemeral_1h_input_tokens,
-            }) => ser_obj!(serializer, "CacheCreation";
-                "ephemeral_5m_input_tokens" => &SerSlot::<21, _>(*ephemeral_5m_input_tokens),
-                "ephemeral_1h_input_tokens" => &SerSlot::<22, _>(*ephemeral_1h_input_tokens),
-            ),
-            None => serializer.serialize_none(),
-        }
+        let CacheCreation {
+            ephemeral_5m_input_tokens,
+            ephemeral_1h_input_tokens,
+        } = self.0;
+        ser_obj!(serializer, "CacheCreation";
+            "ephemeral_5m_input_tokens" => &SerSlot::<21, _>(*ephemeral_5m_input_tokens),
+            "ephemeral_1h_input_tokens" => &SerSlot::<22, _>(*ephemeral_1h_input_tokens),
+        )
     }
 }
 
@@ -2581,15 +2568,22 @@ impl Serialize for Usage {
         )?;
         s.serialize_field(
             "cache_creation",
-            &SerOptCacheCreation(cache_creation.as_ref()),
+            &SerSlot::<35, _>(cache_creation.as_ref().map(SerCacheCreation)),
         )?;
-        if let Some(server_tool_use) = server_tool_use {
+        if server_tool_use.is_some() {
             s.serialize_field("server_tool_use", server_tool_use)?;
+        } else {
+            s.skip_field("server_tool_use")?;
         }
         s.serialize_field("service_tier", &SerSlot::<23, _>(service_tier.as_deref()))?;
         s.serialize_field("inference_geo", &SerSlot::<24, _>(inference_geo.as_deref()))?;
         if let Some(details) = output_tokens_details {
-            s.serialize_field("output_tokens_details", &SerOutputTokensDetails(details))?;
+            s.serialize_field(
+                "output_tokens_details",
+                &Some(SerOutputTokensDetails(details)),
+            )?;
+        } else {
+            s.skip_field("output_tokens_details")?;
         }
         s.end()
     }
@@ -2698,39 +2692,6 @@ pub enum MessageStreamEvent {
     Error { error: ErrorResponse },
 }
 
-#[cold]
-#[inline(never)]
-fn serialize_cold_stream_event<S: serde::Serializer>(
-    event: &MessageStreamEvent,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match event {
-        MessageStreamEvent::MessageStart { message } => {
-            ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_start", "message" => message)
-        }
-        MessageStreamEvent::MessageDelta { delta, usage } => {
-            ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_delta", "delta" => delta, "usage" => usage)
-        }
-        MessageStreamEvent::MessageStop => {
-            ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_stop")
-        }
-        MessageStreamEvent::ContentBlockStart {
-            index,
-            content_block,
-        } => {
-            ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_start", "index" => index, "content_block" => content_block)
-        }
-        MessageStreamEvent::ContentBlockStop { index } => {
-            ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_stop", "index" => index)
-        }
-        MessageStreamEvent::Ping => ser_obj!(serializer, "MessageStreamEvent"; "type" => "ping"),
-        MessageStreamEvent::Error { error } => {
-            ser_obj!(serializer, "MessageStreamEvent"; "type" => "error", "error" => error)
-        }
-        MessageStreamEvent::ContentBlockDelta { .. } => event.serialize(serializer),
-    }
-}
-
 impl Serialize for MessageStreamEvent {
     #[inline]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -2738,7 +2699,28 @@ impl Serialize for MessageStreamEvent {
             Self::ContentBlockDelta { index, delta } => {
                 ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<26, _>("content_block_delta"), "index" => &SerSlot::<27, _>(*index), "delta" => &SerSlot::<33, _>(delta))
             }
-            _ => serialize_cold_stream_event(self, serializer),
+            Self::MessageStart { message } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_start", "message" => message)
+            }
+            Self::MessageDelta { delta, usage } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_delta", "delta" => delta, "usage" => usage)
+            }
+            Self::MessageStop => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_stop")
+            }
+            Self::ContentBlockStart {
+                index,
+                content_block,
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_start", "index" => index, "content_block" => content_block)
+            }
+            Self::ContentBlockStop { index } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_stop", "index" => index)
+            }
+            Self::Ping => ser_obj!(serializer, "MessageStreamEvent"; "type" => "ping"),
+            Self::Error { error } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "error", "error" => error)
+            }
         }
     }
 }
