@@ -5215,5 +5215,29 @@ mod tests {
                 .unwrap();
             assert_eq!(got, want, "stale key fallback {dtype}");
         }
+
+        // F32Formula::for_table refuses any single-field mismatch (scale, offset[0..3], divisor[0..3]).
+        let base_norm = proc_b.transforms.norm;
+        let base_table = proc_b.transforms.table;
+        let mut s_norm = base_norm;
+        s_norm.scale *= 2.0;
+        assert!(
+            F32Formula::for_table(&s_norm, &base_table).is_none(),
+            "scale mismatch must refuse F32Formula"
+        );
+        for channel in 0..3 {
+            let mut o_norm = base_norm;
+            o_norm.offset[channel] += 0.5;
+            assert!(
+                F32Formula::for_table(&o_norm, &base_table).is_none(),
+                "offset[{channel}] mismatch must refuse F32Formula"
+            );
+            let mut d_norm = base_norm;
+            d_norm.divisor[channel] *= 2.0;
+            assert!(
+                F32Formula::for_table(&d_norm, &base_table).is_none(),
+                "divisor[{channel}] mismatch must refuse F32Formula"
+            );
+        }
     }
 }
