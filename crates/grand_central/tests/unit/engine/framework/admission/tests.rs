@@ -44,6 +44,7 @@ mod drift;
 mod follows;
 mod index;
 mod interleaved;
+mod join_scope;
 mod limited;
 mod load_gates;
 pub(super) mod load_panics;
@@ -2430,7 +2431,6 @@ async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_
         [1],
     );
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
-    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
     let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
     admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
@@ -2441,7 +2441,7 @@ async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_
     }
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t0);
     let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
     assert_eq!(
         empty_reads, 0,
@@ -2550,7 +2550,7 @@ async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_
     monitor.flush_pushed_for_test();
     admitted.reported(&monitor.load_snapshot(), &clock, t5);
     drop(list_rejoin);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t5);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t5);
 
     let t6 = t5 + Duration::from_secs(1);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t6);
@@ -2640,7 +2640,6 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
         [1],
     );
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
-    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
     let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
     admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
@@ -2648,7 +2647,7 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
 
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t0);
     assert_eq!(
         admitted.valid_through.load(Relaxed),
         u64::MAX,
@@ -2679,8 +2678,8 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     admitted.refresh(&clock, t_old);
     assert_eq!(
         admitted.kept.lock().expiries.len(),
-        EXISTING * 2,
-        "refresh at a retired deadline must not run restate_expired or pop obsolete entries"
+        EXISTING,
+        "retired deadlines are cleared on join and refresh does not duplicate them"
     );
 
     let t2 = t1 + MAX_AGE + Duration::from_secs(1);
@@ -2693,7 +2692,7 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     admitted.swept(&clock, t2);
 
     drop(list_rejoin);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t2);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t2);
     let t3 = t2 + Duration::from_secs(1);
     for worker in &workers {
         monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t3);
@@ -2795,7 +2794,6 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     }
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
     let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
-    let lim_c = admitted.load_limits(2, "model-c").expect("admission c");
     let list_a: Arc<[Arc<dyn Worker>]> = retired.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
     let list_b: Arc<[Arc<dyn Worker>]> = Arc::from(live.clone());
@@ -2820,8 +2818,8 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
 
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_c, 0, (&empty, &[], None), None, &clock, t2);
-    assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t2);
+    assert_eq!(admitted.kept.lock().expiries.len(), 2);
     assert!(admitted.valid_through.load(Relaxed) < clock.micros(t1 + MAX_AGE));
 
     let restates_live1 = admitted
@@ -2861,12 +2859,12 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     );
     assert_eq!(
         admitted.kept.lock().expiries.len(),
-        RETIRED + 2,
-        "refreshing a live expiry must not drain retired future deadlines from expiries"
+        2,
+        "refreshing a live expiry must keep only the live entries in expiries"
     );
 
     admitted.refresh(&clock, t1 + MAX_AGE + Duration::from_millis(1));
-    assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
+    assert_eq!(admitted.kept.lock().expiries.len(), 2);
     assert_eq!(
         admitted
             .verdicts(&lim_b, Some(-100))
@@ -2885,8 +2883,8 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
     assert_eq!(
         admitted.kept.lock().expiries.len(),
-        RETIRED + 2,
-        "second live expiry before sweep must still leave retired entries for sweep"
+        2,
+        "second live expiry before sweep still leaves pruning to sweep"
     );
 
     admitted.swept(&clock, t2 + MAX_AGE + Duration::from_millis(10));
