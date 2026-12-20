@@ -1,8 +1,8 @@
-//! Each family the scan finds in the product's sources has one line in `published_series.txt`, whose
-//! header explains the line. The scan reads a record's family from a literal, a constant or the calls
-//! of a local closure (`closure_calls`). A record whose family it cannot read leaves no mark, while
-//! such a description macro fails the test.
-//! Run: `cargo test -p smg-gateway-tests --test catalogue_tests`.
+//! `published_series.txt` lists each family the scan finds in the product's sources, one per line
+//! in the format its header describes.
+//! The scan matches record arguments against `FAMILY_NAME` directly or through `closure_calls`.
+//! If a name cannot be resolved, the scan skips the record but fails on a description macro.
+//! Run `cargo test -p smg-gateway-tests --test catalogue_tests`.
 
 #![expect(clippy::expect_used, reason = "test failures should panic")]
 
@@ -25,7 +25,8 @@ const KEPT_LIST: &str = "model_gateway/integration/tests/catalogue/published_ser
 const SOURCE_ROOTS: &[&str] = &["model_gateway/src", "crates"];
 const FORMAT_OPEN: char = '\x01';
 const FORMAT_CLOSE: char = '\x02';
-/// A literal or a constant, with or without its module path, that ends the family's argument.
+/// Match a lowercase string literal or an uppercase constant name with an optional lowercase path.
+/// Require the whole argument so `NAME.trim()` cannot pass for `NAME`.
 const FAMILY_NAME: &str =
     r#"^\s*(?:"([a-z][a-z0-9_]*)"|(?:[a-z_][a-z0-9_]*::)*([A-Z][A-Z0-9_]*))\s*(?:[,;)}]|\z)"#;
 
@@ -561,7 +562,7 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
     }
     assert!(
         unread.is_empty(),
-        "descriptions whose family is neither a literal nor a constant of one value: {unread:?}"
+        "the catalogue scan could not resolve family names in {unread:?}"
     );
     let record = Regex::new(
         r"(?x) \b(counter|gauge|histogram)!\(
@@ -602,7 +603,9 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
     families
 }
 
-/// A placeholder reads the last assignment to the nearest binding, or a constant if unbound.
+/// Track simple assignments to the nearest recognized `let`. A `for` variable is not recognized, so
+/// an assignment to it counts for an outer `let` of the same name.
+/// Without a matching `let`, return the placeholder name for constant lookup.
 fn visible_binding<'a>(before: &'a str, variable: &'a str, tokens: &Regex) -> &'a str {
     let mut scopes = vec![None];
     for token in tokens.captures_iter(before) {
@@ -706,8 +709,7 @@ fn closing_delimiter(text: &str, open: char, close: char) -> usize {
     text.len()
 }
 
-/// Every Rust source of the published crates, outside tests, benches and examples, as
-/// (path, product code).
+/// Scan `SOURCE_ROOTS`, including unpublished crates, but skip test, bench and example paths.
 fn product_sources(root: &Path) -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
     for sub in SOURCE_ROOTS {
