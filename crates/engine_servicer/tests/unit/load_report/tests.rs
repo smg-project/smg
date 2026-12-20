@@ -306,14 +306,13 @@ fn rank_windows_keys_configured_and_handshake_limits_by_managed_rank_id() {
     let lone = [ConnectedEngine {
         engine_id: EngineId::from_engine_index(1),
         ready_response: EngineCoreReadyResponse {
-            data_parallel_rank: 1,
+            data_parallel_rank: 0,
             max_num_seqs: 48,
             ..default_ready_response()
         },
     }];
-    assert_eq!(rank_windows(&lone, 64, 1).get(&1), Some(&64));
-    assert_eq!(rank_windows(&lone, 0, 1).get(&1), Some(&48));
-    assert_eq!(rank_windows(&lone, 64, 1).get(&0), None);
+    assert_eq!(rank_windows(&lone, 64, 1), BTreeMap::from([(1, 64)]));
+    assert_eq!(rank_windows(&lone, 0, 1), BTreeMap::from([(1, 48)]));
 
     let duplicate = [
         ConnectedEngine {
