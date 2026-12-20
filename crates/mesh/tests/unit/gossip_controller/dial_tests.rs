@@ -2469,6 +2469,31 @@ fn odd_round_restart_hints_do_not_starve_a_join_peer() {
     });
     assert_eq!(short, ["init_peer", "gone", "init_peer_1"]);
 
+    let turns = [
+        (&nobody, 0u64),
+        (&nobody, 1),
+        (&restart, 2),
+        (&restart, 3),
+        (&restart, 4),
+    ];
+    let mut cursor = 0;
+    let picks = turns.map(|(targets, round)| {
+        node.peer_to_dial(targets, round, &empty, &mut cursor)
+            .expect("a peer")
+            .node
+            .name
+    });
+    assert_eq!(
+        picks,
+        [
+            "init_peer",
+            "init_peer_1",
+            "init_peer",
+            "gone",
+            "init_peer_1",
+        ]
+    );
+
     let three = GossipController::new(
         Arc::new(RwLock::new(BTreeMap::new())),
         "127.0.0.1:9".parse().unwrap(),
