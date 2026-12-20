@@ -864,6 +864,67 @@ fn every_cell_of_the_crate_reads_and_checks() {
 }
 
 #[test]
+fn ended_after_on_realistic_workers_runs_a_decode_pass() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let mut violations = Vec::new();
+    for dir in find(&root).unwrap() {
+        let loaded = load(&root, &dir).unwrap_or_else(|error| panic!("{error:#}"));
+        let realistic = loaded.cell.workers.iter().any(|worker| {
+            worker
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "--engine" && pair[1] == "realistic")
+                || worker.args.iter().any(|arg| arg == "--engine=realistic")
+        });
+        if !realistic {
+            continue;
+        }
+        let sends: BTreeMap<&str, &SendStep> = loaded
+            .cell
+            .script
+            .iter()
+            .filter_map(|step| match step {
+                Step::Send(send) => Some((send.name.as_str(), send)),
+                _ => None,
+            })
+            .collect();
+        for entry in &loaded.cell.expect {
+            let Expectation::Answers(answers) = &entry.expectation else {
+                continue;
+            };
+            let expects_ok = match answers.only {
+                Some(status) => (200..300).contains(&status),
+                None => match &answers.status {
+                    Statuses::Every(status) => (200..300).contains(status),
+                    Statuses::Counted(counts) => {
+                        counts.keys().any(|status| (200..300).contains(status))
+                    }
+                },
+            };
+            if answers.ended_after.is_none() || !expects_ok {
+                continue;
+            }
+            let Some(send) = sends.get(answers.of.as_str()) else {
+                continue;
+            };
+            let Some(body) = send.body.as_ref() else {
+                continue;
+            };
+            let max_tokens = ["max_completion_tokens", "max_tokens", "max_new_tokens"]
+                .iter()
+                .find_map(|key| body.get(*key).and_then(Value::as_u64));
+            if let Some(tokens) = max_tokens.filter(|&tokens| tokens <= 1) {
+                violations.push(format!(
+                    "{}: `{}` checks `ended_after` with only {tokens} output token(s)",
+                    loaded.name, send.name
+                ));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+}
+
+#[test]
 fn an_answers_header_that_no_answer_can_carry_is_refused() {
     for rule in ["{ present: false }", "\"1\""] {
         let refused = refusal(&edited(

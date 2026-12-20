@@ -1,7 +1,7 @@
 shows: While the load limit is crossed, a request whose band no queue takes is placed at once, and a request of a queue's band is held.
 
 workers:
-  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  # The prefill gives the first output token; each later one takes a 250 ms decode pass.
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
@@ -36,7 +36,7 @@ script:
   - send:
       as: bulk
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers:
