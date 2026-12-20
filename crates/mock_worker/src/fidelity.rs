@@ -277,7 +277,7 @@ fn eval(kind: Kind, both_ok: &[(&RequestRow, &RequestRow)], status: Option<f64>)
             })
             .and_then(|(s, n)| (n > 0).then(|| s / n as f64)),
         CachedMae => mean_of(both_ok.iter().filter_map(|&(r, c)| {
-            let (rc, cc, rp) = (r.u32s[2]?, c.u32s[2]?, r.u32s[0]?);
+            let (rc, cc, rp, _cp) = (r.u32s[2]?, c.u32s[2]?, r.u32s[0]?, c.u32s[0]?);
             (rp > 0).then(|| (f64::from(cc) - f64::from(rc)).abs() / f64::from(rp))
         })),
         ReuseDiff => {
@@ -345,6 +345,15 @@ pub fn parse_bounds(raw: &[String]) -> Result<Vec<(&'static str, f64)>, String> 
     Ok(out)
 }
 
+fn fmt_val(x: f64, prec: usize) -> String {
+    let s = format!("{x:.prec$}");
+    if x != 0.0 && s.parse::<f64>().ok() == Some(0.0) {
+        format!("{x:.2e}")
+    } else {
+        s
+    }
+}
+
 pub fn evaluate_gate(measures: &[Measure], bounds: &[(&'static str, f64)]) -> (i32, Vec<String>) {
     let mut failures = Vec::new();
     for &(metric, max) in bounds {
@@ -353,7 +362,7 @@ pub fn evaluate_gate(measures: &[Measure], bounds: &[(&'static str, f64)]) -> (i
             .find(|m| m.metric == metric)
             .and_then(|m| m.value);
         if !val.is_some_and(|v| v.abs() <= max * (1.0 + GATE_REL_EPS)) {
-            let got = val.map_or_else(|| "na".to_string(), |v| format!("{v:.4}"));
+            let got = val.map_or_else(|| "na".to_string(), |v| fmt_val(v, 4));
             failures.push(format!("{metric}={got} exceeds max {max}"));
         }
     }
@@ -361,10 +370,8 @@ pub fn evaluate_gate(measures: &[Measure], bounds: &[(&'static str, f64)]) -> (i
 }
 
 pub fn format_result_line(m: &Measure) -> String {
-    let f = |v: Option<f64>| match v {
-        None => "na".into(),
-        Some(x) => format!("{x:.p$}", p = if m.unit == "pct" { 2 } else { 4 }),
-    };
+    let prec = if m.unit == "pct" { 2 } else { 4 };
+    let f = |v: Option<f64>| v.map_or_else(|| "na".to_string(), |x| fmt_val(x, prec));
     let (v, n, name, unit) = (f(m.value), f(m.noise), m.metric, m.unit);
     format!("RESULT metric={name} value={v} unit={unit} noise={n}")
 }
@@ -465,12 +472,16 @@ mod tests {
             "w3.csv",
         )
         .expect("w3");
+        assert!(compare(&w1, &w1, Some(&w1)).is_ok());
         assert!(compare(&w1, &w2, None)
             .expect_err("ts")
             .contains("trace_ts_ms 100 vs 900"));
         assert!(compare(&w1, &w3, None)
             .expect_err("len")
             .contains("trace_input_length 512 vs 1024"));
+        assert!(compare(&w1, &w1, Some(&w2))
+            .expect_err("repeat")
+            .contains("(reference vs reference-repeat)"));
     }
 
     #[test]
@@ -491,11 +502,20 @@ mod tests {
         approx(val(&rep, "prompt_tokens_mismatch"), 0.5);
         approx(val(&rep, "itl_mean_p50_rel_err"), 0.0);
 
-        // `prompt_tokens=0` on ok rows is missing (e.g. streams without usage), not a match.
+        // `prompt_tokens=0` on ok rows is missing (e.g. streams without usage), not a match or cache miss.
         let z = parse("0,ok,0,10,0,10.0,100.0,5.0\n");
         let zrep = compare(&z, &z, None).expect("z");
         assert_eq!(val(&zrep, "prompt_tokens_mismatch"), None);
         assert!(zrep.counts.missing_cells.contains(&("prompt_tokens", 1)));
+        let ref_u = parse("0,ok,1000,10,800,10.0,100.0,5.0\n1,ok,1000,10,800,10.0,100.0,5.0\n");
+        let cand_u = parse("0,ok,1000,10,800,10.0,100.0,5.0\n1,ok,0,10,0,10.0,100.0,5.0\n");
+        approx(
+            val(
+                &compare(&ref_u, &cand_u, None).expect("partial usage"),
+                "cached_tokens_mae_share",
+            ),
+            0.0,
+        );
 
         // Zero reference timing paired with non-zero candidate yields `na` MAPE and fails `--max`.
         let zr = parse("0,ok,100,10,0,10.0,100.0,0.00\n1,ok,100,10,0,10.0,100.0,5.00\n");
@@ -562,6 +582,19 @@ mod tests {
             evaluate_gate(&compare(&r, &r, None).expect("st").measures, &st_b).0,
             0
         );
+        let tiny = Measure {
+            metric: "status_mismatch",
+            value: Some(1.0 / 25_000.0),
+            unit: "ratio",
+            noise: None,
+        };
+        assert_eq!(
+            format_result_line(&tiny),
+            "RESULT metric=status_mismatch value=4.00e-5 unit=ratio noise=na"
+        );
+        let (code, fails) = evaluate_gate(&[tiny], &st_b);
+        assert_eq!(code, 1);
+        assert!(fails[0].contains("4.00e-5"), "{}", fails[0]);
         assert!(parse_bounds(&["no_such=5".to_string()])
             .expect_err("unknown")
             .contains("ttft_p50_rel_err"));
