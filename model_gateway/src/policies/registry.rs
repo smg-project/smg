@@ -1461,10 +1461,20 @@ impl PolicyRegistry {
         model_id: &str,
         worker_urls: &HashSet<String>,
     ) {
-        if self.clear_via_mesh(Some(model_id), worker_urls.iter().map(String::as_str)) {
+        if worker_urls.is_empty() {
             return;
         }
-        for policy in self.policies_for_model(model_id) {
+        let policies = self.policies_for_model(model_id);
+        if let Some(adapter) = self.mesh_tree_sync.read().clone() {
+            let refs: Vec<&str> = worker_urls.iter().map(String::as_str).collect();
+            adapter.clear_local_batch(Some(model_id), &refs, || {
+                for ca in policies.iter().filter_map(|p| as_cache_aware(p.as_ref())) {
+                    ca.remove_workers_from_model_local(model_id, worker_urls);
+                }
+            });
+            return;
+        }
+        for policy in policies {
             if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
                 cache_aware.remove_workers_from_model(model_id, worker_urls);
                 debug!(
@@ -1486,7 +1496,13 @@ impl PolicyRegistry {
         if !self.classic || worker_urls.is_empty() {
             return;
         }
-        if self.clear_via_mesh(None, worker_urls.iter().map(String::as_str)) {
+        if let Some(adapter) = self.mesh_tree_sync.read().clone() {
+            let refs: Vec<&str> = worker_urls.iter().map(String::as_str).collect();
+            adapter.clear_local_batch(None, &refs, || {
+                for url in worker_urls {
+                    self.clear_worker_local(None, url);
+                }
+            });
             return;
         }
         let mut policies = Vec::new();
@@ -1500,16 +1516,6 @@ impl PolicyRegistry {
                 cache_aware.clear_worker_cache(url);
             }
         }
-    }
-
-    fn clear_via_mesh<'a>(&self, m: Option<&str>, urls: impl IntoIterator<Item = &'a str>) -> bool {
-        if let Some(a) = self.mesh_tree_sync.read().clone() {
-            for url in urls {
-                a.clear_local(m, url, || self.clear_worker_local(m, url));
-            }
-            return true;
-        }
-        false
     }
 
     pub(crate) fn clear_worker_local(&self, m: Option<&str>, url: &str) {

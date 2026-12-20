@@ -45,9 +45,7 @@ use super::{
 };
 use crate::{
     config::CacheIndexKind,
-    mesh::adapters::tree_sync::{
-        RepairEntry, TenantEpochs, TreeDelta, TreeRepairPage, TreeSyncAdapter,
-    },
+    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
 };
@@ -374,7 +372,6 @@ pub struct CacheAwarePolicy {
     pool_table_building: AtomicBool,
     mesh_attached: AtomicBool,
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
-    tenant_epochs: ArcSwap<TenantEpochs>,
     placement_index: Arc<ModelPlacements>,
 }
 
@@ -507,7 +504,6 @@ impl CacheAwarePolicy {
             pool_table_building: AtomicBool::new(false),
             mesh_attached: AtomicBool::new(false),
             mesh_tree_sync: RwLock::new(None),
-            tenant_epochs: ArcSwap::from_pointee(TenantEpochs::default()),
             placement_index,
         }
     }
@@ -599,13 +595,6 @@ impl CacheAwarePolicy {
     pub fn set_mesh_tree_sync(&self, adapter: Option<Arc<TreeSyncAdapter>>) {
         let attached = adapter.is_some();
         let mut guard = self.mesh_tree_sync.write();
-        let next = adapter
-            .as_ref()
-            .map_or_else(Arc::default, |a| Arc::clone(&a.epochs));
-        let prev = self.tenant_epochs.swap(Arc::clone(&next));
-        if !Arc::ptr_eq(&prev, &next) {
-            next.merge_from(&prev);
-        }
         *guard = adapter;
         // Stored under the guard, so a reader holding the lock sees the flag match the adapter.
         self.mesh_attached.store(attached, Ordering::Relaxed);
@@ -727,16 +716,12 @@ impl CacheAwarePolicy {
         self.clear_worker_cache(url);
     }
 
-    fn run_clear(&self, model: Option<&str>, url: &str) {
-        let local = || self.clear_worker(model, url);
-        match self.mesh_tree_sync.read().clone() {
-            Some(a) => a.clear_local(model, url, local),
-            None => self.tenant_epochs.load().advance(model, url, None, local),
-        };
-    }
-
     pub(crate) fn clear_worker_cache(&self, url: &str) {
-        self.run_clear(None, url);
+        if let Some(adapter) = self.mesh_tree_sync.read().clone() {
+            adapter.clear_local_batch(None, &[url], || self.clear_worker_cache_local(url));
+        } else {
+            self.clear_worker_cache_local(url);
+        }
     }
 
     fn clear_worker_cache_local(&self, url: &str) {
@@ -754,12 +739,24 @@ impl CacheAwarePolicy {
     }
 
     pub(crate) fn remove_workers_from_model(&self, model_id: &str, worker_urls: &HashSet<String>) {
-        for url in worker_urls {
-            self.run_clear(Some(model_id), url);
+        if worker_urls.is_empty() {
+            return;
+        }
+        if let Some(adapter) = self.mesh_tree_sync.read().clone() {
+            let refs: Vec<&str> = worker_urls.iter().map(String::as_str).collect();
+            adapter.clear_local_batch(Some(model_id), &refs, || {
+                self.remove_workers_from_model_local(model_id, worker_urls);
+            });
+        } else {
+            self.remove_workers_from_model_local(model_id, worker_urls);
         }
     }
 
-    fn remove_workers_from_model_local(&self, model_id: &str, worker_urls: &HashSet<String>) {
+    pub(crate) fn remove_workers_from_model_local(
+        &self,
+        model_id: &str,
+        worker_urls: &HashSet<String>,
+    ) {
         let model_id = normalize_model_key(model_id);
         let tenants: Vec<TenantId> = worker_urls
             .iter()
@@ -3087,8 +3084,11 @@ impl CacheAwarePolicy {
         let aligned = tree.aligned_len(keyed.len());
         let path_hash = (self.mesh_attached() && aligned > 0)
             .then(|| kv_index::hash_token_path(&keyed[..aligned]));
+        let mesh = path_hash.and_then(|_| self.mesh_tree_sync.read().clone());
 
         let mut selected_idx: Option<usize> = None;
+        let mut insert_epoch = 0u64;
+        let _clear_read = mesh.as_ref().map(|a| a.epochs.read_guard());
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched = result.matched_token_count.saturating_sub(marker_len);
             let input = result.input_token_count.saturating_sub(marker_len);
@@ -3120,8 +3120,15 @@ impl CacheAwarePolicy {
                     info,
                 )
             };
-            selected_idx.map(|idx| workers[idx].url())
+            selected_idx.map(|idx| {
+                let url = workers[idx].url();
+                if let Some(adapter) = &mesh {
+                    insert_epoch = adapter.epochs.lookup(Some(model_id), url, false);
+                }
+                url
+            })
         });
+        drop(_clear_read);
 
         let matched_tokens = result.matched_token_count.saturating_sub(marker_len);
         let holds = self.log_tree_decision(
@@ -3149,7 +3156,7 @@ impl CacheAwarePolicy {
                     tree_kind: TreeKind::Token,
                     node_hash,
                     worker_url: workers[idx].url().to_string(),
-                    epoch: 0,
+                    epoch: insert_epoch,
                 },
             );
         }
@@ -3179,6 +3186,9 @@ impl CacheAwarePolicy {
         let input_bytes = body.len();
         let mut matched_bytes_out = 0usize;
         let mut selected_idx: Option<usize> = None;
+        let mut insert_epoch = 0u64;
+        let mesh = path_hash.and_then(|_| self.mesh_tree_sync.read().clone());
+        let _clear_read = mesh.as_ref().map(|a| a.epochs.read_guard());
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched_chars = result.matched_char_count.saturating_sub(marker_len);
             let matched = if matched_chars == 0 {
@@ -3220,8 +3230,15 @@ impl CacheAwarePolicy {
                     info,
                 )
             };
-            selected_idx.map(|idx| workers[idx].url())
+            selected_idx.map(|idx| {
+                let url = workers[idx].url();
+                if let Some(adapter) = &mesh {
+                    insert_epoch = adapter.epochs.lookup(Some(model_id), url, false);
+                }
+                url
+            })
         });
+        drop(_clear_read);
 
         let holds = self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),
@@ -3248,7 +3265,7 @@ impl CacheAwarePolicy {
                     tree_kind: TreeKind::String,
                     node_hash,
                     worker_url: workers[idx].url().to_string(),
-                    epoch: 0,
+                    epoch: insert_epoch,
                 },
             );
         }

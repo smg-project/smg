@@ -364,6 +364,10 @@ async fn flush_and_model_removal_publish_durable_tree_clear_crdt_watermarks() {
         "MeshAdapters::start must register the durable tree:clear: CRDT namespace"
     );
 
+    let origin = kv_index::hash_node_path("node-a");
+    let worker_key = format!("tree:clear:w:{origin:016x}:http://w1:8000");
+    let model_key = format!("tree:clear:m:{origin:016x}:retired-model\x1fhttp://w2:8000");
+
     policy_registry.clear_cache_for_workers(&["http://w1:8000".to_string()]);
     let round1 = mesh.collect_round_batch();
     assert!(
@@ -371,7 +375,7 @@ async fn flush_and_model_removal_publish_durable_tree_clear_crdt_watermarks() {
             .crdt_ops
             .operations()
             .iter()
-            .any(|op| op.key() == "tree:clear:w:http://w1:8000"),
+            .any(|op| op.key() == worker_key),
         "flush_cache must publish durable worker clear watermark"
     );
     let round2 = mesh.collect_round_batch();
@@ -380,7 +384,7 @@ async fn flush_and_model_removal_publish_durable_tree_clear_crdt_watermarks() {
             .crdt_ops
             .operations()
             .iter()
-            .any(|op| op.key() == "tree:clear:w:http://w1:8000"),
+            .any(|op| op.key() == worker_key),
         "CRDT clear watermark must persist across rounds"
     );
 
@@ -394,7 +398,7 @@ async fn flush_and_model_removal_publish_durable_tree_clear_crdt_watermarks() {
             .crdt_ops
             .operations()
             .iter()
-            .any(|op| op.key() == "tree:clear:m:retired-model\x1fhttp://w2:8000"),
+            .any(|op| op.key() == model_key),
         "production worker removal must publish model-scoped clear watermark"
     );
 

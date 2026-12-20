@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -30,6 +30,7 @@ pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
 pub(crate) const REPAIR_PAGE_PREFIX: &str = "tree:page:";
 pub(crate) const TREE_CLEAR_PREFIX: &str = "tree:clear:";
 pub(crate) const TENANT_DELTA_PREFIX: &str = PREFIX;
+const STARTUP_CLOCK_SKEW_MS: u64 = 5_000;
 
 const TREE_REPAIR_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -62,8 +63,7 @@ pub struct TreeDelta {
     pub tree_kind: TreeKind,
     pub node_hash: u64,
     pub worker_url: String,
-    /// Reserved for intra-batch ordering. Keep this slot for wire compatibility.
-    /// Producers may send zero while receivers only log the epoch.
+    /// Monotonic clear generation: `0` before any clear, or the HLC clear epoch thereafter.
     pub epoch: u64,
 }
 
@@ -327,87 +327,185 @@ impl RepairProgress {
 
 type EpochMap = std::collections::HashMap<String, (u64, std::collections::HashMap<String, u64>)>;
 
+fn unix_now_ms() -> u64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    ms.min((1u128 << 48) - 1) as u64
+}
+
+fn is_publishable(model_id: Option<&str>, url: &str) -> bool {
+    !url.is_empty()
+        && !matches!(
+            url.split_once("://").map(|(s, _)| s),
+            Some("ipc" | "tcp" | "inproc")
+        )
+        && (model_id.is_none() || !url.contains(POOL_MODEL_SEPARATOR))
+}
+
 fn parse_clear_key(key: &str) -> Option<(Option<&str>, &str)> {
-    let rest = key.strip_prefix(TREE_CLEAR_PREFIX)?;
-    if let Some(w) = rest.strip_prefix("w:") {
-        return (!w.is_empty()).then_some((None, w));
+    let (tag, body) = key.strip_prefix(TREE_CLEAR_PREFIX)?.split_once(':')?;
+    let (origin, rest) = body.split_once(':')?;
+    if origin.len() != 16 || !origin.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    let (m, w) = rest.strip_prefix("m:")?.rsplit_once(POOL_MODEL_SEPARATOR)?;
-    (!m.is_empty() && !w.is_empty()).then_some((Some(m), w))
+    let (m, w) = match tag {
+        "w" => (None, rest),
+        "m" => rest
+            .rsplit_once(POOL_MODEL_SEPARATOR)
+            .map(|(m, w)| (Some(m), w))?,
+        _ => return None,
+    };
+    (m.is_none_or(|m| !m.is_empty()) && is_publishable(m, w)).then_some((m, w))
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct TenantEpochs {
     salt: u16,
-    // Lock order: `clear_gate` before `maps`. Hot-path reads touch only `maps`.
+    has_clears: AtomicBool,
+    // Lock order: `clear_gate` before `maps` and tree locks. Never nested.
     clear_gate: parking_lot::RwLock<()>,
     maps: parking_lot::RwLock<EpochMap>,
 }
 
 impl TenantEpochs {
-    fn record(maps: &mut EpochMap, m: Option<&str>, w: &str, e: u64) {
-        let (all, per) = maps.entry(w.to_string()).or_default();
-        if let Some(m) = m {
-            if e > *all {
-                let s = per.entry(m.to_string()).or_default();
-                *s = (*s).max(e);
+    fn record(maps: &mut EpochMap, model: Option<&str>, url: &str, epoch: u64) {
+        let (all, per) = maps.entry(url.to_string()).or_default();
+        if let Some(m) = model {
+            if epoch > *all {
+                let slot = per.entry(m.to_string()).or_default();
+                *slot = (*slot).max(epoch);
             }
         } else {
-            *all = (*all).max(e);
+            *all = (*all).max(epoch);
             per.retain(|_, v| *v > *all);
         }
     }
 
-    pub(crate) fn lookup(&self, m: Option<&str>, w: &str, any_model: bool) -> u64 {
-        let m = m.map(normalize_model_key);
-        self.maps.read().get(w).map_or(0, |(all, per)| match m {
+    fn lookup_in(maps: &EpochMap, model: Option<&str>, url: &str, any_model: bool) -> u64 {
+        maps.get(url).map_or(0, |(all, per)| match model {
             Some(m) => per.get(m).copied().unwrap_or(0).max(*all),
             None if any_model => per.values().copied().fold(*all, u64::max),
             None => *all,
         })
     }
 
-    pub(crate) fn advance(
-        &self,
-        m: Option<&str>,
-        w: &str,
-        r: Option<u64>,
-        f: impl FnOnce(),
-    ) -> u64 {
-        if w.is_empty() || (m.is_some() && w.contains(POOL_MODEL_SEPARATOR)) {
-            return 0;
-        }
-        let m = m.map(normalize_model_key);
-        let _gate = self.clear_gate.write();
-        let prev = self.lookup(m, w, r.is_none());
-        let next = match r {
-            Some(e) if e <= prev => return 0,
-            Some(e) => e,
-            None => {
-                let ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis());
-                let wall = ((ms.min((1 << 48) - 1) as u64) << 16) | u64::from(self.salt);
-                prev.saturating_add(1).max(wall)
-            }
-        };
-        f();
-        Self::record(&mut self.maps.write(), m, w, next);
-        next
+    pub(crate) fn read_guard(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.clear_gate.read()
     }
 
-    pub(crate) fn merge_from(&self, other: &Self) {
-        if std::ptr::eq(self, other) {
-            return;
+    pub(crate) fn lookup(&self, model: Option<&str>, url: &str, any_model: bool) -> u64 {
+        if !self.has_clears.load(Ordering::Acquire) {
+            return 0;
         }
+        Self::lookup_in(
+            &self.maps.read(),
+            model.map(normalize_model_key),
+            url,
+            any_model,
+        )
+    }
+
+    pub(crate) fn is_stale(&self, model_id: &str, worker_url: &str, epoch: u64) -> bool {
+        let cleared = self.lookup(Some(model_id), worker_url, false);
+        cleared > 0 && epoch < cleared
+    }
+
+    pub(crate) fn snapshot_for_model(&self, model: &str) -> std::collections::HashMap<String, u64> {
+        if !self.has_clears.load(Ordering::Acquire) {
+            return std::collections::HashMap::new();
+        }
+        let m = normalize_model_key(model);
+        self.maps
+            .read()
+            .iter()
+            .filter_map(|(w, (all, per))| {
+                let ep = per.get(m).copied().unwrap_or(0).max(*all);
+                (ep > 0).then(|| (w.clone(), ep))
+            })
+            .collect()
+    }
+
+    /// Always invokes `purge` once under `clear_gate.write()`; records epochs only for publishable URLs.
+    fn clear_local_batch(
+        &self,
+        model: Option<&str>,
+        urls: &[&str],
+        ns: Option<&CrdtNamespace>,
+        purge: impl FnOnce(),
+    ) -> Vec<(String, u64)> {
+        let model = model.map(normalize_model_key);
         let _gate = self.clear_gate.write();
-        let (src, mut dst) = (other.maps.read(), self.maps.write());
-        for (w, (all, per)) in src.iter() {
-            Self::record(&mut dst, None, w, *all);
-            for (m, &e) in per {
-                Self::record(&mut dst, Some(m), w, e);
+        let mut stored = std::collections::HashMap::<String, u64>::new();
+        if let Some(ns) = ns {
+            for k in ns.keys("") {
+                let Some((km, kw)) = parse_clear_key(&k) else {
+                    continue;
+                };
+                if urls.contains(&kw)
+                    && model
+                        .zip(km)
+                        .is_none_or(|(m, km)| normalize_model_key(km) == m)
+                {
+                    if let Some(ep) = ns
+                        .get(&k)
+                        .and_then(|b| decode_epoch_count(&b))
+                        .map(|d| d.epoch)
+                    {
+                        let slot = stored.entry(kw.to_string()).or_default();
+                        *slot = (*slot).max(ep);
+                    }
+                }
             }
         }
+        let wall_ms = unix_now_ms();
+        let updates: Vec<(String, u64)> = {
+            let maps = self.maps.read();
+            urls.iter()
+                .copied()
+                .filter(|w| is_publishable(model, w))
+                .map(|w| {
+                    let prev = Self::lookup_in(&maps, model, w, true)
+                        .max(stored.get(w).copied().unwrap_or(0));
+                    let tick = (prev >> 16)
+                        .saturating_add(1)
+                        .max(wall_ms)
+                        .min((1u64 << 48) - 1);
+                    (w.to_string(), (tick << 16) | u64::from(self.salt))
+                })
+                .collect()
+        };
+        purge();
+        if !updates.is_empty() {
+            let mut maps = self.maps.write();
+            for (w, ep) in &updates {
+                Self::record(&mut maps, model, w, *ep);
+            }
+            self.has_clears.store(true, Ordering::Release);
+        }
+        updates
+    }
+
+    /// Invokes `purge` only when `epoch` strictly advances the recorded watermark.
+    pub(crate) fn apply_remote_clear(
+        &self,
+        model: Option<&str>,
+        url: &str,
+        epoch: u64,
+        purge: impl FnOnce(),
+    ) -> bool {
+        if !is_publishable(model, url) {
+            return false;
+        }
+        let model = model.map(normalize_model_key);
+        let _gate = self.clear_gate.write();
+        if epoch <= Self::lookup_in(&self.maps.read(), model, url, false) {
+            return false;
+        }
+        purge();
+        Self::record(&mut self.maps.write(), model, url, epoch);
+        self.has_clears.store(true, Ordering::Release);
+        true
     }
 }
 
@@ -418,6 +516,8 @@ pub struct TreeSyncAdapter {
     pub(crate) clear_watermarks: OnceLock<Arc<CrdtNamespace>>,
     pending_deltas: DashMap<String, Vec<TreeDelta>>,
     pub(crate) epochs: Arc<TenantEpochs>,
+    origin_id: u64,
+    started_at_ms: u64,
     tree: Arc<dyn TreeHandle>,
     peers: Arc<dyn PeerList>,
     /// At most one session per `(model_id, tree_kind)`. Further unknown hashes coalesce
@@ -499,6 +599,7 @@ impl TreeSyncAdapter {
             !node_name.is_empty(),
             "TreeSyncAdapter node_name must not be empty",
         );
+        let origin_id = kv_index::hash_node_path(&node_name);
         Arc::new(Self {
             tenant_deltas,
             tree_repair_requests,
@@ -506,9 +607,11 @@ impl TreeSyncAdapter {
             clear_watermarks: OnceLock::new(),
             pending_deltas: DashMap::new(),
             epochs: Arc::new(TenantEpochs {
-                salt: kv_index::hash_node_path(&node_name) as u16,
+                salt: origin_id as u16,
                 ..Default::default()
             }),
+            origin_id,
+            started_at_ms: unix_now_ms(),
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
@@ -660,6 +763,12 @@ impl TreeSyncAdapter {
             delta.node_hash, 0,
             "TreeDelta.node_hash must be non-zero (0 is reserved for GLOBAL_EVICTION_HASH)",
         );
+        if self
+            .epochs
+            .is_stale(model_id, &delta.worker_url, delta.epoch)
+        {
+            return;
+        }
         if let Some(mut pending) = self.pending_deltas.get_mut(model_id) {
             pending.push(delta);
             return;
@@ -672,43 +781,56 @@ impl TreeSyncAdapter {
 
     /// Bumps the clear epoch for `worker_url` (or `(model_id, worker_url)`) and publishes it to `tree:clear:`.
     pub fn on_local_clear(&self, model_id: Option<&str>, worker_url: &str) -> u64 {
-        self.clear_local(model_id, worker_url, || {})
+        self.clear_local_batch(model_id, &[worker_url], || {})
+            .first()
+            .map_or(0, |(_, e)| *e)
     }
 
-    pub(crate) fn clear_local(&self, m: Option<&str>, w: &str, f: impl FnOnce()) -> u64 {
-        let m = m.map(normalize_model_key);
-        let epoch = self.epochs.advance(m, w, None, f);
-        if let Some(ns) = self.clear_watermarks.get().filter(|_| epoch > 0) {
-            let key = m.map_or_else(
-                || format!("{TREE_CLEAR_PREFIX}w:{w}"),
-                |m| format!("{TREE_CLEAR_PREFIX}m:{m}{POOL_MODEL_SEPARATOR}{w}"),
-            );
-            ns.put(&key, encode_epoch_count(epoch, 0).to_vec());
+    pub(crate) fn clear_local_batch(
+        &self,
+        model: Option<&str>,
+        urls: &[&str],
+        purge: impl FnOnce(),
+    ) -> Vec<(String, u64)> {
+        let model = model.map(normalize_model_key);
+        let ns = self.clear_watermarks.get().map(Arc::as_ref);
+        let updates = self.epochs.clear_local_batch(model, urls, ns, purge);
+        if let Some(ns) = ns {
+            for (w, ep) in &updates {
+                let key = match model {
+                    None => format!("{TREE_CLEAR_PREFIX}w:{:016x}:{w}", self.origin_id),
+                    Some(m) => format!(
+                        "{TREE_CLEAR_PREFIX}m:{:016x}:{m}{POOL_MODEL_SEPARATOR}{w}",
+                        self.origin_id
+                    ),
+                };
+                ns.put(&key, encode_epoch_count(*ep, 0).to_vec());
+            }
         }
-        epoch
+        updates
     }
 
     async fn apply_clear_bytes(self: &Arc<Self>, key: &str, bytes: &[u8]) {
         let Some(((m, w), d)) = parse_clear_key(key).zip(decode_epoch_count(bytes)) else {
             return;
         };
-        if d.epoch == 0 || d.epoch <= self.epochs.lookup(m, w, false) {
+        let ep = d.epoch;
+        if ep == 0 || ep <= self.epochs.lookup(m, w, false) {
             return;
         }
-        let (this, m, w, ep) = (
-            Arc::clone(self),
-            m.map(str::to_string),
-            w.to_string(),
-            d.epoch,
-        );
-        let res = tokio::task::spawn_blocking(move || {
-            let n = this.epochs.advance(m.as_deref(), &w, Some(ep), || {
+        if (ep >> 16) < self.started_at_ms.saturating_sub(STARTUP_CLOCK_SKEW_MS) {
+            self.epochs.apply_remote_clear(m, w, ep, || {});
+            return;
+        }
+        let (this, m, w) = (Arc::clone(self), m.map(str::to_string), w.to_string());
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            let applied = this.epochs.apply_remote_clear(m.as_deref(), &w, ep, || {
                 this.tree.clear_worker(m.as_deref(), &w);
             });
-            debug!(worker_url = %Endpoint::redacted_str(&w), epoch = ep, applied = n > 0, "applied tree:clear:");
+            debug!(worker_url = %Endpoint::redacted_str(&w), epoch = ep, applied, "applied tree:clear:");
         })
-        .await;
-        if let Err(err) = res {
+        .await
+        {
             warn!(%err, epoch = ep, "tree:clear: blocking purge failed");
         }
     }
@@ -762,12 +884,20 @@ impl TreeSyncAdapter {
             "remote tenant-delta batch received"
         );
         for delta in &batch {
+            let _read = self.epochs.read_guard();
+            if self
+                .epochs
+                .is_stale(model_id, &delta.worker_url, delta.epoch)
+            {
+                continue;
+            }
             if self.tree.apply_known_remote_insert(
                 model_id,
                 delta.tree_kind,
                 delta.node_hash,
                 &delta.worker_url,
             ) {
+                drop(_read);
                 trace!(
                     model_id,
                     kind = ?delta.tree_kind,
@@ -777,6 +907,7 @@ impl TreeSyncAdapter {
                     "applied remote tenant delta against local tree",
                 );
             } else {
+                drop(_read);
                 debug!(
                     model_id,
                     kind = ?delta.tree_kind,
@@ -826,10 +957,30 @@ impl TreeSyncAdapter {
             );
             return;
         }
-        let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = self
-            .tree
-            .open_repair_stream(&request.model_id, request.tree_kind)
-            .unwrap_or_else(|| Box::new(std::iter::empty()));
+        let (stream, snapshot) = {
+            let _read = self.epochs.read_guard();
+            let stream = self
+                .tree
+                .open_repair_stream(&request.model_id, request.tree_kind)
+                .unwrap_or_else(|| Box::new(std::iter::empty()));
+            let snapshot = self.epochs.snapshot_for_model(&request.model_id);
+            (stream, snapshot)
+        };
+        let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = if snapshot.is_empty() {
+            stream
+        } else {
+            Box::new(stream.map(move |mut entry| {
+                let tenants = match &mut entry {
+                    RepairEntry::String { tenants, .. } | RepairEntry::Token { tenants, .. } => {
+                        tenants
+                    }
+                };
+                for (tenant, epoch) in tenants {
+                    *epoch = snapshot.get(tenant.as_ref()).copied().unwrap_or(0);
+                }
+                entry
+            }))
+        };
 
         let start_skip = decode_cursor(request.cursor.as_deref());
         let mut pager = PagingIter::new(
@@ -950,7 +1101,7 @@ impl TreeSyncAdapter {
     /// The subscription supplies no authenticated sender. Check the live session ID for
     /// this model and tree kind to reject delayed pages from an earlier attempt.
     fn handle_incoming_repair_page(&self, fragments: &[Bytes]) {
-        let Some(page) = decode::<TreeRepairPage>(fragments, |err| {
+        let Some(mut page) = decode::<TreeRepairPage>(fragments, |err| {
             warn!(%err, "failed to decode TreeRepairPage");
         }) else {
             return;
@@ -991,7 +1142,24 @@ impl TreeSyncAdapter {
             return;
         }
 
-        let applied = self.tree.apply_repair_page(&page);
+        let applied = {
+            let _read = self.epochs.read_guard();
+            if self.epochs.has_clears.load(Ordering::Acquire) {
+                page.entries.retain_mut(|e| {
+                    let t = match e {
+                        RepairEntry::String { tenants, .. }
+                        | RepairEntry::Token { tenants, .. } => tenants,
+                    };
+                    t.retain(|(id, ep)| !self.epochs.is_stale(&page.model_id, id, *ep));
+                    !t.is_empty()
+                });
+            }
+            if page.entries.is_empty() {
+                0
+            } else {
+                self.tree.apply_repair_page(&page)
+            }
+        };
         entry
             .applied
             .insert(page.page_index, page.next_cursor.clone());
