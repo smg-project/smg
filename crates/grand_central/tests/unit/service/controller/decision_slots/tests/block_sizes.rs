@@ -815,27 +815,27 @@ fn a_decode_of_frame_checks_only_decode_primary_model_and_not_prefill() {
     serving(
         &bed.store,
         &bed.reads.objects,
-        "prefill-ab",
-        &["model-a", "model-b"],
+        "prefill-ps",
+        &["prefill-primary", "shared-model"],
         Role::Prefill,
         WireModes::HTTP,
     );
     serving(
         &bed.store,
         &bed.reads.objects,
-        "decode-b",
-        &["model-b"],
+        "decode-ds",
+        &["decode-primary", "shared-model"],
         Role::Decode,
         WireModes::HTTP,
     );
     let tables = bed.reads.objects.kv_tables().expect("tables attached");
-    block_size_of_record(&tables, "model-a", Some(256));
-    block_size_of_record(&tables, "model-b", Some(16));
+    block_size_of_record(&tables, "prefill-primary", Some(256));
+    block_size_of_record(&tables, "decode-primary", Some(128));
     let mut decider = deciding(&bed);
     let logs = CapturedLogs::start();
 
     let mut prefill = phased(
-        sized_frame("model-b", 1, proto::HashKind::Token, 0),
+        sized_frame("shared-model", 1, proto::HashKind::Token, 0),
         proto::Phase::Prefill,
     );
     prefill.decode_later = true;
@@ -856,7 +856,7 @@ fn a_decode_of_frame_checks_only_decode_primary_model_and_not_prefill() {
         .dispatched(GATEWAY, lease_id, sent, bed.script.taken));
 
     let mut decode = phased(
-        sized_frame("model-b", 2, proto::HashKind::Token, 16),
+        sized_frame("shared-model", 2, proto::HashKind::Token, 16),
         proto::Phase::Decode,
     );
     decode.decode_of = Some(lease_id.0);
@@ -865,21 +865,125 @@ fn a_decode_of_frame_checks_only_decode_primary_model_and_not_prefill() {
     let after_decode = logs.text();
     assert_eq!(
         after_decode.matches(MISMATCH_LINE).count(),
+        1,
+        "decode_of must check only the decode primary model: {after_decode}"
+    );
+    assert_eq!(
+        after_decode
+            .matches("model=decode-primary frame_block_size=16 recorded_block_size=128")
+            .count(),
+        1,
+        "{after_decode}"
+    );
+    assert_eq!(
+        after_decode.matches("model=prefill-primary").count(),
         0,
-        "decode_of must not check prefill primary model: {after_decode}"
+        "{after_decode}"
     );
 
     let genuine = phased(
-        sized_frame("model-a", 3, proto::HashKind::Token, 16),
+        sized_frame("prefill-primary", 3, proto::HashKind::Token, 16),
         proto::Phase::Prefill,
     );
     answer(&mut decider, &bed, genuine, GATEWAY);
     let after_genuine = logs.text();
     assert_eq!(
         after_genuine
-            .matches("model=model-a frame_block_size=16 recorded_block_size=256")
+            .matches("model=prefill-primary frame_block_size=16 recorded_block_size=256")
             .count(),
         1,
         "{after_genuine}"
+    );
+}
+
+#[test]
+fn repeated_overflow_past_rejection_capacity_stays_lock_free_across_deciders() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    let total = 2 * MAX_MODELS + 1;
+    for index in 0..total {
+        block_size_of_record(&tables, &format!("m-{index}"), Some(256));
+    }
+    let mut first = deciding(&bed);
+    let mut second = deciding(&bed);
+    second.shared = Arc::clone(&first.shared);
+    let logs = CapturedLogs::start();
+
+    for index in 0..MAX_MODELS {
+        let id = u8::try_from(index % 200 + 1).expect("fits in u8");
+        answer(
+            &mut first,
+            &bed,
+            sized_frame(&format!("m-{index}"), id, proto::HashKind::Token, 16),
+            GATEWAY,
+        );
+    }
+    for index in MAX_MODELS..total {
+        let id = u8::try_from(index % 200 + 1).expect("fits in u8");
+        answer(
+            &mut second,
+            &bed,
+            sized_frame(&format!("m-{index}"), id, proto::HashKind::Token, 16),
+            GATEWAY,
+        );
+    }
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), MAX_MODELS);
+    assert_eq!(logs.text().matches(CAP_LINE).count(), 1);
+
+    let last = format!("m-{}", total - 1);
+    let shared = Arc::clone(&second.shared);
+    let taken = bed.script.taken;
+    let held = shared.block_sizes.lock_for_test();
+    let (tx, rx) = std_mpsc::channel();
+    let completed = thread::scope(|scope| {
+        scope.spawn(|| {
+            let handed = second.answer(
+                checked(sized_frame(&last, 230, proto::HashKind::Token, 16)),
+                GATEWAY,
+                taken,
+            );
+            assert!(matches!(handed, wire::Decided::Decision { .. }));
+            let _ = tx.send(());
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        completed
+    });
+    assert_eq!(
+        completed,
+        Ok(()),
+        "overflow model past rejection capacity must stay lock-free"
+    );
+
+    answer(
+        &mut second,
+        &bed,
+        sized_frame("m-0", 231, proto::HashKind::Token, 64),
+        GATEWAY,
+    );
+    let text = logs.text();
+    assert_eq!(
+        text.matches("model=m-0 frame_block_size=64 recorded_block_size=256")
+            .count(),
+        1,
+        "{text}"
+    );
+
+    block_size_of_record(&tables, "m-0", None);
+    answer(
+        &mut second,
+        &bed,
+        sized_frame(&last, 232, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    let after_free = logs.text();
+    assert_eq!(
+        after_free
+            .matches(&format!(
+                "model={last} frame_block_size=16 recorded_block_size=256"
+            ))
+            .count(),
+        1,
+        "{after_free}"
     );
 }

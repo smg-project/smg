@@ -1,7 +1,7 @@
 use std::{mem, sync::Arc};
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::warn;
 
 use crate::worker_host::KvTables;
@@ -9,12 +9,13 @@ use crate::worker_host::KvTables;
 pub(super) const MAX_MODELS: usize = 256;
 pub(super) const MAX_STATED_PER_MODEL: usize = 16;
 
-#[derive(Clone, Copy)]
+type TrackedKeys = Arc<FxHashSet<Arc<str>>>;
+
 enum Handed {
     None,
     Pair(u64),
     ModelCapped(u64),
-    Rejected(u64),
+    Full(TrackedKeys),
 }
 
 #[derive(Default)]
@@ -22,6 +23,7 @@ struct Said {
     map: FxHashMap<Arc<str>, (u64, Vec<u32>, bool)>,
     capped: bool,
     pruned: u32,
+    full_keys: Option<TrackedKeys>,
 }
 
 impl Said {
@@ -35,7 +37,7 @@ impl Said {
         let (rev, suppress_model) = match handed {
             Handed::Pair(rev) => (rev, false),
             Handed::ModelCapped(rev) => (rev, true),
-            Handed::None | Handed::Rejected(_) => return,
+            Handed::None | Handed::Full(_) => return,
         };
         if let Some((k, s, c)) = self.map.get_mut(&*key) {
             if *k != rev {
@@ -63,14 +65,8 @@ impl SharedSaid {
     }
 
     #[cfg(test)]
-    pub(super) fn warn_mismatch_for_test(
-        &self,
-        model: &str,
-        stated: u32,
-        tables: &KvTables,
-        before_prune: impl FnOnce(),
-    ) {
-        let _ = self.warn_mismatch_with(model, stated, tables, before_prune);
+    pub(super) fn warn_mismatch_for_test(&self, m: &str, s: u32, t: &KvTables, f: impl FnOnce()) {
+        let _ = self.warn_mismatch_with(m, s, t, f);
     }
 
     fn prune(said: &mut Said, tables: &KvTables) {
@@ -83,6 +79,7 @@ impl SharedSaid {
                 .is_some_and(|(_, _, r)| r == *rev)
         });
         said.capped &= said.map.len() >= MAX_MODELS;
+        said.full_keys = said.full_keys.take().filter(|_| said.capped);
         said.pruned = epoch;
     }
 
@@ -111,6 +108,7 @@ impl SharedSaid {
         let Some((key, rec, rev)) = tables.block_size_entry(model) else {
             said.map.remove(model);
             said.capped &= said.map.len() >= MAX_MODELS;
+            said.full_keys = said.full_keys.take().filter(|_| said.capped);
             return Handed::None;
         };
         if rec == 0 || stated == rec {
@@ -137,10 +135,16 @@ impl SharedSaid {
         } else if said.map.len() < MAX_MODELS {
             said.map.insert(key, (rev, vec![stated], false));
             (Handed::Pair(rev), None)
-        } else if !mem::replace(&mut said.capped, true) {
-            (Handed::Rejected(rev), Some(MAX_MODELS))
         } else {
-            return Handed::Rejected(rev);
+            let said = &mut *said;
+            let keys = Arc::clone(
+                said.full_keys
+                    .get_or_insert_with(|| Arc::new(said.map.keys().cloned().collect())),
+            );
+            if mem::replace(&mut said.capped, true) {
+                return Handed::Full(keys);
+            }
+            (Handed::Full(keys), Some(MAX_MODELS))
         };
         drop(said);
         if let Some(cap) = cap {
@@ -157,12 +161,13 @@ struct Local {
     epoch: u32,
     known: FxHashMap<Arc<str>, (u32, u64)>,
     handed: Said,
-    rejected: FxHashMap<Arc<str>, u64>,
+    full_keys: Option<TrackedKeys>,
 }
 
 impl Local {
     fn seen(&self, model: &str, stated: u32, rev: u64) -> bool {
-        self.handed.seen(model, stated, rev) || self.rejected.get(model) == Some(&rev)
+        self.handed.seen(model, stated, rev)
+            || self.full_keys.as_ref().is_some_and(|k| !k.contains(model))
     }
 
     #[cold]
@@ -170,27 +175,22 @@ impl Local {
         self.epoch = epoch;
         self.known.clear();
         self.handed = Said::default();
-        self.rejected.clear();
+        self.full_keys = None;
     }
 
     #[cold]
     fn report(&mut self, model: &str, stated: u32, key: Option<Arc<str>>, shared: &SharedSaid) {
-        let handed = shared.warn_mismatch(model, stated, &self.tables);
-        let key = || {
-            key.unwrap_or_else(|| {
-                self.known
-                    .get_key_value(model)
-                    .map_or_else(|| Arc::from(model), |(k, _)| Arc::clone(k))
-            })
-        };
-        match handed {
+        match shared.warn_mismatch(model, stated, &self.tables) {
             Handed::None => {}
-            Handed::Rejected(rev) => {
-                if self.rejected.len() < MAX_MODELS {
-                    self.rejected.insert(key(), rev);
-                }
+            Handed::Full(keys) => self.full_keys = Some(keys),
+            other => {
+                let key = key.unwrap_or_else(|| {
+                    self.known
+                        .get_key_value(model)
+                        .map_or_else(|| Arc::from(model), |(k, _)| Arc::clone(k))
+                });
+                self.handed.mark(key, stated, other);
             }
-            other => self.handed.mark(key(), stated, other),
         }
     }
 
@@ -217,7 +217,7 @@ impl FrameBlockSizes {
             tables,
             known: FxHashMap::default(),
             handed: Said::default(),
-            rejected: FxHashMap::default(),
+            full_keys: None,
         }))
     }
 
