@@ -2611,7 +2611,7 @@ impl DecisionEngine for InProcess {
         } {
             self.told_in_line(&document, held, said);
         }
-        if held.lease.side == Side::Single
+        if matches!(held.lease.side, Side::Single | Side::Prefill)
             && !matches!(said, Said::Dispatched(..))
             && self.reads_in_flight.load(Ordering::Acquire)
         {

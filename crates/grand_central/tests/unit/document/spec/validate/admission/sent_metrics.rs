@@ -163,9 +163,12 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
         )
     };
 
-    assert!(unused("single").validate().is_ok());
+    for role in ["single", "prefill"] {
+        let taken = unused(role).validate();
+        assert!(taken.is_ok(), "unused {role}: {:?}", taken.err());
+    }
 
-    for role in ["prefill", "decode", "encode"] {
+    for role in ["decode", "encode"] {
         let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
         assert_eq!(
             refused_field(&unused(role)),
@@ -239,5 +242,23 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
             );
             assert!(unused("single").validate_in(&frames, &[]).is_ok());
         }
+
+        let paired = doc(
+            json!({ "held": metric("prefill", 1.0) }),
+            json!([{
+                "plan": "pd-pair",
+                "profile": { "prefill": "plain", "decode": "plain" },
+                "admission": "held",
+            }]),
+        );
+        let prefill_refusal = SpecError::NotInBuild {
+            path: "admissions.held.load_limits.prefill[0].metrics[0].name".to_owned(),
+            what: IN_FLIGHT_WITHOUT_WORKER_LOAD,
+        };
+        assert_eq!(refused_in(&paired, &holds_only), prefill_refusal);
+        let taken = paired.validate_in(&counting, &[]);
+        assert!(taken.is_ok(), "a pair's prefill role: {:?}", taken.err());
+        let (path, _) = refused_field(&named_single("prefill", 1.0));
+        assert_eq!(path, "bindings[0].admission");
     }
 }

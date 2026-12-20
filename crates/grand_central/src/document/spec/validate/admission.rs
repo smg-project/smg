@@ -30,7 +30,7 @@ const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
     "`sent.in_flight`, under a host that does not count worker load";
 
 const IN_FLIGHT_ELSEWHERE: &str =
-    "a name this load limit takes: a load limit of the `single` role reads it";
+    "a name this load limit takes: a load limit of the `single` or `prefill` role reads it";
 
 const BOTH_ENDS: &str = "a range with both min and max";
 
@@ -641,7 +641,7 @@ fn check_load_limit(
                 return Err(at.bad("name", name, UNCACHED_ELSEWHERE));
             }
         } else if name == AdmissionLoadLimit::IN_FLIGHT {
-            if role == SIDES[0] {
+            if SIDES[..2].contains(&role) {
                 None
             } else {
                 return Err(at.bad("name", name, IN_FLIGHT_ELSEWHERE));

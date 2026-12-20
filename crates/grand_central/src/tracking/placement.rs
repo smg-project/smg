@@ -833,13 +833,10 @@ impl Placement<'_> {
         Some((door, target))
     }
 
-    /// For a booked in-process single placement, returns the engine door and
+    /// For a booked in-process placement, returns the engine door and
     /// admission booking key so [`Placed::ahead`](crate::tracking::Placed::ahead)
     /// can pair its primary guard with the standing booking before dispatch.
     pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
-        if self.decode.is_some() {
-            return None;
-        }
         let held = self.held.guard()?;
         let door = *held.door()?;
         let leased = held.lease()?;

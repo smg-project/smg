@@ -416,7 +416,7 @@ impl Kept {
     #[inline(never)]
     fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
         match self {
-            Self::Engine(engine) => engine.ahead(worker, key),
+            Self::Engine(engine) => engine.ahead(worker, engine.key(key)),
             Self::Send(owed) => owed.ahead(worker, key),
             #[cfg(feature = "follower")]
             Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
@@ -1113,6 +1113,19 @@ impl Placed {
 pub struct Unsent(KeptSlot);
 
 impl Unsent {
+    /// Load guard on `worker` under `key` ahead of [`Self::sent`]; a paired prefill takes its
+    /// booking's `sent.in_flight` unit so it counts once.
+    #[inline]
+    pub fn ahead(&mut self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        if let Some(Kept::Engine(engine)) = self.0.as_deref_mut() {
+            let side = engine.side.get_mut().as_unsent();
+            if side.is_some_and(|side| side.paired) {
+                return engine.ahead(worker, key);
+            }
+        }
+        WorkerLoadGuard::with_key(worker, key)
+    }
+
     /// Up to the send the worker counted the request under the route's key; from here on the guard
     /// counts under the engine's routing value, where it names one.
     #[inline(never)]
@@ -1200,7 +1213,6 @@ impl ByEngine {
     /// Moves an unsent booking's `sent.in_flight` unit into the guard in one transfer, so no
     /// `sent.in_flight` read counts both.
     fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        let key = self.key(key);
         let paired = {
             let slot = self.side.lock();
             slot.as_unsent()

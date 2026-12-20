@@ -32,6 +32,7 @@ use crate::{
 pub struct PlacementSide {
     side: Side,
     recheck_in_flight: bool,
+    pub(super) paired: bool,
     profile: &'static str,
     kept: Kept,
 }
@@ -176,7 +177,7 @@ impl Of {
     fn in_flight_target(&self) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
         match self {
             Self::Whole(placement) => placement.in_flight_target(),
-            Self::Shared(_) => None,
+            Self::Shared(pair) => pair.lock().placement.in_flight_target(),
         }
     }
 
@@ -184,7 +185,7 @@ impl Of {
     fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
         match self {
             Self::Whole(placement) => placement.in_flight_booking_key(),
-            Self::Shared(_) => None,
+            Self::Shared(pair) => pair.lock().placement.in_flight_booking_key(),
         }
     }
 
@@ -236,6 +237,7 @@ impl Placement<'static> {
             let whole = PlacementSide {
                 side: Side::Single,
                 recheck_in_flight: false,
+                paired: false,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
@@ -269,17 +271,26 @@ impl Placement<'static> {
             let decode = self.decode.take().map(|worker| PlacementSide {
                 side: Side::Decode,
                 recheck_in_flight: false,
+                paired: false,
                 profile: decode_profile,
                 kept: Kept::Own(Of::Whole(Self::alone(worker, decode_profile))),
             });
             let prefill = PlacementSide {
                 side: Side::Prefill,
                 recheck_in_flight: false,
+                paired: false,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
             return (prefill, decode);
         }
+        // A document that reads `sent.in_flight` takes an end: a told pair alone asks.
+        let paired = told
+            && self
+                .held
+                .guard()
+                .and_then(|held| held.door())
+                .is_some_and(|door| door.reads_in_flight());
         let pair = Arc::new(Mutex::new(Pair {
             placement: self,
             held_end: None,
@@ -292,18 +303,21 @@ impl Placement<'static> {
                 PlacementSide {
                     side: Side::Prefill,
                     recheck_in_flight: false,
+                    paired: false,
                     profile,
                     kept: Kept::Own(Of::Shared(shared)),
                 },
                 Some(PlacementSide {
                     side: Side::Decode,
                     recheck_in_flight: false,
+                    paired: false,
                     profile: decode_profile,
                     kept: Kept::Own(Of::Shared(pair)),
                 }),
             );
         }
-        let prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared));
+        let mut prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared));
+        prefill.paired = paired;
         let decode = PlacementSide::told(Side::Decode, decode_profile, Of::Shared(pair));
         (prefill, Some(decode))
     }
@@ -324,6 +338,7 @@ impl PlacementSide {
         Self {
             side,
             recheck_in_flight: false,
+            paired: false,
             profile,
             kept: Kept::Told(handles),
         }
@@ -352,7 +367,7 @@ impl PlacementSide {
     pub(super) fn in_flight_target(
         &self,
     ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
-        if self.side != Side::Single {
+        if self.side != Side::Single && !self.paired {
             return None;
         }
         match &self.kept {
@@ -361,9 +376,9 @@ impl PlacementSide {
         }
     }
 
-    /// [`Placement::in_flight_booking_key`], for an unsent single placement.
+    /// [`Placement::in_flight_booking_key`], for an unsent single placement or paired prefill.
     pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
-        if self.side != Side::Single {
+        if self.side != Side::Single && !self.paired {
             return None;
         }
         match &self.kept {
@@ -531,8 +546,9 @@ impl Drop for PlacementSide {
                         locked.dropped = Some(Instant::now());
                     }
                     // `Told::drop` rejudges only where it says an end right here: something is owed
-                    // and no other handle holds `told`. Else rejudge live `sent.in_flight` now.
-                    (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1))
+                    // and no other handle holds `told`. A paired prefill can hold its end back.
+                    (self.recheck_in_flight
+                        && (self.paired || !owes || Arc::strong_count(told) > 1))
                         .then(|| locked.of.in_flight_target())
                         .flatten()
                 };
