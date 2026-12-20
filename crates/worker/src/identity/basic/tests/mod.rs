@@ -2592,11 +2592,16 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
         Some(&ProviderType::OpenAI)
     );
     assert_eq!(
+        worker.known_card_provider("shared"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(
         worker.known_card_provider("b"),
         Some(Some(ProviderType::Anthropic))
     );
     assert_eq!(worker.context_length("b"), Some(4096));
     assert_eq!(worker.context_length("missing"), Some(1024));
+    assert!(worker.models_override().is_wildcard());
 
     worker.set_models(vec![
         ModelCard::new("a")
@@ -2607,6 +2612,14 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
             .with_provider(ProviderType::Gemini)
             .with_context_length(8192),
     ]);
+    assert_eq!(cloned.models_override().all().len(), 2);
+    assert_eq!(
+        cloned
+            .models_override()
+            .find("b")
+            .and_then(|c| c.provider.as_ref()),
+        Some(&ProviderType::Gemini)
+    );
     assert_eq!(cloned.context_length("b"), Some(8192));
     assert_eq!(cloned.context_length("missing"), Some(2048));
     assert!(cloned.supports_model("b"));
@@ -2617,6 +2630,7 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
     );
 
     worker.set_models(vec![]);
+    assert!(cloned.models_override().is_wildcard());
     assert_eq!(cloned.context_length("b"), Some(4096));
     assert!(cloned.supports_model("shared"));
     assert_eq!(
@@ -2624,4 +2638,111 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
         Some(Some(ProviderType::Anthropic))
     );
     assert_eq!(cloned.models().len(), 2);
+}
+
+#[test]
+fn test_basic_worker_known_card_provider_follows_winning_card_on_shared_alias_and_duplicate_id() {
+    use crate::worker::ProviderType;
+
+    let shared_alias = BasicWorkerBuilder::new("http://proxy:8006")
+        .models(vec![
+            ModelCard::new("a")
+                .with_alias("shared")
+                .with_context_length(1024),
+            ModelCard::new("b")
+                .with_alias("shared")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(4096),
+        ])
+        .build();
+
+    assert_eq!(shared_alias.known_card_provider("shared"), Some(None));
+    assert_eq!(shared_alias.provider_for_model("shared"), None);
+    assert_eq!(shared_alias.context_length("shared"), Some(1024));
+
+    let dup_canonical = BasicWorkerBuilder::new("http://proxy:8007")
+        .models(vec![
+            ModelCard::new("a").with_context_length(1024),
+            ModelCard::new("a")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(4096),
+        ])
+        .build();
+
+    assert_eq!(dup_canonical.known_card_provider("a"), Some(None));
+    assert_eq!(dup_canonical.provider_for_model("a"), None);
+    assert_eq!(dup_canonical.context_length("a"), Some(1024));
+
+    let wildcard = BasicWorkerBuilder::new("http://proxy:8008").build();
+    wildcard.set_models(vec![
+        ModelCard::new("a").with_alias("shared"),
+        ModelCard::new("b")
+            .with_alias("shared")
+            .with_provider(ProviderType::Anthropic),
+    ]);
+    assert_eq!(wildcard.known_card_provider("shared"), Some(None));
+}
+
+#[test]
+fn test_basic_worker_single_card_fast_path_with_and_without_aliases() {
+    use crate::worker::ProviderType;
+
+    let single = BasicWorkerBuilder::new("http://local:8009")
+        .model(
+            ModelCard::new("llama")
+                .with_provider(ProviderType::OpenAI)
+                .with_context_length(8192),
+        )
+        .build();
+
+    assert!(single.supports_model("llama"));
+    assert!(!single.supports_model("other"));
+    assert_eq!(
+        single.provider_for_model("llama"),
+        Some(&ProviderType::OpenAI)
+    );
+    assert_eq!(single.provider_for_model("other"), None);
+    assert_eq!(
+        single.known_card_provider("llama"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(single.known_card_provider("other"), None);
+    assert_eq!(single.context_length("llama"), Some(8192));
+    assert_eq!(single.context_length("other"), Some(8192));
+
+    single.set_models(vec![ModelCard::new("qwen")
+        .with_provider(ProviderType::Gemini)
+        .with_context_length(4096)]);
+    assert!(single.supports_model("qwen"));
+    assert!(!single.supports_model("llama"));
+    assert_eq!(
+        single.known_card_provider("qwen"),
+        Some(Some(ProviderType::Gemini))
+    );
+    assert_eq!(single.context_length("qwen"), Some(4096));
+
+    single.set_models(vec![ModelCard::new("qwen")
+        .with_alias("qwen-alias")
+        .with_provider(ProviderType::Anthropic)
+        .with_context_length(16384)]);
+    assert!(single.supports_model("qwen"));
+    assert!(single.supports_model("qwen-alias"));
+    assert_eq!(
+        single.known_card_provider("qwen-alias"),
+        Some(Some(ProviderType::Anthropic))
+    );
+    assert_eq!(single.context_length("qwen-alias"), Some(16384));
+
+    single.set_models(vec![]);
+    assert!(single.supports_model("llama"));
+    assert!(!single.supports_model("qwen-alias"));
+
+    let single_in_multi = BasicWorkerBuilder::new("http://local:8010")
+        .models(WorkerModels::Multi(vec![
+            ModelCard::new("solo").with_context_length(2048)
+        ]))
+        .build();
+    assert!(single_in_multi.supports_model("solo"));
+    assert!(!single_in_multi.supports_model("other"));
+    assert_eq!(single_in_multi.context_length("solo"), Some(2048));
 }

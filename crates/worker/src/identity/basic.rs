@@ -11,6 +11,7 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
+use rustc_hash::FxHashMap;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
     task::AbortHandle,
@@ -927,22 +928,22 @@ pub(crate) enum ZmqRankDiscovery {
 
 struct ActiveCards {
     models: Arc<WorkerModels>,
-    index: HashMap<String, usize>,
+    index: FxHashMap<String, usize>,
 }
 
-pub(crate) struct CardProviders {
-    spec_index: HashMap<String, usize>,
+pub(crate) struct CardIndex {
+    spec_index: FxHashMap<String, usize>,
     active: ArcSwap<ActiveCards>,
     single_spec: Option<ProviderType>,
 }
 
-impl CardProviders {
+impl CardIndex {
     pub(crate) fn from_spec(cards: &[ModelCard]) -> Self {
         Self {
             spec_index: index_card_names(cards),
             active: ArcSwap::from_pointee(ActiveCards {
                 models: Arc::new(WorkerModels::Wildcard),
-                index: HashMap::new(),
+                index: FxHashMap::default(),
             }),
             single_spec: shared_card_provider(cards).cloned(),
         }
@@ -951,14 +952,24 @@ impl CardProviders {
 
 fn card_by_name<'a>(
     models: &'a WorkerModels,
-    index: &HashMap<String, usize>,
+    index: &FxHashMap<String, usize>,
     id: &str,
 ) -> Option<&'a ModelCard> {
-    index.get(id).and_then(|&i| models.all().get(i))
+    match models.all() {
+        [] => None,
+        [card] if card.aliases.is_empty() => (card.id == id).then_some(card),
+        cards => index.get(id).and_then(|&i| cards.get(i)),
+    }
 }
 
-fn index_card_names(cards: &[ModelCard]) -> HashMap<String, usize> {
-    let mut out = HashMap::with_capacity(cards.len());
+fn index_card_names(cards: &[ModelCard]) -> FxHashMap<String, usize> {
+    match cards {
+        [] => return FxHashMap::default(),
+        [card] if card.aliases.is_empty() => return FxHashMap::default(),
+        _ => {}
+    }
+    let capacity = cards.iter().map(|c| 1 + c.aliases.len()).sum();
+    let mut out = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
     for (idx, card) in cards.iter().enumerate() {
         out.entry(card.id.clone()).or_insert(idx);
     }
@@ -1007,8 +1018,7 @@ pub struct BasicWorker {
     /// for a worker built for a registry; `None` elsewhere (tests), where
     /// promotion stays poll-driven and no sink is told of the veto.
     pub connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
-    pub models_override: Arc<ArcSwap<WorkerModels>>,
-    pub(crate) card_providers: Arc<CardProviders>,
+    pub(crate) card_index: Arc<CardIndex>,
     pub kv_engine_id: Arc<ArcSwapOption<String>>,
     pub kv_engine_id_unconfirmed: Arc<AtomicBool>,
     pub http_client: Arc<LazyHttpClient>,
@@ -1041,8 +1051,7 @@ impl Clone for BasicWorker {
             zmq_connect_started: Arc::clone(&self.zmq_connect_started),
             zmq_connect_abort: Arc::clone(&self.zmq_connect_abort),
             connect_signal_tx: self.connect_signal_tx.clone(),
-            models_override: Arc::clone(&self.models_override),
-            card_providers: Arc::clone(&self.card_providers),
+            card_index: Arc::clone(&self.card_index),
             kv_engine_id: Arc::new(ArcSwapOption::new(self.kv_engine_id.load_full())),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
@@ -1323,8 +1332,14 @@ impl BasicWorker {
         None
     }
 
+    /// Active model-card override set by [`Worker::set_models`], or [`WorkerModels::Wildcard`] when
+    /// unset.
+    pub fn models_override(&self) -> Arc<WorkerModels> {
+        Arc::clone(&self.card_index.active.load().models)
+    }
+
     fn with_model_cards<R>(&self, read: impl FnOnce(&[ModelCard]) -> R) -> R {
-        let active = self.card_providers.active.load();
+        let active = self.card_index.active.load();
         if !active.models.is_wildcard() {
             return read(active.models.all());
         }
@@ -1949,7 +1964,7 @@ impl Worker for BasicWorker {
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
         card_by_name(
             &self.metadata.spec.models,
-            &self.card_providers.spec_index,
+            &self.card_index.spec_index,
             model_id,
         )
         .and_then(|c| c.provider.as_ref())
@@ -1957,12 +1972,17 @@ impl Worker for BasicWorker {
     }
 
     fn supports_model(&self, model_id: &str) -> bool {
-        let active = self.card_providers.active.load();
+        let active = self.card_index.active.load();
         if !active.models.is_wildcard() {
-            return active.index.contains_key(model_id);
+            return card_by_name(&active.models, &active.index, model_id).is_some();
         }
         self.metadata.spec.models.is_wildcard()
-            || self.card_providers.spec_index.contains_key(model_id)
+            || card_by_name(
+                &self.metadata.spec.models,
+                &self.card_index.spec_index,
+                model_id,
+            )
+            .is_some()
     }
 
     fn models(&self) -> Vec<ModelCard> {
@@ -1974,12 +1994,12 @@ impl Worker for BasicWorker {
     }
 
     fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
-        let active = self.card_providers.active.load();
+        let active = self.card_index.active.load();
         let active_provider =
             card_by_name(&active.models, &active.index, model_id).map(|c| c.provider.clone());
         let spec_provider = card_by_name(
             &self.metadata.spec.models,
-            &self.card_providers.spec_index,
+            &self.card_index.spec_index,
             model_id,
         )
         .map(|c| c.provider.clone());
@@ -1990,13 +2010,13 @@ impl Worker for BasicWorker {
     }
 
     fn single_spec_provider(&self) -> Option<&ProviderType> {
-        self.card_providers.single_spec.as_ref()
+        self.card_index.single_spec.as_ref()
     }
 
     fn context_length(&self, model_id: &str) -> Option<u32> {
-        let active = self.card_providers.active.load();
+        let active = self.card_index.active.load();
         let (models, index) = if active.models.is_wildcard() {
-            (&self.metadata.spec.models, &self.card_providers.spec_index)
+            (&self.metadata.spec.models, &self.card_index.spec_index)
         } else {
             (active.models.as_ref(), &active.index)
         };
@@ -2011,13 +2031,10 @@ impl Worker for BasicWorker {
             models.len(),
             self.metadata.redacted_url
         );
-        let index = index_card_names(&models);
-        let models = Arc::new(WorkerModels::from(models));
-        self.card_providers.active.store(Arc::new(ActiveCards {
-            models: Arc::clone(&models),
-            index,
+        self.card_index.active.store(Arc::new(ActiveCards {
+            index: index_card_names(&models),
+            models: Arc::new(WorkerModels::from(models)),
         }));
-        self.models_override.store(models);
     }
 
     async fn load_source(&self) -> Option<Arc<dyn LoadSource>> {
