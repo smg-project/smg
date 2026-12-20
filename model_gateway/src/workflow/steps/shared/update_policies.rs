@@ -429,6 +429,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn under_the_engine_an_uncached_tokens_match_opens_kv_event_streams() {
+        let cases = [
+            (
+                "single",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } }, "profile": "warm" },
+                   { "match": { "model": "*" }, "profile": "cold" }"#,
+                [
+                    (WorkerType::Regular, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Encode, false),
+                ]
+                .as_slice(),
+            ),
+            (
+                "pd-pair",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } },
+                     "plan": "pd-pair", "profile": { "prefill": "warm", "decode": "side" } },
+                   { "match": { "model": "*" },
+                     "plan": "pd-pair", "profile": { "prefill": "cold", "decode": "side" } }"#,
+                &[
+                    (WorkerType::Prefill, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Regular, false),
+                ],
+            ),
+            (
+                "epd",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } },
+                     "plan": "epd", "profile": { "encode": "side", "prefill": "warm", "decode": "side" } },
+                   { "match": { "model": "*" },
+                     "plan": "epd", "profile": { "encode": "side", "prefill": "cold", "decode": "side" } }"#,
+                &[
+                    (WorkerType::Prefill, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Encode, false),
+                ],
+            ),
+        ];
+        for (plan, bindings, roles) in cases {
+            let text = format!(
+                r#"{{
+                  "apiVersion": "smg.policy/v1",
+                  "profiles": {{
+                    "warm": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }},
+                    "cold": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                    "side": {{ "filter": ["healthy"], "pick": "round-robin" }}
+                  }},
+                  "bindings": [{bindings}]
+                }}"#
+            );
+            let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+            for &(role, streams) in roles {
+                let mut config = RouterConfig::builder()
+                    .policy(PolicyConfig::RoundRobin)
+                    .build_unchecked();
+                config.grand_central = true;
+                let stages = config.stage_table(None);
+                let spec = config
+                    .hosted_policy(&document, &stages)
+                    .expect("the gateway takes the document");
+                let mut context = AppContext::clone(&app_context_for_tests(
+                    config.clone(),
+                    Arc::new(WorkerRegistry::new()),
+                ));
+                let policies = PolicyRegistry::of_config(&config);
+                policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+                context.policy_registry = Arc::new(policies);
+                let monitor = Arc::new(KvEventMonitor::new());
+                context.kv_event_monitor = Some(Arc::clone(&monitor));
+                monitor.set_worker_registry(&context.worker_registry);
+                let app_context = Arc::new(context);
+
+                register(&app_context, grpc_worker(role), &[]).await;
+
+                assert_eq!(
+                    monitor.get_indexer(MODEL).is_some(),
+                    streams,
+                    "{plan} {role:?}"
+                );
+                monitor.stop().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_prefill_worker_placed_by_cache_aware_streams_its_kv_events() {
         let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
         app_context
