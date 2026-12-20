@@ -1,32 +1,26 @@
-//! Tokenizer bundle streaming, validation, and extraction.
-//!
-//! End-to-end pipeline for fetching tokenizer artifacts from gRPC workers:
-//! stream chunks → validate SHA-256 → validate zip safety → extract to tempdir.
-
 use std::{
     future::Future,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path},
+    pin::pin,
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
 
-use futures::{Stream, StreamExt};
+use futures::{stream, Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use tempfile::{SpooledTempFile, TempDir};
 use tokio::{runtime::Handle, task::JoinHandle};
 use tracing::{debug, warn};
 use zip::ZipArchive;
 
-// ── Constants ────────────────────────────────────────────────────────────────
-
 pub const MAX_ZIP_ENTRIES: usize = 50;
 pub const MAX_UNCOMPRESSED_SIZE: u64 = 500 * 1024 * 1024;
 pub const MAX_STREAM_BUNDLE_SIZE: usize = 200 * 1024 * 1024;
 /// Bundles larger than this spill from memory to an anonymous temporary file.
 pub const SPOOL_MEMORY_THRESHOLD: usize = 64 * 1024;
-
-// ── Types ────────────────────────────────────────────────────────────────────
+/// A servicer first zips its tokenizer directory, taking 8 to 20 s at the caps above.
+pub const MAX_STREAM_SILENCE: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct StreamBundle {
@@ -87,8 +81,6 @@ impl StreamBundle {
         Ok(LockedSpool(guard))
     }
 
-    /// Reads the whole bundle into memory. Meant for tests and diagnostics; production paths
-    /// should stream it through [`extract_bundle_to_tempdir`] or [`with_extracted_bundle`].
     pub fn read_bytes(&self) -> io::Result<Vec<u8>> {
         let mut reader = self.open_reader()?;
         let mut bytes = Vec::with_capacity(self.len);
@@ -140,7 +132,6 @@ impl BundleWriter {
     }
 }
 
-/// Temporary extracted bundle directory with explicit cleanup support.
 pub struct ExtractedArchiveDir {
     temp_dir: TempDir,
 }
@@ -157,8 +148,6 @@ impl ExtractedArchiveDir {
             .map_err(|e| format!("failed to cleanup temp dir '{path}': {e}"))
     }
 }
-
-// ── Stream collection ────────────────────────────────────────────────────────
 
 struct AbortOnDrop<T>(JoinHandle<T>);
 
@@ -274,10 +263,15 @@ where
     .await
 }
 
-/// Wraps both the RPC handshake and stream collection inside a single timeout.
-///
-/// This ensures the entire operation (connection + streaming) is bounded, eliminating
-/// the gap where the RPC handshake could hang without any timeout.
+async fn unless_silent<T>(wait: impl Future<Output = T>) -> Result<T, String> {
+    let silent = MAX_STREAM_SILENCE.as_secs();
+    tokio::time::timeout(MAX_STREAM_SILENCE, wait)
+        .await
+        .map_err(|_| format!("get_tokenizer sent nothing for {silent}s"))
+}
+
+/// A call that falls silent ends at [`MAX_STREAM_SILENCE`]; one that keeps sending has the whole
+/// timeout.
 pub async fn collect_bundle_from_rpc<S, C, E, F>(
     rpc_future: impl Future<Output = Result<tonic::Response<S>, tonic::Status>>,
     extract: F,
@@ -289,8 +283,13 @@ where
     F: Fn(C) -> (Vec<u8>, String),
 {
     tokio::time::timeout(timeout_duration, async {
-        let mut stream = rpc_future.await?.into_inner();
-        collect_stream_bundle(&mut stream, extract)
+        let stream = unless_silent(rpc_future).await??.into_inner();
+        let chunks = stream::unfold(stream, |mut stream| async move {
+            let next = unless_silent(stream.next()).await.transpose()?;
+            let chunk = next.and_then(|chunk| chunk.map_err(|e| e.to_string()));
+            Some((chunk, stream))
+        });
+        collect_stream_bundle(&mut pin!(chunks), extract)
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
     })
@@ -303,8 +302,6 @@ where
         .into()
     })?
 }
-
-// ── Validation ───────────────────────────────────────────────────────────────
 
 // digest 0.11's `Output` is a `hybrid_array::Array` without `LowerHex`, so format bytes ourselves.
 fn hex_lower(bytes: &[u8]) -> String {
@@ -378,8 +375,6 @@ pub fn validate_zip_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, 
     Ok(archive)
 }
 
-// ── Extraction ───────────────────────────────────────────────────────────────
-
 pub fn extract_bundle_to_tempdir(bundle: &StreamBundle) -> Result<ExtractedArchiveDir, String> {
     let reader = bundle
         .open_reader()
@@ -407,8 +402,6 @@ pub fn with_extracted_bundle<R>(
     result
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -430,8 +423,6 @@ mod tests {
     use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
     use super::*;
-
-    // ── Helpers ───────────────────────────────────────────────────────────
 
     fn identity(chunk: (Vec<u8>, String)) -> (Vec<u8>, String) {
         chunk
@@ -501,7 +492,6 @@ mod tests {
         assert_eq!(open_temp_fds_in(dir), 0);
     }
 
-    /// Yields queued chunks, then signals `parked` and stays pending forever.
     struct ParkAfterChunks {
         chunks: VecDeque<ChunkResult>,
         parked: Arc<Notify>,
@@ -522,8 +512,6 @@ mod tests {
             Poll::Pending
         }
     }
-
-    // ── Stream collection tests ──────────────────────────────────────────
 
     #[test]
     fn collect_single_chunk() {
@@ -891,25 +879,90 @@ mod tests {
         });
     }
 
+    const NEVER: u64 = u64::MAX;
+
+    async fn rpc_sending(
+        response: u64,
+        chunks: Vec<(u64, &'static str)>,
+    ) -> Result<tonic::Response<impl Stream<Item = ChunkResult> + Unpin>, tonic::Status> {
+        tokio::time::sleep(Duration::from_secs(response)).await;
+        let sent = stream::iter(chunks).then(|(seconds, sha256)| async move {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            Ok((b"part".to_vec(), sha256.to_string()))
+        });
+        Ok(tonic::Response::new(Box::pin(sent)))
+    }
+
+    async fn collected<S: Stream<Item = ChunkResult> + Unpin>(
+        rpc: impl Future<Output = Result<tonic::Response<S>, tonic::Status>>,
+    ) -> (u64, Result<Vec<u8>, String>) {
+        let began = tokio::time::Instant::now();
+        let bundle = collect_bundle_from_rpc(rpc, identity, Duration::from_secs(120)).await;
+        let bundle = bundle.map(|bundle| bundle.read_bytes().unwrap());
+        (began.elapsed().as_secs(), bundle.map_err(|e| e.to_string()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_gives_up_a_call_that_never_answers() {
+        assert_eq!(
+            collected(rpc_sending(NEVER, vec![])).await,
+            (30, Err("get_tokenizer sent nothing for 30s".to_string()))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_gives_up_a_stream_that_stops_in_its_middle() {
+        let rpc = rpc_sending(0, vec![(10, ""), (10, ""), (NEVER, "")]);
+        assert_eq!(
+            collected(rpc).await,
+            (
+                50,
+                Err("Stream error: get_tokenizer sent nothing for 30s".to_string())
+            )
+        );
+    }
+
+    /// The bound starts again at the response and at each chunk: a call that sends one of
+    /// them every 29 s keeps its whole timeout.
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_keeps_a_stream_that_sends_slowly() {
+        let rpc = rpc_sending(29, vec![(29, ""), (29, ""), (29, "sha")]);
+        assert_eq!(collected(rpc).await, (116, Ok(b"partpartpart".to_vec())));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn collect_bundle_from_rpc_enforces_absolute_timeout() {
-        let parked = Arc::new(Notify::new());
-        let s = ParkAfterChunks {
-            chunks: VecDeque::from(vec![Ok((b"partial".to_vec(), String::new()))]),
-            parked: Arc::clone(&parked),
-            notified: false,
-        };
-        let rpc = async { Ok(tonic::Response::new(s)) };
+        let rpc = rpc_sending(0, vec![(29, ""); 8]);
+        assert_eq!(
+            collected(rpc).await,
+            (120, Err("get_tokenizer timed out after 120s".to_string()))
+        );
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_reports_an_error_the_stream_sends() {
+        let sent: Vec<ChunkResult> = vec![
+            Ok((b"part".to_vec(), String::new())),
+            Err("connection reset"),
+        ];
+        let rpc = async { Ok::<_, tonic::Status>(tonic::Response::new(stream::iter(sent))) };
+        assert_eq!(
+            collected(rpc).await,
+            (0, Err("Stream error: connection reset".to_string()))
+        );
+    }
+
+    /// A call the worker refuses keeps its status: the gateway reads `Unimplemented` there.
+    #[tokio::test]
+    async fn collect_bundle_from_rpc_keeps_the_status_of_a_refused_call() {
+        let refused = tonic::Status::unimplemented("no tokenizer bundle");
+        let rpc = async { Err::<tonic::Response<stream::Empty<ChunkResult>>, _>(refused) };
         let err = collect_bundle_from_rpc(rpc, identity, Duration::from_secs(120))
             .await
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("get_tokenizer timed out after 120s"));
+        let code = err.downcast_ref::<tonic::Status>().map(tonic::Status::code);
+        assert_eq!(code, Some(tonic::Code::Unimplemented));
     }
-
-    // ── SHA-256 validation tests ─────────────────────────────────────────
 
     #[test]
     fn validate_sha256_accepts_matching_fingerprint() {
@@ -942,8 +995,6 @@ mod tests {
         let bundle = make_bundle(b"test-bundle".to_vec(), String::new());
         validate_bundle_sha256(&bundle).unwrap();
     }
-
-    // ── Zip validation tests ─────────────────────────────────────────────
 
     #[test]
     fn validate_zip_accepts_valid_zip() {
@@ -984,8 +1035,6 @@ mod tests {
         let err = checked_add_uncompressed_size(u64::MAX, 1).unwrap_err();
         assert!(err.contains("overflowed u64"));
     }
-
-    // ── Extraction tests ─────────────────────────────────────────────────
 
     #[test]
     fn extract_bundle_extracts_files() {

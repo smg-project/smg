@@ -1,5 +1,3 @@
-/// The marker is replaced as a whole line: a marker the renderer could
-/// not replace is refused rather than left in the text.
 #[test]
 fn a_marker_without_its_newline_is_refused() {
     assert!(render("package a:b;\n{{types}}\n").is_ok());

@@ -310,7 +310,6 @@ fn pool_routing_summary_matches_full_scan_after_random_publishes_membership_chan
     type TrackedPool = (Vec<Arc<BasicWorker>>, Arc<PoolRoutingSummary>);
     let mut active_pools: Vec<TrackedPool> = Vec::new();
 
-    // Create 8 overlapping pools (> 4 inline slots) including a duplicate-member pool in overflow.
     for pool_idx in 0..8 {
         let mut members: Vec<Arc<BasicWorker>> = fleet
             .iter()
@@ -556,7 +555,6 @@ fn pool_routing_summary_tracks_65536_or_more_members() {
     assert_eq!(b.count(PublishedRouting::Available), 65_536);
     assert_eq!(c.count(PublishedRouting::Available), 65_537);
 
-    // Transition the last two runtimes and verify counts update accurately past u16::MAX.
     runtimes[65_535].swap_published_state(6); // Overloaded
     runtimes[65_536].swap_published_state(2); // Pending (Unavailable)
     assert!(below_boundary.all_available());
@@ -580,7 +578,6 @@ fn pool_routing_summary_tracks_65536_or_more_members() {
 
 #[test]
 fn duplicate_member_pool_never_exposes_torn_counts_during_transition() {
-    // Dedicated [w, w] pool: test deterministic mid-move pause & decrement-before-increment.
     let solo = test_worker("http://dup-solo:8000");
     solo.set_status(WorkerStatus::Ready);
     let solo_rt = solo.runtime_state().expect("basic worker runtime");
@@ -631,7 +628,6 @@ fn duplicate_member_pool_never_exposes_torn_counts_during_transition() {
         }
     }
 
-    // 4 inline summaries + overflow [w, w] + overflow [w; 64] under concurrent stress.
     let worker = test_worker("http://dup-torn:8000");
     worker.set_status(WorkerStatus::Ready);
     let rt = worker.runtime_state().expect("basic worker runtime");
@@ -691,7 +687,6 @@ fn overlapping_pools_never_disagree_in_coherent_pair_and_triple() {
     let pool_b = summary_of(&[Arc::clone(&shared), Arc::clone(&extra_b)]);
     let pool_c = summary_of(&[Arc::clone(&shared), Arc::clone(&extra_c)]);
 
-    // Deterministic pauses across all three passes of notify on overlapping pools.
     for (target_overloaded, pause_point) in [
         (true, HOOK_AFTER_MARK_IN_FLIGHT),
         (false, HOOK_AFTER_COUNT_MOVE),
@@ -740,7 +735,6 @@ fn overlapping_pools_never_disagree_in_coherent_pair_and_triple() {
         assert_eq!(c.all_available(), !target_overloaded);
     }
 
-    // Concurrent stress with 32 filler pools spilling into overflow.
     let rt = shared.runtime_state().expect("shared runtime");
     let _fillers: Vec<Arc<PoolRoutingSummary>> = (0..32)
         .map(|_| PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]))
@@ -781,8 +775,6 @@ fn overlapping_pools_never_disagree_in_coherent_pair_and_triple() {
 
 #[test]
 fn coherent_pair_and_triple_reject_writer_paused_interleavings() {
-    // Pair interleaving: reader reads prefill Available, prefill writer pauses mid-notify
-    // (before Pass 3 clears in-flight), decode recovers to Available, reader reads decode.
     for pause_point in [
         HOOK_AFTER_MARK_IN_FLIGHT,
         HOOK_MID_COUNT_MOVE,
@@ -840,7 +832,6 @@ fn coherent_pair_and_triple_reject_writer_paused_interleavings() {
         );
     }
 
-    // Triple interleavings: paused writer in first, second, or third pool.
     for (reader_hook_point, stall_pool_idx) in [
         (HOOK_AFTER_POOL_0, 0usize),
         (HOOK_AFTER_POOL_1, 1usize),
@@ -968,13 +959,11 @@ fn from_workers_builds_summary_for_basic_workers_and_rejects_empty_or_custom() {
     let rt1 = w1.runtime_state().expect("basic worker runtime");
     let rt2 = w2.runtime_state().expect("basic worker runtime");
 
-    // Any custom Worker in the slice returns None without partially attaching to BasicWorkers.
     let wrapped = without_runtime_state(Arc::clone(&w2));
     assert!(PoolRoutingSummary::from_workers(&[Arc::clone(&w1), wrapped]).is_none());
     assert_eq!(rt1.live_routing_summary_count(), 0);
     assert_eq!(rt2.live_routing_summary_count(), 0);
 
-    // Pure BasicWorker slice (including duplicates) attaches once per runtime with coalesced weight.
     let summary =
         PoolRoutingSummary::from_workers(&[Arc::clone(&w1), Arc::clone(&w2), Arc::clone(&w1)])
             .expect("basic workers yield a summary");

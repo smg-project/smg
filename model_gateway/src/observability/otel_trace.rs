@@ -172,7 +172,6 @@ where
     get_otel_layer_at(LevelFilter::INFO)
 }
 
-/// Trace targets keep INFO spans at any log level and add finer events as `log_level` permits.
 pub fn get_otel_layer_at<S>(
     log_level: LevelFilter,
 ) -> Result<Box<dyn Layer<S> + Send + Sync + 'static>>
@@ -219,13 +218,11 @@ pub async fn flush_spans_async() -> Result<()> {
     Ok(())
 }
 
-/// Use the SDK default. A responsive collector costs one round trip. If it never answers,
-/// shutdown waits up to this limit once and loses the queued spans.
+/// If the collector never answers, shutdown waits up to this limit once and loses the queued spans.
 pub const OTEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Call on every exit after initialization, including failed startup, while the exporter's
-/// runtime is still running. Allow [`OTEL_SHUTDOWN_TIMEOUT`] to flush queued spans and shut down.
-/// Does nothing when tracing is off or already shut down.
+/// Call on every exit after initialization, including failed startup, while the exporter's runtime
+/// is still running.
 pub fn shutdown_otel() {
     if ENABLED.load(Ordering::Acquire) {
         // The stored provider shares its state with the global provider.
@@ -245,8 +242,6 @@ pub fn shutdown_otel() {
     }
 }
 
-/// Pass the caller's W3C context to [`OpenTelemetrySpanExt::set_parent`] to link server spans.
-/// With tracing off or `traceparent` absent, the empty context has no effect on `set_parent`.
 #[inline]
 pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context {
     if !is_otel_enabled() {
@@ -270,7 +265,6 @@ pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context
     global::get_text_map_propagator(|propagator| propagator.extract(&HeaderExtractor(headers)))
 }
 
-/// Inject W3C trace context headers into an HTTP request.
 #[inline]
 pub fn inject_trace_context_http(headers: &mut HeaderMap) {
     if !is_otel_enabled() {
@@ -297,8 +291,6 @@ pub fn inject_trace_context_http(headers: &mut HeaderMap) {
     });
 }
 
-/// Borrow the caller's headers when present and tracing is off. With tracing on, use an
-/// owned map to inject the current span's W3C context for the worker.
 pub(crate) fn with_trace_context_http(headers: Option<&HeaderMap>) -> Cow<'_, HeaderMap> {
     match headers {
         Some(headers) if !is_otel_enabled() => Cow::Borrowed(headers),
@@ -310,7 +302,6 @@ pub(crate) fn with_trace_context_http(headers: Option<&HeaderMap>) -> Cow<'_, He
     }
 }
 
-/// Inject W3C trace context into gRPC metadata.
 #[inline]
 pub fn inject_trace_context_grpc(metadata: &mut MetadataMap) {
     if !is_otel_enabled() {

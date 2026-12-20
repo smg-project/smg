@@ -1,26 +1,20 @@
-//! MCP server, transport, proxy and inventory settings.
-
 use std::{collections::HashMap, fmt, time::Duration};
 
 pub use rmcp::model::{Prompt, Resource, Tool};
 use serde::{Deserialize, Serialize};
 
-/// Default upper bound for a single tool call (seconds).
 pub const DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct McpConfig {
-    /// Static MCP servers (loaded at startup)
     pub servers: Vec<McpServerConfig>,
 
     #[serde(default)]
     pub pool: McpPoolConfig,
 
-    /// Global default. See [`McpServerConfig::proxy`] for overrides.
     #[serde(default)]
     pub proxy: Option<McpProxyConfig>,
 
-    /// Pre-warm these connections at startup
     #[serde(default)]
     pub warmup: Vec<WarmupServer>,
 
@@ -35,7 +29,6 @@ pub struct McpConfig {
 /// from a `Trusted` server. Annotations, then the global default, decide everything else.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PolicyConfig {
-    /// Defaults to `allow`.
     #[serde(default)]
     pub default: PolicyDecisionConfig,
 
@@ -51,14 +44,10 @@ pub struct ServerPolicyConfig {
     #[serde(default)]
     pub trust_level: TrustLevelConfig,
 
-    /// Default decision for this server's tools (`allow` unless configured).
     #[serde(default)]
     pub default: PolicyDecisionConfig,
 }
 
-/// At the server policy step, `Trusted` allows all tools and `Standard` (the default) uses
-/// the server default. `Untrusted` denies destructive operations unless marked read-only.
-/// `Sandboxed` allows only read-only tools without external access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustLevelConfig {
@@ -139,28 +128,15 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub proxy: Option<McpProxyConfig>,
 
-    /// If the server is unreachable, `true` fails router startup. The default (`false`) logs
-    /// the failure and continues.
     #[serde(default)]
     pub required: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<HashMap<String, ToolConfig>>,
 
-    /// Route matching built-in requests to this server instead of passing them to the model.
-    ///
-    /// ```yaml
-    /// servers:
-    ///   - name: brave
-    ///     protocol: sse
-    ///     url: "https://mcp.brave.com/sse"
-    ///     builtin_type: web_search_preview
-    ///     builtin_tool_name: brave_web_search
-    /// ```
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_type: Option<BuiltinToolType>,
 
-    /// Actual MCP tool name. Set it and [`Self::builtin_type`] together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_tool_name: Option<String>,
 
@@ -171,7 +147,6 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// Checks the pairing required by [`Self::builtin_tool_name`].
     pub fn validate(&self) -> Result<(), ConfigValidationError> {
         match (&self.builtin_type, &self.builtin_tool_name) {
             (Some(_), None) => Err(ConfigValidationError::MissingBuiltinToolName {
@@ -230,7 +205,6 @@ impl fmt::Display for ConfigValidationError {
 
 impl std::error::Error for ConfigValidationError {}
 
-/// OpenAI tool types for [`McpServerConfig::builtin_type`], serialized in snake case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuiltinToolType {
@@ -293,7 +267,6 @@ pub struct ToolConfig {
     pub arg_mapping: Option<ArgMappingConfig>,
 }
 
-/// Response format configuration (mirrors ResponseFormat but for config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseFormatConfig {
@@ -305,17 +278,14 @@ pub enum ResponseFormatConfig {
     ImageGenerationCall,
 }
 
-/// Argument mapping configuration for tool aliases.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ArgMappingConfig {
-    /// Rename arguments: from -> to
     #[serde(default)]
     pub renames: HashMap<String, String>,
 
     #[serde(default)]
     pub defaults: HashMap<String, serde_json::Value>,
 
-    /// Values that override model-provided arguments
     #[serde(default)]
     pub overrides: HashMap<String, serde_json::Value>,
 }
@@ -388,16 +358,12 @@ impl fmt::Debug for McpTransport {
 /// MCP-specific proxy configuration (does NOT affect LLM API traffic)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct McpProxyConfig {
-    /// HTTP proxy URL (e.g., `http://proxy.internal:8080`)
     pub http: Option<String>,
 
-    /// HTTPS proxy URL
     pub https: Option<String>,
 
-    /// Comma-separated hosts excluded from proxying.
     pub no_proxy: Option<String>,
 
-    /// Custom proxy authentication (if needed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 
@@ -411,7 +377,6 @@ pub struct McpPoolConfig {
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
 
-    /// Idle timeout before closing connection (seconds)
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout: u64,
 
@@ -423,19 +388,15 @@ pub struct McpPoolConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct InventoryConfig {
-    /// Enable automatic tool inventory refresh
     #[serde(default = "default_true")]
     pub enable_refresh: bool,
 
-    /// Tool cache TTL (seconds) - how long tools are considered fresh
     #[serde(default = "default_tool_ttl")]
     pub tool_ttl: u64,
 
-    /// Background refresh interval (seconds) - proactive refresh
     #[serde(default = "default_refresh_interval")]
     pub refresh_interval: u64,
 
-    /// Refresh on tool call failure (try refreshing if tool not found)
     #[serde(default = "default_true")]
     pub refresh_on_error: bool,
 }
@@ -446,7 +407,6 @@ pub struct WarmupServer {
 
     pub label: String,
 
-    /// Optional authentication token
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 }
@@ -497,7 +457,6 @@ impl Default for InventoryConfig {
 }
 
 impl McpProxyConfig {
-    /// Load proxy config from standard environment variables
     pub fn from_env() -> Option<Self> {
         let http = std::env::var("MCP_HTTP_PROXY")
             .ok()
@@ -526,7 +485,6 @@ impl McpProxyConfig {
 }
 
 impl McpConfig {
-    /// Upper bound for a single tool call, or `None` when disabled.
     pub fn call_timeout(&self) -> Option<Duration> {
         (self.pool.call_timeout > 0).then(|| Duration::from_secs(self.pool.call_timeout))
     }
@@ -537,7 +495,6 @@ impl McpConfig {
         Duration::from_secs(self.pool.call_timeout.max(default_call_timeout()))
     }
 
-    /// Load configuration from a YAML file
     pub async fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = tokio::fs::read_to_string(path).await?;
         let config: Self = serde_yaml::from_str(&content)?;
@@ -549,7 +506,6 @@ impl McpConfig {
         None
     }
 
-    /// Use the environment proxy only if no global proxy is configured.
     pub fn with_env_proxy(mut self) -> Self {
         if self.proxy.is_none() {
             self.proxy = McpProxyConfig::from_env();
@@ -557,7 +513,6 @@ impl McpConfig {
         self
     }
 
-    /// Runs [`McpServerConfig::validate`] and rejects duplicate `builtin_type` values.
     pub fn validate(&self) -> Result<(), ConfigValidationError> {
         let mut builtin_types: HashMap<BuiltinToolType, &str> = HashMap::new();
 
@@ -580,7 +535,6 @@ impl McpConfig {
     }
 }
 
-/// Shared SSE defaults. Tests override individual fields with struct update syntax.
 #[cfg(test)]
 #[path = "../../tests/unit/core/config/test_support.rs"]
 pub(crate) mod test_support;

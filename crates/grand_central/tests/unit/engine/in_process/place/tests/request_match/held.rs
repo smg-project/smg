@@ -1,11 +1,6 @@
-//! A ticket keeps the first call's held-block count through its turn, even if the cache changes.
-//! The turn uses its booking without a second admission count. Once spent, the ticket
-//! has no stored count, so resubmitting it here takes a fresh estimate.
-
 use super::*;
 use crate::engine::framework::admission::AdmissionResult;
 
-/// Only `part` can queue requests here, for negative priorities at a limit of one send per worker.
 fn holding_part() -> (&'static InProcess, Arc<ChainIndex>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "profiles":{
@@ -44,7 +39,6 @@ fn counted(engine: &InProcess, result: AdmissionResult) -> u64 {
     count
 }
 
-/// At the turn, zero held blocks would select `cold` and a fresh estimate would select `warm`.
 #[tokio::test]
 async fn a_held_request_is_placed_at_its_turn_by_the_binding_its_first_estimate_named() {
     let (engine, index) = holding_part();
@@ -62,7 +56,6 @@ async fn a_held_request_is_placed_at_its_turn_by_the_binding_its_first_estimate_
             ticket,
             ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
         };
-        // The placement as its host keeps it, past the request's own text.
         engine.place(&request).map(Placement::kept)
     };
     let placed_by = |placed: &Placement<'_>, id: &str| {

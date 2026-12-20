@@ -1,17 +1,10 @@
-//! The `/metrics` read of an engine without a servicer: the Prometheus text
-//! parser and the gauge tables of the engine families that expose their
-//! scheduler as gauges, read by the load monitor's HTTP fallback.
-//!
-//! A table answers `None` for a body without the KV-usage gauge: `token_usage` would
-//! default to `0.0` and make an engine of unknown pressure look idle.
+//! A table answers `None` for a body without the KV-usage gauge: `token_usage` would default to
+//! `0.0` and make an engine of unknown pressure look idle.
 
 use std::collections::HashMap;
 
 use crate::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
 
-/// Minimal Prometheus text-format scraper: metric name -> sample values (one per
-/// label-set). Only flat `name{labels} value` / `name value` lines are collected; `#`
-/// lines and unparsable values are skipped. A name is a slice of the scraped text.
 pub(super) struct PromScrape<'a> {
     samples: HashMap<&'a str, Vec<f64>>,
 }
@@ -24,9 +17,8 @@ impl<'a> PromScrape<'a> {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // `name{labels} value [timestamp]`: split at the end of the label block so
-            // spaces in quoted label values do not split early; unlabeled metrics split
-            // at the first whitespace. The first tail token is the value.
+            // Split at the end of the label block so spaces in quoted label values do not split
+            // early; the first tail token is the value, not the timestamp.
             let (head, tail) = match line.rfind('}') {
                 Some(close) => (&line[..=close], &line[close + 1..]),
                 None => match line.split_once(char::is_whitespace) {
@@ -51,8 +43,7 @@ impl<'a> PromScrape<'a> {
         Self { samples }
     }
 
-    /// Sum across all label-set samples for `name` (0.0 if absent). Right for
-    /// additive counts like running/waiting requests across DP ranks.
+    /// Sum across label-set samples (0.0 if absent), for additive counts across DP ranks.
     pub(super) fn sum(&self, name: &str) -> f64 {
         self.samples
             .get(name)
@@ -69,14 +60,11 @@ impl<'a> PromScrape<'a> {
         }
     }
 
-    /// True when at least one sample exists for `name`.
     pub(super) fn has(&self, name: &str) -> bool {
         self.samples.get(name).is_some_and(|v| !v.is_empty())
     }
 }
 
-/// The first family's table: the KV-cache usage ratio (0.0 to 1.0) maps onto
-/// `token_usage`. Accepts both gauge names (`gpu_cache_usage_perc`, `kv_cache_usage_perc`).
 pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     let m = PromScrape::parse(text);
     let kv_usage = ["vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"]
@@ -91,8 +79,6 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     })
 }
 
-/// The second family's table: the KV-usage ratio (0.0 to 1.0) is `<prefix>token_usage`.
-/// The prefix is `sglang:` or `sglang_`, whichever is present.
 pub(super) fn sglang(text: &str) -> Option<SchedulerLoadSnapshot> {
     let m = PromScrape::parse(text);
     let prefix = ["sglang:", "sglang_"]
@@ -109,16 +95,11 @@ pub(super) fn sglang(text: &str) -> Option<SchedulerLoadSnapshot> {
     })
 }
 
-/// A scheduler snapshot as a one-rank report: `/metrics` already aggregates the
-/// data-parallel ranks.
-///
-/// It carries `token_usage` but no absolute token counts (`max_total_num_tokens` and
-/// `num_used_tokens` stay `0`), so `WorkerLoadResponse::has_absolute_token_data` is
-/// `false`, which keeps it out of a rank cache.
+/// `/metrics` already aggregates the DP ranks; without absolute token counts
+/// `has_absolute_token_data` is false, which keeps it out of a rank cache.
 pub(super) fn single_rank(snapshot: SchedulerLoadSnapshot) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: 1,
-        // One synthetic row for all DP ranks: `1` is not an authoritative scheduler width.
         dp_rank_count_unverified: true,
         source: LoadReportSource::Scrape,
         loads: vec![snapshot],
@@ -130,7 +111,6 @@ pub(super) fn single_rank(snapshot: SchedulerLoadSnapshot) -> WorkerLoadResponse
 mod tests {
     use super::*;
 
-    // Trimmed `/metrics` sample of the first family.
     const KV_USAGE_GAUGES: &str = r#"
 # HELP vllm:num_requests_running Number of requests currently running.
 # TYPE vllm:num_requests_running gauge
@@ -165,7 +145,6 @@ sglang:utilization{model="llama"} 0.9
 
     #[test]
     fn sum_adds_ranks_mean_averages_ratios() {
-        // Two DP-rank series for the same gauge name.
         let text = "g{dp=\"0\"} 10\ng{dp=\"1\"} 30\nr{dp=\"0\"} 0.2\nr{dp=\"1\"} 0.8\n";
         let m = PromScrape::parse(text);
         assert_eq!(m.sum("g"), 40.0); // counts add
@@ -174,8 +153,6 @@ sglang:utilization{model="llama"} 0.9
 
     #[test]
     fn parse_ignores_trailing_timestamp_and_label_spaces() {
-        // Optional trailing timestamp must not be read as the value, and a
-        // space inside a quoted label value must not split the head early.
         let text = "vllm:gpu_cache_usage_perc{model_name=\"my model\"} 0.75 1719849600000\n";
         let m = PromScrape::parse(text);
         assert_eq!(m.mean("vllm:gpu_cache_usage_perc"), 0.75);
@@ -193,8 +170,6 @@ sglang:utilization{model="llama"} 0.9
 
     #[test]
     fn the_kv_usage_gauge_is_accepted_under_its_newer_name() {
-        // The family renamed the gauge from `gpu_cache_usage_perc` to
-        // `kv_cache_usage_perc`; the reader accepts either name.
         let v1 = "vllm:kv_cache_usage_perc{model_name=\"llama\"} 0.6\n";
         let snap = vllm(v1).expect("the v1 gauge name is accepted");
         assert_eq!(snap.token_usage, 0.6);
@@ -211,7 +186,6 @@ sglang:utilization{model="llama"} 0.9
 
     #[test]
     fn the_token_usage_prefix_is_accepted_in_its_newer_spelling() {
-        // The family moved its metric prefix from a colon to an underscore.
         let v054 = "sglang_token_usage{model=\"llama\"} 0.5\n\
                     sglang_num_running_reqs{model=\"llama\"} 7\n\
                     sglang_num_queue_reqs{model=\"llama\"} 1\n";
@@ -237,8 +211,6 @@ sglang:utilization{model="llama"} 0.9
         assert!(!m.has("r"));
     }
 
-    /// A name the scrape keeps is a slice of the answer it read, however
-    /// many sample lines carry that name: no line pays a copy of its name.
     #[test]
     fn a_name_is_kept_as_a_slice_of_the_scraped_text() {
         let text = "depth{rank=\"0\"} 1\ndepth{rank=\"1\"} 2\n  idle 0.5\n";
@@ -257,8 +229,6 @@ sglang:utilization{model="llama"} 0.9
 
     #[test]
     fn a_kv_usage_gauge_that_is_not_a_number_reads_unavailable() {
-        // Unknown pressure is not idle: a body with no finite KV-usage
-        // sample reads as one without the gauge.
         let first = "vllm:num_requests_running{model_name=\"llama\"} 3.0\n\
                      vllm:kv_cache_usage_perc{model_name=\"llama\"} NaN\n";
         assert!(vllm(first).is_none());

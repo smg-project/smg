@@ -1,18 +1,5 @@
-//! The worker fleet's lifecycle: the health probe schedule, the status state machine the
-//! probes drive, the removal of failed workers, and the admin fan-outs (cache flush,
-//! profiling, engine metrics, fleet loads).
-//!
-//! The schedule is one deadline per probed worker. Every slot comes from `ProbeSlot::of`
-//! (a removed worker's slot and the lag recovery's rebuild are the only other writes). A
-//! deadline is re-armed when its probe launches, and on completion only to bring the next
-//! read of a demoted worker whose probe just passed to a probe's timeout from now (its
-//! return is consecutive reads, not consecutive intervals); `in_flight` keeps a slow
-//! probe from being joined by a second one.
-//!
-//! What a probe's outcome or a connect signal does to a status crosses the port of
-//! [`super::port`]: this loop reports the fact to a [`HealthSink`] and the sink's answer
-//! is what the fact did to the status. The schedule reads the status on the worker object.
-//! The registry's impl of the port is the state machine.
+//! The worker fleet's lifecycle: the health probe schedule, the status state machine the probes
+//! drive, the removal of failed workers, and the admin fan-outs.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -78,12 +65,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT: usize = 32;
 const MAX_CONCURRENT_HEALTH_PROBES: usize = 128;
 
-/// The longest delay the schedule holds, and the longest probe interval or timeout the
-/// worker API takes: thirty years, which no process outlives. The schedule adds a delay to
-/// its clock, which cannot hold every sum.
+/// Thirty years, which no process outlives; the schedule adds a delay to its clock, which cannot
+/// hold every sum.
 pub const MAX_PROBE_DELAY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
-/// Why a fan-out HTTP request failed before or during transport.
 enum FanOutError {
     Request(reqwest::Error),
     Client(String),
@@ -94,10 +79,8 @@ struct WorkerResponse {
     result: Result<reqwest::Response, FanOutError>,
 }
 
-/// Fan out requests to workers in parallel, addressed to `worker.base_url()` (`url()`
-/// carries an SMG-internal `@{dp_rank}` suffix, not a valid server address). Callers
-/// wanting one request per base worker must dedupe by base URL first (see
-/// `get_engine_metrics`).
+/// Addressed to `worker.base_url()`: `url()` carries an SMG-internal `@{dp_rank}` suffix. Callers
+/// wanting one request per base worker must dedupe by base URL first.
 async fn fan_out(
     workers: &[Arc<dyn Worker>],
     endpoint: &str,
@@ -140,9 +123,6 @@ async fn fan_out(
         .await
 }
 
-/// What an address's rounds ended with: the registration that answered, or the one whose
-/// failure closed the address (a transport error, a timeout, a status other than 401 or
-/// 403, an unread body).
 enum ScrapeOutcome {
     Answered(usize),
     Closed(usize),
@@ -163,11 +143,6 @@ impl IntoResponse for EngineMetricsResult {
     }
 }
 
-/// Lifecycle coordinator for the worker fleet.
-///
-/// Owns the background health check loop and removes `Failed` workers when
-/// `--remove-unhealthy-workers` is set. The static helpers (`get_worker_urls`,
-/// `flush_cache_all`, `get_engine_metrics`, `fleet_loads`) need no lifecycle state.
 pub struct WorkerManager {
     handle: Option<JoinHandle<()>>,
     shutdown_notify: Arc<Notify>,
@@ -181,18 +156,13 @@ impl std::fmt::Debug for WorkerManager {
 
 #[derive(Debug, Clone)]
 pub struct WorkerManagerConfig {
-    /// Default check interval when a worker has no override.
     pub default_check_interval_secs: u64,
-    /// Which workers that reach Failed are removed ([`WorkerJobs::remove_worker`]).
     pub remove_unhealthy: UnhealthyRemovalScope,
 }
 
 struct ProfileVerb {
-    /// The log line as the call goes out (`Starting profiling on 3 workers`).
     doing: &'static str,
-    /// The summary when every worker answered (`Successfully started ... all 3 workers`).
     done: &'static str,
-    /// The summary when some did not (`Profile start: 2 succeeded, 1 failed`).
     call: &'static str,
 }
 
@@ -209,14 +179,8 @@ const PROFILE_STOP: ProfileVerb = ProfileVerb {
 };
 
 impl WorkerManager {
-    /// Start the manager only if the background loop has work to do: `None` when health
-    /// checks are globally disabled AND ZMQ is off AND no worker awaits the connect signal
-    /// (the manager is its sole consumer).
-    ///
-    /// `zmq_transport_enabled` comes from configuration, not the registry: config workers
-    /// register in the background after this call. With ZMQ configured the loop starts
-    /// regardless of the health-check flag; polling still honors each worker's own disable
-    /// flag.
+    /// `zmq_transport_enabled` comes from configuration, not the registry: config workers register
+    /// in the background after this call.
     pub fn maybe_start<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         config: WorkerManagerConfig,
@@ -235,7 +199,6 @@ impl WorkerManager {
         )
     }
 
-    /// [`Self::maybe_start`] over the sink a host hands.
     pub fn maybe_start_with_sink<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         sink: Arc<dyn HealthSink>,
@@ -260,9 +223,6 @@ impl WorkerManager {
         Some(manager)
     }
 
-    /// Create and start the background loop: one task that keeps the schedule from
-    /// registry events, probes due workers, and applies the state machine
-    /// (`WorkerRegistry::transition_status()` publishes `StatusChanged`).
     pub fn start<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         config: WorkerManagerConfig,
@@ -272,11 +232,8 @@ impl WorkerManager {
         Self::start_with_sink(registry, sink, config, job_queue)
     }
 
-    /// [`Self::start`] over the sink a host hands: the loop reports each probe's outcome
-    /// and connect signal to `sink`, whose answer is what the fact did to the status. The
-    /// schedule reads the status on the worker objects in `registry`, so a sink that keeps
-    /// it elsewhere writes it there, by the registry's guarded transition, before it
-    /// answers. [`Self::start`] hands the registry as the sink.
+    /// The schedule reads the status on the worker objects in `registry`, so a sink that keeps it
+    /// elsewhere writes it there, by the registry's guarded transition, before it answers.
     pub fn start_with_sink<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         sink: Arc<dyn HealthSink>,
@@ -286,9 +243,8 @@ impl WorkerManager {
         let shutdown_notify = Arc::new(Notify::new());
         let shutdown_clone = shutdown_notify.clone();
 
-        // Subscribe BEFORE snapshotting the registry: a later registration is either in the
-        // snapshot or arrives as a Registered event, which the loop applies idempotently;
-        // either way a worker without a verdict (a Pending one) is scheduled at once.
+        // Subscribe before snapshotting the registry: a later registration is then either in the
+        // snapshot or arrives as a Registered event, which the loop applies idempotently.
         let events_rx = registry.subscribe_events();
 
         // On the caller's thread, so a worker registered right after start() returns does
@@ -296,8 +252,6 @@ impl WorkerManager {
         let mut next_check = DeadlineSchedule::new();
         reconcile_from_registry(&registry, &mut next_check, &config);
 
-        // One loop holds the connect-signal receiver; a second manager on the same registry
-        // polls only until the first ends and hands it back.
         let signals = HeldSignals::take(&registry);
 
         #[expect(
@@ -324,13 +278,6 @@ impl WorkerManager {
         }
     }
 
-    /// [`Self::start_with_sink`] for a host that knows when its workers are next due.
-    /// `first_due` is asked once, on the caller's thread, for each worker the start finds
-    /// with a verdict, and answers how long from now its first probe waits. A wait past
-    /// the worker's own interval, and `None`, mean its interval. A worker with no verdict
-    /// is due at once and an unprobed worker holds no time: the host is asked of neither.
-    /// From its first probe on a worker is armed from each launch, as under every start; so
-    /// is one registered later or seeded again behind a lagged subscription.
     pub fn start_with_sink_due<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         sink: Arc<dyn HealthSink>,
@@ -341,7 +288,6 @@ impl WorkerManager {
         let shutdown_notify = Arc::new(Notify::new());
         let shutdown_clone = shutdown_notify.clone();
 
-        // The steps and order of `start_with_sink`; only the bootstrap differs.
         let events_rx = registry.subscribe_events();
         let mut next_check = DeadlineSchedule::new();
         reconcile_with_first_due(&registry, &mut next_check, &config, first_due);
@@ -371,10 +317,8 @@ impl WorkerManager {
         }
     }
 
-    /// Shut down the loop, awaiting the task. Where an async context is available, prefer
-    /// it over dropping (which aborts) so the in-flight probe iteration finishes. A removal
-    /// or label re-read still waiting for a job-queue slot is not awaited and may reach the
-    /// queue after this returns.
+    /// A removal or label re-read still waiting for a job-queue slot is not awaited and may reach
+    /// the queue after this returns.
     pub async fn shutdown(&mut self) {
         self.shutdown_notify.notify_one();
         if let Some(handle) = self.handle.take() {
@@ -408,29 +352,16 @@ struct RemovalCandidate {
 
 type ProbeFutures = FuturesUnordered<Pin<Box<dyn Future<Output = ProbeCompletion> + Send>>>;
 
-/// What the schedule does with a worker, decided in [`ProbeSlot::of`] for every writer
-/// of the schedule and for the readers that ask whether a Failed worker is being removed
-/// (the connect signal, the loop after a probe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeSlot {
-    /// Probed at this interval: the worker's own when it sets one, else the default.
     Probe(Duration),
-    /// Never probed: health checks are disabled for the worker, or its drain is the
-    /// removal workflow's (`DrainWorkersStep`) and ends in a removal (a probe would only
-    /// churn metrics).
     Unprobed,
-    /// Failed under `--remove-unhealthy-workers` and the removal will take the worker: the
-    /// schedule never holds it (a reconcile stays side-effect-free, and a slot would queue
-    /// the removal at its due time). Without the flag, or for a worker the removal skips (a
-    /// mesh import is owner-managed: [`removable_on_failure`]), a Failed worker keeps its
-    /// slot: the probe is the only way an engine that comes back on the same address rejoins.
+    /// Without the flag, or for a worker the removal skips, a Failed worker keeps its slot: the
+    /// probe is the only way an engine that comes back on the same address rejoins.
     Removal,
 }
 
 impl ProbeSlot {
-    /// The slot of a worker at `status`; `removable` says whether a removal would take it
-    /// ([`removable_on_failure`]). A Failed worker under removal is `Removal` whatever its
-    /// health settings, so the connect signal can recognise a last poll's contact.
     fn of(
         status: WorkerStatus,
         disable_health_check: bool,
@@ -451,8 +382,6 @@ impl ProbeSlot {
         }))
     }
 
-    /// The slot of a registered worker at `status` (read at a probe's launch, or just
-    /// installed by a transition).
     fn of_worker<G: Generation>(
         registry: &Arc<WorkerRegistry<G>>,
         worker_id: &WorkerId,
@@ -470,8 +399,6 @@ impl ProbeSlot {
         )
     }
 
-    /// The slot decided from a locked [`ProbeSnapshot`] alone: no registry ownership or
-    /// label read outside the mutation lock.
     fn of_snapshot(
         worker: &dyn Worker,
         status: WorkerStatus,
@@ -492,12 +419,10 @@ impl ProbeSlot {
     }
 }
 
-/// Schedule entry ordered by `(deadline, worker_id)`; `After` is a range bound only.
 #[derive(Clone, Eq, PartialEq)]
 #[cfg_attr(test, derive(Debug))]
 enum DeadlineKey {
     Entry(tokio::time::Instant, WorkerId),
-    /// Range-bound sentinel that sorts strictly after every `Entry(at, _)`.
     After(tokio::time::Instant),
 }
 
@@ -522,8 +447,6 @@ impl PartialOrd for DeadlineKey {
     }
 }
 
-/// Indexed health-probe deadline schedule (`deadlines` and `ordered` hold
-/// the same `(worker_id, deadline)` entries; `After` is never stored).
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct DeadlineSchedule {
@@ -667,11 +590,6 @@ fn note_schedule_visit() {
     SCHEDULE_VISITS.with(|c| c.set(c.get() + 1));
 }
 
-/// Writes `worker_id`'s slot. A probed worker is due at once (`immediate`: a registration
-/// or replacement, a demoted worker a contact brings forward, a worker found without a
-/// verdict, one a status change puts back in a probed state with no deadline held) or
-/// after its interval; any other slot leaves the schedule. (The write after a demoted
-/// worker's passing probe short of its success threshold is the health loop's own.)
 fn schedule_at(
     next_check: &mut DeadlineSchedule,
     worker_id: WorkerId,
@@ -696,15 +614,10 @@ fn deadline_after(now: tokio::time::Instant, delay: Duration) -> tokio::time::In
     now + delay.min(MAX_PROBE_DELAY)
 }
 
-/// A hand-over of the loop that waits in the job queue's line.
 type WaitingHandOver = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// The loop's wrapper of the job queue. The loop never waits for a queue slot: while it
-/// waited, no probe would launch, no outcome apply, no registry event be read and no
-/// shutdown heard. A hand-over is polled once where the loop asks it; one that does not
-/// end there found no
-/// slot and keeps its place in the line, and the loop reads its end by a branch of its
-/// own. What still waits when the loop ends is waited out by one task.
+/// The loop never waits for a queue slot: while it waited, no probe would launch, no outcome apply,
+/// no registry event be read and no shutdown heard.
 struct LoopJobs {
     queue: Arc<dyn WorkerJobs>,
     waiting: parking_lot::Mutex<FuturesUnordered<WaitingHandOver>>,
@@ -718,9 +631,8 @@ impl LoopJobs {
         }
     }
 
-    /// Polls `hand_over` once. `Some` is its end. `None`: it found no slot and waits in the
-    /// line, and `said` gets its end then. Call on the loop's own task alone: the loop's
-    /// `next_handed` branch next polls a waiting hand-over.
+    /// Call on the loop's own task alone: the loop's `next_handed` branch next polls a waiting
+    /// hand-over.
     async fn begin<T: Send + 'static>(
         &self,
         hand_over: impl Future<Output = T> + Send + 'static,
@@ -739,7 +651,6 @@ impl LoopJobs {
         }
     }
 
-    /// Ends when a hand-over that waited in the line ends; pending while none waits.
     async fn next_handed(&self) {
         std::future::poll_fn(|cx| match self.waiting.lock().poll_next_unpin(cx) {
             Poll::Ready(Some(())) => Poll::Ready(()),
@@ -748,7 +659,6 @@ impl LoopJobs {
         .await;
     }
 
-    /// Gives what still waits in the line to one task: the loop's end ends no hand-over.
     fn wait_out(&self) {
         let waiting = std::mem::take(&mut *self.waiting.lock());
         if waiting.is_empty() {
@@ -781,7 +691,6 @@ impl WorkerJobs for LoopJobs {
             },
         )
         .await
-        // One that waits in the line is not refused: its end is said then.
         .unwrap_or(Ok(()))
     }
 
@@ -794,7 +703,6 @@ impl WorkerJobs for LoopJobs {
         let said_url = url.clone();
         self.begin(
             async move { queue.refresh_worker_labels(url, asker).await },
-            // The caller was answered `Ok(true)`: any other end is said.
             move |handed| {
                 if !matches!(handed, Ok(true)) {
                     say_label_refresh(&said_url, handed);
@@ -831,8 +739,6 @@ impl WorkerJobs for LoopJobs {
     }
 }
 
-/// The end of the next hand-over that waited in the job queue's line; pending while none
-/// waits or the loop has no queue.
 async fn next_handed(jobs: Option<&LoopJobs>) {
     match jobs {
         Some(jobs) => jobs.next_handed().await,
@@ -840,10 +746,6 @@ async fn next_handed(jobs: Option<&LoopJobs>) {
     }
 }
 
-/// Background task body: deadline-driven probe loop + event subscription. Probes run
-/// concurrently, so a slow worker blocks neither other probes nor registry events.
-/// `next_check` is seeded by the start; the only in-loop reconcile is the rebuild on
-/// `RecvError::Lagged`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the loop's own inputs, each handed once by the start: no caller builds them twice"
@@ -861,7 +763,6 @@ async fn run_health_loop<G: Generation>(
     let loop_jobs = job_queue.map(|queue| Arc::new(LoopJobs::new(queue)));
     let job_queue: Option<Arc<dyn WorkerJobs>> =
         loop_jobs.clone().map(|jobs| jobs as Arc<dyn WorkerJobs>);
-    // Removals go to the queue only under a removal scope; label refreshes always do.
     let removal_queue = if config.remove_unhealthy == UnhealthyRemovalScope::Disabled {
         None
     } else {
@@ -869,13 +770,8 @@ async fn run_health_loop<G: Generation>(
     };
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let mut in_flight: HashSet<WorkerId> = HashSet::new();
-    // Pending health removals by `(worker_id, expected_revision)`, deduplicated across
-    // `queue_due_probes`, `Replaced`, and probe completions.
     let mut pending_removals: HashMap<WorkerId, u64> = HashMap::new();
 
-    // The sink is told every worker's liveness once at the start (a host that starts a loop
-    // per leadership term so writes what its objects know at the term's start, with no
-    // call of its own).
     tell_liveness_of_all(&registry, sink.as_ref());
 
     loop {
@@ -901,9 +797,8 @@ async fn run_health_loop<G: Generation>(
             }
         }
 
-        // Sleep until the earliest deadline the next pass can serve. One at or behind this
-        // pass's clock, with its probe in flight or no slot free, is served by a probe that
-        // ends (its own branch wakes the loop); sleeping to it would spin the loop.
+        // A deadline at or behind this pass's clock, with its probe in flight or no slot free, is
+        // served by a probe that ends; sleeping to it would spin the loop.
         let slot_free = in_flight.len() < MAX_CONCURRENT_HEALTH_PROBES;
         let sleep_until = next_check.next_sleep_until(
             now,
@@ -929,8 +824,6 @@ async fn run_health_loop<G: Generation>(
                 .await
                 {
                     ProbeAnswer::Moved { new, .. } => {
-                        // A worker that just failed under removal leaves the schedule; any
-                        // other transition keeps the deadline armed at the launch.
                         if ProbeSlot::of_worker(
                             &registry,
                             &worker_id,
@@ -947,15 +840,6 @@ async fn run_health_loop<G: Generation>(
                             pending_removals.remove(&worker_id);
                         }
                     }
-                    // A demoted worker's probe passed short of its success threshold: its next
-                    // read is due at most a probe's timeout from now, never after a deadline
-                    // already held. Whatever took the worker out, its return is read by the
-                    // schedule alone: with each read an interval apart, a worker kept through
-                    // a restart stayed out of routing one to two intervals after its engine
-                    // answered. The gap keeps a run of passes a run of reads (a
-                    // flapping engine must answer across it). A failed read, a stale outcome
-                    // and a Ready worker keep the deadline armed at the launch. The status is
-                    // the sink's answer; the worker object is not read again.
                     ProbeAnswer::Stood(status)
                         if probe_ok
                             && matches!(
@@ -971,7 +855,6 @@ async fn run_health_loop<G: Generation>(
                             &config,
                         );
                         if matches!(slot, ProbeSlot::Probe(_)) {
-                            // Brought forward, never pushed back.
                             let gap = Duration::from_secs(
                                 worker.metadata().health_config.timeout_secs.max(1),
                             );
@@ -983,7 +866,6 @@ async fn run_health_loop<G: Generation>(
                 }
             }
             () = tokio::time::sleep_until(sleep_until) => {}
-            // A hand-over that waited in the job queue's line ended.
             () = next_handed(loop_jobs.as_deref()) => {}
             signal = signals.recv() => {
                 match signal {
@@ -1001,9 +883,6 @@ async fn run_health_loop<G: Generation>(
                         )
                         .await;
                     }
-                    // Not expected (the registry holds a sender and this loop holds the
-                    // registry): the receiver is dropped, not handed back, and the branch lies
-                    // dormant.
                     None => signals.receiver = None,
                 }
             }
@@ -1043,11 +922,6 @@ async fn run_health_loop<G: Generation>(
     }
 }
 
-/// Keeps the schedule in step with the registry: a registered or replaced worker is probed
-/// at once (a replaced one Failed within the removal scope instead leaves the schedule and
-/// is returned for removal at its current revision), as is one whose status moves into a
-/// probed state with no deadline held; a removed one leaves; a lagged subscription
-/// rebuilds from a fresh snapshot. `Break` when the registry is gone.
 fn apply_registry_event<G: Generation>(
     event: Result<WorkerEvent, broadcast::error::RecvError>,
     registry: &Arc<WorkerRegistry<G>>,
@@ -1110,10 +984,6 @@ fn apply_registry_event<G: Generation>(
             next_check.remove(&worker_id);
             pending_removals.remove(&worker_id);
         }
-        // The loop's own transitions and a contact's promotion find their deadline in
-        // place. Another writer's finds none when the worker last read a state without
-        // a slot (`Draining`, or `Failed` with its removal due): a transition out of it puts
-        // back in service a worker the schedule no longer holds.
         Ok(WorkerEvent::StatusChanged {
             worker_id,
             new_status,
@@ -1170,12 +1040,6 @@ fn apply_registry_event<G: Generation>(
     ControlFlow::Continue(None)
 }
 
-/// Side-effect-free reconcile: rebuild the schedule from the registry snapshot without
-/// publishing events or removals. A worker still Pending has no verdict, so it is due at
-/// once, as its `Registered` event would have made it; for a ZMQ worker that first read
-/// starts the connect driver that binds the handshake the engine dials. A worker with a
-/// verdict keeps its interval. The lag-recovery rebuild shares this seed: a Pending worker
-/// is read at once too, one read toward its pending cap.
 fn reconcile_from_registry<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     next_check: &mut DeadlineSchedule,
@@ -1195,10 +1059,6 @@ fn reconcile_from_registry<G: Generation>(
     }
 }
 
-/// The bootstrap of [`WorkerManager::start_with_sink_due`]: [`reconcile_from_registry`],
-/// then the host's `first_due` for each worker it armed past now. The host brings a first
-/// probe forward and moves none back: a wait past the interval, or `None`, leaves the interval's
-/// deadline standing. The host is not asked of a worker due at once or one holding no time.
 fn reconcile_with_first_due<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     next_check: &mut DeadlineSchedule,
@@ -1222,7 +1082,6 @@ fn queue_due_probes<G: Generation>(
         return Vec::new();
     }
 
-    // Free slots go to the workers due longest.
     let due_ids = next_check.take_due(now, in_flight, capacity);
 
     let mut removals = Vec::new();
@@ -1278,9 +1137,6 @@ fn queue_due_probes<G: Generation>(
     removals
 }
 
-/// Says a completed probe's outcome to `sink`, and does the collector's part of the
-/// answer: the log lines and the two jobs after a transition. `removal` is where a worker
-/// that just failed goes, and which ones go; `None` when nothing is removed.
 async fn apply_probe_completion<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
@@ -1319,9 +1175,8 @@ async fn apply_probe_completion<G: Generation>(
         liveness::on_probe_passed(&worker);
     }
 
-    // Expansion runs in a label refresh, serialized with registration and removal; the
-    // single pending worker stays out of placement until the same connected link has a
-    // worker per engine.
+    // The single pending worker stays out of placement until the same connected link has a worker
+    // per engine.
     #[cfg(feature = "workflow")]
     if probe_ok && needs_rank_refresh(&worker) {
         if let Some(queue) = refresh_queue {
@@ -1340,9 +1195,6 @@ async fn apply_probe_completion<G: Generation>(
     }
 
     if let ProbeAnswer::Moved { old, new } = answer {
-        // At INFO: a worker leaving or rejoining routing is the line an outage is read
-        // from (a refusal names the healthy count, not why it moved); the probe failures
-        // behind it are WARN lines already.
         info!(
             worker_url = %worker.redacted_url(),
             ?old,
@@ -1372,17 +1224,12 @@ async fn apply_probe_completion<G: Generation>(
     answer
 }
 
-/// The registry's connect-signal receiver in one loop's hands. It goes back to the registry,
-/// with the unread signals, when the loop's task ends (return or abort at the manager's
-/// drop), so each of successive loops over a registry is signalled.
 struct HeldSignals<G: Generation> {
     registry: Arc<WorkerRegistry<G>>,
     receiver: Option<mpsc::UnboundedReceiver<WorkerSignal>>,
 }
 
 impl<G: Generation> HeldSignals<G> {
-    /// The receiver if no other loop holds it; else none, and [`Self::recv`] takes it
-    /// when it comes back.
     fn take(registry: &Arc<WorkerRegistry<G>>) -> Self {
         Self {
             registry: Arc::clone(registry),
@@ -1390,9 +1237,7 @@ impl<G: Generation> HeldSignals<G> {
         }
     }
 
-    /// The next signal. A loop holding no receiver waits here until the holder ends, then
-    /// takes it; the `select!` branch stays dormant meanwhile. Cancel safe: a signal
-    /// leaves the channel only in the `recv` that returns it.
+    /// Cancel safe: a signal leaves the channel only in the `recv` that returns it.
     async fn recv(&mut self) -> Option<WorkerSignal> {
         loop {
             match &mut self.receiver {
@@ -1414,10 +1259,8 @@ impl<G: Generation> Drop for HeldSignals<G> {
     }
 }
 
-/// Tell `sink` the liveness veto of `worker` may have moved
-/// ([`HealthSink::liveness_moved`]). The waiting-signal mark is taken before the sink
-/// reads the veto, so a later move signals again and the sink's last read is never older
-/// than the last move.
+/// The waiting-signal mark is taken before the sink reads the veto, so a later move signals again
+/// and the sink's last read is never older than the last move.
 fn tell_liveness(sink: &dyn HealthSink, worker_id: &WorkerId, worker: &dyn Worker) {
     if let Some(runtime) = worker.runtime_state() {
         runtime.liveness_signal_taken();
@@ -1425,10 +1268,6 @@ fn tell_liveness(sink: &dyn HealthSink, worker_id: &WorkerId, worker: &dyn Worke
     sink.liveness_moved(worker_id, worker.revision());
 }
 
-/// A [`WorkerSignal::LivenessMoved`]: tell the sink of the worker at the URL now, at its
-/// revision. A replacement shares the running state (the veto included) of the worker it
-/// replaced, so a signal raised through the earlier object is the replacement's too. A
-/// worker that left is not told.
 fn apply_liveness_signal<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
@@ -1443,8 +1282,6 @@ fn apply_liveness_signal<G: Generation>(
     tell_liveness(sink, &worker_id, worker.as_ref());
 }
 
-/// Tell the liveness of every registry worker: at the loop's start and after a lagged
-/// subscription, which may have lost a replacement's event.
 fn tell_liveness_of_all<G: Generation>(registry: &Arc<WorkerRegistry<G>>, sink: &dyn HealthSink) {
     for descriptor in registry.reconcile_snapshot() {
         if let Some(worker) = registry.get(&descriptor.worker_id) {
@@ -1453,10 +1290,6 @@ fn tell_liveness_of_all<G: Generation>(registry: &Arc<WorkerRegistry<G>>, sink: 
     }
 }
 
-/// The liveness tells a registry event carries. A replacement took the running state of
-/// the worker it replaced, the veto with it, and is told at its own revision: a tell of the
-/// earlier object may meet a sink already past it. A registered worker starts with no veto
-/// and is told at its first move. A lag tells every worker.
 fn tell_liveness_at_event<G: Generation>(
     event: &Result<WorkerEvent, broadcast::error::RecvError>,
     registry: &Arc<WorkerRegistry<G>>,
@@ -1478,8 +1311,6 @@ fn tell_liveness_at_event<G: Generation>(
     }
 }
 
-/// A connect signal is a transition into service like a probe's: the promoted worker's
-/// labels follow its engine under the same rule (`labels_follow_the_engine`).
 async fn apply_connect_signal_and_refresh<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
@@ -1519,19 +1350,8 @@ fn needs_rank_refresh(worker: &Arc<dyn Worker>) -> bool {
         .is_some_and(|worker| worker.discovered_zmq_ranks().is_some())
 }
 
-/// Act on a connect signal: a completed backend handshake, or a contact from a worker the
-/// health checker demoted while its transport was gone (`health::liveness::on_contact`).
-/// A signal that lost a race with a same-URL replacement, or names a removed worker, is
-/// discarded.
-///
-/// A contact is not a health read: a servicer answers load polls and relays KV events
-/// through a not-serving warm-up, and a draining engine whose `/health` answers 503 still
-/// answers `GetLoads`; a worker promoted on that contact takes requests its engine is not
-/// ready for. So where the worker has a health probe, the probe decides: the signal moves
-/// it to now and the state machine promotes on its success threshold. `sink` flips the
-/// status on the signal only where the signal is the health read: a ZMQ handshake (no
-/// health RPC on that wire), or a worker whose checks are off. Returns the worker moved
-/// into service, for the label refresh; `None` when nothing moved.
+/// A contact is not a health read: a servicer answers load polls through a not-serving warm-up, so
+/// where the worker has a health probe, the probe decides.
 fn apply_connect_signal<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
@@ -1555,7 +1375,6 @@ fn apply_connect_signal<G: Generation>(
         worker.status(),
         config,
     );
-    // A Failed worker under removal: the contact was a last poll, not a return.
     if slot == ProbeSlot::Removal {
         debug!(worker_url = %Endpoint::redacted_str(&url), "Connect signal for a worker being removed; ignoring");
         return None;
@@ -1592,18 +1411,12 @@ fn apply_connect_signal<G: Generation>(
             Some((worker_id, worker))
         }
         None => {
-            // Already Ready, or a stale revision after a same-URL replacement; polling covers both.
             debug!(worker_url = %Endpoint::redacted_str(&url), "Connect signal applied no transition");
             None
         }
     }
 }
 
-/// Whether a probe launched at `launched_status` that succeeds should re-read the
-/// worker's KV engine id: after a failure (the engine may be a new process), while a
-/// pending worker has no id yet, or while a Ready worker's last recovery re-read is
-/// unconfirmed. A Draining worker, or a pending one with an id, is the same process
-/// registration read.
 fn engine_id_may_be_stale(launched_status: WorkerStatus, worker: &dyn Worker) -> bool {
     match launched_status {
         WorkerStatus::Failed | WorkerStatus::NotReady => true,
@@ -1613,15 +1426,8 @@ fn engine_id_may_be_stale(launched_status: WorkerStatus, worker: &dyn Worker) ->
     }
 }
 
-/// Re-read the KV transfer engine id a gRPC engine reports, for a PD worker that came back
-/// on the same address: a restarted engine carries a new id, and a handoff minted for the
-/// old one strands the decode. Opens its own connection through the worker's connector to
-/// the base address (no data-parallel rank in the dial).
-///
-/// Unlike registration discovery, a server-info failure is an error here: the caller must
-/// tell a read that did not complete (retry later) from an engine that reports no id
-/// (nothing to retry). The call carries the worker's key; plaintext permission is checked
-/// before the dial and again before the RPC, in case the policy changed.
+/// A server-info failure is an error here, so the caller tells a read that did not complete (retry
+/// later) from an engine that reports no id.
 async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String> {
     let policy_current = || {
         is_tls_policy_current(worker)
@@ -1647,21 +1453,11 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
         .map_err(|e| format!("Failed to fetch gRPC server info: {e}"))
 }
 
-/// `read_kv_engine_id` for a host's tests: the read through the host's own connector, over
-/// an engine on the wire.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn read_kv_engine_id_for_test(worker: &dyn Worker) -> Result<Option<String>, String> {
     read_kv_engine_id(worker).await
 }
 
-/// Re-read a PD worker's KV transfer engine id before promotion, so the next handoff
-/// targets the engine that is there: one that answers its probe again may be a new process
-/// with a new id, and one registered while its engine came up may have none. Only gRPC
-/// engines report it. Bounded by the probe timeout: a read that fails or expires keeps the
-/// previous id, says so, and is retried on the next probe; one that completes without an id
-/// keeps it and is not retried. A stale id beats a probe slot held forever or a handoff
-/// with no id; an id the engine reports wins over the spec's: it is the one a handoff must
-/// target.
 async fn refresh_kv_engine_id_after_recovery(worker: &Arc<dyn Worker>, timeout: Duration) {
     let spec = &worker.metadata().spec;
     if !matches!(spec.worker_type, WorkerType::Prefill | WorkerType::Decode)
@@ -1687,8 +1483,7 @@ async fn refresh_kv_engine_id_after_recovery(worker: &Arc<dyn Worker>, timeout: 
             }
             worker.set_kv_engine_id_confirmed(true);
         }
-        // The read completed and the engine reports no id (a servicer or connector
-        // without one). A known id is kept, never cleared.
+        // A known id is kept, never cleared.
         Ok(Ok(None)) => {
             match worker.kv_engine_id() {
                 Some(previous) => warn!(
@@ -1716,13 +1511,6 @@ async fn refresh_kv_engine_id_after_recovery(worker: &Arc<dyn Worker>, timeout: 
     }
 }
 
-/// Whether a worker's labels are re-read from its engine when it comes into service: a
-/// worker this node registered itself (a mesh import carries its owner's labels) that is a
-/// self-hosted engine (an external provider is never read), over a transport with metadata
-/// endpoints or the ZMQ wire (its link holds the handshake's engine geometry for the
-/// refresh step). Judged by kind, not by registration's read: a failed read leaves empty
-/// labels, and the first transition into service fills them in. An engine with no metadata
-/// answers with no labels, which the refresh step skips.
 fn labels_follow_the_engine<G: Generation>(
     registry: &WorkerRegistry<G>,
     worker_id: &WorkerId,
@@ -1732,15 +1520,6 @@ fn labels_follow_the_engine<G: Generation>(
         && worker.metadata().spec.runtime_type != RuntimeType::External
 }
 
-/// A worker that came into service may be a new engine process on the same address, or one
-/// that finished loading after registration. Its labels, and what derives from them
-/// (decode admission window, multimodal placement, PD pairing), are re-read through the
-/// update workflow, which rebuilds the worker only if they changed. While another job for
-/// the worker is in flight (its registration, an update) the refresh is kept and runs when
-/// that job ends ([`WorkerJobs::refresh_worker_labels`]): never submitted beside it (it
-/// would take that job's status under the URL), never dropped (a worker that stays in
-/// service has no next transition to retry on, and on ZMQ this refresh gives it its
-/// window). A failed submission is logged; the next transition retries.
 async fn submit_label_refresh(worker: &Arc<dyn Worker>, job_queue: &dyn WorkerJobs) {
     let url = worker.url().to_string();
     let handed = job_queue
@@ -1767,10 +1546,6 @@ fn say_label_refresh(url: &str, handed: Result<bool, String>) {
     }
 }
 
-/// The registry is this crate's health sink: the status state machine over its worker
-/// objects. The consecutive counts are the worker's runtime state and the thresholds its
-/// settings; the revision guard is the registry's: an outcome judged at an equal revision
-/// is judged on the worker the probe was launched at.
 impl<G: Generation> HealthSink for WorkerRegistry<G> {
     fn probe_outcome(
         &self,
@@ -1789,8 +1564,6 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
                     }
                 }
                 let health_config = &current_worker.metadata().health_config;
-                // Read off the runtime state in hand where the worker keeps one: no second
-                // load of that state.
                 let status = state.map_or_else(|| current_worker.status(), WorkerRuntime::status);
                 (
                     status,
@@ -1821,16 +1594,6 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
     }
 }
 
-/// Apply the state machine to a probe outcome: the next status if a transition is needed,
-/// `None` if the worker stays in its current state. Draining never transitions here.
-///   - Pending → Ready on the first passing probe; → Failed on `max_pending_probes`
-///     (10 × failure_threshold) total
-///   - NotReady → Ready on `success_threshold` consecutive successes; → Failed on
-///     `liveness_failure_threshold` (3 × failure_threshold)
-///   - Ready → NotReady on `failure_threshold` consecutive failures
-///   - Failed → Ready on `success_threshold` consecutive successes (a restart on the same
-///     address; without `--remove-unhealthy-workers` the only way it rejoins); stays Failed
-///     on failure
 fn compute_next_status(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
@@ -1840,9 +1603,7 @@ fn compute_next_status(
     let current_status = worker.status();
     let success_threshold = health_config.success_threshold as usize;
     let failure_threshold = health_config.failure_threshold as usize;
-    // Longer tolerance before Failed, like K8s liveness vs readiness probes.
     let liveness_threshold = failure_threshold * 3;
-    // Keeps misconfigured URLs from sitting in Pending forever.
     let max_pending_probes = failure_threshold * 10;
 
     if probe_ok {
@@ -1910,14 +1671,8 @@ fn compute_next_status(
     }
 }
 
-/// Whether a Failed worker of `origin` is within the removal `scope`; `is_discovered`
-/// (read only under `DiscoveryOwned`) says whether a discovery provider registered it.
-///
-/// Failed mesh-imported workers stay registered (demoted, unroutable) under every scope:
-/// the live CRDT key re-imports a locally removed one on the next reconcile, so the
-/// remove/re-import loop would churn forever. Under `DiscoveryOwned` a local worker goes
-/// only when a discovery provider registered it: the provider re-adds it once its engine
-/// returns, while nothing would re-add a static or API-added one.
+/// Failed mesh-imported workers stay registered under every scope: the live CRDT key re-imports a
+/// locally removed one on the next reconcile, churning forever.
 fn removable_on_failure(
     origin: Option<WorkerOrigin>,
     scope: UnhealthyRemovalScope,
@@ -1933,7 +1688,6 @@ fn removable_on_failure(
     }
 }
 
-/// [`removable_on_failure`] for `worker_id` as the registry holds it now.
 fn should_remove_failed<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     worker_id: &WorkerId,
@@ -2032,9 +1786,6 @@ impl WorkerManager {
             .collect()
     }
 
-    /// Fan an admin operation out to workers in parallel, collecting successful worker
-    /// keys and per-worker failure messages. `name` runs before `op` takes ownership of
-    /// each worker, so the `Arc` drops as soon as its own future completes.
     async fn admin_fan_out<K, N, F, Fut>(
         workers: Vec<Arc<dyn Worker>>,
         name: N,
@@ -2081,16 +1832,12 @@ impl WorkerManager {
         }
     }
 
-    /// Flush caches on all capable workers. The outcome names workers by `redacted_url()`,
-    /// not a registry key; a caller that keys by URL uses
-    /// [`Self::flush_cache_all_with_keys`].
     pub async fn flush_cache_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> FlushCacheResult {
         Self::flush_cache_all_with_keys(worker_registry).await.0
     }
 
-    /// As [`Self::flush_cache_all`], plus the raw URLs of the workers that succeeded.
     pub async fn flush_cache_all_with_keys<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> (FlushCacheResult, Vec<String>) {
@@ -2100,8 +1847,6 @@ impl WorkerManager {
             .iter()
             .filter(|w| matches!(w.connection_mode(), ConnectionMode::Http))
             .count();
-        // A ZMQ engine flushes only when its wire carries control calls; fan out only to
-        // workers that can succeed, rather than reporting the others as failed.
         let mut workers = Vec::with_capacity(all_workers.len());
         let mut zmq = HashMap::new();
         let mut zmq_skipped = 0usize;
@@ -2120,7 +1865,6 @@ impl WorkerManager {
             workers.push(worker);
         }
         let eligible = total_workers - zmq_skipped;
-        // The ZMQ engines that flush ride the gRPC pipeline's admin path.
         let grpc_workers = total_workers - http_workers - zmq_skipped;
 
         if eligible == 0 {
@@ -2225,7 +1969,6 @@ impl WorkerManager {
         (result, successful_keys)
     }
 
-    /// Start a profiling run on all workers, or only on the one matching `worker_url`.
     pub async fn start_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         options: &ProfileOptions,
@@ -2239,8 +1982,6 @@ impl WorkerManager {
         .await
     }
 
-    /// Stop the in-flight profiling run on all workers, or only on the one matching
-    /// `worker_url`.
     pub async fn stop_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         worker_url: Option<&str>,
@@ -2251,8 +1992,6 @@ impl WorkerManager {
         .await
     }
 
-    /// One profiling call on all workers, or only on the one matching `worker_url`; an empty
-    /// fleet is answered with why. `verb` spells the call in the log and the summary.
     async fn admin_profile<G: Generation, F, Fut>(
         worker_registry: &WorkerRegistry<G>,
         worker_url: Option<&str>,
@@ -2309,18 +2048,8 @@ impl WorkerManager {
         }
     }
 
-    /// Build the fleet-wide load body from the monitor's published snapshot, with each
-    /// rank's report under its worker's address.
-    ///
-    /// No request reaches a worker, so the route is safe to stack (a gateway registered as
-    /// a worker under another gateway answers from its cache).
-    ///
-    /// Workers the monitor has no load for are left out rather than reported as idle. A
-    /// withdrawn rank lists no row but still counts in `dp_rank_count`, so the answer
-    /// reads as short of a rank. A rank names its worker by the masked address: the route
-    /// is public, and a registered address may carry a password or a token.
-    ///
-    /// `version` is the serving host's own name and version (this crate's is not the server's).
+    /// A rank names its worker by the masked address: the route is public, and a registered address
+    /// may carry a password or a token.
     pub fn fleet_loads<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         snapshot: &LoadSnapshot,
@@ -2361,20 +2090,9 @@ impl WorkerManager {
         }
     }
 
-    /// The HTTP workers' own `/metrics`, scraped and aggregated under a `worker_addr`
-    /// label. A worker on another transport has no HTTP server behind its base URL, so it
-    /// is left out and named in a comment line of the answer (its metrics listener is
-    /// scraped directly). A fleet with no HTTP worker gets the comment lines alone, a 200:
-    /// the aggregate of zero HTTP workers, not a failed scrape.
-    ///
-    /// An address is scraped once (the rank workers of one engine share a base URL).
-    /// Registrations of one host and port under other credentials share the masked address
-    /// the label carries, and the aggregator refuses two series with one label set: they
-    /// are tried in URL order, one per round, until one answers or a failure that says
-    /// nothing of the credentials (anything but a 401 or 403) closes the address, so stale
-    /// credentials never hide a working registration and a hung host costs one request.
-    /// Every failed scrape is a warn line; a comment line names the registration that
-    /// answered, the one that closed the address, or an address none answered for.
+    /// The aggregator refuses two series with one label set, so registrations sharing a masked
+    /// address are tried in URL order, one per round, until one answers or a non-401/403 failure
+    /// closes it.
     pub async fn get_engine_metrics<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> EngineMetricsResult {
@@ -2384,8 +2102,6 @@ impl WorkerManager {
             return EngineMetricsResult::Err("No available workers".to_string());
         }
 
-        // One target per base URL, grouped by masked address; a worker on another
-        // transport is named once per address.
         let mut seen = HashSet::new();
         let mut named = HashSet::new();
         let mut not_scraped = String::new();
@@ -2415,9 +2131,6 @@ impl WorkerManager {
             same_address.sort_by(|a, b| a.base_url().cmp(b.base_url()));
         }
 
-        // Round k scrapes registration k of every address still open. A group's
-        // registrations share the host, so any failure but a 401 or 403 answers the same
-        // for all of them and closes the address in its round.
         let mut metric_packs = Vec::new();
         let mut outcome: HashMap<String, ScrapeOutcome> = HashMap::new();
         for round in 0.. {
@@ -2442,8 +2155,6 @@ impl WorkerManager {
                                 metrics_text: text,
                             });
                         }
-                        // Display names the kind and the URL alone; Debug carries the cause
-                        // (`without_url`: the masked address names the target).
                         Err(error) => {
                             warn!(
                                 worker_url = %address,
