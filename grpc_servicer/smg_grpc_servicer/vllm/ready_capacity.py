@@ -36,7 +36,7 @@ _MAX_INT32 = 2**31 - 1
 _fallback_logged: set[str] = set()
 
 
-def _log_fallback_once(reason: str, *, runtime: bool = False) -> None:
+def _log_fallback_once(reason: str, *, runtime: bool = False, exc_info: bool = False) -> None:
     if reason in _fallback_logged:
         return
     _fallback_logged.add(reason)
@@ -46,6 +46,7 @@ def _log_fallback_once(reason: str, *, runtime: bool = False) -> None:
             "vLLM per-rank KV capacity capture failed (%s); "
             "uncaptured ranks report 0 or fall back to frontend cache_config",
             reason,
+            exc_info=exc_info,
         )
         return
     attach_vllm_logging()
@@ -75,7 +76,7 @@ def _decode_ready_response(
 ) -> Any | None:
     if isinstance(payload, ready_response_cls):
         return payload
-    if not isinstance(payload, (bytes, bytearray, memoryview)) or not payload:
+    if not payload:
         return None
     msgpack = getattr(getattr(module, "msgspec", None), "msgpack", None)
     if msgpack is None:
@@ -95,8 +96,11 @@ def _record_ready_capacity(
         response = _decode_ready_response(payload, module, ready_response_cls)
         if response is None or not hasattr(response, "kv_cache_size_tokens"):
             return
-        rank = getattr(response, "data_parallel_rank", None)
+        if not hasattr(response, "data_parallel_rank"):
+            return
+        rank = response.data_parallel_rank
         if not _is_valid_rank(rank):
+            _log_fallback_once("invalid data_parallel_rank", runtime=True)
             return
         capacities = getattr(client, READY_CAPACITY_ATTR, None)
         if not isinstance(capacities, dict):
@@ -106,7 +110,7 @@ def _record_ready_capacity(
         # capacity reports 0 rather than borrowing a peer rank's scalar.
         capacities[rank] = response.kv_cache_size_tokens
     except Exception as error:  # noqa: BLE001 - capture must never fail engine startup
-        _log_fallback_once(f"{type(error).__name__}", runtime=True)
+        _log_fallback_once(f"{type(error).__name__}", runtime=True, exc_info=True)
 
 
 def _wrap_core_client_module(module: types.ModuleType) -> bool:

@@ -34,7 +34,7 @@ class _FakeReadyResponse:
 
 @dataclasses.dataclass(slots=True)
 class _LegacyReadyResponse:
-    """Matches pre-0.28 EngineCoreReadyResponse before data_parallel_rank existed."""
+    """Matches pre-0.27 EngineCoreReadyResponse before data_parallel_rank existed."""
 
     kv_cache_size_tokens: int | None = None
     num_gpu_blocks: int = 0
@@ -353,7 +353,7 @@ def test_hook_wraps_once_and_preserves_signature_and_keyword_payload(
 def test_older_ready_response_without_dp_rank_falls_back_to_frontend_capacity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pre-0.28 EngineCoreReadyResponse without data_parallel_rank leaves per-rank map absent."""
+    """Pre-0.27 EngineCoreReadyResponse without data_parallel_rank leaves per-rank map absent."""
     _, mp_cls = _install_fake_vllm_core_client(monkeypatch, ready_cls=_LegacyReadyResponse)
     assert mp_cls is not None
     assert ready_capacity.install_ready_capacity_hook() is True
@@ -411,10 +411,38 @@ def test_empty_or_unparseable_payload_never_breaks_ready_handshake(
         client._apply_ready_response(b"")
         client._apply_ready_response(b"\xff\xffnot-valid-msgpack")
         client._apply_ready_response(b"\xff\xffstill-not-valid")
+        client._apply_ready_response(object())  # type: ignore[arg-type]
 
-    assert len(client.seen) == 3
+    assert len(client.seen) == 4
     assert not hasattr(client, ready_capacity.READY_CAPACITY_ATTR)
-    assert sum("per-rank KV capacity capture failed" in r.message for r in caplog.records) == 1
+    warnings = [r for r in caplog.records if "per-rank KV capacity capture failed" in r.message]
+    assert len(warnings) == 2
+    assert all(r.exc_info is not None for r in warnings)
+
+
+def test_malformed_dp_rank_logs_warning_once_and_does_not_record(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A present but out-of-range data_parallel_rank warns once instead of failing silently."""
+    _, mp_cls = _install_fake_vllm_core_client(monkeypatch)
+    assert mp_cls is not None
+    assert ready_capacity.install_ready_capacity_hook() is True
+
+    vllm_config = NS(
+        cache_config=NS(kv_cache_size_tokens=None, num_gpu_blocks=None),
+        scheduler_config=NS(max_num_seqs=32),
+    )
+    client = mp_cls(vllm_config, [0])
+    bad_payload = msgspec.msgpack.encode(
+        _FakeReadyResponse(data_parallel_rank=-1, kv_cache_size_tokens=1000)
+    )
+    with caplog.at_level(logging.WARNING, logger=ready_capacity.logger.name):
+        client._apply_ready_response(bad_payload)
+        client._apply_ready_response(bad_payload)
+
+    assert not hasattr(client, ready_capacity.READY_CAPACITY_ATTR)
+    assert sum("invalid data_parallel_rank" in r.message for r in caplog.records) == 1
 
 
 @pytest.mark.parametrize(
@@ -485,21 +513,33 @@ def test_servicer_module_installs_ready_capacity_hook_at_import_time() -> None:
 
 def test_hook_binds_the_installed_vllm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Engine-gated check: the hook binds real vLLM's MPClient and EngineCoreReadyResponse."""
-    pytest.importorskip("vllm")
+    import re
+
+    vllm = pytest.importorskip("vllm")
     core_client = importlib.import_module("vllm.v1.engine.core_client")
     engine_mod = importlib.import_module("vllm.v1.engine")
 
-    original = getattr(
-        core_client.MPClient._apply_ready_response,
-        "__wrapped__",
-        core_client.MPClient._apply_ready_response,
-    )
-    monkeypatch.setattr(core_client.MPClient, "_apply_ready_response", original)
+    match = re.match(r"^\s*v?(\d+)\.(\d+)", str(getattr(vllm, "__version__", "") or ""))
+    release = (int(match.group(1)), int(match.group(2))) if match is not None else None
+
+    mp_client = getattr(core_client, "MPClient", None)
+    apply_ready = getattr(mp_client, "_apply_ready_response", None)
+    if release is not None and release < (0, 20) and not callable(apply_ready):
+        assert ready_capacity.install_ready_capacity_hook() is False
+        return
+
+    assert callable(apply_ready), "expected MPClient._apply_ready_response on vLLM >= 0.20"
+    original = getattr(apply_ready, "__wrapped__", apply_ready)
+    monkeypatch.setattr(mp_client, "_apply_ready_response", original)
     assert ready_capacity.install_ready_capacity_hook() is True
     for cls_name in ("MPClient", "AsyncMPClient", "DPAsyncMPClient", "DPLBAsyncMPClient"):
         cls = getattr(core_client, cls_name, None)
         if cls is not None:
             assert getattr(cls._apply_ready_response, "_smg_ready_capacity_hook", False), cls_name
+
+    assert "payload" in inspect.signature(mp_client._apply_ready_response).parameters
+    if release is not None and release < (0, 27):
+        return
 
     ready_cls = engine_mod.EngineCoreReadyResponse
     if dataclasses.is_dataclass(ready_cls):
@@ -507,7 +547,6 @@ def test_hook_binds_the_installed_vllm(monkeypatch: pytest.MonkeyPatch) -> None:
     else:
         field_names = set(getattr(ready_cls, "__struct_fields__", ()))
     assert {"data_parallel_rank", "kv_cache_size_tokens"} <= field_names
-    assert "payload" in inspect.signature(core_client.MPClient._apply_ready_response).parameters
 
 
 def _write_fake_vllm_tree(root: Path, *, core_client_prefix: str = "") -> None:
