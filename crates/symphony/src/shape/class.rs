@@ -30,6 +30,7 @@ impl Class {
         }
     }
 
+    /// Every character: `.` under `DOTALL`, `[\s\S]`.
     pub fn any() -> Self {
         Self {
             ranges: Box::default(),

@@ -562,6 +562,7 @@ fn a_filing_gives_the_new_ticket_its_turn_where_its_tenant_is_reached() {
     assert_eq!(spec.pool().booked.get(), 1);
     assert_eq!(ring(&tickets), Some(vec![big]), "its turn took it out");
 
+    // The room opens again: the new ticket fits, yet waits behind its tenant's first ticket.
     spec.pool().booked.set(0);
     let behind = file_one(&tickets, &spec, now, of_tenant(3, A));
     assert_eq!(stands(&tickets, behind), None);

@@ -217,7 +217,8 @@ mod tests {
                 None,
                 vec![call],
             ),
-            // Not the token parser's read: it takes each such channel as one of its own.
+            // A channel name that runs on past a named one reads as that one; the token parser
+            // takes each such channel as one of its own.
             ("<|channel|>analysisX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
             ("<|channel|>commentaryX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
             ("<|channel|>finalX<|message|>Done.".into(), None, Some("Done."), vec![]),

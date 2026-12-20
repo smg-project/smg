@@ -43,8 +43,8 @@ pub(super) fn calls(
     })
 }
 
-/// The `glm_xml` style ends a value at `</arg_value>` alone, so the schema excludes what else ends
-/// one ([`Ends`]).
+/// The `glm_xml` style ends a value at `</arg_value>` alone, so the schema excludes the call exits,
+/// which the engine takes wherever they stand inside a call.
 pub(super) fn compact_calls(
     markers: &CallMarkers<'_>,
     tools: &[&Tool],

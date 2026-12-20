@@ -589,6 +589,7 @@ pub struct SampledBest {
 }
 
 impl SampledBest {
+    /// The picker over a sample of `sample` rows, at least one.
     pub fn new(sample: u32) -> Self {
         Self {
             sample: sample.max(1),

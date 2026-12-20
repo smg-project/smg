@@ -33,6 +33,7 @@ mod thought;
 mod xml;
 mod xtml;
 
+/// A structural-tag grammar, as the engines take it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Grammar {
     /// Exactly this text.
@@ -88,6 +89,7 @@ pub struct Tag {
     pub end: Bound,
 }
 
+/// Where a tag ends: a text, or whichever of several texts comes first.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Bound {
     Text(String),
@@ -142,18 +144,23 @@ impl Serialize for Tag {
 }
 
 impl Grammar {
+    /// The grammar as the engine reads it.
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
+    /// The grammar as a request carries it to the engine: under `format`.
     pub fn payload(&self) -> Value {
         json!({"format": self.to_json()})
     }
 
+    /// The text a request carries for the grammar, the bytes of `payload().to_string()`, written
+    /// without building the JSON tree first.
     pub fn payload_text(&self) -> String {
         serde_json::to_string(&Payload { format: self }).unwrap_or_default()
     }
 
+    /// The length of [`Grammar::payload_text`], counted without writing it.
     pub fn payload_len(&self) -> usize {
         json_len(&Payload { format: self })
     }
@@ -482,12 +489,9 @@ impl WayIn<'_> {
     }
 }
 
-/// A block of calls as the engine takes it: one tag per way in, each `content` between the way's
-/// text and the block's close, triggered by each way's first text, the same trigger once. Where
-/// the tag is blocks back to back (several calls the request owes, in a table whose layout says
-/// the text between two calls), a close opens the first block alone: the close of a block leaves
-/// the model in no thought or answer, so a close written behind it closes nothing and is read
-/// as text beside the calls.
+/// Where the tag is blocks back to back (several calls the request owes, in a table whose layout
+/// says the text between two calls), a close opens the first block alone: the close of a block
+/// leaves the model in no thought or answer, so a close written behind it is read as text.
 fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'_>) -> Grammar {
     let tag = |way: &WayIn<'_>| Tag::new(way.begin(), content.clone(), close);
     let mut triggers: Vec<String> = Vec::new();
@@ -526,6 +530,8 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
     }
 }
 
+/// What a structural tag is asked for: how many calls the request lets the model make, and where
+/// its prompt left the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub at_least_one: bool,
@@ -535,6 +541,8 @@ pub struct Options {
     pub start: GrammarStart,
 }
 
+/// Where an engine starts a request's grammar on a prompt that leaves the model inside its thought:
+/// at the first generated token, after its reasoning parser sees the thought's close, or unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GrammarStart {
     #[default]
@@ -675,6 +683,8 @@ fn after_then(first: Grammar, after: &str) -> Vec<Grammar> {
 }
 
 impl Format {
+    /// The structural tag for calls to `tools`, at least one when `at_least_one`; `None` when the
+    /// table has no calls or no tool has a name.
     pub fn grammar(
         &self,
         tools: &[Tool],
@@ -693,17 +703,15 @@ impl Format {
         )
     }
 
-    /// The structural tag for a call to one of `tools` as `options` ask: [`Self::grammar`]'s tag,
-    /// and with [`Options::one_call`] the same tag holding one call. A tag of one call stops after
-    /// it (`stop_after_first`): a region that holds calls (a block, a list, Python's calls)
-    /// holds that one, and the call's end carries the terminal that ends the turn wherever the
-    /// model stands, when the table has one (Kimi K3's message close), since nothing may follow;
-    /// a table whose turn ends at a stop token writes nothing after the call. `None` as for
-    /// [`Self::grammar`].
+    /// With [`Options::one_call`] the tag stops after one call (`stop_after_first`), and the
+    /// call's end carries the terminal that ends the turn wherever the model stands, when the
+    /// table has one (Kimi K3's message close), since nothing may follow.
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
         self.calls_from(tools, options, None)
     }
 
+    /// The structural tag of a call the request owes on a prompt that opened the answer itself
+    /// ([`Self::answer_opened`]): the way from the answer to the calls, with no thought.
     pub fn opened_call_grammar(&self, tools: &[Tool], one_call: bool) -> Option<Grammar> {
         let answer = self.answer_state().filter(|&state| state != 0)?;
         self.calls_from(
@@ -893,10 +901,14 @@ impl Format {
         Some(self.bounded(tag))
     }
 
+    /// The structural tag for an answer that is JSON `schema` accepts: the way into the answer, the
+    /// JSON, and the answer's close with what ends the turn after it.
     pub fn answer_grammar(&self, schema: &Arc<Value>, reasoning_open: bool) -> Option<Grammar> {
         self.answer_grammar_for(schema, reasoning_open, GrammarStart::Unknown)
     }
 
+    /// The structural tag for an answer that is JSON `schema` accepts, for an engine whose grammar
+    /// starts at `start`, which decides what of the thought the tag holds before the schema.
     pub fn answer_grammar_for(
         &self,
         schema: &Arc<Value>,
@@ -1034,11 +1046,15 @@ impl Format {
         end
     }
 
+    /// Whether `prompt` opened the answer itself and leaves the model inside it, in an answer
+    /// region other than the turn's own state.
     pub fn answer_opened(&self, prompt: &str) -> bool {
         self.answer_state()
             .is_some_and(|answer| answer != 0 && self.prompt_state(prompt) == answer)
     }
 
+    /// What `prompt` leaves the model inside: `Some(Emits::Reasoning)` its thought,
+    /// `Some(Emits::Content)` an answer the prompt opened itself, `None` neither.
     pub fn left_inside(&self, prompt: &str) -> Option<Emits> {
         let state = self.prompt_state(prompt);
         if self.emits(state) == Emits::Reasoning {
@@ -1050,6 +1066,8 @@ impl Format {
         }
     }
 
+    /// The grammar of a JSON answer following `schema` on a prompt that opened the answer itself
+    /// ([`Self::answer_opened`]): the schema, then the answer's close and the turn's end.
     pub fn opened_answer_grammar(&self, schema: &Arc<Value>) -> Option<Grammar> {
         let content = self.answer_state().filter(|&state| state != 0)?;
         let answer = Grammar::JsonSchema {
@@ -1067,34 +1085,10 @@ impl Format {
         }))
     }
 
-    /// `body` after what the model writes before it. With the prompt's thought open, the prefix
-    /// for a tag that takes one (`prefixed`, [`Self::after_the_thought`]), and nothing for a tag
-    /// whose ways in close the thought themselves, when the engine does not say where it starts
-    /// the grammar (the prefix of a call the request owes, `owed`, takes the thought's close
-    /// behind its text, once or not at all, and no text after it); nothing either way for one
-    /// that starts after its reasoning parser, and the
-    /// thought closed by its own marker either way for one that starts at the first token
-    /// ([`Self::after_the_closed_thought`]). With the thought not open, the thought itself
-    /// where the table writes one before every call and answer ([`Format::thinks_first`]): the
-    /// thought's opener, its text, which writes none of the table's terminals nor the call
-    /// syntax's inner tags, and its close; `None` when the thought does not open from the turn's
-    /// own state, where the output starts, and close back there. A table that leaves the thought
-    /// to the model, the turn's own state opening it and closing an empty one, admits it first,
-    /// but for a call the request forces (`owed`) on a prompt that closed the thought itself,
-    /// which starts at once ([`Self::thought_the_model_may_write_first`]); one that does neither
-    /// has nothing before `body` but, where the grammar starts after the thought's close, `after`.
-    ///
-    /// `after` is what the template writes after the thought's close, before what comes next
-    /// ([`Message::after`]), where the tag writes the close or starts right after it: after the
-    /// gate of an engine's reasoning parser, after the prompt's closed thought, and after the
-    /// thought a free-text prefix or a tag of the thought wrote. The tag then begins as the
-    /// template does there (Seed-OSS's newline before a call), and its first text is not the
-    /// call's marker: an engine that holds the grammar back until the thought ends, and takes a
-    /// call marker the model writes inside its thought as that end, cannot start the forced call
-    /// there when the tag cannot start with the marker. Empty where the table has no layout, or
-    /// the caller writes `after` itself (an answer's tag). Where the prompt closed the thought
-    /// itself and wrote `after` (`thought_closed`: a request with thinking switched off), the tag
-    /// owes it on no start ([`Self::thought_the_model_may_write_first`]).
+    /// `after` is what the template writes after the thought's close ([`Message::after`]), which
+    /// the tag writes wherever it writes the close or starts right after it, so it begins as the
+    /// template does there. Empty where the table has no layout or the caller writes it itself (an
+    /// answer's tag); owed on no start where the prompt closed the thought and wrote it.
     #[expect(
         clippy::too_many_arguments,
         reason = "the body, whether the request owes it, and where the prompt and the engine \
@@ -1113,8 +1107,7 @@ impl Format {
         if reasoning_open {
             return match start {
                 GrammarStart::AfterReasoning => Some(after_the_close(after, body)),
-                // The engine runs the grammar from the first token, the model inside its thought:
-                // the thought, closed by its own marker, comes first whether or not the tag takes
+                // The thought, closed by its own marker, comes first whether or not the tag takes
                 // a prefix, else the engine would force the tag's first text (a way in restating
                 // the close, or the body itself) before the model has thought.
                 GrammarStart::FirstToken => self.after_the_closed_thought(body, after),
@@ -1173,6 +1166,8 @@ impl Format {
         let mut excludes = self.excluded_but(&own);
         let mut elements = Vec::with_capacity(4);
         if owed {
+            // Before an owed call the text cannot write the close: it follows once or not at all,
+            // so no prose stands between the close the model writes and the call.
             excludes.extend(closes.iter().map(|close| (*close).to_string()));
             let close = match closes.as_slice() {
                 [close] => Grammar::ConstString((*close).to_string()),
@@ -1192,13 +1187,9 @@ impl Format {
         Some(Grammar::Sequence(elements))
     }
 
-    /// `body` after the prompt's open thought, for an engine that starts the grammar at the
-    /// first token: the thought's text, which writes none of the table's terminals, ends at one
-    /// of the thought's closes, and `after` and `body` follow at once ([`Self::led`]), so the
-    /// engine neither forces `body` into the thought nor lets free text run on after the close.
-    /// A table without a thought has no prefix, and gives `body` as it is; a thought that closes
-    /// only into the block has no prefix, its close being its own way in, and gives `None`
-    /// ([`Self::thought_markers`]).
+    /// For an engine that starts the grammar at the first token: the thought ends at one of its
+    /// closes and `after` and `body` follow at once, so the engine neither forces `body` into the
+    /// thought nor lets free text run on after the close.
     fn after_the_closed_thought(&self, body: Grammar, after: &str) -> Option<Grammar> {
         let Some(reasoning) = self.state_emitting(Emits::Reasoning) else {
             return Some(body);
@@ -1353,8 +1344,9 @@ impl Format {
         )))
     }
 
-    /// The named-arguments marker is not excluded: it stands only after the call's opener, and in
-    /// DeepSeek V3 it is ordinary text a thought may hold.
+    /// A terminal inside a kept text stays writable: free text excluding the terminal `<e>` could
+    /// never write a kept `<e></t>`. The named-arguments marker is not excluded: it stands only
+    /// after the call's opener, and in DeepSeek V3 it is ordinary text a thought may hold.
     fn excluded_but(&self, kept: &[&str]) -> Vec<String> {
         let mut excludes: Vec<String> = self
             .terminal_texts()
@@ -1457,12 +1449,10 @@ impl Format {
         behind
     }
 
-    /// The closes of the thought the lead of the calls' tag writes itself, behind its text:
-    /// those of a call the request owes on a prompt that left the thought open, where the
-    /// engine runs the grammar from the first token ([`Self::after_the_closed_thought`]) or does
-    /// not say where it starts it ([`Self::after_the_thought`]). None on any other request (a
-    /// turn that owes no call keeps the close among the triggers of its tags), nor for a table
-    /// without a thought or one whose thought closes only into the block.
+    /// The closes of the thought the lead of the calls' tag writes itself, behind its text: those
+    /// of a call the request owes on a prompt that left the thought open, unless the engine starts
+    /// after its reasoning parser. None on any other request: a turn that owes no call keeps the
+    /// close among the triggers of its tags.
     fn closes_the_lead_writes(&self, options: Options) -> Vec<&str> {
         let led = options.at_least_one
             && options.reasoning_open

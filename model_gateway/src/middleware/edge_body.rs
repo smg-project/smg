@@ -1,5 +1,6 @@
 //! The one body wrapper of the HTTP edge; inner layers hand it their duties through the response's
-//! extensions (`BodyDuties`).
+//! extensions (`BodyDuties`). A layer that rebuilds a response without its extensions drops them:
+//! the permit and keep-alive end with the head, and the span closes unpolled.
 
 use std::{
     future::Future,
@@ -46,7 +47,7 @@ pub(crate) struct BodyDuties {
     pub(crate) keep_alive: Option<KeepAlive>,
     pub(crate) head_at: Option<Instant>,
     pub(crate) span: Option<SpanDuty>,
-    /// Private: a word handed through `hand` would be overwritten by `take`, and a carried cell
+    /// Private: a failure handed through `hand` would be overwritten by `take`, and a carried cell
     /// handed too would sit inside its own mutex, a cycle only `take` breaks.
     failure: Option<BodyFailure>,
 }

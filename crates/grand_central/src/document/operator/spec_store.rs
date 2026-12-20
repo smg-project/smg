@@ -37,6 +37,7 @@ const MOVED: &str = "the path leads to another directory than the one this store
 
 const DIGITS: usize = 20;
 
+/// Why a spec store did not become a controller's source.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreRefused {

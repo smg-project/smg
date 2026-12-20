@@ -3,8 +3,7 @@ use std::sync::Arc;
 use super::WorkerId;
 use crate::{identity::basic::Worker, worker::WorkerStatus};
 
-/// The `Arc` is a pre-removal snapshot; the worker is already gone from the registry when the event
-/// fires.
+/// Events broadcast when worker state changes.
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     Registered {
@@ -12,6 +11,8 @@ pub enum WorkerEvent {
         worker: Arc<dyn Worker>,
     },
 
+    /// The `Arc` is a pre-removal snapshot; the worker is already gone from the registry when this
+    /// fires.
     Removed {
         worker_id: WorkerId,
         worker: Arc<dyn Worker>,
@@ -31,12 +32,15 @@ pub enum WorkerEvent {
     },
 }
 
+/// What a worker sends when its backend connection completes or it makes contact again after a
+/// demotion, so the manager can promote it.
 #[derive(Debug, Clone)]
 pub struct WorkerConnected {
     pub url: String,
     pub revision: u64,
 }
 
+/// What a worker tells the manager's loop from a place without a registry handle.
 #[derive(Debug, Clone)]
 pub enum WorkerSignal {
     /// The worker's backend connection completed, or a contact came from a

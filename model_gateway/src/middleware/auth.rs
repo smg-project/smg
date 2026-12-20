@@ -32,16 +32,22 @@ pub(crate) struct AuthKeyEntry {
     named_tenant_id: Option<Arc<str>>,
 }
 
+/// The API keys the data plane accepts, each mapped to its caller identity; clones share one key
+/// map.
 #[derive(Clone)]
 pub struct AuthConfig {
     keys: Arc<ArcSwap<HashMap<[u8; 32], AuthKeyEntry>>>,
 }
 
 impl AuthConfig {
+    /// Accepts `api_key`, if any, as the one shared key, whose callers share an identity derived
+    /// from its hash.
     pub fn new(api_key: Option<String>) -> Self {
         Self::with_tenant_keys(api_key, &[])
     }
 
+    /// Accepts the optional shared key and each tenant key, whose callers get the identity
+    /// `auth:<tenant_id>`.
     pub fn with_tenant_keys(
         api_key: Option<String>,
         tenant_api_keys: &[TenantApiKeyEntry],
@@ -133,6 +139,7 @@ fn hash_key(key: &str) -> [u8; 32] {
     Sha256::digest(key.as_bytes()).into()
 }
 
+/// Returns the first 16 hex digits of the key's SHA-256, which name the key without exposing it.
 pub fn key_fingerprint(key: &str) -> String {
     fingerprint_of(&hash_key(key))
 }
@@ -149,7 +156,7 @@ pub(crate) fn fingerprint_of(key_hash: &[u8; 32]) -> String {
 const PROVIDER_KEY_HEADERS: [&str; 2] = ["x-api-key", "x-goog-api-key"];
 
 /// On success, remove `Authorization` and store [`DataPlaneCaller`]; remove a provider header in
-/// full if any trimmed value matches a gateway key.
+/// full if any trimmed value matches a gateway key, which must never reach an upstream.
 pub async fn auth_middleware(
     State(auth_config): State<AuthConfig>,
     mut request: Request<Body>,
@@ -199,6 +206,7 @@ pub async fn auth_middleware(
     next.run(request).await
 }
 
+/// Answers `401` to every request, for routes that must stay closed even with no keys configured.
 pub async fn deny_all_middleware(request: Request<Body>, _next: Next) -> Response {
     let token_presented = request
         .headers()

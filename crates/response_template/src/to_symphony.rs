@@ -44,6 +44,8 @@ fn transformers() -> Arc<dyn ValueRead> {
     Arc::clone(&SHARED)
 }
 
+/// The symphony format compiled from a response template, with a one-line summary for logs and
+/// tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compiled {
     pub format: Format,

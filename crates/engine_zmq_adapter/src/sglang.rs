@@ -32,6 +32,8 @@ use crate::{
     structured_outputs::{ConstraintRef, StructuredOutputsSupport},
 };
 
+/// Streaming generate output for one SGLang sub-request, mapping each [`SglangOutput`] to a
+/// vLLM-proto `GenerateResponse` tagged with this sub's choice `index`.
 pub struct SglangGenerateStream {
     inner: SglangStream,
     state: StreamState,
@@ -47,6 +49,7 @@ pub struct SglangGenerateStream {
     selected_logprobs_delta: Vec<sglang_proto::TopLogProbs>,
     hidden_states: Vec<Vec<f32>>,
     hidden_states_sent: usize,
+    /// Set only by a terminal output: a transport error does not mean native resources exited.
     native_terminal_received: bool,
 }
 
@@ -67,18 +70,23 @@ impl SglangGenerateStream {
         }
     }
 
+    /// Reasoning tokens the scheduler has counted for this choice so far.
     pub fn reasoning_tokens(&self) -> u32 {
         self.reasoning_tokens
     }
 
+    /// The choice `index` stamped on this stream's responses.
     pub fn index(&self) -> u32 {
         self.index
     }
 
+    /// The engine-side id of this choice's request.
     pub fn request_id(&self) -> &str {
         self.inner.request_id()
     }
 
+    /// The data-parallel rank this choice's request went to; `None` for an engine whose identity
+    /// names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
     }
@@ -88,6 +96,8 @@ impl SglangGenerateStream {
         self.native_terminal_received
     }
 
+    /// Convert one of this stream's responses to the SGLang proto under `request_id`, keeping the
+    /// SGLang-only rows: the selected scores and the hidden states.
     pub fn to_sglang_response(
         &self,
         request_id: &str,
@@ -146,6 +156,8 @@ impl finish::Parts for SglangGenerateStream {
     }
 }
 
+/// Convert a vLLM-proto response of an SGLang stream to the SGLang proto, adding the `request_id`
+/// and `reasoning_tokens` the vLLM proto has no slot for.
 pub fn to_sglang_response(
     request_id: &str,
     response: vllm::GenerateResponse,
@@ -349,6 +361,8 @@ pub(crate) struct SglangConnection<'a> {
     pub(crate) per_image: PerImageItems,
 }
 
+/// The `server_args` entry that names the cache partition fields that `translate_request_sglang`
+/// gives to the scheduler.
 pub fn cache_partition_fields_arg() -> (String, prost_types::Value) {
     let fields = ZmqDialect::Sglang
         .cache_partition_fields()
@@ -464,8 +478,8 @@ pub(crate) fn translate_request_sglang(
     })
 }
 
-/// A payload carrying tensors, or whose model tensors lay images out one by one, takes the tensor
-/// path instead.
+/// False for a payload carrying tensors, or whose model tensors lay images out one by one: it takes
+/// the tensor path.
 pub(crate) fn names_encode_refs(mm: &sglang_proto::MultimodalInputs) -> bool {
     mm.pixel_values.is_none()
         && !PerImageItems::claims(mm)
@@ -608,8 +622,9 @@ fn wire_tensor_sglang(
 }
 
 /// SGLang's prefill side places by `bootstrap_room % dp_size` and its KV sender fails a request on
-/// another rank. Under attention DP the request stays unnamed, or the sender skips its rank's
-/// registration.
+/// another rank. Each replica is attention-DP rank 0, so among replicas the request names its rank
+/// (`disagg_prefill_dp_rank`) or the sender fails it on all but the first. Under attention DP the
+/// request stays unnamed, or the sender skips its rank's registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RankPlacement {
     Pin,
@@ -693,6 +708,8 @@ pub(crate) fn translate_embed_request_sglang(
     })
 }
 
+/// A `StartProfile` request for the scheduler, as the Python servicer builds its `ProfileReq`;
+/// `None`s keep the scheduler side's defaults (its `SGLANG_PROFILE_*` environment).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SglangProfileStart {
     pub output_dir: Option<String>,

@@ -4,8 +4,6 @@ use xxhash_rust::xxh3::Xxh3;
 
 use super::*;
 
-/// The content hash of one block stored under a cache namespace. Equal to
-/// [`crate::compute_content_hash`] when the namespace is empty.
 fn namespaced_content_hash(
     token_ids: &[u32],
     lora_name: Option<&str>,
@@ -75,12 +73,10 @@ fn text_windows_follow_the_byte_grid_under_the_documented_seed() {
             seed.wrapping_add(xxh3_64_with_seed(b"text", 2)),
         ))
     };
-    // Ten bytes are two windows of four: the tail of two is not hashed.
     assert_eq!(
         request_text_hashes_with_seed(b"abcdefghij", 4, seed),
         [window(b"abcd"), window(b"efgh")]
     );
-    // A window ends where its bytes end, inside a character or not.
     let text = "abc\u{e9}";
     assert_eq!(text.len(), 5);
     assert_eq!(
@@ -93,7 +89,6 @@ fn text_windows_follow_the_byte_grid_under_the_documented_seed() {
 
 #[test]
 fn a_text_window_keeps_to_its_kind_and_its_namespace() {
-    // One id whose little-endian bytes are the window's own.
     let id = u32::from_le_bytes(*b"abcd");
     let text = |seed| request_text_hashes_with_seed(b"abcd", 4, seed);
     assert_ne!(
@@ -108,9 +103,8 @@ fn a_text_window_keeps_to_its_kind_and_its_namespace() {
     );
 }
 
-/// The streaming hasher's digest of the same ids: the rule a corpus
-/// hashed elsewhere follows, so the one-shot form must equal it under
-/// every seed.
+/// The streaming hasher's digest is the rule a corpus hashed elsewhere follows, so the one-shot
+/// form must equal it under every seed.
 fn streaming_hash(token_ids: &[u32], seed: u64) -> ContentHash {
     let mut hasher = Xxh3::with_seed(seed);
     for &token in token_ids {
@@ -124,9 +118,6 @@ fn a_seeded_hash_is_the_streaming_hashers_digest() {
     let tokens: Vec<u32> = (0..300).map(|i| i * 7919 + 3).collect();
     let namespace = namespace_seed(Some("adapter"), Some("salty"));
     for seed in [0, XXH3_SEED, namespace, u64::MAX] {
-        // Each regime of the hash (up to 16 bytes, up to 128, up to 240
-        // and beyond). On a target of another byte order, both sides of
-        // every bound of its copy too (32, 64 and 256 tokens).
         for len in [0, 1, 16, 32, 33, 64, 65, 255, 256, 257, 300] {
             assert_eq!(
                 content_hash_with_seed(&tokens[..len], seed),
@@ -137,11 +128,8 @@ fn a_seeded_hash_is_the_streaming_hashers_digest() {
     }
 }
 
-/// Six blocks' hashes as values, plain and under a namespace. Workers
-/// report their blocks under these hashes and stored snapshots hold
-/// them, so a change in how a block is hashed may not move one. The
-/// lengths take each regime of the hash: up to 16 bytes, up to 128, up
-/// to 240, and beyond that up to 1,200.
+/// Workers report their blocks under these hashes and stored snapshots hold them, so a change in
+/// how a block is hashed may not move one.
 #[test]
 fn block_hashes_are_the_recorded_values() {
     let tokens: Vec<u32> = (0..300).map(|i| i * 7919 + 3).collect();

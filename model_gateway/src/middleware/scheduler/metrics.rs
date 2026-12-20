@@ -17,7 +17,9 @@ const UTILIZATION: &str = "smg_scheduler_utilization";
 const QUEUE_SIZE_LIMIT: &str = "smg_scheduler_queue_size_limit";
 const CLASS_CAPACITY_PRESSURE: &str = "smg_scheduler_class_capacity_pressure";
 
+/// `outcome` label values for [`record_admit`].
 pub mod outcome {
+    /// A request admitted, at once or after queueing.
     pub const ADMITTED: &str = "admitted";
     pub const REJECTED_QUEUE_FULL: &str = "rejected_queue_full";
     pub const REJECTED_QUEUE_TIMEOUT: &str = "rejected_queue_timeout";
@@ -25,6 +27,7 @@ pub mod outcome {
     pub const CLIENT_CANCELLED: &str = "client_cancelled";
 }
 
+/// Registers the descriptions of the scheduler's metrics.
 pub fn describe() {
     describe_counter!(
         ADMIT_TOTAL,
@@ -71,6 +74,8 @@ pub fn record_queue_wait(class: Class, wait: Duration) {
     histogram!(QUEUE_WAIT_SECONDS, "class" => class.as_str()).record(wait.as_secs_f64());
 }
 
+/// Counts a preemption of a `victim_class` request by a `by_class` one, even when the preemptor
+/// gets no slot.
 pub fn record_preemption(victim_class: Class, by_class: Class) {
     counter!(
         PREEMPTION_TOTAL,
@@ -91,6 +96,8 @@ pub fn record_clamp(requested: Class, effective: Class, tenant: Arc<str>) {
     .increment(1);
 }
 
+/// Counts a request whose priority header names no class, under the bounded tenant label
+/// [`record_clamp`] takes.
 pub fn record_unknown_priority(tenant: Arc<str>) {
     counter!(UNKNOWN_PRIORITY_TOTAL, "tenant" => tenant).increment(1);
 }

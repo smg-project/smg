@@ -27,6 +27,29 @@ impl InProcess {
     }
 }
 
+thread_local! {
+    static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+    static KEEPING_ADMITTED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn looked_up() {
+    LOOKUPS.with(|count| count.set(count.get() + 1));
+}
+
+pub(super) fn lookups() -> u32 {
+    LOOKUPS.with(Cell::get)
+}
+
+pub(super) fn run_keeping_admitted() {
+    if let Some(step) = KEEPING_ADMITTED.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn keeping_admitted(step: impl FnOnce() + 'static) {
+    KEEPING_ADMITTED.with(|kept| *kept.borrow_mut() = Some(Box::new(step)));
+}
+
 const MODEL: &str = "model-a";
 
 fn engine_of(document: &PolicySpec) -> InProcess {

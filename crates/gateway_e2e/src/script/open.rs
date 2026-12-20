@@ -107,6 +107,7 @@ fn classify_ended(status: StatusCode, no_worker: bool, gateway_code: Option<&str
 
 const EVENT_KEPT: usize = 64 * 1024;
 const EVENT_OVER: &str = "an event over 64 KiB";
+/// One byte longer than `data`, so a longer name cut to it is not taken for `data`.
 const FIELD_KEPT: usize = 5;
 const ANSWER_KEPT: usize = 4 * 1024 * 1024;
 const FAILED_REASONS: [&str; 3] = ["abort", "error", "failed"];

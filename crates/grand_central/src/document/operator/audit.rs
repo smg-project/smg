@@ -44,8 +44,8 @@ fn of_an_audit(shadow: &ShadowSpec) -> bool {
     }
 }
 
-/// An older store record may contain such a shadow; it counts as an audit from startup until
-/// another spec is enforced.
+/// An older store record may contain a shadow under [`AUDIT_PREFIX`]; it counts as an audit
+/// from startup until another spec is enforced.
 pub(super) fn marked(spec: &PolicySpec) -> bool {
     let mut shadows = spec.bindings.iter().filter_map(|b| b.shadow.as_ref());
     shadows.any(of_an_audit)

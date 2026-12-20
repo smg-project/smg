@@ -659,7 +659,8 @@ impl RankCredit {
     }
 
     /// The row's mark, in the third lane's spare room: the generation of the newest engine whose
-    /// count took a told copy of the row, zero for none.
+    /// count took a told copy of the row, zero for none. Stored under every lane's lock, and read
+    /// by a send or an end under a lane's lock, so each is in the copy or finds the mark.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     fn copied(&self) -> &AtomicU64 {
@@ -766,7 +767,8 @@ impl RankCredit {
         row
     }
 
-    /// The end adds its part under the first lane's lock, which a load limit's read holds too.
+    /// The end reads the instant, `takes` and the mark and adds its part under the first lane's
+    /// lock, which a release and a load limit's read hold too.
     #[cfg(feature = "in-process")]
     pub(crate) fn send_ended(
         &self,

@@ -1,5 +1,6 @@
 //! Says where argument bytes stop being a prefix of JSON a strict reader accepts, and stops earlier
-//! than [`PartialJson`](super::PartialJson), at the first byte of what it tolerates and JSON lacks.
+//! than [`PartialJson`](super::PartialJson), at the first byte of what that parser tolerates and
+//! JSON lacks.
 
 use std::{borrow::Cow, cmp::Ordering};
 
@@ -10,6 +11,7 @@ pub(crate) fn json_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
+/// A JSON prefix being judged as its bytes arrive.
 #[derive(Clone, Debug)]
 pub struct Prefix {
     open: Vec<Container>,
@@ -156,6 +158,8 @@ impl Prefix {
         self.invalid
     }
 
+    /// Where the top-level value ended, once something ended it: just past its closing quote or
+    /// bracket, or before the character that ended a number or a word.
     pub fn ended(&self) -> Option<usize> {
         self.ended
     }
@@ -174,6 +178,8 @@ impl Prefix {
         }
     }
 
+    /// Where the literal being spelled (`nu`) starts, `0` when it is the top-level value; `None`
+    /// while no literal is under way.
     pub fn word_start(&self) -> Option<usize> {
         match self.token {
             Token::Lit { start, .. } if self.invalid.is_none() => {
@@ -183,6 +189,8 @@ impl Prefix {
         }
     }
 
+    /// The backslash of the string escape under way, while it is not yet whole (a `\u` escape until
+    /// its four hex digits, a high surrogate until its low half); `None` otherwise.
     pub fn escape_start(&self) -> Option<usize> {
         if self.invalid.is_some() {
             return None;
@@ -220,8 +228,10 @@ impl Prefix {
         .min()
     }
 
-    /// An assembler sends the result as the fragment's `json` and keeps the model's bytes as its
-    /// `source`, so what a client assembles is JSON a strict reader accepts.
+    /// `fragment`, the judged bytes from offset `from` of the whole text, with each raw control
+    /// character in a string written as its escape. An assembler sends the result as the
+    /// fragment's `json` and keeps the model's bytes as its `source`, so what a client assembles is
+    /// JSON a strict reader accepts.
     pub fn escaped<'a>(&self, from: usize, fragment: &'a str) -> Cow<'a, str> {
         let end = from + fragment.len();
         let first = self.controls.partition_point(|control| control.at < from);
@@ -261,6 +271,8 @@ impl Prefix {
         Cow::Owned(out)
     }
 
+    /// `text` cut back to its last complete member and closed into a whole JSON value; `None` when
+    /// nothing complete stands in `text`.
     pub fn closed(text: &str) -> Option<String> {
         let mut judge = Prefix::default();
         let mut done = vec![0usize];

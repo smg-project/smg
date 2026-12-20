@@ -99,7 +99,7 @@ impl ModelWorkerSnapshot {
     }
 
     /// Kept with the model id as spelled, since another spelling can read other cards' windows.
-    /// `None` for another spelling: the caller then asks the workers themselves.
+    /// `None` for another spelling over a nonempty pool: the caller then asks the workers.
     pub(crate) fn window_floor(
         &self,
         pool: RoutingPool,
@@ -147,6 +147,8 @@ impl ModelWorkerSnapshot {
             .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
     }
 
+    /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
+    /// may read only what a worker holds from its construction and those two flags.
     pub(crate) fn encode_columns(
         &self,
         hinted: bool,
@@ -288,7 +290,9 @@ impl Generation for ModelWorkerSnapshot {
     }
 }
 
+/// The worker registry shared by the gateway and its load monitor.
 pub type WorkerRegistry = registry::WorkerRegistry<ModelWorkerSnapshot>;
+/// The load monitor over a [`WorkerRegistry`].
 pub type WorkerMonitor = load::monitor::WorkerMonitor<ModelWorkerSnapshot>;
 
 pub(crate) trait WorkerRegistryExt {

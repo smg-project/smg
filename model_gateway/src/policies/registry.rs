@@ -59,6 +59,8 @@ use crate::{
 /// is the crate's record, which the link's keeper hands in a cell.
 pub(crate) type UnderController = worker_follower::UnderController<ModelWorkerSnapshot>;
 
+/// The prefill, decode or encode side of a disaggregated deployment, whose policy
+/// [`PolicyRegistry::set_side_policy`] sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Prefill,
@@ -213,6 +215,7 @@ impl TextNeeds {
     }
 }
 
+/// Registry for managing model-to-policy mappings.
 #[derive(Clone)]
 pub struct PolicyRegistry {
     model_policies: Arc<DashMap<String, Arc<dyn LoadBalancingPolicy>, FxBuildHasher>>,
@@ -306,10 +309,14 @@ fn strip_suffix_tag(s: &str, tag: char) -> &str {
 }
 
 impl PolicyRegistry {
+    /// A registry whose default policy is built from `default_policy_config`, with no routing-key
+    /// override.
     pub fn new(default_policy_config: PolicyConfig) -> Self {
         Self::with_override(default_policy_config, RoutingKeyOverrideConfig::default())
     }
 
+    /// A registry whose default policy is built from `default_policy_config`, with the sticky
+    /// routing-key override when `routing_key_override` enables it.
     pub fn with_override(
         default_policy_config: PolicyConfig,
         routing_key_override: RoutingKeyOverrideConfig,
@@ -333,6 +340,7 @@ impl PolicyRegistry {
         )
     }
 
+    /// The registry of a gateway whose requests Grand Central places (`grand_central: on`).
     pub fn for_engine(
         default_policy_config: PolicyConfig,
         routing_key_override: RoutingKeyOverrideConfig,
@@ -367,6 +375,8 @@ impl PolicyRegistry {
         }
     }
 
+    /// The registry `config` asks for; when Grand Central places the requests it builds no classic
+    /// policies.
     pub fn of_config(config: &RouterConfig) -> Self {
         let (policy, routing_key_override) =
             (config.policy.clone(), config.routing_key_override.clone());
@@ -467,6 +477,7 @@ impl PolicyRegistry {
         self.rings.of(model_id, generation)
     }
 
+    /// Whether the hash rings match the current worker membership of `registry`.
     #[cfg(any(test, feature = "test-util"))]
     pub fn hash_rings_are_current(&self, registry: &WorkerRegistry) -> bool {
         self.rings.are_current(registry)
@@ -480,12 +491,14 @@ impl PolicyRegistry {
         self.rings.keep_warm(registry, runtime);
     }
 
+    /// Sets how strictly PD placement pairs prefill and decode descriptors.
     #[must_use]
     pub fn with_pd_pairing_mode(mut self, mode: PdPairingMode) -> Self {
         self.pd_pairing_mode = mode;
         self
     }
 
+    /// How strictly PD placement pairs prefill and decode descriptors.
     pub fn pd_pairing_mode(&self) -> PdPairingMode {
         if !self.under_controller {
             return self.pd_pairing_mode;
@@ -508,6 +521,8 @@ impl PolicyRegistry {
         (!key.is_empty() && key.len() <= ROUTING_KEY_HINT_MAX_BYTES).then_some(key)
     }
 
+    /// Resolve the routing key from the configured header names: the first header present with a
+    /// valid value (non-empty UTF-8 within the byte cap) wins.
     pub fn resolve_routing_key<'a>(&self, headers: Option<&'a HeaderMap>) -> Option<&'a str> {
         self.routing_key_headers
             .iter()
@@ -575,6 +590,8 @@ impl PolicyRegistry {
         Some((sticky, key, source))
     }
 
+    /// The index in `workers` for `model_id`'s request, chosen by the sticky routing-key override
+    /// when it places the request and by `policy` otherwise.
     pub fn select_worker_for_model(
         &self,
         policy: &Arc<dyn LoadBalancingPolicy>,
@@ -648,6 +665,7 @@ impl PolicyRegistry {
 
         let delegate = sticky.assignment_mode() == ManualAssignmentMode::Delegate;
 
+        // A hit reads only its pin; the eligible list is built only where a worker must be chosen.
         let pin = sticky.peek_pin(workers, key, |idx| {
             super::is_pre_admitted() || info.admits(workers[idx].routing_state())
         });
@@ -789,8 +807,7 @@ impl PolicyRegistry {
         }
     }
 
-    /// The retirement is the call's last step, behind the three: a request reads the registry's
-    /// stored answers while it runs.
+    /// Applies a pushed spec in the order [`trees_under`](super::labels::trees_under) states.
     pub(crate) fn put_pushed(
         &self,
         engine: &InProcess,
@@ -921,6 +938,8 @@ impl PolicyRegistry {
         }
     }
 
+    /// Hands the mesh tree-sync adapter to every cache-aware policy, present and later; does
+    /// nothing where Grand Central places requests.
     pub fn set_mesh_tree_sync(&self, adapter: Option<Arc<TreeSyncAdapter>>) {
         if !self.classic {
             return;
@@ -953,6 +972,8 @@ impl PolicyRegistry {
         }
     }
 
+    /// The request-completion observer to install on every worker (see [`RequestCompletionSink`]):
+    /// policies that book state at dispatch release it when the request's load guard drops.
     pub fn completion_sink(self: &Arc<Self>) -> Arc<dyn RequestCompletionSink> {
         Arc::new(PolicyCompletionSink {
             registry: Arc::downgrade(self),
@@ -960,10 +981,14 @@ impl PolicyRegistry {
         })
     }
 
+    /// The completion observer to give a worker at registration: [`Self::completion_sink`], or
+    /// `None` where Grand Central places the requests.
     pub fn worker_completion_sink(self: &Arc<Self>) -> Option<Arc<dyn RequestCompletionSink>> {
         self.classic.then(|| self.completion_sink())
     }
 
+    /// The number of classic policies this registry made or was handed, plus the requests its
+    /// stand-in policy was asked to place.
     pub fn classic_made_or_asked(&self) -> usize {
         self.made_or_asked.load(Ordering::Relaxed)
     }
@@ -993,6 +1018,8 @@ impl PolicyRegistry {
         }
     }
 
+    /// Reconcile the policy that places requests on `worker` against the router's live in-flight
+    /// count there (see [`LoadBalancingPolicy::reconcile_in_flight`]).
     pub fn reconcile_in_flight(&self, worker: &dyn Worker) {
         if !self.classic {
             return;
@@ -1001,6 +1028,8 @@ impl PolicyRegistry {
             .reconcile_in_flight(worker.url(), worker.load());
     }
 
+    /// The policy for `model_id`'s requests, built from `policy_hint` for the model's first worker
+    /// and kept until [`Self::on_model_unserved`]; the default policy under Grand Central.
     pub fn on_worker_added(
         &self,
         model_id: &str,
@@ -1071,6 +1100,8 @@ impl PolicyRegistry {
         publish();
     }
 
+    /// Drops `model_id`'s policy once no worker of this node serves the model, so a later
+    /// registration builds the policy its own labels name.
     pub fn on_model_unserved(&self, model_id: &str) {
         if let Some(engine) = self.label_engine() {
             if self.labels.unserved(engine, model_id) {
@@ -1088,6 +1119,7 @@ impl PolicyRegistry {
         }
     }
 
+    /// The policy kept for `model_id`, or `None` when the model has none.
     pub fn get_policy(&self, model_id: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
         self.model_policies.get(model_id).map(|r| Arc::clone(&r))
     }
@@ -1096,6 +1128,7 @@ impl PolicyRegistry {
         Arc::clone(&self.default_policy)
     }
 
+    /// Get policy for a model, or default if not found.
     pub fn get_policy_or_default(&self, model_id: &str) -> Arc<dyn LoadBalancingPolicy> {
         self.get_policy(model_id)
             .unwrap_or_else(|| self.get_default_policy())
@@ -1164,6 +1197,8 @@ impl PolicyRegistry {
         PolicyFactory::create_from_config(config)
     }
 
+    /// Builds `side`'s policy from `config` and sets it, unless the side has one already or Grand
+    /// Central places the requests.
     pub fn set_side_policy(&self, side: Side, config: &PolicyConfig) {
         // The side's name stands whether or not a policy is built for it.
         let _ = self.side_names[side as usize].set(config.name());
@@ -1183,6 +1218,7 @@ impl PolicyRegistry {
         }
     }
 
+    /// Get current model->policy mappings (for debugging/monitoring)
     pub fn get_all_mappings(&self) -> HashMap<String, String> {
         self.model_policies
             .iter()
@@ -1190,6 +1226,7 @@ impl PolicyRegistry {
             .collect()
     }
 
+    /// Drops every model's policy; the default and side policies stay.
     pub fn clear(&self) {
         self.model_policies.clear();
         self.refresh_text_needs();
@@ -1224,6 +1261,8 @@ impl PolicyRegistry {
         self.dp_rank_policy.get().map(Arc::clone)
     }
 
+    /// Sets the decode policy for PD mode; a later call, or one where Grand Central places
+    /// requests, changes nothing.
     pub fn set_decode_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
         if !self.classic {
             return;
@@ -1234,6 +1273,8 @@ impl PolicyRegistry {
         });
     }
 
+    /// Sets the encode policy for EPD mode; a later call, or one where Grand Central places
+    /// requests, changes nothing.
     pub fn set_encode_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
         if !self.classic {
             return;
@@ -1244,6 +1285,7 @@ impl PolicyRegistry {
         });
     }
 
+    /// The prefill policy for PD mode, or the default policy when none is set.
     pub fn get_prefill_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         self.prefill_policy
             .get()
@@ -1251,6 +1293,7 @@ impl PolicyRegistry {
             .unwrap_or_else(|| self.get_default_policy())
     }
 
+    /// The decode policy for PD mode, or the default policy when none is set.
     pub fn get_decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         self.decode_policy
             .get()
@@ -1273,10 +1316,13 @@ impl PolicyRegistry {
         self.any_policy_wants_text(headers, false)
     }
 
+    /// Whether a route reads this request's body before it sends the request on.
     pub fn any_policy_needs_request_body(&self, headers: Option<&HeaderMap>) -> bool {
         self.read_text_needs(headers, TextNeeds::reads_body)
     }
 
+    /// [`Self::any_policy_needs_request_text`] for a request whose token ids are available, where a
+    /// policy that reads text only without the ids does not count.
     pub fn any_policy_needs_request_text_with_tokens(&self, headers: Option<&HeaderMap>) -> bool {
         self.any_policy_wants_text(headers, true)
     }
@@ -1376,6 +1422,7 @@ impl PolicyRegistry {
         }
     }
 
+    /// Removes `worker_url` from `model_id`'s policy when that policy is cache-aware.
     pub fn remove_worker_from_cache_aware(&self, model_id: &str, worker_url: &str) {
         if let Some(policy) = self.get_policy(model_id) {
             if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
@@ -1389,6 +1436,7 @@ impl PolicyRegistry {
         }
     }
 
+    /// Removes `worker_url` from each prefill, decode and encode policy that is cache-aware.
     pub fn remove_worker_from_pd_cache_aware(&self, worker_url: &str) {
         for (worker_type, policy) in [
             ("prefill", self.prefill_policy.get()),
@@ -1425,6 +1473,8 @@ impl PolicyRegistry {
         }
     }
 
+    /// Drops the state every policy keeps on the removed worker `worker_url`, such as a load-aware
+    /// policy's dispatch tally.
     pub fn remove_worker_from_policies(&self, worker_url: &str) {
         self.each_policy(|policy| policy.remove_worker(worker_url));
     }
@@ -1460,6 +1510,8 @@ impl PolicyRegistry {
         )
     }
 
+    /// Hands each non-empty worker list to its side's policy, prefill or decode, where that policy
+    /// is cache-aware.
     pub fn init_pd_cache_aware_policies(
         &self,
         prefill_workers: &[Arc<dyn Worker>],
@@ -1490,6 +1542,8 @@ impl PolicyRegistry {
         }
     }
 
+    /// Hands a non-empty `prefill_workers` to the prefill policy where that policy is a bucket
+    /// policy.
     pub fn init_pd_bucket_policies(&self, prefill_workers: &[Arc<dyn Worker>]) {
         if let Some(prefill_policy) = self.prefill_policy.get() {
             if let Some(bucket) = as_bucket(prefill_policy.as_ref()) {

@@ -50,6 +50,8 @@ impl NativeCallError {
 
 type PendingReply = Result<Value, NativeCallError>;
 
+/// The same-host IPC channel that sends commands to the Python native encoder runtime and reads its
+/// replies.
 #[derive(Clone)]
 pub struct NativeEncoderLink {
     state: Arc<NativeState>,
@@ -89,6 +91,7 @@ struct NativeReply {
 }
 
 impl NativeEncoderLink {
+    /// Bind same-host IPC command/event sockets and spawn the writer and reader tasks.
     pub async fn bind(
         commands_endpoint: &str,
         events_endpoint: &str,
@@ -225,6 +228,7 @@ impl NativeEncoderLink {
         Ok((pending, rx))
     }
 
+    /// Return whether Python has connected its IPC sockets and the link has no fatal error.
     pub fn ready(&self) -> bool {
         !self.state.failed.load(Ordering::Acquire) && self.state.connected.load(Ordering::Acquire)
     }
@@ -246,6 +250,8 @@ impl NativeEncoderLink {
         Some(ZmqMessage::from(Bytes::from(header)))
     }
 
+    /// Tells the Python runtime, best effort, to forget `rid` when its encode fails before
+    /// `execute`, so its waiters wake.
     pub fn notify_forget(&self, rid: &str) {
         if let Some(frame) = self.control_frame("forget", rid) {
             let _ = self.commands.try_send((0, frame));
@@ -306,12 +312,14 @@ fn wire_error(error: impl std::fmt::Display) -> Status {
 
 const PRE_DECODE_CACHE_MAX_ENTRIES: usize = 65_536;
 
+/// RAII cleanup guard for a `/dev/shm` pixel payload file owned by an in-flight encoder command.
 #[derive(Debug)]
 pub struct ShmGuard {
     path: PathBuf,
 }
 
 impl ShmGuard {
+    /// Wrap a `/dev/shm` file path so it is unlinked when dropped.
     pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
@@ -323,6 +331,7 @@ impl Drop for ShmGuard {
     }
 }
 
+/// Compact metadata for one preprocessed tensor batch (no protobuf pixel wrapping).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeBatchMeta {
     pub pixel_dtype: String,
@@ -339,6 +348,7 @@ pub struct NativeBatchMeta {
     pub item_hashes: Vec<String>,
 }
 
+/// Payload carried from the Rust encoder processor to the Python native encoder runtime.
 #[derive(Debug)]
 pub enum EncoderPayload {
     LegacyProto(Bytes),
@@ -357,6 +367,7 @@ pub struct EncoderArtifact {
 }
 
 impl EncoderArtifact {
+    /// Construct an artifact carrying legacy serialized `GenerateRequest` protobuf bytes.
     pub fn legacy(bytes: Bytes, embedding_tokens: u64) -> Self {
         Self {
             payload: EncoderPayload::LegacyProto(bytes),
@@ -365,6 +376,7 @@ impl EncoderArtifact {
     }
 }
 
+/// Build the compact v2 artifact JSON envelope consumed by Python's `RustPreprocessorBridge`.
 pub fn compact_artifact_v2(
     shm_name: Option<&str>,
     shm_nbytes: usize,
@@ -536,6 +548,7 @@ fn compute_source_key(modality: EncoderModality, item: &EncoderMediaItem) -> Opt
     Some(*hasher.finalize().as_bytes())
 }
 
+/// Media modality handled by one managed encoder request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderModality {
     Image,
@@ -543,6 +556,7 @@ pub enum EncoderModality {
 }
 
 impl EncoderModality {
+    /// Return the lowercase protocol label (`"image"` or `"video"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Image => "image",
@@ -564,6 +578,7 @@ impl EncoderModality {
     }
 }
 
+/// One media URL and its optional `detail` hint, as the gateway forwards them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderMediaItem {
     pub url: String,
@@ -585,12 +600,15 @@ struct CpuBudget {
     used: AtomicUsize,
 }
 
+/// CPU bytes reserved by one request or native staging operation.
 pub struct EncoderMemory {
     budget: Arc<CpuBudget>,
     reserved: AtomicUsize,
 }
 
 impl EncoderMemory {
+    /// Reserves `bytes` of the shared CPU budget, to call before allocating them;
+    /// `resource_exhausted` when the budget lacks room.
     pub fn reserve(&self, bytes: usize) -> Result<(), Status> {
         self.budget
             .used
@@ -703,6 +721,7 @@ pub struct EncoderRuntime {
 }
 
 impl EncoderRuntime {
+    /// Create a managed encoder runtime with the default post-cancel receipt grace period.
     pub fn new(
         config: EncoderConfig,
         native: NativeEncoderLink,
@@ -762,16 +781,21 @@ impl EncoderRuntime {
         })
     }
 
+    /// The error recorded when a native release could not be confirmed, after which the encoder
+    /// must be shut down; `None` while there is none.
     pub fn fatal_error(&self) -> Option<String> {
         self.fatal.lock().ok().and_then(|guard| guard.clone())
     }
 
+    /// Whether the encoder accepts new requests: not draining, no reservation quarantined and its
+    /// native IPC link ready.
     pub fn ready(&self) -> bool {
         !self.draining.load(Ordering::Acquire)
             && self.quarantined.load(Ordering::Acquire) == 0
             && self.native.ready()
     }
 
+    /// The `(running, waiting)` counts of the encode requests admitted and not yet finished.
     pub fn loads(&self) -> (usize, usize) {
         self.owners.lock().map_or((0, 0), |ledger| {
             ledger
@@ -787,6 +811,7 @@ impl EncoderRuntime {
         })
     }
 
+    /// Admit an encode RPC, spawn an independent execution owner, and observe its outcome.
     pub async fn encode(
         self: &Arc<Self>,
         request: EncodeRequest,
@@ -1432,6 +1457,7 @@ impl EncoderRuntime {
         Ok((artifact, memory))
     }
 
+    /// Rejects new requests from now on and cancels every admitted one.
     pub fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
         self.drain_tx.send_replace(true);
@@ -1683,6 +1709,7 @@ pub struct EncoderServer {
 }
 
 impl EncoderServer {
+    /// Bind the IPC and gRPC endpoints, and start the encoder server thread.
     pub fn start(
         config: EncoderConfig,
         processor: EncoderProcessor,
@@ -1796,25 +1823,33 @@ impl EncoderServer {
         }
     }
 
+    /// Rejects new requests from now on and cancels every admitted one.
     pub fn drain(&self) {
         self.runtime.drain();
     }
 
+    /// Reserves `bytes` of the encoder's CPU budget, which preprocessing shares;
+    /// `resource_exhausted` when the budget lacks room.
     pub fn reserve_cpu_bytes(&self, bytes: usize) -> Result<Arc<EncoderMemory>, Status> {
         let memory = self.runtime.cpu_memory();
         memory.reserve(bytes)?;
         Ok(memory)
     }
 
+    /// Return the total number of currently running, queued, and in-flight warmup encode
+    /// operations.
     pub fn active(&self) -> usize {
         let (running, waiting) = self.runtime.loads();
         running + waiting + self.runtime.warmup_inflight.load(Ordering::SeqCst)
     }
 
+    /// Return whether the background gRPC server thread is still running.
     pub fn running(&self) -> bool {
         self.thread.running()
     }
 
+    /// The error the server thread ended with, else [`EncoderRuntime::fatal_error`]; `None` when
+    /// neither has one.
     pub fn last_error(&self) -> Result<Option<String>, ServicerError> {
         if let Some(error) = self.thread.last_error()? {
             return Ok(Some(error));
@@ -1822,6 +1857,7 @@ impl EncoderServer {
         Ok(self.runtime.fatal_error())
     }
 
+    /// Cancels in-flight requests and stops the server thread, waiting up to `timeout`.
     pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
         self.drain();
         self.thread.stop(timeout)

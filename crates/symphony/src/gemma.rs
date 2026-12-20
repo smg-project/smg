@@ -11,6 +11,8 @@ use crate::{
     },
 };
 
+/// How a template spells the syntax: the token around a string's text, and the word for a null
+/// value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spelling {
     pub string: &'static str,
@@ -18,10 +20,13 @@ pub struct Spelling {
 }
 
 impl Spelling {
+    /// Gemma 4's: `<|"|>` around a string, `null`.
     pub const GEMMA4: Self = Self {
         string: "<|\"|>",
         null: "null",
     };
+    /// FunctionGemma's: `<escape>` around a string, `None` (Python's word for the value, where
+    /// `true` and `false` keep JSON's).
     pub const FUNCTION_GEMMA: Self = Self {
         string: "<escape>",
         null: "None",
@@ -49,6 +54,8 @@ pub(crate) struct Assembler {
     index: u32,
     id: String,
     carried: String,
+    /// `blank` and `searched` are offsets into what the stage in force reads, kept across a hold
+    /// and zeroed once a byte is taken or the stage turns.
     blank: usize,
     searched: usize,
     /// Length of the key and colon held at the front of the held bytes: a member is written only
@@ -87,6 +94,8 @@ struct Skipped {
 }
 
 impl Assembler {
+    /// An assembler for the call at `index` with the id the format minted for it, positioned just
+    /// after the call's opening marker, reading by `spelling`.
     pub fn new(index: u32, id: impl Into<String>, spelling: Spelling) -> Self {
         Self {
             index,
@@ -105,6 +114,7 @@ impl Assembler {
         }
     }
 
+    /// Reads the next bytes of the call and pushes the events they complete.
     pub fn feed(&mut self, bytes: &str, out: &mut Events) {
         if self.done || bytes.is_empty() {
             return;
@@ -124,8 +134,7 @@ impl Assembler {
                 Stage::Closed => self.after_the_object(rest, out),
             };
             if taken == 0 && self.stage == stage {
-                // A reader that moved on without taking a byte has the next reader read the same
-                // bytes.
+                // No byte taken and the stage stands: the bytes wait for the next feed.
                 if rest.len() == text.len() {
                     self.carried = text;
                 } else {
@@ -139,7 +148,8 @@ impl Assembler {
         }
     }
 
-    /// A string still open is not closed: nothing is made up for a value the model never finished.
+    /// An object still open is closed for the client unless a string is open: nothing is made up
+    /// for a value the model never finished.
     pub fn close(mut self, terminal: &str, out: &mut Events) {
         if self.done {
             return;
@@ -161,7 +171,8 @@ impl Assembler {
     }
 
     /// The stream's end inside the call closes nothing, so cut arguments never read as whole; a
-    /// started call ends after one empty `Malformed { UnterminatedRegion }`.
+    /// started call whose object is still open ends after one empty `Malformed {
+    /// UnterminatedRegion }`.
     pub fn finish(mut self, out: &mut Events) {
         if self.done {
             return;

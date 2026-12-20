@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Public error type for the engine ZMQ client.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("messagepack encode failed for {target_type}: {message}")]
@@ -99,6 +100,7 @@ pub enum Error {
 }
 
 impl Error {
+    /// Construct an [`Error::Encode`] for `T`.
     pub fn encode<T>(err: impl std::fmt::Display) -> Self {
         Self::Encode {
             target_type: std::any::type_name::<T>(),
@@ -106,6 +108,7 @@ impl Error {
         }
     }
 
+    /// Construct an [`Error::Decode`] for `T`.
     pub fn decode<T>(err: impl std::fmt::Display) -> Self {
         Self::Decode {
             target_type: std::any::type_name::<T>(),

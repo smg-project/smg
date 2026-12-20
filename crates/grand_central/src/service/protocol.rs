@@ -14,13 +14,17 @@ use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 #[cfg(any(feature = "follower", feature = "controller"))]
 use crate::{document::spec::Digest, engine::view, store::GatewayId};
 
+/// Raise it only when a peer must know its controller reads a change: the floor follows it.
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Upgrade the controller first. It accepts its own version and the preceding one.
 pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
 
+/// The bound on each wait for the peer's answer.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
+/// How often each side pings its peer: a channel a client dials, and each connection a controller's
+/// listener accepts.
 pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
 #[cfg(any(feature = "follower", feature = "controller"))]
@@ -87,6 +91,7 @@ fn digest_for(
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const TAKES_TICKETS: u32 = 3;
 
+/// Metadata key for the caller's name on listeners that accept self-reported identities.
 pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
 
 #[cfg(any(feature = "follower", feature = "controller"))]

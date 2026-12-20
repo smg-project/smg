@@ -24,6 +24,7 @@ fn default_model_object() -> String {
     "model".to_string()
 }
 
+/// Response from `GET /v1/models`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelList {
     #[serde(default = "default_list_object")]
@@ -41,6 +42,7 @@ fn default_list_object() -> String {
     "list".to_string()
 }
 
+/// Models API (`/v1/models`).
 pub struct Models {
     transport: Transport,
 }
@@ -50,6 +52,7 @@ impl Models {
         Self { transport }
     }
 
+    /// List all available models.
     pub async fn list(&self) -> Result<ModelList, SmgError> {
         let resp = self.transport.get("/v1/models").await?;
         let body = resp.text().await.map_err(SmgError::Connection)?;

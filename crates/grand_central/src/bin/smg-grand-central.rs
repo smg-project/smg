@@ -24,6 +24,7 @@ const SETTINGS_WITHOUT_THREAD: &[u8; 77] = match (SETTINGS.first_chunk(), SETTIN
 const _: () =
     assert!(SETTINGS.len() == b"background_thread:true,".len() + SETTINGS_WITHOUT_THREAD.len());
 
+/// The symbol the allocator reads its settings from as it starts.
 #[cfg(all(
     not(target_env = "msvc"),
     not(target_env = "musl"),
@@ -36,6 +37,7 @@ const _: () =
 #[export_name = "_rjem_malloc_conf"]
 pub static MALLOC_CONF: &[u8; 100] = SETTINGS;
 
+/// The symbol the allocator reads its settings from on an Apple target, with no background thread.
 #[cfg(target_vendor = "apple")]
 #[expect(
     unsafe_code,

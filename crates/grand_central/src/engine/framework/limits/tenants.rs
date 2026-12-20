@@ -97,8 +97,8 @@ impl<const N: usize> Tenants<N> {
         self.held.try_update(Relaxed, Relaxed, place).is_ok()
     }
 
-    /// A tenant takes its place only where charged, so a refused request leaves no counter; a full
-    /// table passes it uncounted.
+    /// Judges for [`Limit::enforce`]: a new tenant takes its place only where charged, so a refused
+    /// request leaves no counter; a full table passes it uncounted.
     pub(super) fn enforce<W: Marks, S: Size>(
         &self,
         budget: &Budget,
@@ -147,8 +147,8 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// A word made again cannot say whether its request was counted, so a shard that passed a
-    /// tenant uncounted (here or on the preceding leader) gives it nothing back.
+    /// A word made again ([`Charged::again`]) cannot say whether its request was counted, so a
+    /// shard that passed a tenant uncounted (here or on the preceding leader) refunds it nothing.
     pub(super) fn true_up(
         &self,
         tenant: u64,
@@ -233,10 +233,8 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Drop refilled counters one shard at a time. Return places under its
-    /// lock so a concurrent install cannot replace `held` before the debit.
-    /// A shard down to a quarter of its slots releases spare capacity so
-    /// the table shrinks as tenants leave.
+    /// Return places under the shard's lock so a concurrent install cannot replace `held` before
+    /// the debit.
     pub(super) fn sweep(&self, budget: &Budget, now: u64) {
         for shard in &self.shards {
             let mut shard = shard.0.lock();

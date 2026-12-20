@@ -53,6 +53,8 @@ pub fn strip_sglang_fields(payload: &mut Value) {
     }
 }
 
+/// Drops every [`SGLANG_FIELDS`] entry that is `null` or a boolean equal to its engine default
+/// (`sglang_default`).
 pub fn strip_default_sglang_fields(payload: &mut Value) {
     if let Some(obj) = payload.as_object_mut() {
         for field in SGLANG_FIELDS {

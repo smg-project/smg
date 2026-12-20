@@ -146,6 +146,7 @@ fn members(fleet: &[WorkerFacts], role: Role) -> Vec<Member<'_>> {
             )
         })
         .collect();
+    // The worker holder lists each pool in ID order.
     members.sort_unstable_by_key(|member| member.id);
     members
 }

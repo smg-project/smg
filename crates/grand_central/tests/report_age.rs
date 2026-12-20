@@ -424,7 +424,7 @@ fn names_the_report_age(folder: &Path, named: &mut Vec<PathBuf>) {
 }
 
 /// No stock stage or policy names `LoadRow::report_age_ms`; each judges a report by its sample's
-/// instant, and the age is stamped only for plugin views and a host's own stages.
+/// instant; the age is stamped for plugin views and a host's own stages.
 #[test]
 fn no_stock_stage_or_policy_names_a_rows_report_age() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

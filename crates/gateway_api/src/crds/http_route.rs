@@ -43,6 +43,7 @@ pub struct HTTPRouteRule {
     pub retry: Option<HTTPRouteRetry>,
 }
 
+/// The conditions a request meets to take a rule; all must hold.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRouteMatch {
@@ -120,6 +121,7 @@ pub enum HTTPRouteFilterType {
     Unknown,
 }
 
+/// A filter applied to requests that match a rule or go to one backend.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRouteFilter {
@@ -231,6 +233,7 @@ pub struct HTTPBackendRef {
     pub filters: Option<Vec<HTTPRouteFilter>>,
 }
 
+/// The backend a `RequestMirror` filter copies requests to, defaulted like an [`HTTPBackendRef`].
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendObjectReference {
@@ -245,6 +248,7 @@ pub struct BackendObjectReference {
     pub port: Option<i32>,
 }
 
+/// A rational fraction (`numerator / denominator`, GEP-3171).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Fraction {
@@ -266,6 +270,7 @@ pub struct HTTPRequestMirrorFilter {
     pub fraction: Option<Fraction>,
 }
 
+/// The timeouts of a rule, as Gateway API durations such as `10s`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRouteTimeouts {
@@ -275,6 +280,7 @@ pub struct HTTPRouteTimeouts {
     pub backend_request: Option<String>,
 }
 
+/// The retry policy of an `HTTPRouteRule` (GEP-1731).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPRouteRetry {

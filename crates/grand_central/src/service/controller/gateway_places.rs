@@ -184,8 +184,9 @@ const _: () = assert!(2 * VETOES_MAX <= VETOES);
 
 type Named = (GatewayId, usize);
 
-/// A join is named by gateway and the address of the list's ids; held runs and weak generations
-/// keep those addresses from being reused, so an equal address is the same run and ids.
+/// A join is named by gateway and the address of the list's ids, which can recur; it is read only
+/// under the same run and generation, whose addresses the table's hold of the run and the join's
+/// weak hold keep from reuse.
 #[derive(Debug, Default)]
 pub(crate) struct Joins {
     joins: FxHashMap<Named, Join>,

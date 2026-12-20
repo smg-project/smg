@@ -2,6 +2,8 @@
 //! check the trace before reusing the live binding.
 
 use super::{first_decode, under_canary, Beside, Held};
+#[cfg(doc)]
+use crate::engine::in_process::pair::decided;
 use crate::engine::{
     decision::{Decision, PairSide, Pick, ShadowKind},
     explain::shadow::{budget_left, ShadowSide, Shadowed, SHADOW_FLOOR},
@@ -10,19 +12,11 @@ use crate::engine::{
     records::with_shadow::{left_behind, Lends},
     view::{Constraints, PoolFacts, RequestFacts, WorkerId},
 };
-#[cfg(doc)]
-use crate::engine::{
-    framework::Engine,
-    in_process::{
-        pair::{decide_decode_records, decide_records, decided},
-        InProcess,
-    },
-};
 
 /// Prefill then decode. `None` means no shadow was due or its run panicked.
 pub(in crate::engine::in_process) type SidesSaid = [Option<Shadowed>; 2];
 
-/// The ask is inside the catch, so a lender panic counts as a shadow fault.
+/// A shadow's ask for its own ring is inside the catch, so a lender panic counts as a shadow fault.
 pub(in crate::engine::in_process) type Room<'s, 'l> = (&'s mut SidesSaid, Lends<'l>);
 
 #[inline(never)]

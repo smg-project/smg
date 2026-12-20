@@ -37,6 +37,8 @@ fn table(name: &str, dialect: Dialect) -> Format {
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Pythonic(dialect))
         .opens_turn("<|im_start|>assistant")
+        // Unbounded, the model drifts into whitespace inside a schema's JSON until the budget
+        // ends; 32 still leaves room to pretty-print.
         .bounds_answer_whitespace(32)
 }
 

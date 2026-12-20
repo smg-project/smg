@@ -922,6 +922,7 @@ fn at_its_clear<T>(
     let (entered, at_body) = mpsc::channel();
     let (release, held) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
+        // Owned by this scope, so a panic in `seen` drops it and lets the body go.
         let release = release;
         scope.spawn(move || {
             let outcome = tables.admit_through(row, rank, facts(sequence), &mut |_| {

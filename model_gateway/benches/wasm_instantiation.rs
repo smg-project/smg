@@ -1,6 +1,5 @@
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 //! Model store creation and instantiation in `WasmThreadPool::execute_component_in_worker`.
-//! A cache miss adds compilation from bytes. Even a hit needs a fresh store and instance.
 
 use std::time::Duration;
 
@@ -28,7 +27,6 @@ impl WasiView for BenchWasiState {
     }
 }
 
-// The core module needs no middleware logic to measure instantiation.
 const MINIMAL_COMPONENT_WAT: &str = r#"
 (component
   (core module $m
@@ -201,7 +199,6 @@ fn bench_standard_vs_pooling(c: &mut Criterion) {
     group.finish();
 }
 
-/// LRU timing includes hashing the module bytes for a small hit and a simulated 500 KB miss.
 fn bench_lru_cache_lookup_overhead(c: &mut Criterion) {
     use std::num::NonZeroUsize;
 

@@ -41,10 +41,12 @@ std::thread_local! {
     static PROJECTION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Ownership does not depend on these labels: the generic provider label decides it.
+/// Ownership does not depend on the pod-name and pod-uid labels: the generic provider label
+/// decides it.
 pub const POD_NAME_LABEL: &str = "smg.ai/pod-name";
 pub const POD_UID_LABEL: &str = "smg.ai/pod-uid";
 
+/// Where a worker's `model_id` override comes from.
 #[derive(Debug, Clone)]
 pub enum ModelIdSource {
     Namespace,
@@ -53,6 +55,7 @@ pub enum ModelIdSource {
 }
 
 impl ModelIdSource {
+    /// Parse a CLI string like `"namespace"`, `"label:key"`, or `"annotation:key"`.
     pub fn parse(s: &str) -> Result<Self, String> {
         if s.eq_ignore_ascii_case("namespace") {
             Ok(Self::Namespace)
@@ -160,6 +163,7 @@ impl ServiceDiscoveryConfig {
     }
 }
 
+/// A selector as the API server reads it: `key=value` pairs joined by commas.
 pub fn selector_string<'a>(pairs: impl IntoIterator<Item = (&'a String, &'a String)>) -> String {
     pairs
         .into_iter()
@@ -168,6 +172,8 @@ pub fn selector_string<'a>(pairs: impl IntoIterator<Item = (&'a String, &'a Stri
         .join(",")
 }
 
+/// A kube watcher `Config` that pushes `label_selector` down to the API server, and logs the `kind`
+/// watcher's start at INFO.
 pub fn build_watcher_config(kind: &str, label_selector: &str) -> Config {
     info!("Starting K8s {kind} watcher | selector: '{label_selector}'");
     if label_selector.is_empty() {
@@ -261,6 +267,7 @@ pub fn matches_selector(pod: &Pod, selector: &HashMap<String, String>) -> bool {
         .is_some_and(|labels| selector.iter().all(|(k, v)| labels.get(k) == Some(v)))
 }
 
+/// Whether a Pod's conditions carry `Ready = True`.
 pub fn pod_is_ready(conditions: Option<&[PodCondition]>) -> bool {
     conditions.is_some_and(|conditions| {
         conditions
@@ -551,8 +558,8 @@ pub fn start_service_discovery_on(
     Ok(handle)
 }
 
-/// The initial list wakes the store's readiness waiter instead; later complete re-lists wake this
-/// loop too.
+/// The initial list wakes only the store's readiness waiter; later complete re-lists wake the
+/// reconcile loop too.
 pub(super) async fn drive_watch(
     mut stream: impl Stream<Item = watcher::Result<watcher::Event<Pod>>> + Unpin,
     notify: &Notify,

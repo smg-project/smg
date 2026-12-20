@@ -37,6 +37,7 @@ pub struct Port {
     pub number: u16,
 }
 
+/// What the gateway does when the endpoint picker cannot be reached.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum EndpointPickerFailureMode {
     FailOpen,

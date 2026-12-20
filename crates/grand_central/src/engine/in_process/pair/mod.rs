@@ -62,6 +62,7 @@ pub fn prefills_full(decision: &Decision) -> bool {
 
 /// Ask at most once per place per decision and never reuse an answer in another decision.
 pub trait PairAdmission: fmt::Debug {
+    /// Whether this prefill can take one more request under the host's limit.
     fn has_capacity(&self, prefill: usize) -> bool;
 
     /// Whether this decode has room unclaimed by waiters at its gate,
@@ -74,6 +75,7 @@ pub trait PairAdmission: fmt::Debug {
         (false, false)
     }
 
+    /// Borrowed prefill and decode hints from the worker snapshot, in list order.
     fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
         (None, None)
     }
@@ -159,6 +161,7 @@ pub struct PairLists<'a> {
 }
 
 impl<'a> PairLists<'a> {
+    /// The pair's lists with all positions allowed (`None`) and no vetoes or holds.
     #[inline]
     #[must_use]
     pub const fn of(
@@ -437,6 +440,8 @@ impl<'a> PairLists<'a> {
         }
     }
 
+    /// One decision for a pair's prefill `request` at `now` on the engine's sample clock; pass
+    /// `held` only for a later decode.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -765,7 +770,7 @@ impl<'a> PairLists<'a> {
                     written
                 }
             };
-            // Its worker may have moved within the list.
+            // The counted decode's worker may have moved within the list.
             if let Some(first) = counted {
                 let is_first = |row: &Candidate| row.id == first.decode_id;
                 let place = Some(first.decode_position as usize)
@@ -1524,7 +1529,7 @@ fn issue_decode_caught(
 }
 
 /// Notify only the issuing generation's stages. Use this path for all decode
-/// issues if an admission keeps bookings. For a current lease, end the decode
+/// issues if an admission keeps bookings. In the lease's own document, end the decode
 /// booking if send counts take it at issue. A side hidden from its profile by
 /// a session rule stays booked until send. With token limits, also record the
 /// current generation's issue for settlement.
@@ -1538,14 +1543,16 @@ fn issue_decode_apart(
     lease: &Lease,
 ) -> Option<Lease> {
     let document = own.document;
-    if lease.generation != document.spec.generation() {
+    let current = lease.generation == document.spec.generation();
+    let issued = if current {
+        let engine = Apart(document.spec.engine());
+        issue_decode_caught(own, engine, facts, decision, lease)
+    } else {
         let stood = document.stood_at(lease.generation);
-        return issue_decode_caught(own, stood, facts, decision, lease);
-    }
-    let engine = Apart(document.spec.engine());
-    let issued = issue_decode_caught(own, engine, facts, decision, lease);
+        issue_decode_caught(own, stood, facts, decision, lease)
+    };
     if issued.is_some() {
-        if document.settles {
+        if current && document.settles {
             let kept = !lease_events::stages_hear(decision, Side::Decode);
             hold::decode_taken_charged(own, first, lease, kept);
         } else if lease_events::stages_hear(decision, Side::Decode) {

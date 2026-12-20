@@ -1,17 +1,5 @@
 //! gRPC and HTTP PD failures must agree on side, phase and status class in
-//! `routers::common::pd_failure`. Compare the HTTP router test
-//! `a_side_failure_is_named_by_the_shared_vocabulary_on_both_dispatch_shapes`.
-//!
-//! A refused RPC fails at start. The first-response wait checks for silence only, so even an
-//! error on the first stream item belongs to the stream reader. A collected answer reports
-//! stream failures with the side's stream code. Once a chat stream starts, a decode failure
-//! cannot change its status. As on HTTP, the client gets a typed `stream_error` event.
-//! Here it carries the gRPC engine's message.
-//!
-//! With default retries on either shape, a worker's own `INTERNAL` before its first byte is
-//! final for that worker and payload. A free worker of the same role can take over. A decode
-//! retry can keep the same prefill. If every worker of that role answers this way, preserve the
-//! last 500, start code and message. `no_available_workers` would misreport a healthy pair.
+//! `routers::common::pd_failure`.
 
 use std::{
     sync::{
@@ -40,18 +28,15 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 
 const MODEL: &str = "pd-side-failure-codes-test-model";
-/// IDs 1 through 3 are in the mock tokenizer's vocabulary.
 const OUTPUT_TOKENS: u32 = 3;
 /// Fail a stalled call or body read before the request timeout.
 const CASE_CAP: Duration = Duration::from_secs(30);
 const REASON: &str = "the engine says no";
-/// Allow more than one rotation over two workers because the policy picks the starting point.
 const CHATS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 enum Behaviour {
     Completes,
-    /// A refusal before any stream, including `Cancelled` for a connection lost during the call.
     RefusesStart(Code),
     FailsFirst(Code),
     FailsAfterTokens(Code),
@@ -106,7 +91,6 @@ impl VllmAnswers for Engine {
     }
 }
 
-/// For a TokenSpeed prefill stream that fails after one chunk, use `CutPrefill`.
 #[derive(Clone)]
 struct TokenSpeedEngine {
     behaviour: Behaviour,
@@ -222,8 +206,6 @@ async fn start_engine(behaviour: Behaviour) -> u16 {
     start_engine_of(RuntimeType::Vllm, behaviour).await.0
 }
 
-/// The runtime selects sequential dispatch for vLLM and parallel dispatch for TokenSpeed.
-/// Returns the port and generate call counter.
 async fn start_engine_of(runtime: RuntimeType, behaviour: Behaviour) -> (u16, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let port = match runtime {
@@ -251,7 +233,6 @@ async fn start_engine_of(runtime: RuntimeType, behaviour: Behaviour) -> (u16, Ar
     (port, calls)
 }
 
-/// Use the default retry settings with round robin for each role.
 async fn build_retrying_pd_router(
     workers: &[(u16, WorkerType)],
     runtime: RuntimeType,
@@ -263,7 +244,6 @@ async fn build_retrying_pd_router(
     build_grpc_router(config, MODEL, grpc_workers(workers, runtime, MODEL)).await
 }
 
-/// Disable retries to expose the first attempt's result to the client.
 async fn build_pd_router(
     prefill_port: u16,
     decode_port: u16,
@@ -326,7 +306,6 @@ async fn one_chat(router: &dyn RouterTrait, streamed: bool) -> (http::StatusCode
     )
 }
 
-/// Missing or non-string error fields default to `none` for code and an empty message.
 fn envelope(body: &str) -> (String, String) {
     let json = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
     (
@@ -435,7 +414,6 @@ async fn a_side_failure_is_named_by_the_shared_vocabulary_on_the_sequential_shap
 
         let (answered, body) = one_chat(router.as_ref(), streamed).await;
 
-        // Report all mismatches in one run.
         let (answered_code, message) = envelope(&body);
         let words = match code {
             "prefill_worker_failed_to_start" => "Prefill worker failed to start: ",
@@ -504,7 +482,6 @@ async fn a_decode_stream_that_fails_after_the_response_began_ends_with_the_typed
     }
 }
 
-/// Draining a cut prefill must give the same stream code as sequential dispatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parallel_prefill_cut_after_it_began_is_its_stream_failure_on_a_collected_answer() {
     let prefill_port = serve_engine(

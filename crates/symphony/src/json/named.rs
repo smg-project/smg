@@ -10,6 +10,7 @@ use crate::{
     json,
 };
 
+/// What the marker introduces: the call's object, or its arguments alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
     Object,
@@ -46,6 +47,7 @@ impl After {
     }
 }
 
+/// The events of one call, from the bytes after the table's opener.
 #[derive(Clone, Debug)]
 pub struct Assembler {
     index: u32,
@@ -66,6 +68,8 @@ enum Body {
 }
 
 impl Assembler {
+    /// An assembler for the call at `index`, just after the table's opener; `marker` is the text
+    /// between the tool's name and the JSON, and `after` says what the JSON is.
     pub fn new(index: u32, id: impl Into<String>, marker: &'static str, after: After) -> Self {
         Self {
             index,
@@ -110,11 +114,15 @@ impl Assembler {
         bytes.len() - (after.len() - taken)
     }
 
+    /// The region ended at the table's terminal: the message's closing terminal, the next call's
+    /// opener or the turn's end.
     pub fn close(self, out: &mut Events) {
         let why = self.after.without_json();
         self.ended(why, out);
     }
 
+    /// The stream was cut: a name held without its marker comes back as `Malformed {
+    /// UnterminatedRegion }`, and JSON that never closed is finished as its reader finishes it.
     pub fn finish(self, out: &mut Events) {
         self.ended(MalformedReason::UnterminatedRegion, out);
     }
@@ -169,8 +177,8 @@ impl crate::engine::CallAssembler for Assembler {
         quoted.advance(&piece[self.value_from.min(taken)..taken]);
     }
 
-    /// A terminal inside one of the arguments object's strings is that string's text: it closes
-    /// nothing and the engine feeds it on as the call's bytes.
+    /// Under [`After::Arguments`], a terminal inside one of the object's strings is that string's
+    /// text: it closes nothing and the engine feeds it on as the call's bytes.
     fn closes(&mut self, _terminal: &str) -> bool {
         !matches!(&self.body, Some(Body::Arguments(arguments)) if arguments.in_string())
     }

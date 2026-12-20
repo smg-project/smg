@@ -86,6 +86,7 @@ async fn load(
 
 #[tokio::test]
 async fn abort_ends_generation_without_affecting_another_request() {
+    // A nonzero overhead queues tokens for delivery, and the abort's end must not overtake them.
     let client = start(2, 50.0).await.expect("the worker starts");
     let mut cancelled = client
         .generate(request("cancelled", 4096, true))

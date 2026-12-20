@@ -498,7 +498,7 @@ impl Readers {
         })
     }
 
-    /// None where as many calls wait as may.
+    /// The turn is held until the returned value drops; `None` where as many calls wait as may.
     pub(crate) async fn snapshot(self: &Arc<Self>) -> Option<impl Send + use<>> {
         let last = Arc::clone(self);
         self.snapshots.take_with(move || last.unshared()).await
@@ -554,8 +554,8 @@ impl Drop for WatchPlace {
     }
 }
 
-/// The source must read the feed those readers were built over, or the cut its watch keeps is not
-/// the one its seat lets go.
+/// `source` must read the feed `readers` was built over, or the cut its watch keeps is not the one
+/// its seat lets go.
 pub(crate) fn open(
     source: Source,
     readers: &Arc<Readers>,

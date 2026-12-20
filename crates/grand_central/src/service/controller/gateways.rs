@@ -64,7 +64,8 @@ pub(crate) struct SpecAnswer {
     pub(crate) error: String,
 }
 
-/// Such a `Hello` is refused whole, before anything is applied.
+/// Whether `list` holds more than [`KINDS_MAX`] kinds for one worker; such a `Hello` is refused
+/// whole, before anything is applied.
 pub(crate) fn over_kinds(list: impl Iterator<Item = (WorkerId, i32)>) -> bool {
     let mut kinds: FxHashMap<WorkerId, Vec<i32>> = FxHashMap::default();
     for (worker, kind) in list {
@@ -691,8 +692,9 @@ impl Gateways {
         row.held -= ends.len();
         ends.retain(|&(of, end)| of != kind && end > now);
         let until = until.filter(|until| *until > now);
-        // The store checks this under the locks its write takes, so no row leaves and returns
-        // between the check and the write.
+        // An unexpired end (`stands`) that the store shows no more means the row left, and the
+        // ends go. The store checks this under the locks its write takes, so no row leaves and
+        // returns between the check and the write.
         let mut stands = !ends.is_empty();
         let vetoed = loop {
             if until.is_some() {
@@ -901,6 +903,7 @@ impl Gateways {
         })
     }
 
+    /// Call under the table lock, so a gateway is never welcomed and then released.
     fn end(&self, gone: Vec<(GatewayId, Row)>) {
         let gateways: Vec<GatewayId> = gone.iter().map(|(gateway, _)| *gateway).collect();
         let leases = self.store.drop_gateways(&gateways);

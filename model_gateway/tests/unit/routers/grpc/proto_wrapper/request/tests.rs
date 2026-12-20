@@ -109,6 +109,7 @@ fn assert_counted(mut request: ProtoGenerateRequest, case: &str) {
 
 #[test]
 fn the_counted_wire_size_is_prosts_at_every_prompt_length() {
+    // Per id width, lengths whose packed ids cross 2^7 and 2^14 bytes, where the prefix grows.
     const SWEEPS: [(u32, [usize; 4]); 3] = [
         (7, [0, 140, 16_350, 16_390]),
         (300, [50, 70, 8_170, 8_200]),

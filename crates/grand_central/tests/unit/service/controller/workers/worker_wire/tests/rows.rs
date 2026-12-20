@@ -240,8 +240,8 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
     let again = proto::WorkerRow::decode(bytes.as_slice()).expect("a row");
     assert_eq!(read(&again), Ok(EncodeOffer::default()));
 
-    // The weight counts the encode block as framed on the wire: no connector, and each side of the
-    // second byte of the block's and the connector's length.
+    // The weight counts the encode block as framed on the wire: with no connector, and at each side
+    // of where the block's length and the connector's length take a second byte.
     let told = |facts: &WorkerFacts| {
         let stored = WorkerRow {
             facts: facts.clone(),

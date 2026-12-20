@@ -92,6 +92,7 @@ async fn room_granted_ahead_of_the_wait_ends_it_at_once() {
     let asked = host.ask(&request).await;
     assert!(matches!(asked.unavailable(), Some(Unavailable::NoCredit)));
     grant(&host, &peer, 1);
+    // Lets the link's reader take the grant before the next check.
     sleep(Duration::from_millis(1)).await;
     let began = tokio::time::Instant::now();
     let own = kept_by(asked.place(&request));
@@ -125,6 +126,7 @@ async fn a_controllers_ticket_hears_no_word_of_a_grant() {
     let mut turn = pin!(host.engine.turn(kept));
     assert!(poll(turn.as_mut()).is_pending(), "its pause runs");
     grant(&host, &peer, 1);
+    // Lets the link's reader take the grant before the next check.
     sleep(Duration::from_millis(1)).await;
     assert!(poll(turn.as_mut()).is_pending(), "no word of the grant");
     assert_eq!(turn.await, Turn::Now);
@@ -159,6 +161,7 @@ async fn a_grant_ends_no_wait_that_a_refusal_timed() {
     let mut turn = pin!(host.engine.turn(kept));
     assert!(poll(turn.as_mut()).is_pending(), "the named time runs");
     grant(&host, &peer, 1);
+    // Lets the link's reader take the grant before the next check.
     sleep(Duration::from_millis(1)).await;
     assert!(poll(turn.as_mut()).is_pending(), "no word of the grant");
     assert_eq!(turn.await, Turn::Now);

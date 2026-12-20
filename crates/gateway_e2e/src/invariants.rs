@@ -27,6 +27,7 @@ const ZERO_AT_REST: [&str; 6] = [
 ];
 /// Priority-scheduler gauges refreshed on a 5 s sampler tick rather than live.
 const SAMPLED_ZERO_AT_REST: [&str; 2] = ["smg_scheduler_inflight", "smg_scheduler_queue_depth"];
+/// Equals `Class::ALL` in `model_gateway/src/middleware/scheduler/class.rs`.
 const SCHEDULER_CLASSES: [&str; 4] = ["bulk", "default", "interactive", "system"];
 const LOAD_LIMIT_USE: &str = "smg_policy_admission_load_limit_use_ratio";
 /// Workers counted by a load limit: zero means stale reports, where use ratio reads 1.

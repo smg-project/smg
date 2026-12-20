@@ -1,3 +1,4 @@
+/// Merge strategy for CRDT namespaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeStrategy {
     LastWriterWins,

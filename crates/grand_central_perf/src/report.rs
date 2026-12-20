@@ -308,8 +308,8 @@ pub fn gate_page(results: &Results, gates: Option<&Path>) -> Result<(String, i32
     Ok((gate::markdown(results, &rows), code))
 }
 
-/// A run that names none fails on every gated metric; one that names some reports the verdicts of
-/// the others and fails on none of them.
+/// The metrics whose gate fails a run: a run that names none fails on every gated metric; one that
+/// names some reports the verdicts of the others and fails on none of them.
 #[derive(Clone, Debug, Default)]
 pub struct FailingMetrics(Vec<String>);
 
