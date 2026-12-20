@@ -96,7 +96,7 @@ use smg_grand_central::{
     engine::{
         Decided, FixedFacts, Header, Identity, InProcess, InTheWay, LendsLists, Phase, Place,
         PlaceRequest, Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker,
-        TokenKey, WorkerId, WorkerLists,
+        SessionExpiry, TokenKey, WorkerId, WorkerLists,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -160,6 +160,8 @@ struct Cell {
     name: &'static str,
     /// Plainness must be independent of the seed. The host caches the result for seed zero.
     request: fn(u64) -> Request<'static>,
+    /// Seeding spec whose pins are placed before `document` is applied.
+    seeds: Option<fn() -> PolicySpec>,
     /// Finish populating the engine before the list's first request.
     stores: fn(&Run, &InProcess),
     words: fn() -> String,
@@ -175,6 +177,7 @@ impl Cell {
         fits: |_| (),
         name: "",
         request: plain,
+        seeds: None,
         stores: |_, _| (),
         words: String::new,
     };
@@ -1210,6 +1213,7 @@ const CELLS: &[Cell] = &[
         behind: sessions,
         fits: fits_session_affinity_pinned,
         request: session,
+        seeds: Some(session_affinity_seed),
         ..Cell::PLAIN
     },
     Cell {
@@ -1699,12 +1703,20 @@ fn fits_session_affinity_pinned(run: &Run) {
     );
 }
 
+fn session_affinity_seed() -> PolicySpec {
+    let mut document = sessions_over("round_robin", RulePlaced::Untold);
+    let rule = document.sessions.get_mut("manual").expect("the stock rule");
+    rule.ttl_s = u32::MAX;
+    document
+}
+
 fn seed_pinned_sessions(
     host: &Host,
     document: &mut PolicySpec,
     validate: &dyn Fn(&PolicySpec) -> AppliedSpec,
+    publish_list: &dyn Fn() -> Host,
     workers: usize,
-) {
+) -> Host {
     for seed in session_seeds() {
         assert!(place::keyed(host, session_key(seed)).is_some(), "seed pin");
     }
@@ -1715,23 +1727,27 @@ fn seed_pinned_sessions(
         .apply(validate(document))
         .expect("apply session-affinity spec");
     assert_eq!(host.engine.spec().engine().sessions().len(), count);
+    // Publish again after apply, as the gateway does, so timed turns hit the first slot.
+    let fresh = publish_list();
     for seed in 0..(workers as u64).min(16) {
-        let expected = host
+        let (pins, expiry) = fresh
             .engine
             .spec()
             .engine()
             .sessions()
-            .pins(session(seed).facts.session())
-            .expect("seeded pin")[0];
-        assert_ne!(expected, WorkerId(0));
+            .held(session(seed).facts.session())
+            .expect("seeded pin");
+        assert_eq!(expiry, SessionExpiry::Never);
+        assert_ne!(pins[0], WorkerId(0));
         let headers = [(MANUAL_SESSION_HEADER, session_key(seed))];
-        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(fresh.list.lent()));
         request.prompt.tokens = Some(&place::PROMPT);
         request.prompt.entry = Some(&place::Whole);
         request.headers = &headers;
-        let placement = host.engine.place(&request).expect("scored pin places");
-        assert_eq!(placement.id(), expected);
+        let placement = fresh.engine.place(&request).expect("scored pin places");
+        assert_eq!(placement.id(), pins[0]);
     }
+    fresh
 }
 
 static SESSIONS: OnceLock<Vec<(String, smg_grand_central::engine::PromptHashes)>> = OnceLock::new();
@@ -2672,11 +2688,9 @@ fn main() {
     admitted::named(&run, &mut document);
     priority::named(&run, &mut document);
     let validate = admitted::validator(&run, catalog());
-    let pinned_only = run.cell.name == "session_affinity_pinned";
-    let spec = if pinned_only {
-        validate(&sessions_over("round_robin", RulePlaced::Untold))
-    } else {
-        validate(&document)
+    let spec = match run.cell.seeds {
+        Some(seed) => validate(&seed()),
+        None => validate(&document),
     };
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     admitted::counted(&run, engine);
@@ -2705,9 +2719,11 @@ fn main() {
         plain: request(0).plain(),
     };
     let host = publish_list();
-    if pinned_only {
-        seed_pinned_sessions(&host, &mut document, &validate, run.workers);
-    }
+    let host = if run.cell.seeds.is_some() {
+        seed_pinned_sessions(&host, &mut document, &validate, &publish_list, run.workers)
+    } else {
+        host
+    };
     // With `elsewhere-asked`, keep the shared list alive so the workers stay pooled.
     let _pooled = admitted::pooled(&run, engine, || published(&workers));
     let (publish, converted) = (|| feed.publish(&loads), Some(|| host.conversions()));
