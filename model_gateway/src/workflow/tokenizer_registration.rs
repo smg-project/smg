@@ -704,7 +704,14 @@ impl BundleCache {
     ) {
         self.tried_engines.insert(key.clone());
         if keep && cacheable {
-            self.entries.insert(key, bundle);
+            match bundle {
+                Some(bundle) => {
+                    self.entries.insert(key, Some(bundle));
+                }
+                None => {
+                    self.entries.entry(key).or_insert(None);
+                }
+            }
         }
     }
 
@@ -728,7 +735,10 @@ impl BundleCache {
                 let fetched = with_deadline(deadline, fetch_bundle(worker)).await?;
                 let (cacheable, result) = match fetched {
                     Ok(bundle) => (true, Ok(Arc::new(bundle))),
-                    Err((failure, policy_refusal)) => (!policy_refusal, Err(failure)),
+                    Err((failure, policy_refusal)) => (
+                        !policy_refusal && tls && is_tls_policy_current(worker),
+                        Err(failure),
+                    ),
                 };
                 self.record(key.clone(), cacheable, result.as_ref().ok().cloned(), keep);
                 Some((key, result.map_err(Some)))

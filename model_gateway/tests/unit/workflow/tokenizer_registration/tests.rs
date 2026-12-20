@@ -1556,6 +1556,34 @@ fn bundle_cache_releases_each_archive_after_its_engines_last_supplier() {
         assert!(order_cache.entries.is_empty());
         assert_eq!(order_cache.tried_engines.len(), 1, "order {tls_order:?}");
     }
+
+    let ranks: Vec<(Arc<dyn Worker>, bool)> = (0..3)
+        .map(|rank| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://127.0.0.1:31105")
+                    .dp_config(rank, 3)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .model(ModelCard::new("m"))
+                    .build(),
+            );
+            (w, false)
+        })
+        .collect();
+    let mut keep_cache = BundleCache::for_workers(&ranks);
+    let key = engine_identity(ranks[0].0.as_ref());
+    let (hit, keep) = keep_cache.take(&key, true);
+    assert!(hit.is_none() && keep);
+    keep_cache.record(key.clone(), true, Some(encoding_only_bundle()), keep);
+    let (hit, keep) = keep_cache.take(&key, false);
+    assert!(hit.is_none() && keep);
+    keep_cache.record(key.clone(), true, None, keep);
+    let (hit, keep) = keep_cache.take(&key, true);
+    assert!(!keep);
+    assert!(
+        matches!(hit, Some(Some(_))),
+        "negative record must not overwrite a cached bundle"
+    );
+    assert!(keep_cache.entries.is_empty());
 }
 
 #[tokio::test]

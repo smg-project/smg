@@ -19,7 +19,7 @@ use openai_protocol::{
     worker::{ProfileOptions, WorkerLoadResponse},
 };
 use smg_grpc_client::{
-    common_proto, connect_channel_with_timeout,
+    channel, common_proto, connect_channel_with_timeout,
     engine_labels::{ModelInfo, ServerInfo},
     sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
@@ -28,9 +28,12 @@ use smg_grpc_client::{
     SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
-    connection::engine::{
-        AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+    connection::{
+        engine::{
+            AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
+            HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+        },
+        http_client::STALE_POOL_TLS_POLICY,
     },
     identity::{
         basic::{RuntimeType, Worker},
@@ -723,6 +726,9 @@ enum Asked {
 /// an ask still pending at the bound reads as an engine that speaks the wire.
 async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked {
     match tokio::time::timeout(ASK_BOUND, ask).await {
+        Ok(Err(status)) if channel::policy_refusal(&status).is_some() => {
+            Asked::Lost(STALE_POOL_TLS_POLICY.to_owned())
+        }
         Ok(Err(status)) if status.is_no_answer() => {
             let reason = status.client_message();
             Asked::Lost(format!("the engine's health call got no answer: {reason}"))
@@ -895,6 +901,10 @@ async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<Backen
     match Box::pin(fronted.make()).await {
         Ok(Some(client)) => Ok(client),
         Ok(None) => Err(not_the_gateways(worker)),
+        Err(reason) if reason == STALE_POOL_TLS_POLICY => Err(WorkerError::ConnectionFailed {
+            url: worker.url().to_string(),
+            reason,
+        }),
         Err(reason) => Err(WorkerError::ConnectionFailed {
             url: worker.url().to_string(),
             reason: format!("the gateway's client behind the host's connection: {reason}"),
@@ -1703,6 +1713,64 @@ mod tests {
         let wrap = Fronting::around(Arc::new(Hosts));
         let none = wrap.http_load_source(url, RuntimeType::Generic).await;
         assert!(none.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_policy_refusal_on_a_fronted_health_ask_stays_a_policy_refusal() {
+        use std::collections::{HashMap, HashSet};
+
+        use smg_worker::{
+            connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            inference_pool::InferencePoolKey,
+            worker::GrpcPolicyRefusal,
+        };
+        use tokio::net::TcpListener;
+
+        let mut refused = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+        refused.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
+        assert_eq!(
+            asked(std::future::ready(Err::<bool, _>(refused))).await,
+            Asked::Lost(STALE_POOL_TLS_POLICY.to_owned())
+        );
+        let spoofed = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+        assert_eq!(
+            asked(std::future::ready(Err::<bool, _>(spoofed))).await,
+            Asked::Speaks
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+        let pool = InferencePoolKey::new("ml", "revoked").unwrap();
+        tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool.clone()]));
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .engine_connector(Fronting::around(Arc::new(Hosts)))
+            .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+                Arc::clone(&tls_registry),
+                pool,
+            ))
+            .build();
+        let conn = worker.engine_connection().await.unwrap().unwrap();
+        let Behind::Unmade(fronted) = behind(conn) else {
+            panic!("expected unmade fronted connection");
+        };
+        tls_registry.replace_snapshot(HashMap::new(), HashSet::new());
+
+        let err = made(&worker, &fronted)
+            .await
+            .err()
+            .expect("revoked fronted make must fail");
+        drop(listener);
+
+        assert!(
+            matches!(
+                &err,
+                WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+            ),
+            "expected exact STALE_POOL_TLS_POLICY reason, got {err:?}"
+        );
     }
 
     /// A host's connection that tells each call it takes, and answers as a
