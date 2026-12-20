@@ -3201,9 +3201,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
         last_tenant: RwLock::new(None),
         path_hash: AtomicU64::new(0),
     });
-    let wguard = leaf.text.write_guard();
-    leaf.publish_split(&wguard, 2, 3, &split_node);
-    drop(wguard);
+    leaf.publish_split(leaf.text.write_guard(), 2, 3, &split_node);
 
     tree.active_merges.fetch_add(1, Ordering::AcqRel);
     PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(1)));
@@ -3526,24 +3524,25 @@ fn seqlock_plan_split_multi_step_utf8_and_fallback() {
         .plan_split("αβγδx", Some((0, 4, 8)))
         .expect("first split");
     assert_eq!(SPLIT_WALK_CHARS.get(), 0);
-    assert!(Arc::ptr_eq(&first.0.buf, &text.buf));
-    assert_eq!(first.0.as_str_consistent(), "αβγδ");
-    assert_eq!(first.0.char_count(), 4);
-    assert_eq!(first.0.end, 8);
-    assert_eq!(first.1, 8);
-    assert_eq!(first.3, 3);
-    assert_eq!(first.4, 'ε');
-    wguard.write_span(first.1, first.3, || {});
+    assert!(Arc::ptr_eq(&first.prefix.buf, &text.buf));
+    assert_eq!(first.prefix.as_str_consistent(), "αβγδ");
+    assert_eq!(first.prefix.char_count(), 4);
+    assert_eq!(first.prefix.end, 8);
+    assert_eq!(first.suffix_base, 8);
+    assert_eq!(first.shared_bytes, 8);
+    assert_eq!(first.suffix_chars, 3);
+    assert_eq!(first.first_char, 'ε');
+    wguard.write_span(first.suffix_base, first.suffix_chars, || {});
     assert_eq!(text.as_str_consistent(), "εζη");
 
-    let prefix_guard = first.0.write_guard();
+    let prefix_guard = first.prefix.write_guard();
     let copied = prefix_guard
         .plan_split("αβx", None)
         .expect("copy split below half");
-    assert!(!Arc::ptr_eq(&copied.0.buf, &first.0.buf));
-    assert_eq!(copied.0.as_str_consistent(), "αβ");
-    assert_eq!(copied.0.buf.len(), 4);
-    assert_eq!(copied.0.char_count(), 2);
+    assert!(!Arc::ptr_eq(&copied.prefix.buf, &first.prefix.buf));
+    assert_eq!(copied.prefix.as_str_consistent(), "αβ");
+    assert_eq!(copied.prefix.buf.len(), 4);
+    assert_eq!(copied.prefix.char_count(), 2);
     drop(prefix_guard);
 
     SPLIT_WALK_CHARS.set(0);
@@ -3551,15 +3550,15 @@ fn seqlock_plan_split_multi_step_utf8_and_fallback() {
         .plan_split("εx", Some((0, 99, 99)))
         .expect("second split with stale known");
     assert_eq!(SPLIT_WALK_CHARS.get(), 1);
-    assert!(Arc::ptr_eq(&second.0.buf, &text.buf));
-    assert_eq!(second.0.as_str_consistent(), "ε");
-    assert_eq!(second.0.char_count(), 1);
-    assert_eq!(second.2, 2);
-    assert_eq!(second.0.end, 10);
-    assert_eq!(second.1, 10);
-    assert_eq!(second.3, 2);
-    assert_eq!(second.4, 'ζ');
-    wguard.write_span(second.1, second.3, || {});
+    assert!(Arc::ptr_eq(&second.prefix.buf, &text.buf));
+    assert_eq!(second.prefix.as_str_consistent(), "ε");
+    assert_eq!(second.prefix.char_count(), 1);
+    assert_eq!(second.shared_bytes, 2);
+    assert_eq!(second.prefix.end, 10);
+    assert_eq!(second.suffix_base, 10);
+    assert_eq!(second.suffix_chars, 2);
+    assert_eq!(second.first_char, 'ζ');
+    wguard.write_span(second.suffix_base, second.suffix_chars, || {});
     assert_eq!(text.as_str_consistent(), "ζη");
     assert_eq!(text.char_count(), 2);
 }
@@ -3610,9 +3609,7 @@ fn seqlock_from_snapshot_non_empty_root_clear_and_iter_fast_path() {
         last_tenant: RwLock::new(None),
         path_hash: AtomicU64::new(0),
     });
-    let wguard = leaf.text.write_guard();
-    leaf.publish_split(&wguard, 1, 1, &split_node);
-    drop(wguard);
+    leaf.publish_split(leaf.text.write_guard(), 1, 1, &split_node);
     same_char_tree.root.children.remove(&'a');
     same_char_tree.active_merges.fetch_add(1, Ordering::AcqRel);
     PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(1)));
@@ -3626,6 +3623,41 @@ fn seqlock_from_snapshot_non_empty_root_clear_and_iter_fast_path() {
         PathLookup::RetryExhausted
     );
     same_char_tree.active_merges.fetch_sub(1, Ordering::AcqRel);
+
+    let race_tree = Tree::new();
+    race_tree.insert_text("aa", "t1");
+    let race_leaf = Arc::clone(race_tree.root.children.get(&'a').unwrap().value());
+    let race_split = Arc::new(Node {
+        children: new_children_map(),
+        text: NodeText::new("a"),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&race_tree.root))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&race_tree.root) as usize),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    let status = thread::scope(|scope| {
+        let Entry::Occupied(mut entry) = race_tree.root.children.entry('a') else {
+            panic!("expected occupied edge");
+        };
+        let lookup = scope.spawn(|| {
+            path_from_root_status(
+                &race_tree.root,
+                &race_leaf,
+                &race_tree.active_merges,
+                &race_tree.merge_epoch,
+            )
+        });
+        while Arc::strong_count(&race_tree.root) < 2 {
+            thread::yield_now();
+        }
+        race_split.children.insert('a', Arc::clone(&race_leaf));
+        race_leaf.publish_split(race_leaf.text.write_guard(), 1, 1, &race_split);
+        entry.insert(Arc::clone(&race_split));
+        drop(entry);
+        lookup.join().unwrap()
+    });
+    assert_eq!(status, PathLookup::Found("aa".to_string()));
 }
 
 #[test]
@@ -3949,6 +3981,96 @@ fn merge_tree_concurrent_split_and_exact_edge_preserve_paths_and_counts() {
                 assert!(!tree.tenant_char_count.contains_key(name));
             }
             assert_eq!(tree.total_char_size(), 0);
+        }
+    }
+}
+
+#[test]
+fn node_text_debug_omits_purged_suffix_bytes() {
+    let tree = Tree::new();
+    tree.insert_text("hello world", "t_a");
+    tree.insert_text("hello there", "t_b");
+    tree.remove_tenant_all(&tenant("t_a"));
+    let formatted = format!("{tree:?}");
+    assert!(formatted.contains("NodeText(\"hello \")"));
+    assert!(formatted.contains("NodeText(\"there\")"));
+    assert!(!formatted.contains("world"));
+}
+
+#[test]
+fn merge_tree_self_and_reciprocal_concurrent_do_not_deadlock() {
+    fn assert_parent_links(node: &NodeRef) {
+        let expected = Arc::as_ptr(node) as usize;
+        for entry in &node.children {
+            let child = entry.value();
+            assert_eq!(child.parent_ptr.load(Ordering::Acquire), expected);
+            assert_parent_links(child);
+        }
+    }
+
+    let self_tree = Tree::new();
+    self_tree.insert_text("hello world", "t1");
+    self_tree.insert_text("hello there", "t2");
+    self_tree.insert_text("alpha", "t1");
+    let epoch_before = self_tree.merge_epoch.load(Ordering::Relaxed);
+    self_tree.merge_tree(&self_tree);
+    assert_eq!(self_tree.merge_epoch.load(Ordering::Relaxed), epoch_before);
+    assert_eq!(
+        self_tree.get_tenant_char_count(),
+        self_tree.get_used_size_per_tenant()
+    );
+
+    let left_keys = [
+        "alpha/one",
+        "alpha/two",
+        "beta/prefix",
+        "gamma/shared",
+        "only_l",
+    ];
+    let right_keys = [
+        "alpha/three",
+        "alpha/two",
+        "beta/prefix/deep",
+        "gamma/split",
+        "only_r",
+    ];
+    for _ in 0..64 {
+        let t1 = Tree::new();
+        let t2 = Tree::new();
+        for key in left_keys {
+            t1.insert_text(key, "t_shared");
+            t1.insert_text(key, "t_left");
+        }
+        for key in right_keys {
+            t2.insert_text(key, "t_shared");
+            t2.insert_text(key, "t_right");
+        }
+        let barrier = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                barrier.wait();
+                t1.merge_tree(&t2);
+            });
+            let h2 = scope.spawn(|| {
+                barrier.wait();
+                t2.merge_tree(&t1);
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        for tree in [&t1, &t2] {
+            assert_parent_links(&tree.root);
+            for key in left_keys.into_iter().chain(right_keys) {
+                assert_eq!(
+                    tree.match_prefix_with_counts(key).matched_char_count,
+                    key.chars().count(),
+                    "missing path {key} after reciprocal merge"
+                );
+            }
+            assert_eq!(
+                tree.get_tenant_char_count(),
+                tree.get_used_size_per_tenant()
+            );
         }
     }
 }

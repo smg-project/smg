@@ -445,3 +445,45 @@ fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
         );
     }
 }
+
+#[test]
+fn pool_records_propagates_load_publication_across_direct_and_cached_writes() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(2);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (loads, _) = reports(&[100, 200], Duration::from_millis(5));
+    let expected = [0, 1].map(|i| {
+        loads
+            .scored_for(workers[i].as_ref())
+            .expect("scored sample")
+            .0
+            .publication
+    });
+    assert!(expected[0] > 0 && expected[0] == expected[1]);
+
+    let mut rows = Vec::new();
+    let claim = pool.converting.try_lock().expect("free");
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (direct, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [direct[0].load_publication, direct[1].load_publication],
+        expected
+    );
+    drop(claim);
+
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (cached, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [cached[0].load_publication, cached[1].load_publication],
+        expected
+    );
+    assert_eq!(pool.conversions(), 1);
+
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let (empty, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [empty[0].load_publication, empty[1].load_publication],
+        [0, 0]
+    );
+}
