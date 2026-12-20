@@ -267,7 +267,7 @@ async fn a_watcher_of_this_run_that_the_ring_let_go_is_not_held_under_an_unprove
     told_at_once(&run, held).await;
 }
 
-/// The first watch starts settlement checks even if no watch is held.
+/// The feed task checks settlement from its start (here, the first watch), held watch or none.
 #[tokio::test(start_paused = true)]
 async fn a_list_proven_before_a_watcher_resumes_holds_no_watch() {
     let held = place_of_the_run_before();

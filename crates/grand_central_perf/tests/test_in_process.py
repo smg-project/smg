@@ -71,7 +71,7 @@ class Workloads(unittest.TestCase):
             setup = rebuild.split("let decide", 1)[0]
             self.assertIn("set_registry(", setup)
         with self.subTest(step="list"):
-            self.assertIn("published(workers)", rebuild)
+            self.assertIn("published_with(workers, host.list.summary().cloned())", rebuild)
             self.assertNotIn("host.place(", rebuild)
             self.assertEqual(rebuild.count(".place("), 1)
         with self.subTest(step="catalog"):

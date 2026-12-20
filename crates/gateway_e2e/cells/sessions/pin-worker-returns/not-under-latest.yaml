@@ -1,0 +1,17 @@
+# As spec.yaml, with recovery latest: the worker a key moved to leads its
+# pins.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  rr:
+    filter: [healthy]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    recovery: latest
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky
