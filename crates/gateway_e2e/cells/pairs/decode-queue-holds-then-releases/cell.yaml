@@ -23,7 +23,7 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate, role: decode }
         is: 0
-  # 24 decode passes of 250 ms: this pair occupies d1 for 6 seconds.
+  # 23 decode passes of 250 ms after prefill: this pair occupies d1 for about 5.75 s.
   - send:
       as: ahead
       open: true
@@ -33,7 +33,7 @@ script:
   # Held in the spec's queue until `ahead` frees d1, then placed once.
   - send:
       as: behind
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers:

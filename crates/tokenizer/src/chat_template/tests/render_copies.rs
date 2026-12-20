@@ -221,20 +221,30 @@ fn zero_copy_filters_preserve_value_semantics_and_python_edges() {
     );
 
     let plain = Value::from("HELLO");
-    assert!(!python_trim_filter(plain.clone(), None).is_safe());
-    assert_eq!(python_trim_filter(plain.clone(), None), plain);
-    assert_eq!(python_upper_filter(plain.clone()), plain);
+    assert!(!python_trim_filter(plain.clone(), None).unwrap().is_safe());
+    assert_eq!(python_trim_filter(plain.clone(), None).unwrap(), plain);
+    assert_eq!(python_upper_filter(plain.clone()).unwrap(), plain);
     assert_eq!(
-        python_lower_filter(Value::from("hello")),
+        python_lower_filter(Value::from("hello")).unwrap(),
         Value::from("hello")
     );
-    assert_eq!(python_upper_filter(Value::from("ß")), Value::from("SS"));
     assert_eq!(
-        python_lower_filter(Value::from("İ")),
+        python_upper_filter(Value::from("ß")).unwrap(),
+        Value::from("SS")
+    );
+    assert_eq!(
+        python_lower_filter(Value::from("İ")).unwrap(),
         Value::from("i\u{307}")
     );
-    assert_eq!(python_lower_filter(Value::from("ΟΣ")), Value::from("ος"));
-    assert!(!python_trim_filter(Value::from_safe_string("HELLO".to_owned()), None).is_safe());
+    assert_eq!(
+        python_lower_filter(Value::from("ΟΣ")).unwrap(),
+        Value::from("ος")
+    );
+    assert!(
+        !python_trim_filter(Value::from_safe_string("HELLO".to_owned()), None)
+            .unwrap()
+            .is_safe()
+    );
 }
 
 /// Each filter's fast path hands back the input's own buffer rather than allocating a copy.
@@ -250,13 +260,17 @@ fn zero_copy_filters_return_the_input_buffer() {
             "{name} allocated a copy instead of returning the input buffer"
         );
     };
-    same("upper", &upper, python_upper_filter(upper.clone()));
-    same("lower", &lower, python_lower_filter(lower.clone()));
-    same("trim", &lower, python_trim_filter(lower.clone(), None));
+    same("upper", &upper, python_upper_filter(upper.clone()).unwrap());
+    same("lower", &lower, python_lower_filter(lower.clone()).unwrap());
+    same(
+        "trim",
+        &lower,
+        python_trim_filter(lower.clone(), None).unwrap(),
+    );
     same(
         "replace",
         &lower,
-        python_replace_filter(lower.clone(), "missing".into(), "x".into(), None),
+        python_replace_filter(lower.clone(), "missing".into(), "x".into(), None).unwrap(),
     );
     let no_kwargs = Kwargs::from_iter(iter::empty::<(&str, Value)>());
     let joined = python_join_filter(
