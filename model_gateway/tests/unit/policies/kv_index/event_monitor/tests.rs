@@ -716,7 +716,9 @@ fn a_refused_row_warns_that_the_worker_waits_and_counts_each_refusal() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
-        let index = host.enroll(&worker, MODEL);
+        drop(host.enroll(&worker, MODEL));
+        let index = host.indexers.get(MODEL).map(|index| Arc::clone(&index));
+        let index = index.expect("the enroll made the model's index");
         let mut filled = 0;
         while index
             .intern_worker(&format!("grpc://filler:{filled}"))

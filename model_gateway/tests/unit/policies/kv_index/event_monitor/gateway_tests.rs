@@ -668,7 +668,6 @@ async fn a_removed_workers_blocks_leave_the_index_off_the_runtime() {
     server.abort();
 }
 
-/// The subscribe calls a scheduler noted.
 type Requests = Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>;
 
 /// A worker of `model` behind a scheduler that answers every subscribe call
@@ -689,7 +688,6 @@ async fn served_worker(model: &str) -> (Arc<dyn Worker>, Requests, JoinHandle<()
     (Arc::new(worker), seen, server)
 }
 
-/// Waits until `holds`, five seconds at most.
 async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !holds() {
@@ -740,7 +738,6 @@ async fn a_worker_refused_by_a_full_index_is_interned_once_a_row_frees() {
             .await;
         refused.push((worker, seen, server));
     }
-    // Whether each of a refused worker's subscribe calls asked for loads alone.
     let asked = |nth: usize| -> Vec<bool> {
         let seen = refused[nth].1.lock().unwrap();
         seen.iter().map(|request| request.loads_only).collect()

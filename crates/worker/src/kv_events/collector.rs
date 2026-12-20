@@ -3,7 +3,7 @@
 //! an events subscription feeds is the host's ([`KvEventHost`]).
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{fence, AtomicBool, AtomicU64, Ordering},
     Arc, OnceLock, Weak,
 };
 
@@ -131,8 +131,9 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// Set by [`Self::stop`] and never cleared: a stopped collector starts
     /// no subscription. Written and read under the slot lock, so an add
     /// finds it on the turn that would have started its task.
-    /// The drop sets it too, ahead of its try of that lock, and a task reads
-    /// it behind the turn of its enroll: set, the task opens no stream.
+    /// The drop sets it too and fences ahead of its try of that lock; a task
+    /// fences and reads it behind the turn of its enroll. A task that held
+    /// the lock at that try so reads it set, and opens no stream.
     stopped: Arc<AtomicBool>,
     /// Says each place the sink has let go: its model, and a mark. A task
     /// whose open the host answered `LoadsOnly` listens, and the one that
@@ -470,7 +471,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     let mut refused = None;
                     if let Some(ticket) = next_ticket.take() {
                         let freed = freed_places.subscribe();
-                        if stopped.load(Ordering::SeqCst) {
+                        // Pairs with the fence in the drop, behind its store of the flag.
+                        fence(Ordering::SeqCst);
+                        if stopped.load(Ordering::Relaxed) {
                             return;
                         }
                         match opener.open_stream(ticket, &worker, &loop_model_id) {
@@ -627,8 +630,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
                 host.enroll(worker, model)
             };
-            // The collector was stopped or dropped under the enroll: open nothing.
-            if stopped.load(Ordering::SeqCst) {
+            // Pairs with the fence in the drop: stopped or dropped under the enroll, open nothing.
+            fence(Ordering::SeqCst);
+            if stopped.load(Ordering::Relaxed) {
                 break;
             }
             match host.open_stream(ticket, worker, model) {
@@ -994,8 +998,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
 
 impl<H: KvEventHost> Drop for KvEventCollector<H> {
     fn drop(&mut self) {
-        // `SeqCst` keeps the try behind the store: the lock's holder reads it after its turn.
-        self.stopped.store(true, Ordering::SeqCst);
+        self.stopped.store(true, Ordering::Relaxed);
+        // Pairs with the fence ahead of a task's read of the flag.
+        fence(Ordering::SeqCst);
         if let Ok(mut handles) = self.worker_handles.try_lock() {
             for (_, slot) in handles.drain() {
                 if let Slot::Active(sub) = slot {

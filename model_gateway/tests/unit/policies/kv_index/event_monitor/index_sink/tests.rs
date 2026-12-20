@@ -1,7 +1,12 @@
+use openai_protocol::worker::ConnectionMode;
 use smg_grpc_client::common_proto::{KvBlock, KvBlocksStored, KvCacheEvent, KvSnapshotChunk};
-use smg_worker::kv_events::{batch_facts, batch_rank};
+use smg_worker::{
+    identity::basic::Worker,
+    kv_events::{batch_facts, batch_rank, KvEventCollector, SubscriptionKind},
+};
 
-use super::*;
+use super::{super::IndexHost, *};
+use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     KvEventBatch {
@@ -1224,4 +1229,44 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
             1
         );
     });
+}
+
+/// A stop or a drop that ends an add's task ahead of its first poll leaves no
+/// pending entry of the worker's engine, though no open is left to take it.
+#[tokio::test]
+async fn an_add_ended_ahead_of_its_open_leaves_no_pending_engine() {
+    let mut pending = Vec::new();
+    for stops in [true, false] {
+        let block_sizes = Arc::new(DashMap::new());
+        let host = Arc::new(IndexHost {
+            indexers: Arc::new(DashMap::new()),
+            sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+            block_sizes,
+        });
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:2")
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        assert_eq!(host.sink.engine_rows.lock().len(), 1, "the add's enroll");
+        if stops {
+            collector.stop().await;
+            pending.push(host.sink.engine_rows.lock().len());
+        } else {
+            drop(collector);
+            // One turn of the runtime ends the task that the drop aborted.
+            tokio::task::yield_now().await;
+            pending.push(host.sink.engine_rows.lock().len());
+        }
+        assert_eq!(
+            host.sink.next_row.load(Ordering::Relaxed),
+            0,
+            "the task ended ahead of any open"
+        );
+    }
+    assert_eq!(pending, [0, 0], "behind a stop, and behind a drop");
 }

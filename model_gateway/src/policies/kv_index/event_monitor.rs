@@ -96,12 +96,27 @@ struct IndexHost {
     sink: Arc<IndexSink>,
 }
 
+/// What `enroll` hands a task: the model's index as the enroll found or made it, the one
+/// the task feeds. Dropped unopened, it takes back the engine's pending entry.
+struct Enrolled {
+    index: Arc<KvIndex>,
+    sink: Arc<IndexSink>,
+    pending_engine: Option<String>,
+}
+
+impl Drop for Enrolled {
+    fn drop(&mut self) {
+        if let Some(engine) = self.pending_engine.take() {
+            self.sink.take_pending(&engine);
+        }
+    }
+}
+
 impl KvEventHost for IndexHost {
     type Sink = OpenRow;
-    /// The model's index as `enroll` found or made it: the one its task feeds.
-    type Ticket = Arc<KvIndex>;
+    type Ticket = Enrolled;
 
-    fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) -> Arc<KvIndex> {
+    fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) -> Enrolled {
         let (indexer, created) = match self.indexers.entry(model.to_string()) {
             Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
             Entry::Vacant(entry) => {
@@ -127,17 +142,23 @@ impl KvEventHost for IndexHost {
             }
         }
         self.sink.prepare_engine(worker.base_url());
-        indexer
+        Enrolled {
+            index: indexer,
+            sink: Arc::clone(&self.sink),
+            pending_engine: Some(worker.base_url().to_string()),
+        }
     }
 
     fn open(
         &self,
-        ticket: Arc<KvIndex>,
+        mut ticket: Enrolled,
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> Option<KvEventFeed<OpenRow>> {
         let (engine, url, rank) = (worker.base_url(), worker.url(), worker.dp_rank());
-        match self.sink.open(ticket, model, engine, url, rank, false) {
+        ticket.pending_engine = None;
+        let index = Arc::clone(&ticket.index);
+        match self.sink.open(index, model, engine, url, rank, false) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
                 warn!(
@@ -155,7 +176,7 @@ impl KvEventHost for IndexHost {
 
     fn open_stream(
         &self,
-        ticket: Arc<KvIndex>,
+        ticket: Enrolled,
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> KvEventOpen<OpenRow> {
