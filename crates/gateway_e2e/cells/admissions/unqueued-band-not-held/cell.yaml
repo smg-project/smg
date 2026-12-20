@@ -36,7 +36,7 @@ script:
   - send:
       as: bulk
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers:

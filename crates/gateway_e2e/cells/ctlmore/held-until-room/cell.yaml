@@ -48,10 +48,11 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 1
-  # One output token: placed at once, it is answered in one pass.
+  # Two output tokens: one 250 ms decode pass after it is placed, so its
+  # end cannot share `ahead`'s millisecond.
   - send:
       as: behind
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers:
