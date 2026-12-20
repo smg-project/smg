@@ -23,6 +23,7 @@ use super::{
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize)]
+// Wire aliases and defaults live in InteractionsField::from_str, Default, and visit_map.
 pub struct InteractionsRequest {
     /// Model identifier (e.g., "gemini-2.5-flash")
     /// Required if agent is not provided
@@ -977,6 +978,7 @@ enum InteractionsInputMap {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum InteractionsInputSeq {
+    Content(Content),
     Contents(Vec<Content>),
     Turns(Vec<Turn>),
     Other(de::IgnoredAny),
@@ -997,6 +999,7 @@ fn deserialize_interactions_input_seq<'de, A: de::SeqAccess<'de>>(
     seq: A,
 ) -> Result<Option<InteractionsInput>, A::Error> {
     match InteractionsInputSeq::deserialize(de::value::SeqAccessDeserializer::new(seq))? {
+        InteractionsInputSeq::Content(content) => Ok(Some(InteractionsInput::Content(content))),
         InteractionsInputSeq::Contents(contents) => Ok(Some(InteractionsInput::Contents(contents))),
         InteractionsInputSeq::Turns(turns) => Ok(Some(InteractionsInput::Turns(turns))),
         InteractionsInputSeq::Other(_) => Ok(None),
@@ -1560,12 +1563,14 @@ impl Validate for InteractionsRequest {
         }
         let has_model = !is_option_blank(self.model.as_ref());
         let has_agent = !is_option_blank(self.agent.as_ref());
-        if has_model == has_agent
-            || (self.response_format.is_some() && is_option_blank(self.response_mime_type.as_ref()))
+        let has_schema_err = has_model == has_agent
+            || (self.response_format.is_some()
+                && is_option_blank(self.response_mime_type.as_ref()))
             || (has_agent && !self.background)
             || (has_model && self.background)
-            || (self.background && self.stream)
-        {
+            || (self.background && self.stream);
+        debug_assert_eq!(has_schema_err, validate_interactions_request(self).is_err());
+        if has_schema_err {
             return Err(collect_interactions_schema_error(self));
         }
         Ok(())
@@ -2309,6 +2314,18 @@ mod tests {
             serde_json::from_str::<InteractionsInput>(r#"[{"role":"user","content":"a"}]"#).unwrap(),
             InteractionsInput::Turns(v) if v.len() == 1
         ));
+        // Positional single-Content sequences match the derived untagged enum.
+        let seq_content: InteractionsRequest =
+            serde_json::from_str(r#"{"model":"m","store":false,"input":["text","hello",null]}"#)
+                .unwrap();
+        assert!(matches!(
+            seq_content.input,
+            InteractionsInput::Content(Content::Text {
+                text: Some(ref s),
+                annotations: None,
+            }) if s == "hello"
+        ));
+        assert!(seq_content.validate().is_ok());
 
         // Validate + ValidateArgs<Args = ()> multi-field collection & skip_on_field_errors.
         fn assert_both<'v_a, T: Validate + ValidateArgs<'v_a, Args = ()>>(req: &T) {
@@ -2336,5 +2353,44 @@ mod tests {
             .expect_err("schema error")
             .field_errors()
             .contains_key("__all__"));
+
+        // Minimal Validate regressions without slow tools/generation_config fields.
+        let blank_text: InteractionsRequest =
+            serde_json::from_str(r#"{"model":"m","input":"   "}"#).unwrap();
+        assert_both(&blank_text);
+        let blank_errs = blank_text.validate().expect_err("blank text must fail");
+        assert_eq!(
+            blank_errs.field_errors()["input"][0].code.as_ref(),
+            "input_cannot_be_empty"
+        );
+
+        for (body, expected_code) in [
+            (
+                r#"{"agent":"a","background":true,"stream":true,"input":"hi"}"#,
+                "background_conflicts_with_stream",
+            ),
+            (r#"{"agent":"a","input":"hi"}"#, "agent_requires_background"),
+            (
+                r#"{"model":"m","background":true,"input":"hi"}"#,
+                "background_requires_agent",
+            ),
+            (
+                r#"{"model":"m","response_format":{"type":"object"},"input":"hi"}"#,
+                "response_mime_type_required",
+            ),
+            (
+                r#"{"model":"m","agent":"a","background":true,"input":"hi"}"#,
+                "model_and_agent_mutually_exclusive",
+            ),
+        ] {
+            let req: InteractionsRequest = serde_json::from_str(body).unwrap();
+            assert_both(&req);
+            let errs = req.validate().expect_err(body);
+            assert_eq!(
+                errs.field_errors()["__all__"][0].code.as_ref(),
+                expected_code,
+                "{body}"
+            );
+        }
     }
 }
