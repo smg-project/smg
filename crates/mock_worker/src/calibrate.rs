@@ -782,9 +782,13 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let server = async move {
-            for _ in 0..4 {
-                let (mut sock, _) = listener.accept().await.expect("accept");
+            loop {
+                let (mut sock, _) = tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => accepted.expect("accept"),
+                };
                 let mut req = [0u8; 4096];
                 let _ = sock.read(&mut req).await;
                 let sse =
@@ -793,7 +797,7 @@ mod tests {
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
                     sse.len()
                 );
-                sock.write_all(resp.as_bytes()).await.expect("write");
+                let _ = sock.write_all(resp.as_bytes()).await;
             }
         };
         let cfg = CalibrateConfig {
@@ -807,7 +811,11 @@ mod tests {
             seed: None,
         };
         let mut log = Vec::new();
-        let ((), fit) = tokio::join!(server, run(&cfg, &mut log));
+        let ((), fit) = tokio::join!(server, async {
+            let res = run(&cfg, &mut log).await;
+            let _ = stop_tx.send(());
+            res
+        });
         let fit = fit.expect("no-usage sweep succeeds");
         let log_text = String::from_utf8(log).expect("utf8");
         assert_eq!(
