@@ -1482,6 +1482,8 @@ struct Checker {
     role: Role,
     closed: Vec<bool>,
     ahead: bool,
+    /// Inside an alternative, a repeat or a lookahead, where `regex` may rebuild what follows a
+    /// lazy repeat.
     enclosed: bool,
 }
 

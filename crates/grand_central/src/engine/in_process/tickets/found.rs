@@ -1,5 +1,6 @@
-//! The limits' step charges no such request, so whatever ticket the ask files next gives back only
-//! where the one found would have ([`filed_under`]).
+//! The ticket this thread's limits' step last found as its request's own. That step charges no
+//! such request, so whatever ticket the ask files next gives back only where the one found would
+//! have ([`filed_under`]).
 
 use std::cell::Cell;
 

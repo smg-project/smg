@@ -30,6 +30,7 @@ use crate::{
     runtime::WorkerRuntime,
 };
 
+/// What a worker's stream is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscriptionKind {
     Events,
@@ -37,11 +38,15 @@ pub enum SubscriptionKind {
     Loads,
 }
 
+/// A worker's place in a sink, as a host hands it to the worker's task: the sink, and the worker's
+/// id in it.
 pub type KvEventFeed<S> = (Arc<S>, <S as KvEventSink>::Id);
 
 /// Held weakly: the caller keeps the sink alive for as long as records should reach it, and a
 /// record that finds the sink gone is dropped uncounted.
 pub trait PushedLoadSink: Send + Sync {
+    /// Take the record of `dp_rank` received at `received_at`
+    /// ([`WorkerMonitor::apply_pushed_load`]).
     fn push_load(
         self: Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -315,11 +320,11 @@ impl Rounds {
     /// the worker left; without one it streams the worker's load records
     /// alone. Returns `true` when a failed-relay fallback disconnected and the
     /// caller should reopen events. A panic inside a round is an exit too: the
-    /// sink hears that the worker left, then the panic goes on to the task that
-    /// runs the loop.
+    /// sink hears that the worker left before the panic unwinds, and `freed`
+    /// runs once the sink has heard it, ahead of any loads fallback.
     #[expect(
         clippy::too_many_arguments,
-        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, and backoff"
+        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, and the freed call"
     )]
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
@@ -330,6 +335,7 @@ impl Rounds {
         shutdown_rx: &mut oneshot::Receiver<()>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         backoff: &mut Backoff,
+        freed: impl FnOnce(),
     ) -> bool
     where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
@@ -365,6 +371,7 @@ impl Rounds {
         let events = feed.is_some();
         if let Some((sink, id)) = feed {
             Self::remove_from_sink(sink, id, &worker_url).await;
+            freed();
         }
         let end = match ended {
             Ok(end) => end,
@@ -910,6 +917,7 @@ impl Rounds {
     }
 }
 
+/// The header facts of a batch, as a sink's cursor reads them.
 pub fn batch_facts(batch: &KvEventBatch) -> BatchFacts {
     BatchFacts {
         sequence: batch.sequence_number,
@@ -1057,6 +1065,7 @@ mod tests {
                 &mut leaving,
                 None,
                 &mut backoff,
+                || {},
             )
             .await;
         });
@@ -1735,6 +1744,7 @@ mod tests {
                 &mut leaving,
                 None,
                 &mut backoff,
+                || {},
             )
             .await;
         });

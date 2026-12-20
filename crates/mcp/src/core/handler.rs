@@ -22,6 +22,7 @@ use crate::{
     tenant::TenantContext,
 };
 
+/// Request to refresh server inventory.
 #[derive(Debug, Clone)]
 pub struct RefreshRequest {
     pub server_key: String,

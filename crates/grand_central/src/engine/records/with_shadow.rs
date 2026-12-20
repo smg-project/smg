@@ -19,8 +19,9 @@ use crate::{
 
 pub(crate) type Lends<'a> = &'a dyn Fn(u16) -> Option<(&'a dyn LentRing, &'a [u64])>;
 
-/// A panic in the shadow's run, a lender's included, is caught and the live decision stands; the
-/// keeping entry first forgets the kept session reading.
+/// A panic in the shadow's run, a lender's included, is caught and the live decision stands. The
+/// buffers are kept: each entry writes the scratch it reads, and the keeping entry first forgets
+/// the kept session reading.
 pub(crate) fn decide(
     engine: &Engine,
     pool: &PoolRecords,

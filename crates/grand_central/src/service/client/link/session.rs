@@ -698,8 +698,15 @@ impl Shared {
         }
     }
 
-    pub(super) fn report(&self, mut frame: gateway_frame::Frame, single: bool) {
-        let mut state = self.state.lock();
+    pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
+        Self::report_locked(self.state.lock(), frame, single);
+    }
+
+    fn report_locked(
+        mut state: MutexGuard<'_, State>,
+        mut frame: gateway_frame::Frame,
+        single: bool,
+    ) {
         if let gateway_frame::Frame::Completed(ended) = &mut frame {
             let cancelled = ended.class() == completed::Class::Cancelled;
             let wait = state.wait_of(ended.lease_id);
@@ -803,7 +810,8 @@ impl Shared {
         let protocol = state.welcome.protocol;
         let open = state.open.as_mut().ok_or(DecisionUnavailable::Ended)?;
         // A controller whose protocol reads no demand would decide among the workers the demand
-        // rules out, so it is sent none.
+        // rules out, so it is sent none. Read under the lock the ask is queued under, unlike
+        // `Link::states_later`: the welcome is the frame's session's.
         if !reads_demands(protocol) && states_demand(&request) {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("demands")));
         }
@@ -1093,12 +1101,24 @@ impl Shared {
     }
 
     pub(super) fn lets_go(&self, id: u64) {
+        self.lets_go_with(id, None);
+    }
+
+    /// [`Self::lets_go`] and queues `frame` under one lock, ahead of any late answer for `id`.
+    pub(super) fn lets_go_with(&self, id: u64, frame: Option<gateway_frame::Frame>) {
         let mut state = self.state.lock();
         state.tickets.remove(&id);
         state.unfiled.retain(|(read, _)| *read != id);
         state.turned.retain(|(turn, _)| *turn != id);
         state.gone.push_front(id);
         state.gone.truncate(TURNS);
+        if let Some(frame) = frame {
+            Self::report_locked(state, frame, false);
+        } else {
+            drop(state);
+        }
+        #[cfg(test)]
+        test_hook::after_lets_go(id);
     }
 }
 
@@ -1173,3 +1193,7 @@ impl<S: Deref<Target = Shared>> Drop for Pending<S> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/service/client/link/session/test_hook.rs"]
+pub(super) mod test_hook;

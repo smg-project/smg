@@ -48,9 +48,9 @@ pub struct RoutingSettings {
     /// Writes each threshold as a load limit. With protection off or both
     /// thresholds unset, every binding disables the controller's defaults.
     pub worker_overload_protection: bool,
-    /// None writes no limit of them.
+    /// None writes no limit of waiting requests.
     pub worker_overload_waiting_requests: Option<usize>,
-    /// None writes no limit of it.
+    /// None writes no limit of token usage.
     pub worker_overload_token_usage: Option<f64>,
     pub worker_overload_shed: bool,
 }
@@ -96,6 +96,7 @@ impl RoutingSettings {
     }
 }
 
+/// How a gateway reaches its workers, as the configuration names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConnectionModeSetting {
@@ -104,7 +105,6 @@ pub enum ConnectionModeSetting {
     Zmq,
 }
 
-/// The record is closed: a literal of it with no rest stops its build at a field that joins.
 /// Closed: a literal with no rest stops its build at a new setting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
@@ -135,6 +135,7 @@ impl Default for RoutingKeyOverrideSettings {
     }
 }
 
+/// The kinds of worker a gateway routes to.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ModeSettings {
@@ -151,6 +152,8 @@ pub enum ModeSettings {
     Provider(&'static str),
 }
 
+/// What the `power_of_two` policy compares its candidates by, as the configuration says it:
+/// [`PowerOfTwoMetric`], with the price of a request in the configuration's width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoadMetricSetting {
@@ -163,6 +166,7 @@ pub enum LoadMetricSetting {
     },
 }
 
+/// A routing policy under its name in the configuration, with its settings.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PolicySettings {
@@ -221,6 +225,7 @@ pub enum PolicySettings {
 }
 
 impl PolicySettings {
+    /// The policy's name in the configuration, which is its preset's.
     pub fn name(&self) -> &'static str {
         match self {
             Self::Random => "random",
@@ -292,6 +297,7 @@ impl PolicySettings {
     }
 }
 
+/// Why a set of routing settings has no policy document to run.
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RoutingSettingsError {
@@ -329,6 +335,8 @@ pub enum RoutingSettingsError {
     },
 }
 
+/// Request families a gateway serves that its policy document binds no plan for, grouped by one
+/// cause ([`RoutingSettings::left_out`]); each such request is declined.
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct LeftOut {
@@ -500,10 +508,13 @@ impl RoutingSettings {
         }
     }
 
+    /// The families of requests that a gateway of these settings serves and that `document`, its
+    /// document in force, binds no plan for.
     pub fn left_out(&self, document: &PolicySpec) -> Result<Vec<LeftOut>, RoutingSettingsError> {
         self.left_out_in(document, &STOCK)
     }
 
+    /// [`Self::left_out`] planned over the stages `stages` holds instead of the stock ones.
     pub fn left_out_in(
         &self,
         document: &PolicySpec,
@@ -517,6 +528,8 @@ impl RoutingSettings {
         Ok(tried.left_out(document))
     }
 
+    /// [`Self::policy_document`] with each labelled model's single requests placed by the policy
+    /// its workers' `policy` label names.
     pub fn policy_document_with_labels(
         &self,
         labels: &BTreeMap<String, String>,
@@ -524,6 +537,8 @@ impl RoutingSettings {
         self.policy_document_with_labels_in(labels, &STOCK)
     }
 
+    /// [`Self::policy_document_with_labels`] planned over the stages `stages` holds instead of the
+    /// stock ones.
     pub fn policy_document_with_labels_in(
         &self,
         labels: &BTreeMap<String, String>,
@@ -567,6 +582,8 @@ impl RoutingSettings {
         self.policy_document_in_force_in(defaults, &STOCK)
     }
 
+    /// [`Self::policy_document_in_force`] planned over the stages `stages` holds instead of the
+    /// stock ones.
     pub fn policy_document_in_force_in(
         &self,
         defaults: &Self,

@@ -35,6 +35,8 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
+/// The sizes, in tokens, a changed listing splits evenly among its workers until the next cut
+/// replaces the split.
 pub const SPAN: u32 = 4096;
 
 /// No member: a booking whose worker left the listing.
@@ -270,6 +272,8 @@ impl Bucket {
         for id in pool.booked_workers() {
             listed.entry(id).or_default().push(Arc::clone(partition));
         }
+        // `lists` is set before a `listed` that lists a worker and cleared after one that lists
+        // nobody, so a booking that reads it `false` reads what the index held at that instant.
         let lists = !listed.is_empty();
         if lists {
             self.lists.store(true, atomic::Ordering::SeqCst);
@@ -762,8 +766,8 @@ impl Pool {
         self.workers().filter(|id| !stays.contains(id)).collect()
     }
 
-    /// The date is clamped to the newest booking or the issue (a gateway's later date would age the
-    /// whole window); `None` means the dispatch aged before it was told.
+    /// The date is no later than the newest booking or the issue, whichever is later (a gateway's
+    /// later date would age the whole window); `None` means the dispatch aged before it was told.
     fn dispatched_at(
         &self,
         issued_micros: u64,

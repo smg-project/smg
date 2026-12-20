@@ -152,6 +152,7 @@ impl VllmEngine for MockScheduler {
             let request_id = std::mem::take(&mut req.request_id);
             let pin = req.data_parallel_rank;
             let taken = media_taken(&req);
+            // Checked before the hooks: a request sent to the wrong pool spends no armed fault.
             let mut complete = encoder_completion(&self.cfg, self.port(), req)?;
             let (finish_error, rank) = self.admit_without_tokens(&request_id, pin).await?;
             if finish_error {

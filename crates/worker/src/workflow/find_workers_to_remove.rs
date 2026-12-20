@@ -23,6 +23,8 @@ pub struct WorkerRemovalRequest {
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
 }
 
+/// Selects the registered workers at the removal's URL or under it as their DP base URL, keeping
+/// only those the revision pins allow.
 pub struct FindWorkersToRemoveStep;
 
 #[async_trait]

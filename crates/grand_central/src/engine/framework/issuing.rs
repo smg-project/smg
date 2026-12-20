@@ -2,17 +2,11 @@
 
 #[cfg(feature = "in-process")]
 use super::admission::booked::pool_of;
-// `Takers` is named only by doc links of this module.
-#[cfg(doc)]
-use super::Takers;
 use super::{Engine, StagePlace, Tells};
 #[cfg(feature = "in-process")]
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
-// `DispatchCredit` is named only by doc links of this module.
-#[cfg(doc)]
-use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 #[cfg(all(doc, feature = "in-process"))]
@@ -407,12 +401,6 @@ impl Engine {
         }
     }
 
-    /// Records a send that no lease states in each profile tally that
-    /// stages read: the send of a placement that owes it under no lease
-    /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a
-    /// lease's dispatch ([`Self::dispatched_held`]), by the same function
-    /// and under the same test of a rank it does not know. One tally that
-    /// counts every send whole is told in line, as that dispatch tells it.
     #[cfg(feature = "in-process")]
     pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
         if self.sent_credits.is_empty() && !self.tells_load_limits() {

@@ -39,16 +39,22 @@ use crate::{
     ObjectKey,
 };
 
+/// The default `GatewayClass.spec.controllerName` that SMG claims.
 pub const SMG_CONTROLLER_NAME: &str = "smg.ai/gateway-controller";
 
+/// Base `status.supportedFeatures` of an accepted `GatewayClass` (GEP-2162).
 pub const GATEWAY_CLASS_BASE_SUPPORTED_FEATURES: &[&str] =
     &["Gateway", "HTTPRoute", "ReferenceGrant"];
 
+/// An accepted `GatewayClass` advertises this v1 feature only with
+/// [`CompilerConfig::backend_tls_policies_watched`].
 pub const BACKEND_TLS_POLICY_FEATURE: &str = "BackendTLSPolicy";
 
+/// Accepted classes advertise GEP-91 only with [`CompilerConfig::config_maps_watched`].
 pub const GATEWAY_FRONTEND_CLIENT_CERT_VALIDATION_FEATURE: &str =
     "GatewayFrontendClientCertificateValidation";
 
+/// A pool naming the gateway's own Service asks the gateway to pick endpoints itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelfEndpointPicker {
     pub name: String,
@@ -84,6 +90,7 @@ impl Default for CompilerConfig {
     }
 }
 
+/// Include every GatewayClass and all resources in view, except as scoped by [`Self::gateways`].
 #[derive(Clone, Debug, Default)]
 pub struct GatewayInputs {
     pub gateway_classes: Vec<Arc<GatewayClass>>,
@@ -118,6 +125,7 @@ pub struct StatusUpdates {
     pub backend_tls_policies: BTreeMap<ObjectKey, Vec<PolicyAncestorStatus>>,
 }
 
+/// The routes, pools, TLS material and status of one compile, published as one immutable snapshot.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledGatewayState {
     pub routes: RouteTable,
@@ -135,6 +143,7 @@ pub struct CompiledGatewayState {
 }
 
 impl CompiledGatewayState {
+    /// Match a request; see [`RouteTable::match_request`].
     pub fn match_request<'a>(
         &'a self,
         listener_port: u16,
@@ -148,18 +157,20 @@ impl CompiledGatewayState {
             .match_request(listener_port, host, method, path, query, headers)
     }
 
+    /// The ports of every programmed listener, each once, in ascending order.
     pub fn listener_ports(&self) -> Vec<u16> {
         let ports: BTreeSet<u16> = self.routes.listeners().iter().map(|l| l.port).collect();
         ports.into_iter().collect()
     }
 
+    /// Returns the certificate and private key for a listener or Gateway client Secret.
     pub fn listener_certificate(&self, secret: &ObjectKey) -> Option<&CompiledTlsCertificate> {
         self.tls_certificates.get(secret)
     }
 
     /// An exact `section_name` takes precedence even if invalid; only a miss yields
-    /// [`BackendTlsResolution::Plaintext`], and a matched invalid, overflowed or unresolved policy
-    /// yields `Invalid`.
+    /// [`BackendTlsResolution::Plaintext`]; a matched invalid or overflowed policy, or an
+    /// unresolved Gateway client certificate, yields `Invalid`.
     pub fn backend_tls_for(
         &self,
         gateway: &ObjectKey,
@@ -222,6 +233,7 @@ fn sorted<K: kube::Resource>(objects: &[Arc<K>]) -> Vec<&Arc<K>> {
     out
 }
 
+/// Compile the Gateway API inputs into routes, TLS and status; `now` timestamps conditions.
 pub fn compile(
     config: &CompilerConfig,
     inputs: &GatewayInputs,

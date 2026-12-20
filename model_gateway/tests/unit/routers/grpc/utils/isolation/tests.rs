@@ -57,7 +57,7 @@ fn a_panics_payload_of_either_text_kind_is_its_message() {
 }
 
 /// The guard's future is the reading's future plus a few words, never a second copy of it: the
-/// task's allocation is the future's size.
+/// streaming paths box it, so its size is that allocation's.
 #[test]
 fn the_guard_holds_the_readings_future_once() {
     use std::mem::size_of_val;

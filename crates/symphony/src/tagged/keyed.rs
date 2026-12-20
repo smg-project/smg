@@ -1,37 +1,11 @@
 //! Keyed arguments: the events of one call written as its name and then `<arg_key>` and
-//! `<arg_value>` pairs, from its bytes.
+//! `<arg_value>` pairs (GLM, Hy4, Hy V3, Ling, IQuest, LongCat), each family with its own
+//! spellings ([`Tags`]) and newlines ([`Newlines`]). The engine's table owns the call markers: it
+//! enters this assembler after the opening marker and hands over the closing one as the call's end.
 //!
-//! GLM, Hy4, Hy V3, Ling, IQuest and LongCat write a call as
-//!
-//! ```text
-//! <tool_call>get_weather
-//! <arg_key>city</arg_key>
-//! <arg_value>Paris</arg_value><arg_key>days</arg_key>
-//! <arg_value>3</arg_value>
-//! </tool_call>
-//! ```
-//!
-//! each with its own spellings of the four tags ([`Tags`]) and its own newlines around them (Ling
-//! writes one after the name, after each `</arg_key>` and before the close, GLM 4.5 and 4.6 one
-//! after the name, after each `</arg_key>` and after each `</arg_value>`, K2-Horizon the same under
-//! `ifm|`-prefixed tags with the block's own around its calls, LongCat the same under
-//! `longcat_`-prefixed tags with no block, Hy V3 K2-Horizon's under the plain tags with
-//! `<tool_sep>` after the name ([`Tags::name_end`]), Hy4 and IQuest none; [`Newlines`]). The
-//! engine's table
-//! owns the call markers: it enters this assembler after the opening marker and leaves it at the
-//! closing one, which it hands over as the call's end. Between the two the assembler reads the
-//! name and the tags itself.
-//!
-//! What the assembler cannot read as the call is never content: the block's markers and tags are
-//! the format's own tokens, and the text between them where the syntax has no place for text is
-//! the model's failed call, which the families' own parsers drop whole. Such bytes are refused
-//! ([`refuse`]): a `Malformed` event of no bytes with the reason counts the failure
-//! where it stands, the bytes leave as `Dropped { MalformedCall }`, and a call that started keeps
-//! the pairs it read and gets no close, since it is no whole call ([`Assembler::close`]); a bare
-//! closing tag between pairs is the one refusal that costs the call nothing, since it carries no
-//! member the client could lose.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
+//! Bytes the syntax has no place for are refused ([`refuse`]), never content, and a started call
+//! that refused any gets no close ([`Assembler::close`]); a bare closing tag between pairs is
+//! refused too but costs the call nothing, since it carries no member the client could lose.
 
 use std::borrow::Cow;
 
@@ -77,6 +51,8 @@ pub struct Tags {
     pub newlines: Newlines,
 }
 
+/// Where a template writes a newline around a call's keyed arguments: each field is the text it
+/// writes at that place, a newline or nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Newlines {
     pub after_name: &'static str,
@@ -90,6 +66,7 @@ pub struct Newlines {
 }
 
 impl Newlines {
+    /// No newline at any place: GLM 4.7 and later, IQuest and Hy4.
     pub const NONE: Self = Self {
         after_name: "",
         after_key: "",
@@ -99,6 +76,8 @@ impl Newlines {
         block_before_close: "",
     };
 
+    /// Ling's: a newline after the name, after each `</arg_key>` and before the close, none between
+    /// pairs, so a call without arguments reads `<tool_call>NAME\n\n</tool_call>`.
     pub const LING: Self = Self {
         after_name: "\n",
         after_key: "\n",
@@ -108,6 +87,8 @@ impl Newlines {
         block_before_close: "",
     };
 
+    /// GLM 4.5 and 4.6's: a newline after the name, after each `</arg_key>` and after each
+    /// `</arg_value>`, and none of its own before the close.
     pub const GLM4: Self = Self {
         after_name: "\n",
         after_key: "\n",
@@ -117,6 +98,8 @@ impl Newlines {
         block_before_close: "",
     };
 
+    /// K2-Horizon's: the newlines of [`Self::GLM4`], and a newline before each call in the block
+    /// and before the block's close.
     pub const K2_HORIZON: Self = Self {
         block_before_call: "\n",
         block_before_close: "\n",
@@ -125,6 +108,7 @@ impl Newlines {
 }
 
 impl Tags {
+    /// The tags `<arg_key>` and `<arg_value>` with no newlines: GLM 4.7 and later, IQuest.
     pub const PLAIN: Self = Self {
         key_open: "<arg_key>",
         key_close: "</arg_key>",
@@ -134,16 +118,19 @@ impl Tags {
         newlines: Newlines::NONE,
     };
 
+    /// The tags of [`Self::PLAIN`] with Ling's newlines.
     pub const LING: Self = Self {
         newlines: Newlines::LING,
         ..Self::PLAIN
     };
 
+    /// The tags of [`Self::PLAIN`] with GLM 4.5 and 4.6's newlines.
     pub const GLM4: Self = Self {
         newlines: Newlines::GLM4,
         ..Self::PLAIN
     };
 
+    /// K2-Horizon's spelling, every tag prefixed `ifm|`, with its newlines.
     pub const K2_HORIZON: Self = Self {
         key_open: "<ifm|arg_key>",
         key_close: "</ifm|arg_key>",
@@ -153,6 +140,7 @@ impl Tags {
         newlines: Newlines::K2_HORIZON,
     };
 
+    /// Hy4's spelling, every tag suffixed `:opensource`, nothing between them.
     pub const HY4: Self = Self {
         key_open: "<arg_key:opensource>",
         key_close: "</arg_key:opensource>",
@@ -162,12 +150,15 @@ impl Tags {
         newlines: Newlines::NONE,
     };
 
+    /// Hy V3's spelling: the tags of [`Self::PLAIN`] with K2-Horizon's newlines, and `<tool_sep>`
+    /// after the call's name.
     pub const HY_V3: Self = Self {
         name_end: "<tool_sep>",
         newlines: Newlines::K2_HORIZON,
         ..Self::PLAIN
     };
 
+    /// LongCat's spelling, every tag prefixed `longcat_`, with GLM 4.5 and 4.6's newlines.
     pub const LONGCAT: Self = Self {
         key_open: "<longcat_arg_key>",
         key_close: "</longcat_arg_key>",
@@ -187,6 +178,7 @@ impl Tags {
     }
 }
 
+/// The events of one keyed call, from the bytes after the call's opening marker.
 #[derive(Clone, Debug)]
 pub struct Assembler {
     id: String,
@@ -228,6 +220,8 @@ struct ValueState {
 }
 
 impl Assembler {
+    /// An assembler for the call at `index` with the id the format minted for it, positioned just
+    /// after the call's opening marker.
     pub fn new(index: u32, id: impl Into<String>, tags: Tags) -> Self {
         Self {
             id: id.into(),
@@ -247,6 +241,7 @@ impl Assembler {
         }
     }
 
+    /// Whether a call has started, that is, whether `ToolCallStart` has been pushed.
     pub fn started(&self) -> bool {
         self.function.is_some()
     }
@@ -375,8 +370,8 @@ impl Assembler {
     }
 
     /// The model's own end of output, not a cut: the call ends as its closing marker would;
-    /// `as_marker` means the table has no stop row and the template writes the marker the model
-    /// skipped.
+    /// `as_marker` means the table's stop row closes the call, so the stop stands for its marker;
+    /// without it a whole call is announced open at the stop.
     pub fn stop(mut self, as_marker: bool, out: &mut Events) {
         if self.done {
             return;

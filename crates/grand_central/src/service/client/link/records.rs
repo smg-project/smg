@@ -371,7 +371,6 @@ impl Held {
         }
     }
 
-    /// `None`, and no mark, where the pick holds no target at the index.
     pub(super) fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
         let target = self.target(index)?;
         self.sent = Some(index);

@@ -595,7 +595,8 @@ fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() 
         assert_eq!(pins, stand, "{recovery:?}");
         dispatch(&moved);
         assert_eq!(engine.sessions.pins_at(key, 1_000), stand, "{recovery:?}");
-        // Unrenewed, the key is forgotten at 70 s; it still stands at 80 s.
+        // The whole decision at 30 s renews the pin: unrenewed, the key would be forgotten at 70 s,
+        // so it still stands at 80 s.
         let later = RequestFacts {
             now_micros: 30_000_000,
             ..request

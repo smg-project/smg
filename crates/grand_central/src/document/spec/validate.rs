@@ -426,11 +426,11 @@ fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Resu
     Ok(())
 }
 
-/// Holds each tenant that a binding names to the document's `tenants`: the one its `match`
-/// names, and each one its canary lists. The first that the section does not list by its own id
-/// is refused by its path ([`SpecError::TenantNotListed`]). The key `"*"` lists nobody: it
-/// stands for the requests that no id of the section names. An empty id is left to the field's
-/// own check.
+/// Holds each tenant named by a binding (`match` or `canary`) or a rate limit's `tenants`
+/// map to the document's `tenants` section, refusing the first unlisted id by its path, or a
+/// map's by the map's path ([`SpecError::TenantNotListed`]). `"*"` lists nobody (it stands for
+/// requests no id names). A binding's empty id is left to the field's own check; a map's empty
+/// id is refused here, since the section lists none ([`check_tenants`]).
 fn check_tenants_listed(spec: &PolicySpec) -> Result<(), SpecError> {
     let listed = |id: &str| id != super::EVERY_OTHER_TENANT && spec.tenants.contains_key(id);
     for (index, binding) in spec.bindings.iter().enumerate() {
@@ -441,6 +441,15 @@ fn check_tenants_listed(spec: &PolicySpec) -> Result<(), SpecError> {
         let canary = canary.map(|(at, id)| (format!("bindings[{index}].canary.tenants[{at}]"), id));
         for (path, id) in matched.chain(canary) {
             if !id.is_empty() && !listed(id) {
+                let name = id.clone();
+                return Err(SpecError::TenantNotListed { path, name });
+            }
+        }
+    }
+    for (admission, written) in &spec.admissions {
+        for (index, limit) in written.rate_limits.iter().enumerate() {
+            if let Some(id) = limit.tenants.keys().find(|id| !listed(id)) {
+                let path = format!("admissions.{admission}.rate_limits[{index}].tenants");
                 let name = id.clone();
                 return Err(SpecError::TenantNotListed { path, name });
             }
@@ -1586,14 +1595,19 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
     "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 impl PolicySpec {
+    /// Validate the document and build the engine; the needs summary comes with it.
     pub fn validate(&self) -> Result<Engine, SpecError> {
         self.validate_with(&[])
     }
 
+    /// [`PolicySpec::validate`] with the host's own denied header names (the configured tenant
+    /// header) added to the built-in deny-list.
     pub fn validate_with(&self, denied_headers: &[&str]) -> Result<Engine, SpecError> {
         self.validate_in(&STOCK, denied_headers)
     }
 
+    /// [`PolicySpec::validate_with`] over the stages `catalog` holds: the stock build's and the
+    /// ones a host added in code, each named in the document as a built-in is.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,

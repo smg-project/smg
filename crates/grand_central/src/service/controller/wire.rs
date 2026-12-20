@@ -377,7 +377,7 @@ impl Checked {
             decode_ring_positions: None,
             // A host older than the field states nothing: its frame reads false.
             session_key_from_rid: facts.session_key_from_rid,
-            held_blocks: 0,
+            held_tokens: 0,
             decode_kv: None,
         }
     }
@@ -539,7 +539,7 @@ pub(crate) enum Decided {
         decision: Decision,
         lease: Option<Leased>,
         encode: Option<ItemsPlaced>,
-        /// Where the answer does not leave, that ticket is given up.
+        /// The ticket the decision minted, given up where the answer does not leave.
         minted: Option<u64>,
         would_refuse: Option<LimitAmount>,
     },

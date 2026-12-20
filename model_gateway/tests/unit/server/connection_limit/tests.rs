@@ -216,6 +216,7 @@ async fn an_upgraded_connection_holds_its_permit_until_the_stream_closes() {
             .expect("the upgrade response did not arrive")
             .expect("read");
         assert_eq!(&head, b"HTTP/1.1 101");
+        // Time for the upgrade's service to end; the stream stays open and must keep the bound.
         sleep(Duration::from_millis(200)).await;
         assert_eq!(stats.open(), Some(1));
         let mut second = connect(addr).await;

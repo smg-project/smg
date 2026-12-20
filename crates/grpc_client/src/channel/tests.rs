@@ -360,6 +360,7 @@ async fn a_call_spawns_no_task() {
     let client = TokenSpeedSchedulerClient::connect(&peer.url)
         .await
         .expect("the peer accepts the dial");
+    // One call first, so the peer's connection task exists before the count.
     client.health_check().await.expect("the peer answers OK");
     let metrics = tokio::runtime::Handle::current().metrics();
     let before = metrics.num_alive_tasks();
@@ -1265,6 +1266,7 @@ enum SocketEnd {
     Close,
 }
 
+/// Reads all of the request, so a plain close afterwards is a FIN, not a reset over unread data.
 async fn read_the_request(stream: &mut TcpStream) {
     const DATA: u8 = 0x0;
     const HEADERS: u8 = 0x1;
@@ -1541,7 +1543,9 @@ async fn serve_late_frames(io: DuplexStream, late: Duration) -> (u32, Vec<u8>) {
 
 #[tokio::test]
 async fn late_frames_on_forgotten_streams_end_the_connection_with_a_transport_failure() {
+    // Past h2's limit of 1024 local resets per connection.
     const ABANDONED: usize = 1_100;
+    // Past the one second h2 remembers a reset stream for.
     const LATE: Duration = Duration::from_millis(1_500);
 
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);

@@ -31,7 +31,8 @@ pub fn node_state(name: &str, addr: SocketAddr) -> NodeState {
 }
 
 /// Poll `condition` every 100ms until it returns true or `timeout` expires.
-pub async fn wait_for<F>(condition: F, timeout: Duration, msg: &str)
+/// `msg` is formatted at the timeout, so it can show the state then.
+pub async fn wait_for<F>(condition: F, timeout: Duration, msg: impl std::fmt::Display)
 where
     F: Fn() -> bool,
 {

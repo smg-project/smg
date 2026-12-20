@@ -13,12 +13,15 @@ pub use engine_zmq_client::protocol::sglang::request::EncoderDispatchErrorReq;
 use engine_zmq_client::{codec::encode_msgpack, connector::SglangClient, EngineId};
 use tracing::warn;
 
+/// A `Send` boxed future, the shape a dispatcher's calls take.
 pub type EncodeFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// Callable from any thread; a failure reported before the request went out, or for a request that
 /// never did, is logged and dropped.
 pub type EncodeDispatchErrorSink = Arc<dyn Fn(EncoderDispatchErrorReq) + Send + Sync>;
 
+/// The media references one request names for the encoders, one list per modality, each in prompt
+/// order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodeMediaRefs {
     pub image_urls: Vec<String>,
@@ -31,6 +34,8 @@ impl EncodeMediaRefs {
         self.image_urls.is_empty() && self.video_urls.is_empty() && self.audio_urls.is_empty()
     }
 
+    /// Whether a video or an audio reference is named: what the encoders' gRPC transport does not
+    /// take.
     pub fn names_video_or_audio(&self) -> bool {
         !self.video_urls.is_empty() || !self.audio_urls.is_empty()
     }
@@ -45,6 +50,8 @@ pub enum EncodeTransport {
 }
 
 impl EncodeTransport {
+    /// Whether this transport takes `media` as named: images on either, video and audio over HTTP
+    /// only.
     pub fn takes(self, media: &EncodeMediaRefs) -> bool {
         match self {
             Self::Http => true,
@@ -61,6 +68,8 @@ pub struct EncodeDispatchRequest {
     pub on_error: EncodeDispatchErrorSink,
 }
 
+/// What the dispatcher did, as the engine's frontend records it on the request; the caller runs
+/// `sent` once the request is on the wire or never will be.
 pub struct EncodeDispatchOutcome {
     pub need_wait_for_mm_inputs: bool,
     pub num_items_assigned: Option<BTreeMap<u32, Vec<u32>>>,
@@ -76,6 +85,7 @@ pub struct EncodeRelease {
 }
 
 impl EncodeRelease {
+    /// A release that runs on `runtime` if it is dropped before [`Self::run`].
     pub fn new(
         release: Box<dyn FnOnce() -> EncodeFuture<()> + Send>,
         runtime: tokio::runtime::Handle,
@@ -86,6 +96,7 @@ impl EncodeRelease {
         }
     }
 
+    /// Run the release on the caller's task and wait for it to finish.
     pub async fn run(mut self) {
         if let Some(release) = self.release.take() {
             release().await;
@@ -101,7 +112,10 @@ impl Drop for EncodeRelease {
     }
 }
 
+/// The dispatcher the lifecycle owner supplies for a language-side worker: one call per scheduler
+/// request carrying media references, before the request is submitted.
 pub trait SglangEncodeDispatcher: Send + Sync + 'static {
+    /// The transport the dispatcher's receiver runs, fixed at its start.
     fn transport(&self) -> EncodeTransport;
 
     fn dispatch(

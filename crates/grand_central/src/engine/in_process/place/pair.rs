@@ -1,6 +1,5 @@
 //! A pair's request placed: one decision over its caller's two lists, taking the first target both
-//! of whose workers can be sent to; where none holds, the request's rule is asked and the call
-//! decides again.
+//! of whose workers can be sent to.
 
 use std::{
     cell::Cell,
@@ -201,7 +200,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         // The call's one count of estimated uncached tokens goes with the
         // pair's lease: its decode decided again states it and takes none.
         if engine.document.spec.engine().matches_by_estimate() {
-            placement.keep_held_blocks(call.held_taken());
+            placement.keep_held_tokens(call.held_tokens_taken());
         }
         placement
     }))

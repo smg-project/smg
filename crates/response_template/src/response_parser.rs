@@ -150,6 +150,8 @@ pub(crate) fn coerce_argument(
     Ok(())
 }
 
+/// A streaming parser that reads model output into message fields by a response template, like
+/// transformers' `ResponseParser`.
 #[derive(Debug, Clone)]
 pub struct ResponseParser {
     spec: ResponseTemplate,
@@ -244,6 +246,7 @@ impl ResponseParser {
         Ok(())
     }
 
+    /// Events produced while consuming the prefix, to replay before the output.
     pub fn initial_events(&self) -> &[Event] {
         &self.initial_events
     }

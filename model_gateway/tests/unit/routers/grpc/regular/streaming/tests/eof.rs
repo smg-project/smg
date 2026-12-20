@@ -38,8 +38,8 @@ use crate::routers::{
     },
 };
 
-/// the metrics recorder is thread-local, so a stream's records are read on the thread that ran it;
-/// hence a current-thread runtime.
+/// A current-thread runtime: the metrics recorder is thread-local, so a stream's records are read
+/// on the thread that ran it.
 pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -405,6 +405,7 @@ async fn completion_events(
     (wire, events)
 }
 
+/// Eight choices, so a flush in a map's order matches choice order by chance once in 40,320 runs.
 #[tokio::test]
 async fn completion_open_choices_finish_in_choice_order_at_eof() {
     let (wire, events) = completion_events(
@@ -1832,8 +1833,7 @@ async fn chat_eof_tail_passes_through_buffered_tool_text_in_order() {
 
 #[tokio::test]
 async fn kimi_k3_cut_inside_the_closing_structure_keeps_the_markers_out_of_content() {
-    // Cut after 8 of the 10 tokens, the client used to receive `Pong.<|close|>message`; cut after 6
-    // and at the natural end it gets `Pong.`.
+    // Cut after 6 or 8 of the 9 tokens, or at the natural end, the client gets `Pong.` alone.
     let tokens = [
         "P",
         "ong",

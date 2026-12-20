@@ -3,6 +3,7 @@
 
 use sha2::{Digest, Sha256};
 
+/// A full SHA-256 digest, what the engines chain on.
 pub type Digest32 = [u8; 32];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub enum EngineHash {
 }
 
 impl EngineHash {
+    /// The setting's spelling: `sglang` or `vllm-sha256-cbor` (underscores accepted),
+    /// case-insensitive; `None` for anything else.
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "sglang" => Some(Self::Sglang),
@@ -47,12 +50,14 @@ pub fn sglang_page(prior: Option<&Digest32>, words: &[u32]) -> Digest32 {
     hasher.finalize().into()
 }
 
+/// The integer SGLang publishes for a digest.
 pub fn sglang_event_int(digest: &Digest32) -> i64 {
     let mut top = [0u8; 8];
     top.copy_from_slice(&digest[..8]);
     i64::from_be_bytes(top)
 }
 
+/// The `(digest, published integer)` of each full page of `tokens`, chained from `prior`.
 pub fn sglang_chain(
     tokens: &[u32],
     page_size: usize,
@@ -72,8 +77,9 @@ pub fn sglang_chain(
         .collect()
 }
 
-/// The LoRA path is hashed but not in events, so a LoRA block cannot be verified from its event
-/// alone.
+/// An extra key of a vLLM block hash. Pass them in vLLM's order: LoRA, multimodal, cache salt
+/// (block 0 only), prompt embeds. The LoRA path is hashed but not in events, so a LoRA block cannot
+/// be verified from its event alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VllmExtraKey {
     Lora { name: String, path: String },
@@ -84,12 +90,15 @@ pub enum VllmExtraKey {
 
 const VLLM_NONE_HASH_SEED: &str = "vllm-none-hash";
 
+/// `NONE_HASH`: the parent of a chain's first block.
 pub fn vllm_none_hash() -> Digest32 {
     let mut hasher = Sha256::new();
     cbor::text(&mut hasher, VLLM_NONE_HASH_SEED);
     hasher.finalize().into()
 }
 
+/// One block's digest, `sha256(cbor([parent, tokens, extra_keys]))`, with [`vllm_none_hash`] as
+/// the parent when `parent` is `None`.
 pub fn vllm_block(
     parent: Option<&Digest32>,
     tokens: &[u32],
@@ -147,6 +156,7 @@ pub fn vllm_event_int(digest: &Digest32) -> i64 {
     i64::from_be_bytes(low)
 }
 
+/// Every full block of `tokens` chained from `parent` with no extra keys.
 pub fn vllm_chain(
     tokens: &[u32],
     block_size: usize,

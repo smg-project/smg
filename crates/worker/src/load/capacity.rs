@@ -16,6 +16,7 @@ use crate::{
 /// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
 const MAX_COALESCED_EVENTS: usize = 1024;
 
+/// Which precedence tier produced the most recently computed capacity value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CapacitySource {
@@ -37,6 +38,7 @@ impl CapacitySource {
     }
 }
 
+/// Configuration of the `WorkerCapacity` tracker.
 #[derive(Debug, Clone)]
 pub struct CapacityTrackerSettings {
     /// `None` or `Some(0)` derives capacity from workers.
@@ -46,6 +48,8 @@ pub struct CapacityTrackerSettings {
 }
 
 impl CapacityTrackerSettings {
+    /// Maps an `i32` override (0 = derive), the shape of the `--worker-capacity-override` flag, to
+    /// the `Option<u16>` field.
     pub fn with_override(raw: i32) -> Self {
         let override_capacity = u16::try_from(raw).ok().filter(|n| *n > 0);
         if override_capacity.is_none() && raw != 0 {
@@ -100,10 +104,12 @@ impl WorkerCapacity {
         self.capacity.load(Ordering::Acquire)
     }
 
+    /// Which tier produced the current capacity.
     pub fn source(&self) -> CapacitySource {
         CapacitySource::from_u8(self.source.load(Ordering::Acquire))
     }
 
+    /// Receiver for reacting to capacity changes.
     pub fn watch(&self) -> watch::Receiver<u16> {
         self.watch_tx.subscribe()
     }
@@ -121,6 +127,8 @@ impl WorkerCapacity {
         })
     }
 
+    /// Construct a `WorkerCapacity`, compute the initial value synchronously (so `current()` is
+    /// valid at once), and spawn the supervised event-loop task.
     pub fn spawn<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         settings: CapacityTrackerSettings,

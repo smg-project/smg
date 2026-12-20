@@ -231,6 +231,8 @@ impl WorkerLoadManager {
         self.select_and_increment_dp_load_within(worker, increment, None)
     }
 
+    /// Like [`Self::select_and_increment_lowest_dp_load`], choosing only among ranks below `width`
+    /// when it is given.
     pub fn select_and_increment_dp_load_within(
         &self,
         worker: &dyn Worker,
@@ -264,6 +266,7 @@ impl WorkerLoadManager {
         }
     }
 
+    /// Drop a single worker's cached DP loads.
     pub fn remove_worker(&self, url: &str) {
         self.dp_cached_loads.write().remove(url);
     }
@@ -277,6 +280,7 @@ impl WorkerLoadManager {
         }
     }
 
+    /// Drop every cached DP load entry.
     pub fn clear(&self) {
         self.dp_cached_loads.write().clear();
     }
@@ -425,6 +429,7 @@ impl NativeLoadsFile {
     }
 }
 
+/// Publishes readings under the term and policy generation at poll start or push receipt.
 pub trait OverloadWriter: Send + Sync {
     /// Terms increase on takeover. Within a term each new policy advances the generation.
     fn version(&self) -> Option<(u64, u64)>;
@@ -432,9 +437,13 @@ pub trait OverloadWriter: Send + Sync {
     fn write(&self, worker: &Arc<dyn Worker>, overloaded: bool, version: (u64, u64)) -> bool;
 }
 
+/// The routing side as the load monitor sees it: whoever reads the loads the monitor publishes and
+/// books requests on workers.
 pub trait LoadConsumer: Send + Sync {
+    /// Whether a reader wants worker loads, so the monitor has to fetch them.
     fn needs_loads(&self) -> bool;
 
+    /// Trim what the readers booked on `worker` to the requests the router still holds there.
     fn reconcile_in_flight(&self, worker: &dyn Worker);
 
     /// A host that owns its verdicts takes each reading, including repeats.
@@ -540,8 +549,8 @@ fn carries_per_rank_telemetry(is_grpc: bool, load: &WorkerLoadResponse) -> bool 
     is_grpc || load.has_absolute_token_data()
 }
 
-/// Requires absolute token capacity so ratio-only `/metrics` scrapes and zero-capacity partial gRPC
-/// replies cannot shrink an established width or retract pushed ranks.
+/// A non-empty answer needs absolute token capacity, so ratio-only `/metrics` scrapes and
+/// zero-capacity partial gRPC replies cannot shrink an established width or retract pushed ranks.
 fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
     if load.loads.is_empty() {
         load.dp_rank_count <= 0
@@ -571,6 +580,13 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 struct MergedPoll {
     pushed: usize,
     dropped_from_verdict: bool,
+    replayed_push: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PollMerge {
+    carries_capacity: bool,
+    replayed_push: bool,
 }
 
 struct PolledWidth {
@@ -897,6 +913,7 @@ fn age_at(stated: &mut Option<Instant>, kept: bool, at: Instant) -> Option<u32> 
     Some(u32::try_from(since.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX))
 }
 
+/// Load monitoring service that subscribes to `WorkerRegistry` events.
 pub struct WorkerMonitor<G> {
     worker_registry: Arc<WorkerRegistry<G>>,
     sink: Arc<dyn LoadSink>,
@@ -1004,6 +1021,8 @@ impl<G: Generation> WorkerMonitor<G> {
         monitor
     }
 
+    /// Builds a monitor that hands its facts to `sink` and still keeps the reports, gauges,
+    /// liveness and the published load snapshot itself.
     pub fn with_sink(
         worker_registry: Arc<WorkerRegistry<G>>,
         sink: Arc<dyn LoadSink>,
@@ -1038,16 +1057,22 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Sets the monitor's own interval: what a group polls at where none of its workers states an
+    /// interval for itself.
     #[must_use]
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.default_interval = interval.max(LEAST_POLL_INTERVAL);
         self
     }
 
+    /// The monitor's own interval: what a group polls at where none of its workers states one for
+    /// itself.
     pub fn interval(&self) -> Duration {
         self.default_interval
     }
 
+    /// What the monitor's polls did since it was built, as plain numbers: for a host that renders
+    /// series of its own and cannot read the process recorder's.
     pub fn poll_totals(&self) -> PollTotals {
         self.poll_counts.totals()
     }
@@ -1196,7 +1221,7 @@ impl<G: Generation> WorkerMonitor<G> {
             record.prefill_pending(),
         );
         // A record feeds the DP-rank token cache nothing: its one reader is the HTTP pair router's
-        // rank pick, and a stream is opened for a gRPC worker alone.
+        // rank pick, and an HTTP worker pushes no records.
         if !file.queued {
             file.queued = true;
             self.pending_pushed
@@ -1208,6 +1233,7 @@ impl<G: Generation> WorkerMonitor<G> {
         self.pushed_notify.notify_one();
     }
 
+    /// Clear prior width attestations on `worker`'s pushed file on stream reconnect.
     pub fn reset_pushed_verification(&self, worker: &Arc<dyn Worker>) {
         let mut reports = self.pushed_reports.lock();
         if let Some(file) = reports
@@ -1221,6 +1247,8 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Whether the group of `workers` needs live load state: never when the host polls none of
+    /// them, and under `--disable-load-monitoring` only when routing, metrics or overload needs it.
     pub fn loads_wanted(&self, workers: &[Arc<dyn Worker>]) -> bool {
         let mut asked = workers
             .iter()
@@ -1399,6 +1427,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut replayed_push = true;
         let mut excluded = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -1442,6 +1471,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     return !leaving;
                 }
             }
+            replayed_push &= sample.received.is_some() && !sample.unpublished;
             sample.unpublished = false;
             row.verdict_excluded = sample.verdict_excluded;
             if let Some(i) = slot {
@@ -1495,9 +1525,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
+        replayed_push &= pushed > 0 && pushed == load.loads.len() && !excluded && !departed;
         MergedPoll {
             pushed,
             dropped_from_verdict: excluded || departed,
+            replayed_push,
         }
     }
 
@@ -1609,9 +1641,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 true
             });
             let times = (answer.asked, answer.received);
-            let capacity =
+            let merged =
                 self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
-            for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
+            for ((worker, response), merge) in engine.into_iter().zip(merged) {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
@@ -1626,9 +1658,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 let mut report = LoadOutcome::report(Arc::clone(&load));
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
+                } else if merge.replayed_push {
+                    report = report.replayed();
                 }
                 outcomes.push((Arc::clone(&worker), report));
-                group_loads.push((worker, load, carries_capacity));
+                group_loads.push((worker, load, merge.carries_capacity));
             }
         }
         debug!(
@@ -1636,13 +1670,14 @@ impl<G: Generation> WorkerMonitor<G> {
             group_loads.len(),
             outcomes.len()
         );
-        if !outcomes.is_empty() {
-            self.load_state.publish(outcomes);
-        }
+        let skipped = self.load_state.publish(outcomes);
         drop(reports);
         if !group_loads.is_empty() {
             let rows = group_loads.iter().map(|(_, load, _)| load.loads.len());
-            self.poll_counts.published(rows.sum());
+            let published = rows.sum::<usize>().saturating_sub(skipped);
+            if published > 0 {
+                self.poll_counts.published(published);
+            }
         }
         self.end_tick(workers, &group_loads);
         true
@@ -1664,6 +1699,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
         self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+            .into_iter()
+            .map(|merge| merge.carries_capacity)
+            .collect()
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
@@ -1688,9 +1726,9 @@ impl<G: Generation> WorkerMonitor<G> {
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
         retired: &FxHashMap<usize, u64>,
-    ) -> Vec<bool> {
+    ) -> Vec<PollMerge> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
-            return vec![false; engine.len()];
+            return vec![PollMerge::default(); engine.len()];
         }
         for (worker, response) in &mut *engine {
             if let Some(load) = response.as_mut() {
@@ -1730,10 +1768,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 .get_mut(worker.url())
                 .filter(|file| file.pushed_by(worker));
             let mut merged = MergedPoll::default();
+            let mut carries_capacity = false;
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
-                capacity.push(ranks && load.has_absolute_token_data());
+                carries_capacity = ranks && load.has_absolute_token_data();
                 let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
@@ -1763,9 +1802,11 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                     }
                 }
-            } else {
-                capacity.push(false);
             }
+            capacity.push(PollMerge {
+                carries_capacity,
+                replayed_push: merged.replayed_push,
+            });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
                     let member = PolledMember {
@@ -1889,6 +1930,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Publishes the pushed reports at once, without the window's wait, for a host's tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn flush_pushed_for_test(&self) {
         self.flush_pushed();
@@ -1899,14 +1941,19 @@ impl<G: Generation> WorkerMonitor<G> {
         self.pending_pushed.lock().len()
     }
 
+    /// The current published load snapshot — what routing is acting on, and what `GET /loads`
+    /// serves.
     pub fn load_snapshot(&self) -> Arc<LoadSnapshot> {
         self.load_state.snapshot()
     }
 
+    /// Subscribe to the shared per-worker load snapshots.
     pub fn subscribe(&self) -> LoadReceiver {
         self.load_state.subscribe()
     }
 
+    /// Subscribe to registry events, run a synchronous bootstrap reconcile, and spawn the
+    /// background event task.
     pub fn start_event_loop(self: &Arc<Self>) {
         // Capture the receiver before reconciling so events that fire
         // during reconcile are buffered, not lost.
@@ -1954,7 +2001,8 @@ impl<G: Generation> WorkerMonitor<G> {
     }
 
     /// Called by no task of the monitor: the call waits for each of them. Dropping the host's
-    /// handle need not stop polling: overlapping polls can keep the monitor alive.
+    /// handle need not stop polling: overlapping polls can keep the monitor alive. A host makes its
+    /// stops and starts in turn: a start beside a stop that still waits keeps only its event task.
     pub async fn stop(&self) {
         Awaited::out_of(&self.event_task).ended().await;
         // No group starts behind the event task's end, so the tasks taken
@@ -2415,8 +2463,8 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// `None` where the host's connector keeps a load source for the engine: the engine is then
-    /// asked nothing.
+    /// `None` where the host's connector says in time that it keeps a load source for the engine:
+    /// the engine is then asked nothing.
     #[cfg(feature = "workflow")]
     pub(crate) async fn read_engine_loads(
         connector: &dyn EngineConnector,
@@ -3395,6 +3443,7 @@ async fn poll_group<G: Generation>(
     }
 }
 
+/// `poll_group_once` for a host's tests: one tick over engines the host's own connector reaches.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn poll_group_once_for_test<G: Generation>(
     monitor: &Arc<WorkerMonitor<G>>,

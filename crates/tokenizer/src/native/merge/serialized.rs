@@ -1,9 +1,5 @@
-//! The merges of a BPE model, read through its `Serialize` impl and nothing
-//! else of it. The model's merge map is private; its serializer writes the
-//! merges in rank order, but it also writes the vocabulary, by walking every
-//! id up to the largest and warning about each id without a token, which a
-//! vocabulary with gaps would log at every load. This serializer takes the
-//! `merges` field alone and skips the rest.
+//! Reads a BPE model's `merges` field alone through its `Serialize` impl; its own serializer walks
+//! the vocabulary and warns about each id gap at every load.
 
 use std::fmt;
 
@@ -18,8 +14,7 @@ pub(super) fn merges_json(model: &BPE) -> Result<String, String> {
     merges_of(model)
 }
 
-/// The `merges` field of a struct that serializes one, as JSON; the values
-/// of its other fields are never serialized.
+/// The values of the struct's other fields are never serialized.
 fn merges_of(model: &impl Serialize) -> Result<String, String> {
     match model.serialize(MergesOnly) {
         Ok(Some(merges)) => Ok(merges),
@@ -28,13 +23,10 @@ fn merges_of(model: &impl Serialize) -> Result<String, String> {
     }
 }
 
-/// A serializer that accepts one struct and keeps its `merges` field.
 struct MergesOnly;
 
-/// The struct being serialized: the `merges` field once it has been seen.
 struct Fields(Option<String>);
 
-/// Anything but a struct, or a field that does not serialize to JSON.
 #[derive(Debug)]
 struct NotAModel(String);
 
@@ -72,8 +64,6 @@ impl SerializeStruct for Fields {
     }
 }
 
-/// Every serializer method but `serialize_struct` refuses: the model is a
-/// struct, and nothing else reaches this serializer.
 macro_rules! refuse {
     ($($method:ident($($arg:ty),*)),* $(,)?) => {
         $(fn $method(self, $(_: $arg),*) -> Result<Option<String>, NotAModel> {

@@ -32,6 +32,8 @@ fn bounded_document(stated: u64, source: impl Read) -> std::io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
+/// Builds a [`RouterConfig`] by setting its fields in place; [`RouterConfigBuilder::build`] also
+/// reads the files it names.
 #[derive(Debug, Clone, Default)]
 pub struct RouterConfigBuilder {
     config: RouterConfig,
@@ -84,6 +86,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Routes with Grand Central instead of the classic policies when `on`.
     pub fn grand_central(mut self, on: bool) -> Self {
         self.config.grand_central = on;
         self
@@ -153,6 +156,8 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Declares the startup workers' runtime, which a ZMQ connection cannot probe; other HTTP and
+    /// gRPC workers detect theirs.
     pub fn startup_worker_runtime_type(mut self, runtime: Option<RuntimeType>) -> Self {
         self.config.startup_worker_runtime_type = runtime;
         self
@@ -215,6 +220,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Set optional per-role capacity thresholds for PD/EPD readiness.
     pub fn pd_readiness(mut self, pd_readiness: Option<PdReadinessConfig>) -> Self {
         self.config.pd_readiness = pd_readiness;
         self
@@ -423,16 +429,19 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Most bytes of preprocessed media held in flight for engines at once.
     pub fn multimodal_max_inflight_bytes(mut self, bytes: Option<usize>) -> Self {
         self.config.multimodal_max_inflight_bytes = bytes;
         self
     }
 
+    /// Per-request image-count limit replacing each model spec's built-in limit.
     pub fn mm_per_request_image_limit(mut self, limit: Option<usize>) -> Self {
         self.config.mm_per_request_image_limit = limit;
         self
     }
 
+    /// Where media for one engine's gRPC workers is fetched and preprocessed.
     pub fn mm_processing(mut self, mode: Option<MmProcessingMode>) -> Self {
         self.config.mm_processing = mode;
         self
@@ -462,21 +471,26 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Initial backoff delay before the first media URL fetch retry, in milliseconds.
     pub fn mm_fetch_initial_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
         self.config.mm_fetch_initial_backoff_ms = backoff_ms;
         self
     }
 
+    /// Maximum backoff delay between media URL fetch retries, in milliseconds.
     pub fn mm_fetch_max_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
         self.config.mm_fetch_max_backoff_ms = backoff_ms;
         self
     }
 
+    /// Serves cached pixels over RDMA, as `multimodal_tensor_transport` set to `rdma` also does.
     pub fn mm_pixel_rdma(mut self, enabled: bool) -> Self {
         self.config.mm_pixel_rdma = enabled;
         self
     }
 
+    /// What the router's own media pipeline does when libjpeg-turbo cannot be loaded: `prefer` (the
+    /// fallback decoder) or `require` (no start-up).
     pub fn mm_turbojpeg(mut self, policy: Option<TurboJpegPolicy>) -> Self {
         self.config.mm_turbojpeg = policy;
         self
@@ -488,11 +502,14 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Allow client-supplied media URLs on loopback, link-local or private addresses (a deployment
+    /// whose media origin is internal).
     pub fn mm_allow_private_media_hosts(mut self, allowed: bool) -> Self {
         self.config.mm_allow_private_media_hosts = allowed;
         self
     }
 
+    /// Listener IP for the RDMA metadata exchange.
     pub fn rdma_listen_ip(mut self, ip: Option<impl Into<String>>) -> Self {
         self.config.rdma_listen_ip = ip.map(Into::into);
         self
@@ -504,6 +521,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Emit per-request multimodal timing at INFO.
     pub fn log_mm_timing(mut self, enabled: bool) -> Self {
         self.config.log_mm_timing = enabled;
         self
@@ -625,6 +643,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Kubernetes discovery with default settings.
     pub fn enable_discovery(mut self) -> Self {
         self.config.discovery = Some(KubernetesDiscoveryConfig::default().into());
         self
@@ -661,11 +680,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// The optional fields of the access-log record (none by default).
     pub fn access_log_fields(mut self, fields: Vec<AccessLogField>) -> Self {
         self.config.access_log_fields = fields;
         self
     }
 
+    /// Send the debug response headers: the routed worker and the parser (off by default).
     pub fn debug_headers(mut self, enabled: bool) -> Self {
         self.config.debug_headers = enabled;
         self
@@ -716,6 +737,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// The tokenizer to load in place of the one at `model_path`.
     pub fn tokenizer_path<S: Into<String>>(mut self, path: S) -> Self {
         self.config.tokenizer_path = Some(path.into());
         self
@@ -731,6 +753,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Alias → canonical model ID map applied to the workers of startup URLs and of discovery.
     pub fn model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.config.model_aliases = aliases;
         self
@@ -767,21 +790,25 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// The deprecated global DP-awareness switch, which only makes start-up warn.
     pub fn dp_aware(mut self, enable: bool) -> Self {
         self.config.dp_aware = enable;
         self
     }
 
+    /// Whether the prefill pool exposes each routable DP rank as a worker.
     pub fn prefill_dp_aware(mut self, enabled: bool) -> Self {
         self.config.prefill_dp_aware = enabled;
         self
     }
 
+    /// Whether the decode pool exposes each routable DP rank as a worker.
     pub fn decode_dp_aware(mut self, enabled: bool) -> Self {
         self.config.decode_dp_aware = enabled;
         self
     }
 
+    /// Whether the encode pool exposes each routable DP rank as a worker.
     pub fn encode_dp_aware(mut self, enabled: bool) -> Self {
         self.config.encode_dp_aware = enabled;
         self
@@ -802,11 +829,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Turns retries on or off: `disable_retries` becomes `!enable`.
     pub fn retries(mut self, enable: bool) -> Self {
         self.config.disable_retries = !enable;
         self
     }
 
+    /// Turns the circuit breaker on or off: `disable_circuit_breaker` becomes `!enable`.
     pub fn circuit_breaker(mut self, enable: bool) -> Self {
         self.config.disable_circuit_breaker = !enable;
         self
@@ -921,6 +950,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Bounds of the memory history backend.
     pub fn memory_config(mut self, memory: MemoryConfig) -> Self {
         self.config.memory = Some(memory);
         self
@@ -936,6 +966,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Paths of the client certificate and key the gateway presents to workers, read by `build()`.
     pub fn maybe_client_cert_and_key(
         mut self,
         cert_path: Option<impl Into<String>>,
@@ -966,6 +997,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Client CA certificate files read during build() for inbound mTLS.
     pub fn add_server_client_ca_paths<I, S>(mut self, ca_paths: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -976,6 +1008,7 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Inbound client certificate verification mode (`required` or `optional`).
     pub fn maybe_server_client_auth(mut self, mode: Option<TlsClientAuthMode>) -> Self {
         self.server_client_auth = mode;
         self
@@ -989,11 +1022,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Path of the MCP configuration file, if any, loaded by `build()`.
     pub fn maybe_mcp_config_path(mut self, path: Option<impl Into<String>>) -> Self {
         self.mcp_config_path = path.map(|p| p.into());
         self
     }
 
+    /// Load the policy document from this path during `build()`.
     pub fn maybe_policy_spec_path(mut self, path: Option<impl Into<String>>) -> Self {
         self.config.policy_spec_path = path.map(Into::into);
         self

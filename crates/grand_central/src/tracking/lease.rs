@@ -20,6 +20,8 @@ impl LeaseId {
 
     pub(crate) const MINTED_UNDER: u32 = 32;
 
+    /// The width of a term, in a controller's id and in a membership life's number alike: the bits
+    /// between the counter and the `OWN` bit.
     pub const TERM_BITS: u32 = u64::BITS - 1 - Self::MINTED_UNDER;
 }
 
@@ -31,6 +33,7 @@ pub enum LeaseKind {
     Reservation,
 }
 
+/// Which side of a dispatch a lease or an event is about.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "a caller answers every case")]
 pub enum Side {
@@ -41,6 +44,7 @@ pub enum Side {
     Encode,
 }
 
+/// The record of one issued decision, or of one side of a pair decision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Lease {
@@ -65,6 +69,8 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// The prompt size in tokens the request stated or, where it stated none, priced from its
+    /// length in bytes.
     #[inline]
     #[must_use]
     pub const fn prompt_size(&self) -> u32 {
@@ -72,6 +78,7 @@ impl Lease {
     }
 }
 
+/// The transport outcome of a dispatch, beside its status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransportClass {
@@ -138,6 +145,8 @@ impl Outcome {
         }
     }
 
+    /// The outcome as the end of `side`'s dispatch to `served`: what a caller that holds a guard
+    /// states, where no placement writes the two for it.
     #[must_use]
     pub const fn with_served(mut self, side: Side, served: WorkerId) -> Self {
         self.side = side;
@@ -146,6 +155,7 @@ impl Outcome {
     }
 }
 
+/// Why a lease was released before its completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReleaseReason {
@@ -154,7 +164,8 @@ pub enum ReleaseReason {
     ClientGone,
     /// The commit refused every target (a removed worker, a lost room).
     CommitFailed,
-    /// The stream rule's grace passed without a completion.
+    /// The stream rule's grace passed without a completion. Of a ticket: its longest wait
+    /// passed at its host, and its controller counts that end as `waited`.
     Expired,
     /// An immediate deregistration released the worker's leases.
     WorkerRemoved,
@@ -165,8 +176,10 @@ pub(crate) const DISPATCH_TTL: std::time::Duration = std::time::Duration::from_s
 
 pub(crate) const REMEMBERED: usize = 4_096;
 
+/// Follows the gateway's `PREPARED_INPUT_TIMEOUT`: raise the two together.
 pub(crate) const REMEMBERED_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// What a gateway's `Dispatched` report says beside its lease.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Dispatch {
@@ -175,6 +188,8 @@ pub struct Dispatch {
     pub since_decision_micros: u32,
 }
 
+/// What a host says of a lease ([`DecisionEngine::say`](crate::engine::DecisionEngine::say)): a
+/// side's dispatch, a side's end, or a release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "a caller answers every case")]
 pub enum Said {
@@ -225,7 +240,8 @@ pub enum Membership<'a> {
     /// Every worker of every pool the engine decides over, after a resync;
     /// a host with a prefill and a decode pool sends one snapshot of both.
     Snapshot(&'a [WorkerId]),
-    /// `Left` is said before its own `Relabelled`/`Resized`, or for a new id after `Replaced`.
+    /// `id` left only its pool of each of `models`, and stays in every other. `Left` is said before
+    /// its own `Relabelled`/`Resized`, or for a new id after `Replaced`.
     #[non_exhaustive]
     Left {
         id: WorkerId,
@@ -234,11 +250,13 @@ pub enum Membership<'a> {
 }
 
 impl<'a> Membership<'a> {
+    /// The registration key of `old` under its new incarnation `new` ([`Membership::Replaced`]).
     #[must_use]
     pub const fn replaced(old: WorkerId, new: WorkerId) -> Self {
         Self::Replaced { old, new }
     }
 
+    /// The worker `id` left its pool of each of `models` ([`Membership::Left`]).
     #[must_use]
     pub const fn left(id: WorkerId, models: &'a [String]) -> Self {
         Self::Left { id, models }
@@ -295,6 +313,8 @@ pub enum Signal<'a> {
 }
 
 impl<'a> Signal<'a> {
+    /// A load row of `worker`'s rank `dp_rank`, sampled at `sampled_at_micros`, with no named value
+    /// ([`ReportSignals::NONE`]).
     #[must_use]
     pub const fn load(
         worker: WorkerId,
@@ -311,11 +331,14 @@ impl<'a> Signal<'a> {
         }
     }
 
+    /// The health of `worker` ([`Signal::Health`]).
     #[must_use]
     pub const fn health(worker: WorkerId, health: Health) -> Self {
         Self::Health { worker, health }
     }
 
+    /// A gateway's veto on `worker` until `until_micros` on the host's clock
+    /// ([`Signal::GatewayVeto`]).
     #[must_use]
     pub const fn gateway_veto(worker: WorkerId, until_micros: u64) -> Self {
         Self::GatewayVeto {
@@ -324,6 +347,7 @@ impl<'a> Signal<'a> {
         }
     }
 
+    /// A load signal with `signals` as the named values its report states; any other signal as is.
     #[must_use]
     pub const fn with_signals(self, signals: ReportSignals<'a>) -> Self {
         match self {
@@ -345,6 +369,7 @@ impl<'a> Signal<'a> {
     }
 }
 
+/// One kind of lifecycle event: one of the six calls of `Lifecycle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EventKind {
@@ -357,6 +382,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Every kind, in the order of its bit.
     pub const ALL: &'static [Self] = &Self::EVERY;
 
     pub(crate) const EVERY: [Self; 6] = [
@@ -373,10 +399,12 @@ impl EventKind {
     }
 }
 
+/// A set of kinds of lifecycle event, as bits over [`EventKind`].
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct EventSet(u8);
 
 impl EventSet {
+    /// No event.
     pub const NONE: Self = Self(0);
 
     pub const ALL: Self = {
@@ -389,6 +417,7 @@ impl EventSet {
         set
     };
 
+    /// The four kinds told of one lease: its issue, its dispatch, its completion and its release.
     pub const LEASE: Self = Self::NONE
         .with(EventKind::Issued)
         .with(EventKind::Dispatched)
@@ -400,16 +429,19 @@ impl EventSet {
         Self(self.0 | kind.bit())
     }
 
+    /// The kinds either set holds.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
+    /// Whether the two sets hold a kind in common.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 
+    /// The set of the kinds `kinds` yields.
     pub fn of(kinds: impl IntoIterator<Item = EventKind>) -> Self {
         let mut set = Self::NONE;
         for kind in kinds {

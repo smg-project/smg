@@ -179,12 +179,12 @@ pub(crate) fn all() -> Vec<Probe> {
             budget_micros, headers, media, seed, block_size, prompt_chars, prompt_bytes, now_micros,
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_blocks, decode_kv,
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv,
         } host [
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_blocks, decode_kv
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv
         ],
         &request),
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),
@@ -209,6 +209,8 @@ pub(crate) fn all() -> Vec<Probe> {
     ]
 }
 
+/// One line for each probe whose struct and WIT descriptor differ in fields, order or types (the
+/// WIT-only fields in front); empty when none differs.
 pub fn drift() -> Vec<String> {
     let mut drift = Vec::new();
     for probe in all() {

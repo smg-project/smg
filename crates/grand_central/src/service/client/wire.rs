@@ -29,8 +29,9 @@ use crate::{
     tracking::lease::{self, Lease, LeaseId, LeaseKind, ReleaseReason, Said, Side},
 };
 
-/// Returns the frame and the omitted block hash count. For invalid worker text (`Some(None)`), send
-/// `u32::MAX`, which reaches no worker. For `None`, omit the field.
+/// Returns the frame and the omitted block hash count. Invalid worker text (`Some(None)`) goes as
+/// `u32::MAX`, which reaches no worker. Ring positions must be a routing value's own position or
+/// its heads' positions, deepest first.
 pub(crate) fn request(
     request: &Request<'_>,
     named: Option<Option<u32>>,
@@ -216,7 +217,7 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
     T::try_from(number).map_err(|_| unread(path, "out of range"))
 }
 
-/// Keep demand stages and six names reserved to the engine so hosts respond as in process. Other
+/// Keep demand stages and the names reserved to the engine so hosts respond as in process. Other
 /// stages read as `controller`.
 fn emptied_by(stage: &str) -> &'static str {
     successors(Some(UnmetDemand::Runtime), |demand| behind(*demand))
@@ -310,7 +311,6 @@ pub(crate) fn decided_asking(
     Ok((decided, later))
 }
 
-/// Errors and non-picks leave `placed` empty.
 pub(crate) fn placed(
     told: Option<&proto::EncodePlaced>,
     decision: &Decision,

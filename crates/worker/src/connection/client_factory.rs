@@ -4,6 +4,7 @@
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING};
 use rustls::crypto::{ring, CryptoProvider};
 
+/// Installs `ring` as the process-level rustls crypto provider, unless one is installed already.
 pub fn install_crypto_provider() {
     if CryptoProvider::get_default().is_none() {
         // An error here means another thread installed one in between, which is the outcome wanted.
@@ -32,6 +33,8 @@ pub fn http_client() -> reqwest::Client {
     }
 }
 
+/// A client builder that asks for uncoded bodies (`accept-encoding: identity`), with the process
+/// crypto provider installed.
 #[expect(
     clippy::disallowed_methods,
     reason = "the crate's one direct client construction; the process TLS crypto provider is installed first"
@@ -41,10 +44,13 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().default_headers(default_request_headers())
 }
 
+/// A client builder that asks for uncoded bodies and follows no redirect, for a client of a worker
+/// or an upstream.
 pub fn worker_client_builder() -> reqwest::ClientBuilder {
     http_client_builder().redirect(reqwest::redirect::Policy::none())
 }
 
+/// A blocking client with reqwest's defaults, the process provider installed.
 #[expect(
     clippy::disallowed_methods,
     reason = "the crate's one direct client construction; the process TLS crypto provider is installed first"

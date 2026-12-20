@@ -54,6 +54,7 @@ impl Drop for Running<'_> {
     }
 }
 
+/// The compiler, the linker of host imports and the clock that the plugins of a process can share.
 pub struct Runtime {
     pub(super) engine: Engine,
     pub(super) linker: Linker<HostState>,

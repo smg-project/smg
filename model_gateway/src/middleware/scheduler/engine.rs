@@ -29,6 +29,7 @@ const PREEMPTION_WAIT_BUDGET: Duration = Duration::from_millis(50);
 
 const PREEMPTION_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
+/// Why [`PriorityScheduler::new`] refuses the settings: class reservations that exceed capacity.
 #[derive(Debug, Error, PartialEq)]
 pub enum SchedulerInitError {
     #[error("sum of class reservations ({reserved}) exceeds capacity ({capacity})")]
@@ -40,6 +41,7 @@ pub enum AdmitOutcome {
     Rejected(RejectionReason),
 }
 
+/// Why the scheduler refused a request; the client gets the matching [`super::SchedulerError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectionReason {
     QueueFull,
@@ -69,6 +71,8 @@ impl Drop for PriorityScheduler {
 }
 
 impl PriorityScheduler {
+    /// Builds a scheduler of `capacity` slots; errors when the classes' reservations, each capped
+    /// at `capacity`, together exceed it.
     pub fn new(
         settings: &SchedulerSettings,
         capacity: u16,
@@ -101,6 +105,7 @@ impl PriorityScheduler {
         }))
     }
 
+    /// Takes a free slot for `class` without queueing; `None` when no slot is free.
     pub fn acquire_inflight(
         self: &Arc<Self>,
         class: Class,
@@ -336,6 +341,7 @@ impl PriorityScheduler {
                 continue;
             }
             let permit = self.register_inflight(class, request_id);
+            // A failed send drops the permit, which releases the slot: the caller must not.
             let _ = permit_tx.send(permit);
             return true;
         }
@@ -411,6 +417,8 @@ impl PriorityScheduler {
         });
     }
 
+    /// Spawns a task that samples the capacity and autoscaling gauges every `interval` until the
+    /// scheduler is dropped.
     pub fn spawn_sampler(self: &Arc<Self>, interval: Duration) {
         let weak = Arc::downgrade(self);
         #[expect(
@@ -581,6 +589,8 @@ fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue> 
     ))
 }
 
+/// Holds one slot until drop, which unregisters the handle, releases the slot and wakes the
+/// dispatcher.
 pub struct SchedulerPermit {
     scheduler: Arc<PriorityScheduler>,
     handle: Arc<InflightHandle>,
@@ -602,6 +612,7 @@ impl SchedulerPermit {
         marked
     }
 
+    /// Returns the token the scheduler cancels when it preempts this request.
     pub fn cancel_token(&self) -> CancellationToken {
         self.handle.cancel_token()
     }

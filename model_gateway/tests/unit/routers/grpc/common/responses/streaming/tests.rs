@@ -203,7 +203,7 @@ async fn the_streamed_list_item_has_the_typed_items_shape() {
     }
 }
 
-/// The typed frames must match the old `json!` frames byte for byte, with the same key order,
+/// The typed frames must match the `json!` frames byte for byte, with the same key order,
 /// escaping and sequence numbers.
 #[tokio::test]
 async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {

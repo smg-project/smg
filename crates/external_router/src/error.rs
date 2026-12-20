@@ -42,6 +42,8 @@ pub fn is_admission_refusal(code: &str) -> bool {
 #[derive(Clone)]
 struct GatewayErrorCode(String);
 
+/// Attach the gateway error code to `response` as a local extension and, when it is a valid header
+/// value, as `X-SMG-Error-Code`.
 pub fn attach_gateway_error_code<B>(response: &mut Response<B>, code: impl Into<String>) {
     let code_str = code.into();
     if let Ok(val) = HeaderValue::from_str(&code_str) {
@@ -128,6 +130,8 @@ pub fn create_error(
     response
 }
 
+/// The OpenAI `error.type` for `status`: `permission_error` for 403, `rate_limit_error` for 429,
+/// `server_error` for 5xx, else `invalid_request_error`.
 pub fn error_type_for_status(status: StatusCode) -> &'static str {
     match status {
         StatusCode::FORBIDDEN => "permission_error",

@@ -119,6 +119,7 @@ fn every_configuration_field_moves_the_fingerprint() {
     }
 }
 
+/// Both are the fingerprints these records had before the field was read: never update them.
 #[test]
 fn a_worker_with_no_pairing_protocol_keeps_its_earlier_fingerprint() {
     assert_eq!(

@@ -63,8 +63,8 @@ pub(crate) async fn connected_pair_in(
     .await
 }
 
-/// For SGLang, if `ready` lacks the `sglang-` version prefix, the plugin version and missing
-/// layouts that the default mock omits are supplied.
+/// For SGLang, if `ready` lacks the `sglang-` version prefix, the plugin's version and any of its
+/// layouts that `ready` lacks are supplied.
 pub(crate) async fn connected_pair_declaring_in(
     dir: &Path,
     runtime: RuntimeType,

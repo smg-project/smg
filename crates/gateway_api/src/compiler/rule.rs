@@ -26,6 +26,7 @@ use crate::{
 /// The largest compiled regular expression a route may ask for, in bytes.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
+/// Why a rule cannot be compiled.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum RuleError {
     #[error("invalid regular expression {pattern:?}: {reason}")]
@@ -51,6 +52,7 @@ pub enum RuleError {
 }
 
 impl RuleError {
+    /// The Gateway API reason for a route's `Accepted: False` condition.
     pub fn reason(&self) -> &'static str {
         match self {
             Self::IncompatibleFilters(_) => "IncompatibleFilters",
@@ -292,6 +294,8 @@ fn compile_filter(filter: &HTTPRouteFilter) -> Result<RouteFilter, RuleError> {
     }
 }
 
+/// Compile a `RequestMirror` ratio from `percent` or `fraction` (100% when neither is set);
+/// setting both is an error.
 pub fn compile_mirror_fraction(
     percent: Option<i32>,
     fraction: Option<Fraction>,
@@ -387,6 +391,7 @@ pub fn compile_rule_filters(
     Ok(compiled)
 }
 
+/// Compile the filters of one backend: only header modifiers apply there.
 pub fn compile_backend_filters(
     filters: Option<&[HTTPRouteFilter]>,
 ) -> Result<Vec<RouteFilter>, RuleError> {
@@ -402,6 +407,7 @@ pub fn compile_backend_filters(
     compile_filters(filters)
 }
 
+/// A `ReplacePrefixMatch` path change needs every match of its rule to be a prefix match.
 pub fn check_prefix_replacement(
     matchers: &[RequestMatcher],
     filters: &[RouteFilter],

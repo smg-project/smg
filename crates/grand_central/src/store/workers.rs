@@ -21,6 +21,8 @@ pub fn identity(key: &str, incarnation: u64) -> WorkerId {
     identity_of(fingerprint(key.as_bytes()), incarnation)
 }
 
+/// [`identity`] from the key's fingerprint, for a caller that holds it already (one pass over the
+/// URL gives the id and the row's placement key).
 pub fn identity_of(fingerprint: u64, incarnation: u64) -> WorkerId {
     let id = fingerprint ^ incarnation.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     WorkerId(if id == 0 { 1 } else { id })
@@ -37,6 +39,8 @@ pub enum WorkerStatus {
     Draining,
 }
 
+/// The prober's settings for one worker, from its registration (the row's own, else the
+/// deployment's defaults).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HealthPolicy {
     /// Consecutive failed probes before a ready worker leaves rotation;
@@ -68,6 +72,7 @@ pub struct Overload {
     pub waiting_requests: Option<u32>,
 }
 
+/// How a worker's signals reach its host (the row's `signals`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Signals {
     pub events: bool,
@@ -75,6 +80,7 @@ pub struct Signals {
     pub scrape_interval_ms: u32,
 }
 
+/// From where a worker is reachable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Reachability {
     #[default]
@@ -82,6 +88,8 @@ pub enum Reachability {
     Gateway(GatewayId),
 }
 
+/// The HTTP version a worker answered on a clear-text URL, as the registration that probed it
+/// found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HttpVersion {
@@ -91,9 +99,11 @@ pub enum HttpVersion {
     Http2,
 }
 
+/// What a worker's registration states about it; its row keeps these facts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkerFacts {
     pub key: String,
+    /// One value for every rank of a data-parallel engine (its one subscription), else `key`.
     pub engine: String,
     pub incarnation: u64,
     pub role: Role,
@@ -128,6 +138,7 @@ const LABEL_KEY_BYTES: usize = 128;
 
 impl WorkerFacts {
     pub const URL_BYTES: usize = URL_BYTES;
+    /// The most bytes a name may hold: a runtime, a zone or a model id.
     pub const NAME_BYTES: usize = 256;
     pub const LABEL_KEY_BYTES: usize = LABEL_KEY_BYTES;
     pub const LABEL_VALUE_BYTES: usize = 4_096;
@@ -207,6 +218,7 @@ impl WorkerFacts {
     }
 }
 
+/// What a registration's facts make of the row that stands under their key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerFactsChange {
     Unmoved,
@@ -233,7 +245,7 @@ pub(super) fn same_worker(old: &WorkerFacts, new: &WorkerFacts) -> bool {
 }
 
 /// A row's maker moves no revision and is no part of the facts; a caller that is not a row's maker
-/// changes nothing of the row there.
+/// changes nothing of the row at the membership door.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Registrant {
     #[default]
@@ -242,11 +254,13 @@ pub enum Registrant {
 }
 
 impl Registrant {
+    /// The most bytes a provider's name may hold: a label key's bound.
     pub const NAME_BYTES: usize = LABEL_KEY_BYTES;
+    /// The most bytes a provider's key for one worker may hold: a URL's bound.
     pub const KEY_BYTES: usize = URL_BYTES;
 
     /// The key may hold an address with a credential: no refusal, log line or metric label carries
-    /// it, and a key past its bound is refused, never shortened.
+    /// it, and a key past its bound is refused, never shortened, since two shortened keys can meet.
     pub fn provider(
         provider: impl Into<String>,
         key: impl Into<String>,
@@ -291,6 +305,8 @@ pub fn token(name: &str) -> bool {
             .all(|byte| byte.is_ascii_graphic() && byte != b',')
 }
 
+/// Why a provider's name and key make no maker: the part that breaks its rule, with the rule as a
+/// refusal says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProviderKeyError {
     #[error("{0}")]
@@ -299,6 +315,8 @@ pub enum ProviderKeyError {
     Key(&'static str),
 }
 
+/// A provider's name with its own key for one worker, each inside its rule:
+/// [`Registrant::provider`] alone makes one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProviderKey {
     provider: String,
@@ -315,6 +333,7 @@ impl ProviderKey {
     }
 }
 
+/// One worker as the store holds it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkerRow {
     pub id: WorkerId,
@@ -326,6 +345,7 @@ pub struct WorkerRow {
     pub maker: Registrant,
 }
 
+/// The facts of a row a patch (`PatchWorker`) may change; a field left `None` is kept.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkerPatch {
     pub labels: Option<BTreeMap<String, String>>,
@@ -333,6 +353,8 @@ pub struct WorkerPatch {
     pub overload: Option<Overload>,
 }
 
+/// What a membership write produced: the event `WatchWorkers` carries to the gateways and the
+/// replication stream to the standbys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MembershipChange {
     Registered {
@@ -372,6 +394,8 @@ impl MembershipChange {
         }
     }
 
+    /// The engine's membership event for this change; a status change is a health signal, not a
+    /// membership event, so it maps to none.
     pub fn as_lifecycle(&self) -> Option<Membership<'static>> {
         Some(match *self {
             Self::Registered { id } => Membership::Added(id),
@@ -383,6 +407,7 @@ impl MembershipChange {
         })
     }
 
+    /// The row the change is about (the new one of a replacement).
     pub fn id(&self) -> WorkerId {
         match *self {
             Self::Registered { id }
