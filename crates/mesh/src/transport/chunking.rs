@@ -22,7 +22,8 @@ pub fn next_generation() -> u64 {
     STREAM_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Tree repair pages must fit both `max_tree_repair_page_bytes` and a single chunk.
+/// Splits `value` into entries of at most `max_chunk_bytes`, all under one `generation`. A tree
+/// repair page must fit a single chunk; its sender caps it (`TREE_REPAIR_PAGE_BYTE_CAP`).
 pub fn chunk_value(
     key: String,
     generation: u64,

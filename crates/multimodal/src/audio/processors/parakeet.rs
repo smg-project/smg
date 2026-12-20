@@ -1,14 +1,5 @@
-//! Parakeet (Nemotron-H Omni) audio preprocessing.
-//!
-//! Port of vLLM's `ParakeetExtractor`. Audio is resampled to the configured
-//! rate and split into 30-second clips (a short tail is zero-padded to 0.1 s);
-//! each clip is pre-emphasized, framed by a centered, zero-padded STFT (512
-//! bins, hop 160, a 400-sample symmetric Hann window centered in each frame),
-//! mapped to Slaney mel power, logged with a `2^-24` guard and normalized per
-//! mel bin over its `samples / hop` valid frames (unbiased deviation). The
-//! engine receives each clip's valid frames as `(frames, n_mels)` rows with
-//! `audio_clip_frames`, and its encoder subsamples every clip 8x. Audio longer
-//! than vLLM's default decode limit of 600 s is refused, as vLLM refuses it.
+//! Parakeet (Nemotron-H Omni) audio preprocessing, a port of vLLM's `ParakeetExtractor`; audio past
+//! vLLM's default 600 s decode limit is refused, as vLLM refuses it.
 
 use std::{
     borrow::Cow,
@@ -44,15 +35,12 @@ const MAX_AUDIO_SECONDS: usize = 600;
 const TAIL_MIN_SECONDS: f64 = 0.1;
 const LOG_ZERO_GUARD: f32 = 1.0 / (1u32 << 24) as f32;
 const NORM_EPSILON: f32 = 1e-5;
-/// Stride-2 convolutions in the encoder's 8x subsampling.
 const SUBSAMPLING_STAGES: usize = 3;
 
-/// The `sound_config` field that keeps a model config off this port.
+/// Names the model config field that is missing or holds a value this processor does not support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParakeetConfigError {
-    /// A field the port reads is absent or not a count.
     Missing(&'static str),
-    /// A field differs from the value the port implements, or is a zero count.
     Unsupported(&'static str),
 }
 
@@ -72,10 +60,6 @@ impl Default for ParakeetAudioParams {
 }
 
 impl ParakeetAudioParams {
-    /// Read `sound_config.{sampling_rate,num_mel_bins}` from the model config,
-    /// refusing an encoder that does not subsample 8x with stride-2 kernel-3
-    /// convolutions or a config that overrides the extractor settings this
-    /// port implements.
     pub(crate) fn from_model_config(
         config: &serde_json::Value,
     ) -> Result<Self, ParakeetConfigError> {
@@ -125,7 +109,6 @@ impl ParakeetAudioParams {
         (target, len / target, tail)
     }
 
-    /// The sample counts of the clips an audio of `len` samples splits into.
     #[cfg(test)]
     fn clip_sizes(&self, len: usize) -> Vec<usize> {
         let (target, full, tail) = self.clip_layout(len);
@@ -137,12 +120,10 @@ impl ParakeetAudioParams {
     }
 }
 
-/// Encoder positions a clip of `frames` mel frames becomes after subsampling.
 pub(crate) fn parakeet_clip_tokens(frames: usize) -> usize {
     (0..SUBSAMPLING_STAGES).fold(frames, |n, _| if n == 0 { 0 } else { (n - 1) / 2 + 1 })
 }
 
-/// One 64-byte cache line of `f32` per bin: keeps `power` and a chunk's output rows inside 32 KiB L1d.
 const FRAMES_PER_CHUNK: usize = 16;
 const CHUNK_SIGNAL_LEN: usize = (FRAMES_PER_CHUNK - 1) * HOP_LENGTH + N_FFT;
 
@@ -153,8 +134,6 @@ struct ChunkFrames([f32; FRAMES_PER_CHUNK]);
 #[derive(Debug, Clone, Default)]
 pub struct ParakeetAudioProcessor {
     params: ParakeetAudioParams,
-    /// The tables and the FFT plan of `params`, built on the first clip and
-    /// shared by every clone of the processor.
     frontend: OnceLock<Arc<LogMelFrontend>>,
 }
 
@@ -286,8 +265,6 @@ impl ParakeetAudioProcessor {
         )
     }
 
-    /// The audio's samples at the frontend's rate: borrowed when the audio
-    /// is at it already, resampled otherwise.
     fn resampled<'a>(&self, decoded: &'a DecodedAudio) -> Result<Cow<'a, [f32]>, TransformError> {
         if decoded.sample_rate == 0 {
             return Err(TransformError::ShapeError(
@@ -326,7 +303,8 @@ impl AudioPreProcessor for ParakeetAudioProcessor {
     }
 }
 
-/// `torch.hann_window(WIN_LENGTH, periodic=False)` centered in an `N_FFT` frame, as `torch.stft` pads it.
+/// `torch.hann_window(WIN_LENGTH, periodic=False)` centered in an `N_FFT` frame, as `torch.stft`
+/// pads it.
 fn centered_window() -> Vec<f32> {
     let mut window = vec![0.0_f32; N_FFT];
     let offset = (N_FFT - WIN_LENGTH) / 2;
@@ -337,13 +315,9 @@ fn centered_window() -> Vec<f32> {
     window
 }
 
-/// What the log-mel frontend needs beside the samples, built once per
-/// configuration: the centered window, the filter bank with the bin band
-/// each filter's weight lies in, and the FFT plan.
 struct LogMelFrontend {
     n_mels: usize,
     window: Vec<f32>,
-    /// `n_mels` rows of `N_FFT / 2 + 1` weights.
     filters: Vec<f32>,
     /// Per filter, the half-open bin range outside which its weight is zero.
     bands: Vec<(usize, usize)>,
@@ -381,7 +355,6 @@ impl LogMelScratch {
     }
 }
 
-/// Largest `n_mels` and FFT scratch kept in thread-local `LogMelScratch`.
 const MAX_KEPT_MELS: usize = 1024;
 const MAX_KEPT_FFT_SCRATCH: usize = 65_536;
 
@@ -725,10 +698,8 @@ mod tests {
             samples: vec![0.0; seconds * 16_000 + 1],
             sample_rate: 16_000,
         };
-        // The ref engine's 600 s decode cap.
         assert!(processor.preprocess_decoded_clips(&[&audio(600)]).is_err());
         assert!(processor.preprocess_decoded_clips(&[&audio(1)]).is_ok());
-        // A clip far past the cap at another rate is refused before resampling.
         let hour_at_48k = DecodedAudio {
             samples: vec![0.0; 3600 * 48_000],
             sample_rate: 48_000,
@@ -738,14 +709,11 @@ mod tests {
 
     #[test]
     fn counts_tokens_like_the_encoder_subsampling() {
-        // 10 s, 30 s and the 15.95 s reference clip.
         assert_eq!(parakeet_clip_tokens(1000), 125);
         assert_eq!(parakeet_clip_tokens(3000), 375);
         assert_eq!(parakeet_clip_tokens(1595), 200);
     }
 
-    /// The computation this file replaced, kept here as the bit-identity
-    /// reference: one clip at a time, the window and the plan built per call.
     fn frame_by_frame_reference(
         processor: &ParakeetAudioProcessor,
         decoded: &DecodedAudio,
@@ -794,7 +762,6 @@ mod tests {
 
     fn frame_by_frame_log_mel(clip: &[f32], mel_filters: &[f32], n_mels: usize) -> Vec<f32> {
         let half = N_FFT / 2;
-        // Pre-emphasis, then the centered STFT's zero padding of half a frame on each side.
         let mut signal = vec![0.0_f32; clip.len() + N_FFT];
         for (t, &x) in clip.iter().enumerate() {
             signal[half + t] = if t == 0 {
@@ -831,7 +798,6 @@ mod tests {
         out
     }
 
-    /// Sample counts spanning sub-tail padding, chunk boundaries, and multi-clip splits.
     fn waveform_corpus() -> Vec<(String, DecodedAudio)> {
         test_support::waveform_corpus(&[
             1, 1600, 2400, 2560, 2720, 4800, 4960, 5120, 16_000, 480_000, 480_800, 961_600,
@@ -990,7 +956,6 @@ mod tests {
             clone.frontend.get().expect("shared")
         ));
     }
-    /// Pins that `LogMelScratch` above its `n_mels` cap is dropped, not kept.
     #[test]
     fn a_log_mel_scratch_above_its_bound_is_not_kept() {
         std::thread::spawn(|| {
@@ -1009,7 +974,6 @@ mod tests {
         .join()
         .unwrap();
     }
-    /// Pins that `LogMelScratch` survives in-bound `n_mels` alternation with exact capacity.
     #[test]
     fn log_mel_scratch_survives_in_bound_n_mels_alternation() {
         std::thread::spawn(|| {
@@ -1057,7 +1021,6 @@ mod tests {
                     "out-of-bound n_mels must still drop scratch"
                 );
             });
-            // Non-doubling fft_scratch growth (300 -> 512) must stay exact, not double to 600.
             p600.preprocess_decoded_clips(&[&clip]).unwrap();
             LOG_MEL_SCRATCH.with(|slot| {
                 let mut guard = slot.borrow_mut();

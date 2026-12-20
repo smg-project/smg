@@ -27,8 +27,8 @@ use crate::{
     worker::{EngineDial, WorkerSpec},
 };
 
-/// Probe gRPC first without the key, and send the key over HTTP only after a keyless probe succeeds
-/// on that version.
+/// For a bare address with a key, probe gRPC first without the key, and send the key over HTTP only
+/// after a keyless probe succeeds on that version.
 pub struct DetectConnectionModeStep;
 
 enum HttpVersionPolicy {

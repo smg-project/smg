@@ -41,8 +41,9 @@ impl Capacity {
     }
 }
 
-/// Indexed by engine index (the `dp_rank` `get_loads` numbers by); 0 states none. Split across
-/// `width` ranks as `warmup_inputs` splits it: rounded down, at least one slot.
+/// Indexed by engine index (the `dp_rank` `get_loads` numbers by); 0 states none. The handshake's
+/// `max_num_seqs` is in the launcher flag's units (the SGLang plugin multiplies it by the width),
+/// so either splits across `width` ranks as SGLang's `warmup_inputs` does: rounded down, min one.
 pub(crate) fn rank_windows(engines: &[ConnectedEngine], launcher: i32, width: u64) -> Vec<i32> {
     let share = |total: u64| match total {
         0 => 0,

@@ -276,6 +276,7 @@ fn a_deferred_seek_turned_later_in_the_same_locked_pass_does_not_evict() {
         spec.pool().unbooking.set(false);
 
         spec.pool().free.set(1);
+        // The first booking fails, so head is handed back deferred and a later step turns it.
         spec.pool().loses.set(1);
         assert!(tickets.let_go(gateway, &spec, now));
         assert_eq!(
@@ -302,6 +303,7 @@ fn a_deferred_seek_turned_later_in_the_same_locked_pass_does_not_evict() {
 
         let sweep_at = now + TERMS.queue_timeout + DISPATCH_TTL;
         spec.pool().free.set(1);
+        // The first booking fails, so head is handed back deferred and a later step turns it.
         spec.pool().loses.set(1);
         tickets.sweep(&spec, sweep_at);
         assert_eq!(
@@ -589,6 +591,7 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
 
     let wrapped = PanicOnSecondRefresh {
         spec,
+        // Each order refreshes in hand_owed, then in wake_all: call 4 is wake_all's second order.
         panic_on_call: Cell::new(4),
         calls: Cell::new(0),
     };

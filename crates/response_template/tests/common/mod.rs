@@ -59,8 +59,8 @@ pub fn read_jsonl(dir: &Path, name: &str) -> Vec<Value> {
         .collect()
 }
 
-/// A gap in the shard numbers panics: a shard left out of a commit would otherwise drop its rows,
-/// and every later shard's, unnoticed.
+/// A gap in the shard numbers panics: a shard left out of a commit would otherwise drop its rows
+/// unnoticed.
 pub fn jsonl_files(name: &str, entries: impl IntoIterator<Item = String>) -> Vec<String> {
     let (mut single, mut shards) = (None, Vec::new());
     for entry in entries {

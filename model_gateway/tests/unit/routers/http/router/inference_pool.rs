@@ -470,7 +470,7 @@ async fn retry_stays_inside_pool_and_ledger_does_not_retry_sole_pool_worker() {
     assert_eq!(hits_b.load(Ordering::SeqCst), 4);
     assert_eq!(hits_c.load(Ordering::SeqCst), 0);
 
-    // AttemptLedger::settle must see 0 other workers in pool-sole and not retry A.
+    // AttemptLedger::settle must see no other worker in pool-sole and not retry its 500 worker.
     let (url_sole, hits_sole) =
         fixed_status_upstream(&paths, StatusCode::INTERNAL_SERVER_ERROR).await;
     let mut sole_router = streaming_router(

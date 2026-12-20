@@ -22,6 +22,7 @@ struct EventTypeOnly<'a> {
     event_type: Cow<'a, str>,
 }
 
+/// Runs a bidirectional WebSocket proxy between a client and upstream.
 pub async fn run_ws_proxy(
     client_ws: WebSocket,
     upstream_url: &str,
@@ -42,6 +43,7 @@ pub async fn run_ws_proxy(
     .await
 }
 
+/// [`run_ws_proxy`] that calls `on_send` just before it dials the upstream.
 pub async fn run_ws_proxy_on_send(
     client_ws: WebSocket,
     upstream_url: &str,
@@ -229,8 +231,8 @@ async fn forward_upstream_to_client(
     }
 }
 
-/// `error` events go through [`error::sanitize_error_body`] because `error.message` may name the
-/// operator's provider organization and project.
+/// `error` and transcription-failure events go through [`error::sanitize_error_body`] because
+/// `error.message` may name the operator's provider organization and project.
 fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
     let Ok(ev) = serde_json::from_str::<EventTypeOnly>(text) else {
         return Cow::Borrowed(text);

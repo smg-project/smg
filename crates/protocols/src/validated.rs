@@ -639,6 +639,8 @@ impl std::fmt::Display for BrokenGzip {
 #[cfg(feature = "axum")]
 impl std::error::Error for BrokenGzip {}
 
+/// Each member costs a decoder of its own however few bytes it holds, a cost no byte limit counts,
+/// so a body of more members is refused as a broken stream.
 #[cfg(feature = "axum")]
 const MOST_GZIP_MEMBERS: usize = 64;
 

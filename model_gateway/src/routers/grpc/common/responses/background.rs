@@ -786,6 +786,8 @@ impl BackgroundStream {
         self.slot.id()
     }
 
+    /// A sender that relays events to `client` and keeps draining them after the client leaves, so
+    /// the work can finish and store its result.
     #[expect(
         clippy::disallowed_methods,
         reason = "the relay lives exactly as long as the stream's task holds its sender"

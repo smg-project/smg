@@ -7,11 +7,14 @@ use crate::codec::OpaqueValue;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
+/// What a KV connector recorded since its last report: sample lists keyed as the connector keys
+/// them or, for an engine that stacks connectors, each named connector's own stats.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KvTransferStats {
     series: BTreeMap<String, KvTransferSeries>,
 }
 
+/// One keyed entry of [`KvTransferStats`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum KvTransferSeries {
     Samples(Vec<f64>),
@@ -19,6 +22,8 @@ pub enum KvTransferSeries {
 }
 
 impl KvTransferStats {
+    /// The stats as the engine sent them: a map of sample lists (a lone number counts as one
+    /// sample) or of named connectors' maps; any value but a map reads as empty.
     pub fn from_wire(value: &OpaqueValue) -> Self {
         let OpaqueValue::Map(entries) = value else {
             return Self::default();
@@ -42,6 +47,8 @@ impl KvTransferStats {
         Self { series }
     }
 
+    /// The inverse of [`Self::from_wire`]: the stats in the engine's wire shape, as a mock engine
+    /// puts them under `kv_connector_stats`.
     pub fn to_wire(&self) -> OpaqueValue {
         OpaqueValue::Map(
             self.series
@@ -59,12 +66,14 @@ impl KvTransferStats {
         )
     }
 
+    /// Sets the sample list under `key`, in the order recorded, replacing what the key held.
     pub fn with_samples(mut self, key: &str, samples: Vec<f64>) -> Self {
         self.series
             .insert(key.to_string(), KvTransferSeries::Samples(samples));
         self
     }
 
+    /// Sets a stacked connector's stats under `name`, replacing what the key held.
     pub fn with_connector(mut self, name: &str, stats: Self) -> Self {
         self.series
             .insert(name.to_string(), KvTransferSeries::Connector(stats));
@@ -96,6 +105,7 @@ impl KvTransferStats {
         }
     }
 
+    /// The samples under `key`, when the key holds a sample list.
     pub fn samples(&self, key: &str) -> Option<&[f64]> {
         match self.series.get(key)? {
             KvTransferSeries::Samples(samples) => Some(samples),
@@ -103,8 +113,8 @@ impl KvTransferStats {
         }
     }
 
-    /// Mirrors the line the engine's frontend logs after `KV Transfer metrics: `; the failure count
-    /// sums every `num_failed_*` series, the expiry count stands apart.
+    /// One connector's line mirrors the engine frontend's after `KV Transfer metrics: `; the
+    /// failure count sums every `num_failed_*` series, the expiry count stands apart.
     pub fn summary(&self) -> String {
         let stacked: Vec<String> = self
             .series

@@ -2,6 +2,8 @@
 /// (replays start at the sequence asked for, so duplicates sit just below the cursor).
 pub(crate) const RESTART_WINDOW: u64 = 1_024;
 
+/// An unrecovered gap up to this keeps the rank's blocks: the engine still holds most of them
+/// and never re-sends their stores.
 pub(crate) const GAP_CLEAR_THRESHOLD: u64 = 1_024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -62,6 +62,8 @@ pub(crate) use worker::Verdicts;
 const CROSSED: u64 = 1;
 /// Held bands seeing this bit must enter the queue without passing any waiting ticket.
 const WAITS: u64 = 1 << BandEntries::LEVELS;
+/// A reserve or a right to evict keeps this bit set for the limits' lifetime, so bands are checked
+/// even when every level is open.
 const BANDED: u64 = WAITS << 1;
 const BEFORE_COUNT: u64 = BANDED << 1;
 /// Each publication advances the high bits, even a close over an already closed level.
@@ -221,7 +223,7 @@ impl LoadLimitRule {
     /// Returns use, ceiling and the host's sends in that use for share accounting. Supply the
     /// worker's rank range and signal row. Only a running-window limit consults `worker`.
     /// `None` means a required fresh field or signal is missing or signal capacity is nonpositive.
-    /// See [`OwnLimit::RunningWindow`] for the window exception.
+    /// Under a running-window limit, a worker with no running window counts with no ceiling.
     ///
     /// # Invariants
     /// - Load inputs are nonnegative. Where ends are tracked, subtract ended sends per rank at
@@ -1280,8 +1282,8 @@ impl AheadState {
         }
     }
 
-    /// Decrement before any completion sink. Restore the unit when due in the same transfer
-    /// so readers cannot miss it (see [`AheadState`]).
+    /// Decrement before any completion sink. Restore the unit, due only from the last guard while
+    /// the booking stays unsent and active, in the same transfer so readers cannot miss it.
     pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
         let load = &self.0.member.load;
         let ended = {
@@ -2321,9 +2323,9 @@ impl Admitted {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
                     if !held.holds(worker) {
-                        // The last list asked wins, even an older registration. While unready it
-                        // does not count. After its list drops, a whole pass can restore the current
-                        // object. A sweep reads no report, so a later snapshot must supply it.
+                        // The last list asked wins, even an older registration; unready, it does
+                        // not count. After its list drops, a whole pass can restore the current
+                        // object. A sweep reads no report: a later snapshot must supply it.
                         rebind_held(held, worker, key, wake, by_url, expiries);
                     }
                     held
@@ -2345,7 +2347,7 @@ impl Admitted {
         self.restated(&mut kept, Update::Join(loads), clock, now)
     }
 
-    /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; hold `kept` through count and
+    /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
     /// latch publication to serialize with restates.
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
@@ -3256,6 +3258,7 @@ pub(crate) struct PutOutCount<'a> {
     pub(crate) count: u64,
 }
 
+/// Outcome for a held-band request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AdmissionResult {
@@ -3267,6 +3270,7 @@ pub enum AdmissionResult {
     BandFull,
 }
 
+/// A held-band count from [`admission_counts`](crate::engine::InProcess::admission_counts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AdmissionCount<'a> {
@@ -3276,6 +3280,7 @@ pub struct AdmissionCount<'a> {
     pub count: u64,
 }
 
+/// Per-model [load limit use](crate::engine::InProcess::admission_load_limits).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct AdmissionLoadLimitUse<'a> {

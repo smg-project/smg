@@ -15,19 +15,22 @@ use crate::{
 
 const HEAD_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The callback must return `Unavailable` when no healthy worker exists, then `AtCapacity` without
-/// running its policy: a policy such as cache-aware routing commits state when selecting.
+/// The [`PrefillAdmission::admit`] callback must return `Unavailable` when no healthy,
+/// model-matching worker exists, then `AtCapacity` without running its policy: a policy such as
+/// cache-aware routing commits state when selecting.
 pub enum PrefillAdmissionAttempt<T> {
     Selected(PrefillSelection<T>),
     AtCapacity,
     Unavailable,
 }
 
+/// A selected worker and the caller-owned value associated with it.
 pub struct PrefillSelection<T> {
     worker: Arc<dyn Worker>,
     value: T,
 }
 
+/// Capacity view supplied to a worker selection attempt.
 pub struct PrefillSelectionContext<'a> {
     max_inflight_requests_per_worker: usize,
     selection_allowed: bool,
@@ -35,8 +38,8 @@ pub struct PrefillSelectionContext<'a> {
 }
 
 impl PrefillSelectionContext<'_> {
-    /// `false` for a new request while an older one is queued, so it can still detect `Unavailable`
-    /// but cannot run its policy or bypass the queue.
+    /// `false` for a new request while an older one is queued, so the callback can still detect
+    /// `Unavailable` but cannot run its policy or bypass the queue.
     pub fn has_capacity(&self, worker: &Arc<dyn Worker>) -> bool {
         self.selection_allowed && worker.load() < self.max_inflight_requests_per_worker
     }
@@ -58,12 +61,14 @@ pub enum PrefillAdmissionRejection {
     Unavailable,
 }
 
+/// A successful Prefill admission: the caller's selected value and the slot reserved for it.
 #[must_use = "dropping the result releases the Prefill reservation"]
 pub struct AdmittedPrefill<T> {
     pub selected: T,
     pub reservation: PrefillReservation,
 }
 
+/// One Router-local Prefill slot on a specific worker.
 #[must_use = "the reservation must be held until the Prefill phase ends"]
 pub struct PrefillReservation {
     inner: Arc<PrefillAdmissionInner>,
@@ -84,6 +89,8 @@ impl Drop for PrefillReservation {
     }
 }
 
+/// The Prefill load one client request holds from its selection until its prefill is sent, when
+/// `sent` turns it into a [`PrefillLoadGuard`].
 #[must_use = "the load is sent where the prefill goes out, or dropped where it never does"]
 pub struct PrefillAhead {
     /// The worker's count and, with admission, its slot. Released first.
@@ -133,6 +140,7 @@ impl PrefillAhead {
     }
 }
 
+/// The Prefill load held for one client request, from its prefill's send on (`PrefillAhead::sent`).
 pub enum PrefillLoadGuard {
     Admission {
         _reservation: Arc<PrefillReservation>,
@@ -196,6 +204,8 @@ impl PrefillLoadGuard {
     }
 }
 
+/// A candidate-selection error that can also mean "every eligible Prefill worker is at its limit",
+/// which makes the request wait instead of fail.
 pub trait PrefillCandidateError {
     fn is_at_capacity(&self) -> bool;
 }
@@ -206,6 +216,7 @@ impl<E: PrefillCandidateError + ?Sized> PrefillCandidateError for Box<E> {
     }
 }
 
+/// Why `acquire_prefill` could not reserve Prefill capacity.
 pub enum PrefillAcquireError<E> {
     Candidate(E),
     Rejected(PrefillAdmissionRejection),
@@ -286,6 +297,7 @@ where
     }
 }
 
+/// Router-local, strict FIFO admission for the Prefill phase of PD requests.
 #[derive(Clone)]
 pub struct PrefillAdmission {
     inner: Arc<PrefillAdmissionInner>,
@@ -456,6 +468,8 @@ impl PrefillAdmission {
         }
     }
 
+    /// Wakes the queue head to select again; call it after a worker registration, removal,
+    /// replacement or health change.
     pub fn notify_capacity_changed(&self) {
         if let Some(waiter) = self.inner.head_waiter() {
             waiter.notify.notify_one();

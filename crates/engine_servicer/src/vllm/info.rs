@@ -114,12 +114,12 @@ fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
     let data_parallel_size =
         i32::try_from(state.shared.rank_count(state.model.data_parallel_size)).unwrap_or(i32::MAX);
     let model = &state.model;
-    // Model dtype is the launcher's label (`torch.bfloat16`, the spelling PD pairing compares); the
-    // handshake's short form is only a fallback.
     let block_size = ready
         .map(|ready| i32::try_from(ready.block_size).unwrap_or(i32::MAX))
         .filter(|&size| size > 0)
         .unwrap_or(model.block_size);
+    // Model dtype is the launcher's label (`torch.bfloat16`, the spelling PD pairing compares); the
+    // handshake's short form is only a fallback.
     let model_dtype = Some(model.model_dtype.clone())
         .filter(|dtype| !dtype.is_empty())
         .or_else(|| ready.map(|ready| ready.dtype.as_str().to_string()))
@@ -235,7 +235,8 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
     })
 }
 
-/// `None` names rank 0; a rank past the connected ones has no entry.
+/// A `dp_rank` of `None` names rank 0; no entry before the engine connects or for a rank past the
+/// connected ones.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,

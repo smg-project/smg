@@ -57,8 +57,8 @@ struct Slot {
 }
 
 impl Values<'_> {
-    /// The opener ends the value at its word, before its sign: a model that runs on writes the word
-    /// first, and a stop at the sign would leave the word in the value.
+    /// A parameter's opener ends the value at its word, before its `=`: a model that runs on writes
+    /// the word first, and a stop at the `=` would leave the word in the value.
     fn text(&self) -> Slot {
         let mut excludes = vec![
             PARAMETER_CLOSE.to_string(),

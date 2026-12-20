@@ -1,5 +1,3 @@
-//! Follow the reader's thought boundaries before applying string stops.
-
 use std::sync::Arc;
 
 use llm_tokenizer::stop::{StopContext, StopSequenceDecoder};
@@ -8,7 +6,6 @@ use symphony::{Declared, Engine, Event, Events, Format, Input, Parser as _};
 
 use super::{asked, PromptReplay, Reading};
 
-/// The table before presentation options fold reasoning into content.
 #[derive(Debug)]
 pub(crate) struct StopRest {
     format: Arc<Format>,

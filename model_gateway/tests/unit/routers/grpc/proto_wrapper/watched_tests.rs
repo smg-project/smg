@@ -162,6 +162,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
     )
     .await;
     let (client, rx) = sse_channel();
+    // Counts polls of the wait `ClientGone::of` builds; keep the two the same.
     let polls = Arc::new(AtomicUsize::new(0));
     let client_gone = {
         let polls = Arc::clone(&polls);

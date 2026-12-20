@@ -9,6 +9,7 @@ use smg_worker::inference_pool::InferencePoolKey;
 /// control characters in model IDs, so scoped and unscoped keys for registered IDs cannot collide.
 pub const POOL_MODEL_SEPARATOR: char = '\x1f';
 
+/// A tree-sync model key borrowed from its parts: a model ID, alone or scoped to an InferencePool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopedTreeModelKey<'a> {
     pool: Option<&'a InferencePoolKey>,
@@ -28,6 +29,7 @@ impl<'a> ScopedTreeModelKey<'a> {
         self.model_id
     }
 
+    /// Returns the wire key, borrowing the model ID when unscoped and allocating it when scoped.
     pub fn to_cow(self) -> Cow<'a, str> {
         match self.pool {
             None => Cow::Borrowed(self.model_id),
@@ -45,6 +47,8 @@ impl fmt::Display for ScopedTreeModelKey<'_> {
     }
 }
 
+/// Returns the wire key of `model_id` scoped to `pool`, or `model_id` unchanged when `pool` is
+/// `None`.
 pub fn scoped_tree_model_key<'a>(
     pool: Option<&InferencePoolKey>,
     model_id: &'a str,
@@ -67,6 +71,7 @@ pub enum ParsedTreeModelKey<'a> {
     Malformed(&'a str),
 }
 
+/// Parses the wire format of [`scoped_tree_model_key`].
 pub fn parse_scoped_tree_model_key(key: &str) -> ParsedTreeModelKey<'_> {
     let Some((pool_part, model_id)) = key.split_once(POOL_MODEL_SEPARATOR) else {
         return ParsedTreeModelKey::Unscoped(key);

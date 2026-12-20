@@ -2188,6 +2188,8 @@ async fn a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes() {
         vec![(Some(0), 0), (Some(1), 0)]
     );
     let mut quiet_ranks_beats = Vec::new();
+    // Rank 0 publishes about every 10 ms, under the 20 ms tick, so a tick re-armed per batch
+    // would never fire.
     for sequence in 1..=80u64 {
         let block = i64::try_from(sequence).expect("a small sequence");
         lab.publish(0, sequence, &store_payload(1.0, &[block + 1], Some(block)))
@@ -3752,6 +3754,7 @@ async fn a_start_replay_ended_at_a_roll_is_not_reported_complete() {
     }
 }
 
+/// Runs in a process of its own: a parallel test's live dispatcher would hide the loss.
 #[test]
 fn a_thread_logs_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
     const NAME: &str = "kv_events::tests::\

@@ -73,6 +73,7 @@ const UNSUPPORTED_ENV: [(&str, &str); 5] = [
     ),
 ];
 
+/// Consul discovery's settings, resolved against the process environment.
 #[derive(Debug, Clone)]
 pub struct ConsulProviderConfig {
     url: Url,
@@ -111,6 +112,7 @@ impl fmt::Debug for Tls {
 }
 
 impl ConsulProviderConfig {
+    /// Resolves `config` against the process environment, refusing a setting it cannot honour.
     pub fn new(
         config: &ConsulDiscoveryConfig,
         roles: Option<Roles>,
@@ -250,6 +252,7 @@ impl ConsulProviderConfig {
         Ok(config)
     }
 
+    /// The resolved service URL, datacenter and reconciliation interval, without credentials.
     #[must_use]
     pub fn catalog_settings(&self) -> (&str, Option<&str>, Duration) {
         (

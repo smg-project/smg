@@ -1,5 +1,3 @@
-//! Load records from direct-ZMQ reports, retaining their receipt times.
-
 use std::{collections::VecDeque, time::Instant};
 
 use engine_zmq_client::protocol::EngineLoad as NativeLoad;

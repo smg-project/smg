@@ -216,12 +216,16 @@ async fn the_engine_id_read_asks_nothing_once_the_pool_revokes_plaintext() {
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use http::{header::AUTHORIZATION, HeaderMap};
+use tokio::sync::watch;
 
 use super::*;
 use crate::{
     connection::{
         backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
-        engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+        engine::{
+            AdminAnswer, EngineConnection, EngineConnectionCache, EngineConnector, HealthAnswer,
+            LoadRecordStream, ZmqLink,
+        },
         http_client::LazyHttpClient,
     },
     health::{
@@ -3966,6 +3970,312 @@ async fn test_flush_cache_all_redacts_credentialed_urls() {
     assert_eq!(result.failed.len(), 1);
     assert_eq!(result.failed[0].0, format!("http://***@{fail_addr}"));
     assert_eq!(raw_keys, vec![ok_url]);
+}
+
+#[derive(Debug)]
+struct FlushGate {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    entered: watch::Sender<usize>,
+    release: watch::Receiver<bool>,
+}
+
+/// An engine connection that carries the admin calls and counts the cache flushes it is
+/// asked for. The first `timed_out` of them time out, and each later one passes.
+#[derive(Clone, Debug, Default)]
+struct FlushedEngine {
+    flushes: Arc<AtomicUsize>,
+    timed_out: usize,
+    gate: Option<Arc<FlushGate>>,
+}
+
+impl FlushedEngine {
+    fn flushes(&self) -> usize {
+        self.flushes.load(Ordering::SeqCst)
+    }
+}
+
+fn unasked<T>() -> Result<T, tonic::Status> {
+    Err(tonic::Status::unimplemented("a flush asks no such call"))
+}
+
+#[async_trait]
+impl EngineConnection for FlushedEngine {
+    fn carries_admin_calls(&self) -> bool {
+        true
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        unasked()
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        unasked()
+    }
+
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        if let Some(gate) = &self.gate {
+            let now = gate.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.peak.fetch_max(now, Ordering::SeqCst);
+            gate.entered.send_modify(|n| *n += 1);
+            let mut release = gate.release.clone();
+            let _ = release.wait_for(|&go| go).await;
+            gate.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+        if self.flushes.fetch_add(1, Ordering::SeqCst) < self.timed_out {
+            return Err(tonic::Status::deadline_exceeded("the flush timed out"));
+        }
+        Ok(AdminAnswer {
+            success: true,
+            message: String::new(),
+        })
+    }
+
+    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        unasked()
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        unasked()
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unasked()
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unasked()
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _start_seq: u64,
+    ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+        unasked()
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        unasked()
+    }
+}
+
+fn shared_zmq_slot(engine: &FlushedEngine) -> Arc<EngineConnectionCache> {
+    let connection: Arc<dyn EngineConnection> = Arc::new(engine.clone());
+    Arc::new(EngineConnectionCache::new(tokio::sync::OnceCell::from(
+        connection,
+    )))
+}
+
+fn zmq_rank_workers_on(base: &str, shared: &Arc<EngineConnectionCache>) -> [Arc<dyn Worker>; 2] {
+    [0, 1].map(|rank| {
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Zmq)
+                .dp_config(rank, 2)
+                .shared_engine_connection(Arc::clone(shared))
+                .build(),
+        ) as Arc<dyn Worker>
+    })
+}
+
+/// The two rank workers of the ZMQ engine at `base`, with the one connection `engine`
+/// between them, as a registration builds them.
+fn zmq_rank_workers(base: &str, engine: &FlushedEngine) -> [Arc<dyn Worker>; 2] {
+    zmq_rank_workers_on(base, &shared_zmq_slot(engine))
+}
+
+/// A flush on the connection that the rank workers of a ZMQ engine share reaches every
+/// rank: each such engine is asked once, and each rank worker is named as flushed. The
+/// rank workers of a gRPC engine hold a connection each, and each is asked, as before.
+#[tokio::test]
+async fn a_fleet_flush_asks_a_shared_connection_once_and_names_each_rank_worker() {
+    let shared = [FlushedEngine::default(), FlushedEngine::default()];
+    let own = [FlushedEngine::default(), FlushedEngine::default()];
+    let registry = WorkerRegistry::new();
+    for (engine, base) in shared.iter().zip(["ipc:///tmp/a", "ipc:///tmp/b"]) {
+        for worker in zmq_rank_workers(base, engine) {
+            registry.register(worker).unwrap();
+        }
+    }
+    for (rank, engine) in own.iter().enumerate() {
+        let worker = BasicWorkerBuilder::new("grpc://engine:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+
+    let asked = |engines: &[FlushedEngine; 2]| [engines[0].flushes(), engines[1].flushes()];
+    assert_eq!(
+        (asked(&shared), asked(&own)),
+        ([1, 1], [1, 1]),
+        "the flushes asked of each shared connection, and of each connection of its own"
+    );
+    flushed.sort();
+    let all = [
+        "grpc://engine:9000@0",
+        "grpc://engine:9000@1",
+        "ipc:///tmp/a@0",
+        "ipc:///tmp/a@1",
+        "ipc:///tmp/b@0",
+        "ipc:///tmp/b@1",
+    ];
+    assert_eq!(flushed, all);
+    let mut named = result.successful;
+    named.sort();
+    assert_eq!(named, all);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+/// The one flush of a shared connection times out: each rank worker is named as failed,
+/// once, with that flush's error, and none as flushed, though a second flush would pass.
+#[tokio::test]
+async fn a_failed_flush_of_a_shared_connection_fails_each_rank_worker_once() {
+    let shared = FlushedEngine {
+        timed_out: 1,
+        ..Default::default()
+    };
+    let registry = WorkerRegistry::new();
+    for worker in zmq_rank_workers("ipc:///tmp/engine", &shared) {
+        registry.register(worker).unwrap();
+    }
+
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+
+    assert_eq!(
+        (result.successful.len(), result.failed.len(), flushed.len()),
+        (0, 2, 0),
+        "the rank workers named as flushed, those named as failed, and the flushed URLs"
+    );
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed[0].0, "ipc:///tmp/engine@0");
+    assert_eq!(failed[1].0, "ipc:///tmp/engine@1");
+    for (worker, err) in &failed {
+        assert!(
+            err.starts_with(&format!("flush_cache failed for worker {worker}: ")),
+            "error for {worker} must name its own URL: {err}"
+        );
+        assert!(err.contains("the flush timed out"), "{err}");
+    }
+    assert_eq!(shared.flushes(), 1);
+}
+
+#[tokio::test]
+async fn a_fleet_flush_during_zmq_rank_expansion_flushes_the_shared_connection_once() {
+    let engine = FlushedEngine::default();
+    let shared = shared_zmq_slot(&engine);
+    let source = Arc::new(
+        BasicWorkerBuilder::new("ipc:///tmp/engine")
+            .connection_mode(ConnectionMode::Zmq)
+            .shared_engine_connection(Arc::clone(&shared))
+            .build(),
+    );
+    let registry = WorkerRegistry::new();
+    registry.register(source).unwrap();
+    for worker in zmq_rank_workers_on("ipc:///tmp/engine", &shared) {
+        registry.register(worker).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+
+    assert_eq!(
+        engine.flushes(),
+        1,
+        "source and expanded ranks share one connection"
+    );
+    assert_eq!(
+        (
+            result.total_workers,
+            result.grpc_workers,
+            result.zmq_workers
+        ),
+        (3, 3, 0)
+    );
+    let all = [
+        "ipc:///tmp/engine",
+        "ipc:///tmp/engine@0",
+        "ipc:///tmp/engine@1",
+    ];
+    flushed.sort();
+    assert_eq!(flushed, all);
+    let mut named = result.successful;
+    named.sort();
+    assert_eq!(named, all);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_mixed_fleet_flush_holds_one_concurrency_cap_across_grpc_and_zmq() {
+    let (entered_tx, mut entered_rx) = watch::channel(0usize);
+    let (release_tx, release_rx) = watch::channel(false);
+    let gate = Arc::new(FlushGate {
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        entered: entered_tx,
+        release: release_rx,
+    });
+    let registry = WorkerRegistry::new();
+    for i in 0..MAX_CONCURRENT {
+        let engine = FlushedEngine {
+            gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        };
+        let grpc = BasicWorkerBuilder::new(format!("grpc://engine-{i}:9000"))
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(grpc)).unwrap();
+        let zmq = BasicWorkerBuilder::new(format!("ipc:///tmp/engine-{i}"))
+            .connection_mode(ConnectionMode::Zmq)
+            .shared_engine_connection(shared_zmq_slot(&engine))
+            .build();
+        registry.register(Arc::new(zmq)).unwrap();
+    }
+
+    let flush = WorkerManager::flush_cache_all_with_keys(&registry);
+    let driver = async {
+        let reached = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                entered_rx.wait_for(|&n| n >= MAX_CONCURRENT),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        if reached {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let held = gate.in_flight.load(Ordering::SeqCst);
+        let _ = release_tx.send(true);
+        (reached, held)
+    };
+    let ((result, flushed), (reached, held)) = tokio::join!(flush, driver);
+
+    assert!(
+        reached,
+        "timed out waiting for {MAX_CONCURRENT} concurrent flushes; observed peak {}",
+        gate.peak.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        held, MAX_CONCURRENT,
+        "in-flight flushes while held across mixed gRPC and ZMQ fleet"
+    );
+    assert!(
+        gate.peak.load(Ordering::SeqCst) <= MAX_CONCURRENT,
+        "peak concurrent flushes {} exceeded MAX_CONCURRENT ({MAX_CONCURRENT})",
+        gate.peak.load(Ordering::SeqCst)
+    );
+    assert_eq!(result.successful.len(), 2 * MAX_CONCURRENT);
+    assert_eq!(flushed.len(), 2 * MAX_CONCURRENT);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
 
 #[tokio::test]

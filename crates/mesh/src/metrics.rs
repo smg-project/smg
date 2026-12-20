@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 
+/// Initialize mesh metrics descriptions.
 pub fn init_mesh_metrics() {
     describe_gauge!(
         "router_mesh_peer_connections",
@@ -30,6 +31,7 @@ pub struct PeerConnection {
     peer: String,
 }
 
+/// Count a sync stream accepted from `peer` as open, until the returned value is dropped.
 pub fn peer_connection_opened(peer: &str) -> PeerConnection {
     gauge!("router_mesh_peer_connections",
         "peer" => peer.to_string()

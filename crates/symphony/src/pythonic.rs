@@ -25,12 +25,10 @@ pub enum Framing {
     List,
 }
 
-/// How a template writes a value: LFM2.5 as Python (`True`, `None`, a string in either quote); Olmo
-/// 3 through `tojson` (`true`, `null`, a string in double quotes); Llama 4 between double quotes,
-/// whatever its type. The grammar derived from the table writes the dialect's spelling; the
-/// assembler reads every spelling. Llama 4's quotes carry no type, so it reads a quoted value by
-/// the type the request's tool declares for the parameter ([`Declared`]), as a tagged value is
-/// read.
+/// How a template writes a value: LFM2.5 as Python, Olmo 3 through `tojson`, Llama 4 between
+/// double quotes whatever its type. The grammar writes the dialect's spelling; the assembler reads
+/// every spelling, and a value in Llama 4's quotes by the type the request's tool declares for the
+/// parameter ([`Declared`]), since those quotes carry no type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Values {
     Python,
@@ -57,6 +55,7 @@ impl Values {
     }
 }
 
+/// How a template spells its pythonic calls: how it frames them and how it writes a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dialect {
     pub framing: Framing,
@@ -64,22 +63,29 @@ pub struct Dialect {
 }
 
 impl Dialect {
+    /// Olmo 3: one call per line, each value as `tojson` writes it.
     pub const OLMO3: Self = Self {
         framing: Framing::OnePerLine,
         values: Values::Json,
     };
+    /// LFM2.5: a Python list of calls with Python values.
     pub const LFM2_5: Self = Self {
         framing: Framing::List,
         values: Values::Python,
     };
+    /// Llama 4: a Python list of calls, every value between double quotes.
     pub const LLAMA4: Self = Self {
         framing: Framing::List,
         values: Values::Quoted,
     };
+    /// LFM2.5-VL: a Python list of calls with Python values, every string between double quotes
+    /// with no escapes.
     pub const LFM2_5_QUOTED: Self = Self {
         framing: Framing::List,
         values: Values::QuotedStrings { quote: '"' },
     };
+    /// LFM2.5 base and small: a Python list of calls with Python values, every string between
+    /// single quotes with no escapes.
     pub const LFM2_5_SINGLE_QUOTED: Self = Self {
         framing: Framing::List,
         values: Values::QuotedStrings { quote: '\'' },
@@ -90,6 +96,8 @@ impl Dialect {
 /// declares is given back at its `(` already.
 const HOLD_CAP_BYTES: usize = 256 * 1024;
 
+/// The events of the pythonic calls in one region, each call with its own index from `first` and
+/// its id from the engine's [`CallIds`].
 #[derive(Clone, Debug)]
 pub struct Assembler {
     next_index: u32,
@@ -302,6 +310,8 @@ fn continues_a_name(c: char) -> bool {
 }
 
 impl Assembler {
+    /// An assembler for the calls of one region the table's markers frame, the first taking index
+    /// `first`, their ids counting from `ids`.
     pub fn new(first: u32, ids: CallIds, dialect: Dialect) -> Self {
         Self {
             next_index: first,
@@ -329,6 +339,7 @@ impl Assembler {
         }
     }
 
+    /// Append the next bytes of the region and push the events they complete.
     pub fn feed(&mut self, bytes: &str, declared: &Declared, out: &mut Events) {
         for c in bytes.chars() {
             self.take(c, declared, out);
@@ -358,6 +369,8 @@ impl Assembler {
         }
     }
 
+    /// The stream ended inside the region, cut or at the model's own stop: nothing is closed for
+    /// the model, so arguments cut short never look complete to a client.
     pub fn finish(mut self, out: &mut Events) {
         match std::mem::replace(&mut self.stage, Stage::Between) {
             Stage::Prose | Stage::Opening { .. } | Stage::Holding(_) => self.release_content(out),
@@ -685,8 +698,9 @@ impl Assembler {
             .values
             .verbatim_quote()
             .is_some_and(|quote| raw.starts_with(quote));
-        // The scan of that second reading: in the quote `raw` begins with, at depth 0, so one of
-        // the two `Some` arms below takes it and it is never read a third time.
+        // A value that went on behind the quote that closed it is read again as an open string with
+        // this scan: in the quote `raw` begins with, at depth 0, so one of the two `Some` arms
+        // below takes it and it is never read a third time.
         let open = Extent {
             quote: self.values.verbatim_quote(),
             escapes: false,
@@ -728,8 +742,8 @@ impl Assembler {
         literal(self.values, text).filter(|json| reads_back_as_an_argument(json))
     }
 
-    /// It is the one end that closes a call's object; a region's marker or the stream's end never
-    /// does.
+    /// The call's own `)` is the one end that closes its object; a region's marker or the stream's
+    /// end never does.
     fn end_call<'d>(&mut self, source: Text<'d>, out: &mut Events<'d>) {
         out.push(Event::ToolCallArguments {
             index: self.index,

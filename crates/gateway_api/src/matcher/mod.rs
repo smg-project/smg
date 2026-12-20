@@ -32,7 +32,7 @@ pub enum ListenerProtocol {
 pub enum PathMatcher {
     Exact(String),
     /// A trailing `/` on the value is ignored, as the Gateway API asks: `PathPrefix: /v2/` matches
-    /// `/v2`, `/v2/` and `/v2foo` does not.
+    /// `/v2`, `/v2/` and `/v2/foo`, not `/v2foo`.
     Prefix(String),
     Regex(Regex),
 }
@@ -82,6 +82,7 @@ impl ValueMatcher {
     }
 }
 
+/// The conditions of one match of a rule; all must hold.
 #[derive(Clone, Debug)]
 pub struct RequestMatcher {
     pub path: PathMatcher,
@@ -146,6 +147,7 @@ pub struct RouteTimeouts {
     pub backend_request: Option<Duration>,
 }
 
+/// Compiled retry policy of a rule (GEP-1731).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteRetry {
     pub codes: Vec<u16>,
@@ -153,6 +155,7 @@ pub struct RouteRetry {
     pub attempts: Option<u32>,
 }
 
+/// One rule of a route, shared by the matches it lists.
 #[derive(Clone, Debug)]
 pub struct CompiledRule {
     pub route: ObjectKey,
@@ -166,6 +169,7 @@ pub struct CompiledRule {
 }
 
 impl CompiledRule {
+    /// The redirect of the rule, when it answers with one instead of forwarding.
     pub fn redirect(&self) -> Option<&RequestRedirect> {
         self.filters.iter().find_map(|f| match f {
             RouteFilter::RequestRedirect(r) => Some(r),
@@ -173,6 +177,7 @@ impl CompiledRule {
         })
     }
 
+    /// All resolved `RequestMirror` filters on the rule, in order.
     pub fn mirrors(&self) -> impl Iterator<Item = &RequestMirror> {
         self.filters.iter().filter_map(|f| match f {
             RouteFilter::RequestMirror(m) => Some(m),
@@ -181,6 +186,7 @@ impl CompiledRule {
     }
 }
 
+/// One match of a rule, attached to a listener with the hostnames the route serves there.
 #[derive(Clone, Debug)]
 pub struct RouteEntry {
     pub rule: Arc<CompiledRule>,
@@ -346,12 +352,14 @@ impl HostIndex {
     }
 }
 
+/// The TLS settings of an `HTTPS` listener.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListenerTls {
     pub certificate_refs: Vec<ObjectKey>,
     pub client_validation: Option<CompiledClientValidation>,
 }
 
+/// A programmed listener of a Gateway with the route entries attached to it.
 #[derive(Clone, Debug)]
 pub struct CompiledListener {
     pub gateway: ObjectKey,
@@ -364,6 +372,7 @@ pub struct CompiledListener {
 }
 
 impl CompiledListener {
+    /// A listener with the given route entries attached.
     pub fn new(
         gateway: ObjectKey,
         name: String,
@@ -384,6 +393,8 @@ impl CompiledListener {
         }
     }
 
+    /// The number of route entries indexed on the listener, counting an entry once per hostname
+    /// bucket it sits in.
     pub fn indexed_entries(&self) -> usize {
         self.routes.len()
     }
@@ -406,6 +417,7 @@ impl CompiledListener {
     }
 }
 
+/// The listener, rule and match entry a request matched.
 #[derive(Clone, Copy, Debug)]
 pub struct RouteMatch<'a> {
     pub listener: &'a CompiledListener,
@@ -414,6 +426,8 @@ pub struct RouteMatch<'a> {
 }
 
 impl RouteMatch<'_> {
+    /// The value of the prefix match the request took, the input of a `ReplacePrefixMatch` path
+    /// change.
     pub fn matched_prefix(&self) -> Option<&str> {
         match &self.entry.matcher.path {
             PathMatcher::Prefix(prefix) => Some(match trim_prefix(prefix) {
@@ -425,6 +439,7 @@ impl RouteMatch<'_> {
     }
 }
 
+/// The routing table of every programmed listener.
 #[derive(Clone, Debug, Default)]
 pub struct RouteTable {
     listeners: Vec<CompiledListener>,
@@ -440,6 +455,8 @@ impl RouteTable {
         &self.listeners
     }
 
+    /// The listener a request on `port` for `host` lands on: the one whose hostname matches most
+    /// specifically.
     pub fn listener_for(&self, port: u16, host: &str) -> Option<&CompiledListener> {
         let host = hostname::normalize_host(host);
         self.listener_for_normalized(port, &host)

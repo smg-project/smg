@@ -425,8 +425,6 @@ impl std::fmt::Display for ProviderType {
     }
 }
 
-// ── Serde default helpers ────────────────────────────────────────────
-
 fn default_priority() -> u32 {
     DEFAULT_WORKER_PRIORITY
 }
@@ -953,7 +951,7 @@ impl std::fmt::Debug for WorkerSpec {
 
         // An address prints redacted because its userinfo can carry a credential; a rank is read
         // only when the address is its base, an `@` and digits, else the `@` and digits are
-        // userinfo and host.
+        // userinfo and host, or bytes of an IPC path.
         let url = if self.url_is_ranked() {
             Endpoint::redacted_str(url)
         } else {
@@ -2381,8 +2379,9 @@ impl WorkerLoadResponse {
         {
             return None;
         }
-        // Legacy usage can include reclaimable cache when idle or default to zero when omitted, so
-        // it must agree with the running count.
+        // Active usage counts transfers before decode starts; legacy usage can include reclaimable
+        // cache when idle or default to zero when omitted, so only it must agree with the running
+        // count.
         let ratio = rank.active_token_usage.unwrap_or(rank.token_usage);
         if !(0.0..=1.0).contains(&ratio)
             || (rank.active_token_usage.is_none() && (ratio == 0.0) != (rank.num_running_reqs == 0))

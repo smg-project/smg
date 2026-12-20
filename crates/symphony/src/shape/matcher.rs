@@ -8,6 +8,7 @@ use super::{Atom, Class, End, Pattern, Slot};
 /// The most a matcher holds undecided by default, in bytes; a pattern needing more is no match.
 pub const HOLD_CAP: usize = 8 * 1024;
 
+/// What the text fed so far says about the pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pending,
@@ -15,6 +16,7 @@ pub enum Verdict {
     NoMatch,
 }
 
+/// A match, in byte offsets of the text the matcher was fed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Match {
     end: usize,
@@ -33,6 +35,7 @@ impl Match {
         self.ending
     }
 
+    /// The bytes the run captured as `slot`, if a run did.
     pub fn span(&self, slot: Slot) -> Option<Range<usize>> {
         self.spans[slot_index(slot)].map(|(start, end)| start..end)
     }
@@ -252,6 +255,8 @@ impl<'p> Machine<'p> {
 }
 
 impl<'p> Matcher<'p> {
+    /// A matcher for `pattern` followed by one of `ends` (none: the pattern alone), at the start of
+    /// the text it is fed.
     pub fn new(
         pattern: &'p Pattern,
         ends: &'p [End],
@@ -284,6 +289,7 @@ impl<'p> Matcher<'p> {
         self
     }
 
+    /// Append the next bytes of the text and say what the text fed so far decides.
     pub fn feed(&mut self, text: &str) -> Verdict {
         self.held.push_str(text);
         if self.answer.is_none() {
@@ -302,6 +308,7 @@ impl<'p> Matcher<'p> {
         verdict
     }
 
+    /// No more text will come: the answer for the text fed.
     pub fn finish(&mut self) -> Verdict {
         if self.answer.is_none() {
             self.answer = Some(self.at_end());
@@ -355,6 +362,7 @@ impl<'p> Matcher<'p> {
         &self.held
     }
 
+    /// The bytes fed, taken back.
     pub fn into_held(self) -> String {
         self.held
     }
@@ -530,6 +538,8 @@ pub struct Suffix<'p> {
 }
 
 impl<'p> Suffix<'p> {
+    /// A search for `pattern` over a text whose first byte follows `before` (`None` at the start of
+    /// the output), with `word` the class `\b` reads.
     pub fn new(pattern: &'p Pattern, word: &'p Class, before: Option<char>) -> Self {
         Self {
             machine: Machine::new(compile(pattern, &[]), word),
@@ -541,12 +551,14 @@ impl<'p> Suffix<'p> {
         }
     }
 
+    /// Limits a match of this search to at most `cap` bytes; `None` lets it be any length.
     #[must_use]
     pub fn hold_cap(mut self, cap: Option<usize>) -> Self {
         self.cap = cap;
         self
     }
 
+    /// Append the next bytes of the text.
     pub fn feed(&mut self, text: &str) {
         for next in text.chars() {
             self.threads.push(Thread::at_start(self.at));

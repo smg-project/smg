@@ -505,6 +505,7 @@ impl Drop for Placed {
     }
 }
 
+/// `e2e_test/router/test_dp_routing.py` reads `dp_rank=<n>` or `dp_rank=None` off this line.
 fn rank_line(request_id: &str, pin: Option<i32>, rank: usize) -> String {
     let pin = pin.map_or_else(|| "None".to_string(), |pin| pin.to_string());
     format!("request {request_id}: dp_rank={pin}, ran on rank {rank}")
@@ -2068,12 +2069,14 @@ fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool
         || last.dp_rank_mask != current.dp_rank_mask
 }
 
-/// Rate noise is no change; a move of 5 % or 50 tokens per second is.
+/// Rate noise is no change; a move of 5 % or 50 tokens per second is, as in the engine servicer's
+/// relay.
 fn throughput_changed(last: f64, current: f64) -> bool {
     let delta = (last - current).abs();
     delta > 50.0 || delta > 0.05 * last.max(current)
 }
 
+// The engine servicer's relay figures (`crates/engine_servicer/src/kv_events.rs`).
 const LOAD_TICK: Duration = Duration::from_millis(100);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_BACKOFF: Duration = Duration::from_secs(5);

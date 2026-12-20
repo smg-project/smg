@@ -554,7 +554,7 @@ async fn file_search_completion_events_fire_before_output_item_done() {
 #[test]
 fn approval_request_item_id_source_uses_single_underscore() {
     // `normalize_tool_item_id_with_prefix` appends `_` internally, so the prefix argument must be
-    // the bare token; passing `"mcpr_"` emitted `mcpr__...` ids.
+    // the bare token; passing `"mcpr_"` would emit `mcpr__...` ids.
     assert_eq!(super::approval_request_item_id_source("fc_abc"), "mcpr_abc");
     assert_eq!(
         super::approval_request_item_id_source("call_xyz"),

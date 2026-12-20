@@ -175,7 +175,7 @@ struct GateFile {
     text: String,
 }
 
-/// `threshold` is read as a fraction with two digits after `0.`, so `0.4` is 40%.
+/// `threshold` is read as a fraction with up to two digits after `0.`, so `0.4` is 40%.
 fn thresholds(text: &str) -> Option<String> {
     let mut percents = Vec::new();
     for line in text.lines() {

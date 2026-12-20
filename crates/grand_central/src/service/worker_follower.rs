@@ -40,6 +40,7 @@ const QUICK_RETRY: Duration = Duration::from_secs(1);
 const QUICK_FOR: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
+/// A PEM file of the keeper's TLS dial.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PemFile {
@@ -48,6 +49,7 @@ pub struct PemFile {
 }
 
 impl PemFile {
+    /// The file at `path`, which its user set by `setting`.
     #[must_use]
     pub fn of(setting: &'static str, path: String) -> Self {
         Self { setting, path }
@@ -74,6 +76,7 @@ impl PemFile {
     }
 }
 
+/// Why a file is no root that a keeper's dial could use ([`PemFile::check_as_root`]).
 #[derive(Debug, thiserror::Error)]
 #[error("{setting} {path:?}{why}")]
 pub struct RootUnusable {
@@ -99,6 +102,7 @@ impl fmt::Display for RootFault {
     }
 }
 
+/// How a keeper reaches its controller.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct WorkerFollowerSettings {
@@ -119,12 +123,14 @@ pub struct Tls {
 }
 
 impl Tls {
+    /// The TLS of a dial that trusts `ca_cert` alone and sends `identity` where one is set.
     #[must_use]
     pub fn of(ca_cert: PemFile, identity: Option<ClientIdentity>) -> Self {
         Self { ca_cert, identity }
     }
 }
 
+/// A gateway's own certificate and the key of it.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ClientIdentity {
@@ -133,6 +139,7 @@ pub struct ClientIdentity {
 }
 
 impl ClientIdentity {
+    /// The identity of `cert` and its `key`.
     #[must_use]
     pub fn of(cert: PemFile, key: PemFile) -> Self {
         Self { cert, key }
@@ -167,6 +174,7 @@ async fn read(file: &PemFile) -> Result<Vec<u8>, DialError> {
 }
 
 impl WorkerFollowerSettings {
+    /// The settings of a keeper that dials `address` under `tls` and states `gateway_id`.
     #[must_use]
     pub fn of(address: String, tls: Option<Tls>, gateway_id: String) -> Self {
         Self {
@@ -177,6 +185,8 @@ impl WorkerFollowerSettings {
         }
     }
 
+    /// The settings with `engine`, whose spec in force the keeper states from its first dial, even
+    /// before [`LinkKeeper::read_pushes`] starts.
     #[must_use]
     pub fn with_engine(mut self, engine: &'static InProcess) -> Self {
         self.engine = Some(engine);
@@ -226,12 +236,16 @@ fn spawned(
     (task, stop)
 }
 
+/// What a host under a controller asks it through: the host's one [`Link`], which a request's ask
+/// and its reports ride, and the holder of the followed worker objects.
 #[non_exhaustive]
 pub struct UnderController<G> {
     pub link: Link,
     pub objects: Arc<Objects<G>>,
 }
 
+/// Where a host's requests find what they ask their controller through ([`UnderController`]), until
+/// the keeper that handed the cell out stops or is dropped.
 pub struct UnderControllerCell<G>(Arc<RwLock<Option<Arc<UnderController<G>>>>>);
 
 impl<G> Clone for UnderControllerCell<G> {
@@ -261,6 +275,8 @@ impl Drop for Cells {
     }
 }
 
+/// A host's side of its controller, whole: one task that keeps the host's one [`Link`] dialed and,
+/// on that link's channel, a store as the controller's watch tells it.
 pub struct LinkKeeper {
     link: Link,
     task: JoinHandle<()>,
@@ -323,6 +339,8 @@ impl LinkKeeper {
         &self.link
     }
 
+    /// A cell holding the keeper's link and `objects`, through which the host's requests ask the
+    /// controller; the keeper empties it when it stops or is dropped.
     #[must_use]
     pub fn under_controller<G: Generation>(
         &mut self,
@@ -392,8 +410,8 @@ impl Waits {
         }
     }
 
-    /// A leader whose lease renewal lands late ends each watch so and leads again with its next
-    /// renewal.
+    /// Also called at a watch the controller ended as no longer leader, however short: a leader
+    /// whose lease renewal lands late ends each watch so and leads again with its next renewal.
     fn quick_from(&mut self, now: Instant) {
         self.quick_until = now + QUICK_FOR;
         self.spread = true;

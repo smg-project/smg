@@ -63,6 +63,7 @@ fn a_list_that_kept_nobody_is_passed_over_once_while_its_word_stands() {
         let first = passed_over(engine, &members);
         assert!(first, "{name}, {size} workers: the pass");
         let behind = while_the_word_stands(|| {
+            // Prime the cache here: another test may have moved the word since the first pass.
             passed_over(engine, &members);
             [passed_over(engine, &members), passed_over(engine, &members)]
         });

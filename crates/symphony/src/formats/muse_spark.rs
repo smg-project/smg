@@ -45,8 +45,8 @@ pub fn muse_spark() -> Format {
         .with_layout(layout())
 }
 
-/// Mirrors the template's reader: the header captures `\b[^>]*?\bname="(?P<name>[^"]+)">`, and each
-/// parameter's value is read as JSON where it is JSON and as text otherwise.
+/// Mirrors the template's reader: the header captures `\b[^>]*?\bname="(?P<name>[^"]+)">`, and a
+/// value the tool does not type is read as JSON where it is JSON and as text otherwise.
 fn call_shape() -> CallShape {
     let not_gt = || none_of(">");
     CallShape {

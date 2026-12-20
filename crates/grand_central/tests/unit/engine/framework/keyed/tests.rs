@@ -815,8 +815,9 @@ fn a_scorer_that_writes_the_walk_with_no_bound_alone_is_walked_as_it_was() {
     assert_eq!(counts, (4, 4), "four targets");
 }
 
-/// A keyed lookup can renew a pin even during a total outage, so final pins and expiry times must
-/// agree after falling back to the whole decision.
+/// Both engines see the same requests and dispatches, a keyed miss falling back to the whole
+/// decision, so final pins and expiry times must agree. A keyed lookup can renew a pin even during
+/// a total outage.
 fn pins_followed(whole: &Engine, keyed: &Engine, capped: bool) -> (u32, u32) {
     let mut rows = pool(16, 31, 0, 0);
     let mut draw = Draw::new(33);
@@ -826,6 +827,7 @@ fn pins_followed(whole: &Engine, keyed: &Engine, capped: bool) -> (u32, u32) {
     let mut now = 1_000_000;
     for turn in 0..3_000_u64 {
         now += if turn % 211 == 210 {
+            // Past the manual preset's 4 h idle time and its sweep, so pins expire.
             15_000_000_000
         } else {
             1_000_000 * draw.below(90) as u64

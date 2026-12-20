@@ -136,7 +136,8 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
     })
 }
 
-/// `None` names the answer's first entry, rank 0; a rank past the connected ones has no entry.
+/// A `dp_rank` of `None` names rank 0; no entry before the engine connects or for a rank past the
+/// connected ones.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,

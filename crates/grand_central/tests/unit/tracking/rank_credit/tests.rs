@@ -1044,6 +1044,7 @@ fn a_settle_at_the_far_bound_lets_go_in_one_exact_step_past_the_counts_width() {
     let discards = discards
         .into_iter()
         .flat_map(|gone| (0..3).map(move |form| (gone, form)));
+    // Forms 4 and 5 state 2^48 - 1 and 2^49 - 1 tokens in all: a plain sum overflows at both.
     let more = [(73_728, 3), (147_456, 3), (131_073, 4), (262_146, 5)];
     for (gone, form) in discards.chain(more) {
         let every = FOLDED + gone + RANK_CREDIT_KEPT;
@@ -1081,6 +1082,7 @@ fn a_settle_at_the_far_bound_lets_go_in_one_exact_step_past_the_counts_width() {
 fn a_read_beside_a_settle_at_the_far_bound_finds_one_end_of_its_step() {
     const EVERY: u64 = 49_152 + 147_456 + RANK_CREDIT_KEPT;
     let sends: Vec<_> = (1..=EVERY).map(|at| (at, SendSize::stated(1))).collect();
+    // Four rows, so a reader that misses one settle still sees a two-step settle at another.
     for _ in 0..4 {
         let row = RankCredit::default();
         for (run, sends) in sends.chunks(RANK_CREDIT_KEPT as usize).enumerate() {

@@ -21,6 +21,7 @@ pub(super) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) ->
     worker.any_model(&mut |card| pick(&card.id)) || pick(worker.model_id())
 }
 
+/// A routing pool, set by a worker's transport and role, with external providers in a pool apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoutingPool {
     HttpRegular,
@@ -67,6 +68,8 @@ impl RoutingPool {
     }
 }
 
+/// Counts of one inference pool's regular HTTP and gRPC workers, and whether the pool shows more
+/// than one model.
 #[derive(Debug, Default)]
 pub struct InferencePoolCounts {
     http: usize,
@@ -125,6 +128,8 @@ impl InferencePoolCounts {
     }
 }
 
+/// A generation's workers sorted into routing pools, with their counts, built whole before any
+/// request reads it.
 pub struct RoutingSnapshot {
     members: Workers,
     pools: [Workers; RoutingPool::COUNT],
@@ -267,6 +272,8 @@ impl RoutingSnapshot {
         self.pool_summaries[pool.index()].as_ref()
     }
 
+    /// The workers of `pool` on `runtime` over `connection`, in the pool's order; empty when there
+    /// are none.
     pub fn pool_on(
         &self,
         pool: RoutingPool,
@@ -278,6 +285,7 @@ impl RoutingSnapshot {
             .unwrap_or(&self.empty)
     }
 
+    /// The wire [`Self::pool_on`] files `worker` under: its runtime and its transport.
     pub fn wire_of(worker: &dyn Worker) -> (RuntimeType, ConnectionMode) {
         (
             worker.metadata().spec.runtime_type,
@@ -285,6 +293,8 @@ impl RoutingSnapshot {
         )
     }
 
+    /// The workers of `pool` at `base_url`, each rank of a data-parallel engine, in the pool's
+    /// order.
     pub fn ranks_at(&self, pool: RoutingPool, base_url: &str) -> &[Arc<dyn Worker>] {
         self.ranks[pool.index()]
             .get(base_url)
@@ -303,6 +313,8 @@ impl RoutingSnapshot {
         self.scoped.get(key)
     }
 
+    /// Whether the snapshot's workers show more than one model, a worker without a model counting
+    /// as `unknown`.
     pub fn several_models(&self) -> bool {
         self.several_models
     }

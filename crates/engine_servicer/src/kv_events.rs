@@ -1,156 +1,11 @@
-//! `SubscribeKvEvents`: an engine's ZMQ KV-cache event publishers relayed into
-//! gRPC streams through one [`KvEventRelay`] per engine.
-//!
-//! An engine runs one publisher per data-parallel rank (rank `r` on the base
-//! port plus `r`, its replay socket laid out the same way, its own sequence
-//! counter), and the relay follows every rank ([`RankSource`], derived from
-//! the engine's data-parallel width as the Python relay's `rank_sources`
-//! derives them): one SUB socket, one window and one cursor per rank, and
-//! every batch stamped with its socket's rank (the socket's rank wins over
-//! what the payload names, as in the Python relay). Each rank's own sequence
-//! numbers are kept, which is what the gateway's per-rank admission cursors
-//! expect. A subscription's `start_sequence_number` names one rank's
-//! sequence (the request carries one cursor): a relay over one rank resumes
-//! after it from its window; a relay over several ranks refuses it with
-//! `OUT_OF_RANGE`, since the other ranks' cursors are unknown to it and
-//! nothing below a cursor the gateway holds may be resent on a fresh stream
-//! (the gateway reads that as a publisher restart), so the gateway clears
-//! the worker and resubscribes from zero, which is served from every rank's
-//! window or from a state snapshot whose chunks are stamped at each rank's
-//! own cursor: a resync per reconnect, lossless, until the request carries
-//! a cursor per rank.
-//!
-//! The relay subscribes to the publishers once, for the servicer's lifetime,
-//! when the servicer starts serving (so it sees the engine from its first
-//! batch, and a servicer that outlives a gateway outage or restarts beside a
-//! warm engine is not blind until eviction; `SMG_KV_EVENT_RELAY_START=lazy`
-//! defers the subscription to the first `SubscribeKvEvents` for a
-//! memory-constrained host). The servicer starts minutes before the engine
-//! binds its publisher, so the relay knocks on the endpoint's port every
-//! second (`DIAL_INTERVAL`, a plain connect) until it is bound, then joins
-//! over ZMQ, and the subscription lands within a second of the bind, before
-//! the engine's handshake; the lifecycle owner
-//! reads [`KvEventRelay::subscribed`] and holds its planned warm-up until
-//! then, so the warm-up's batches are the first the history records. The
-//! relay keeps what it relays in a bounded [`History`]
-//! (the last
-//! `SMG_KV_EVENT_HISTORY_BATCHES` batches, 10,000 by default like the
-//! engines' own `buffer_steps`, within `SMG_KV_EVENT_HISTORY_BYTES`, 256 MiB
-//! by default) and folds every batch into a record of the engine's live
-//! blocks per rank ([`LiveState`]). A `SubscribeKvEvents` call is served
-//! from them:
-//!
-//! - `start_sequence_number` is the last sequence the gateway applied. Inside
-//!   the window, the batches after it come first, then live events; below
-//!   the window (or beyond the newest sequence, which means another publisher
-//!   incarnation) the call fails with `OUT_OF_RANGE`, and the gateway clears
-//!   and resubscribes from zero. A relay that started after the publisher
-//!   holds no history from before its start, so a cursor from before it is
-//!   `OUT_OF_RANGE` too.
-//! - zero means no cursor. When the window holds every batch the publisher
-//!   ever numbered (it starts at 0, nothing lost or evicted) the subscriber
-//!   gets all of it, which is the publisher's whole state. Once the window no
-//!   longer starts there (it rolled past its caps, has a hole, or the relay
-//!   started after the publisher) the subscriber gets a state snapshot
-//!   instead: the live blocks as the relay recorded them, cut at the last
-//!   relayed sequence under the same lock that admits batches, sent as
-//!   chunks marked `KvSnapshotChunk` with consecutive sequence numbers
-//!   ending at that cut (chunk 0 begins with `AllBlocksCleared`, the stores
-//!   follow parents first), then live events from the next sequence: no
-//!   gap, no duplicate. The gateway applies the chunks as a `snapshot`
-//!   resync. Only the cut is taken in the subscribe call: the copy runs on
-//!   the blocking pool in short holds of that lock. Subscribers from zero
-//!   that come while a snapshot is built or served share it, and get each
-//!   rank's window since its cut after its chunks, so the same holds for
-//!   them; a restart since the cut, a window that no longer reaches back
-//!   to it, a rank whose unknown count changed since it (the chunks'
-//!   `unknown_before` would be stale) or a failed build starts a snapshot
-//!   of their own. A stale cursor below the window stays `OUT_OF_RANGE`:
-//!   the gateway clears, resubscribes from zero and receives the snapshot.
-//!   Before anything was relayed, zero is live only.
-//!
-//! The publisher's own sequence numbers are kept, per rank. A sequence the
-//! relay did not receive is asked of that rank's replay socket (vLLM's and
-//! SGLang's ROUTER, the mock engine's too); what the replay cannot give leaves a hole
-//! in the window, counted, which a subscriber skips the way the live stream
-//! did. A payload that does not decode relays as an empty batch under its
-//! sequence, so nobody sees a gap for it. The batches before the first one
-//! the relay sees are treated the same way: ZMQ delivers nothing from before
-//! a subscription, so the relay asks the replay for everything from 0 when
-//! it starts (retrying every second until the engine's replay answers, since
-//! the engine may still be coming up), and again before relaying a first
-//! live batch (of an incarnation) past sequence 1 (the publishers count from
-//! 0, the mock engine from 1) unless that batch carries the engine's startup
-//! clear, after which nothing earlier matters. The start replay is what
-//! covers an engine that published a few batches at registration and nothing
-//! since: without it the relay would never hear of them; and because those
-//! batches may follow the first (empty) answer, a subscription from zero
-//! that finds the relay still holding nothing asks the replay once more.
-//! What the replay no longer reaches back to is counted as unknown before
-//! the record's start (`unknown_before_start`): the window is then not
-//! complete from the publisher's first batch, a subscriber from zero gets
-//! the snapshot, and the snapshot's chunks carry `unknown_before` so the
-//! gateway marks the worker degraded instead of trusting a silently partial
-//! state. An `AllBlocksCleared` among the batches the relay records, live
-//! or from the replay, ends the unknown stretch: nothing from before it is
-//! live, so the snapshots that follow are whole and say so.
-//!
-//! A publisher restart is read the same way on every wire, from three signs
-//! (vLLM and SGLang count from 0 per process; SGLang's first batch after a
-//! start carries `AllBlocksCleared`, vLLM's does not): the sequence goes
-//! backwards on the same socket; the engine's startup clear arrives under a
-//! sequence the relay already passed; the counter is back at 0 or 1 after a
-//! cursor above them. Each starts a new incarnation of that rank: its window
-//! and its live blocks are cleared, live subscribers end with `DATA_LOSS`, and
-//! the gateway clears and resubscribes from zero, where the new incarnation's
-//! complete history is waiting for it (the other ranks' windows stay). A
-//! repeated sequence without a clear is a duplicate.
-//!
-//! Every batch a subscriber receives carries the servicer's load record
-//! (`LoadSource`, the figures `GetLoads` answers with, as `KvEventBatch.
-//! load`), and a subscriber hears from the relay even when the publisher is
-//! quiet: a batch with no events and the rank's last sequence repeated,
-//! marked `load_only`, goes out when the rank's record changed (checked
-//! every `load_tick`, 100 ms) and as a heartbeat after `heartbeat_interval`
-//! (1 s) of the rank's silence, backing off to `heartbeat_backoff` (5 s)
-//! once the rank has been idle for two heartbeats. Each rank is on its own
-//! clock (`RankClock`), so a quiet rank keeps reporting while another
-//! publishes. The record's routing core rides every
-//! batch; the engine's telemetry (cache hit rate, token counts, SGLang's
-//! sections) rides the heartbeats and the stream's first record. The
-//! gateway feeds the record where its `GetLoads` poll goes, admits nothing
-//! from a `load_only` batch, and does not poll a worker while its records
-//! arrive: `GetLoads` is the fallback. Before a rank's first batch there is
-//! no sequence its `load_only` batch could repeat: one goes out numbered 0,
-//! from the subscription on, only to a subscriber that asked for
-//! records before the first batch (`SubscribeKvEventsRequest.
-//! load_records_before_first_batch`, set by every gateway that knows
-//! `load_only`), so the engine's silence on the first request it ever
-//! receives reaches the gateway like any later one; an older subscriber,
-//! which would take the publisher's first batch for a duplicate of such a
-//! heartbeat, gets its first record with that batch.
-//!
-//! A batch read live off a publisher socket, in the publisher's sequence, is
-//! a sign of the engine's progress (it stored or freed KV blocks in that
-//! step), which the relay tells the load source's engine link
-//! (`LoadSource::note_engine_progress`): the connected engine's silence
-//! count ends on it as on an output, so a chunked prefill that publishes its
-//! blocks chunk by chunk is not a dead engine on a wire that says nothing
-//! before a prompt's first token. A replayed batch, a snapshot chunk and a
-//! `load_only` batch are not progress and tell it nothing.
-//!
-//! `SMG_KV_EVENT_HASH_CHECK=sglang|vllm-sha256-cbor` turns on the relay's
-//! engine-hash verification ([`crate::engine_hash`]); mismatches are counted,
-//! never dropped. The relay's counters ([`RelayCounts`]) are logged on every
-//! gap, restart and refusal, and together with the normalizer's
-//! ([`crate::kv_wire::Counts`]: forwarded, dropped by reason, the hash
-//! check's tally) in a summary line every 500 relayed batches and when the
-//! relay closes.
-//!
-//! Framing (`ZmqEventPublisher` in both engines): one PUB multipart message
-//! per scheduler step, `[topic, sequence as u64 big-endian, msgpack batch]`.
-//! The wire format and the normalization each event goes through live in
-//! [`crate::kv_wire`].
+//! `SubscribeKvEvents`: an engine's ZMQ KV-cache event publishers, one per data-parallel rank,
+//! relayed into gRPC streams through one [`KvEventRelay`] per engine. Each rank keeps its own
+//! publisher sequence numbers, which the gateway's per-rank cursors expect. A subscriber from zero
+//! gets the window when it holds every batch since the publisher's start, else, once anything was
+//! relayed, a state snapshot cut under the lock that admits batches; live batches follow with no
+//! gap and no duplicate. A sequence missed live is asked of the rank's replay socket, and what it
+//! cannot give is a hole. Framing: one PUB message per scheduler step, `[topic, sequence as u64
+//! big-endian, msgpack batch]`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -234,7 +89,6 @@ const DIAL_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const KNOCKS_PER_LOG: u64 = 60;
 const LIVE_CHANNEL: usize = 4_096;
-/// About a millisecond per hold in a release build.
 const SNAPSHOT_COPY_STEP: usize = 16_384;
 
 #[cfg(test)]
@@ -262,6 +116,7 @@ pub(crate) const DEFAULT_HEARTBEAT_BACKOFF: Duration = Duration::from_secs(5);
 /// The replay socket's end marker, eight 0xff bytes on both wires.
 const END_SEQUENCE: [u8; 8] = [0xff; 8];
 
+/// One rank's publisher: where to subscribe and where to ask for replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankSource {
     pub rank: i32,
@@ -270,6 +125,7 @@ pub struct RankSource {
     pub topic: Option<String>,
 }
 
+/// One engine's relay settings.
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
     pub sources: Vec<RankSource>,
@@ -683,7 +539,7 @@ pub(crate) trait RankLoads: Send + Sync {
     }
 }
 
-/// Leaves `waiting_uncached_tokens` to `queued`, the queued token-work each wire puts on its
+/// Sets `waiting_uncached_tokens` from `queued`, the queued token-work each wire puts on its
 /// entry's `num_waiting_uncached_tokens`.
 pub(crate) fn record_with_queue<L>(load: &L, queued: i32) -> common::EngineLoad
 where
@@ -890,6 +746,7 @@ pub(crate) fn endpoint_for_rank(endpoint: &str, dp_rank: u32) -> String {
     }
 }
 
+/// What one relay has done since it started.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelayCounts {
     pub relayed: u64,
@@ -932,14 +789,10 @@ struct RankRecord {
     replayed_ahead: Option<ReplayedAhead>,
 }
 
-/// The sequences a replay relayed past the last live batch of a rank, each
-/// with the digest of its payload, in sequence order: a live batch is the
-/// copy of one only when its payload is that sequence's, byte for byte (by
-/// length and hash), so a publisher that restarted (even between two
-/// replay pages) is not taken for its own echo. The payload carries the
-/// publisher's timestamp, so a new incarnation's batch under an old
-/// sequence differs even when its events match; a payload that does not
-/// decode is told apart by its bytes as well.
+/// The sequences a replay relayed past the last live batch of a rank, each with its payload's
+/// digest: a live batch is the copy of one only when its payload matches byte for byte (length and
+/// hash), so a restarted publisher is not taken for its own echo. The payload carries the
+/// publisher's timestamp, so a new incarnation's batch under an old sequence differs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ReplayedAhead {
     digests: Vec<(u64, PayloadDigest)>,
@@ -1087,13 +940,9 @@ impl RankRecord {
         Admission::Duplicate
     }
 
-    /// [`Self::admit`] for a batch read live off the socket with `payload`:
-    /// a sequence a replay already relayed past the last live batch, with
-    /// the payload that sequence was replayed with, is the live copy of it,
-    /// a duplicate, even where the sequence alone reads as a restart (a
-    /// regression, a startup clear, the counter back at 0 or 1). Any other
-    /// payload is a publisher that restarted since, the cursor's own sequence
-    /// included, which the sequence alone reads as a duplicate.
+    /// A sequence a replay already relayed past the last live batch, with the same payload, is its
+    /// live copy, a duplicate, even where the sequence alone reads as a restart. Any other payload
+    /// is a publisher that restarted since, the cursor's own sequence included.
     fn admit_live(&self, seq: u64, startup_clear: bool, payload: &[u8]) -> Admission {
         let admission = self.admit(seq, startup_clear);
         let Some(ahead) = self.replayed_ahead.as_ref() else {
@@ -1247,6 +1096,8 @@ impl LiveBatch {
     }
 }
 
+/// One engine's KV-event relay: the publisher subscriptions (one per rank), their histories and the
+/// live channel its subscribers read.
 pub struct KvEventRelay {
     config: Arc<RelayConfig>,
     shared: Arc<parking_lot::Mutex<Shared>>,
@@ -1413,6 +1264,8 @@ impl KvEventRelay {
         shared.failed.is_some() || shared.subscribed == self.config.sources.len()
     }
 
+    /// Starts one subscription task per rank's publisher, unless they are still running or the
+    /// relay has failed.
     pub fn start(&self) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         if tasks.iter().any(|task| !task.is_finished()) || lock(&self.shared).failed.is_some() {
@@ -1434,6 +1287,8 @@ impl KvEventRelay {
         }
     }
 
+    /// Handle one `SubscribeKvEvents` call: the windows after the cursor, or a state snapshot, then
+    /// live events; see the module docs for the cursor rules.
     pub fn subscribe(
         &self,
         request: common::SubscribeKvEventsRequest,
@@ -1663,13 +1518,9 @@ impl KvEventRelay {
         )))
     }
 
-    /// The build in flight or served, and what each rank relayed since its
-    /// cut; `None` when it cannot be joined: none, failed, cut before a
-    /// restart, a window that no longer reaches back to its cut, or a rank
-    /// whose unknown count settled otherwise since (a start replay that was
-    /// still relaying at the cut).
-    /// A build it refuses goes to `rejected`, to be dropped after the lock:
-    /// it may be the last reference to a whole snapshot.
+    /// `None` when the build cannot be joined: none, failed, cut before a restart, a window that no
+    /// longer reaches back to its cut, or a rank whose unknown count changed since. A refused build
+    /// goes to `rejected`, to be dropped after the lock, as it may be a snapshot's last reference.
     fn join_snapshot(
         &self,
         shared: &Shared,
@@ -2315,6 +2166,7 @@ async fn run(
                     shared.counts.live_duplicates += 1;
                     shared.ranks[index].live_copy_read(sequence)
                 };
+                // The live copy of a batch the replay gave back is progress, once per copy.
                 if copy {
                     relay.note_progress();
                 }
@@ -2449,11 +2301,8 @@ impl Relaying<'_> {
                     .push((sequence, digest)),
             }
             if clears_rank(&batch) {
-                // The engine's cache is empty: nothing the batches before
-                // the record stored is live, so the snapshots cover the
-                // rank whole from here on (a flag, not a reset of the count:
-                // the replay paths settle the count after relaying what the
-                // replay gave, a clear among those batches included).
+                // The engine's cache is empty, so the snapshots cover the rank whole from here on;
+                // a flag, not a reset of the count: the replay paths settle the count afterwards.
                 record.cleared = true;
             }
             shared.state.apply(&batch);
@@ -2536,34 +2385,11 @@ impl Relaying<'_> {
         }
     }
 
-    /// Before any live batch of an incarnation: everything the engine's
-    /// replay still holds, so a publisher that counted before the
-    /// subscription reached it is known even if it never publishes again.
-    /// `true` once the replay answered (batches, or an empty buffer: the
-    /// engine is up and has nothing yet), `false` when it could not be
-    /// reached or did not finish, to be asked again. Pages cut short after
-    /// the first (a page that failed or went silent, the page or time
-    /// budget spent, or a page that starts past where the one before
-    /// stopped, the engine's buffer having rolled between them) still settle
-    /// the start: a later page may come from a restarted engine, so the rest
-    /// is not asked from where the pages stopped but filled as the gap before
-    /// the next live batch. A roll is not marked lost at once: the live
-    /// socket may still hold what it skipped, queued while the pages ran.
-    /// The page that showed the roll is dropped too and asked again by that
-    /// gap's fill, so what the buffer evicts in between becomes holes, as
-    /// after a single cut-short replay.
-    ///
-    /// The trade-off: until that live batch comes, the record ends where
-    /// the pages stopped. An engine that goes idle right after a start
-    /// replay cut short publishes nothing that would expose the tail, so
-    /// nothing marks it missing: a replay that reached back to the
-    /// publisher's first batch leaves a window that reads as whole from it,
-    /// and a subscriber from zero is served that prefix from the history
-    /// without the tail; one that did not leaves holes before its start, and
-    /// the subscriber's snapshot marks those as unknown, but not the tail.
-    /// The engine's next batch fills the
-    /// tail as a gap (live subscribers get it in order). A restart in that
-    /// time is read as usual.
+    /// `true` once the replay answered (an empty buffer included), `false` to be asked again. Pages
+    /// cut short after the first still settle the start: a later page may come from a restarted
+    /// engine, so the rest is filled as the gap before the next live batch. A roll between pages is
+    /// not marked lost at once, since the live socket may still hold what it skipped; until that
+    /// batch comes, the record ends where the pages stopped.
     async fn prime_from_replay(&mut self) -> bool {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
@@ -2736,12 +2562,9 @@ impl Relaying<'_> {
         true
     }
 
-    /// Fill `gap` from the engine's replay socket: what it gives back up to
-    /// the gap's end is relayed under its sequence (what lies past it is the
-    /// live socket's), what it does not becomes holes. At the
-    /// incarnation's start (`at_start`, the gap from 0), what the replay no
-    /// longer reaches is recorded as the rank's `unknown_before` before any
-    /// batch or hole of the gap is visible, so a snapshot taken between pages
+    /// What the replay gives up to the gap's end is relayed under its sequence; what it does not
+    /// becomes holes. At the start (`at_start`), what the replay no longer reaches is recorded as
+    /// `unknown_before` before any batch of the gap is visible, so a snapshot taken between pages
     /// never reads the history as whole.
     async fn fill(&mut self, gap: RangeInclusive<u64>, at_start: bool) -> Filled {
         let (from, to) = (*gap.start(), *gap.end());

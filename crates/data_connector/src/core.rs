@@ -102,6 +102,8 @@ impl Conversation {
         }
     }
 
+    /// Whether a caller of `tenant` may read, write or delete this conversation, by
+    /// [`tenant_scope_allows`].
     pub fn is_visible_to(&self, tenant: Option<&str>) -> bool {
         tenant_scope_allows(self.tenant.as_deref(), tenant)
     }
@@ -116,6 +118,8 @@ pub fn tenant_scope_allows(record: Option<&str>, caller: Option<&str>) -> bool {
     }
 }
 
+/// Drop from an oldest-first chain every response up to and including the newest one that `tenant`
+/// may not see.
 pub fn visible_chain(
     mut responses: Vec<Arc<StoredResponse>>,
     tenant: Option<&str>,
@@ -130,6 +134,7 @@ pub fn visible_chain(
 
 pub type ConversationResult<T> = Result<T, ConversationStorageError>;
 
+/// Error of a conversation store; [`StorageFailure`] tells whether it is a timeout or an outage.
 #[derive(Debug, thiserror::Error)]
 pub enum ConversationStorageError {
     #[error("Conversation not found: {0}")]
@@ -210,6 +215,8 @@ pub struct ConversationItem {
 }
 
 impl ConversationItem {
+    /// Whether a caller of `tenant` may use this item by `item_reference` or adopt it by ID, by
+    /// [`tenant_scope_allows`].
     pub fn is_visible_to(&self, tenant: Option<&str>) -> bool {
         tenant_scope_allows(self.tenant.as_deref(), tenant)
     }
@@ -304,6 +311,8 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         added_at: DateTime<Utc>,
     ) -> ConversationItemResult<()>;
 
+    /// Link each item at its `added_at` as [`Self::link_item`] does; a backend may override this to
+    /// batch the links.
     async fn link_items(
         &self,
         conversation_id: &ConversationId,
@@ -322,7 +331,8 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
     ) -> ConversationItemResult<Vec<ConversationItem>>;
 
     /// Override if [`Self::list_items`] can return a short page with more items remaining; the
-    /// extra item is asked only below `isize::MAX` because SQL stores saturate oversized limits.
+    /// default asks for one extra item only below `isize::MAX` because SQL stores saturate
+    /// oversized limits.
     async fn list_page(
         &self,
         conversation_id: &ConversationId,
@@ -351,12 +361,14 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<bool>;
 
+    /// Delete an item link from a conversation (does not delete the item itself)
     async fn delete_item(
         &self,
         conversation_id: &ConversationId,
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<()>;
 
+    /// Return the in-memory item count, or `None` if counting would require a query.
     fn stored_record_count(&self) -> Option<usize> {
         None
     }
@@ -454,6 +466,8 @@ impl StoredResponse {
         }
     }
 
+    /// Whether a caller of `tenant` may read, continue from or delete this response, by
+    /// [`tenant_scope_allows`].
     pub fn is_visible_to(&self, tenant: Option<&str>) -> bool {
         tenant_scope_allows(self.tenant.as_deref(), tenant)
     }
@@ -479,6 +493,7 @@ impl StoredResponse {
     }
 }
 
+/// What [`ResponseStorage::store_response_if_open`] found under the id.
 #[derive(Debug, Clone)]
 pub enum ConditionalStore {
     Stored,
@@ -509,6 +524,8 @@ pub(crate) fn unmoved_store_outcome(
     }
 }
 
+/// A chain of responses with its metadata; responses are shared by `Arc` so callers rebuild history
+/// without copying them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseChain {
     pub responses: Vec<Arc<StoredResponse>>,
@@ -539,6 +556,7 @@ impl ResponseChain {
     }
 }
 
+/// Error of a response store; [`StorageFailure`] tells whether it is a timeout or an outage.
 #[derive(Debug, thiserror::Error)]
 pub enum ResponseStorageError {
     #[error("Response not found: {0}")]
@@ -565,7 +583,9 @@ pub enum ResponseStorageError {
 
 pub type ResponseResult<T> = Result<T, ResponseStorageError>;
 
+/// Tells whether a storage error is a timeout or an outage without parsing its text.
 pub trait StorageFailure {
+    /// Whether the call exceeded `op_timeout_secs`.
     fn timed_out(&self) -> bool;
     /// Timeouts and outages map to a retryable `503 storage_unavailable`; operation and record
     /// errors keep the endpoint's own answer.
@@ -616,6 +636,7 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// A pool checkout failure, always classed as unavailable.
     pub fn pool(error: &dyn std::error::Error) -> Self {
         Self::Unavailable(format!(
             "no connection from the pool: {}",
@@ -623,6 +644,8 @@ impl Failure {
         ))
     }
 
+    /// Classify a Redis error: refused or dropped connections, I/O, timeout, cluster and
+    /// unrecoverable errors are unavailable, others are storage errors.
     pub fn redis(error: &redis::RedisError) -> Self {
         let text = error.to_string();
         if error.is_connection_refusal()
@@ -719,8 +742,9 @@ pub(crate) const CHAIN_DEPTH_LIMIT: usize = 100;
 
 #[async_trait]
 pub trait ResponseStorage: Send + Sync {
-    /// Replace a record only for the same tenant (absent matches only absent); a mismatch leaves it
-    /// intact and returns [`ResponseStorageError::StorageError`].
+    /// Where the schema stores tenant identity, replace a record only for the same tenant (absent
+    /// matches only absent); a mismatch leaves it intact and returns
+    /// [`ResponseStorageError::StorageError`].
     async fn store_response(&self, response: StoredResponse) -> ResponseResult<ResponseId>;
 
     /// The default read and write race; memory and remote stores check and write atomically so
@@ -739,6 +763,7 @@ pub trait ResponseStorage: Send + Sync {
         }
     }
 
+    /// Overrides write only the object, so hook columns survive a transition outside a request.
     /// When the schema skips `raw_response`, remote stores can report `Stored` without writing.
     async fn update_response_object_if_open(
         &self,
@@ -844,6 +869,8 @@ pub trait ResponseStorage: Send + Sync {
         Ok(None)
     }
 
+    /// List recent responses for a safety identifier: those a caller of `tenant` may see (see
+    /// [`StoredResponse::is_visible_to`]), newest first.
     async fn list_identifier_responses(
         &self,
         identifier: &str,
@@ -851,12 +878,17 @@ pub trait ResponseStorage: Send + Sync {
         limit: Option<usize>,
     ) -> ResponseResult<Vec<StoredResponse>>;
 
+    /// Delete the responses for the safety identifier that a caller of `tenant` may see; returns
+    /// how many.
     async fn delete_identifier_responses(
         &self,
         identifier: &str,
         tenant: Option<&str>,
     ) -> ResponseResult<usize>;
 
+    /// Request monotonic expiry after `after` where supported: never extends an earlier deadline
+    /// (sub-millisecond durations clamp to 1 ms on millisecond-resolution backends). The default
+    /// sets none; stores without deadlines rely on [`Self::delete_unstored_older_than`].
     async fn expire_response(
         &self,
         response_id: &ResponseId,
@@ -866,11 +898,14 @@ pub trait ResponseStorage: Send + Sync {
         Ok(())
     }
 
+    /// Remove terminal `store: false` records that ended before `cutoff` (see
+    /// `unstored_terminal_before`).
     async fn delete_unstored_older_than(&self, cutoff: DateTime<Utc>) -> ResponseResult<usize> {
         let _ = cutoff;
         Ok(0)
     }
 
+    /// Return the in-memory response count, or `None` if counting would require a query.
     fn stored_record_count(&self) -> Option<usize> {
         None
     }
@@ -882,6 +917,8 @@ pub fn is_unstored(response: &StoredResponse) -> bool {
     response.raw_response.get("store").and_then(Value::as_bool) == Some(false)
 }
 
+/// Whether `response` is a closed [unstored](is_unstored) response that ended before `cutoff`, by
+/// `completed_at` in seconds or else by its creation time.
 pub fn unstored_terminal_before(response: &StoredResponse, cutoff: DateTime<Utc>) -> bool {
     let raw = &response.raw_response;
     if !is_unstored(response) {

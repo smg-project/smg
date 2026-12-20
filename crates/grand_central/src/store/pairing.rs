@@ -22,6 +22,8 @@ use crate::{
 #[path = "../../tests/unit/store/pairing/tests.rs"]
 mod tests;
 
+/// The KV layout facts a descriptor may report, in the order compared: the short name a pairing key
+/// spells, then the name a mismatch reports.
 pub const LAYOUT_FACTS: [(&str, &str); 4] = [
     ("dtype", "kv_cache_dtype"),
     ("page", "page_size"),
@@ -45,6 +47,8 @@ pub struct PairingDescriptor {
 }
 
 impl PairingDescriptor {
+    /// Normalizes the descriptor in place, as the pairing rule expects: trims each value and drops
+    /// each that is blank.
     pub fn normalize(&mut self) {
         normalize(&mut self.protocol);
         normalize(&mut self.prepared_input);
@@ -88,6 +92,7 @@ static NO_DESCRIPTOR: PairingDescriptor = PairingDescriptor {
     kv_layout: [None, None, None, None],
 };
 
+/// One prefill or decode worker as the pairing rule reads it.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Member<'a> {
@@ -107,6 +112,8 @@ pub(crate) fn known(runtime: &str) -> Option<&str> {
 }
 
 impl<'a> Member<'a> {
+    /// A member from its row's facts; `descriptor` must be normalized, and `None` reads as a
+    /// descriptor that reports nothing.
     pub fn new(
         id: WorkerId,
         wires: WireModes,
@@ -139,6 +146,7 @@ impl<'a> Member<'a> {
     }
 }
 
+/// The component two workers cannot pair on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum Mismatch {
@@ -261,7 +269,7 @@ pub fn mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -> Opt
 }
 
 /// The HTTP wire forwards one body to both sides; every other wire builds a pair's requests in one
-/// runtime's message type, so a set holding HTTP and one wire more is runtime-specific.
+/// runtime's message type, so any set but HTTP alone, the empty one too, is runtime-specific.
 pub const fn runtime_specific(wires: WireModes) -> bool {
     wires.bits() != WireModes::HTTP.bits()
 }
@@ -275,8 +283,8 @@ pub fn wire_mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -
     mismatch(prefill, decode, mode)
 }
 
-/// The key is text for a report only: contracts that differ past the first twelve bytes print alike
-/// and do not pair, because the rule compares contracts whole.
+/// The key is text for a report only: two workers of one key whose contracts differ past the first
+/// twelve bytes do not pair, because the rule compares contracts whole.
 pub fn key(member: &Member<'_>) -> String {
     let descriptor = member.descriptor;
     let mut key = if let Some(protocol) = &descriptor.protocol {
@@ -307,6 +315,8 @@ pub fn key(member: &Member<'_>) -> String {
     key
 }
 
+/// The pair classes of one model's prefill and decode pools, which of them pair, and which of those
+/// first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairClasses {
     prefills: Box<[(WorkerId, u32)]>,
@@ -357,26 +367,36 @@ impl PairClasses {
         )
     }
 
+    /// Each prefill with its class, in the order given: `0` for a prefill no decode pairs with,
+    /// else a class numbered from `1`.
     pub fn prefills(&self) -> &[(WorkerId, u32)] {
         &self.prefills
     }
 
+    /// Each decode with its class, in the order given: `0` for a decode no prefill pairs with, else
+    /// a class numbered from `1`.
     pub fn decodes(&self) -> &[(WorkerId, u32)] {
         &self.decodes
     }
 
+    /// How many prefill classes there are: the distinct partner lists.
     pub fn classes(&self) -> u32 {
         self.ends.len() as u32
     }
 
+    /// How many entries the lists hold together: with the classes' count, the table's size.
     pub fn entries(&self) -> usize {
         self.listed.len()
     }
 
+    /// Which classes pair, as a pair decision reads it beside its rows.
     pub fn table(&self) -> PairTable<'_> {
         PairTable::new(&self.ends, &self.listed)
     }
 
+    /// The partner list of prefill class `class`: the decodes of the classes it pairs with, as
+    /// indexes into the decodes given, in that order; empty for class `0` and for a class past the
+    /// last.
     pub fn list(&self, class: u32) -> Vec<u32> {
         let listed = self.table().of(&class);
         let partner = |&(_, &(_, decode)): &(u32, &(WorkerId, u32))| {
@@ -386,6 +406,7 @@ impl PairClasses {
         partners.map(|(at, _)| at).collect()
     }
 
+    /// How many pairs the classes hold: for each prefill, the decodes of its list.
     pub fn pairs(&self) -> usize {
         self.prefills
             .iter()
@@ -587,7 +608,6 @@ impl Derivation {
                 ends.push(listed.len() as u32);
             }
         }
-        // Every pair first is no pair first, and neither is none.
         if work.first_listed.is_empty() || work.first_listed == work.listed {
             work.first_ends.clear();
             work.first_listed.clear();

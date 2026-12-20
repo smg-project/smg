@@ -16,9 +16,9 @@ use tonic::Status;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimingModel {
-    /// Prefill `a + b·T + c·T²` ms with `T` the uncached tokens of the pass; decode `max(1, a + b·u
-    /// + c·u²)` ms with `u` the KV utilisation of the decoding requests (their context tokens over
-    /// capacity).
+    /// Prefill `a + b·T + c·T²` ms with `T` the uncached tokens of the pass; decode
+    /// `max(1, a + b·u + c·u²)` ms with `u` the KV utilisation of the decoding requests (their
+    /// context tokens over capacity).
     Polynomial { prefill: [f64; 3], decode: [f64; 3] },
     Linear {
         prefill_tps: f64,
@@ -511,6 +511,7 @@ impl EngineShared {
         let millis = |at: Instant| at.saturating_duration_since(self.output_clock).as_millis();
         let kept = history.len();
         match history.back_mut() {
+            // Replaced under its own instant, so no report states a count before it was published.
             Some(last) if kept > 1 && millis(last.0) == millis(now) => *last = (now, published),
             _ => history.push_back((now, published)),
         }
@@ -1313,6 +1314,7 @@ impl Engine {
                 .clone()
         });
         let mut snapshot = published.snapshot;
+        // Expired here at the read too: an idle engine publishes no newer snapshot.
         let expired = published
             .prefill_at
             .is_none_or(|at| as_of.saturating_duration_since(at) > PREFILL_RATE_TTL);
