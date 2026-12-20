@@ -5210,7 +5210,7 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
 /// two cases that take many at once can wait for each other with no end, and
 /// a render of another case takes a permit the moment one comes back, which
 /// hides a permit that came back too early from the case that counts them.
-static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(crate) static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// A render on the blocking pool holds one of the [`encode_permits`] for as
 /// long as it runs: with all but one of them taken, the render reads none

@@ -1876,7 +1876,7 @@ async fn run_two_turn_streaming_mcp_loop(
 
     let loaded = LoadedHistory {
         request,
-        kept_item_indices: None,
+        input_item_indices: Vec::new(),
     };
     let response =
         execute_tool_loop_streaming(&ctx, loaded, &original, params, bindings, None).await;

@@ -84,6 +84,7 @@ pub(crate) struct RequestInput {
     pub streaming: bool,
     pub tenant_request_meta: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
+    /// Maps each `chat_request.messages` index to its caller `input` index (same length when set).
     pub message_index_map: Option<Arc<Vec<Option<usize>>>>,
 }
 

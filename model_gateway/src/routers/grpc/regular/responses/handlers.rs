@@ -137,7 +137,7 @@ async fn route_responses_streaming(
     }
 
     let converted =
-        conversions::responses_to_chat_mapped(&loaded.request, loaded.kept_item_indices.as_deref());
+        conversions::responses_to_chat_mapped(&loaded.request, &loaded.input_item_indices);
     let (chat_request, input_indices) = match converted {
         Ok((req, indices)) => (Arc::new(req), Arc::new(indices)),
         Err(e) => {

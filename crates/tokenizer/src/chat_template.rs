@@ -2104,20 +2104,12 @@ impl std::error::Error for TemplateFailure {}
 /// Render error naming an offending index in the `messages` slice passed to the renderer.
 #[derive(Debug)]
 pub struct IndexedMessageError {
-    prefix: &'static str,
-    index: usize,
-    context: String,
+    pub(crate) prefix: &'static str,
+    pub(crate) index: usize,
+    pub(crate) context: String,
 }
 
 impl IndexedMessageError {
-    pub(crate) fn new(prefix: &'static str, index: usize, context: String) -> Self {
-        Self {
-            prefix,
-            index,
-            context,
-        }
-    }
-
     pub fn find(error: &anyhow::Error) -> Option<&Self> {
         error.chain().find_map(|cause| cause.downcast_ref::<Self>())
     }
@@ -2126,23 +2118,16 @@ impl IndexedMessageError {
         self.index
     }
 
-    pub fn format_with_index(&self, index: usize) -> String {
-        format!(
-            "{}: {}",
-            self.prefix,
-            crate::encoders::InvalidToolMessagesDisplay(index, &self.context)
-        )
+    pub fn format_with_index(&self, index: Option<usize>) -> String {
+        let detail = crate::encoders::InvalidToolMessagesDisplay(index, &self.context);
+        format!("{}: {detail}", self.prefix)
     }
 }
 
 impl std::fmt::Display for IndexedMessageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: {}",
-            self.prefix,
-            crate::encoders::InvalidToolMessagesDisplay(self.index, &self.context)
-        )
+        let detail = crate::encoders::InvalidToolMessagesDisplay(Some(self.index), &self.context);
+        write!(f, "{}: {detail}", self.prefix)
     }
 }
 

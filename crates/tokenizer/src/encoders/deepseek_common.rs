@@ -136,7 +136,7 @@ pub enum DsEncodingError {
     #[error("Unknown role: {0}")]
     UnknownRole(String),
     // --- V3.2 only -----------------------------------------------------
-    #[error("{}", InvalidToolMessagesDisplay(*index, context))]
+    #[error("{}", InvalidToolMessagesDisplay(Some(*index), context))]
     InvalidToolMessages { index: usize, context: String },
     #[error("No tool calls but found tool output")]
     NoToolCalls,
@@ -160,11 +160,14 @@ pub enum DsEncodingError {
     UnsupportedContentPart(String),
 }
 
-pub(crate) struct InvalidToolMessagesDisplay<'a>(pub(crate) usize, pub(crate) &'a str);
+pub(crate) struct InvalidToolMessagesDisplay<'a>(pub(crate) Option<usize>, pub(crate) &'a str);
 
 impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Invalid messages at {}: {}", self.0, self.1)
+        match self.0 {
+            Some(index) => write!(f, "Invalid messages at {index}: {}", self.1),
+            None => write!(f, "Invalid messages: {}", self.1),
+        }
     }
 }
 

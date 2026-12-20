@@ -309,35 +309,42 @@ async fn responses_invalid_tool_message_handles_developer_prepend_and_lowered_it
     );
 }
 
-#[tokio::test]
-async fn responses_invalid_tool_message_offloaded_to_blocking_pool_reports_input_index() {
-    let model = "deepseek-v3.2";
-    let (_dir, ctx) = deepseek_v32_responses_context(model).await;
-    let large_prompt = "a".repeat(16 * 1024 * 1024 + 64);
-    let message = responses_error_message(
-        &ctx,
-        model,
-        json!({
-            "model": model,
-            "input": [
-                {"type": "message", "role": "user", "content": large_prompt},
-                {"type": "reasoning", "id": "rs_1", "summary": [], "content": [
-                    {"type": "reasoning_text", "text": "thinking"}
-                ]},
-                {"type": "message", "role": "assistant", "content": [
-                    {"type": "output_text", "text": "calling tools"}
-                ]},
-                fn_call("call_a"),
-                fn_call("call_b"),
-                fn_output("call_b"),
-            ]
-        }),
-    )
-    .await;
-    assert!(
-        message.contains("Invalid messages at 5:"),
-        "blocking pool offload: expected input index 5, got: {message}"
-    );
+#[test]
+fn responses_invalid_tool_message_offloaded_to_blocking_pool_reports_input_index() {
+    let _alone = utils::PERMIT_CASES.lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(async {
+            let model = "deepseek-v3.2";
+            let (_dir, ctx) = deepseek_v32_responses_context(model).await;
+            let large_prompt = "a".repeat(16 * 1024 * 1024 + 64);
+            let message = responses_error_message(
+                &ctx,
+                model,
+                json!({
+                    "model": model,
+                    "input": [
+                        {"type": "message", "role": "user", "content": large_prompt},
+                        {"type": "reasoning", "id": "rs_1", "summary": [], "content": [
+                            {"type": "reasoning_text", "text": "thinking"}
+                        ]},
+                        {"type": "message", "role": "assistant", "content": [
+                            {"type": "output_text", "text": "calling tools"}
+                        ]},
+                        fn_call("call_a"),
+                        fn_call("call_b"),
+                        fn_output("call_b"),
+                    ]
+                }),
+            )
+            .await;
+            assert!(
+                message.contains("Invalid messages at 5:"),
+                "blocking pool offload: expected input index 5, got: {message}"
+            );
+        });
 }
 
 #[tokio::test]
@@ -414,9 +421,32 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
         ]
     }))
     .expect("deferred request");
-    let (chat, indices) = responses_to_chat_mapped(&deferred, None).expect("converts");
+    let def_items = [Some(0), Some(1), Some(2), Some(3)];
+    let (chat, indices) = responses_to_chat_mapped(&deferred, &def_items).expect("converts");
     assert_eq!(chat.messages.len(), indices.len());
     assert_eq!(indices, vec![None, Some(0), Some(1), Some(2), Some(3)]);
+
+    let trailing_deferred: ResponsesRequest = serde_json::from_value(json!({
+        "model": "custom-v32",
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            fn_call("client_1"),
+            fn_call("client_2"),
+            {
+                "type": "mcp_call",
+                "id": "mcp_1",
+                "server_label": "srv",
+                "name": "search",
+                "arguments": "{}",
+                "output": "found"
+            },
+        ]
+    }))
+    .expect("trailing deferred");
+    let (chat_tail, idx_tail) =
+        responses_to_chat_mapped(&trailing_deferred, &def_items).expect("converts");
+    assert_eq!(chat_tail.messages.len(), idx_tail.len());
+    assert_eq!(idx_tail, vec![Some(0), Some(1), Some(3)]);
 
     let turn_0: ResponsesRequest = serde_json::from_value(json!({
         "model": "custom-v32",
@@ -445,15 +475,20 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
     }))
     .expect("turn 1");
 
+    let t0_items: Vec<_> = (0..5).map(Some).collect();
+    let t1_items: Vec<_> = (0..9).map(Some).collect();
     let mut folded = FoldedInput::default();
     let (req_0, idx_0) =
-        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, None).expect("turn 0");
+        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &t0_items)
+            .expect("turn 0");
     assert_eq!(idx_0, vec![Some(0), Some(1), Some(3), Some(4)]);
     folded.take_back(Arc::new(req_0), Arc::new(idx_0));
 
     let (req_1, idx_1) =
-        responses_to_chat_in_tool_loop_mapped(&turn_1, &[], &mut folded, None).expect("turn 1");
-    let (whole_1, whole_idx_1) = responses_to_chat_mapped(&turn_1, None).expect("whole turn 1");
+        responses_to_chat_in_tool_loop_mapped(&turn_1, &[], &mut folded, &t1_items)
+            .expect("turn 1");
+    let (whole_1, whole_idx_1) =
+        responses_to_chat_mapped(&turn_1, &t1_items).expect("whole turn 1");
     assert_eq!(req_1.messages.len(), whole_1.messages.len());
     assert_eq!(idx_1, whole_idx_1);
     assert_eq!(
@@ -467,5 +502,365 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
             Some(6),
             Some(8)
         ]
+    );
+
+    let mut bounded = FoldedInput::default();
+    let (req_b, idx_b) =
+        responses_to_chat_in_tool_loop_mapped(&turn_1, &[], &mut bounded, &t0_items)
+            .expect("bounded past-the-end");
+    assert_eq!(req_b.messages.len(), idx_b.len());
+    assert_eq!(
+        idx_b,
+        vec![None, Some(0), Some(1), Some(3), Some(4), None, None]
+    );
+}
+
+async fn store_turn(
+    ctx: &ResponsesContext,
+    response_id: &str,
+    request: &ResponsesRequest,
+    output: Value,
+) {
+    use crate::routers::common::persistence_utils::persist_conversation_items;
+
+    let response = json!({
+        "id": response_id,
+        "object": "response",
+        "model": request.model,
+        "status": "completed",
+        "output": output,
+    });
+    persist_conversation_items(
+        Arc::clone(&ctx.conversation_storage),
+        Arc::clone(&ctx.conversation_item_storage),
+        Arc::clone(&ctx.response_storage),
+        &response,
+        request,
+        None,
+        None,
+    )
+    .await
+    .expect("store turn");
+}
+
+async fn response_error_message(response: axum::response::Response) -> String {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("error body");
+    let payload: Value = serde_json::from_slice(&bytes).expect("json error");
+    payload["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_string()
+}
+
+#[tokio::test]
+async fn responses_continuation_previous_response_id_and_conversation_report_caller_input_index() {
+    use smg_data_connector::{ConversationId, NewConversation};
+
+    let model = "deepseek-v3.2";
+    let (_dir, ctx) = deepseek_v32_responses_context(model).await;
+    let turn_1_output = json!([
+        {"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "lookup", "arguments": "{}", "status": "completed"},
+        {"type": "function_call", "id": "fc_b", "call_id": "call_b", "name": "lookup", "arguments": "{}", "status": "completed"},
+    ]);
+
+    let turn_1_prev: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "input": [{"type": "message", "role": "user", "content": "hi"}],
+    }))
+    .expect("turn 1");
+    store_turn(&ctx, "resp_turn_1", &turn_1_prev, turn_1_output.clone()).await;
+
+    let msg_prev = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "previous_response_id": "resp_turn_1",
+            "input": [fn_output("call_b")],
+        }),
+    )
+    .await;
+    assert!(
+        msg_prev.contains("Invalid messages at 0:"),
+        "previous_response_id: expected input index 0, got: {msg_prev}"
+    );
+
+    let msg_prev_lowered = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "previous_response_id": "resp_turn_1",
+            "input": [
+                {"type": "additional_tools", "tools": [lookup_tool()]},
+                fn_output("call_b"),
+            ],
+        }),
+    )
+    .await;
+    assert!(
+        msg_prev_lowered.contains("Invalid messages at 1:"),
+        "previous_response_id + additional_tools: expected input index 1, got: {msg_prev_lowered}"
+    );
+
+    ctx.conversation_storage
+        .create_conversation(NewConversation {
+            id: Some(ConversationId::from("conv_idx")),
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("create conversation");
+    let turn_1_conv: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "conversation": "conv_idx",
+        "input": [{"type": "message", "role": "user", "content": "hi"}],
+    }))
+    .expect("turn 1 conv");
+    store_turn(&ctx, "resp_conv_1", &turn_1_conv, turn_1_output).await;
+
+    let msg_conv = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "conversation": "conv_idx",
+            "input": [fn_output("call_b")],
+        }),
+    )
+    .await;
+    assert!(
+        msg_conv.contains("Invalid messages at 0:"),
+        "conversation: expected input index 0, got: {msg_conv}"
+    );
+}
+
+#[tokio::test]
+async fn responses_unmapped_history_and_mcp_generated_items_omit_bogus_index() {
+    use openai_protocol::responses::ResponseOutputItem;
+
+    use super::super::super::{
+        common::{build_next_request, ResponsesCallContext, ToolLoopState},
+        non_streaming::execute_tool_loop,
+    };
+    use crate::routers::grpc::common::responses::load_history_mapped;
+
+    let model = "custom-v32";
+    let (_dir, ctx) = deepseek_v32_responses_context(model).await;
+
+    let bad_turn_1: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            fn_call("call_a"),
+            fn_call("call_b"),
+            fn_output("call_b"),
+        ],
+    }))
+    .expect("bad turn 1");
+    store_turn(&ctx, "resp_bad_hist", &bad_turn_1, json!([])).await;
+
+    let hist_err = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "previous_response_id": "resp_bad_hist",
+            "input": [{"type": "message", "role": "user", "content": "next"}],
+        }),
+    )
+    .await;
+    assert!(
+        hist_err.contains("DeepSeek V3.2 encode failed: Invalid messages: ")
+            && !hist_err.contains("Invalid messages at "),
+        "stored history error must omit caller input index, got: {hist_err}"
+    );
+
+    let orig_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "content": [
+                {"type": "reasoning_text", "text": "thinking"}
+            ]},
+            fn_call("call_a"),
+        ],
+    }))
+    .expect("mcp loop orig");
+    let mut loaded = load_history_mapped(ctx.history_stores(), &orig_req, None)
+        .await
+        .expect("load");
+    let mut state = ToolLoopState::default();
+    state.record_call(
+        loaded.request.tools.as_deref(),
+        "call_b".to_string(),
+        "lookup".to_string(),
+        "{}".to_string(),
+        "ok".to_string(),
+        ResponseOutputItem::new_function_tool_call(
+            "fc_b".to_string(),
+            "call_b".to_string(),
+            "lookup".to_string(),
+            "{}".to_string(),
+            None,
+            "completed".to_string(),
+        ),
+    );
+    loaded.request = build_next_request(&mut state, loaded.request);
+    let params = ResponsesCallContext {
+        headers: None,
+        model_id: model.to_string(),
+        response_id: Some("resp_mcp_gen".to_string()),
+        tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
+    };
+    let err_resp = execute_tool_loop(&ctx, loaded, &orig_req, &params, Vec::new())
+        .await
+        .err()
+        .expect("must reject mcp-generated call_b out of order behind call_a");
+    let mcp_err = response_error_message(err_resp).await;
+    assert!(
+        mcp_err.contains("DeepSeek V3.2 encode failed: Invalid messages: ")
+            && !mcp_err.contains("Invalid messages at "),
+        "mcp-generated tool result must omit bogus input index, got: {mcp_err}"
+    );
+}
+
+#[tokio::test]
+async fn responses_invalid_tool_message_classified_as_refusal() {
+    use tracing::Level;
+
+    use crate::{
+        middleware::ReportedRefusal,
+        observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
+    };
+
+    let model = "deepseek-v3.2";
+    let (_dir, ctx) = deepseek_v32_responses_context(model).await;
+    let request: Arc<ResponsesRequest> = Arc::new(
+        serde_json::from_value(json!({
+            "model": model,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("call_a"),
+                fn_call("call_b"),
+                fn_output("call_b"),
+            ],
+        }))
+        .expect("request"),
+    );
+    let lines = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(lines.clone());
+    let response = route_responses(
+        &ctx,
+        request,
+        None,
+        TenantRequestMeta::new(TenantKey::new("anonymous")),
+        model.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response.extensions().get::<ReportedRefusal>().is_some(),
+        "V3.2 InvalidToolMessages must be marked as a client refusal"
+    );
+    assert!(
+        lines.lines().iter().all(|(level, _)| *level == Level::WARN),
+        "expected WARN only, got: {:?}",
+        lines.lines()
+    );
+}
+
+#[tokio::test]
+async fn responses_end_of_input_deferred_mcp_flush_and_mcp_loops_translate_indices() {
+    use super::super::super::{
+        common::ResponsesCallContext, non_streaming::execute_tool_loop,
+        streaming::execute_tool_loop_streaming,
+    };
+    use crate::routers::grpc::common::responses::load_history_mapped;
+
+    let model = "deepseek-v3.2";
+    let (_dir, ctx) = deepseek_v32_responses_context(model).await;
+
+    let trailing_deferred_err = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("client_1"),
+                fn_call("client_2"),
+                {
+                    "type": "mcp_call",
+                    "id": "mcp_1",
+                    "server_label": "srv",
+                    "name": "search",
+                    "arguments": "{}",
+                    "output": "found"
+                },
+            ],
+        }),
+    )
+    .await;
+    assert!(
+        trailing_deferred_err.contains("Invalid messages at 3:"),
+        "end-of-input deferred mcp flush: expected input index 3, got: {trailing_deferred_err}"
+    );
+
+    let lowered_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "input": [
+            {"type": "additional_tools", "tools": [lookup_tool()]},
+            {"type": "message", "role": "user", "content": "hi"},
+            fn_call("call_a"),
+            fn_call("call_b"),
+            fn_output("call_b"),
+        ],
+    }))
+    .expect("lowered req");
+    let loaded_sync = load_history_mapped(ctx.history_stores(), &lowered_req, None)
+        .await
+        .expect("load sync");
+    let sync_params = ResponsesCallContext {
+        headers: None,
+        model_id: model.to_string(),
+        response_id: Some("resp_sync_loop".to_string()),
+        tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
+    };
+    let sync_resp = execute_tool_loop(&ctx, loaded_sync, &lowered_req, &sync_params, Vec::new())
+        .await
+        .err()
+        .expect("sync tool loop must fail at render");
+    let sync_msg = response_error_message(sync_resp).await;
+    assert!(
+        sync_msg.contains("Invalid messages at 4:"),
+        "sync mcp loop: expected input index 4, got: {sync_msg}"
+    );
+
+    let loaded_stream = load_history_mapped(ctx.history_stores(), &lowered_req, None)
+        .await
+        .expect("load stream");
+    let stream_params = ResponsesCallContext {
+        headers: None,
+        model_id: model.to_string(),
+        response_id: None,
+        tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
+    };
+    let stream_resp = execute_tool_loop_streaming(
+        &ctx,
+        loaded_stream,
+        &Arc::new(lowered_req),
+        stream_params,
+        Vec::new(),
+        None,
+    )
+    .await;
+    let stream_msg = response_error_message(stream_resp).await;
+    assert!(
+        stream_msg.contains("Invalid messages at 4:"),
+        "streaming mcp loop: expected input index 4, got: {stream_msg}"
     );
 }

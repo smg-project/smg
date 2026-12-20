@@ -4693,11 +4693,11 @@ fn apply_deepseek_v32(
     };
     deepseek_v32::render_messages(msgs, thinking_mode, &encode_params).map_err(|e| match e {
         deepseek_v32::DsEncodingError::InvalidToolMessages { index, context } => {
-            Error::new(crate::chat_template::IndexedMessageError::new(
-                "DeepSeek V3.2 encode failed",
-                index.saturating_sub(prepended),
+            Error::new(crate::chat_template::IndexedMessageError {
+                prefix: "DeepSeek V3.2 encode failed",
+                index: index.saturating_sub(prepended),
                 context,
-            ))
+            })
         }
         other => Error::msg(format!("DeepSeek V3.2 encode failed: {other}")),
     })

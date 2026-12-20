@@ -1396,10 +1396,17 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
     assert_eq!(indexed.index(), 2);
     assert!(
         indexed
-            .format_with_index(5)
+            .format_with_index(Some(5))
             .starts_with("DeepSeek V3.2 encode failed: Invalid messages at 5:"),
         "{}",
-        indexed.format_with_index(5)
+        indexed.format_with_index(Some(5))
+    );
+    assert!(
+        indexed
+            .format_with_index(None)
+            .starts_with("DeepSeek V3.2 encode failed: Invalid messages: "),
+        "{}",
+        indexed.format_with_index(None)
     );
     let err = raw_err.to_string();
     assert!(err.contains("Invalid messages at 2:"), "{err}");

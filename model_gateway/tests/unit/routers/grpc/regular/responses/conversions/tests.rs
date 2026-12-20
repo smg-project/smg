@@ -15,6 +15,31 @@ use crate::{
 mod invalid_tool_index;
 mod logprobs;
 
+fn identity_indices(req: &ResponsesRequest) -> Vec<Option<usize>> {
+    match &req.input {
+        ResponseInput::Items(items) => (0..items.len()).map(Some).collect(),
+        ResponseInput::Text(_) => Vec::new(),
+    }
+}
+
+fn responses_to_chat_with_tools(
+    req: &ResponsesRequest,
+    mcp_chat_tools: Option<&[Tool]>,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    let indices = identity_indices(req);
+    responses_to_chat_with_tools_mapped(req, mcp_chat_tools, &indices).map(|(request, _)| request)
+}
+
+fn responses_to_chat_in_tool_loop(
+    req: &ResponsesRequest,
+    mcp_chat_tools: &[Tool],
+    folded: &mut FoldedInput,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    let indices = identity_indices(req);
+    responses_to_chat_in_tool_loop_mapped(req, mcp_chat_tools, folded, &indices)
+        .map(|(request, _)| request)
+}
+
 #[test]
 fn chat_to_responses_serializes_responses_api_usage() {
     let chat_response = ChatCompletionResponse::builder("chatcmpl_test", "test-model")
@@ -899,9 +924,11 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
         });
     }
     let mut folded = FoldedInput::default();
+    let idx_0 = identity_indices(&turn_0);
     let (sent_0, indices_0) =
-        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, None)
+        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &idx_0)
             .expect("turn 0 converts");
+    assert_eq!(indices_0, vec![Some(0), Some(1), Some(2)]);
     folded.take_back(Arc::new(sent_0), Arc::new(indices_0));
     let incremental =
         responses_to_chat_in_tool_loop(&turn_1, &[], &mut folded).expect("turn 1 converts");
@@ -2353,10 +2380,11 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
     let mut folded = FoldedInput::default();
     for (turn, request) in requests.iter().enumerate() {
         let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let item_indices = identity_indices(request);
         let mut sent = None;
         let bytes = bytes_allocated_during(|| {
             sent = Some(
-                responses_to_chat_in_tool_loop_mapped(request, &[], &mut folded, None)
+                responses_to_chat_in_tool_loop_mapped(request, &[], &mut folded, &item_indices)
                     .expect("the loop's turn"),
             );
         });

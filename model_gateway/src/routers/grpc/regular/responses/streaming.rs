@@ -821,7 +821,7 @@ async fn execute_tool_loop_streaming_internal(
 ) -> Result<(), String> {
     let LoadedHistory {
         request: mut current_request,
-        kept_item_indices,
+        input_item_indices,
     } = loaded;
     let mut state = ToolLoopState::default();
     let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
@@ -892,7 +892,7 @@ async fn execute_tool_loop_streaming_internal(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
-            kept_item_indices.as_deref(),
+            &input_item_indices,
         );
         let (mut chat_request, input_indices) = match converted {
             Ok(converted) => converted,

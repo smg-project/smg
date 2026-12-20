@@ -1822,16 +1822,18 @@ impl PromptError {
         error: &anyhow::Error,
         message_index_map: Option<&[Option<usize>]>,
     ) -> Self {
-        let translated = message_index_map.and_then(|map| {
-            let indexed = IndexedMessageError::find(error)?;
-            let mapped = map.get(indexed.index()).copied().flatten()?;
-            Some(indexed.format_with_index(mapped))
-        });
-        let message = match translated {
-            Some(translated) => format!("Failed to apply chat template: {translated}"),
-            None => format!("Failed to apply chat template: {error}"),
+        let indexed = IndexedMessageError::find(error);
+        let message = match (message_index_map, indexed) {
+            (Some(map), Some(indexed)) => {
+                debug_assert!(indexed.index() < map.len());
+                let mapped = map.get(indexed.index()).copied().flatten();
+                debug!(chat_index = indexed.index(), input_index = ?mapped, "Remapped error index");
+                let text = indexed.format_with_index(mapped);
+                format!("Failed to apply chat template: {text}")
+            }
+            _ => format!("Failed to apply chat template: {error}"),
         };
-        if TemplateRefusal::is(error) {
+        if TemplateRefusal::is(error) || indexed.is_some() {
             Self::Refused(message)
         } else if TemplateFailure::is(error) {
             Self::TemplateFailed(message)
@@ -2666,6 +2668,9 @@ pub(crate) fn parse_finish_reason(
         },
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::PERMIT_CASES;
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/tests.rs"]

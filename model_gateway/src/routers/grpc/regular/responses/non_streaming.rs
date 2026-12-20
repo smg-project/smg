@@ -85,7 +85,7 @@ async fn execute_without_mcp(
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
     let converted =
-        conversions::responses_to_chat_mapped(&loaded.request, loaded.kept_item_indices.as_deref());
+        conversions::responses_to_chat_mapped(&loaded.request, &loaded.input_item_indices);
     let (chat_request, input_indices) = converted.map_err(|e| {
         warn!(
             function = "execute_without_mcp",
@@ -138,7 +138,7 @@ pub(super) async fn execute_tool_loop(
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
     let LoadedHistory {
         request: mut current_request,
-        kept_item_indices,
+        input_item_indices,
     } = loaded;
     let mut state = ToolLoopState::default();
 
@@ -176,7 +176,7 @@ pub(super) async fn execute_tool_loop(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
-            kept_item_indices.as_deref(),
+            &input_item_indices,
         )
         .map_err(|e| {
             warn!(

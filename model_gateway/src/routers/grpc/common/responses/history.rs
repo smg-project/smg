@@ -32,7 +32,9 @@ use crate::routers::{
 
 pub(crate) struct LoadedHistory {
     pub request: ResponsesRequest,
-    pub kept_item_indices: Option<Vec<usize>>,
+    /// Maps each `request.input` item index to the caller's submitted `input` index,
+    /// or `None` for replayed history, text inputs, and gateway-appended items.
+    pub input_item_indices: Vec<Option<usize>>,
 }
 
 /// A cut window begins at its first turn boundary (a client message, or a call with its output).
@@ -92,6 +94,10 @@ pub(crate) async fn load_history_mapped(
         continues = true;
     }
 
+    let own_len = match &request.input {
+        ResponseInput::Items(items) => Some(items.len()),
+        ResponseInput::Text(_) => None,
+    };
     let mut loaded = request.clone();
     if continues {
         let own_input = std::mem::replace(&mut loaded.input, ResponseInput::Items(Vec::new()));
@@ -132,7 +138,17 @@ pub(crate) async fn load_history_mapped(
 
     // The caller's `request` stays untouched for persistence, so later turns can replay its
     // `additional_tools` and `agent_message` items.
-    let kept_item_indices = lower_responses_request_for_local_backend_mapped(&mut loaded)?;
+    let own_start = match (&loaded.input, own_len) {
+        (ResponseInput::Items(items), Some(len)) if continues => items.len().saturating_sub(len),
+        _ => 0,
+    };
+    let kept = lower_responses_request_for_local_backend_mapped(&mut loaded)?;
+    let input_item_indices = match (&loaded.input, own_len) {
+        (ResponseInput::Items(items), Some(_)) => (0..items.len())
+            .map(|i| kept.as_deref().map_or(i, |m| m[i]).checked_sub(own_start))
+            .collect(),
+        _ => Vec::new(),
+    };
     if continues && loaded.tool_choice.is_none() {
         loaded.normalize();
     }
@@ -148,7 +164,7 @@ pub(crate) async fn load_history_mapped(
 
     Ok(LoadedHistory {
         request: loaded,
-        kept_item_indices,
+        input_item_indices,
     })
 }
 
