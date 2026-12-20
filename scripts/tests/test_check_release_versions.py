@@ -1212,7 +1212,8 @@ def test_a_component_whose_files_went_is_named_loudly(mod, repo):
 # --- files a component ships from outside its directory -----------------------
 
 
-def test_a_license_only_change_moves_the_crates_that_inherit_it(mod, repo):
+@pytest.fixture
+def licensed_repo(repo):
     root = (repo / "Cargo.toml").read_text() + '\n[workspace.package]\nlicense-file = "COPYING"\n'
     put(repo, "Cargo.toml", root)
     put(
@@ -1221,18 +1222,45 @@ def test_a_license_only_change_moves_the_crates_that_inherit_it(mod, repo):
         manifest("beta", "1.0.0") + "license-file.workspace = true\n",
     )
     put(repo, "legal/terms.txt", "original terms\n")
+    put(repo, "legal/other.txt", "different terms\n")
     (repo / "COPYING").symlink_to("legal/terms.txt")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "chore: beta inherits the workspace license")
     git(repo, "tag", "v1.2.0")
+    return repo
 
-    put(repo, "legal/terms.txt", "updated terms\n")
-    git(repo, "commit", "-qam", "fix(license): update the shared terms")
+
+@pytest.mark.parametrize("path", ["missing", "legal"])
+def test_a_workspace_license_must_resolve_to_a_regular_file_at_head(mod, licensed_repo, path):
+    repo = licensed_repo
+    root = (repo / "Cargo.toml").read_text()
+    put(repo, "Cargo.toml", root.replace("COPYING", path))
+    git(repo, "commit", "-qam", "chore: point at an invalid license")
+    # An uncommitted file cannot repair the release at HEAD.
+    if path == "missing":
+        put(repo, path, "untracked terms\n")
+    with pytest.raises(mod.Fatal, match=rf"{path}.*regular file"):
+        mod.component_paths(mod.Repo(repo), mod.crate("beta", "crates/beta"))
+
+
+@pytest.mark.parametrize("change,level", [("contents", "patch"), ("path", "minor")])
+def test_a_license_only_change_moves_the_crates_that_inherit_it(mod, licensed_repo, change, level):
+    repo = licensed_repo
+    root = (repo / "Cargo.toml").read_text()
+    if change == "contents":
+        put(repo, "legal/terms.txt", "updated terms\n")
+        git(repo, "commit", "-qam", "fix(license): update the shared terms")
+    else:
+        root = root.replace("COPYING", "legal/other.txt")
+        put(repo, "Cargo.toml", root)
+        git(repo, "commit", "-qam", "feat(license): switch to another license file")
+    put(repo, "Cargo.toml", root + "# unrelated workspace edit\n")
+    git(repo, "commit", "-qam", "feat(other)!: change another component")
     tree = mod.Repo(repo)
     beta = mod.crate("beta", "crates/beta")
     verdict = mod.check(tree, "v1.2.0", beta, root, {})
     assert verdict.files_changed == 1
-    assert verdict.unbumped and verdict.level == "patch"
+    assert verdict.unbumped and verdict.level == level
     assert mod.files_changed(tree, "v1.2.0", mod.crate("alpha", "crates/alpha")) == 0
 
 
