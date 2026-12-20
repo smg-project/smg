@@ -72,6 +72,7 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
+            attempt_ledger::AttemptLedger,
             json_response, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
@@ -205,6 +206,8 @@ enum RunOutcome {
     Early(Response),
     Final(Box<DispatchContext>, Instant),
 }
+
+type IngressOutput = (BuildOutput, u32, Vec<String>, AttemptLedger);
 
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<RunOutcome, Response>> + Send + 'a>>;
 
@@ -359,7 +362,12 @@ impl RequestPipeline {
             || error::is_admission_refusal(error::extract_error_code_from_response(response))
     }
 
-    async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
+    async fn run_ingress(
+        &self,
+        ctx: &mut RequestContext,
+        metrics_endpoint: Option<&'static str>,
+        retry_config: Option<&RetryConfig>,
+    ) -> Result<IngressOutput, Response> {
         macro_rules! step {
             ($stage:expr, $result:expr) => {
                 $result.map_err(|response: Response| {
@@ -402,31 +410,69 @@ impl RequestPipeline {
             stages.preparation.execute(ctx).await
         )?;
         step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
-        step!(
-            "WorkerSelection",
-            stages.worker_selection.execute(ctx).await
-        )?;
-        let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
-        // Keep this post-selection guard for paths without pre-filtering (EPD, direct ZMQ) and for
-        // a model card updated during selection.
-        let prep = stage_output(ctx.state.preparation.as_ref(), "run_ingress")?;
-        step!(
-            "ContextLength",
-            enforce_context_length(prep, workers, &ctx.input.model_id)
-        )?;
-        step!(
-            "OutputBudget",
-            enforce_output_budget(&ctx.input.request_type, workers, &ctx.input.model_id)
-        )?;
-        ctx.state.clients = Some(step!(
-            "ClientAcquisition",
-            acquire_clients(
-                workers,
-                &ctx.input.model_id,
-                self.worker_registry.overload_shed_enabled(),
-            )
-            .await
-        )?);
+        let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
+        let (ledger, mut tried, mut attempt) = (AttemptLedger::default(), Vec::new(), 0u32);
+        loop {
+            step!(
+                "WorkerSelection",
+                stages.worker_selection.execute_attempt(ctx, &tried).await
+            )?;
+            let acquired = {
+                let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
+                // Keep this post-selection guard for paths without pre-filtering (EPD, direct ZMQ)
+                // and for a model card updated during selection.
+                let prep = stage_output(ctx.state.preparation.as_ref(), "run_ingress")?;
+                step!(
+                    "ContextLength",
+                    enforce_context_length(prep, workers, &ctx.input.model_id)
+                )?;
+                step!(
+                    "OutputBudget",
+                    enforce_output_budget(&ctx.input.request_type, workers, &ctx.input.model_id)
+                )?;
+                acquire_clients(
+                    workers,
+                    &ctx.input.model_id,
+                    self.worker_registry.overload_shed_enabled(),
+                    &ledger,
+                    &mut ctx.state.pd_prefill_guard,
+                )
+                .await
+            };
+            match step!(
+                "ClientAcquisition",
+                acquired.map_err(|failed| {
+                    if let Some(engine) = failed.1.as_deref() {
+                        placement::note_tried(&mut tried, engine);
+                    }
+                    failed.0
+                })
+            ) {
+                Ok(clients) => {
+                    ctx.state.clients = Some(clients);
+                    break;
+                }
+                Err(failure) => {
+                    ctx.state.pd_prefill_guard = None;
+                    ctx.state.workers = None;
+                    let retryable = retry_config.filter(|_| is_retryable_response(&failure));
+                    let Some(config) = retryable.filter(|_| attempt + 1 < max_attempts) else {
+                        if let (Some(_), Some(endpoint)) = (retryable, metrics_endpoint) {
+                            self.record_retries_exhausted(endpoint);
+                        }
+                        return Err(failure);
+                    };
+                    let next_attempt = attempt + 1;
+                    let delay = BackoffCalculator::calculate_delay(config, attempt);
+                    if let Some(endpoint) = metrics_endpoint {
+                        self.record_retry(endpoint);
+                        Metrics::record_worker_retry_backoff(next_attempt, delay);
+                    }
+                    tokio::time::sleep(delay).await;
+                    attempt = next_attempt;
+                }
+            }
+        }
         if let Some(encode) = &stages.encode {
             step!(encode.name(), encode.execute(ctx).await)?;
         }
@@ -440,7 +486,7 @@ impl RequestPipeline {
             &mut build.plan,
             cache_partition::request_partition(&ctx.input.request_type),
         );
-        Ok(build)
+        Ok((build, attempt, tried, ledger))
     }
 
     async fn run_attempt(
@@ -449,30 +495,43 @@ impl RequestPipeline {
         plan: &mut Option<ExecutionPlan>,
         spec: &mut Option<ResponseSpec>,
         stamp: &AttemptStamp,
-        attempt: u32,
+        reselect: bool,
         last_attempt: bool,
     ) -> Result<Option<Response>, Response> {
-        dctx.attempt = attempt;
         let consumed = || {
             error!(function = "run_attempt", "Execution plan already consumed");
             error::internal_error("execution_plan_consumed", "Execution plan already consumed")
         };
-        if attempt > 0 {
+        if reselect {
             // The reselection's pick is the one the attempt's stream is filed under, never the
             // failed attempt's.
             self.stages
                 .worker_selection
                 .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)
                 .await?;
-            let workers = stage_output(dctx.workers.as_ref(), "run_attempt")?;
-            dctx.clients = Some(
+            let acquired = {
+                let workers = stage_output(dctx.workers.as_ref(), "run_attempt")?;
                 acquire_clients(
                     workers,
                     &dctx.model_id,
                     self.worker_registry.overload_shed_enabled(),
+                    &dctx.ledger,
+                    &mut dctx.pd_prefill_guard,
                 )
-                .await?,
-            );
+                .await
+            };
+            dctx.clients = Some(match acquired {
+                Ok(clients) => clients,
+                Err(failed) => {
+                    dctx.pd_prefill_guard = None;
+                    if let Some(engine) = failed.1.as_deref() {
+                        placement::note_tried(&mut dctx.tried, engine);
+                    }
+                    dctx.workers = None;
+                    return Err(failed.0);
+                }
+            });
+            let workers = stage_output(dctx.workers.as_ref(), "run_attempt")?;
             let retained = plan.as_mut().ok_or_else(consumed)?;
             helpers::restamp_plan_for_attempt(retained, stamp, workers)?;
             if let Some(ResponseSpec::Messages(messages)) = spec.as_mut() {
@@ -578,8 +637,11 @@ impl RequestPipeline {
                 self.record_request(endpoint, &ctx.input.model_id, ctx.is_streaming());
             }
 
-            let build = match self.run_ingress(&mut ctx).await {
-                Ok(build) => build,
+            let (build, mut attempt, tried, ledger) = match self
+                .run_ingress(&mut ctx, metrics_endpoint, retry_config)
+                .await
+            {
+                Ok(output) => output,
                 Err(response) => {
                     self.record_error(metrics_endpoint, &ctx.input.model_id, &response);
                     return Err(response);
@@ -599,6 +661,8 @@ impl RequestPipeline {
                     return Err(response);
                 }
             };
+            dctx.tried = tried;
+            dctx.ledger = ledger;
             Metrics::record_request_buffers_released_early(plan.wire_len());
 
             // Skip retries that cannot safely replay an encoder's replica-bound handoff (the
@@ -610,19 +674,21 @@ impl RequestPipeline {
                 !matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)))
                     && !plan.replays_replica_bound_handoff(encode_handoff)
             });
-            let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
+            let max_attempts =
+                retry_config.map_or(attempt + 1, |config| config.max_retries.max(attempt + 1));
             let mut plan = Some(plan);
             let mut spec = Some(spec);
-            let mut attempt: u32 = 0;
+            let mut reselect = false;
             loop {
                 let last_attempt = attempt + 1 >= max_attempts;
+                dctx.attempt = attempt;
                 let mut failure = match self
                     .run_attempt(
                         &mut dctx,
                         &mut plan,
                         &mut spec,
                         &stamp,
-                        attempt,
+                        reselect,
                         last_attempt,
                     )
                     .await
@@ -702,6 +768,7 @@ impl RequestPipeline {
                 for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
                     placement::note_tried(&mut dctx.tried, engine);
                 }
+                dctx.workers = None;
 
                 let next_attempt = attempt + 1;
                 let delay = BackoffCalculator::calculate_delay(config, attempt);
@@ -710,6 +777,7 @@ impl RequestPipeline {
                     Metrics::record_worker_retry_backoff(next_attempt, delay);
                 }
                 tokio::time::sleep(delay).await;
+                reselect = true;
                 attempt = next_attempt;
             }
         }

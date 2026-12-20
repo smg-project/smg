@@ -478,8 +478,20 @@ fn disaggregated((prefill, decode, runtime_type): AdmittedPdPair) -> WorkerSelec
 impl WorkerSelectionStage {
     /// Not a `PipelineStage` impl: that trait boxes the future of every call, one allocation per
     /// request.
+    #[cfg(test)]
     pub(crate) async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
-        self.select(ctx).await.map_err(|refusal| {
+        self.execute_attempt(ctx, &[]).await
+    }
+
+    pub(crate) async fn execute_attempt(
+        &self,
+        ctx: &mut RequestContext,
+        tried: &[String],
+    ) -> Result<(), Response> {
+        if !tried.is_empty() {
+            selection_tag::clear();
+        }
+        self.select(ctx, tried).await.map_err(|refusal| {
             let request_id = helpers::middleware_request_id(ctx.input.tenant_request_meta.as_ref());
             self.report_refusal(
                 "WorkerSelectionStage::execute",
@@ -665,6 +677,7 @@ impl<'a> SelectionInputs<'a> {
     fn placement<'b>(
         &'b self,
         candidate_filter: Option<CandidateFilter<'b>>,
+        tried: &'b [String],
     ) -> PlacementInputs<'b> {
         PlacementInputs {
             text: self.text,
@@ -674,7 +687,7 @@ impl<'a> SelectionInputs<'a> {
             rid: self.rid,
             cache_namespace: self.cache_namespace,
             candidate_filter,
-            tried: &[],
+            tried,
             hold: None,
             asked_again: false,
             missed: None,
@@ -699,7 +712,7 @@ fn state_caller(
 }
 
 impl WorkerSelectionStage {
-    async fn select(&self, ctx: &mut RequestContext) -> Result<(), Response> {
+    async fn select(&self, ctx: &mut RequestContext, tried: &[String]) -> Result<(), Response> {
         if let Some(scope) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
             if self.mode != WorkerSelectionMode::Regular {
                 return Err(pool_unsupported_mode(format!(
@@ -712,7 +725,10 @@ impl WorkerSelectionStage {
                 )));
             }
         }
-        let mut accepted = self.acceptance_for_selection(ctx);
+        let retrying = !tried.is_empty();
+        let mut accepted = (!retrying)
+            .then(|| self.acceptance_for_selection(ctx))
+            .flatten();
         if let Some(refused) = accepted.and_then(|accepted| self.refuse_if_expired(ctx, accepted)) {
             return Err(refused);
         }
@@ -720,7 +736,7 @@ impl WorkerSelectionStage {
             ctx.state.preparation.as_ref(),
             "WorkerSelectionStage::execute",
         )?;
-        let inputs = SelectionInputs::gather(
+        let mut inputs = SelectionInputs::gather(
             self,
             &ctx.input,
             prep,
@@ -732,6 +748,9 @@ impl WorkerSelectionStage {
                 detail: ctx.state.media_refs_detail,
             },
         );
+        if retrying && self.mode != WorkerSelectionMode::Regular && inputs.rid_key.is_none() {
+            inputs.rid = None;
+        }
         ctx.state.sticky_key = self
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
@@ -783,7 +802,7 @@ impl WorkerSelectionStage {
                         inputs.rid,
                         inputs.cache_namespace,
                         inputs.wire,
-                        &[],
+                        tried,
                         caller,
                         own,
                         None,
@@ -803,7 +822,7 @@ impl WorkerSelectionStage {
                                 &snapshot,
                                 RoutingPool::GrpcPipelineRegular,
                                 inputs.wire,
-                                &inputs.placement(None),
+                                &inputs.placement(None, tried),
                                 caller().limited(inputs.context_requirements.output_tokens()),
                             );
                             let asked = self.admit_within_budget(ctx, accepted, ask.map(Ok));
@@ -831,11 +850,11 @@ impl WorkerSelectionStage {
                             inputs.rid,
                             inputs.cache_namespace,
                             inputs.wire,
-                            &[],
+                            tried,
                             caller,
                             own,
                             answer.take(),
-                            Some(&hold),
+                            (!retrying).then_some(&hold),
                         );
                         let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                             break selected;
@@ -854,7 +873,7 @@ impl WorkerSelectionStage {
                                 inputs.wire,
                                 &PlacementInputs {
                                     hold: Some(&hold),
-                                    ..inputs.placement(None)
+                                    ..inputs.placement(None, tried)
                                 },
                                 caller().limited(inputs.context_requirements.output_tokens()),
                             );
@@ -908,10 +927,10 @@ impl WorkerSelectionStage {
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
-                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let lent = (!retrying && self.lends_a_pair_hold()).then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs), tried)
                     };
                     let admitted = self
                         .admit_selection_within_budget(
@@ -945,6 +964,10 @@ impl WorkerSelectionStage {
                     ctx.state.encode_outputs.as_ref()
                 {
                     Ok(Cow::Borrowed(input.hashes()))
+                } else if let Some(refs) = ctx.state.assembled_media_refs.as_ref() {
+                    Ok(Cow::Owned(
+                        refs.items.iter().map(media_ref_routing_hash).collect(),
+                    ))
                 } else if let Some(plan) = ctx.state.multimodal_refs.as_ref() {
                     let refs = multimodal::assemble_media_refs(plan)
                         .map_err(multimodal::MmRefsError::into_response)?;
@@ -974,10 +997,10 @@ impl WorkerSelectionStage {
                 let mut hold = placement::RequestHold::default();
                 let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
                     let request: &RequestContext = ctx;
-                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let lent = (!retrying && self.lends_a_pair_hold()).then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs), tried)
                     };
                     let admitting = self.admit_selection_within_budget(
                         ctx,
@@ -1268,13 +1291,18 @@ impl WorkerSelectionStage {
                     missed: None,
                 };
                 let before = &ctx.workers;
+                let decode_stated = ctx.decode_stated;
                 let policies = &self.policy_registry;
                 let caller = ctx.caller.as_ref();
                 let restated = move || {
-                    let kept = before
-                        .as_ref()
-                        .and_then(WorkerSelection::decode)
-                        .map_or_else(placement::Stated::nothing, Placed::stated);
+                    let kept = decode_stated
+                        .or_else(|| {
+                            before
+                                .as_ref()
+                                .and_then(WorkerSelection::decode)
+                                .map(Placed::stated)
+                        })
+                        .unwrap_or_else(placement::Stated::nothing);
                     policies.callers().states(kept, caller)
                 };
                 let (pair, guard) = self
@@ -7856,6 +7884,7 @@ mod tests {
             constraint_decided_on: None,
             tokenizer: None,
             workers: None,
+            decode_stated: None,
             sticky_key: None,
             clients: None,
             encode_outputs: None,
@@ -18199,7 +18228,7 @@ mod tests {
         for _ in 0..refusals {
             let mut ctx = prepared_ctx(Arc::clone(&registry), None);
             let refused = stage
-                .select(&mut ctx)
+                .select(&mut ctx, &[])
                 .await
                 .expect_err("no worker is available");
             let reported = stage.report_refusal_with(
@@ -18360,7 +18389,7 @@ mod tests {
         for _ in 0..5 * allowance {
             let mut ctx = prepared_ctx(Arc::clone(&registry), None);
             let refused = stage
-                .select(&mut ctx)
+                .select(&mut ctx, &[])
                 .await
                 .expect_err("no pair plan binds the model");
             stage.report_refusal_with(
@@ -18576,7 +18605,7 @@ mod tests {
         for _ in 0..refusals {
             let mut ctx = prepared_ctx(Arc::clone(&registry), None);
             let refused = stage
-                .select(&mut ctx)
+                .select(&mut ctx, &[])
                 .await
                 .expect_err("nobody serves the model");
             let reported = stage.report_refusal_with(
