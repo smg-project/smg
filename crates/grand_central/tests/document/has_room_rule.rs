@@ -613,38 +613,27 @@ fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
 }
 
 #[test]
-fn a_rule_written_as_a_list_reads_as_its_map() {
-    let listed = document(r#"{"has-room":[{"load.running":1},10,0.25]}"#);
-    let mapped = document(
-        r#"{"has-room":{"used":{"load.running":1},"capacity_per_worker":10,"headroom":0.25}}"#,
-    );
-    assert_eq!(listed, mapped);
-    listed.validate().expect("the listed rule builds");
-}
-
-#[test]
-fn a_rule_written_as_a_list_takes_no_fourth_entry() {
-    for fourth in ["12", "null", r#""signal.slots""#] {
+fn a_rule_written_as_a_list_is_refused() {
+    let expected =
+        "invalid type: sequence, expected a rule with `used` and `capacity_per_worker`, or the bare name `has-room`";
+    for items in [
+        r#"[{"load.running":1},10,0.25]"#,
+        r#"[{"load.running":1},10,0.25,12]"#,
+    ] {
         let json = format!(
-            r#"{{"apiVersion":"{API_VERSION}","profiles":{{"p":{{"filter":[{{"has-room":[{{"load.running":1}},10,0.25,{fourth}]}}],"pick":"random"}}}}}}"#
+            r#"{{"apiVersion":"{API_VERSION}","profiles":{{"p":{{"filter":[{{"has-room":{items}}}],"pick":"random"}}}}}}"#
         );
         let refused = serde_json::from_str::<PolicySpec>(&json)
-            .expect_err("a list of four entries")
+            .expect_err("a rule written as a list")
             .to_string();
-        assert!(
-            refused.contains("trailing characters"),
-            "{fourth}: {refused}"
-        );
+        assert!(refused.contains(expected), "{items}: {refused}");
         let yaml = format!(
-            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter:\n      - has-room: [{{ load.running: 1 }}, 10, 0.25, {fourth}]\n    pick: random\n"
+            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter:\n      - has-room: {items}\n    pick: random\n"
         );
         let refused = serde_yaml::from_str::<PolicySpec>(&yaml)
-            .expect_err("a list of four entries in a spec file")
+            .expect_err("a rule written as a list in yaml")
             .to_string();
-        assert!(
-            refused.contains("invalid length 4, expected sequence of 3 elements"),
-            "{fourth}: {refused}"
-        );
+        assert!(refused.contains(expected), "{items}: {refused}");
     }
 }
 
