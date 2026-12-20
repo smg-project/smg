@@ -12,7 +12,7 @@ use smg::{
     policies::kv_index::event_monitor::KvEventMonitor,
     server::connection_timeouts::ConnectionTimeouts,
 };
-use smg_worker::{identity::basic::Worker, kv_events::SubscriptionKind};
+use smg_worker::{identity::basic::Worker, kv_events::SubscriptionKind, worker::LoadReportSource};
 
 use crate::{
     common::grpc_harness::{grpc_test_context, grpc_worker, serve_mock_worker_with},
@@ -72,8 +72,8 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
         ports.push(start_realistic_worker().await);
     }
 
-    // grpc_test_context starts the monitor's event loop, so its initial poll
-    // can fill a gauge; the 3600s interval holds off further polls while streams push.
+    // grpc_test_context starts the monitor's event loop, which can poll each worker as it
+    // registers and fill its gauge; the 3600s interval holds off later polls.
     let config = RouterConfig::builder()
         .grpc_connection()
         .cache_aware_policy(0.5, 32, 1.1, 60, 1_000_000)
@@ -118,6 +118,7 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
         .expect("test client");
     let deadline = Instant::now() + Duration::from_secs(15);
     let body = loop {
+        let snapshot = worker_monitor.load_snapshot();
         let body = client
             .get(format!("http://{metrics_addr}/metrics"))
             .send()
@@ -136,20 +137,31 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
             })
             .map(String::as_str)
             .collect();
-        // Require at least one load_only batch per worker so the initial poll
-        // cannot satisfy the check for a worker whose stream never pushed.
+        // Require a load_only batch and an Events-sourced snapshot per worker so
+        // the registration poll cannot satisfy the check for an unpushed worker.
         let missing_load_only: Vec<&str> = urls
             .iter()
             .filter(|url| !has_load_only_batch(&body, url))
             .map(String::as_str)
             .collect();
-        if missing_gauges.is_empty() && missing_load_only.is_empty() {
+        let missing_event_source: Vec<(&str, Option<LoadReportSource>)> = urls
+            .iter()
+            .filter_map(|url| {
+                let source = snapshot.get(url).map(|report| report.source);
+                (source != Some(LoadReportSource::Events)).then_some((url.as_str(), source))
+            })
+            .collect();
+        if missing_gauges.is_empty()
+            && missing_load_only.is_empty()
+            && missing_event_source.is_empty()
+        {
             break body;
         }
         assert!(
             Instant::now() < deadline,
-            "missing smg_engine_running_requests for {missing_gauges:?} and \
-             load_only batches for {missing_load_only:?}:\n{body}"
+            "missing smg_engine_running_requests for {missing_gauges:?}, \
+             load_only batches for {missing_load_only:?}, \
+             Events load source for {missing_event_source:?}:\n{body}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
