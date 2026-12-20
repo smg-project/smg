@@ -72,46 +72,71 @@ fn explain_local_decision_fails_controller_check() {
     );
 }
 
-#[test]
-fn spec_explain_sample_and_local_fallback_expectation_detection() {
+#[tokio::test]
+async fn spec_explain_sample_and_local_fallback_expectation_detection() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{bed_of, gateway_of};
+
     assert_eq!(spec_explain_sample(b"apiVersion: smg.policy/v1\n"), None);
     assert_eq!(spec_explain_sample(b"explain: { sample: 0 }\n"), None);
     assert_eq!(spec_explain_sample(b"explain: { sample: 1 }\n"), Some(1));
     assert_eq!(spec_explain_sample(b"explain: { sample: 4 }\n"), Some(4));
 
-    let expect_none = cell::parse(
-        "
-shows: A cell.
-workers: [{ name: a }]
-script: [{ send: { as: one } }]
-expect:
-  - answers: { of: one, status: 200 }
-  - metric: { name: smg_policy_placed_without_controller_total, is: 0 }
-",
-    )
-    .unwrap();
-    assert!(!expects_local_placement_for(
-        &expect_none.expect,
-        "gateway",
-        true
-    ));
+    let run_rule = |rule: &'static str| async move {
+        let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+        *gateway_of(&mut bed) = writing(|_| {
+            let body = r#"{"outcome":"pick"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let text = format!(
+            "shows: Explain rule check.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+             script: [{{ send: {{ as: one }} }}]\n\
+             expect:\n  - answers: {{ of: one, status: 200 }}\n  \
+             - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {rule} }}\n"
+        );
+        let loaded = Loaded {
+            name: "controller/explain-rule".to_string(),
+            dir: PathBuf::new(),
+            cell: cell::parse(&text).unwrap(),
+            spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+            specs: BTreeMap::new(),
+        };
+        let mut receipts = Receipts::default();
+        receipts.issue("one", 0, None, false, None, None);
+        let client = http::client().unwrap();
+        check(
+            &loaded,
+            &receipts,
+            &bed,
+            &client,
+            &[("gateway", &[])],
+            &BTreeMap::new(),
+        )
+        .await
+        .1
+    };
 
-    let expect_local = cell::parse(
-        "
-shows: A cell.
-workers: [{ name: a }]
-script: [{ send: { as: one } }]
-expect:
-  - answers: { of: one, status: 200 }
-  - metric: { name: smg_policy_placed_without_controller_total, min: 1 }
-",
-    )
-    .unwrap();
-    assert!(expects_local_placement_for(
-        &expect_local.expect,
-        "gateway",
-        true
-    ));
+    assert!(
+        run_rule("is: 0")
+            .await
+            .iter()
+            .any(|f| f.contains("1 local decision(s)")),
+        "is: 0 must not exempt explain hits"
+    );
+    assert!(
+        run_rule("max: 2")
+            .await
+            .iter()
+            .any(|f| f.contains("1 local decision(s)")),
+        "max-only must not exempt explain hits"
+    );
+    assert!(run_rule("min: 1").await.is_empty());
+    assert!(run_rule("is: 1").await.is_empty());
 }
 
 #[tokio::test]
@@ -391,46 +416,60 @@ expect:
         !findings.iter().any(|finding| finding.contains("`gateway`")),
         "{findings:?}"
     );
-    let each = cell::parse(
-        "
-shows: Each gateway is exempted by of each.
-controller: { replicas: [c1] }
-gateways: [gateway, g2]
-workers: [{ name: a }]
-script:
-  - send: { as: one, via: gateway }
-  - send: { as: two, via: g2 }
-expect:
-  - answers: { of: one, status: 200 }
-  - answers: { of: two, status: 200 }
-  - metric: { name: smg_policy_placed_without_controller_total, of: each, min: 1 }
-",
-    )
-    .unwrap();
-    assert!(expects_local_placement_for(&each.expect, "gateway", true));
-    assert!(expects_local_placement_for(&each.expect, "g2", false));
-    let omitted = cell::parse(
-        "
-shows: Omitted of exempts only the first gateway.
-controller: { replicas: [c1] }
-gateways: [gateway, g2]
-workers: [{ name: a }]
-script:
-  - send: { as: one, via: gateway }
-  - send: { as: two, via: g2 }
-expect:
-  - answers: { of: one, status: 200 }
-  - answers: { of: two, status: 200 }
-  - metric: { name: smg_policy_placed_without_controller_total, min: 1 }
-",
-    )
-    .unwrap();
-    assert!(expects_local_placement_for(
-        &omitted.expect,
-        "gateway",
-        true
-    ));
-    assert!(!expects_local_placement_for(&omitted.expect, "g2", false));
+    let run_two = |metric_line: &'static str| async move {
+        use crate::bed::tests::gateway_of;
+
+        let ok_200 = || {
+            writing(|_| {
+                let body = r#"{"outcome":"pick"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+        };
+        let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+        *gateway_of(&mut bed) = ok_200();
+        add_gateway(&mut bed, "g2", &ok_200(), "http://127.0.0.1:1/metrics");
+        let text = format!(
+            "shows: Multi-gateway explain exemption.\ncontroller: {{ replicas: [c1] }}\n\
+             gateways: [gateway, g2]\nworkers: [{{ name: a }}]\n\
+             script:\n  - send: {{ as: one, via: gateway }}\n  - send: {{ as: two, via: g2 }}\n\
+             expect:\n  - answers: {{ of: one, status: 200 }}\n  - answers: {{ of: two, status: 200 }}\n  \
+             - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {metric_line} }}\n"
+        );
+        let loaded = Loaded {
+            name: "controller/two-gateway-explain".to_string(),
+            dir: PathBuf::new(),
+            cell: cell::parse(&text).unwrap(),
+            spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+            specs: BTreeMap::new(),
+        };
+        let mut receipts = Receipts::default();
+        receipts.issue("one", 0, None, false, None, None);
+        receipts.set_via("one", 0, Some("gateway"));
+        receipts.issue("two", 0, None, false, None, None);
+        receipts.set_via("two", 0, Some("g2"));
+        let client = http::client().unwrap();
+        check(
+            &loaded,
+            &receipts,
+            &bed,
+            &client,
+            &[("gateway", &[]), ("g2", &[])],
+            &BTreeMap::new(),
+        )
+        .await
+        .1
+    };
+    assert!(run_two("of: each, min: 1").await.is_empty());
+    let omitted_findings = run_two("min: 1").await;
+    assert_eq!(omitted_findings.len(), 1, "{omitted_findings:?}");
+    assert!(
+        omitted_findings[0].contains("`g2`") && !omitted_findings[0].contains("`gateway`"),
+        "{omitted_findings:?}"
+    );
 }
 
 #[tokio::test]
@@ -799,35 +838,64 @@ async fn a_count_the_cell_states_is_its_own_and_every_other_row_is_a_finding() {
     );
 }
 
-#[test]
-fn positive_rose_exempts_local_explain_and_zero_rose_does_not() {
-    let parse_one = |rule: &str| {
-        cell::parse(&format!(
-            "shows: A cell.\nworkers: [{{ name: a }}]\nscript: [{{ mark: start }}, {{ send: {{ as: one }} }}]\n\
-             expect:\n  - answers: {{ of: one, status: 200 }}\n  - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {rule} }}\n"
-        ))
-        .unwrap()
+#[tokio::test]
+async fn positive_rose_exempts_local_explain_and_zero_rose_does_not() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{bed_of, gateway_of};
+
+    let run_rule = |rule: &'static str| async move {
+        let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+        *gateway_of(&mut bed) = writing(|_| {
+            let body = r#"{"outcome":"pick"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let text = format!(
+            "shows: Rose explain check.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+             script: [{{ mark: start }}, {{ send: {{ as: one }} }}]\n\
+             expect:\n  - answers: {{ of: one, status: 200 }}\n  \
+             - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {rule} }}\n"
+        );
+        let loaded = Loaded {
+            name: "controller/rose-explain".to_string(),
+            dir: PathBuf::new(),
+            cell: cell::parse(&text).unwrap(),
+            spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+            specs: BTreeMap::new(),
+        };
+        let mut receipts = Receipts::default();
+        receipts.issue("one", 0, None, false, None, None);
+        let marks = BTreeMap::from([(
+            "start".to_string(),
+            BTreeMap::from([("gateway".to_string(), Vec::new())]),
+        )]);
+        let client = http::client().unwrap();
+        check(
+            &loaded,
+            &receipts,
+            &bed,
+            &client,
+            &[("gateway", &[])],
+            &marks,
+        )
+        .await
+        .1
     };
-    assert!(expects_local_placement_for(
-        &parse_one("since: start, rose: 1").expect,
-        "gateway",
-        true
-    ));
-    assert!(expects_local_placement_for(
-        &parse_one("since: start, rose: { min: 1 }").expect,
-        "gateway",
-        true
-    ));
-    assert!(!expects_local_placement_for(
-        &parse_one("since: start, rose: 0").expect,
-        "gateway",
-        true
-    ));
-    assert!(!expects_local_placement_for(
-        &parse_one("since: start, rose: { min: 0, max: 2 }").expect,
-        "gateway",
-        true
-    ));
+
+    assert!(run_rule("since: start, rose: 1").await.is_empty());
+    assert!(run_rule("since: start, rose: { min: 1 }").await.is_empty());
+    assert!(run_rule("since: start, rose: 0")
+        .await
+        .iter()
+        .any(|f| f.contains("1 local decision(s)")));
+    assert!(run_rule("since: start, rose: { min: 0, max: 2 }")
+        .await
+        .iter()
+        .any(|f| f.contains("1 local decision(s)")));
 }
 
 #[tokio::test]
@@ -1053,12 +1121,13 @@ async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_dec
         "{amb_findings:?}"
     );
 
-    // Distinct IDs: `inside` is exempted by [m1, m2], while `after` (outside) must still fail.
+    // Distinct IDs: `inside` is exempted by [m1, m2], while `before` and `after` must still fail.
     let mut bed2 = bed_of(&[("a", "http://127.0.0.1:7001")]);
     *gateway_of(&mut bed2) = explain_200();
     let mut distinct = Receipts::default();
+    let before_id = distinct.issue("before", 0, None, false, None, None);
     let inside_id = distinct.issue("inside", 0, None, false, None, None);
-    let after_id = distinct.issue("after", 0, None, false, None, None);
+    distinct.issue("after", 0, None, false, None, None);
     let (_, out_findings) = check(
         &loaded,
         &distinct,
@@ -1070,9 +1139,80 @@ async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_dec
     .await;
     assert_eq!(out_findings.len(), 1, "{out_findings:?}");
     assert!(
-        out_findings[0].contains("1 local decision(s)")
-            && out_findings[0].contains(&after_id)
+        out_findings[0].contains("2 local decision(s)")
+            && out_findings[0].contains(&before_id)
             && !out_findings[0].contains(&inside_id),
         "{out_findings:?}"
     );
+}
+
+#[tokio::test]
+async fn reused_request_id_across_gateways_uses_that_gateways_send_for_window_exemption() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{add_gateway, bed_of, gateway_of};
+
+    let explain_404 = writing(|_| {
+        let body = r#"{"error":"not kept","code":"DECISION_NOT_KEPT"}"#;
+        format!(
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let explain_200 = writing(|_| {
+        let body = r#"{"outcome":"pick"}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let text = format!(
+        "shows: Reused explicit request id across gateways resolves each gateway's own send.\n\
+         controller: {{ replicas: [c1] }}\ngateways: [gateway, g2]\nworkers: [{{ name: a }}]\n\
+         script:\n  - send: {{ as: on_g1, via: gateway, headers: {{ x-request-id: dup }} }}\n  \
+         - mark: m1\n  - send: {{ as: on_g2, via: g2, headers: {{ x-request-id: dup }} }}\n\
+         expect:\n  - answers: {{ of: on_g1, status: 200 }}\n  - answers: {{ of: on_g2, status: 200 }}\n  \
+         - metric: {{ of: g2, name: {PLACED_WITHOUT_CONTROLLER}, labels: {{ reason: late }}, since: m1, rose: 1 }}\n"
+    );
+    let loaded = Loaded {
+        name: "controller/reused-id-window".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = explain_404;
+    add_gateway(&mut bed, "g2", &explain_200, "http://127.0.0.1:1/metrics");
+
+    let mut receipts = Receipts::default();
+    receipts.issue("on_g1", 0, None, false, Some("dup"), None);
+    receipts.set_via("on_g1", 0, Some("gateway"));
+    receipts.issue("on_g2", 0, None, false, Some("dup"), None);
+    receipts.set_via("on_g2", 0, Some("g2"));
+
+    let g2_end = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 1\n"
+    ));
+    let marks = BTreeMap::from([(
+        "m1".to_string(),
+        BTreeMap::from([("g2".to_string(), Vec::new())]),
+    )]);
+    let client = http::client().unwrap();
+    let (trace, findings) = check(
+        &loaded,
+        &receipts,
+        &bed,
+        &client,
+        &[("gateway", &[]), ("g2", g2_end.as_slice())],
+        &marks,
+    )
+    .await;
+    assert!(
+        trace.unwrap().explained_locally.contains("g2:dup"),
+        "expected g2 local explain hit to be recorded"
+    );
+    assert!(findings.is_empty(), "{findings:?}");
 }

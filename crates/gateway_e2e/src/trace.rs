@@ -131,19 +131,6 @@ fn read_on<'a>(
     })
 }
 
-fn positive_rose(m: &Metric) -> bool {
-    matches!(m.rose, Some(Some(Rise::Exactly(v) | Rise::Between { min: Some(v), .. })) if v > 0.0)
-}
-
-pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: bool) -> bool {
-    read_on(expected, gateway, is_first).any(|metric| {
-        metric.name == PLACED_WITHOUT_CONTROLLER
-            && (metric.is.is_some_and(|value| value > 0.0)
-                || metric.min.is_some_and(|value| value > 0.0)
-                || positive_rose(metric))
-    })
-}
-
 fn step_pos(script: &[Step], pred: impl Fn(&Step) -> bool) -> Option<usize> {
     Some(script.iter().position(pred)? + 1)
 }
@@ -156,9 +143,13 @@ fn metric_span(script: &[Step], m: &Metric, positive: bool) -> Option<(usize, us
     } else {
         m.is.is_some() || m.min.is_some() || m.max.is_some()
     };
+    let pos_rose = matches!(
+        m.rose,
+        Some(Some(Rise::Exactly(v) | Rise::Between { min: Some(v), .. })) if v > 0.0
+    );
     let lo = if abs || (!positive && since.is_none()) {
         0
-    } else if !positive || positive_rose(m) {
+    } else if !positive || pos_rose {
         mark(since?)?
     } else {
         return None;
@@ -262,7 +253,8 @@ pub async fn explain_requests(
     client: &Client,
     receipts: &Receipts,
 ) -> Result<Explained> {
-    explain_sent(gateway, client, receipts.gateway_sent()).await
+    let sent = receipts.gateway_sent();
+    Ok(explain_sent(gateway, client, sent).await?.0)
 }
 
 pub async fn explain_requests_via(
@@ -272,15 +264,16 @@ pub async fn explain_requests_via(
     client: &Client,
     receipts: &Receipts,
 ) -> Result<Explained> {
-    explain_sent(gateway, client, receipts.gateway_sent_via(via, is_first)).await
+    let sent = receipts.gateway_sent_via(via, is_first);
+    Ok(explain_sent(gateway, client, sent).await?.0)
 }
 
 async fn explain_sent<'a>(
     gateway: &str,
     client: &Client,
     sent: impl Iterator<Item = &'a Sent>,
-) -> Result<Explained> {
-    let mut keys: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
+) -> Result<(Explained, Vec<(String, String)>)> {
+    let mut keys: Vec<(&str, Vec<(usize, &'a Sent)>)> = Vec::new();
     let mut index_of: HashMap<&str, usize> = HashMap::new();
     for (idx, sent) in sent.enumerate() {
         let effective = sent.effective_id();
@@ -293,14 +286,15 @@ async fn explain_sent<'a>(
             .flatten()
         {
             if let Some(&slot) = index_of.get(key) {
-                keys[slot].1.push((idx, sent.id.as_str()));
+                keys[slot].1.push((idx, sent));
             } else {
                 index_of.insert(key, keys.len());
-                keys.push((key, vec![(idx, sent.id.as_str())]));
+                keys.push((key, vec![(idx, sent)]));
             }
         }
     }
     let mut explained = Explained::default();
+    let mut local_hits = Vec::new();
     let mut explained_indices = BTreeSet::new();
     for (key, owners) in keys {
         if let [(idx, _)] = owners.as_slice() {
@@ -309,15 +303,16 @@ async fn explain_sent<'a>(
             }
         }
         if explain_one(gateway, client, key).await? {
-            if let [(idx, id)] = owners.as_slice() {
+            if let [(idx, sent)] = owners.as_slice() {
                 explained_indices.insert(*idx);
-                explained.locally.insert((*id).to_string());
+                explained.locally.insert(sent.id.clone());
+                local_hits.push((sent.id.clone(), sent.send.clone()));
             } else {
                 explained.ambiguous.insert(key.to_string());
             }
         }
     }
-    Ok(explained)
+    Ok((explained, local_hits))
 }
 
 async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<bool> {
@@ -376,6 +371,7 @@ pub async fn check(
     for (index, &(name, page)) in at_rest.iter().enumerate() {
         let is_first = index == 0;
         let mut gw_trace = Trace::from_metrics(page);
+        let mut local_hits = Vec::new();
         if sample.is_some() {
             let target = if bed_names.is_empty() {
                 bed.gateway(None)
@@ -384,10 +380,12 @@ pub async fn check(
             };
             match target {
                 Ok(url) => {
-                    match explain_requests_via(url, name, is_first, client, receipts).await {
-                        Ok(explained) => {
+                    let sent = receipts.gateway_sent_via(name, is_first);
+                    match explain_sent(url, client, sent).await {
+                        Ok((explained, hits)) => {
                             gw_trace.explained_locally = explained.locally;
                             gw_trace.explained_ambiguous = explained.ambiguous;
+                            local_hits = hits;
                         }
                         Err(error) => {
                             findings.push(label(
@@ -423,10 +421,8 @@ pub async fn check(
                 .filter(|m| m.name == PLACED_WITHOUT_CONTROLLER)
                 .filter_map(|m| metric_span(script, m, true))
                 .collect();
-            for id in &gw_trace.explained_locally {
-                let pos = receipts.sent.iter().find(|s| s.id == *id).and_then(|s| {
-                    step_pos(script, |st| matches!(st, Step::Send(x) if x.name == s.send))
-                });
+            for (id, send) in &local_hits {
+                let pos = step_pos(script, |st| matches!(st, Step::Send(x) if x.name == *send));
                 if !pos.is_some_and(|p| spans.iter().any(|&(lo, hi)| lo < p && p < hi)) {
                     rest.explained_locally.insert(id.clone());
                 }
