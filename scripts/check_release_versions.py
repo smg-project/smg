@@ -3,12 +3,10 @@
 
 For every component (a workspace crate or a Python package), since the given tag:
 whether its files changed, whether its version was bumped, and, for a crate, whether
-the workspace root's dependency entry agrees. A component's files include what the
-symlinks under its path point at: a package that ships another directory's files through
-a link (the proto package ships both proto directories' files that way) ships their changes
-too, so they move its version. A version is bumped when no release tag
-``v<x.y.z>`` (the given tag, or one another release line made) carries it with other
-code: the registries take a version once. A crate held at its published version is
+the workspace root's dependency entry agrees. A component's files include the targets of
+its symlinks and any license file it inherits from the workspace. A version is bumped
+when no release tag ``v<x.y.z>`` (the given tag, or one another release line made)
+carries it with other code. Registries take a version once. A crate held at its published version is
 republished when a workspace dependency's new version leaves a requirement its published
 copy carries (cargo's caret): at a patch step, or at its own breaking step when the crate's
 public API carries the dependency. A crate whose wire files changed (the proto files a
@@ -53,6 +51,7 @@ import sys
 import tomllib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 # --- what is checked ----------------------------------------------------------
@@ -436,6 +435,20 @@ class Repo:
                             pending.append(found)
         return targets
 
+    @cached_property
+    def workspace_license_paths(self) -> list[str]:
+        """The license file at HEAD and any links Cargo follows from the workspace root."""
+        root = parse_toml(self.git("show", "HEAD:Cargo.toml"), "Cargo.toml", "HEAD")
+        path = root.get("workspace", {}).get("package", {}).get("license-file")
+        if not isinstance(path, str) or not path or os.path.isabs(path):
+            raise Fatal("Cargo.toml: workspace.package.license-file must be a relative path")
+        target, crossed = self.resolve_path(path)
+        if not target:
+            raise Fatal(
+                f"Cargo.toml: cannot resolve workspace license file {path!r} in the repository"
+            )
+        return [*crossed, target]
+
     def changed_since(self, tag: str, paths: Sequence[str]) -> list[str]:
         """``git diff --name-status`` lines since the tag, renames detected."""
         return self.git("diff", "--name-status", "-M", f"{tag}..HEAD", "--", *paths).splitlines()
@@ -534,9 +547,13 @@ def version_file_has_other_changes(repo: Repo, tag: str, file: str) -> bool:
 
 
 def component_paths(repo: Repo, component: Component) -> list[str]:
-    """The paths whose changes are the component's: its directory (and the place a crate moved
-    under crates/ had before), then what the symlinks under it point at."""
-    return [f"{p}/" for p in with_legacy(component.path)] + repo.symlink_targets(component.path)
+    """Track the component's current and former directories and the files it ships from outside."""
+    paths = [f"{p}/" for p in with_legacy(component.path)] + repo.symlink_targets(component.path)
+    if component.kind == "crate":
+        package = manifest_at(repo, "HEAD", component).get("package", {})
+        if package.get("license-file") == {"workspace": True}:
+            paths.extend(path for path in repo.workspace_license_paths if path not in paths)
+    return paths
 
 
 def files_changed(repo: Repo, tag: str, component: Component) -> int:

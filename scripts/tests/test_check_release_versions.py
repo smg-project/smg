@@ -1209,7 +1209,31 @@ def test_a_component_whose_files_went_is_named_loudly(mod, repo):
         run(mod, repo, tag="v1.0.0")
 
 
-# --- a component's symlinks -----------------------------------------------------
+# --- files a component ships from outside its directory -----------------------
+
+
+def test_a_license_only_change_moves_the_crates_that_inherit_it(mod, repo):
+    root = (repo / "Cargo.toml").read_text() + '\n[workspace.package]\nlicense-file = "COPYING"\n'
+    put(repo, "Cargo.toml", root)
+    put(
+        repo,
+        "crates/beta/Cargo.toml",
+        manifest("beta", "1.0.0") + "license-file.workspace = true\n",
+    )
+    put(repo, "legal/terms.txt", "original terms\n")
+    (repo / "COPYING").symlink_to("legal/terms.txt")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "chore: beta inherits the workspace license")
+    git(repo, "tag", "v1.2.0")
+
+    put(repo, "legal/terms.txt", "updated terms\n")
+    git(repo, "commit", "-qam", "fix(license): update the shared terms")
+    tree = mod.Repo(repo)
+    beta = mod.crate("beta", "crates/beta")
+    verdict = mod.check(tree, "v1.2.0", beta, root, {})
+    assert verdict.files_changed == 1
+    assert verdict.unbumped and verdict.level == "patch"
+    assert mod.files_changed(tree, "v1.2.0", mod.crate("alpha", "crates/alpha")) == 0
 
 
 def test_what_a_components_symlinks_point_at_is_its_content(mod, tmp_path):

@@ -22,3 +22,8 @@ def test_python_package_license_matches_the_repository(directory):
     # be outside the archive when the installer unpacked it.
     if directory == "clients/python":
         assert not (package / "LICENSE").is_symlink()
+    else:
+        assert "LICENSE-APACHE" in project["license-files"]
+        assert (package / "LICENSE-APACHE").read_bytes() == (
+            REPO / "LICENSES/Apache-2.0.txt"
+        ).read_bytes()
