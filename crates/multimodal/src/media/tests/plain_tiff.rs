@@ -18,16 +18,16 @@ fn encode_tiff_rgb8(width: u32, height: u32) -> Vec<u8> {
     out.into_inner()
 }
 
-/// Builds a classic 32-bit TIFF with explicit byte order, strip rows, orientation, and extra tags.
-fn build_tiff(
+/// Appends one classic 32-bit TIFF IFD and its strip data to `out`, returning its `next_ifd` offset.
+fn append_ifd(
+    out: &mut Vec<u8>,
     big_endian: bool,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
     rows_per_strip: u32,
     orientation: Option<u16>,
     extra_tags: &[(u16, u16, u32, u32)],
     next_ifd: u32,
-) -> Vec<u8> {
+) -> usize {
     let w16 = |buf: &mut Vec<u8>, v: u16| {
         buf.extend_from_slice(&if big_endian {
             v.to_be_bytes()
@@ -59,13 +59,9 @@ fn build_tiff(
 
     // Base tags: 256, 257, 258, 259, 262, 273, [274], 277, 278, 279, 284 + extra_tags.
     let mut tags: Vec<(u16, u16, u32, [u8; 4])> = Vec::new();
-    let mut out = Vec::new();
-    out.extend_from_slice(if big_endian { b"MM" } else { b"II" });
-    w16(&mut out, 42);
-    w32(&mut out, 8); // IFD at offset 8
-
+    let ifd_start = out.len();
     let n_entries = 10 + usize::from(orientation.is_some()) + extra_tags.len();
-    let data_start = 8 + 2 + n_entries * 12 + 4;
+    let data_start = ifd_start + 2 + n_entries * 12 + 4;
     let mut extra_buf = Vec::new();
 
     // BitsPerSample [8, 8, 8] out-of-line (6 bytes).
@@ -169,18 +165,67 @@ fn build_tiff(
     }
     tags.sort_by_key(|t| t.0);
 
-    w16(&mut out, tags.len() as u16);
+    w16(out, tags.len() as u16);
     for (tag, ty, cnt, raw) in tags {
-        w16(&mut out, tag);
-        w16(&mut out, ty);
-        w32(&mut out, cnt);
+        w16(out, tag);
+        w16(out, ty);
+        w32(out, cnt);
         out.extend_from_slice(&raw);
     }
-    w32(&mut out, next_ifd);
+    let next_ifd_pos = out.len();
+    w32(out, next_ifd);
     assert_eq!(out.len(), data_start);
     out.extend_from_slice(&extra_buf);
     assert_eq!(out.len(), pixel_start);
     out.extend_from_slice(&pixels);
+    next_ifd_pos
+}
+
+fn build_tiff(
+    big_endian: bool,
+    width: u32,
+    height: u32,
+    rows_per_strip: u32,
+    orientation: Option<u16>,
+    extra_tags: &[(u16, u16, u32, u32)],
+    next_ifd: u32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+    out.extend_from_slice(&if big_endian {
+        42_u16.to_be_bytes()
+    } else {
+        42_u16.to_le_bytes()
+    });
+    out.extend_from_slice(&if big_endian {
+        8_u32.to_be_bytes()
+    } else {
+        8_u32.to_le_bytes()
+    });
+    append_ifd(
+        &mut out,
+        big_endian,
+        (width, height),
+        rows_per_strip,
+        orientation,
+        extra_tags,
+        next_ifd,
+    );
+    out
+}
+
+fn build_two_page_tiff() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42_u16.to_le_bytes());
+    out.extend_from_slice(&8_u32.to_le_bytes());
+    let next_ifd_pos = append_ifd(&mut out, false, (5, 4), 4, None, &[], 0);
+    if out.len() % 2 != 0 {
+        out.push(0);
+    }
+    let ifd1 = out.len() as u32;
+    out[next_ifd_pos..next_ifd_pos + 4].copy_from_slice(&ifd1.to_le_bytes());
+    append_ifd(&mut out, false, (3, 2), 1, None, &[], 0);
     out
 }
 
@@ -316,7 +361,7 @@ fn non_plain_and_hostile_tiffs_fall_back_and_match_general_decoder() {
             "tile_width",
             build_tiff(false, 5, 4, 4, None, &[(322, 4, 1, 16)], 0),
         ),
-        ("multi_ifd", build_tiff(false, 5, 4, 4, None, &[], 16)),
+        ("multi_ifd", build_two_page_tiff()),
         (
             "dup_comp",
             build_tiff(false, 5, 4, 4, None, &[(259, 3, 1, 1)], 0),
@@ -331,11 +376,12 @@ fn non_plain_and_hostile_tiffs_fall_back_and_match_general_decoder() {
         ),
     ];
     for (name, file) in ok_fallback_cases {
+        let want = general_tiff(&file).expect(name);
+        assert_eq!((want.width(), want.height()), (5, 4), "{name}");
         assert!(
             plain_tiff_into_pool(&file, (5, 4), u64::MAX).is_none(),
             "{name}"
         );
-        let want = general_tiff(&file).expect(name);
         let got = decode_same_result(&file).expect(name);
         assert_eq!(got.as_bytes(), want.as_bytes(), "{name}");
     }
@@ -436,6 +482,9 @@ fn every_single_byte_header_and_ifd_mutation_matches_general_decoder() {
         let (mut ok_count, mut err_count) = (0_usize, 0_usize);
         for at in 0..dir_end {
             for val in 0..=u8::MAX {
+                if val == base[at] {
+                    continue;
+                }
                 let mut mutated = base.clone();
                 mutated[at] = val;
                 if let Ok(dec) = TiffDecoder::new(std::io::Cursor::new(&mutated)) {
@@ -471,7 +520,7 @@ fn every_single_byte_header_and_ifd_mutation_matches_general_decoder() {
             }
         }
         assert!(
-            ok_count > 0 && err_count > 0,
+            ok_count >= 5_000 && err_count >= 20_000,
             "{name}: {ok_count}/{err_count}"
         );
     }
