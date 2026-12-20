@@ -1,5 +1,6 @@
 //! Maps a model id to the [`Format`] that reads its output; a lookup matches the repository name
-//! (text after the last slash) exactly, in any case, under any organisation or path.
+//! (the text after the last `/` or `\`, a trailing one ignored) exactly, in any case, under any
+//! organisation or path.
 
 use std::{
     collections::HashMap,
@@ -152,6 +153,7 @@ const fn row(table: Table, name: &'static str, build: fn() -> Format, marks: Mar
 }
 
 impl Table {
+    /// Every table, in the rows' order, which is the enum's.
     pub const ALL: [Table; ROWS.len()] = {
         let mut all = [Table::Plain; ROWS.len()];
         let mut i = 0;
@@ -162,10 +164,14 @@ impl Table {
         all
     };
 
+    /// The table's name, as an operator spells it: its format's name, with the call syntax after it
+    /// where the function takes one (`qwen3`, `qwen3_tagged`, `qwen3_tagged_direct`).
     pub const fn name(self) -> &'static str {
         ROWS[self as usize].name
     }
 
+    /// The table named `name`, a table's own name ([`Self::name`]) in any case; `None` for any
+    /// other text.
     pub fn named(name: &str) -> Option<Self> {
         let name = name.trim();
         ROWS.iter()
@@ -192,6 +198,7 @@ impl Table {
         Arc::clone(SHARED[self as usize].get_or_init(|| Arc::new(self.format())))
     }
 
+    /// Builds a fresh copy of the table.
     pub fn format(self) -> Format {
         (ROWS[self as usize].build)()
     }
@@ -313,10 +320,14 @@ fn group_for(model: &str) -> Option<(usize, &'static Group)> {
         .map(|&index| (index, &GROUPS[index]))
 }
 
+/// The table that reads `model`'s output, with the model's own turn opener where its template has
+/// one, as a copy of the caller's own; `None` for a model the registry does not know.
 pub fn for_model(model: &str) -> Option<Format> {
     for_model_shared(model).map(|format| (*format).clone())
 }
 
+/// [`for_model`]'s table, built once and shared, as [`Table::shared`] shares a table: the engines
+/// that read a model's output hold the one copy.
 pub fn for_model_shared(model: &str) -> Option<Arc<Format>> {
     let (index, group) = group_for(model)?;
     Some(Arc::clone(
@@ -324,6 +335,8 @@ pub fn for_model_shared(model: &str) -> Option<Arc<Format>> {
     ))
 }
 
+/// The table [`for_model`] builds for `model`, by name; `None` for a model the registry does not
+/// know.
 pub fn table_for(model: &str) -> Option<Table> {
     group_for(model).map(|(_, group)| group.table)
 }
@@ -340,6 +353,8 @@ pub fn table_for_card<A: AsRef<str>>(
         .map(|row| row.table)
 }
 
+/// Every group the registry knows: the primary's id, its other checkpoints by repository name, and
+/// the table, in the registry's order.
 pub fn groups() -> impl Iterator<Item = (&'static str, &'static [&'static str], Table)> {
     GROUPS
         .iter()

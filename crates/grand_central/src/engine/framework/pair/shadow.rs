@@ -2,8 +2,6 @@
 
 use std::cell::OnceCell;
 
-#[cfg(doc)]
-use crate::engine::framework::{side_reads_another_column, side_shadows, SideShadow};
 use crate::{
     engine::{
         decision::{Decision, LiftedVeto, PairSide, Pick, ShedReason},
@@ -154,8 +152,8 @@ impl Engine {
                 } else {
                     own(&scratch.classes, &mut scratch.single)
                 };
-                // Else the side runs again over every open class, which stand in `firsts` behind
-                // that decision's swap.
+                // Unless a prefill waits on its limit alone, a shed among first partners runs the
+                // side again over every open class, which stand in `firsts` behind the swap.
                 let firsts_shed = scratch.among_first && refused(&run);
                 let waits = firsts_shed && {
                     let stated = with_lent(&prefill_facts, ahead_lent());
@@ -194,8 +192,8 @@ impl Engine {
                             decode_cx,
                         ),
                     ];
-                    // Those filters stood in the pair's decision, which is over; one that reads
-                    // more than a row or holds a decision scope may answer otherwise behind it.
+                    // The live decode's filters stood in the pair's decision, which is over; one
+                    // that reads more than a row or holds a decision scope may answer otherwise.
                     if !sides[1].reads_rows_alone() {
                         return None;
                     }
@@ -298,8 +296,8 @@ impl Engine {
         )
     }
 
-    /// The run follows that call over the same `scratch`: the call left there whether it read the
-    /// held prefill's first partners, and the shadow reads the same partners.
+    /// Hand the `scratch` [`Self::decide_decode`] wrote: it left there whether it read the held
+    /// prefill's first partners, and the shadow reads the same partners.
     #[expect(
         clippy::too_many_arguments,
         reason = "the decode entry and its inputs, beside the binding"

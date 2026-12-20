@@ -45,6 +45,7 @@ pub(crate) mod session_cache;
 use mrope::{flag_set, grid_rows, seconds_per_grid, GridItem, GridKind};
 pub use mrope::{qwen35_lineage, MropeLayout, OmniLayout, PositionFacts, PositionRule, RuleFamily};
 
+/// Cache ownership supplied by a trusted gateway on a regular generation.
 #[derive(Clone, Copy)]
 pub enum TokenSpeedCacheSession<'a> {
     Tag(&'a str),
@@ -54,6 +55,8 @@ pub enum TokenSpeedCacheSession<'a> {
     },
 }
 
+/// Streaming generate output for one TokenSpeed sub-request, mapping each `TokenSpeedOutput` to a
+/// vLLM-proto `GenerateResponse`, tagged with this sub's choice `index`.
 pub struct TokenSpeedGenerateStream {
     inner: TokenSpeedStream,
     session: Option<session_cache::SessionUse>,
@@ -87,14 +90,18 @@ impl TokenSpeedGenerateStream {
         }
     }
 
+    /// The choice index this stream stamps on its responses.
     pub fn index(&self) -> u32 {
         self.index
     }
 
+    /// The engine-side id of this choice's request.
     pub fn request_id(&self) -> &str {
         self.inner.request_id()
     }
 
+    /// The data-parallel rank this choice's request went to; `None` for an engine whose identity
+    /// names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
     }
@@ -115,6 +122,8 @@ impl finish::Parts for TokenSpeedGenerateStream {
     }
 }
 
+/// Convert a vLLM-proto response of a TokenSpeed stream to the TokenSpeed proto, adding the
+/// `request_id` the vLLM proto has no slot for.
 pub fn to_tokenspeed_response(
     request_id: &str,
     response: vllm::GenerateResponse,
@@ -317,6 +326,8 @@ pub(crate) fn fan_out_tokenspeed_requests(
     })
 }
 
+/// What a multimodal item's `image_grid_thw` / `video_grid_thw` tensors mean for the model served:
+/// the inputs of an MRoPE position table, or the patch layout a vision tower reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GridTensors {
     Computed(PositionRule),
@@ -328,6 +339,8 @@ pub enum GridTensors {
 }
 
 impl GridTensors {
+    /// The reading of the facts a TokenSpeed engine declared at its handshake; an engine that
+    /// declares nothing gets [`Self::Positions`].
     pub fn declared(ready: &EngineCoreReadyResponse) -> Self {
         Self::for_model(
             &ready.architectures,
@@ -686,8 +699,9 @@ pub(crate) fn loads_by_rank(
         .collect()
 }
 
-/// A disaggregated request goes to `room % ranks` on a prefill engine, where the decode receiver
-/// finds the KV; a disagreeing pin yields and is never refused.
+/// On a prefill engine a disaggregated request goes to `room % ranks`, where the decode receiver
+/// finds the KV, so a disagreeing pin yields there and is never refused; a decode engine finds the
+/// KV from any rank, so it honours a pin.
 pub(crate) fn rendezvous_rank(
     bootstrap_room: Option<i64>,
     pin: Option<i32>,
@@ -927,12 +941,16 @@ fn mm_item_offsets(
         .collect()
 }
 
+/// The encode worker's host and `--disaggregation-bootstrap-port`, named by every encode request
+/// so the prefill side can pull the embedding from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodeRendezvous {
     pub bootstrap_host: String,
     pub bootstrap_port: i32,
 }
 
+/// Translate an `Encode` RPC into the encode worker's wire request; an error unless it carries
+/// exactly one multimodal item, with an inline feature, and one room assignment.
 pub fn translate_encode_request(
     req: smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest,
     rendezvous: &EncodeRendezvous,
@@ -980,6 +998,8 @@ pub fn translate_encode_request(
     })
 }
 
+/// Convert an inline proto tensor to the wire `(dtype, shape, data)` tuple without copying its
+/// bytes; an error for a non-inline payload or a byte length that does not fit a known dtype.
 pub fn wire_tensor_tokenspeed(tensor: tokenspeed_proto::TensorData) -> Result<WireTensor, String> {
     let bytes = match tensor.payload {
         Some(tokenspeed_proto::tensor_data::Payload::Inline(bytes)) => bytes,
@@ -1330,6 +1350,7 @@ mod tests {
                 .send_frames(vec![bytes::Bytes::from(encode_msgpack(&done).unwrap())])
                 .await
                 .unwrap();
+            // Keep the peer alive until the frontend has consumed the replies.
             (input, output)
         });
 
@@ -2894,6 +2915,7 @@ mod tests {
                 .send_frames(vec![bytes::Bytes::from(encode_msgpack(&done).unwrap())])
                 .await
                 .unwrap();
+            // Keep the peer alive until the frontend has consumed the replies.
             (input, output)
         });
 
@@ -3137,6 +3159,7 @@ mod tests {
                     .await
                     .unwrap();
             }
+            // Keep the peer alive until the frontend has consumed the replies.
             (input, output)
         });
 

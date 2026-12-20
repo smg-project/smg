@@ -13,12 +13,14 @@ pub struct Interner<T: 'static> {
 }
 
 impl<T: Eq + Hash + Sync + 'static> Interner<T> {
+    /// An interner that holds nothing yet.
     pub const fn new() -> Self {
         Self {
             values: Mutex::new(HashSet::with_hasher(BuildHasherDefault::new())),
         }
     }
 
+    /// The process's one copy of `value`.
     pub fn intern(&self, value: T) -> &'static T {
         // A panic elsewhere while the lock was held leaves the set as it was: every insert is one
         // step, so the set is never half-written and is safe to keep using.

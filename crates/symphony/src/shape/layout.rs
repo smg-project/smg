@@ -6,9 +6,12 @@ use super::{
 };
 use crate::format::{CallSyntax, Emits, Format};
 
+/// A text as the template writes it, with the places where a call's name, a parameter's key and its
+/// value stand.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Written(pub Box<[Segment]>);
 
+/// One segment of a [`Written`] text.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Segment {
     Lit(Box<str>),
@@ -24,6 +27,7 @@ const INDEX_SAMPLE: &str = "0";
 const INDEX_SAMPLE_LONG: &str = "10";
 
 impl Written {
+    /// A text with no place in it.
     pub fn literal(text: &str) -> Self {
         if text.is_empty() {
             return Self::default();
@@ -122,6 +126,8 @@ pub struct CallLayout {
     pub close: Option<Box<str>>,
 }
 
+/// How a template writes a thought or an answer around the terminals of the rows that open and
+/// close it, as its rendering showed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Message {
     pub before: Box<str>,
@@ -133,6 +139,7 @@ pub struct Message {
     pub close: Option<Box<str>>,
 }
 
+/// How a template writes `true`, `false` and `null`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Words {
     #[default]
@@ -140,6 +147,7 @@ pub enum Words {
     Python,
 }
 
+/// How a template writes a list or an object.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Nested {
     #[default]
@@ -147,12 +155,16 @@ pub enum Nested {
     Text,
 }
 
+/// How a template writes a value its schema types as other than a string, as its rendering of a
+/// call showed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Spellings {
     pub words: Words,
     pub nested: Nested,
 }
 
+/// How a chat template writes a turn of a table where the response template's patterns leave the
+/// text open, as it rendered one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Layout {
     pub call: CallLayout,
@@ -165,6 +177,7 @@ pub struct Layout {
     pub answer: Option<Message>,
 }
 
+/// Why a layout does not fit a table.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
     #[error("the table's calls are not tagged parameters or a JSON value given as data")]

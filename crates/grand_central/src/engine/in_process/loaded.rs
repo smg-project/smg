@@ -14,7 +14,10 @@ use super::{
 use crate::engine::{decision_engine::RequestMaker, view::Phase};
 use crate::{
     document::spec::AppliedSpec,
-    engine::view::{FixedFacts, WorkerId},
+    engine::{
+        framework::admission::Admitted,
+        view::{FixedFacts, WorkerId},
+    },
     store::GatewayId,
 };
 
@@ -60,6 +63,19 @@ impl<'d> Loaded<'_, 'd> {
 
     pub(super) fn reserved(self, room: u64) -> bool {
         self.reserved == Some(room)
+    }
+
+    /// Tells `word` the admissions that keep the bookings of the leases of `generation`: this
+    /// document's own, read of it alone, or another's while it lives ([`InProcess::admitted_of`]).
+    pub(crate) fn booked_under(self, generation: u64, word: impl FnOnce(&Admitted)) {
+        let document = self.document;
+        if generation == document.spec.generation() {
+            if let Some(admitted) = document.spec.engine().admitted() {
+                word(admitted);
+            }
+        } else if let Some(admitted) = self.object.admitted_of(generation) {
+            word(&admitted);
+        }
     }
 
     /// Only if a send count credits the remainder should the controller keep the pick's
@@ -209,7 +225,6 @@ impl InProcess {
     }
 }
 
-/// Zero means no ID.
 fn ids_stand(facts: &[FixedFacts]) -> bool {
     let stated = |fact: &FixedFacts| fact.id.filter(|id| *id != WorkerId(0));
     let mut ids: Vec<WorkerId> = facts.iter().filter_map(stated).collect();

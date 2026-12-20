@@ -28,12 +28,14 @@ pub trait PoolRows {
         self.len() == 0
     }
 
+    /// The row at `place`; `None` past the pool's end.
     fn read(&self, place: u32) -> Option<Candidate>;
 
     /// Pins identify workers by id. Return `None` for a missing id. If any id is
     /// duplicated, return `None` for every id so the full decision handles pins.
     fn place_of(&self, id: WorkerId) -> Option<u32>;
 
+    /// Spec generation for `Trace::generation`.
     fn generation(&self) -> u64;
 }
 
@@ -244,6 +246,8 @@ impl Engine {
                 }
             }
         }
+        // A keyed pick carries no lifted-veto mark: with the veto lifted, a row the veto keeps
+        // must stand, else the full pass decides the mark.
         let named = targets.len();
         let stands = stands.get();
         if handed == 0 || named == 0 || (handed != named && !FIRST) || (kept && !stands) {

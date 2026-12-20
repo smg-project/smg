@@ -25,8 +25,6 @@ pub(crate) struct CompiledPrefixRule {
 pub(crate) struct CompiledTenantPolicy {
     pub limits: ScopeLimits,
     exact_model_rules: HashMap<String, CompiledModelRule>,
-    /// Sorted longest-prefix-first once at compile time, so matching is a single linear scan that
-    /// returns on the first hit.
     prefix_model_rules: Vec<CompiledPrefixRule>,
 }
 
@@ -87,6 +85,8 @@ impl CompiledTenantPolicy {
     }
 }
 
+/// Immutable, compiled rate-limit policy: a default plus per-tenant overrides, resolved in O(1) by
+/// `Self::policy_for`.
 #[derive(Debug, Clone)]
 pub struct CompiledPolicySet {
     default: CompiledTenantPolicy,

@@ -50,12 +50,14 @@ impl Scorer for EngineLoad {
     }
 }
 
+/// The built-in stages plus [`EngineLoad`].
 pub fn stages() -> Result<StageRegistry, StageRegistryError> {
     let mut stages = StageRegistry::builtin();
     stages.scorer(ENGINE_LOAD, || Box::new(EngineLoad))?;
     Ok(stages)
 }
 
+/// Appends the [`EngineLoad`] scorer to every profile of `document` and picks `best`; filters stay.
 pub fn decided_by_engine_load(document: &mut PolicySpec) {
     for profile in document.profiles.values_mut() {
         profile.score.push(ScoreSpec::from(ENGINE_LOAD));

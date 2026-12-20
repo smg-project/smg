@@ -94,8 +94,8 @@ pub(crate) fn default_structured_outputs_support(dialect: ZmqDialect) -> Structu
     }
 }
 
-/// NIXL's `do_remote_prefill` marks a PD decode side whose prefill side holds blocks for it until
-/// told otherwise; `None` for every other request.
+/// What a refused request must still release: NIXL's `do_remote_prefill` marks a PD decode side
+/// whose prefill side holds blocks for it until told otherwise; `None` for every other request.
 pub fn kv_transfer_rejection_params(req: &vllm::GenerateRequest) -> Option<serde_json::Value> {
     let params = kv_transfer_params(req).ok().flatten()?;
     params
@@ -105,6 +105,8 @@ pub fn kv_transfer_rejection_params(req: &vllm::GenerateRequest) -> Option<serde
         .then_some(params)
 }
 
+/// The engine protocol a ZMQ backend speaks, one variant for each engine the ZMQ transport has an
+/// adapter for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZmqDialect {
     Vllm,
@@ -114,6 +116,8 @@ pub enum ZmqDialect {
 }
 
 impl ZmqDialect {
+    /// The dialect the ZMQ lane speaks to an engine of `runtime`, or none for a runtime with no ZMQ
+    /// engine adapter.
     pub fn for_runtime(runtime: RuntimeType) -> Option<Self> {
         match runtime {
             // vLLM EngineCore is the default ZMQ wire; an unspecified runtime
@@ -242,6 +246,8 @@ pub async fn connect_for_worker(
     Ok(client)
 }
 
+/// [`connect_for_worker`] with the EOS set supplied by the caller: bind the data-plane sockets
+/// under `base_url`, clear stale socket files, and complete the handshake.
 pub async fn connect_with_eos(
     base_url: &str,
     model_id: String,
@@ -284,6 +290,7 @@ pub async fn connect_with_eos(
     .map_err(|e| format!("Failed to connect ZMQ engine: {e}"))
 }
 
+/// Model metadata as the connected engine's native proto response.
 pub enum ZmqModelInfo {
     Vllm(vllm::GetModelInfoResponse),
     TokenSpeed(Box<tokenspeed_proto::GetModelInfoResponse>),
@@ -291,6 +298,7 @@ pub enum ZmqModelInfo {
     Trtllm(Box<trtllm_proto::GetModelInfoResponse>),
 }
 
+/// Server metadata as the connected engine's native proto response.
 pub enum ZmqServerInfo {
     Vllm(Box<vllm::GetServerInfoResponse>),
     TokenSpeed(Box<tokenspeed_proto::GetServerInfoResponse>),
@@ -300,6 +308,7 @@ pub enum ZmqServerInfo {
 
 pub use engine_zmq_client::AtSend;
 
+/// A direct ZMQ connection to one worker's engines, speaking one [`ZmqDialect`].
 #[derive(Clone)]
 pub struct ZmqEngineClient {
     backend: ZmqBackend,
@@ -316,6 +325,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// The counts index `encoder_urls` as SGLang's `num_items_assigned` indexes its `encoder_urls`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedExternalEncode {
     pub encoder_urls: Vec<String>,
@@ -324,6 +334,7 @@ pub struct ManagedExternalEncode {
 }
 
 impl ManagedExternalEncode {
+    /// Single-encoder assignment for the fast path (`num_encoders == 1`).
     pub fn single(endpoint: impl Into<String>, images: u32, videos: u32) -> Self {
         Self {
             encoder_urls: vec![endpoint.into()],
@@ -332,12 +343,14 @@ impl ManagedExternalEncode {
         }
     }
 
+    /// Return whether at least one image or video item is assigned to external encoders.
     pub fn has_media(&self) -> bool {
         self.image_counts.iter().any(|&n| n > 0) || self.video_counts.iter().any(|&n| n > 0)
     }
 }
 
 impl ZmqEngineClient {
+    /// Submit one managed SGLang request through the native plugin.
     pub async fn generate_sglang_managed(
         &self,
         mut req: sglang_proto::GenerateRequest,
@@ -530,6 +543,8 @@ impl ZmqEngineClient {
             .map_err(zmq_status)
     }
 
+    /// Bind the frontend sockets and complete the handshake with the engine(s), which must already
+    /// be running and dialing `handshake_address`.
     #[expect(
         clippy::too_many_arguments,
         reason = "transport constructor: endpoints, engine count, and runtime are all irreducible connection inputs"
@@ -657,8 +672,8 @@ impl ZmqEngineClient {
         let _ = self.meta.tokenizer_eos.set(EosTokenIds::from_ids(ids));
     }
 
-    /// Such an engine keeps the backend of its first structured request for its life; the first
-    /// call wins.
+    /// The vLLM wire stamps this backend on each structured request, as its engine keeps the
+    /// backend of its first one for life; the first call wins.
     pub fn set_structured_outputs_support(&self, support: StructuredOutputsSupport) {
         let _ = self.meta.structured_outputs.set(support);
     }
@@ -725,14 +740,14 @@ impl ZmqEngineClient {
         self.meta.stop_id_caps.some_rank_held()
     }
 
-    /// A rank launched elsewhere is presumed at vLLM's default of 128, so only a lower `max` holds
-    /// there; the first call wins.
+    /// Ranks at or past `local_ranks` (none when `None`) were launched elsewhere and are presumed
+    /// at vLLM's default of 128, so only a lower `max` holds there; the first call wins.
     pub fn set_max_stop_token_ids(&self, max: usize, local_ranks: Option<u32>) {
         self.meta.stop_id_caps.set_max(max, local_ranks);
     }
 
-    /// A zero `local_tail` means unknown and leaves the claim changing nothing: the tail is never
-    /// assumed to be one token.
+    /// A zero `local_tail` means unknown and leaves a `do_remote_prefill` claim changing nothing:
+    /// the tail is never assumed to be one token.
     pub fn note_kv_transfer_config(&self, kv_connector: &str, kv_role: &str, local_tail: u32) {
         let Some(tail) = NonZeroUsize::new(local_tail as usize) else {
             return;
@@ -784,6 +799,7 @@ impl ZmqEngineClient {
         self.meta.tokenizer_eos.get().unwrap_or(&self.meta.eos)
     }
 
+    /// The wire protocol chosen at connect time.
     pub fn dialect(&self) -> ZmqDialect {
         match &self.backend {
             ZmqBackend::Vllm(_) => ZmqDialect::Vllm,
@@ -793,6 +809,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// The engine runtime behind this connection, widened to the open [`RuntimeType`] for callers
+    /// that report it alongside gRPC backends.
     pub fn runtime(&self) -> RuntimeType {
         match self.dialect() {
             ZmqDialect::Vllm => RuntimeType::Vllm,
@@ -802,6 +820,7 @@ impl ZmqEngineClient {
         }
     }
 
+    /// The engines connected on this transport, each with the facts its handshake declared.
     pub fn engines(&self) -> &[ConnectedEngine] {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.engines(),
@@ -832,6 +851,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// The first connected engine's handshake `READY` response, with the engine facts that hold for
+    /// the whole connection (context length, dtype, parallel sizes, KV capacity).
     pub fn ready_response(&self) -> Option<&EngineCoreReadyResponse> {
         self.engines().first().map(|engine| &engine.ready_response)
     }
@@ -842,6 +863,8 @@ impl ZmqEngineClient {
         self.engines().len()
     }
 
+    /// An error naming the mismatch when a connected engine's handshake does not fit `registered`,
+    /// the role its worker is registered for ([`WorkerType::Regular`] for whole requests).
     pub fn check_declared_role(&self, registered: WorkerType) -> Result<(), String> {
         for engine in self.engines() {
             let ready = &engine.ready_response;
@@ -887,6 +910,8 @@ impl ZmqEngineClient {
             .ok_or_else(no_engine)
     }
 
+    /// The sorted, deduplicated cache-trace epochs of all connected engines; empty when any engine
+    /// declared none.
     pub fn cache_trace_epochs(&self) -> Vec<String> {
         let engines = self.engines();
         if engines
@@ -904,6 +929,8 @@ impl ZmqEngineClient {
         epochs
     }
 
+    /// [`Self::generate_vllm`] with one unmerged stream per choice of the `n > 1` fan-out, each
+    /// tagged with its proto `index`, so a caller can end one choice without the others.
     pub async fn generate_vllm_streams(
         &self,
         req: vllm::GenerateRequest,
@@ -911,6 +938,8 @@ impl ZmqEngineClient {
         self.generate_vllm_streams_with_media(req, None, None).await
     }
 
+    /// [`Self::generate_vllm_streams`] with `trace_headers`, and with `processed` media attached in
+    /// place of the request's own multimodal batches, which must then be empty.
     pub async fn generate_vllm_streams_with_media(
         &self,
         req: vllm::GenerateRequest,
@@ -1075,6 +1104,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Submit a vLLM-proto generate request to a vLLM backend and stream back vLLM-proto responses,
+    /// the `n > 1` fan-out merged.
     pub async fn generate_vllm(
         &self,
         req: vllm::GenerateRequest,
@@ -1082,6 +1113,7 @@ impl ZmqEngineClient {
         self.generate_vllm_at_send(req, &mut || ()).await
     }
 
+    /// [`Self::generate_vllm`] for a caller told of its sends ([`AtSend`]).
     pub async fn generate_vllm_at_send(
         &self,
         req: vllm::GenerateRequest,
@@ -1096,6 +1128,7 @@ impl ZmqEngineClient {
         Ok(ZmqGenerateStream::vllm(subs).with_deadline(deadline))
     }
 
+    /// [`Self::generate_vllm`] for a TokenSpeed backend and request.
     pub async fn generate_tokenspeed(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -1103,6 +1136,7 @@ impl ZmqEngineClient {
         self.generate_tokenspeed_with_session(req, None).await
     }
 
+    /// Submit a regular TokenSpeed request with explicit session-cache ownership.
     pub async fn generate_tokenspeed_with_session(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -1112,6 +1146,7 @@ impl ZmqEngineClient {
             .await
     }
 
+    /// [`Self::generate_tokenspeed_with_session`] for a caller told of its sends ([`AtSend`]).
     pub async fn generate_tokenspeed_at_send(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -1126,6 +1161,7 @@ impl ZmqEngineClient {
         Ok(ZmqGenerateStream::tokenspeed(subs).with_deadline(deadline))
     }
 
+    /// [`Self::generate_vllm_streams`] for a TokenSpeed backend and request.
     pub async fn generate_tokenspeed_streams(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -1134,6 +1170,8 @@ impl ZmqEngineClient {
             .await
     }
 
+    /// [`Self::generate_tokenspeed_streams`] with `grid_tensors` saying how the served model reads
+    /// a multimodal item's grid tensors.
     pub async fn generate_tokenspeed_streams_for_model(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -1222,6 +1260,8 @@ impl ZmqEngineClient {
         Ok(streams)
     }
 
+    /// Send an `Encode` request to a TokenSpeed engine of this connection whose handshake lists
+    /// `encode`, chosen by the room's residue when several do.
     pub async fn encode_tokenspeed(
         &self,
         req: smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest,
@@ -1231,6 +1271,7 @@ impl ZmqEngineClient {
             .await
     }
 
+    /// [`Self::encode_tokenspeed`] for a caller told of its send ([`AtSend`]).
     pub async fn encode_tokenspeed_at_send(
         &self,
         req: smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest,
@@ -1265,6 +1306,7 @@ impl ZmqEngineClient {
             .map_err(zmq_status)
     }
 
+    /// [`Self::generate_vllm`] for an SGLang backend and request.
     pub async fn generate_sglang(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1272,6 +1314,7 @@ impl ZmqEngineClient {
         self.generate_sglang_at_send(req, &mut || ()).await
     }
 
+    /// [`Self::generate_sglang`] for a caller told of its sends ([`AtSend`]).
     pub async fn generate_sglang_at_send(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1287,6 +1330,7 @@ impl ZmqEngineClient {
         Ok(ZmqGenerateStream::sglang(subs).with_deadline(deadline))
     }
 
+    /// [`Self::generate_vllm_streams`] for an SGLang backend and request.
     pub async fn generate_sglang_streams(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1294,6 +1338,8 @@ impl ZmqEngineClient {
         self.generate_sglang_streams_with_trace(req, None).await
     }
 
+    /// [`Self::generate_sglang_streams`] with the caller's W3C trace context `trace_headers` sent
+    /// beside every choice's request, so the engine's spans join the caller's trace.
     pub async fn generate_sglang_streams_with_trace(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1303,6 +1349,8 @@ impl ZmqEngineClient {
             .await
     }
 
+    /// [`Self::generate_sglang_streams_with_trace`] that first hands each choice naming media
+    /// references and no preprocessed tensors to `dispatcher`, which sends it to the encoders.
     pub async fn generate_sglang_streams_dispatching(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1318,8 +1366,8 @@ impl ZmqEngineClient {
         .await
     }
 
-    /// The caller must opt in only for an engine using the SHA256 CPU identity algorithm, not its
-    /// GPU hash buffer or skip-hash path.
+    /// Pass `hasher` only for an engine using the SHA256 CPU identity algorithm, not its GPU hash
+    /// buffer or skip-hash path.
     pub async fn generate_sglang_streams_dispatching_with_mm_hasher(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1457,6 +1505,8 @@ impl ZmqEngineClient {
         Ok(streams)
     }
 
+    /// Submit an SGLang-proto embed request to an SGLang scheduler and await its pooled vector: the
+    /// scheduler answers an embedding request with one finished output.
     pub async fn embed_sglang(
         &self,
         req: sglang_proto::EmbedRequest,
@@ -1496,6 +1546,8 @@ impl ZmqEngineClient {
         )))
     }
 
+    /// Submit a `TrtllmService` generate request to the engine's shim and stream back vLLM-proto
+    /// responses, the `n > 1` fan-out merged.
     pub async fn generate_trtllm(
         &self,
         req: trtllm_proto::GenerateRequest,
@@ -1505,6 +1557,8 @@ impl ZmqEngineClient {
         Ok(ZmqGenerateStream::trtllm(subs).with_deadline(deadline))
     }
 
+    /// [`Self::generate_sglang_streams_with_trace`] for a TensorRT-LLM backend: one unmerged stream
+    /// per choice of the `n > 1` fan-out, each tagged with its proto `sequence_index`.
     pub async fn generate_trtllm_streams(
         &self,
         mut req: trtllm_proto::GenerateRequest,
@@ -1531,11 +1585,15 @@ impl ZmqEngineClient {
         Ok(streams)
     }
 
+    /// Whether the engine's wire carries control calls such as the cache flush and the profiler:
+    /// always on SGLang, on TokenSpeed when every rank declared the control reply, else never.
     pub fn carries_control_calls(&self) -> bool {
         matches!(&self.backend, ZmqBackend::Sglang(_))
             || self.tokenspeed_wire_carries_control_calls()
     }
 
+    /// Whether this is a TokenSpeed connection whose every rank declared the control reply at its
+    /// handshake, so the scheduler's control calls can reach it.
     pub fn tokenspeed_wire_carries_control_calls(&self) -> bool {
         matches!(&self.backend, ZmqBackend::TokenSpeed(_))
             && self
@@ -1569,6 +1627,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Flush the scheduler's cache on every rank, at once when idle or after waiting up to a
+    /// positive `timeout_s` for idle; `wait` bounds the reply.
     pub async fn flush_cache_control(
         &self,
         timeout_s: f32,
@@ -1585,6 +1645,8 @@ impl ZmqEngineClient {
         Ok(aggregate_control(&results, "Cache flushed successfully"))
     }
 
+    /// Start the scheduler's profiler on every rank with the given options, or with `None` stop it
+    /// and export the traces.
     pub async fn profile_control(
         &self,
         start: Option<SglangProfileStart>,
@@ -1608,6 +1670,8 @@ impl ZmqEngineClient {
         Ok(aggregate_control(&results, ok_message))
     }
 
+    /// Run the TokenSpeed scheduler's control call `method` on every connected rank, with `body`,
+    /// the JSON body of the engine's HTTP route of that name, as its argument.
     pub async fn rl_control_call(
         &self,
         method: &str,
@@ -1629,6 +1693,8 @@ impl ZmqEngineClient {
         self.control_calls(method, method, args, wait).await
     }
 
+    /// Local liveness: false once the connection observed `ENGINE_CORE_DEAD` or a transport
+    /// failure.
     pub fn is_alive(&self) -> bool {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.is_alive(),
@@ -1657,6 +1723,8 @@ impl ZmqEngineClient {
         self.reset_prefix_cache_with_hook(timeout, |_| {}).await
     }
 
+    /// [`Self::reset_prefix_cache`] calling `on_rank_reset` with each rank's DP index once that
+    /// rank confirms, even when another rank refuses or fails.
     pub async fn reset_prefix_cache_with_hook<F>(
         &self,
         timeout: Duration,
@@ -1733,6 +1801,8 @@ impl ZmqEngineClient {
         Ok(all_reset)
     }
 
+    /// Start vLLM's own torch profiler on every connected rank, or when `is_start` is false stop
+    /// it and export the traces.
     pub async fn profile_vllm(
         &self,
         is_start: bool,
@@ -1757,6 +1827,8 @@ impl ZmqEngineClient {
         Ok(())
     }
 
+    /// The latest load tail one rank sent (running, waiting, KV usage), `None` before its first
+    /// batch: every dialect piggybacks it on its output batches.
     pub fn engine_load(&self, engine_index: u32) -> Option<EngineLoad> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.engine_load(engine_index),
@@ -1772,6 +1844,7 @@ impl ZmqEngineClient {
         matches!(self.backend, ZmqBackend::TokenSpeed(_))
     }
 
+    /// Notification that native load reports changed or the connection stopped.
     pub fn load_updates(&self) -> watch::Receiver<()> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.load_updates(),
@@ -1781,6 +1854,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// The latest load engine `engine_index` reported and its receipt time, read together; `None`
+    /// before its first report.
     pub fn engine_load_observation(
         &self,
         engine_index: u32,
@@ -1793,6 +1868,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// The (routing rank, engine index) pairs of the rank `dp_rank` pins, or of every rank when
+    /// `None`.
     pub fn load_rank_indices(&self, dp_rank: Option<usize>) -> Vec<(i32, u32)> {
         if let ZmqBackend::TokenSpeed(_) = &self.backend {
             let ranks = &self.meta.tokenspeed.ranks;
@@ -1816,6 +1893,8 @@ impl ZmqEngineClient {
             .collect()
     }
 
+    /// The engine's silence on the requests in flight on it (the ZMQ client's `output_silence`):
+    /// the time since its last output of any kind, `None` while nothing is in flight.
     pub fn output_silence(&self) -> Option<Duration> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.output_silence(),
@@ -1825,6 +1904,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// When the engine last sent an output batch of any kind, `None` before the first; a dispatch
+    /// never moves it.
     pub fn last_output_at(&self) -> Option<Instant> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.last_output_at(),
@@ -1834,6 +1915,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Whether the engine's wire has shown a scheduler step without any token, so its silence is
+    /// the scheduler's own (the ZMQ client's `reports_steps`).
     pub fn reports_steps(&self) -> bool {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.reports_steps(),
@@ -1843,6 +1926,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Tell the client the engine's wire reports every scheduler step, so `reports_steps` holds
+    /// from now rather than from the first stats-only step batch.
     pub fn note_reports_steps(&self) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.note_reports_steps(),
@@ -1852,6 +1937,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Tell the client the engine published a live KV-event batch, which ends its silence as an
+    /// output of any kind does.
     pub fn note_progress(&self) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.note_progress(),
@@ -1861,6 +1948,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Notify `signal` at every write that may move this client's load figures, so a reader can
+    /// wait on it instead of polling.
     pub fn signal_loads(&self, signal: LoadSignal) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.signal_loads(signal),
@@ -1870,6 +1959,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Prompt tokens of the in-flight requests without a first output yet (the ZMQ client's
+    /// `prefill_pending_tokens`).
     pub fn prefill_pending_tokens(&self) -> u64 {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.prefill_pending_tokens(),
@@ -1879,6 +1970,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Treat the engine as dead once it holds requests in flight, none pending prefill, for
+    /// `timeout` since its last output.
     pub fn set_silence_death_timeout(&self, timeout: Duration) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.set_silence_death_timeout(timeout),
@@ -1888,6 +1981,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// The prefill rate the silence bound allows the engine for the prompt tokens pending prefill;
+    /// zero allows nothing (the ZMQ client's `set_prefill_tokens_per_sec`).
     pub fn set_prefill_tokens_per_sec(&self, tokens_per_sec: u64) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.set_prefill_tokens_per_sec(tokens_per_sec),
@@ -1897,6 +1992,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Per-rank load from the scheduler stats piggybacked on output batches, numbered by engine
+    /// index, in the shape of the gRPC `GetLoads` response.
     pub fn get_loads(&self) -> WorkerLoadResponse {
         let engines = self.engines();
         let expected = self.engine_count();
@@ -1944,6 +2041,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// The load of the connected engine at index `dp_rank`, its prefill work rebased to now; `None`
+    /// when no such engine has reported.
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
         self.engines()
             .iter()
@@ -1969,6 +2068,8 @@ impl ZmqEngineClient {
         self.meta.tokenspeed.ranks.index_of(dp_rank)
     }
 
+    /// [`Self::rank_load`] for the rank a pin reaches, resolved on TokenSpeed through the handshake
+    /// rank table.
     pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return self.rank_load(dp_rank);
@@ -1979,10 +2080,14 @@ impl ZmqEngineClient {
         Some(load)
     }
 
+    /// Raw engine load for `dp_rank`, resolved through TokenSpeed's handshake rank table when
+    /// running on TokenSpeed and by engine index otherwise.
     pub fn engine_load_by_rank(&self, dp_rank: u32) -> Option<EngineLoad> {
         self.engine_load(self.engine_index_of_rank(dp_rank)?)
     }
 
+    /// Handshake DP rank for `engine_index`: resolves TokenSpeed's handshake rank table when
+    /// running on TokenSpeed and returns `Some(engine_index)` otherwise.
     pub fn rank_of_engine(&self, engine_index: u32) -> Option<u32> {
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return Some(engine_index);
@@ -2002,6 +2107,8 @@ impl ZmqEngineClient {
             })
     }
 
+    /// The latest load engine `engine_index` reported, as a [`SchedulerLoadSnapshot`], and its
+    /// receipt time; `None` before its first report.
     pub fn observed_load(
         &self,
         engine_index: u32,
@@ -2030,6 +2137,8 @@ impl ZmqEngineClient {
             })
     }
 
+    /// Keep the KV-transfer samples the engines report from now on, for [`Self::take_kv_transfer`]
+    /// ([`Client::keep_kv_transfer`]): the taker asks once; a client nobody drains keeps none.
     pub fn keep_kv_transfer(&self) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.keep_kv_transfer(),
@@ -2039,6 +2148,8 @@ impl ZmqEngineClient {
         }
     }
 
+    /// The KV-transfer samples each engine's connector reported since the last call, by engine
+    /// index; empty unless [`Self::keep_kv_transfer`] was called and the wire carries them.
     pub fn take_kv_transfer(&self) -> Vec<(u32, KvTransferStats)> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.take_kv_transfer(),
@@ -2729,7 +2840,7 @@ mod tests {
         let transport = Error::Transport(zeromq::ZmqError::NoMessage);
         assert_eq!(zmq_status(transport).code(), Code::Unavailable);
         // A stream closed without a terminal output is not served here,
-        // but the engine behind it is healthy: see `is_served_elsewhere`.
+        // though the engine behind it is healthy.
         let stream_closed = || Error::RequestStreamClosed {
             request_id: "r".to_string(),
         };

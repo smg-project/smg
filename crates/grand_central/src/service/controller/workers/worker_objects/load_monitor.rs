@@ -106,8 +106,7 @@ impl LoadMonitor {
         }
     }
 
-    /// The feed holds both weakly and starts and stops nothing; the answer does not follow the
-    /// role, so a standby opens load-only streams too.
+    /// The feed holds the sink and `loads_wanted` weakly, and starts and stops nothing.
     pub(crate) fn fed_by(&self, feed: &KvFeed<Members>) {
         feed.set_load_sink(&self.pushed);
         feed.set_loads_wanted(&self.monitor);
@@ -128,7 +127,8 @@ impl LoadMonitor {
     }
 
     /// The task ends only at `stop`; a task dropped ahead of its stop stops nothing, and its
-    /// monitor runs on until dropped.
+    /// monitor runs on until dropped. A change straight from one term to the next
+    /// leaves the monitor running.
     pub(crate) async fn run(
         &self,
         mut stop: watch::Receiver<bool>,

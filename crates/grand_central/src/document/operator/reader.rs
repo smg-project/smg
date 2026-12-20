@@ -37,6 +37,7 @@ pub enum Format {
 }
 
 impl Format {
+    /// The format of the file at `path`: JSON for a `json` extension in any ASCII case, else YAML.
     pub fn of(path: &Path) -> Self {
         let json = path
             .extension()
@@ -55,6 +56,7 @@ impl Format {
         }
     }
 
+    /// The format whose [`Format::as_str`] name is exactly `name`, or `None`.
     pub fn named(name: &str) -> Option<Self> {
         [Self::Yaml, Self::Json]
             .into_iter()
@@ -187,8 +189,6 @@ impl Refused {
     }
 }
 
-/// The parser follows at most 100 aliases per input node; lists nest 128 deep, maps with keys 127
-/// because reading a key takes one level.
 pub(super) fn read_yaml(document: &[u8]) -> Result<Value, String> {
     let left = Left::whole();
     Weighed(&left)
@@ -222,6 +222,7 @@ struct Left {
 }
 
 impl Left {
+    /// The whole bound even for a small file, so its profiles can share values by alias.
     fn whole() -> Self {
         let bytes = usize::try_from(MAX_DOCUMENT_BYTES).unwrap_or(usize::MAX);
         Self {

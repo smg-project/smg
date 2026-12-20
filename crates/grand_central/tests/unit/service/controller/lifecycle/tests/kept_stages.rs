@@ -704,6 +704,7 @@ fn a_telling_that_outlasts_two_applies_lets_no_stage_go_on_its_own_thread() {
     *left.gate.lock() = Some((inside, gone));
     let (third, fourth) = (spec(3), spec(4));
     let (stage, telling) = thread::scope(|scope| {
+        // Moved in, so it drops if this closure unwinds and the stage at the gate goes on.
         let go = go;
         let telling = scope.spawn(|| {
             told(&store, &older, &found, a_dispatch(now), None, |_, _| true);

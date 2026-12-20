@@ -12,6 +12,7 @@ use crate::{
     openai_bridge::FormatRegistry, realtime::RealtimeRegistry, worker::WorkerSource, RetryConfig,
 };
 
+/// The gateway settings, workers, MCP orchestrator and storage that an external router uses.
 #[derive(Clone)]
 pub struct ExternalContext {
     pub request_timeout: Duration,
@@ -28,6 +29,7 @@ pub struct ExternalContext {
 }
 
 impl ExternalContext {
+    /// The MCP orchestrator, or the reason a router cannot start without one.
     pub fn mcp_orchestrator(&self, router: &str) -> Result<Arc<McpOrchestrator>, String> {
         self.mcp
             .get()

@@ -17,10 +17,6 @@ use validator;
 
 use crate::strict_value::StrictValue;
 
-// ============================================================================
-// Default value helpers
-// ============================================================================
-
 /// A typed request as a `Value` whose `f32` fields print as the shortest
 /// decimal that round-trips the parsed value. `serde_json::to_value` stores
 /// an `f32` widened to `f64`, so a client's `"top_p": 0.95` would go
@@ -539,10 +535,6 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
     Ok(())
 }
 
-// ============================================================================
-// Content Parts (for multimodal messages)
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum ContentPart {
@@ -724,10 +716,6 @@ pub struct VideoUrl {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_long_side_pixel: Option<u32>,
 }
-
-// ============================================================================
-// Response Format (for structured outputs)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]

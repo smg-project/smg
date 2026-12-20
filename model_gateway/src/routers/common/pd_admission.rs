@@ -214,7 +214,7 @@ async fn claim_within(
 }
 
 /// `Ok(None)` leaves admission to the engine; a plan wider than the window is a 400 when
-/// `never_fits` names the widest window and its rooms, else a shed.
+/// `never_fits` gives `(rooms needed there, widest window)`, else a shed.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
     never_fits: impl FnOnce() -> Option<(usize, usize)>,
@@ -347,8 +347,8 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
     }
 }
 
-/// A wider place ahead counts every room it needs, so the answer is "no" more often than the gate
-/// waits, never "yes" where it would.
+/// A wider place ahead counts every room it needs, though the gate lets a narrower newcomer pass
+/// it: the answer is "no" more often than the gate waits, never "yes" where it would.
 pub(crate) fn has_free_room(decode: &dyn Worker) -> bool {
     admission_window(decode)
         .is_none_or(|window| decode.pd_admitted() + decode.pd_waiting_rooms() < usize::from(window))

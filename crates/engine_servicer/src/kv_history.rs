@@ -15,10 +15,12 @@ enum Entry {
 
 const ENTRY_OVERHEAD: usize = 96;
 
+/// A relayed batch as the window keeps it: encoded once, decoded by each stream that replays it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedBatch(Bytes);
 
 impl EncodedBatch {
+    /// Encodes `batch` into the bytes the window keeps; call it outside any lock.
     pub fn new(batch: &KvEventBatch) -> Self {
         Self(Bytes::from(batch.encode_to_vec()))
     }

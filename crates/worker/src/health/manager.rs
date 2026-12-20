@@ -24,7 +24,10 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    connection::{engine::NO_ENGINE_CONNECTOR, http_client::STALE_POOL_TLS_POLICY},
+    connection::{
+        engine::NO_ENGINE_CONNECTOR, engine_admin::admin_grpc_result,
+        http_client::STALE_POOL_TLS_POLICY,
+    },
     health::{
         liveness,
         port::{HealthSink, ProbeAnswer},
@@ -140,6 +143,8 @@ impl IntoResponse for EngineMetricsResult {
     }
 }
 
+/// Handle to the background health loop that probes workers and moves their status; its associated
+/// functions also run admin calls across the fleet.
 pub struct WorkerManager {
     handle: Option<JoinHandle<()>>,
     shutdown_notify: Arc<Notify>,
@@ -196,6 +201,8 @@ impl WorkerManager {
         )
     }
 
+    /// Start the health loop reporting to `sink`, or `None` when health checks and ZMQ are off
+    /// and no worker awaits a connect signal.
     pub fn maybe_start_with_sink<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         sink: Arc<dyn HealthSink>,
@@ -220,6 +227,8 @@ impl WorkerManager {
         Some(manager)
     }
 
+    /// Start the background loop that schedules probes from registry events, probes due workers and
+    /// moves their status in `registry`.
     pub fn start<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         config: WorkerManagerConfig,
@@ -275,6 +284,8 @@ impl WorkerManager {
         }
     }
 
+    /// As [`Self::start_with_sink`], with `first_due` giving how long each already-probed worker
+    /// waits for its first probe (`None` means its own interval).
     pub fn start_with_sink_due<G: Generation>(
         registry: Arc<WorkerRegistry<G>>,
         sink: Arc<dyn HealthSink>,
@@ -353,8 +364,9 @@ type ProbeFutures = FuturesUnordered<Pin<Box<dyn Future<Output = ProbeCompletion
 enum ProbeSlot {
     Probe(Duration),
     Unprobed,
-    /// Without the flag, or for a worker the removal skips, a Failed worker keeps its slot: the
-    /// probe is the only way an engine that comes back on the same address rejoins.
+    /// Failed under `--remove-unhealthy-workers` and the removal will take it: the schedule never
+    /// holds it. Without the flag, or for a worker the removal skips, a Failed worker keeps its
+    /// slot: the probe is the only way an engine that comes back on the same address rejoins.
     Removal,
 }
 
@@ -1348,7 +1360,7 @@ fn needs_rank_refresh(worker: &Arc<dyn Worker>) -> bool {
 }
 
 /// A contact is not a health read: a servicer answers load polls through a not-serving warm-up, so
-/// where the worker has a health probe, the probe decides.
+/// where a worker not on ZMQ has a health probe, the probe decides.
 fn apply_connect_signal<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
@@ -1450,6 +1462,8 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
         .map_err(|e| format!("Failed to fetch gRPC server info: {e}"))
 }
 
+/// For tests, read the worker's KV engine id over gRPC through its connector: `Ok(None)` is an
+/// engine that reports no id, `Err` a read that did not complete.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn read_kv_engine_id_for_test(worker: &dyn Worker) -> Result<Option<String>, String> {
     read_kv_engine_id(worker).await
@@ -1829,12 +1843,15 @@ impl WorkerManager {
         }
     }
 
+    /// Flush the cache on every worker that takes it (a ZMQ worker without admin calls is skipped);
+    /// the result names workers by redacted URL.
     pub async fn flush_cache_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> FlushCacheResult {
         Self::flush_cache_all_with_keys(worker_registry).await.0
     }
 
+    /// As [`Self::flush_cache_all`], plus the raw URLs of the workers that succeeded.
     pub async fn flush_cache_all_with_keys<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> (FlushCacheResult, Vec<String>) {
@@ -1845,21 +1862,26 @@ impl WorkerManager {
             .filter(|w| matches!(w.connection_mode(), ConnectionMode::Http))
             .count();
         let mut workers = Vec::with_capacity(all_workers.len());
+        let mut zmq = HashMap::new();
+        let mut zmq_skipped = 0usize;
         for worker in all_workers {
-            if matches!(worker.connection_mode(), ConnectionMode::Zmq)
-                && !matches!(
-                    worker.engine_connection().await,
-                    Ok(Some(client)) if client.carries_admin_calls()
-                )
-            {
+            if matches!(worker.connection_mode(), ConnectionMode::Zmq) {
+                match worker.engine_connection().await {
+                    Ok(Some(client)) if client.carries_admin_calls() => {
+                        let names = (worker.redacted_url().to_string(), worker.url().to_string());
+                        let key = Arc::as_ptr(&client).cast::<()>().addr();
+                        zmq.entry(key).or_insert((client, Vec::new())).1.push(names);
+                    }
+                    _ => zmq_skipped += 1,
+                }
                 continue;
             }
             workers.push(worker);
         }
-        let zmq_skipped = total_workers - workers.len();
+        let eligible = total_workers - zmq_skipped;
         let grpc_workers = total_workers - http_workers - zmq_skipped;
 
-        if workers.is_empty() {
+        if eligible == 0 {
             let message = if zmq_skipped > 0 {
                 format!(
                     "No cache-flush-capable workers available \
@@ -1883,18 +1905,45 @@ impl WorkerManager {
 
         info!(
             "Flushing cache on {} workers ({} HTTP, {} gRPC, {} ZMQ skipped)",
-            workers.len(),
-            http_workers,
-            grpc_workers,
-            zmq_skipped
+            eligible, http_workers, grpc_workers, zmq_skipped
         );
 
-        let (ok_pairs, failed_pairs) = Self::admin_fan_out(
-            workers,
-            |w| (w.redacted_url().to_string(), w.url().to_string()),
-            |w| async move { w.flush_cache().await },
-        )
-        .await;
+        // Workers sharing one ZMQ connection (ranks or expansion overlap) share one flush;
+        // HTTP, gRPC, and ZMQ flushes share the single MAX_CONCURRENT bound.
+        let mut flushes: Vec<_> = workers
+            .into_iter()
+            .map(|w| {
+                let pair = (w.redacted_url().to_string(), w.url().to_string());
+                futures::future::Either::Left(async move {
+                    match w.flush_cache().await {
+                        Ok(()) => (vec![pair], vec![]),
+                        Err(e) => (vec![], vec![(pair, e.to_string())]),
+                    }
+                })
+            })
+            .collect();
+        flushes.extend(zmq.into_values().map(|(c, ranks)| {
+            futures::future::Either::Right(async move {
+                let outcome = c.flush_cache(0.0).await;
+                let (mut ok, mut err) = (Vec::new(), Vec::new());
+                for pair in ranks {
+                    match admin_grpc_result(&pair.1, "flush_cache", outcome.clone()) {
+                        Ok(()) => ok.push(pair),
+                        Err(e) => err.push((pair, e.to_string())),
+                    }
+                }
+                (ok, err)
+            })
+        }));
+        let (mut ok_pairs, mut failed_pairs) = (Vec::new(), Vec::new());
+        let outcomes: Vec<_> = stream::iter(flushes)
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect()
+            .await;
+        for (ok, err) in outcomes {
+            ok_pairs.extend(ok);
+            failed_pairs.extend(err);
+        }
         let (successful, successful_keys): (Vec<String>, Vec<String>) =
             ok_pairs.into_iter().unzip();
         let failed: Vec<(String, String)> = failed_pairs
@@ -1934,6 +1983,7 @@ impl WorkerManager {
         (result, successful_keys)
     }
 
+    /// Start a profiling run on all workers, or only on the one matching `worker_url`.
     pub async fn start_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         options: &ProfileOptions,
@@ -1947,6 +1997,7 @@ impl WorkerManager {
         .await
     }
 
+    /// Stop the in-flight profiling run on all workers, or only on the one matching `worker_url`.
     pub async fn stop_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         worker_url: Option<&str>,

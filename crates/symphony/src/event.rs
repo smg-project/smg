@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+/// A run of text and, when the parser saw token ids, the number of engine tokens it came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Text<'d> {
     pub text: Cow<'d, str>,
@@ -28,6 +29,7 @@ impl<'d> Text<'d> {
         }
     }
 
+    /// Returns this run with its text copied into an owned string, so it outlives the parsed delta.
     pub fn into_owned(self) -> Text<'static> {
         Text {
             text: Cow::Owned(self.text.into_owned()),
@@ -105,6 +107,7 @@ pub(crate) fn release_between<'d>(
     *released = true;
 }
 
+/// Why text was dropped rather than shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DropReason {
@@ -120,6 +123,7 @@ pub enum DropReason {
 
 macro_rules! malformed_reasons {
     ($($(#[$doc:meta])* $name:ident => $sentence:literal,)*) => {
+        /// Why a region could not be parsed.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         #[non_exhaustive]
@@ -128,6 +132,8 @@ macro_rules! malformed_reasons {
         }
 
         impl MalformedReason {
+            /// Every reason, in the enum's order, for a reader that labels or counts the reasons
+            /// (the enum is non-exhaustive outside the crate).
             pub const ALL: &'static [Self] = &[$(Self::$name,)*];
 
             pub fn sentence(self) -> &'static str {
@@ -216,6 +222,7 @@ impl CallEnd {
     }
 }
 
+/// The finish reason the parser reports after refining the engine's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
@@ -226,6 +233,7 @@ pub enum FinishReason {
     Other(String),
 }
 
+/// One parsed unit of model output, in wire order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event<'d> {
@@ -271,6 +279,8 @@ pub enum Event<'d> {
 }
 
 impl Event<'_> {
+    /// Returns this event with its text owned, for a caller that keeps events past the step that
+    /// produced them.
     pub fn into_owned(self) -> Event<'static> {
         match self {
             Event::Content(text) => Event::Content(text.into_owned()),
@@ -345,6 +355,8 @@ impl<'d> Events<'d> {
         }
     }
 
+    /// Appends an event; `Content` or `Reasoning` merges into a previous event of its kind, and one
+    /// with no text and no tokens is skipped.
     pub fn push(&mut self, event: Event<'d>) {
         match (&event, self.items.last_mut()) {
             (Event::Content(t), _) | (Event::Reasoning(t), _) if t.is_nothing() => {}
@@ -407,10 +419,12 @@ impl<'d> Events<'d> {
         out
     }
 
+    /// Take every event recorded so far, leaving the list empty.
     pub fn drain(&mut self) -> Vec<Event<'d>> {
         std::mem::take(&mut self.items)
     }
 
+    /// The events so far, moved out one by one; the list is left empty with its room kept.
     pub fn consume(&mut self) -> std::vec::Drain<'_, Event<'d>> {
         self.items.drain(..)
     }
@@ -424,6 +438,7 @@ impl<'d> Events<'d> {
         }
     }
 
+    /// Returns these events with their text owned, so they outlive the parsed delta.
     pub fn into_owned(self) -> Events<'static> {
         Events {
             items: self.items.into_iter().map(Event::into_owned).collect(),
@@ -449,6 +464,7 @@ impl<'a, 'd> IntoIterator for &'a Events<'d> {
     }
 }
 
+/// The engine tokens the reasoning text among `events` cost.
 pub fn reasoning_text_tokens(events: &[Event]) -> u32 {
     events
         .iter()
@@ -459,10 +475,14 @@ pub fn reasoning_text_tokens(events: &[Event]) -> u32 {
         .sum()
 }
 
+/// Turns every call after the first into `Dropped { LaterCall }` text and caps the finish's call
+/// count at one, for a request that allows a single call.
 pub fn first_call_only(events: &mut [Event]) {
     drop_calls_from(events, 1, DropReason::LaterCall);
 }
 
+/// Turns every call into `Dropped { ForbiddenCall }` text and a `tool_calls` finish into `stop`,
+/// for a request that forbids calls (`tool_choice: none`).
 pub fn forbidden_calls(events: &mut [Event]) {
     drop_calls_from(events, 0, DropReason::ForbiddenCall);
 }

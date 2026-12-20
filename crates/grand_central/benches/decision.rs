@@ -188,6 +188,7 @@ fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
             facts.prompt_tokens = 512;
             facts.session_key = Identity::hashed(1 + (turn & 63));
             facts.seed = turn;
+            // Each of the 64 keys recurs after 2.56 s, past the one-second idle limit, so all miss.
             facts.now_micros = 1_000_000 + turn * 40_000;
             engine.decide(&facts, &pool, black_box(&view), &cx, &mut scratch)
         });

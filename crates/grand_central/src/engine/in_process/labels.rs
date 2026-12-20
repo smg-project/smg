@@ -8,8 +8,8 @@ use crate::{
     names::{intern_profile, ProfileCollapses},
 };
 
-/// The preset label applies to every request the profile places, even for other models; custom
-/// names collapse to `other` past the interning cap.
+/// A `preset:model` name whose model's single requests place here takes the preset's label, for
+/// every request the profile places; custom names collapse to `other` past the cap or length limit.
 pub(super) fn of(spec: &AppliedSpec, collapses: &mut ProfileCollapses) -> Box<[&'static str]> {
     let engine = spec.engine();
     let labels = engine.profile_names().enumerate().map(|(at, name)| {

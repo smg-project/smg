@@ -28,6 +28,7 @@ use crate::{
     worker_host::Objects,
 };
 
+/// One side of a placed request, kept by its host from its send to its end ([`Placement::sides`]).
 pub struct PlacementSide {
     side: Side,
     recheck_in_flight: bool,
@@ -220,6 +221,8 @@ impl Drop for Told {
 }
 
 impl Placement<'static> {
+    /// The placement split into the sides its host sends: that of [`Placement::worker`] (a single
+    /// request or a pair's prefill) and, where it names a decode worker, a pair's decode side.
     #[must_use]
     #[inline(always)]
     pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
@@ -330,11 +333,14 @@ impl PlacementSide {
         self.recheck_in_flight = true;
     }
 
+    /// The label of the profile that picked this side, as its placement names it:
+    /// [`Placement::profile`], and for a pair's decode side [`Placement::decode_profile`].
     #[must_use]
     pub fn profile(&self) -> &'static str {
         self.profile
     }
 
+    /// A handle on this side's end, for whoever reads the side's answer ([`SideEnd::reported`]).
     #[must_use]
     pub fn side_end(&self) -> SideEnd {
         match &self.kept {
@@ -366,6 +372,7 @@ impl PlacementSide {
         }
     }
 
+    /// This side of the request went out: its dispatch, said once ([`Placement::sent`]).
     pub fn sent(&mut self) {
         match &mut self.kept {
             Kept::Own(of) => of.sent(self.side),
@@ -413,6 +420,8 @@ impl PlacementSide {
 
 #[cfg(feature = "follower")]
 impl PlacementSide {
+    /// [`Placement::decode_asked`], the call of the pair's decode side: the first half of
+    /// [`Self::decode_again`] for a host that runs under a controller.
     pub fn decode_asked<'k, G: Generation>(
         &self,
         objects: &'k Objects<G>,
@@ -444,6 +453,7 @@ impl PlacementSide {
         call.answered_with_cancel(cancelled)
     }
 
+    /// [`Placement::decode_placed`], the call of the decode side after [`Self::decode_asked`].
     pub fn decode_placed<G: Generation>(
         &mut self,
         asked: DecodeAsked<'_, G>,
@@ -452,6 +462,8 @@ impl PlacementSide {
         self.decode_placed_with(asked, request, &mut None)
     }
 
+    /// [`Self::decode_placed`], and beside its answer why the call gave a pick up, as
+    /// [`Placement::decode_placed_saying`] says it.
     pub fn decode_placed_saying<G: Generation>(
         &mut self,
         asked: DecodeAsked<'_, G>,
@@ -518,8 +530,8 @@ impl Drop for PlacementSide {
                     if owes {
                         locked.dropped = Some(Instant::now());
                     }
-                    // When another handle still holds `told`, `Told::drop` does not run here, so
-                    // rejudge live `sent.in_flight` now instead of waiting for that handle.
+                    // `Told::drop` rejudges only where it says an end right here: something is owed
+                    // and no other handle holds `told`. Else rejudge live `sent.in_flight` now.
                     (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1))
                         .then(|| locked.of.in_flight_target())
                         .flatten()
@@ -541,15 +553,20 @@ impl fmt::Debug for PlacementSide {
     }
 }
 
+/// A handle on one side's end ([`PlacementSide::side_end`]): whoever reads the side's answer
+/// reports through it how the side ended.
 #[derive(Clone, Default)]
 pub struct SideEnd(Option<Arc<Mutex<Told>>>);
 
 impl SideEnd {
+    /// Whether the handle is empty: a report through it reaches nobody.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
     }
 
+    /// The side ended with `outcome`, as this handle's holder read it, timed at this call; an empty
+    /// handle does nothing.
     pub fn reported(&self, outcome: Outcome) {
         let Some(told) = &self.0 else {
             return;
@@ -561,6 +578,8 @@ impl SideEnd {
         });
     }
 
+    /// [`Self::reported`], except that a good outcome does not replace a failure already reported,
+    /// for a side whose answer several readers tell.
     pub fn reported_unless_failed(&self, outcome: Outcome) {
         let Some(told) = &self.0 else {
             return;
@@ -621,10 +640,13 @@ impl fmt::Debug for SideEnd {
     }
 }
 
+/// A handle on one request's end: whoever reads the request's answer reports its status through
+/// it ([`Self::report`]).
 #[derive(Clone, Debug, Default)]
 pub struct RequestEnd(SideEnd);
 
 impl RequestEnd {
+    /// The handle on the end of the request `guard` counts.
     #[inline]
     pub fn of(guard: &WorkerLoadGuard) -> Self {
         if guard.kept().is_none() {
@@ -642,6 +664,8 @@ impl RequestEnd {
         }
     }
 
+    /// [`Self::report`] with the status and whether the worker answered worked out by `read`, which
+    /// is asked only where the handle is not empty; `None` reports nothing.
     #[inline]
     pub fn report_with(&self, read: impl FnOnce() -> Option<(u16, bool)>) {
         if !self.0.is_empty() {
@@ -664,6 +688,8 @@ impl RequestEnd {
         self.0.add_cached_tokens(tokens_cached);
     }
 
+    /// States the outcome's time to a first token ([`Outcome::ttft_micros`]): from the dispatch at
+    /// `dispatched_at` to the first output token this handle's holder read at `read_at`.
     #[inline]
     pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
         self.0.state_ttft(dispatched_at, read_at);
@@ -674,6 +700,8 @@ impl RequestEnd {
         self.0.is_empty()
     }
 
+    /// A replica of `guard` that keeps the handle on `guard`'s end, so [`Self::of`] the replica
+    /// answers the same request's end.
     #[inline(never)]
     pub fn kept_by_replica_of(guard: &WorkerLoadGuard) -> WorkerLoadGuard {
         let end = Self::of(guard);
@@ -692,9 +720,12 @@ struct SharedState {
     open: usize,
 }
 
+/// One request's end as several readers of its answers tell it: the streams of a batch, which is
+/// one placement.
 pub struct SharedEnd(Mutex<SharedState>);
 
 impl SharedEnd {
+    /// `end` for the readers of one request's answers.
     pub fn among(end: RequestEnd) -> Arc<Self> {
         Arc::new(Self(Mutex::new(SharedState {
             ttft: end.clone(),
@@ -710,14 +741,20 @@ impl SharedEnd {
         Arc::clone(self)
     }
 
+    /// One reader's part of the request's tokens, stated ahead of its own end
+    /// ([`RequestEnd::add_tokens`]): added through the handle the readers still share.
     pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
         self.0.lock().end.add_tokens(tokens_in, tokens_out);
     }
 
+    /// One reader's part of the request's cached tokens, stated ahead of its own end
+    /// ([`RequestEnd::add_cached_tokens`]).
     pub fn add_cached_tokens(&self, tokens_cached: u32) {
         self.0.lock().end.add_cached_tokens(tokens_cached);
     }
 
+    /// One reader's time to the request's first token, stated ahead of its own end
+    /// ([`RequestEnd::state_ttft`]); the least time the readers state stands.
     pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
         self.0.lock().ttft.state_ttft(dispatched_at, read_at);
     }

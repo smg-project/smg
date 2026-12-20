@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
+    time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
@@ -21,12 +22,15 @@ use gateway_e2e::{
 use tokio::{
     runtime::{Builder, Runtime},
     signal::unix::{signal, Signal, SignalKind},
+    time::{sleep_until, Instant},
 };
 
 use crate::NO_RUN;
 
 /// The cells that stand in the crate's own folder.
 const CELLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/cells");
+/// How long a stopped run waits to write its final lines before exiting.
+const STOP_REPORT_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -588,6 +592,7 @@ impl StopSignal {
 struct Signals {
     interrupt: Signal,
     terminate: Signal,
+    stopped: Option<(StopSignal, Option<Instant>)>,
 }
 
 impl Signals {
@@ -595,17 +600,26 @@ impl Signals {
         Ok(Self {
             interrupt: signal(SignalKind::interrupt()).context("listening for SIGINT")?,
             terminate: signal(SignalKind::terminate()).context("listening for SIGTERM")?,
+            stopped: None,
         })
     }
 
     async fn next(&mut self) -> StopSignal {
-        tokio::select! {
+        let signal = tokio::select! {
             _ = self.interrupt.recv() => StopSignal::Interrupt,
             _ = self.terminate.recv() => StopSignal::Terminate,
-        }
+        };
+        self.stopped.get_or_insert((signal, None));
+        signal
     }
 
-    async fn drain(&mut self) {
+    /// Drops any signal that came during teardown, so it cannot cut the final lines
+    /// short, and gives those lines `STOP_REPORT_GRACE` to be written. Call it after
+    /// every run, failed ones too: a run can take the signal and still return `Err`.
+    async fn finish_stop(&mut self) {
+        let Some((signal, None)) = self.stopped else {
+            return;
+        };
         tokio::select! {
             biased;
             _ = self.interrupt.recv() => {}
@@ -616,17 +630,28 @@ impl Signals {
             _ = self.terminate.recv() => {}
             () = std::future::ready(()) => {}
         }
+        self.stopped = Some((signal, Some(Instant::now() + STOP_REPORT_GRACE)));
     }
 
-    /// Runs `work` on a blocking thread until it returns or a stop signal comes. A signal
-    /// leaves `work` running: end the runtime with `shutdown_background`, not a drop.
+    /// Runs `work` on a blocking thread until it returns, a signal comes, or a stop's
+    /// grace expires. Any early return leaves `work` running: call `shutdown_background`.
     async fn race<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<Result<T, tokio::task::JoinError>, StopSignal> {
+        let stopped = self.stopped;
+        let grace = async {
+            let Some((signal, Some(deadline))) = stopped else {
+                return std::future::pending().await;
+            };
+            sleep_until(deadline).await;
+            signal
+        };
         tokio::select! {
+            biased;
             result = tokio::task::spawn_blocking(work) => Ok(result),
             signal = self.next() => Err(signal),
+            signal = grace => Err(signal),
         }
     }
 }
@@ -638,9 +663,7 @@ async fn run_until_signal(
 ) -> Result<(Signals, Result<Run<StopSignal>>)> {
     let mut signals = Signals::install()?;
     let result = suite::run_until(cells, names, settings, signals.next()).await;
-    if matches!(result, Ok(Run::Stopped { .. })) {
-        signals.drain().await;
-    }
+    signals.finish_stop().await;
     Ok((signals, result))
 }
 
@@ -651,9 +674,7 @@ async fn run_mutants_until_signal(
 ) -> Result<(Signals, Result<mutants::Run<StopSignal>>)> {
     let mut signals = Signals::install()?;
     let result = mutants::run_plan_until(cells, plan, settings, signals.next()).await;
-    if matches!(result, Ok(mutants::Run::Stopped { .. })) {
-        signals.drain().await;
-    }
+    signals.finish_stop().await;
     Ok((signals, result))
 }
 

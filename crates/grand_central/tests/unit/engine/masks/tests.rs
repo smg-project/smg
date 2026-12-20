@@ -334,6 +334,7 @@ fn ascending_mask_long_jump_uses_logarithmic_steps() {
 
     let mut mask = AscendingMask::new(&stalled);
     let _ = take_cursor_steps();
+    // 3000 is no gallop probe, so this jump runs the windowed search that 4094 skips.
     assert!(mask.contains(3000));
     let steps = take_cursor_steps();
     assert!(

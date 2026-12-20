@@ -56,6 +56,7 @@ pub mod tokenspeed_encoder_proto {
     tonic::include_proto!("tokenspeed.grpc.encoder");
 }
 
+/// gRPC client for the TokenSpeed encode worker.
 #[derive(Clone)]
 pub struct TokenSpeedEncoderClient {
     client: tokenspeed_encoder_proto::token_speed_encoder_client::TokenSpeedEncoderClient<Channel>,
@@ -73,6 +74,8 @@ impl TokenSpeedEncoderClient {
         Self::connect_cached_with(endpoint, &EngineDial::default()).await
     }
 
+    /// [`Self::connect_cached`] with `dial`'s API key sent on every call; a different key replaces
+    /// the endpoint's cached pool.
     #[expect(
         clippy::unused_async,
         reason = "a published signature: the body no longer waits"

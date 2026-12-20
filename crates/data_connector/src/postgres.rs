@@ -1043,6 +1043,8 @@ pub(super) struct PostgresResponseStorage {
 }
 
 impl PostgresResponseStorage {
+    /// Call after schema bootstrap: builds the response store and chooses once whether it writes by
+    /// upsert, which needs a unique index on `id`, or by a locked merge.
     pub async fn new(store: PostgresStore) -> Result<Self, ResponseStorageError> {
         let schema = &store.schema;
         let s = &schema.responses;
@@ -1384,7 +1386,7 @@ fn qualified_index(schema: &SchemaConfig, index: &str) -> String {
 }
 
 /// `::jsonb` and `->>` can fail on `\u0000`; substituting `\u0020` keeps length. Dollar-quote both
-/// escapes so index, sweep and lookup agree with `standard_conforming_strings = off`.
+/// escapes so index, sweep and lookup agree even with `standard_conforming_strings = off`.
 fn nul_safe_json_document(col_raw: &str) -> String {
     format!("replace({col_raw}::text, $$\\u0000$$, $$\\u0020$$)")
 }

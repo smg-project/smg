@@ -88,6 +88,7 @@ impl RouteRequestMeta {
         self
     }
 
+    /// Set or replace an extension on a meta that already exists.
     pub fn insert_extension<T>(&mut self, value: T)
     where
         T: Clone + Send + Sync + 'static,
@@ -112,6 +113,7 @@ impl PartialEq for RouteRequestMeta {
 
 impl Eq for RouteRequestMeta {}
 
+/// What a router receives about the tenant behind a request.
 pub type TenantRequestMeta = RouteRequestMeta;
 
 #[cfg(test)]

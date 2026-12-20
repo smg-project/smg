@@ -289,6 +289,8 @@ async fn an_unknown_parser_override_fails_the_registration_and_writes_no_worker(
         )
         .await
         .unwrap();
+    // The registration can take seconds beside the crate's other tests; the wait ends with the
+    // workflow.
     let state = engine
         .wait_for_terminal_state(id, url, Duration::from_secs(60))
         .await

@@ -22,6 +22,7 @@ impl TokenSpan {
     }
 }
 
+/// How the engine said the stream ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineFinish {
     /// A driver that knows a request's stop sequence matched hands that end over as `Other`, since

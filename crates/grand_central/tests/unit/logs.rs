@@ -58,6 +58,7 @@ fn a_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
         tracing::info!("{LINE}");
     }
 
+    // Runs alone in a child: another test's live dispatcher would hide a lost second dispatcher.
     if env::var_os(ALONE).is_none() {
         let this = env::current_exe().expect("this executable");
         let child = Command::new(this)

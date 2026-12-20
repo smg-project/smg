@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+/// Configuration for the RL control plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RlConfig {
@@ -20,6 +21,7 @@ impl Default for RlConfig {
 }
 
 impl RlConfig {
+    /// Check the values that matter when the control plane is enabled; `Err` names the bad setting.
     pub fn validate(&self) -> Result<(), String> {
         if !self.enabled {
             return Ok(());

@@ -32,10 +32,13 @@ impl Declared {
         &self.tools
     }
 
+    /// Whether a tool of the request declares `function`.
     pub fn declares(&self, function: &str) -> bool {
         self.tools.iter().any(|tool| tool.function.name == function)
     }
 
+    /// [`Declared::of`] over tools the caller keeps: they are read in place, and nothing of them is
+    /// copied or indexed.
     pub fn shared(tools: Arc<[Tool]>) -> Self {
         Self {
             tools,
@@ -44,11 +47,14 @@ impl Declared {
         }
     }
 
+    /// Mark the function `name` as the one the request's `tool_choice` forces, for a format that
+    /// reads the forced call's arguments alone.
     pub fn forcing(mut self, name: impl Into<String>) -> Self {
         self.forced = Some(name.into());
         self
     }
 
+    /// The function the request forces, if it names one.
     pub fn forced(&self) -> Option<&str> {
         self.forced.as_deref()
     }
@@ -73,6 +79,8 @@ impl Declared {
         Kind::of(root, root.get("properties")?.get(parameter)?)
     }
 
+    /// The schema `function` declares for `parameter`, if any: its whole `parameters`, which a
+    /// `$ref` resolves against, and the parameter's own schema.
     pub fn parameter(&self, function: &str, parameter: &str) -> Option<(&Value, &Value)> {
         let root = self.schema(function)?;
         Some((root, root.get("properties")?.get(parameter)?))

@@ -854,6 +854,7 @@ async fn a_client_that_leaves_during_the_closing_events_keeps_the_streamed_messa
     let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let body = Body::from_stream(ReceiverStream::new(body_rx));
     let storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    // One slot, so the client's leaving meets a closing event's send, not the parked body read.
     let (tx, mut rx) = mpsc::channel(1);
     let transform = process_and_transform_sse_stream(
         body,
@@ -1457,8 +1458,8 @@ fn a_streams_future_stays_within_its_measured_size() {
         None,
         tx.clone(),
     );
-    // Pinned at 6,832 B in a test build; the boxed departure's future (5,504 B) takes no room
-    // beyond the stream's other states, so the size does not show the box.
+    // Pinned at 6,832 B in a test build; awaited in place, the departure's future (5,504 B) would
+    // fit in the room of the stream's other states, so the size does not show its box.
     let held = size_of_val(&stream);
     let departure = size_of_val(&departure);
     assert!(
