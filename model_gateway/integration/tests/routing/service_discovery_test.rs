@@ -1,7 +1,3 @@
-//! Service discovery integration tests
-//!
-//! Tests for service discovery shim functionality for dynamic worker registration.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -20,7 +16,6 @@ use crate::common::{
 mod service_discovery_tests {
     use super::*;
 
-    /// Test service discovery endpoint responds correctly
     #[tokio::test]
     async fn test_service_discovery_endpoint() {
         let mut config = RouterConfig::builder()
@@ -51,7 +46,6 @@ mod service_discovery_tests {
 
         let app = ctx.create_app();
 
-        // Check if service discovery endpoint exists
         let req = Request::builder()
             .method("GET")
             .uri("/v1/workers")
@@ -59,7 +53,6 @@ mod service_discovery_tests {
             .unwrap();
 
         let resp = app.clone().oneshot(req).await.unwrap();
-        // Endpoint might return OK with worker list or 404 if not implemented
         assert!(
             resp.status() == StatusCode::OK || resp.status() == StatusCode::NOT_FOUND,
             "Workers endpoint should respond, got {}",
@@ -69,7 +62,6 @@ mod service_discovery_tests {
         ctx.shutdown().await;
     }
 
-    /// Test worker registration via discovery shim
     #[tokio::test]
     async fn test_worker_registration() {
         let mut config = RouterConfig::builder()
@@ -100,7 +92,6 @@ mod service_discovery_tests {
 
         let app = ctx.create_app();
 
-        // Register a new worker via discovery endpoint
         let register_payload = json!({
             "url": "http://127.0.0.1:20002",
             "weight": 1.0
@@ -116,7 +107,6 @@ mod service_discovery_tests {
             .unwrap();
 
         let resp = app.clone().oneshot(req).await.unwrap();
-        // Registration might succeed or endpoint might not exist
         assert!(
             resp.status() == StatusCode::OK
                 || resp.status() == StatusCode::ACCEPTED
@@ -128,7 +118,6 @@ mod service_discovery_tests {
         ctx.shutdown().await;
     }
 
-    /// Test worker deregistration via discovery shim
     #[tokio::test]
     async fn test_worker_deregistration() {
         let mut config = RouterConfig::builder()
@@ -168,7 +157,6 @@ mod service_discovery_tests {
 
         let app = ctx.create_app();
 
-        // Deregister a worker via discovery endpoint
         let deregister_payload = json!({
             "url": "http://127.0.0.1:20003"
         });
@@ -191,7 +179,6 @@ mod service_discovery_tests {
             resp.status()
         );
 
-        // Requests should still work with remaining worker
         let payload = json!({
             "text": "Test after deregistration",
             "stream": false
@@ -214,7 +201,6 @@ mod service_discovery_tests {
         ctx.shutdown().await;
     }
 
-    /// Test health status reporting for discovery
     #[tokio::test]
     async fn test_health_status_endpoint() {
         let mut config = RouterConfig::builder()
@@ -245,7 +231,6 @@ mod service_discovery_tests {
 
         let app = ctx.create_app();
 
-        // Check health endpoint
         let req = Request::builder()
             .method("GET")
             .uri("/health")

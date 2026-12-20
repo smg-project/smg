@@ -187,6 +187,8 @@ impl ConversationInner {
     }
 }
 
+/// In-memory conversation store with no count limit, where a conversation expires
+/// [`MemoryConfig::retention_secs`] after its last use.
 #[derive(Clone)]
 pub struct MemoryConversationStorage {
     inner: Arc<RwLock<ConversationInner>>,
@@ -200,6 +202,7 @@ impl Default for MemoryConversationStorage {
 }
 
 impl MemoryConversationStorage {
+    /// A store with the default bounds ([`MemoryConfig::default`]).
     pub fn new() -> Self {
         Self::with_config(&MemoryConfig::default())
     }
@@ -211,6 +214,7 @@ impl MemoryConversationStorage {
         }
     }
 
+    /// Evict the conversations unused for longer than the retention as of `now`; returns how many.
     pub fn evict_at(&self, now: DateTime<Utc>) -> usize {
         self.inner.write().evict(&self.bounds, now)
     }
@@ -481,6 +485,7 @@ impl ConversationItemInner {
     }
 }
 
+/// In-memory conversation item store bounded by the item count and retention of [`MemoryConfig`].
 #[derive(Clone)]
 pub struct MemoryConversationItemStorage {
     inner: Arc<RwLock<ConversationItemInner>>,
@@ -494,6 +499,7 @@ impl Default for MemoryConversationItemStorage {
 }
 
 impl MemoryConversationItemStorage {
+    /// A store with the default bounds ([`MemoryConfig::default`]).
     pub fn new() -> Self {
         Self::with_config(&MemoryConfig::default())
     }
@@ -505,6 +511,7 @@ impl MemoryConversationItemStorage {
         }
     }
 
+    /// Evict and unlink the items over the count or retention limits as of `now`; returns how many.
     pub fn evict_at(&self, now: DateTime<Utc>) -> usize {
         self.inner.write().evict(&self.bounds, now)
     }
@@ -762,6 +769,7 @@ pub struct MemoryResponseStorage {
 }
 
 impl MemoryResponseStorage {
+    /// A store with the default bounds ([`MemoryConfig::default`]).
     pub fn new() -> Self {
         Self::with_config(&MemoryConfig::default())
     }
@@ -773,6 +781,7 @@ impl MemoryResponseStorage {
         }
     }
 
+    /// Evict the responses over the count or retention limits as of `now`; returns how many.
     pub fn evict_at(&self, now: DateTime<Utc>) -> usize {
         self.store.write().evict(&self.bounds, now)
     }

@@ -329,8 +329,9 @@ where
             inside(&not_under_rel(&cell.name, file), &settings.out).with_context(of)?;
         }
     }
-    // Run folders are made ahead of every cell, shallower first, because two names are one where
-    // the file system knows them as one folder, and only folders that stand say so.
+    // Run folders are made ahead of every cell: two names are one where the file system knows them
+    // as one folder, and only folders that stand say so. Shallower first, so a folder holding
+    // another's is empty when it is made.
     let mut made = Vec::with_capacity(cells.len());
     let mut by_depth: Vec<&Loaded> = cells.iter().collect();
     by_depth.sort_by_key(|cell| Path::new(&cell.name).components().count());

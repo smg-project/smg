@@ -15,6 +15,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::SchedulerError;
 
+/// Infallible extractor for the per-request preemption token.
 #[derive(Clone, Default)]
 pub struct PreemptionGuard(Option<CancellationToken>);
 
@@ -30,6 +31,7 @@ where
 }
 
 impl PreemptionGuard {
+    /// Takes the preemption token the admission layer put in `extensions`, if any.
     pub fn from_extensions(extensions: &Extensions) -> Self {
         Self(extensions.get::<CancellationToken>().cloned())
     }

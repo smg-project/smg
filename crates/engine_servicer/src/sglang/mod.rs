@@ -34,11 +34,14 @@ use crate::{
     ServicerConfig, ServicerError,
 };
 
+/// The gRPC service name, as the health service reports it.
 pub const SERVICE_NAME: &str = "sglang.grpc.scheduler.SglangScheduler";
 const WIRE: &str = "sglang";
 /// The same knob the Python servicer reads its health probe's bound from, in seconds.
 const HEALTH_CHECK_TIMEOUT_ENV: &str = "SGLANG_HEALTH_CHECK_TIMEOUT";
 
+/// The model and server facts `GetModelInfo` and `GetServerInfo` report, as SGLang's `ModelConfig`
+/// and `ServerArgs` hold them.
 #[derive(Debug, Clone, Default)]
 pub struct SglangModelInfo {
     pub model_path: String,
@@ -124,8 +127,8 @@ pub(super) fn structured_outputs_support(model: &SglangModelInfo) -> StructuredO
     }
 }
 
-/// With it the scheduler cuts an over-long prompt instead of aborting, and admission leaves the
-/// upper bound to it.
+/// With `--allow-auto-truncate` the scheduler cuts an over-long prompt instead of aborting, and
+/// admission leaves the upper bound to it.
 pub(super) fn truncates_long_prompts(model: &SglangModelInfo) -> bool {
     let args: serde_json::Value = serde_json::from_str(&model.server_args_json).unwrap_or_default();
     args.get("allow_auto_truncate")
@@ -164,7 +167,8 @@ pub(super) enum HiddenStatesCap {
     Full,
 }
 
-/// `None` when neither is set: an engine release without the cap, which then decides itself.
+/// `None` when the server args set neither flag: an engine release without the cap, which then
+/// decides itself.
 pub(super) fn hidden_states_cap(model: &SglangModelInfo) -> Option<HiddenStatesCap> {
     let args: serde_json::Value = serde_json::from_str(&model.server_args_json).unwrap_or_default();
     let mode = args
@@ -183,17 +187,23 @@ pub(super) fn hidden_states_cap(model: &SglangModelInfo) -> Option<HiddenStatesC
     }
 }
 
+/// Preprocesses a generate request's media in the servicer, before the engine receives it.
 pub trait SglangMediaProcessor: Send + Sync {
+    /// Processors sharing a key must yield compatible pixel-less Decode metadata; `Some` turns on
+    /// CPU hashing and P/D media reuse by default.
     fn identity_key(&self) -> Option<&str> {
         None
     }
 
+    /// The result replaces the request: keep it, changing only the unexpanded prompt and media.
     fn process(
         &self,
         request: smg_grpc_client::sglang_proto::GenerateRequest,
     ) -> crate::BoxFuture<Result<smg_grpc_client::sglang_proto::GenerateRequest, tonic::Status>>;
 }
 
+/// An SGLang servicer's settings: the common servicer settings, the model facts it reports and its
+/// optional media hooks.
 #[derive(Clone)]
 pub struct SglangServicerConfig {
     pub servicer: ServicerConfig,
@@ -265,12 +275,15 @@ impl WireState for State {
     }
 }
 
+/// A running Rust SGLang servicer.
 pub struct SglangServicerServer {
     server: servicer::Server,
     state: Arc<State>,
 }
 
 impl SglangServicerServer {
+    /// Starts the servicer in managed mode under `managed`; an invalid `managed`, or a config with
+    /// a media dispatcher or processor, is `InvalidConfig`.
     pub fn start_managed(
         config: SglangServicerConfig,
         managed: ManagedConfig,
@@ -286,6 +299,7 @@ impl SglangServicerServer {
         Self::start_inner(config, None, false, Some(managed))
     }
 
+    /// Validate, bind, and serve on a dedicated runtime thread.
     pub fn start(config: SglangServicerConfig) -> Result<Self, ServicerError> {
         let supported = config
             .media_processor
@@ -445,10 +459,12 @@ impl SglangServicerServer {
         Ok(Self { server, state })
     }
 
+    /// The bound `ip:port`.
     pub fn address(&self) -> String {
         self.server.address()
     }
 
+    /// The metrics listener's bound `ip:port`; `None` when none was asked for.
     pub fn metrics_address(&self) -> Option<String> {
         self.server.metrics_address()
     }
@@ -457,6 +473,7 @@ impl SglangServicerServer {
         self.server.running()
     }
 
+    /// Whether the engine handshake completed.
     pub fn engine_ready(&self) -> bool {
         self.state.shared.engine_ready()
     }
@@ -471,13 +488,14 @@ impl SglangServicerServer {
         self.server.last_error()
     }
 
+    /// Announce SERVING (`true`) or drain (`false`): health flips at once, new admission closes
+    /// while in-flight streams keep running until `stop`.
     pub fn set_serving(&self, serving: bool) {
         self.state.shared.set_serving(serving);
     }
 
-    /// Admission stays open only to the lifecycle owner's warm-up requests
-    /// (`smg-warmup-<nonce>-<n>` with the configured `warmup_nonce`, else `smg-warmup-<n>`) and to
-    /// nothing else.
+    /// While held (`false`), admission stays open only to the lifecycle owner's warm-up requests
+    /// (`smg-warmup-<nonce>-<n>` with the configured `warmup_nonce`, else `smg-warmup-<n>`).
     pub fn set_ready(&self, ready: bool) {
         self.state.shared.set_ready(ready);
     }
@@ -488,10 +506,13 @@ impl SglangServicerServer {
         self.state.shared.kv_relay_subscribed()
     }
 
+    /// Admitted requests still preprocessing, streaming, or unwinding an abort.
     pub fn active_requests(&self) -> usize {
         self.state.shared.registry.active()
     }
 
+    /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are
+    /// cancelled with it (which aborts their engine requests).
     pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
         self.server.stop(&self.state.shared, timeout)
     }

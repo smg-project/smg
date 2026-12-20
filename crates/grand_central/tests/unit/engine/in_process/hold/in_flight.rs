@@ -3810,7 +3810,8 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
     assert!(turn4.as_mut().poll(&mut cx4).is_pending());
 
     // `_end_listed` stays alive so `GuardedSide`'s side drop does not run the lease-end recheck
-    // ahead of `GuardHold::drop`.
+    // ahead of `GuardHold::drop`. The restate samples load 1, above the 25% reopen mark of 0.5,
+    // so only the deferred recheck can wake `t4`.
     let hook_ran = Arc::new(AtomicBool::new(false));
     let hook_ran_c = Arc::clone(&hook_ran);
     let woke4_c = Arc::clone(&woke4);
@@ -4838,6 +4839,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     at_the_in_flight_read(move || {
                         let g3d = WorkerLoadGuard::with_key(Arc::clone(&worker_a), None);
                         *g3d_hook.lock() = Some(g3d);
+                        // These two levels pass the `in_flight_past_near` and
+                        // `crossed_with_pending` reads, so Step 4 runs in the `rejudged_step` after
+                        // the re-cross.
                         at_the_in_flight_read(move || {
                             at_the_in_flight_read(move || {
                                 at_the_in_flight_read(move || {
@@ -6555,6 +6559,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     panic!("t_def must queue while both workers are full");
                 };
                 room_c.end_unbook_hold();
+                // Drain the owed wake, so only `GuardHold::drop` can run `t_def`'s eviction.
                 let _ = doc_c
                     .spec
                     .engine()
@@ -6564,6 +6569,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let mut turn_def = pin!(engine_c.turn(t_def));
                 assert!(turn_def.as_mut().poll(&mut noop_cx).is_pending());
 
+                // `end_batch` rides the thread so a timeout unwind never drops it on a held mutex.
                 let (tx_drop_done, rx_drop_done) = mpsc::channel::<RequestEnd>();
                 let drop_thread = thread::spawn(move || {
                     drop(batch_g1);

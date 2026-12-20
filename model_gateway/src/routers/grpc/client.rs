@@ -29,6 +29,7 @@ use crate::{
     },
 };
 
+/// Whether a backend reports itself healthy, with its message.
 #[derive(Debug, Clone)]
 pub struct HealthCheckResponse {
     pub healthy: bool,
@@ -88,6 +89,7 @@ impl GrpcClient {
         }
     }
 
+    /// Whether the client has a wire for `runtime`: [`Self::connect`] takes its name.
     pub fn has_wire(runtime: RuntimeType) -> bool {
         match runtime {
             RuntimeType::Sglang
@@ -106,6 +108,7 @@ impl GrpcClient {
         Self::connect_with(url, runtime_type, &EngineDial::default()).await
     }
 
+    /// [`Self::connect`] over a channel that sends the worker's API key of `dial` on every call.
     pub async fn connect_with(
         url: &str,
         runtime_type: &str,
@@ -185,6 +188,7 @@ impl GrpcClient {
         }
     }
 
+    /// Asks the backend for its load in every section; MLX answers unimplemented.
     pub async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         let include = || {
             smg_grpc_client::engine_load::LOAD_SECTIONS
@@ -215,6 +219,8 @@ impl GrpcClient {
         }
     }
 
+    /// Asks the backend to flush its KV cache within `timeout_s` seconds; TensorRT-LLM and MLX
+    /// answer unimplemented.
     pub async fn flush_cache(
         &self,
         timeout_s: f32,
@@ -229,6 +235,7 @@ impl GrpcClient {
         }
     }
 
+    /// Starts the backend's profiler; TensorRT-LLM and MLX answer unimplemented.
     pub async fn start_profile(
         &self,
         req: common_proto::StartProfileRequest,
@@ -243,6 +250,7 @@ impl GrpcClient {
         }
     }
 
+    /// Stops the backend's profiler; TensorRT-LLM and MLX answer unimplemented.
     pub async fn stop_profile(&self) -> Result<common_proto::ProfileResponse, tonic::Status> {
         match self {
             Self::Sglang(client) => client.stop_profile().await,
@@ -317,6 +325,7 @@ impl GrpcClient {
         }
     }
 
+    /// Fetches the backend's tokenizer bundle and checks its SHA-256; a mismatch is an error.
     pub async fn get_tokenizer(
         &self,
     ) -> Result<StreamBundle, Box<dyn std::error::Error + Send + Sync>> {
@@ -338,6 +347,7 @@ impl GrpcClient {
         Ok(bundle)
     }
 
+    /// Sends `req`, built for this client's backend, and gives the engine's response stream.
     pub async fn generate(
         &mut self,
         req: ProtoGenerateRequest,
@@ -376,7 +386,7 @@ impl GrpcClient {
                 }
             }
             // No worker receives this request, so its shared-memory segments are unlinked here; the
-            // status is the caller's to answer, where a panic ended the task with no answer.
+            // status is the caller's to answer, where a panic would end the task with no answer.
             (client, req) => {
                 cleanup_generate_request_shm(&req);
                 Err(tonic::Status::unimplemented(format!(
@@ -412,6 +422,7 @@ impl GrpcClient {
         }
     }
 
+    /// Build the engine's generate request for a chat completion body.
     pub fn build_chat_request(
         &self,
         request_id: String,
@@ -436,6 +447,7 @@ impl GrpcClient {
         )
     }
 
+    /// Build the engine's generate request for a Messages body.
     pub fn build_messages_request(
         &self,
         request_id: String,
@@ -460,6 +472,7 @@ impl GrpcClient {
         )
     }
 
+    /// Build the engine's generate request for a completion body.
     pub fn build_completion_request(
         &self,
         request_id: String,
@@ -482,6 +495,7 @@ impl GrpcClient {
         )
     }
 
+    /// Build the engine's generate request for a plain generate body.
     pub fn build_generate_request(
         &self,
         request_id: String,

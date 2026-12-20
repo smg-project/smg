@@ -5,6 +5,7 @@ use crate::{
     tagged::attributed,
 };
 
+/// The MiniCPM5 table.
 pub fn minicpm5() -> Format {
     Format::new("minicpm5")
         .terminal("think_open", "<think>")
@@ -349,7 +350,7 @@ mod tests {
 
     #[test]
     fn a_call_opener_inside_the_thought_opens_the_call() {
-        // The tag no longer lets an engine start a call inside the thought; this pins the reading
+        // The tag lets no engine start a call inside the thought; this pins the reading
         // for an engine whose reasoning gate took the opener for the thought's end.
         let thought = "\nThe user wants a song: ";
         let output = format!("<think>{thought}{FORCED_CALL}");

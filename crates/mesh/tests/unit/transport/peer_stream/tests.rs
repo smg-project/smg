@@ -188,6 +188,7 @@ fn a_full_sink_drops_the_rest_of_the_stream_batches_and_the_ops_still_go_out() {
     };
     let acked = RwLock::new(CrdtWatermark::new());
     let mut state = SenderState::default();
+    // Six entries make two stream batches at `DEFAULT_MAX_CHUNKS_PER_BATCH` (5).
     let keys: Vec<String> = (0..6).map(|i| format!("td:{i}")).collect();
     let drain: Vec<(&str, &[u8])> = keys.iter().map(|k| (k.as_str(), b"d".as_slice())).collect();
     let batch = round(&drain, &[], vec![op("worker:a", 1)]);

@@ -1,9 +1,5 @@
 // Ported from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): protocol/output.rs.
-//
-// The semantic classification into RequestBatch / Utility / DpControl is
-// preserved; `utility_output` is typed (`UtilityOutput`) so replies route to
-// their callers.
 
 use std::collections::BTreeSet;
 
@@ -30,6 +26,7 @@ use crate::{
     },
 };
 
+/// The stop token id or stop string that ended a finished output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StopReason {
@@ -49,6 +46,7 @@ pub enum EngineCoreFinishReason {
     Repetition = 4,
 }
 
+/// Event types emitted by engine-core for one request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
 #[repr(u8)]
 pub enum EngineCoreEventType {
@@ -57,14 +55,15 @@ pub enum EngineCoreEventType {
     Preempted = 3,
 }
 
+/// A timestamped engine-core event associated with one request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineCoreEvent {
     pub r#type: EngineCoreEventType,
     pub timestamp: f64,
 }
 
-/// Field order is the wire contract (Python `array_like`); rare payloads ride boxed because the
-/// output channel stores 32 outputs per block, so inline size is paid by every token batch.
+/// Rare payloads ride boxed because the output channel stores 32 outputs per block, so inline
+/// size is paid by every token batch.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EngineCoreOutput {
     /// Local metadata copied from the enclosing batch; never serialized.
@@ -90,6 +89,8 @@ pub struct EngineCoreOutput {
     pub error: Option<Box<RequestError>>,
 }
 
+/// A request's speculative-decoding counts as vLLM's `RequestSpecDecodeMetrics` map sends them:
+/// the accepted-token histogram, the drafted totals and the per-step counts.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpecDecodeMetrics {
@@ -101,6 +102,8 @@ pub struct SpecDecodeMetrics {
     pub per_step_drafted: Option<Vec<u32>>,
 }
 
+/// The cause an engine names on an output it ends with [`EngineCoreFinishReason::Error`]: vLLM's
+/// `RequestError` (a dataclass, so a msgpack map), sent from 0.33 on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestError {
     code: String,
@@ -111,17 +114,20 @@ pub struct RequestError {
 }
 
 impl RequestError {
+    /// The engine's class of the failure: `validation_error` for a request the engine refused (a
+    /// constraint it could not compile), or another.
     pub fn code(&self) -> &str {
         &self.code
     }
 
+    /// The engine's own account of the failure.
     pub fn message(&self) -> &str {
         &self.message
     }
 }
 
-/// Decode an informational column without failing the frame: any mismatch from a newer vLLM yields
-/// `None` for this output.
+/// Decode an informational column without failing the frame: a nil or any mismatch yields `None`
+/// for this output.
 fn lenient<'de, D, T>(deserializer: D) -> std::result::Result<Option<Box<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -132,6 +138,8 @@ where
 }
 
 impl SpecDecodeMetrics {
+    /// Accepted draft tokens over the request, as the Python servicer sums them (`sum(j * n for j,
+    /// n in enumerate(histogram))`).
     pub fn accepted_tokens(&self) -> u64 {
         self.histogram
             .iter()
@@ -142,6 +150,7 @@ impl SpecDecodeMetrics {
 }
 
 impl EngineCoreOutput {
+    /// Whether this output is terminal for the request.
     pub fn finished(&self) -> bool {
         self.finish_reason.is_some()
     }
@@ -188,6 +197,7 @@ fn wire_logprobs<E: serde::ser::Error>(
         .map_err(serde::ser::Error::custom)
 }
 
+/// Mirrors Python `EngineCoreOutput` (`array_like`); `WireEngineCoreOutputRef` writes this order.
 #[derive(Debug, Clone, PartialEq, Deserialize_tuple, DefaultFromSerde)]
 struct WireEngineCoreOutput {
     request_id: FrameStr,
@@ -317,12 +327,8 @@ struct WireEngineCoreOutputs {
     start_wave: Option<u64>,
 }
 
-/// The scheduler stats map as the engine sends it, as far as this client reads
-/// it: the load fields, which ride the batch unboxed as [`SchedulerStats`], and
-/// the connector's KV-transfer samples when the engine runs a KV connector
-/// (absent or nil otherwise), which ride boxed beside them. The rest of the map
-/// (cache hit counts, eviction samples, speculative-decoding, graph and
-/// performance stats) is skipped.
+/// The scheduler stats map as far as it is read; its KV-transfer samples are absent or nil when
+/// the engine runs no KV connector.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct WireSchedulerStats {
     num_running_reqs: u64,
@@ -384,12 +390,14 @@ impl WireSchedulerStatsOut {
     }
 }
 
+/// Data-parallel control notifications multiplexed through `EngineCoreOutputs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DpControlMessage {
     WaveComplete(u64),
     StartWave(u64),
 }
 
+/// A batch of per-request outputs plus the piggybacked scheduler stats.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RequestBatchOutputs {
     pub engine_index: u32,
@@ -421,6 +429,7 @@ pub struct UtilityOutput {
 }
 
 impl UtilityOutput {
+    /// The reply an engine sends for `call_id` (the mock engine's side).
     pub fn from_outcome(call_id: i64, outcome: std::result::Result<OpaqueValue, String>) -> Self {
         match outcome {
             Ok(value) => Self {
@@ -439,6 +448,8 @@ impl UtilityOutput {
         }
     }
 
+    /// The call's outcome: the failure message as `Err` when set, else the returned value, else an
+    /// `Err` saying the reply carried neither.
     pub fn into_outcome(self) -> std::result::Result<OpaqueValue, String> {
         match (self.failure_message, self.result) {
             (Some(message), _) => Err(message),
@@ -450,6 +461,7 @@ impl UtilityOutput {
     }
 }
 
+/// A utility RPC reply, multiplexed on the output wire like a batch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UtilityCallOutput {
     pub engine_index: u32,
@@ -457,6 +469,7 @@ pub struct UtilityCallOutput {
     pub output: UtilityOutput,
 }
 
+/// A DP wave-control notification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DpControlOutput {
     pub engine_index: u32,
@@ -464,6 +477,8 @@ pub struct DpControlOutput {
     pub control: DpControlMessage,
 }
 
+/// One decoded engine-core output message: a request batch, a utility reply or a data-parallel
+/// control notice.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineCoreOutputs {
     RequestBatch(RequestBatchOutputs),
@@ -479,6 +494,7 @@ impl EngineCoreOutputs {
         }
     }
 
+    /// Consume into the request batch, if this is a `RequestBatch` variant.
     pub fn into_request_batch(self) -> Option<RequestBatchOutputs> {
         match self {
             Self::RequestBatch(batch) => Some(batch),
@@ -647,8 +663,8 @@ pub fn decode_engine_core_outputs(frames: &[Bytes]) -> Result<EngineCoreOutputs>
         message: "missing output frame".to_string(),
     })?;
 
-    // `TrailingTolerant` keeps fields of an envelope a newer engine grew; decoded within the frame,
-    // so logprobs are read before it drops and a pooled tensor takes its own bytes.
+    // `TrailingTolerant` skips fields a newer engine appended. Inline arrays decode as slices of
+    // the frame, so logprobs are read out and a pooled tensor takes its own bytes: none pins it.
     let wire = decode_within_frame(first_frame, || {
         decode_msgpack::<TrailingTolerant<WireEngineCoreOutputs>>(first_frame)
     })?;
@@ -666,6 +682,8 @@ mod tests {
         protocol::vllm::logprobs::{PositionLogprobs, TokenLogprob},
     };
 
+    /// Written by vLLM 0.30.1rc1's own `MsgpackEncoder`, not this crate's: an 18-field output
+    /// with the tensor inline as a raw-view ext.
     const VLLM_POOLING_OUTPUTS_INLINE: &str = "980091dc0012a5656d622d3190c0c093a7666c6f617433329103c70c030000803e0000c0bf0000404000c0c0c0c0c0c0c000c0c0c0c0c0cb415e4c4313f62b42c091a5656d622d31c0c0";
     /// Over vLLM's 256-byte inline threshold, so the primary frame carries aux index 1 instead.
     const VLLM_POOLING_OUTPUTS_AUX: &str = "980091dc0012a5656d622d3290c0c093a7666c6f6174333291600100c0c0c0c0c0c0c000c0c0c0c0c0cb415e4c4313f6c03dc091a5656d622d32c0c0";

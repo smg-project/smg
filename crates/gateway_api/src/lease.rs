@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::snapshot::Leadership;
 
+/// Default lease TTL (matches Kubernetes `client-go` leader election).
 pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(15);
 pub const DEFAULT_RENEW_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_RETRY_PERIOD: Duration = Duration::from_secs(2);
@@ -45,6 +46,7 @@ pub struct LeaseElectorConfig {
 }
 
 impl LeaseElectorConfig {
+    /// Defaults to a 15s lease, 5s renewal interval and 2s standby retry period.
     pub fn new(
         namespace: impl Into<String>,
         lease_name: impl Into<String>,
@@ -244,6 +246,7 @@ impl LeaseObserver {
         acquirable
     }
 
+    /// Forget the last observed record (for example when the lease is gone).
     pub fn reset(&mut self) {
         self.last = None;
     }
@@ -312,7 +315,7 @@ struct AcquireState {
 }
 
 /// Taking over increments `leaseTransitions` up to `i32::MAX`; reacquiring as the same holder keeps
-/// `acquireTime` and the count.
+/// any `acquireTime` and the count.
 pub fn build_acquire_lease(
     existing: Option<&Lease>,
     config: &LeaseElectorConfig,
@@ -361,6 +364,7 @@ pub fn build_acquire_lease(
     }
 }
 
+/// A copy of `current` held by the configured holder and renewed at `now`.
 pub fn build_renew_lease(current: &Lease, config: &LeaseElectorConfig, now: Timestamp) -> Lease {
     let mut next = current.clone();
     next.metadata.name = Some(config.lease_name.clone());

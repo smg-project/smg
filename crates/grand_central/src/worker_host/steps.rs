@@ -98,6 +98,8 @@ pub fn registration_into_store<H: WorkflowHost>(
     )
 }
 
+/// The worker removal workflow that drains and then removes each worker's row through `door`,
+/// draining the object with its row so decisions stop picking it.
 pub fn removal_from_store<H: WorkflowHost>(
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<H::Generation>>,

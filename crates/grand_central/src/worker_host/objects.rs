@@ -244,7 +244,8 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
 }
 
 /// Lock order: a door's turn or document door's lock, the holder's turn, a leases' file turn, an
-/// object's mutation lock, the store's membership lock; the turn is not reentrant.
+/// object's mutation lock, the store's membership lock; the turn is not reentrant. A host that does
+/// not lead must not write through it: its leader's next event would no longer fit its store.
 pub struct Objects<G> {
     registry: Arc<WorkerRegistry<G>>,
     connector: Option<Arc<dyn EngineConnector>>,
@@ -261,6 +262,7 @@ pub struct Objects<G> {
     #[cfg(feature = "in-process")]
     numbers_wires: bool,
     turn: Mutex<()>,
+    /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
     leaving: AtomicU32,
     #[cfg(feature = "in-process")]
@@ -280,18 +282,24 @@ impl<G> fmt::Debug for Objects<G> {
 }
 
 impl<G> Objects<G> {
+    /// For a host that is not a gateway: the object of a row only one gateway reaches is built with
+    /// its health checks off, whatever the row's policy says.
     #[must_use]
     pub fn with_host_local_unchecked(mut self) -> Self {
         self.host_local_unchecked = true;
         self
     }
 
+    /// Without this no object states a threshold; with it a row's own stand, and `defaults` fill
+    /// the signals it names none for unless it states an external runtime or overload is off.
     #[must_use]
     pub fn with_overload_thresholds(mut self, defaults: OverloadThresholds) -> Self {
         self.overload_defaults = Some(defaults);
         self
     }
 
+    /// Build each object's cards with the host's model aliases (`aliases` maps an alias to its
+    /// model), so a registry lookup under an alias finds the model's workers.
     #[must_use]
     pub fn with_model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.model_aliases = aliases;
@@ -307,6 +315,7 @@ impl<G> Objects<G> {
 }
 
 impl<G: Generation> Objects<G> {
+    /// A holder that writes `registry` and holds nothing yet.
     pub fn new(registry: Arc<WorkerRegistry<G>>) -> Self {
         Self {
             registry,
@@ -360,6 +369,7 @@ impl<G: Generation> Objects<G> {
         self.leaving.load(Acquire) != 0
     }
 
+    /// Give every object the holder builds `connector`, which makes the object's engine connection.
     #[must_use]
     pub fn with_connector(mut self, connector: Arc<dyn EngineConnector>) -> Self {
         self.connector = Some(connector);
@@ -386,6 +396,8 @@ impl<G: Generation> Objects<G> {
         self
     }
 
+    /// An HTTP row dials with `clients` (a found row with its found client where handed), shown its
+    /// client certificate if any: a host that follows a list it did not write builds it with none.
     #[must_use]
     pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
         self.http_clients = Some(clients);
@@ -414,6 +426,7 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// Build each object with the host's own circuit breaker `settings`.
     #[must_use]
     pub fn with_circuit_breaker(mut self, settings: CircuitBreakerConfig) -> Self {
         self.breaker = Some(settings);
@@ -425,6 +438,7 @@ impl<G: Generation> Objects<G> {
         self.breaker.clone().unwrap_or_default()
     }
 
+    /// Give the holder the KV tables it enters each laid row in and removes each ended row from.
     #[must_use]
     pub fn with_kv_tables(mut self, tables: Arc<KvTables>) -> Self {
         self.held.get_mut().tables = Some(tables);
@@ -485,6 +499,7 @@ impl<G: Generation> Objects<G> {
         laid
     }
 
+    /// The registry the objects stand in.
     pub fn registry(&self) -> &Arc<WorkerRegistry<G>> {
         &self.registry
     }
@@ -507,6 +522,8 @@ impl<G: Generation> Objects<G> {
             .is_none_or(|laid| laid.remainder.reachable_from == Reachability::Any)
     }
 
+    /// The row the object under `object` stands for, with the revision it was built from; `None`
+    /// for an id the holder laid no object under, or one whose object ended.
     pub fn standing(&self, object: &ObjectId) -> Option<RowRevision> {
         let held = self.held.read();
         held.rows.get(object).map(|laid| laid.remainder.standing)
@@ -533,6 +550,7 @@ impl<G: Generation> Objects<G> {
             .map(|laid| laid.remainder.row_before(laid.object.as_ref()))
     }
 
+    /// The row and revision `object` was built from; `None` unless it is held under `id`.
     pub fn standing_of(&self, id: &ObjectId, object: &Arc<dyn Worker>) -> Option<RowRevision> {
         self.held
             .read()
@@ -635,11 +653,14 @@ impl<G: Generation> Objects<G> {
         HeldRows::Number(number)
     }
 
+    /// The registry's id of the object that stands for `row`.
     pub fn object(&self, row: WorkerId) -> Option<ObjectId> {
         let held = self.held.read();
         held.objects.get(&row).map(|(id, _)| id.clone())
     }
 
+    /// The row of rank `rank` of the engine whose rank 0 row is `row` (`row` itself for rank 0);
+    /// `None` if `row` is no held rank 0 row or no held row has that rank.
     pub fn rank_row(&self, row: WorkerId, rank: u16) -> Option<WorkerId> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
@@ -924,7 +945,8 @@ impl<G: Generation> Objects<G> {
             count: host_count::of(&object),
             since,
         };
-        // The registry is asked for it ahead of the entries' lock.
+        // An object another writer left under the id has no entry: the registry is asked for it
+        // ahead of the entries' lock.
         let left = if self.standing(&id).is_some() {
             None
         } else {
@@ -952,6 +974,7 @@ impl<G: Generation> Objects<G> {
             self.judges_overload(object.as_ref()) && same_thresholds(&old.object, &object)
         }) {
             let previous = &old.object;
+            // Read under the old object's mutation lock: a verdict being written on it lands first.
             let carry = |worker: &Arc<dyn Worker>| {
                 if Arc::ptr_eq(worker, previous) && worker.is_overloaded() {
                     if let Some(state) = object.runtime_state() {
@@ -1094,8 +1117,8 @@ impl Objects<Members> {
         outside
     }
 
-    /// A writer of a row waits for this read lock, and so does a later reader: the lock lets no
-    /// reader pass a waiting writer.
+    /// A writer of a row waits for this read lock, and so does a reader that comes after that
+    /// writer: the lock lets no reader pass a waiting writer.
     #[cfg(feature = "controller")]
     pub(crate) fn every_remainder(&self) -> Vec<Arc<RowRemainder>> {
         let held = self.held.read();
@@ -1103,6 +1126,8 @@ impl Objects<Members> {
         rows.map(|(_, laid)| Arc::clone(&laid.remainder)).collect()
     }
 
+    /// How many members have been left out of the lists: workers another writer registered, or
+    /// whose object was replaced or dropped before their generation's first ask.
     pub fn unstated(&self) -> u64 {
         self.unstated.load(Relaxed)
     }
@@ -1163,6 +1188,8 @@ impl Objects<Members> {
 
 #[cfg(feature = "in-process")]
 impl Objects<Members> {
+    /// The pair classes of `generation`'s prefill and decode lists under `mode`: each worker's
+    /// class by its place in the list [`Self::lent`] gives, and which classes pair.
     #[must_use]
     pub fn pair_classes<'a>(&self, generation: &'a Members, mode: Pairing) -> &'a PartnerClasses {
         let cut = generation.cut_or_init(|members| self.fixed_facts(members));
@@ -1210,6 +1237,8 @@ impl Objects<Members> {
         derived.by_place(stands(0), stands(1))
     }
 
+    /// Each encoder's facts and each prefill's encode class in `generation`, by place in the lists
+    /// [`Self::lent`] gives, for a host to hand with an encode request's lists.
     #[must_use]
     pub fn encode_columns<'a>(&self, generation: &'a Members) -> &'a EncodeColumns {
         let cut = generation.cut_or_init(|members| self.fixed_facts(members));

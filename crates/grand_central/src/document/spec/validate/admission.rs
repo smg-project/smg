@@ -25,7 +25,7 @@ const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that
 
 const BLOCK_WITH_NO_ANSWER: &str = "a `refusal` block, under a host that does not answer by it";
 
-/// Without it, `sent.in_flight` would read zero across requests that hold no load guard.
+/// A host that counts no worker load would read `sent.in_flight` as zero without load guards.
 const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
     "`sent.in_flight`, under a host that does not count worker load";
 
@@ -34,7 +34,8 @@ const IN_FLIGHT_ELSEWHERE: &str =
 
 const BOTH_ENDS: &str = "a range with both min and max";
 
-/// The standalone service takes it too, so the reason names the build and no host.
+/// The standalone service takes `sent.uncached_tokens` too, so the reason names the build and
+/// no host.
 const UNCACHED_ELSEWHERE: &str =
     "a name this load limit takes: a load limit of the `single` role reads it, in a build with the engine over worker lists";
 

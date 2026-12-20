@@ -28,6 +28,8 @@ pub fn format_from_type_str(type_str: &str) -> Option<ResponseFormat> {
     }
 }
 
+/// Whether `item_type` is the output item type of a hosted tool call (web search, code
+/// interpreter, file search, image generation).
 pub fn is_hosted_tool_call_item_type(item_type: &str) -> bool {
     format_from_type_str(item_type).is_some_and(|f| f.to_builtin_tool_type().is_some())
 }

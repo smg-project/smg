@@ -157,7 +157,7 @@ async fn http_detection_failures_name_the_worker_masked() {
     )));
 }
 
-/// The HTTP client's own error text ends with the request URL, query included.
+/// The HTTP client's own error text carries the request URL, query included.
 #[tokio::test]
 async fn http_detection_failures_go_without_the_clients_url() {
     let refused = RefusedAddress::reserve();

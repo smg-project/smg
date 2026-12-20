@@ -553,6 +553,7 @@ fn a_second_pair_decided_ahead_of_the_firsts_decode_send_takes_another_decode() 
     for seed in 0..16 {
         let (host, classes) = of_presets("least_load", "least_load");
         let loads = two_light_decodes();
+        // Past the snapshot's sample, so no report ends a send made here.
         let now = Instant::now() + Duration::from_millis(10);
         let asks = host.asks_by(&classes, (seed, false), Some(Arc::clone(&loads)));
         let first = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
@@ -582,6 +583,7 @@ fn a_decode_call_ahead_of_the_last_calls_send_takes_another_decode() {
     for seed in 0..16 {
         let (host, classes) = of_presets("least_load", "least_load");
         let loads = two_light_decodes();
+        // Past the snapshot's sample, so no report ends a send made here.
         let now = Instant::now() + Duration::from_millis(10);
         let called = |seed: u64| {
             let asks = host.asks_by(&classes, (seed, true), Some(Arc::clone(&loads)));

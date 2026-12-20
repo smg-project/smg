@@ -19,6 +19,7 @@ const GATEWAY: &str = "gateway-a";
 
 const READ_EVERY: Duration = Duration::from_millis(20);
 
+/// After `silence` turns true it moves no byte and closes nothing until its set is dropped.
 async fn relay(target: SocketAddr, silence: watch::Receiver<bool>) -> (SocketAddr, JoinSet<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let addr = listener.local_addr().expect("its address");

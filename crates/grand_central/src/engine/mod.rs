@@ -113,12 +113,14 @@ pub use warm_up::{WarmUpRule, WarmUpState};
 
 /// The count and rank lookup take bounded time regardless of list size.
 pub trait RefusedPlaces: std::fmt::Debug {
+    /// The size of the list behind this view.
     fn list_size(&self) -> usize;
 
     /// How many places the view marks refused. A concurrent update can make this a hint.
     fn refused_count(&self) -> usize;
 
-    /// If that rank is gone, return `Err` with the number of open ranks observed, at most `rank`.
+    /// Look up open rank `rank` in list order, skipping `except`. If that rank is gone, return
+    /// `Err` with the number of open ranks observed, at most `rank`.
     fn open_at(&self, except: Option<usize>, rank: usize) -> Result<usize, usize>;
 }
 

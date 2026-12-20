@@ -46,6 +46,7 @@ pub(crate) enum CanaryBy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Canary {
     pub(super) profile: u16,
+    /// `Some` on every pair's canary: `canary_at` reads `None` as a single's.
     pub(super) decode: Option<u16>,
     /// `None`: the binding's own encode profile picks the encoders.
     pub(super) encode: Option<u16>,
@@ -132,8 +133,9 @@ impl Canary {
 }
 
 impl Engine {
-    /// Errors: what this build does not support, as the validator prints it before "is not in this
-    /// build"; the engine is left unchanged.
+    /// Call after `places_by_key` and `match_requests`: its checks read the marks and whether the
+    /// document matches requests. Errors: what this build does not support, as the validator prints
+    /// it before "is not in this build"; the engine is left unchanged.
     pub(crate) fn decides_a_share(
         &mut self,
         at: usize,
@@ -258,8 +260,9 @@ impl Engine {
         reads(second) && (!reads(live) || cut || marks(second).ring_apart(marks(live)))
     }
 
-    /// Errors: the side (`0` prefill, `1` decode, `2` encode) and what this build does not support;
-    /// the engine is left unchanged.
+    /// Call after `places_by_key` and `match_requests`, as `decides_a_share`. Errors: the side (`0`
+    /// prefill, `1` decode, `2` encode) and what this build does not support; the engine is left
+    /// unchanged.
     pub(crate) fn decides_a_pairs_share(
         &mut self,
         at: usize,

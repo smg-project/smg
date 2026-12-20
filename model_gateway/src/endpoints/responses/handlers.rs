@@ -70,6 +70,8 @@ impl InputItemsQuery {
     pub const DEFAULT_LIMIT: usize = 20;
     pub const MAX_LIMIT: usize = 100;
 
+    /// The paging `query` asks for, defaults where it says nothing; an error response for a bad
+    /// `limit`, `order` or `include`.
     pub fn parse(query: Option<&str>) -> Result<Self, Response> {
         parse_item_include_query(query)?;
         let mut parsed = Self {
@@ -125,6 +127,7 @@ impl InputItemsQuery {
     }
 }
 
+/// Answers `GET /v1/responses/{id}` with the stored response when `tenant` may see it, else 404.
 pub async fn get_response(
     response_storage: &Arc<dyn ResponseStorage>,
     tenant: Option<&str>,
@@ -145,6 +148,8 @@ pub async fn get_response(
     }
 }
 
+/// Answers `DELETE /v1/responses/{id}`, deleting the stored response when `tenant` may see it,
+/// else 404.
 pub async fn delete_response(
     response_storage: &Arc<dyn ResponseStorage>,
     tenant: Option<&str>,

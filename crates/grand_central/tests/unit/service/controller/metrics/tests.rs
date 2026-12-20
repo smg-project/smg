@@ -918,6 +918,7 @@ fn a_scrape_tells_the_restores_this_replica_asked_of_its_leader() {
     };
     assert_eq!(scrape(0), read(0));
     assert_eq!(scrape(2), read(2));
+    // A scrape sets the count, never adds to it: a second reads the same.
     assert_eq!(scrape(2), read(2));
     assert_eq!(scrape(3), read(3));
     let rendered = metrics.render(
@@ -957,6 +958,7 @@ fn a_scrape_tells_the_lease_takeovers_by_whether_the_standby_was_synced() {
     };
     assert_eq!(scrape([0, 0]), [read("false", 0), read("true", 0)]);
     assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
+    // A scrape sets the count, never adds to it: a second reads the same.
     assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
 }
 

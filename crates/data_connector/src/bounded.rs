@@ -1,5 +1,6 @@
-//! Each remote history store call ends within the backend's `op_timeout_secs`. On Oracle the bound
-//! ends the wait, not the statement, so a write answered as a timeout may have been applied.
+//! Each remote history store call is answered within the backend's `op_timeout_secs` (a chain walk
+//! per record). On Oracle the bound ends the wait, not the statement, so a write answered as a
+//! timeout may have been applied.
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -303,6 +304,7 @@ impl ConversationItemStorage for BoundedConversationItemStorage {
             .await
     }
 
+    /// Forwarded so a backend's one-round-trip override runs instead of the per-item default.
     async fn link_items(
         &self,
         conversation_id: &ConversationId,

@@ -9,6 +9,7 @@ use crate::engine::{
     decision_engine::DecisionRefused,
 };
 
+/// Why a call gave a controller's answer up: it picked an answer and did not take it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GivenUp {
@@ -16,6 +17,7 @@ pub enum GivenUp {
     NoTargetHeld,
 }
 
+/// How a ticket's wait ended ([`InProcess::turn`](super::InProcess::turn)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Turn {
@@ -29,6 +31,7 @@ pub enum Turn {
     },
 }
 
+/// Why a request has no worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unplaced {
@@ -48,6 +51,8 @@ pub enum Unplaced {
     Refused(DecisionRefused),
 }
 
+/// The refusal a caller answers with where the name a request was shed under says more than its
+/// reason ([`Unplaced::refusal`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Refusal {
@@ -66,6 +71,8 @@ pub enum Refusal {
     },
 }
 
+/// What the engine declined a request by name for ([`Unplaced::declined`]): the answers a host
+/// gives where a decline is no shed of load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Declined {
@@ -97,6 +104,8 @@ impl Unplaced {
         }
     }
 
+    /// How the engine declined the request by name ([`ShedReason::PolicyDeclined`]), or `None`
+    /// where it did not.
     #[must_use]
     pub fn declined(&self) -> Option<Declined> {
         if self.refusal().is_some() {

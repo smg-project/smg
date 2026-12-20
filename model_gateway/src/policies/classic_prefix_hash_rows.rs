@@ -1,7 +1,9 @@
 //! Records gateway prefix hash placements for Grand Central replay; avoid ties on fewest requests
 //! because pool order breaks them. Text uses four hex digits per ID to match the policy's four
-//! characters per token. Run: `CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> cargo test -p
-//! smg --lib policies::classic_prefix_hash_rows -- --ignored --nocapture`.
+//! characters per token. With `ring`, loads, readiness, tried lists and answers use the request's
+//! failover order, 0 being its owner; without it, pool order. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib policies::classic_prefix_hash_rows --
+//! --ignored --nocapture`.
 
 use std::{fs, path::PathBuf, sync::Arc};
 

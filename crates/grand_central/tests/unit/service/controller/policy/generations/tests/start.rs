@@ -294,6 +294,7 @@ fn a_starts_document_handed_by_two_at_once_is_refused_once() {
     ) -> Result<AppliedSpec, SpecError> {
         let passed = PASSES.fetch_add(1, Ordering::SeqCst);
         if passed > 0 {
+            // The failure is late, so the second caller arrives while the first is validating.
             thread::sleep(Duration::from_millis(300));
         }
         assert_eq!(passed, 0, "a fault of the validator");

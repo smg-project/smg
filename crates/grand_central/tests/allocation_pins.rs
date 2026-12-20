@@ -2057,24 +2057,37 @@ mod status_tells {
     use super::allocations_during;
 
     fn a_connect_signal(journaled: bool, models: usize) -> usize {
+        a_connect_signal_behind(journaled, models, 0)
+    }
+
+    /// [`a_connect_signal`] of a worker laid ahead of `joins` workers, each of a model of its
+    /// own: a membership write that none of the worker's models sees, and the fleet does.
+    fn a_connect_signal_behind(journaled: bool, models: usize, joins: usize) -> usize {
         let store = if journaled {
             MemoryStore::journaled(Arc::new(Log::new(64)))
         } else {
             MemoryStore::new()
         };
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
-        let one = |turn: usize| {
-            let key = format!("http://w{turn}:8000");
+        let lay = |key: String, models: Vec<String>| {
             let facts = WorkerFacts {
                 key: key.clone(),
                 engine: key,
                 incarnation: 1,
-                models: (0..models).map(|at| format!("m{at}")).collect(),
+                models,
                 dp_size: 1,
                 ..WorkerFacts::default()
             };
             let laid = objects.upsert(&store, facts, Registrant::Control);
-            let id = laid.expect("a registration").id();
+            laid.expect("a registration").id()
+        };
+        let one = |turn: usize| {
+            let named = (0..models).map(|at| format!("m{at}")).collect();
+            let id = lay(format!("http://w{turn}:8000"), named);
+            for join in 0..joins {
+                let alone = format!("http://w{turn}-{join}:8000");
+                lay(alone.clone(), vec![alone]);
+            }
             let row = objects.read_row(id).expect("the row");
             let signal = || objects.connect_row(&store, id, row.revision);
             let ((), allocations) = allocations_during(signal);
@@ -2091,10 +2104,11 @@ mod status_tells {
     }
 
     /// The keeper builds a model ID list only for a journal entry. Neither the store nor
-    /// the log copies the IDs again.
+    /// the log copies the IDs again. Three models: with the fleet's, four routing summaries,
+    /// which fill a worker state's inline slots (the case below).
     #[test]
     fn a_status_tell_copies_its_models_once_and_for_a_journal_alone() {
-        const MODELS: usize = 4;
+        const MODELS: usize = 3;
         for journaled in [false, true] {
             let one = a_connect_signal(journaled, 1);
             let many = a_connect_signal(journaled, MODELS);
@@ -2105,6 +2119,21 @@ mod status_tells {
                 "a journal {journaled}: {one} for one model, {many} for {MODELS}"
             );
         }
+    }
+
+    /// A worker has one routing summary per model plus the fleet's; a state move allocates once
+    /// when any live summary sits past the four inline slots. A write attaches each new summary
+    /// before its old one drops, and overflow entries never move back. Behind writes that none of
+    /// its models sees, a 3-model worker alternates allocating and not (4+ models always allocate).
+    #[cfg(feature = "in-process")]
+    #[test]
+    fn a_status_tell_lists_the_summaries_past_its_states_four_slots() {
+        let tell = |models, joins| a_connect_signal_behind(false, models, joins);
+        let (three, four) = (tell(3, 0), tell(4, 0));
+        assert_eq!(four, three + 1, "four models and the fleet: five summaries");
+        assert_eq!(tell(3, 1), three + 1, "behind one write of the fleet");
+        assert_eq!(tell(3, 2), three, "behind the write after it");
+        assert_eq!(tell(3, 3), three + 1, "behind a third");
     }
 }
 

@@ -407,12 +407,6 @@ impl Engine {
         }
     }
 
-    /// Records a send that no lease states in each profile tally that
-    /// stages read: the send of a placement that owes it under no lease
-    /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a
-    /// lease's dispatch ([`Self::dispatched_held`]), by the same function
-    /// and under the same test of a rank it does not know. One tally that
-    /// counts every send whole is told in line, as that dispatch tells it.
     #[cfg(feature = "in-process")]
     pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
         if self.sent_credits.is_empty() && !self.tells_load_limits() {

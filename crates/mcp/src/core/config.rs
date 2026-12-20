@@ -3,6 +3,7 @@ use std::{collections::HashMap, fmt, time::Duration};
 pub use rmcp::model::{Prompt, Resource, Tool};
 use serde::{Deserialize, Serialize};
 
+/// Default upper bound for a single tool call (seconds).
 pub const DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -48,6 +49,8 @@ pub struct ServerPolicyConfig {
     pub default: PolicyDecisionConfig,
 }
 
+/// At the server policy step, `Trusted` allows all tools and `Standard` (the default) uses the
+/// server default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustLevelConfig {
@@ -147,6 +150,7 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    /// Fails when only one of `builtin_type` and `builtin_tool_name` is set.
     pub fn validate(&self) -> Result<(), ConfigValidationError> {
         match (&self.builtin_type, &self.builtin_tool_name) {
             (Some(_), None) => Err(ConfigValidationError::MissingBuiltinToolName {
@@ -205,6 +209,7 @@ impl fmt::Display for ConfigValidationError {
 
 impl std::error::Error for ConfigValidationError {}
 
+/// OpenAI tool types for [`McpServerConfig::builtin_type`], serialized in snake case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuiltinToolType {
@@ -267,6 +272,7 @@ pub struct ToolConfig {
     pub arg_mapping: Option<ArgMappingConfig>,
 }
 
+/// How a tool's output reaches the client: unchanged, or as the item of an OpenAI built-in tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseFormatConfig {
@@ -278,6 +284,7 @@ pub enum ResponseFormatConfig {
     ImageGenerationCall,
 }
 
+/// Argument mapping configuration for tool aliases.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ArgMappingConfig {
     #[serde(default)]
@@ -457,6 +464,7 @@ impl Default for InventoryConfig {
 }
 
 impl McpProxyConfig {
+    /// Reads the proxy from `MCP_HTTP(S)_PROXY` or `HTTP(S)_PROXY`, or `None` when neither is set.
     pub fn from_env() -> Option<Self> {
         let http = std::env::var("MCP_HTTP_PROXY")
             .ok()
@@ -485,6 +493,7 @@ impl McpProxyConfig {
 }
 
 impl McpConfig {
+    /// Upper bound for a single tool call, or `None` when disabled.
     pub fn call_timeout(&self) -> Option<Duration> {
         (self.pool.call_timeout > 0).then(|| Duration::from_secs(self.pool.call_timeout))
     }
@@ -495,6 +504,7 @@ impl McpConfig {
         Duration::from_secs(self.pool.call_timeout.max(default_call_timeout()))
     }
 
+    /// Load configuration from a YAML file.
     pub async fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = tokio::fs::read_to_string(path).await?;
         let config: Self = serde_yaml::from_str(&content)?;
@@ -506,6 +516,7 @@ impl McpConfig {
         None
     }
 
+    /// Takes the proxy from the environment when the configuration sets none.
     pub fn with_env_proxy(mut self) -> Self {
         if self.proxy.is_none() {
             self.proxy = McpProxyConfig::from_env();
@@ -513,6 +524,7 @@ impl McpConfig {
         self
     }
 
+    /// Runs [`McpServerConfig::validate`] and rejects duplicate `builtin_type` values.
     pub fn validate(&self) -> Result<(), ConfigValidationError> {
         let mut builtin_types: HashMap<BuiltinToolType, &str> = HashMap::new();
 

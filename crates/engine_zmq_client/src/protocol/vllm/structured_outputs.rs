@@ -22,6 +22,7 @@ pub enum StructuredOutputBackend {
     LmFormatEnforcer,
 }
 
+/// The single structured-output constraint selected for a request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StructuredOutputConstraint {
     Json(Value),
@@ -32,6 +33,7 @@ pub enum StructuredOutputConstraint {
     StructuralTag(String),
 }
 
+/// Additional structured-output options that do not select the constraint mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StructuredOutputOptions {
     pub disable_any_whitespace: bool,
@@ -39,6 +41,7 @@ pub struct StructuredOutputOptions {
     pub whitespace_pattern: Option<String>,
 }
 
+/// Parameters for configuring structured outputs (guided decoding).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructuredOutputsParams {
     pub constraint: StructuredOutputConstraint,
@@ -73,8 +76,9 @@ impl StructuredOutputsParams {
         ))
     }
 
-    /// A choice stays a choice here: lowering it would hand a backend that serves choices itself
-    /// (guidance) a grammar it does not parse.
+    /// A choice stays a choice until [`with_backend`](Self::with_backend), which a sender calls
+    /// before it sends: lowering it here would hand a backend that serves choices itself (guidance)
+    /// a grammar it does not parse.
     fn from_constraint(constraint: StructuredOutputConstraint) -> Self {
         Self {
             constraint,
@@ -123,6 +127,8 @@ pub fn choice_as_grammar(choices: &[String]) -> String {
     format!("root ::= {}", alternatives.join(" | "))
 }
 
+/// A schema keyword xgrammar cannot enforce, with its JSON pointer and, in a structural tag, the
+/// `begin` of each tag around it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XgrammarUnsupportedFeature {
     pub keyword: Cow<'static, str>,
@@ -136,6 +142,8 @@ pub fn has_xgrammar_unsupported_json_features(schema: &Value) -> bool {
     xgrammar_unsupported_json_feature(schema).is_some()
 }
 
+/// The first feature of `schema` xgrammar cannot enforce, in the order of vLLM's rules, with where
+/// it stands; `None` for a schema xgrammar compiles whole.
 pub fn xgrammar_unsupported_json_feature(schema: &Value) -> Option<XgrammarUnsupportedFeature> {
     let parsed: Value;
     let schema = match schema {
@@ -157,6 +165,8 @@ pub fn xgrammar_unsupported_json_feature(schema: &Value) -> Option<XgrammarUnsup
     })
 }
 
+/// [`xgrammar_unsupported_json_feature`] for a schema given as text; `None` also for text
+/// that is not JSON.
 pub fn xgrammar_unsupported_feature_in_schema_text(
     schema: &str,
 ) -> Option<XgrammarUnsupportedFeature> {
@@ -167,6 +177,8 @@ pub fn xgrammar_unsupported_feature_in_schema_text(
     xgrammar_unsupported_json_feature(&schema)
 }
 
+/// The first feature xgrammar cannot enforce in the `json_schema` elements of structural tag `tag`,
+/// with where it stands; `None` when there is none or the tag is not JSON.
 pub fn xgrammar_unsupported_feature_in_structural_tag(
     tag: &str,
 ) -> Option<XgrammarUnsupportedFeature> {
@@ -190,12 +202,15 @@ pub fn xgrammar_unsupported_feature_in_structural_tag(
     })
 }
 
+/// What xgrammar refuses in a schema, by the rule it breaks ([`xgrammar_refusal_in_text`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XgrammarRefusal {
     Unsupported(XgrammarUnsupportedFeature),
     ConflictingBounds(XgrammarUnsupportedFeature),
 }
 
+/// What xgrammar refuses in `text`, a JSON schema or with `structural_tag` a structural tag: a
+/// feature it drops, else bounds that leave no value; `None` for neither or for text not JSON.
 pub fn xgrammar_refusal_in_text(text: &str, structural_tag: bool) -> Option<XgrammarRefusal> {
     let names_a_keyword = text_names_an_xgrammar_unsupported_keyword(text);
     let names_a_pair = text_names_a_bounds_pair(text);

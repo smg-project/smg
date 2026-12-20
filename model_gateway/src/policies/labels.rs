@@ -106,7 +106,8 @@ impl PolicyLabelHost for Host {
 }
 
 /// Before applying `spec`, pass its `document` here; if the engine refuses, pass the result to
-/// [`trees_back`], and on success call `WorkerRegistry::publish_again`.
+/// [`trees_back`], and on success call `WorkerRegistry::publish_again`, then
+/// `PolicyRegistry::read_spec_again`.
 pub(crate) fn trees_under(
     trees: &OnceLock<Arc<LentTrees>>,
     workers: &WorkerRegistry,

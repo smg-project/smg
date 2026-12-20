@@ -67,6 +67,7 @@ fn below(draw: &mut Draw, under: u32) -> u32 {
     ((u128::from(draw.next_u64()) * u128::from(under)) >> 64) as u32
 }
 
+/// One model's index of cache events, which a gateway implements over its workers' event streams.
 pub trait CacheIndex: Send + Sync {
     /// `None` while it holds no place for it; the place is made ahead of the first block, so a
     /// number says nothing of what was heard.
@@ -83,6 +84,7 @@ pub trait CacheIndex: Send + Sync {
         true
     }
 
+    /// How many blocks the index holds for the worker of `number`.
     fn worker_blocks(&self, number: u32) -> usize;
 
     /// At most `cap` holders go to `kept`, emptied first, each with its count of leading blocks, in
@@ -128,6 +130,8 @@ impl CacheIndex for ChainIndex {
     }
 }
 
+/// [`CacheIndex::deepest_into`] for a host that keeps its workers' cache groups beside its chain
+/// index.
 #[inline]
 #[expect(
     clippy::too_many_arguments,
@@ -161,6 +165,8 @@ pub fn deepest_within_groups(
     keep_within_groups(Some(groups), block_hashes, block_size, cap, below, kept);
 }
 
+/// [`deepest_within_groups`] over `holders` a host scored by an index of its own, each a worker's
+/// number and its count of leading blocks.
 #[cfg(feature = "test-util")]
 #[doc(hidden)]
 #[expect(
@@ -242,9 +248,13 @@ fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u3
     kept.truncate(cap);
 }
 
+/// Where a host keeps its models' indexes of cache events, and its trees of the prompts it sent.
 pub trait CacheIndexes: Send + Sync {
+    /// A host that keeps [`CacheIndex::holds_a_block`]'s default hands no index while it is empty.
     fn index(&self, model: &str) -> Option<Arc<dyn CacheIndex>>;
 
+    /// The size of one cache block of `model` in tokens, as its workers' events taught it; `None`
+    /// where the host knows none.
     fn block_size(&self, model: &str) -> Option<u32>;
 
     /// A pair's entry is asked once, at the first side's tree page, so a host gives both trees one
@@ -254,6 +264,8 @@ pub trait CacheIndexes: Send + Sync {
         None
     }
 
+    /// The host's string tree of the prompts sent as text to `model`'s workers at `phase`, or
+    /// `None` (the default) where it keeps none.
     fn string_tree(&self, model: &str, phase: Phase) -> Option<Arc<StringTree>> {
         let _ = (model, phase);
         None
@@ -313,6 +325,8 @@ impl Affinity {
         self.leaves.load(Ordering::Relaxed)
     }
 
+    /// Makes every record forget `worker`: call when it leaves the pool, is replaced, or joins with
+    /// no leave told before.
     pub fn forget(&self, worker: WorkerId) {
         self.leaves.fetch_add(1, Ordering::Relaxed);
         for record in self.records.lock().values() {
@@ -365,6 +379,8 @@ impl Affinity {
         }
     }
 
+    /// For the engine's timer: a bounded step of each record's waiting work (placements of workers
+    /// that left, blocks past a lowered bound); a record whose lock is held then is passed over.
     pub fn sweep(&self) {
         let mut records = self.records.lock();
         // Records are taken only by a clone under this mutex, so one the map
@@ -386,6 +402,8 @@ impl Affinity {
         drop(records);
     }
 
+    /// How many picks' prefixes the records left out in whole or in part, over all models and
+    /// including records that left the map.
     pub fn left_out(&self) -> u64 {
         let records = self.records.lock();
         let left_out = |record: &Arc<PrefixRecord>| record.left_out.load(Ordering::Relaxed);
@@ -533,7 +551,7 @@ struct RecordRead {
     reader: Reader,
 }
 
-/// A block keeps its low 31 bits of the ms stamp, so both wrap alike.
+/// Writes stamp by it and reads ask by it; a block keeps its low 31 bits, so both wrap alike.
 const fn stamp_of(now_micros: u64) -> u32 {
     (now_micros / 1_000) as u32
 }
@@ -684,6 +702,7 @@ impl PrefixRecord {
     }
 }
 
+/// What is kept of one list of workers for the affinity stages, beside the list.
 #[derive(Default)]
 pub struct PoolAffinity {
     table: ArcSwapOption<Table>,
@@ -1133,7 +1152,7 @@ impl Table {
         }
     }
 
-    /// A read that asks in these two parts must keep them equal to the rule.
+    /// [`Self::every_worker`] then this is [`Self::recorded`] in two parts: keep them equal to it.
     #[inline(always)]
     fn past_index(&self, row: u32) -> bool {
         !self.index_alone() && !is_set(&self.heard, row as usize)
@@ -1594,6 +1613,8 @@ impl Table {
                     blocks = 0;
                 }
             }
+            // A repeat writes nothing and moves no stamp, so under a time the end is fresh only
+            // if stamped at this instant.
             fresh = fresh && found.stamped_within(at, 0);
         }
         let read = RecordRead {
@@ -2765,6 +2786,8 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
     None
 }
 
+/// `prefill` and `decode` must return the same list on every call: the write after the pick
+/// asks again.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -2934,7 +2957,7 @@ fn write_by_column<S: Stamp>(
 }
 
 impl PoolAffinity {
-    /// It never goes back to no, so the decision after that making reads the same yes.
+    /// It never goes back to no, so the decision after a request's making reads the same yes.
     #[inline]
     pub(super) fn holds_a_tree(&self) -> bool {
         self.trees.load(Ordering::Relaxed) == A_TREE

@@ -14,16 +14,24 @@ pub const GRID_KEYS: [&str; 4] = [
     "video_second_per_grid",
 ];
 
+/// A wire's multimodal batch message, which [`identity`] reads and writes the identity back into.
 pub trait Batch: Sized {
+    /// Whether the batch carries the hashes an identity is keyed by.
     fn hashed(&self) -> bool;
 
+    /// Whether the tensor under `key` has a payload a side without the pixels' storage can read.
     fn readable(&self, key: &str) -> bool;
 
+    /// The key of the sizes tensor that slices the flat tensor under `key` per item; `None` when
+    /// that tensor is not flat.
     fn sizes_key(&self, key: &str) -> Option<&str>;
 
+    /// The batch without its pixels: its hashes, placeholders, token id and modality as they are,
+    /// its tensors and key lists cut to `kept`.
     fn without_pixels(&self, kept: &Kept) -> Self;
 }
 
+/// The tensors an identity keeps: their keys, and the flat keys among them with their sizes keys.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Kept {
     tensors: HashSet<String>,
@@ -31,15 +39,19 @@ pub struct Kept {
 }
 
 impl Kept {
+    /// Whether the tensor under `key` rides with the identity.
     pub fn has(&self, key: &str) -> bool {
         self.tensors.contains(key)
     }
 
+    /// The flat keys that ride, each with its sizes key.
     pub fn flat_keys(&self) -> &HashMap<String, String> {
         &self.flat_keys
     }
 }
 
+/// The batch without its pixels, keeping the M-RoPE grid tensors readable without them; `None` when
+/// the batch carries no hashes.
 pub fn identity<B: Batch>(batch: &B) -> Option<B> {
     if !batch.hashed() {
         return None;

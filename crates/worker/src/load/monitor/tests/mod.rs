@@ -2571,6 +2571,7 @@ async fn a_status_that_leaves_ready_clears_the_overload_flag_at_the_monitors_own
     let worker = overload_worker("http://w:1");
     let id = registry.register(Arc::clone(&worker)).unwrap();
     let record = pushed(1).with_requests(1, 8);
+    // Pushed before the start: the first tick polls nobody, so no failed fetch clears the flag.
     monitor.apply_pushed_load(&worker, 0, &record, Instant::now());
     monitor.start_event_loop();
     settle().await;

@@ -18,6 +18,8 @@ pub const INFERENCE_POOL_LABEL: &str = "smg.ai/inference-pool";
 /// join an `InferencePool` scope or pick up pool backend TLS policies.
 pub const INFERENCE_POOL_DISCOVERY_PROVIDER: &str = "inference-pool";
 
+/// Whether `spec` describes a discovery-owned `InferencePool` worker
+/// (`smg.ai/discovery-provider=inference-pool`).
 pub fn is_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
     spec.labels
         .get(crate::labels::DISCOVERY_PROVIDER_LABEL)
@@ -25,6 +27,8 @@ pub fn is_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
         == Some(INFERENCE_POOL_DISCOVERY_PROVIDER)
 }
 
+/// Whether `spec` is an `https://` discovery-owned `InferencePool` worker, whose TLS settings come
+/// from the `PoolBackendTlsRegistry`.
 pub fn is_https_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
     spec.url
         .get(..8)
@@ -35,12 +39,14 @@ pub fn is_https_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
 const MAX_NAMESPACE_LEN: usize = 63;
 const MAX_NAME_LEN: usize = 253;
 
+/// One `InferencePool`, by its namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InferencePoolKey {
     namespace: String,
     name: String,
 }
 
+/// Why a string is not an [`InferencePoolKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferencePoolKeyError {
     MissingSeparator,
@@ -69,6 +75,7 @@ impl fmt::Display for InferencePoolKeyError {
 impl std::error::Error for InferencePoolKeyError {}
 
 impl InferencePoolKey {
+    /// The key of the pool `name` in `namespace`, checked the way the API server checks them.
     pub fn new(
         namespace: impl Into<String>,
         name: impl Into<String>,
@@ -84,6 +91,7 @@ impl InferencePoolKey {
         Ok(Self { namespace, name })
     }
 
+    /// Parse the canonical `{namespace}/{name}`.
     pub fn parse(value: &str) -> Result<Self, InferencePoolKeyError> {
         let (namespace, name) = split_key(value).ok_or(InferencePoolKeyError::MissingSeparator)?;
         Self::new(namespace, name)
@@ -97,6 +105,7 @@ impl InferencePoolKey {
         &self.name
     }
 
+    /// Whether a label value names this pool, without allocating.
     pub fn matches_label(&self, value: &str) -> bool {
         split_key(value).is_some_and(|(namespace, name)| {
             namespace == self.namespace.as_str() && name == self.name.as_str()
@@ -171,6 +180,7 @@ pub fn inference_pool_key_of(worker: &dyn Worker) -> Option<InferencePoolKey> {
         .and_then(|value| InferencePoolKey::parse(value).ok())
 }
 
+/// Whether a worker's spec labels place it in `pool`, without allocating.
 #[cfg(feature = "runtime")]
 pub fn worker_in_inference_pool(worker: &dyn Worker, pool: &InferencePoolKey) -> bool {
     worker
@@ -181,6 +191,7 @@ pub fn worker_in_inference_pool(worker: &dyn Worker, pool: &InferencePoolKey) ->
         .is_some_and(|value| pool.matches_label(value))
 }
 
+/// The members of `workers` that `pool` holds, in their order.
 #[cfg(feature = "runtime")]
 pub fn filter_inference_pool(
     workers: &[Arc<dyn Worker>],
@@ -203,6 +214,8 @@ pub fn workers_in_inference_pool<G: Generation>(
     filter_inference_pool(&registry.get_all(), pool)
 }
 
+/// The workers of `model_id` (canonical or alias) that `pool` holds: the registry's model index
+/// read, narrowed by the pool label.
 #[cfg(feature = "runtime")]
 pub fn model_workers_in_inference_pool<G: Generation>(
     registry: &WorkerRegistry<G>,
@@ -212,6 +225,7 @@ pub fn model_workers_in_inference_pool<G: Generation>(
     filter_inference_pool(&registry.get_by_model(model_id), pool)
 }
 
+/// The workers of `model_id`, scoped to `pool` when one is given.
 #[cfg(feature = "runtime")]
 pub fn model_workers_scoped<G: Generation>(
     registry: &WorkerRegistry<G>,

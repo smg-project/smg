@@ -995,8 +995,8 @@ fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
     let admissions = Cell::new(0);
     let lands = Cell::new(true);
     let told = RefCell::new(Vec::new());
-    // A standing notice adds the number it was handed (the published one), and whether the digest
-    // it was handed is the store's.
+    // A standing notice also records the number it was handed (the published one), and whether
+    // the digest it was handed is the store's.
     let found = |notice, handed: Option<(u64, Digest)>| {
         let locks = (
             door.applying.try_lock().is_none(),
@@ -1308,6 +1308,7 @@ fn an_enforces_time_by_the_documents_size() {
         let (document, bindings) = document_of(size);
         let mut micros = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
+            // The store sits in the temp directory: point TMPDIR at a disk for a row that syncs.
             let (_dir, _store, generations) = stored();
             let document = document.clone();
             let began = Instant::now();

@@ -1,9 +1,3 @@
-//! Classify over gRPC workers: a classify request on the regular route
-//! reaches the mock engine as the embed call of its wire, and the answer has
-//! the label and the probabilities the gateway reads from the vector that
-//! engine gives the input's ids, with their count as the prompt tokens. Run
-//! against the mock engine on each wire that serves `Embed`.
-
 use mock_worker::config::SchedulerWire;
 use openai_protocol::classify::ClassifyResponse;
 use serde_json::json;
@@ -14,13 +8,8 @@ use super::{read, router_over_mock_worker};
 
 const MODEL: &str = "classify-grpc-test-model";
 
-/// Nine tokens of the mock tokenizer's vocabulary, one id each: 1, 2, 3, 4, 7,
-/// 8, 9, 6, 1. The mock engine's vector for them is the first eight, each
-/// over 1024, and the gateway reads it as the logits of eight classes. The
-/// eight ids differ, so no two classes share a probability.
 const INPUT: &str = "Hello world test token system user assistant . Hello";
 
-/// The softmax of those logits. The seventh is the highest: its id is 9.
 const PROBS: [f32; 8] = [
     0.124_512_225,
     0.124_633_88,
@@ -32,10 +21,8 @@ const PROBS: [f32; 8] = [
     0.125_121_68,
 ];
 
-/// The worker's model card names no class, so the highest reads by its index.
 const LABEL: &str = "LABEL_6";
 
-/// The count of all the ids, the ninth among them.
 const PROMPT_TOKENS: u32 = 9;
 
 #[tokio::test]

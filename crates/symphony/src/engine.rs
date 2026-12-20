@@ -56,6 +56,9 @@ pub struct Engine {
     at_turn_start: bool,
     stay: Stay,
     pending: Option<Pending>,
+    /// A header started again behind its terminal ([`Self::give_back`]): it holds the only copy
+    /// of the bytes read after that terminal, kept by [`Self::scan_again`] only where the new scan
+    /// ends at that terminal, and else handed back as text.
     moved: Option<Pending>,
     region: Region,
     scratch: Events<'static>,
@@ -198,8 +201,8 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
 
     fn ignored(&mut self, _text: &str, _declared: &Declared, _out: &mut Events) {}
 
-    /// True only inside the JSON a request's schema forces, whose string may hold any marker, and
-    /// for no other syntax.
+    /// True inside the JSON a request's schema forces, whose string may hold any marker, and inside
+    /// the object of a JSON list with no markers around it.
     fn markers_are_text(&self) -> bool {
         false
     }
@@ -359,10 +362,14 @@ impl Engine {
         Self::shared(Arc::new(format), declared)
     }
 
+    /// [`Self::new`] over a table other engines share, such as the registry's
+    /// ([`Table::shared`](crate::formats::Table::shared)), held without a copy.
     pub fn shared(format: Arc<Format>, declared: Declared) -> Self {
         Self::with_call_ids(format, declared, CallIds::fresh())
     }
 
+    /// [`Self::shared`], with the output's call ids counting from `ids` in place of a nonce drawn
+    /// now: for a replay that wants them reproducible.
     #[expect(
         clippy::panic,
         reason = "a table the crate wrote that fails its own check is a programming error"
@@ -403,6 +410,8 @@ impl Engine {
         engine
     }
 
+    /// The engine for a request whose answer is JSON (a `json_object` or `json_schema` response
+    /// format): inside one of the answer's strings the table's markers are the answer's text.
     #[must_use]
     pub fn reads_json_answer(mut self) -> Self {
         self.json_answer = true;
@@ -415,6 +424,8 @@ impl Engine {
         self
     }
 
+    /// The engine that starts a JSON call at its name: `ToolCallStart` comes once the name's
+    /// closing quote arrives, before the arguments.
     #[must_use]
     pub fn starts_calls_at_name(mut self) -> Self {
         self.declared.start_calls_at_name();
@@ -1191,6 +1202,8 @@ impl Engine {
             return;
         };
         if self.format.leading_next(self.state, index).is_some() {
+            // A boundary closer joins the held run instead of ending the stay, so later text or a
+            // call decides who owns the held whitespace.
             if self.format.closer_guard().is_some() {
                 self.drop_held_terminals(out);
             }

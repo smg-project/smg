@@ -298,6 +298,7 @@ impl Watched {
         self.looks.load(Ordering::SeqCst)
     }
 
+    /// Each wait spans more than two polls, so a loop that has not come to rest looks in it.
     pub(super) async fn rests(&self) {
         until("the first look", || self.looks() >= 1).await;
         for _ in 0..8 {
@@ -517,8 +518,8 @@ fn a_chain_of_links_is_followed_as_far_as_the_systems_bound() {
     );
 }
 
-/// The rule is one on every system; on Windows a resolved path bears another prefix than a path as
-/// written, so it is held here by a link to the directory.
+/// The rule is one on every system, Windows (where a resolved path bears another prefix than a path
+/// as written) included; here a link to the directory holds it.
 #[cfg(unix)]
 #[test]
 fn a_directory_written_another_way_is_known_by_what_it_resolves_to() {

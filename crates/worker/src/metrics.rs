@@ -34,6 +34,7 @@ pub struct BoundedLabels {
 }
 
 impl BoundedLabels {
+    /// A set that admits `cap` distinct values.
     pub fn new(cap: usize) -> Self {
         Self {
             map: DashMap::new(),
@@ -86,6 +87,8 @@ impl BoundedLabels {
     }
 }
 
+/// The `model` label for a client's `model_id`: its interned copy, or the sentinel `other` once
+/// `MAX_MODEL_LABELS` names are admitted or where the name is too long.
 pub fn intern_model_label(model_id: &str) -> Arc<str> {
     MODEL_LABELS.intern(model_id)
 }
@@ -117,6 +120,7 @@ pub(crate) mod labels_full {
     }
 }
 
+/// Per-thread caches of the handles the per-request records go through.
 pub mod handles {
     use std::{
         cell::Cell,
@@ -134,6 +138,8 @@ pub mod handles {
 
     static RECORDER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
+    /// The most handles one map keeps: the model labels the interner admits and its sentinel (other
+    /// dynamic labels are far fewer).
     pub const MAX_KEPT_PER_MAP: usize = MAX_MODEL_LABELS + 1;
 
     /// With no recorder installed, a kept handle is the no-op recorder's and writes nowhere, so
@@ -142,6 +148,7 @@ pub mod handles {
         RECORDER_INSTALLED.store(true, Ordering::Release);
     }
 
+    /// Whether a record on this thread keeps the handle it builds.
     pub fn keep_handles() -> bool {
         FORCED
             .get()
@@ -162,6 +169,8 @@ pub mod handles {
         static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
+    /// Uses the handle under `key`, building it on first sight and keeping it while the map is
+    /// under [`MAX_KEPT_PER_MAP`].
     pub fn with_handle<H, S: BuildHasher>(
         map: &mut HashMap<String, H, S>,
         key: &str,
@@ -179,6 +188,8 @@ pub mod handles {
         }
     }
 
+    /// Whether `label` is the sentinel the interner gives a name past its cap (or refused in a race
+    /// at the cap).
     pub fn is_sentinel(label: &Arc<str>) -> bool {
         Arc::ptr_eq(label, &BOUNDED_LABEL_SENTINEL_ARC)
     }
@@ -193,8 +204,6 @@ pub mod handles {
         map: &'a HashMap<Arc<str>, H, S>,
         model_id: &str,
     ) -> Option<&'a H> {
-        // One model is the usual deployment, and comparing its name costs a fraction of hashing it
-        // with SipHash.
         if map.len() == 1 {
             map.iter()
                 .next()
@@ -205,6 +214,8 @@ pub mod handles {
         }
     }
 
+    /// Uses the handle under `model_id`'s interned label, building it on first sight and keeping it
+    /// under that interned `Arc<str>` when [`kept`] says so.
     pub fn with_model_handle<H>(
         map: &mut HashMap<Arc<str>, H>,
         model_id: &str,
@@ -224,6 +235,8 @@ pub mod handles {
         }
     }
 
+    /// The inner map under `key`, created on first sight; the key is only allocated for a new
+    /// entry.
     #[expect(
         clippy::expect_used,
         reason = "the key is inserted just above when missing"

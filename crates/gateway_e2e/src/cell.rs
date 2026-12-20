@@ -1114,6 +1114,7 @@ impl Cell {
     }
 }
 
+/// Mirrors the default list of `--request-id-headers` in `model_gateway/src/server.rs`.
 const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
     crate::receipts::REQUEST_ID_HEADER,
     "x-correlation-id",
