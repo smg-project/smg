@@ -96,22 +96,24 @@ impl SelectionClass {
 
 #[cfg(feature = "in-process")]
 mod rt {
+    use std::sync::Arc;
+
     use super::{CacheAwareBranch as B, SelectionClass, SelectionOutcome as O};
     use crate::{
         engine::{
-            affinity_feed::Feed,
             decision::{Decision, Overlap, Pick, PlacedBy, Placing},
             lease_events,
-            view::{units_within, AffinityFacts, AffinityRows, HashKind, RequestFacts},
+            view::{
+                units_within, AffinityFacts, AffinityHolder, HashKind, RequestFacts, TreeMatch,
+            },
         },
         tracking::lease::Side,
     };
 
     const MISS_TREE: u8 = code(0, O::Miss);
     const MISS_EVENT: u8 = code(2, O::Miss);
-    const FLAG_EVERY_HOLDER: u8 = 1 << 0;
-    const FLAG_INDEX_ONLY: u8 = 1 << 1;
-    const FLAG_PREDICTOR_ONLY: u8 = 1 << 2;
+    const FLAG_INDEX_ONLY: u8 = 1 << 0;
+    const FLAG_PREDICTOR_ONLY: u8 = 1 << 1;
 
     /// A class as its pick holds it, above the placing: one more than its outcome, plus the count
     /// of outcomes for each road past the expected wait: a tree or predictor match, cache events.
@@ -135,39 +137,48 @@ mod rt {
         Some(SelectionClass { branch, outcome })
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct NamedDepth {
+        pub(crate) overlap: u32,
+        pub(crate) predicted: u32,
+        pub(crate) complete: bool,
+    }
+
+    #[derive(Clone, Debug, Default)]
     pub(crate) struct TableMeta {
         pub(crate) affinity_mask: u64,
+        pub(crate) thresholds: Arc<[f32]>,
+        pub(crate) block: u32,
         pub(crate) miss: [u8; 2],
         pub(crate) all_affinity: bool,
+        pub(crate) flags: u8,
     }
 
     impl TableMeta {
-        pub(crate) const EMPTY: Self = Self {
-            affinity_mask: 0,
-            miss: [MISS_TREE; 2],
-            all_affinity: false,
-        };
-
-        pub(crate) const fn new(
+        pub(crate) fn new(
             (affinity_mask, all_affinity): (u64, bool),
-            no_record: bool,
-            index_active: bool,
+            thresholds: Arc<[f32]>,
+            block: u32,
+            (no_record, index_active, index_only, pred_only): (bool, bool, bool, bool),
         ) -> Self {
             let e = [MISS_TREE, MISS_EVENT];
             let miss = [
                 e[(no_record || index_active) as usize],
                 e[no_record as usize],
             ];
+            let flags = u8::from(index_only) | (u8::from(pred_only) << 1);
             Self {
                 affinity_mask,
+                thresholds,
+                block,
                 miss,
                 all_affinity,
+                flags,
             }
         }
 
         #[inline(always)]
-        pub(crate) const fn miss_for(self, kind: HashKind) -> u8 {
+        pub(crate) const fn miss_for(&self, kind: HashKind) -> u8 {
             self.miss[matches!(kind, HashKind::Text) as usize]
         }
     }
@@ -191,10 +202,26 @@ mod rt {
             .flatten()
     }
 
+    #[inline(always)]
+    fn find_holder(holders: &[AffinityHolder], row: u32) -> Option<AffinityHolder> {
+        let at = holders.partition_point(|h| h.row < row);
+        holders.get(at).copied().filter(|h| h.row == row)
+    }
+
+    /// `None` only for a mixed spec whose deciding profile index is 64 or above.
+    #[inline(always)]
+    fn affinity_of(pick: &Pick, table: &TableMeta) -> Option<bool> {
+        match deciding_profile(pick) {
+            Some(_) if table.all_affinity => Some(true),
+            Some(p) if p < 64 => Some((table.affinity_mask >> p) & 1 != 0),
+            Some(_) => None,
+            None => Some(false),
+        }
+    }
+
     fn profile_threshold(pick: &Pick, thresholds: &[f32]) -> Option<f32> {
-        let p = deciding_profile(pick)?;
         thresholds
-            .get(usize::from(p))
+            .get(usize::from(deciding_profile(pick)?))
             .copied()
             .filter(|&th| th >= 0.0)
     }
@@ -208,107 +235,120 @@ mod rt {
         blocks.saturating_mul(block) as f32 / size as f32 > th
     }
 
-    /// Handles a miss inline without touching `thresholds`; returns `false` only for a mixed spec
-    /// whose deciding profile index is 64 or above so the caller can tail-call the cold path.
-    #[inline(always)]
-    pub(crate) fn state_miss_inline(
+    /// Handles a miss without touching `thresholds` when the affinity bitmask settles it;
+    /// falls back to the slow path only for a mixed spec whose deciding profile index is >= 64.
+    #[inline(never)]
+    pub(crate) fn state_miss_or_slow(
         decision: &mut Decision,
         facts: &RequestFacts<'_>,
-        block: u32,
-        table: TableMeta,
-    ) -> bool {
+        table: &TableMeta,
+    ) {
         let Some((pick, _)) = pick_row(decision) else {
-            return true;
+            return;
         };
-        let code = match deciding_profile(pick) {
-            Some(_) if table.all_affinity => table.miss_for(facts.hash_kind),
-            Some(p) if p < 64 => {
-                if (table.affinity_mask >> p) & 1 != 0 {
-                    table.miss_for(facts.hash_kind)
-                } else {
-                    0
-                }
-            }
-            Some(_) => return false,
-            None => 0,
+        let Some(reads) = affinity_of(pick, table) else {
+            const EMPTY: NamedDepth = NamedDepth {
+                overlap: 0,
+                predicted: 0,
+                complete: false,
+            };
+            state_holders_slow(decision, &[], facts, table, &EMPTY);
+            return;
         };
-        pick.targets
-            .state(Overlap::held(AffinityFacts::default(), facts.blocks(block)));
-        pick.targets.classed(code);
-        true
+        pick.targets.state(Overlap::held(
+            AffinityFacts::default(),
+            facts.blocks(table.block),
+        ));
+        if reads {
+            pick.targets.classed(table.miss_for(facts.hash_kind));
+        }
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn state_named_slow(
+    pub(crate) fn state_tree_slow(
         decision: &mut Decision,
-        named: AffinityRows<'_>,
+        holders: &[AffinityHolder],
+        tree: &TreeMatch,
         facts: &RequestFacts<'_>,
-        block: u32,
-        table: TableMeta,
-        thresholds: &[f32],
-        (deepest_blocks, flags): ((u32, u32), u8),
+        table: &TableMeta,
     ) {
         let Some((pick, row)) = pick_row(decision) else {
             return;
         };
-        let entry = Feed::Named(named).entry_or_default(row);
-        pick.targets.state(match named.tree {
-            Some(t) if named.names(row) => Overlap::in_tree(t.matched, t.of, false),
-            _ => Overlap::held(entry, facts.blocks(block)),
+        let named = find_holder(holders, row).is_some();
+        pick.targets.state(if named {
+            Overlap::in_tree(tree.matched, tree.of, false)
+        } else {
+            Overlap::held(AffinityFacts::default(), facts.blocks(table.block))
         });
-        let Some(threshold) = profile_threshold(pick, thresholds) else {
+        let Some(threshold) = profile_threshold(pick, &table.thresholds) else {
             return;
         };
-        let tree = named.tree.is_some();
-        let pred_only = !tree && flags & FLAG_PREDICTOR_ONLY != 0;
-        let event = !tree && !pred_only && table.miss_for(facts.hash_kind) == MISS_EVENT;
-        let idx = !tree
-            && !pred_only
-            && flags & FLAG_INDEX_ONLY != 0
-            && facts.hash_kind == HashKind::Token;
-        let depth = |o: u32, p: u32| {
-            if pred_only {
-                p
-            } else if idx {
-                o
-            } else {
-                o.max(p)
-            }
+        let d = if holders.is_empty() { 0 } else { tree.matched };
+        let outcome = match (d == 0, named) {
+            (true, _) => O::Miss,
+            (false, true) => O::DeepestHolder,
+            (false, false) => O::NotDeepest,
         };
-        let (held, deepest, clears) = if let Some(t) = named.tree {
-            let d = if named.holders.is_empty() {
-                0
-            } else {
-                t.matched
-            };
-            (
-                if named.names(row) { d } else { 0 },
-                d,
-                d > 0 && t.clears(threshold),
-            )
+        pick.targets
+            .classed(code(u8::from(d > 0 && tree.clears(threshold)), outcome));
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn state_holders_slow(
+        decision: &mut Decision,
+        holders: &[AffinityHolder],
+        facts: &RequestFacts<'_>,
+        table: &TableMeta,
+        depth: &NamedDepth,
+    ) {
+        let Some((pick, row)) = pick_row(decision) else {
+            return;
+        };
+        let entry =
+            find_holder(holders, row).map_or_else(AffinityFacts::default, AffinityHolder::facts);
+        let kind = facts.hash_kind;
+        pick.targets
+            .state(Overlap::held(entry, facts.blocks(table.block)));
+        let pred_only = table.flags & FLAG_PREDICTOR_ONLY != 0;
+        let index_only = table.flags & FLAG_INDEX_ONLY != 0;
+        let event = !pred_only && table.miss_for(kind) == MISS_EVENT;
+        let (h, d) = if pred_only {
+            (entry.predicted_blocks, depth.predicted)
+        } else if index_only && kind == HashKind::Token {
+            (entry.overlap_blocks, depth.overlap)
         } else {
-            let h = depth(entry.overlap_blocks, entry.predicted_blocks);
-            let d = depth(deepest_blocks.0, deepest_blocks.1);
             (
-                h,
-                d,
-                !event && d > 0 && whole_clears(d, facts, block, threshold),
+                entry.overlap_blocks.max(entry.predicted_blocks),
+                depth.overlap.max(depth.predicted),
             )
         };
-        let every = !tree && flags & FLAG_EVERY_HOLDER != 0;
-        let outcome = match (deepest == 0, held >= deepest, held > 0, every) {
+        let outcome = match (d == 0, h >= d, h > 0, depth.complete && index_only) {
             (true, ..) => O::Miss,
             (_, true, ..) => O::DeepestHolder,
             (_, _, true, _) => O::ShallowerHolder,
             (.., true) => O::NonHolder,
             _ => O::NotDeepest,
         };
-        debug_assert!(held <= deepest, "the pick is no deeper than the deepest");
-        let road = if event { 2 } else { u8::from(clears) };
-        pick.targets.classed(code(road, outcome));
+        debug_assert!(h <= d, "the pick is no deeper than the deepest");
+        if event {
+            if affinity_of(pick, table)
+                .unwrap_or_else(|| profile_threshold(pick, &table.thresholds).is_some())
+            {
+                pick.targets.classed(code(2, outcome));
+            }
+            return;
+        }
+        if let Some(th) = profile_threshold(pick, &table.thresholds) {
+            let road = u8::from(d > 0 && whole_clears(d, facts, table.block, th));
+            pick.targets.classed(code(road, outcome));
+        }
     }
 }
 
 #[cfg(feature = "in-process")]
-pub(crate) use rt::{coded, state_miss_inline, state_named_slow, TableMeta};
+pub(crate) use rt::{
+    coded, state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
+};

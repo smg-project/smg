@@ -1218,6 +1218,16 @@ fn aware_with_nesting(sample: u32) -> (&'static InProcess, &'static PublishedLis
     (engine, members, seeded)
 }
 
+/// The refusal `InProcess::place` returns when `admits` rejects every candidate.
+fn shed_under_admits() -> Unplaced {
+    Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    }
+}
+
 /// Nested placements inside `on_decision_issued` leave the outer pick its class, and a placement
 /// that states no overlap states no class.
 #[test]
@@ -1225,7 +1235,7 @@ fn nested_placement_at_issue_preserves_outer_selection_class() {
     let (engine, members, seeded) = aware_with_nesting(0);
     let round_robin = || PlaceRequest::of("other-model", WorkerLists::Single(members.lent()));
     let fresh: &'static [u32] =
-        Box::leak((10_000..10_128).collect::<Vec<u32>>().into_boxed_slice());
+        Box::leak((10_000..10_064).collect::<Vec<u32>>().into_boxed_slice());
     let seeded_entry = Entry::of(seeded);
 
     // Case 1: a nested round-robin placement in `on_decision_issued` states nothing.
@@ -1244,24 +1254,34 @@ fn nested_placement_at_issue_preserves_outer_selection_class() {
         "outer cache-aware class must survive nested round-robin at issue"
     );
 
-    // Case 2: two nested cache-aware misses in `on_decision_issued`, the first read there behind
-    // the second, leave the outer TreeMatch.
+    // Case 2: a nested seeded hit read behind a nested fresh miss keeps its hit, and both leave
+    // the outer TreeMatch intact.
     let inner_ca: &'static Cell<Option<SelectionClass>> = Box::leak(Box::new(Cell::new(None)));
+    let second_ca: &'static Cell<Option<SelectionClass>> = Box::leak(Box::new(Cell::new(None)));
     NESTED_AT_ISSUE.set(Some(Box::new(move || {
-        let (read, left) = (Entry::of(&fresh[..64]), Entry::of(&fresh[64..]));
-        let inner = engine.place(&stating(members, &read, None));
-        let mut inner = inner.expect("inner ca miss");
-        let unread = engine.place(&stating(members, &left, None));
-        assert_ne!(unread.expect("inner ca miss").overlap, Overlap::NONE);
+        let (read, left) = (Entry::of(seeded), Entry::of(fresh));
+        let mut inner = engine
+            .place(&stating(members, &read, None))
+            .expect("inner ca hit");
+        let mut second = engine
+            .place(&stating(members, &left, None))
+            .expect("inner ca miss");
+        assert_ne!(second.overlap, Overlap::NONE);
         inner_ca.set(class_of(&mut inner));
+        second_ca.set(class_of(&mut second));
     })));
     let mut outer = engine
         .place(&stating(members, &seeded_entry, None))
         .expect("outer hit with nested ca");
     assert_eq!(
         inner_ca.get(),
+        Some(HIT),
+        "first nested placement keeps its hit behind a nested miss"
+    );
+    assert_eq!(
+        second_ca.get(),
         Some(MISS),
-        "inner cache-aware placement keeps its own class"
+        "second nested placement states a miss"
     );
     assert_eq!(
         class_of(&mut outer),
@@ -1277,9 +1297,12 @@ fn nested_placement_at_issue_preserves_outer_selection_class() {
         calls.get() <= 4
     };
     let asked_before = seeded_entry.asked.get();
-    assert!(engine
-        .place(&stating(members, &seeded_entry, Some(&turns)))
-        .is_err());
+    assert_eq!(
+        engine
+            .place(&stating(members, &seeded_entry, Some(&turns)))
+            .err(),
+        Some(shed_under_admits())
+    );
     assert_eq!(
         seeded_entry.asked.get(),
         asked_before + 1,
@@ -1391,7 +1414,7 @@ fn a_request_refused_in_the_header_reader_leaves_the_outer_pick_its_class() {
             calls.get() <= 4
         };
         let inner = engine.place(&stating(members, &miss, Some(&turns)));
-        refused.set(inner.is_err() && miss.asked.get() == 1);
+        refused.set(inner.err() == Some(shed_under_admits()) && miss.asked.get() == 1);
     };
     let headers = NestingHeaders(Cell::new(Some(&nested)));
     let entry = Entry::of(seeded);

@@ -480,3 +480,64 @@ fn selection_class_tracks_deepest_depth_across_second_read() {
         Some(SelectionClass::new(B::EventSpill, O::NotDeepest))
     );
 }
+
+/// Reclassifying or restating a reused pick drops any earlier class bits rather than ORing them.
+#[test]
+fn a_reused_classified_pick_keeps_no_earlier_class() {
+    let (affinity, index, _tree) = lending_whenever();
+    let asked = prompt(8_000, 4);
+    let fresh = prompt(8_500, 4);
+    store(&index, 0, &hashes_of(&asked));
+    let bed = Bed::new(affinity, preset("cache_aware"), 3);
+    let rows = records(&bed.ids);
+    let pool = PoolFacts {
+        pool_size: 3,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+
+    let hit = decide_real(&bed, &rows, &pool, None, &asked, 1, &[]);
+    assert_eq!(
+        class_of(&hit),
+        Some(SelectionClass::new(B::EventHit, O::DeepestHolder))
+    );
+
+    // EventHit/DeepestHolder (12) reused on an event miss (11) reads EventMiss, not 12 | 11 = 15.
+    let reused_miss = run_decide(&bed, None, &fresh, 2, |_| hit);
+    assert_eq!(
+        class_of(&reused_miss),
+        Some(SelectionClass::new(B::EventMiss, O::Miss))
+    );
+
+    // EventHit/DeepestHolder (12) reused on a tree hit (7) reads TreeMatch, not 12 | 7 = 15.
+    let (tree_affinity, _tree_index, _tree) = lending_whenever();
+    let tree_bed = Bed::new(tree_affinity, preset("cache_aware"), 3);
+    let tree_rows = records(&tree_bed.ids);
+    let toks = tokens(8_200, 4);
+    let tok_hashes = hashed(&toks);
+    let _ = decide_real(
+        &tree_bed,
+        &tree_rows,
+        &pool,
+        Some(&toks),
+        &tok_hashes,
+        3,
+        &tree_bed.ids[1..],
+    );
+    let reused_tree = run_decide(&tree_bed, Some(&toks), &tok_hashes, 4, |_| hit);
+    assert_eq!(
+        class_of(&reused_tree),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+
+    // Restating a classified pick through `overlap::state` leaves no class behind.
+    let mut restated = hit;
+    state(
+        &mut restated,
+        Feed::Column(&[]),
+        &request(&fresh, 5, NOW),
+        16,
+    );
+    assert!(restated.pick().expect("pick").overlap().of > 0);
+    assert_eq!(class_of(&restated), None);
+}

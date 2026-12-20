@@ -205,12 +205,14 @@ impl Targets {
     /// and for a single's subsequent end. `Sides::stating` skips misses and untold picks.
     pub(crate) fn state(&mut self, overlap: Overlap) {
         self.overlap = overlap;
+        self.placing &= Placing::MASK;
     }
 
     /// States the class of a pick whose overlap is stated: its code, above the placing's bits.
     #[cfg(feature = "in-process")]
     pub(crate) fn classed(&mut self, bits: u8) {
-        self.placing |= bits;
+        debug_assert_eq!(bits & Placing::MASK, 0);
+        self.placing = (self.placing & Placing::MASK) | bits;
     }
 
     /// Records placement by the binding's sessions rule alone and whether the
@@ -314,17 +316,18 @@ impl Targets {
         self.overlap = Overlap::NONE;
     }
 
-    /// Clears targets and overlap but retains placement.
+    /// Clears targets, overlap and selection class, retaining placement and booking.
     pub fn clear(&mut self) {
         self.len = 0;
+        self.placing &= Placing::MASK;
         self.overlap = Overlap::NONE;
     }
 
     /// Move `target` first, removing equal copies and preserving the remaining order.
-    /// Drop any overflow and clear overlap, even if the first target stays the same.
+    /// Drop any overflow, overlap and selection class, even if the first target stays the same.
     pub fn lead(&mut self, target: Target) {
         let mut led = Self::new();
-        led.placing = self.placing;
+        led.placing = self.placing & Placing::MASK;
         led.push(target);
         for t in self.as_slice() {
             if *t != target {
@@ -746,9 +749,10 @@ impl Placing {
     #[cfg(any(test, feature = "in-process"))]
     const UNTOLD: u8 = Self::RuleUntold as u8;
     pub(crate) const BITS: u32 = 3;
+    const MASK: u8 = (1 << Self::BITS) - 1;
 
     const fn of(byte: u8) -> Self {
-        match byte & ((1 << Self::BITS) - 1) {
+        match byte & Self::MASK {
             0 => Self::Stages,
             1 => Self::Rule,
             #[cfg(feature = "in-process")]

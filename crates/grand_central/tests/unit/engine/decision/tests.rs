@@ -472,6 +472,79 @@ fn the_selection_class_costs_the_pick_no_byte() {
     }
 }
 
+/// Reclassifying a pick replaces its class bits, and `state`, `lead` and `clear` drop them while
+/// keeping the three placement and booking bits.
+#[cfg(feature = "in-process")]
+#[test]
+fn reclassifying_or_clearing_a_pick_drops_its_earlier_class() {
+    use crate::engine::{CacheAwareBranch as B, SelectionClass, SelectionOutcome as O};
+
+    let target = |position: u32| Target {
+        position,
+        id: WorkerId(u64::from(position) + 1),
+        dp_rank: 0,
+        pair: None,
+    };
+    let stated = Overlap {
+        blocks: 1,
+        of: 4,
+        source: OverlapSource::Index,
+        margin_held: false,
+    };
+    let event_hit = SelectionClass::new(B::EventHit, O::DeepestHolder);
+    let event_miss = SelectionClass::new(B::EventMiss, O::Miss);
+
+    for kept in [None, Some(RulePlaced::Told), Some(RulePlaced::Untold)] {
+        let mut pick = Pick::default();
+        pick.targets.push(target(0));
+        pick.targets.push(target(1));
+        if let Some(kept) = kept {
+            pick.targets.by_rule(kept);
+        }
+        assert!(pick.targets.book());
+        let plain = (pick.placed_by(), pick.untold(), pick.targets.booked());
+
+        // Code 12 (EventHit/DeepestHolder) then 11 (EventMiss/Miss): OR would yield 15.
+        pick.targets.state(stated);
+        pick.targets.classed(12 << Placing::BITS);
+        assert_eq!(pick.selection(), Some(event_hit));
+        pick.targets.classed(11 << Placing::BITS);
+        assert_eq!(pick.selection(), Some(event_miss));
+        assert_eq!(
+            (pick.placed_by(), pick.untold(), pick.targets.booked()),
+            plain
+        );
+
+        let mut restated = pick;
+        restated.targets.state(stated);
+        assert_eq!(restated.selection(), None);
+        assert_eq!(restated.targets.placing() >> Placing::BITS, 0);
+        assert_eq!(
+            (
+                restated.placed_by(),
+                restated.untold(),
+                restated.targets.booked()
+            ),
+            plain
+        );
+
+        let (mut led, mut cleared) = (pick, pick);
+        led.targets.lead(target(1));
+        cleared.targets.clear();
+        assert_eq!(led.targets.placing() >> Placing::BITS, 0);
+        assert_eq!(cleared.targets.placing() >> Placing::BITS, 0);
+        assert_eq!((led.placed_by(), led.untold(), led.targets.booked()), plain);
+        assert_eq!(
+            (
+                cleared.placed_by(),
+                cleared.untold(),
+                cleared.targets.booked()
+            ),
+            plain
+        );
+    }
+}
+
 /// Each side of a pair states its own word of who placed it, and the
 /// word costs the pair no byte: the decode side's sits in the last
 /// byte the pair had spare, beside that side's verdict, and the
