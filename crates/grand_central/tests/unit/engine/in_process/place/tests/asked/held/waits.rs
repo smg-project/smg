@@ -175,29 +175,46 @@ async fn an_expired_ticket_leaves_ahead_of_a_late_retry_for_the_same_ticket() {
 /// Shutdown marks waiters closed under the file lock so concurrent cancellation sends no duplicate.
 #[tokio::test(start_paused = true)]
 async fn a_cancellation_racing_shutdown_releases_the_ticket_once() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holding(false), 2, &peer);
-    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let first = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let second = held(&host, &mut peer, &host.request(), queued(TICKET + 1)).await;
     let engine = host.engine;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let fired = Arc::clone(&cancelled);
+    let first_released = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&first_released);
     let _clear = Link::on_after_lets_go(move |id| {
-        assert_eq!(id, TICKET);
-        fired.store(true, Ordering::Relaxed);
-        engine.give_up(ticket, ReleaseReason::ClientGone);
+        seen.store(id, Ordering::Relaxed);
+        let other = if id == first.id {
+            second
+        } else {
+            assert_eq!(id, second.id);
+            first
+        };
+        engine.give_up(other, ReleaseReason::ClientGone);
     });
     host.engine.close_admission();
+    let first_id = first_released.load(Ordering::Relaxed);
     assert!(
-        cancelled.load(Ordering::Relaxed),
+        first_id == first.id || first_id == second.id,
         "cancellation ran during shutdown"
+    );
+    let other_id = if first_id == first.id {
+        second.id
+    } else {
+        first.id
+    };
+    assert_eq!(
+        report(&mut peer).await,
+        given_up(first_id, Reason::Abandoned),
+        "first ticket leaves as abandoned"
     );
     assert_eq!(
         report(&mut peer).await,
-        given_up(TICKET, Reason::Abandoned),
-        "shutdown releases the ticket as abandoned"
+        given_up(other_id, Reason::Abandoned),
+        "other ticket leaves as abandoned alone"
     );
-    assert!(silent(&mut peer), "no second release leaves");
+    assert!(silent(&mut peer), "no extra release leaves");
 }
