@@ -9,7 +9,7 @@ use tonic::Status;
 use super::{embed, generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, RankStatus},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, SampleMeta},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -246,11 +246,12 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(sg::SchedulerLoad, RankStatus, Duration)> {
+) -> Option<(sg::SchedulerLoad, SampleMeta)> {
     let client = state.shared.engine().ok()?;
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |index| client.rank_load_sample_by_rank(index),
+        |rank| state.shared.loads.oldest_pending_age(rank),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,

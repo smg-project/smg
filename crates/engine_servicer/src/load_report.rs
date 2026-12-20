@@ -3,8 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use engine_zmq_adapter::RankLoadSample;
 use engine_zmq_client::ConnectedEngine;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+use tokio::time::Instant as TokioInstant;
 
 pub(crate) struct RankFigures {
     pub(crate) dp_rank: i32,
@@ -202,41 +204,34 @@ pub(crate) fn rank_entries_verified<L>(
     (loads, aggregate, verified)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RankStatus {
-    Reported(Instant),
-    Cold,
-    Unindexed,
-}
+pub(crate) type SampleMeta = (Option<Instant>, Duration, TokioInstant);
 
-/// `Some((entry, status, age))` for a reported rank (`Reported(at)`), cold connected rank (`Cold`),
-/// or undated managed fallback (`Unindexed`); `None` for any unmanaged rank.
+/// `Some((entry, (sampled_at, age, measured_at)))` for a reported rank (`Some(at)`), cold connected
+/// rank, or opaque managed peer (`None`, aged from `pending_age`); `None` for unmanaged ranks.
 pub(crate) fn rank_entry_with_status<L>(
-    load: impl FnOnce(u32) -> Option<Result<(SchedulerLoadSnapshot, Instant, Duration), Duration>>,
+    load: impl FnOnce(u32) -> Option<RankLoadSample>,
+    pending_age: impl FnOnce(i32) -> (Duration, TokioInstant),
     mut kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
     reported: impl FnOnce(&SchedulerLoadSnapshot, &RankFigures) -> L,
     unreported: impl FnOnce(i32, i32) -> L,
-) -> Option<(L, RankStatus, Duration)> {
+) -> Option<(L, SampleMeta)> {
     let rank = dp_rank.or_else(|| ranks.first().copied()).unwrap_or(0);
     let index = u32::try_from(rank).ok()?;
     let kv_capacity = kv_capacity_tokens(rank);
     let managed = ranks.contains(&rank);
-    match load(index) {
-        Some(Ok((load, at, age))) => Some((
+    let (entry, sampled_at, (age, measured_at)) = match load(index) {
+        Some(Ok((load, at, age, m))) => (
             reported(&load, &RankFigures::of(&load, kv_capacity)),
-            RankStatus::Reported(at),
-            age,
-        )),
-        Some(Err(age)) if managed => Some((unreported(rank, kv_capacity), RankStatus::Cold, age)),
-        None if managed => Some((
-            unreported(rank, kv_capacity),
-            RankStatus::Unindexed,
-            Duration::ZERO,
-        )),
-        _ => None,
-    }
+            Some(at),
+            (age, m),
+        ),
+        Some(Err(cold)) if managed => (unreported(rank, kv_capacity), None, cold),
+        None if managed => (unreported(rank, kv_capacity), None, pending_age(rank)),
+        _ => return None,
+    };
+    Some((entry, (sampled_at, age, measured_at)))
 }
 
 #[cfg(test)]

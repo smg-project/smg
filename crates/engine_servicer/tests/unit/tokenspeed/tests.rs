@@ -4472,6 +4472,8 @@ async fn identical_positive_prefill_work_reemits_on_new_engine_sample() {
         .expect("first positive work");
     assert_eq!(first.estimated_running_prefill_tokens, Some(1_000.0));
 
+    // Force a reread without sending a new engine batch so deduplication is actually exercised.
+    h.server.state.shared.engine.load_signal.bump();
     assert!(
         tokio::time::timeout(Duration::from_millis(200), loads_stream.message())
             .await
@@ -4479,8 +4481,9 @@ async fn identical_positive_prefill_work_reemits_on_new_engine_sample() {
         "unchanged sample instant must not re-emit before the heartbeat"
     );
 
+    let before_refresh = Instant::now();
     send(&mut h.engine_out, &prefill_batch(1_000.0)).await;
-    let refreshed = tokio::time::timeout(Duration::from_millis(300), loads_stream.message())
+    let refreshed = tokio::time::timeout(Duration::from_millis(600), loads_stream.message())
         .await
         .expect("fresh sample with identical positive prefill work must re-emit before heartbeat")
         .unwrap()
@@ -4488,9 +4491,10 @@ async fn identical_positive_prefill_work_reemits_on_new_engine_sample() {
         .load
         .expect("refreshed load");
     assert_eq!(refreshed.estimated_running_prefill_tokens, Some(1_000.0));
+    let refresh_ceiling = u32::try_from(before_refresh.elapsed().as_millis()).unwrap() + 10;
     assert!(
-        refreshed.age_ms < 100,
-        "refreshed positive-work sample must carry fresh age_ms: {refreshed:?}"
+        refreshed.age_ms <= refresh_ceiling,
+        "refreshed positive-work sample must carry fresh age_ms (bound {refresh_ceiling}): {refreshed:?}"
     );
 
     send(&mut h.engine_out, &prefill_batch(0.0)).await;

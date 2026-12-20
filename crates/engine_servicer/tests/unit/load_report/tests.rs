@@ -171,15 +171,18 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
         _ => 0,
     };
     let received_at = Instant::now();
+    let measured_at = TokioInstant::now();
+    let pending_at = measured_at + Duration::from_millis(5);
     for dp_rank in [None, Some(0), Some(1), Some(2), Some(3)] {
         let alone = rank_entry_with_status(
             |index| {
                 snapshot
                     .iter()
-                    .find(|load| u32::try_from(load.dp_rank) == Ok(index))
+                    .find(|row| u32::try_from(row.dp_rank) == Ok(index))
                     .cloned()
-                    .map(|row| Ok((row, received_at, Duration::from_millis(25))))
+                    .map(|row| Ok((row, received_at, Duration::from_millis(25), measured_at)))
             },
+            |_| (Duration::from_millis(17), pending_at),
             capacity,
             &[0, 1, 2],
             dp_rank,
@@ -195,31 +198,20 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
             unreported,
         );
         assert_eq!(
-            alone.map(|(entry, _, _)| entry),
+            alone.map(|(entry, _)| entry),
             entries.first().copied(),
             "rank {dp_rank:?}"
         );
         assert_eq!(
-            alone.map(|(_, status, _)| status),
+            alone.map(|(_, meta)| meta),
             entries.first().map(|(_, _, figures)| {
                 if figures.is_some() {
-                    RankStatus::Reported(received_at)
+                    (Some(received_at), Duration::from_millis(25), measured_at)
                 } else {
-                    RankStatus::Unindexed
+                    (None, Duration::from_millis(17), pending_at)
                 }
             }),
-            "reported status for rank {dp_rank:?}"
-        );
-        assert_eq!(
-            alone.map(|(_, _, age)| age),
-            entries.first().map(|(_, _, figures)| {
-                if figures.is_some() {
-                    Duration::from_millis(25)
-                } else {
-                    Duration::ZERO
-                }
-            }),
-            "sample age for rank {dp_rank:?}"
+            "sample meta for rank {dp_rank:?}"
         );
     }
 }
@@ -249,18 +241,21 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
     );
 
     let received_at = Instant::now();
+    let measured_at = TokioInstant::now();
+    let pending_at = measured_at + Duration::from_millis(7);
     let snapshot = [load(1, 2, 0, 0.4)];
     let lookup = |index: u32| {
         snapshot
             .iter()
             .find(|row| u32::try_from(row.dp_rank) == Ok(index))
             .cloned()
-            .map(|row| Ok((row, received_at, Duration::from_millis(12))))
-            .or_else(|| (index == 0).then_some(Err(Duration::from_millis(34))))
+            .map(|row| Ok((row, received_at, Duration::from_millis(12), measured_at)))
+            .or_else(|| (index == 0).then_some(Err((Duration::from_millis(34), measured_at))))
     };
     assert_eq!(
         rank_entry_with_status(
             lookup,
+            |_| (Duration::ZERO, pending_at),
             |_| 1_000,
             &[0, 1],
             Some(1),
@@ -269,24 +264,25 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
         ),
         Some((
             1,
-            RankStatus::Reported(received_at),
-            Duration::from_millis(12)
+            (Some(received_at), Duration::from_millis(12), measured_at)
         ))
     );
     assert_eq!(
         rank_entry_with_status(
             lookup,
+            |_| (Duration::ZERO, pending_at),
             |_| 1_000,
             &[0, 1],
             Some(0),
             |_, f| f.dp_rank,
             |r, _| r
         ),
-        Some((0, RankStatus::Cold, Duration::from_millis(34)))
+        Some((0, (None, Duration::from_millis(34), measured_at)))
     );
     assert_eq!(
         rank_entry_with_status(
             lookup,
+            |_| (Duration::ZERO, pending_at),
             |_| 1_000,
             &[0, 1],
             Some(2),
@@ -298,21 +294,31 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
     assert_eq!(
         rank_entry_with_status(
             |_| None,
+            |_| (Duration::from_millis(45), pending_at),
             |_| 1_000,
             &[1],
             Some(1),
             |_, f| f.dp_rank,
             |r, _| r
         ),
-        Some((1, RankStatus::Unindexed, Duration::ZERO))
-    );
-    assert_eq!(
-        rank_entry_with_status(|_| None, |_| 1_000, &[1], None, |_, f| f.dp_rank, |r, _| r),
-        Some((1, RankStatus::Unindexed, Duration::ZERO))
+        Some((1, (None, Duration::from_millis(45), pending_at)))
     );
     assert_eq!(
         rank_entry_with_status(
             |_| None,
+            |_| (Duration::ZERO, pending_at),
+            |_| 1_000,
+            &[1],
+            None,
+            |_, f| f.dp_rank,
+            |r, _| r
+        ),
+        Some((1, (None, Duration::ZERO, pending_at)))
+    );
+    assert_eq!(
+        rank_entry_with_status(
+            |_| None,
+            |_| (Duration::ZERO, pending_at),
             |_| 1_000,
             &[1],
             Some(0),

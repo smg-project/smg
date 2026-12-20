@@ -15,7 +15,7 @@ use tonic::Status;
 
 use crate::{
     kv_events::{
-        add_queue_age, unix_seconds, LoadFromState, LoadSource, RankClock, RankLoads,
+        add_queue_age, unix_seconds, LoadFromState, LoadSample, LoadSource, RankClock, RankLoads,
         DEFAULT_HEARTBEAT_BACKOFF, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
     },
     BoxStream,
@@ -46,8 +46,9 @@ impl Default for Cadence {
 pub(crate) trait RankedLoads: Send + Sync {
     fn rank_ids(&self, ranks: &mut Vec<i32>);
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad>;
-    fn rank_sample(&self, rank: i32) -> Option<(common::EngineLoad, Option<std::time::Instant>)> {
-        self.rank_record(rank).map(|record| (record, None))
+    /// `(record, sampled_at, measured_at)`: `sampled_at` is the batch receipt time.
+    fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+        self.rank_record(rank).map(|r| (r, None, Instant::now()))
     }
 }
 
@@ -62,7 +63,7 @@ impl<S: RankLoads> RankedLoads for LoadFromState<S> {
         LoadSource::load(self, Some(rank))
     }
 
-    fn rank_sample(&self, rank: i32) -> Option<(common::EngineLoad, Option<std::time::Instant>)> {
+    fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
         LoadSource::load_sample(self, Some(rank))
     }
 }
@@ -129,10 +130,9 @@ impl LoadRecordStream {
             };
         for &rank in rank_ids {
             let clock = self.ranks.entry(rank).or_insert_with(RankClock::new);
-            let Some((mut record, at)) = self.source.rank_sample(rank) else {
+            let Some((mut record, at, measured)) = self.source.rank_sample(rank) else {
                 continue;
             };
-            let read_at = Instant::now();
             if let Some(at) = moves_by(&record, now, load_tick) {
                 read_by = read_by.min(at);
             }
@@ -149,7 +149,7 @@ impl LoadRecordStream {
                     snapshot: None,
                     load: Some(record),
                 };
-                self.pending.push_back((batch, read_at));
+                self.pending.push_back((batch, measured));
             }
             if let Some(at) = clock.heartbeat_at(heartbeat_interval, heartbeat_backoff) {
                 read_by = read_by.min(at);
@@ -161,8 +161,8 @@ impl LoadRecordStream {
 
     async fn next(&mut self) -> Option<common::KvEventBatch> {
         loop {
-            if let Some((batch, queued_at)) = self.pending.pop_front() {
-                return Some(add_queue_age(batch, queued_at));
+            if let Some((batch, measured_at)) = self.pending.pop_front() {
+                return Some(add_queue_age(batch, measured_at));
             }
             if let Some((read_at, seen)) = self.last_read {
                 let earliest = read_at + self.cadence.min_gap;
@@ -184,9 +184,6 @@ impl LoadRecordStream {
             self.last_read = Some((now, seen));
             if !self.collect_due(now) {
                 return None;
-            }
-            if let Some((batch, _)) = self.pending.pop_front() {
-                return Some(batch);
             }
         }
     }

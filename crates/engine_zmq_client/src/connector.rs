@@ -2038,21 +2038,25 @@ impl<P: EngineProtocol> Client<P> {
         Some((load, received_at))
     }
 
-    /// Latest load, receipt time, and sample age as of now (`Err(age)` before the rank's first
-    /// load batch). With `idle_is_current`, a confirmed-idle rank with nothing in flight reads zero
-    /// age, and a rank that left idle ages from when idle ended until its next load batch.
+    /// Latest load, receipt time, sample age, and the instant that age was measured (`Err((age,
+    /// measured_at))` before the rank's first load batch). With `idle_is_current`, a confirmed-idle
+    /// rank with nothing in flight reads zero age, and a rank that left idle ages from when idle
+    /// ended until its next load batch.
     pub fn engine_load_sample(
         &self,
         engine_index: u32,
         idle_is_current: bool,
-    ) -> std::result::Result<(EngineLoad, std::time::Instant, Duration), Duration> {
+    ) -> std::result::Result<(EngineLoad, std::time::Instant, Duration, Instant), (Duration, Instant)>
+    {
         let routing = self.inner.routing.lock();
-        let now = std::time::Instant::now();
+        let measured_at = Instant::now();
+        let now = measured_at.into_std();
         let rank = routing.ranks.get(&engine_index);
         let Some(mut received) = routing.load.get(&engine_index).copied() else {
-            return Err(rank
+            let age = rank
                 .and_then(|r| r.idle_until)
-                .map_or(Duration::ZERO, |s| now.saturating_duration_since(s)));
+                .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
+            return Err((age, measured_at));
         };
         let idle = rank.is_some_and(|r| r.idle == Idle::Confirmed);
         if idle {
@@ -2066,7 +2070,7 @@ impl<P: EngineProtocol> Client<P> {
             now.saturating_duration_since(received.received_at)
                 .saturating_add(P::load_stats_cache_window())
         };
-        Ok((received.load, received.received_at, age))
+        Ok((received.load, received.received_at, age, measured_at))
     }
 
     /// The KV-transfer samples each rank reported since the last call, sorted by engine index, with

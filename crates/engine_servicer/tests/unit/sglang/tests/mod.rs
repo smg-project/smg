@@ -5984,6 +5984,7 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
 async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
     let mut h = harness(model_info()).await;
     let source = LoadFromState(Arc::downgrade(&h.server.state));
+    let before_cold = Instant::now();
     let mut loads_stream = h
         .client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
@@ -6003,7 +6004,13 @@ async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
         .unwrap()
         .load
         .expect("initial cold load");
-    assert_eq!((cold.running_requests, cold.age_ms), (0, 0));
+    let cold_ceiling = u32::try_from(before_cold.elapsed().as_millis()).unwrap() + 5;
+    assert_eq!(cold.running_requests, 0);
+    assert!(
+        cold.age_ms <= cold_ceiling,
+        "initial cold wire load must stay fresh (bound {cold_ceiling}): {cold:?}"
+    );
+    assert_eq!(source.load(Some(0)).expect("initial cold source").age_ms, 0);
 
     let mut wave1 = h
         .client
@@ -6050,6 +6057,7 @@ async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
         busy_stale.age_ms
     );
 
+    let before_idle = Instant::now();
     send(
         &mut h.engine_out,
         &batch("w1", vec![11], 2, Some("stop"), Some((0, 0, 50, 1000))),
@@ -6067,9 +6075,10 @@ async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
     }
     .bounded()
     .await;
-    assert_eq!(
-        wire_idle.age_ms, 0,
-        "confirmed idle wire batch: {wire_idle:?}"
+    let idle_ceiling = u32::try_from(before_idle.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        wire_idle.age_ms < 60 && wire_idle.age_ms <= idle_ceiling,
+        "confirmed idle wire batch must exclude SGLang cache window (bound {idle_ceiling}): {wire_idle:?}"
     );
     tokio::time::sleep(Duration::from_millis(120)).await;
     let idle = source.load(Some(0)).expect("confirmed idle load");

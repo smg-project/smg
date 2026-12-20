@@ -1,12 +1,10 @@
-use std::time::Duration;
-
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::trtllm_proto as trt;
 use tonic::Status;
 
 use super::{State, HEALTHY};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, RankStatus},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, SampleMeta},
     load_tracker::LoadEstimate,
 };
 
@@ -147,7 +145,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(trt::SchedulerLoad, RankStatus, Duration)> {
+) -> Option<(trt::SchedulerLoad, SampleMeta)> {
     let client = state.shared.engine().ok()?;
     let max_running_requests = state
         .shared
@@ -155,6 +153,7 @@ pub(super) fn rank_load_with_status(
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |index| client.rank_load_sample_by_rank(index),
+        |rank| state.shared.loads.oldest_pending_age(rank),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,

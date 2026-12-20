@@ -6186,16 +6186,22 @@ async fn engine_load_sample_tracks_cold_idle_rollback_and_pending_abort() {
     let (client, mut engines, _ns) = connect_ranks(1, false).await;
     let engine_id = engines_id(&client, 0);
 
-    assert_eq!(client.engine_load_sample(0, true), Err(Duration::ZERO));
+    assert_eq!(
+        client.engine_load_sample(0, true).unwrap_err().0,
+        Duration::ZERO
+    );
 
     let _ = client.inner.select_engine(Some(0), "cold", PLAIN).unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let cold_age = client.engine_load_sample(0, true).unwrap_err();
+    let (cold_age, _) = client.engine_load_sample(0, true).unwrap_err();
     assert!(cold_age >= Duration::from_millis(50), "{cold_age:?}");
 
     // Rollback before ZMQ write restores fresh cold idle.
     client.inner.release_one(&engine_id, "cold", None);
-    assert_eq!(client.engine_load_sample(0, true), Err(Duration::ZERO));
+    assert_eq!(
+        client.engine_load_sample(0, true).unwrap_err().0,
+        Duration::ZERO
+    );
 
     let mut first = client.submit(request_for("first", 0)).await.unwrap();
     engines[0].recv_request().await.unwrap();
@@ -6203,9 +6209,10 @@ async fn engine_load_sample_tracks_cold_idle_rollback_and_pending_abort() {
     while first.next().await.is_some() {}
 
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let (_, _, idle_current_age) = client.engine_load_sample(0, true).unwrap();
+    let (_, _, idle_current_age, measured_idle) = client.engine_load_sample(0, true).unwrap();
     assert_eq!(idle_current_age, Duration::ZERO);
-    let (_, _, heartbeat_age) = client.engine_load_sample(0, false).unwrap();
+    let (_, _, heartbeat_age, measured_hb) = client.engine_load_sample(0, false).unwrap();
+    assert!(measured_hb >= measured_idle);
     assert!(
         heartbeat_age >= Duration::from_millis(100),
         "{heartbeat_age:?}"
@@ -6221,7 +6228,7 @@ async fn engine_load_sample_tracks_cold_idle_rollback_and_pending_abort() {
         .inner
         .mark_admitted(&engine_id, "second", second_seq, 0);
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let (_, _, after_break_age) = client.engine_load_sample(0, true).unwrap();
+    let (_, _, after_break_age, _) = client.engine_load_sample(0, true).unwrap();
     let bound = before_break.elapsed() + Duration::from_millis(5);
     assert!(
         after_break_age >= Duration::from_millis(30) && after_break_age <= bound,
@@ -6238,7 +6245,7 @@ async fn engine_load_sample_tracks_cold_idle_rollback_and_pending_abort() {
         }),
     );
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let (_, _, abort_age) = client.engine_load_sample(0, true).unwrap();
+    let (_, _, abort_age, _) = client.engine_load_sample(0, true).unwrap();
     assert!(
         abort_age >= after_break_age + Duration::from_millis(30),
         "pending abort must keep aging: before={after_break_age:?} after={abort_age:?}"

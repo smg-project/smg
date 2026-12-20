@@ -15,6 +15,7 @@ use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 struct FixedLoads {
     rank: i32,
     record: common::EngineLoad,
+    sampled_at: Instant,
     engine: EngineLink,
 }
 
@@ -22,9 +23,17 @@ impl RankLoads for FixedLoads {
     fn rank_load_with_status(
         &self,
         dp_rank: Option<i32>,
-    ) -> Option<(common::EngineLoad, RankStatus)> {
-        (dp_rank.is_none() || dp_rank == Some(self.rank))
-            .then(|| (self.record.clone(), RankStatus::Reported(Instant::now())))
+    ) -> Option<(common::EngineLoad, SampleMeta)> {
+        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| {
+            (
+                self.record.clone(),
+                (
+                    Some(self.sampled_at),
+                    Duration::ZERO,
+                    tokio::time::Instant::now(),
+                ),
+            )
+        })
     }
 
     fn engine_link(&self) -> &EngineLink {
@@ -51,6 +60,7 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
             prefill_pending_tokens: Some(11),
             ..common::EngineLoad::default()
         },
+        sampled_at: Instant::now(),
         engine: EngineLink::default(),
     });
     assert_eq!(state.engine.output_silence_ms(), None, "a fresh link");
@@ -4879,7 +4889,11 @@ async fn queued_due_records_include_queue_wait_in_age_ms() {
         .expect("two-rank stream");
     let first = read(&mut stream).await;
     assert_eq!(first.dp_rank, Some(0));
-    assert_eq!(record_of(&first).age_ms, 25);
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        (25..75).contains(&first_age),
+        "first due record age should stay near 25ms (got {first_age})"
+    );
 
     tokio::time::sleep(Duration::from_millis(120)).await;
     let second = read(&mut stream).await;
@@ -4930,7 +4944,11 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         .expect("two-rank stream");
     let first = read(&mut stream).await;
     assert_eq!(first.dp_rank, Some(0));
-    assert_eq!(record_of(&first).age_ms, 10);
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        (10..50).contains(&first_age),
+        "rank 0 due age should stay near 10ms (got {first_age})"
+    );
 
     let second = read(&mut stream).await;
     assert_eq!(second.dp_rank, Some(1));
@@ -4954,12 +4972,10 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
             })
         }
 
-        fn load_sample(
-            &self,
-            dp_rank: Option<i32>,
-        ) -> Option<(common::EngineLoad, Option<Instant>)> {
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
             let at = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            self.load(dp_rank).map(|record| (record, Some(at)))
+            self.load(dp_rank)
+                .map(|record| (record, Some(at), tokio::time::Instant::now()))
         }
     }
 
@@ -5008,5 +5024,110 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
     assert_eq!(
         record_of(&refreshed).estimated_running_prefill_tokens,
         Some(1_000.0)
+    );
+}
+
+#[tokio::test]
+async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
+    struct SlowRank1;
+    impl LoadSource for SlowRank1 {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            if rank == 1 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowRank1));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let age_ms = record_of(&first).age_ms;
+    assert!(
+        age_ms >= 110,
+        "rank 0 first due record must include delay after its measurement (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
+    struct SlowBuild;
+    impl LoadSource for SlowBuild {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let measured_at = tokio::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(80));
+            self.load(dp_rank).map(|record| (record, None, measured_at))
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowBuild));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        first_age >= 150,
+        "rank 0 due record must include its own and rank 1's 80ms construction delay (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let second_age = record_of(&second).age_ms;
+    assert!(
+        second_age >= 95,
+        "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
     );
 }

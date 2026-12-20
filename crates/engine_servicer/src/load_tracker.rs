@@ -34,6 +34,7 @@ struct Pending {
     request_id: Arc<str>,
     prompt_tokens: u32,
     rank: i32,
+    submitted_at: Instant,
 }
 
 #[derive(Default)]
@@ -152,6 +153,7 @@ impl LoadTracker {
             request_id: Arc::clone(request_id),
             prompt_tokens,
             rank,
+            submitted_at: tokio::time::Instant::now().into_std(),
         });
         self.signal.bump();
     }
@@ -303,6 +305,19 @@ impl LoadTracker {
             prefill_throughput,
             cache_hit_rate: hit_rate,
         }
+    }
+
+    pub(crate) fn oldest_pending_age(&self, rank: i32) -> (Duration, tokio::time::Instant) {
+        let inner = self.lock();
+        let at = tokio::time::Instant::now();
+        let age = inner
+            .pending
+            .iter()
+            .find(|p| p.rank == rank)
+            .map_or(Duration::ZERO, |p| {
+                at.into_std().saturating_duration_since(p.submitted_at)
+            });
+        (age, at)
     }
 
     #[cfg(test)]

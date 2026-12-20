@@ -83,6 +83,11 @@ use crate::{
 
 const SUPPORTED_TASKS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Connected rank load sample: `Ok((snapshot, received_at, age, measured_at))` once the rank has
+/// reported, or `Err((age, measured_at))` while cold.
+pub type RankLoadSample =
+    Result<(SchedulerLoadSnapshot, std::time::Instant, Duration, Instant), (Duration, Instant)>;
+
 /// An unconfigured vLLM wire keeps the engine's `auto` (xgrammar, every kind); the other wires
 /// judged nothing ahead of their engine and keep that, refusing nothing it would enforce.
 pub(crate) fn default_structured_outputs_support(dialect: ZmqDialect) -> StructuredOutputsSupport {
@@ -2082,7 +2087,7 @@ impl ZmqEngineClient {
     /// The load of the connected engine at index `dp_rank`, its prefill work rebased to now; `None`
     /// when no such engine has reported.
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        let (mut load, received_at, _) = self
+        let (mut load, received_at, _, _) = self
             .has_engine(dp_rank)
             .then(|| self.relay_load_sample(dp_rank, dp_rank))?
             .ok()?;
@@ -2098,29 +2103,22 @@ impl ZmqEngineClient {
         })
     }
 
-    fn relay_load_sample(
-        &self,
-        engine_index: u32,
-        dp_rank: u32,
-    ) -> Result<(SchedulerLoadSnapshot, std::time::Instant, Duration), Duration> {
+    fn relay_load_sample(&self, engine_index: u32, dp_rank: u32) -> RankLoadSample {
         let idle = !self.has_load_heartbeat();
-        let (load, received_at, age) = match &self.backend {
+        let (load, at, age, measured) = match &self.backend {
             ZmqBackend::Vllm(client) => client.engine_load_sample(engine_index, idle),
             ZmqBackend::TokenSpeed(client) => client.engine_load_sample(engine_index, idle),
             ZmqBackend::Sglang(client) => client.engine_load_sample(engine_index, idle),
             ZmqBackend::Trtllm(client) => client.engine_load_sample(engine_index, idle),
         }?;
-        Ok((Self::snapshot_of(dp_rank, load), received_at, age))
+        Ok((Self::snapshot_of(dp_rank, load), at, age, measured))
     }
 
     /// Connected engine load at `dp_rank` (resolved through TokenSpeed's handshake rank table when
-    /// running on TokenSpeed) paired with its receipt time and sample age, its prefill work left as
-    /// sampled for the reader to decay over that age (`Some(Err(age))` while connected but
-    /// unreported, `None` when no connected engine matches `dp_rank`).
-    pub fn rank_load_sample_by_rank(
-        &self,
-        dp_rank: u32,
-    ) -> Option<Result<(SchedulerLoadSnapshot, std::time::Instant, Duration), Duration>> {
+    /// running on TokenSpeed) paired with its receipt time, sample age, and measurement instant,
+    /// its prefill work left as sampled for the reader to decay (`Some(Err((age, measured_at)))`
+    /// while connected but unreported, `None` when no connected engine matches `dp_rank`).
+    pub fn rank_load_sample_by_rank(&self, dp_rank: u32) -> Option<RankLoadSample> {
         let index = if let ZmqBackend::TokenSpeed(_) = &self.backend {
             self.engine_index_of_rank(dp_rank)?
         } else {
@@ -2139,7 +2137,7 @@ impl ZmqEngineClient {
     /// [`Self::rank_load`] for the rank a pin reaches, resolved on TokenSpeed through the handshake
     /// rank table.
     pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        let (mut load, received_at, _) = self.rank_load_sample_by_rank(dp_rank)?.ok()?;
+        let (mut load, received_at, _, _) = self.rank_load_sample_by_rank(dp_rank)?.ok()?;
         load.rebase_prefill_work(received_at, std::time::Instant::now());
         Some(load)
     }
@@ -3777,7 +3775,7 @@ mod tests {
                 let (_, received_at) = client.engine_load_observation(index).unwrap();
                 assert_eq!(by_rank.loads[pin].sampled_at, Some(received_at));
             }
-            let (sampled, sample_received_at, _) = client
+            let (sampled, sample_received_at, _, _) = client
                 .rank_load_sample_by_rank(0)
                 .expect("connected rank 0")
                 .expect("reported rank 0");
@@ -5132,7 +5130,7 @@ mod tests {
         let loads = client.get_loads();
         assert_eq!(loads.loads.len(), 1);
         client.meta.engines_compared.store(0, Ordering::Relaxed);
-        let (sampled, _, _) = client
+        let (sampled, _, _, _) = client
             .rank_load_sample_by_rank(0)
             .expect("connected rank 0")
             .expect("rank 0 load sample");

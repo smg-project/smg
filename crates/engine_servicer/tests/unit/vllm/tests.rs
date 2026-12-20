@@ -7630,7 +7630,7 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
 }
 
 #[tokio::test]
-async fn unindexed_engine_pushed_placeholder_preserves_queued_work() {
+async fn unindexed_engine_pushed_placeholder_ages_while_pending() {
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
     let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
@@ -7643,21 +7643,166 @@ async fn unindexed_engine_pushed_placeholder_preserves_queued_work() {
     let (mut engine_in, _engine_out) = engine.split();
     let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
 
-    let _pending = client
+    let pending = client
         .generate(generate_request("u1", true, Vec::new()))
         .await
         .expect("generate on unindexed engine")
         .into_inner();
     recv_add(&mut engine_in).await;
 
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("unindexed placeholder");
-    assert_eq!(pushed.age_ms, 0);
+    assert!(
+        pushed.age_ms >= 100,
+        "pending opaque engine placeholder must age from its first submission: {pushed:?}"
+    );
     assert_eq!(pushed.dp_rank_count, Some(0));
     assert_eq!(
         pushed.waiting_uncached_tokens,
-        Some(3),
-        "undated fallback placeholder for unindexed engine must preserve queued work: {pushed:?}"
+        Some(0),
+        "dated placeholder for unindexed engine must zero waiting_uncached_tokens: {pushed:?}"
     );
 
+    let polled = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    assert_eq!(polled.loads[0].num_waiting_uncached_tokens, 3);
+
+    drop(pending);
+    wait_until(|| kv_events::LoadSource::load(&source, Some(0)).is_some_and(|l| l.age_ms == 0))
+        .await;
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn staggered_grouped_indexed_and_opaque_vllm_ranks_do_not_double_count_pending_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 2;
+    cfg.model.data_parallel_size = 2;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let (eng1, eng2) = tokio::join!(
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(1),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 1,
+                kv_cache_size_tokens: Some(32_000),
+                ..ready_response()
+            },
+        ),
+        connect_to_frontend(
+            &handshake,
+            EngineId::from(b"opaque-r2"),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 2,
+                kv_cache_size_tokens: Some(64_000),
+                ..ready_response()
+            },
+        ),
+    );
+    let (mut eng1_in, _eng1_out) = eng1.expect("indexed rank 1").split();
+    let (mut eng2_in, mut eng2_out) = eng2.expect("opaque rank 2").split();
+    wait_until(|| server.engine_ready()).await;
+
+    async fn next_add(rx: &mut MockEngineInput) -> String {
+        loop {
+            match rx.recv().bounded().await.unwrap() {
+                EngineInbound::Add(req) => return req.request_id,
+                EngineInbound::StartDpWave { .. } => continue,
+                other => panic!("expected Add, got {other:?}"),
+            }
+        }
+    }
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
+
+    let mut pinned = generate_request("r1", true, Vec::new());
+    pinned.data_parallel_rank = Some(1);
+    let s1 = client
+        .generate(pinned)
+        .await
+        .expect("pinned cold rank 1")
+        .into_inner();
+    assert_eq!(next_add(&mut eng1_in).await, "r1");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let before_r2 = Instant::now();
+    let mut unpinned = generate_request("r2", true, Vec::new());
+    if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = unpinned.input.as_mut() {
+        tokenized.input_ids = vec![42; 4_000];
+    }
+    let mut s2 = client
+        .generate(unpinned)
+        .await
+        .expect("unpinned opaque rank 2")
+        .into_inner();
+    assert_eq!(next_add(&mut eng2_in).await, "r2");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let r1_pushed = kv_events::LoadSource::load(&source, Some(1)).expect("cold rank 1");
+    let r2_pushed = kv_events::LoadSource::load(&source, Some(2)).expect("opaque rank 2");
+    let r2_ceiling = u32::try_from(before_r2.elapsed().as_millis()).unwrap() + 10;
+    assert!(
+        r1_pushed.age_ms >= 200,
+        "cold indexed rank 1 must age from t0: {r1_pushed:?}"
+    );
+    assert_eq!(r1_pushed.waiting_uncached_tokens, Some(0));
+    assert!(
+        r2_pushed.age_ms >= 100 && r2_pushed.age_ms <= r2_ceiling,
+        "opaque rank 2 must age from its first pending submission at t1 (bound {r2_ceiling}): {r2_pushed:?}"
+    );
+    assert_eq!(
+        r2_pushed.waiting_uncached_tokens,
+        Some(0),
+        "dated opaque placeholder must zero waiting_uncached_tokens so grouped aggregate does not double-count: {r2_pushed:?}"
+    );
+    assert_eq!(r2_pushed.dp_rank_count, Some(0));
+
+    let polled = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let by_rank: Vec<(i32, i32)> = polled
+        .loads
+        .iter()
+        .map(|l| (l.dp_rank, l.num_waiting_uncached_tokens))
+        .collect();
+    assert_eq!(by_rank, vec![(1, 3), (2, 4_000)]);
+
+    eng2_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "r2".into(),
+                new_token_ids: vec![10],
+                ..Default::default()
+            }],
+            scheduler_stats: None,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        chunk_tokens(s2.message().bounded().await.unwrap().unwrap()),
+        vec![10]
+    );
+    let r2_after = kv_events::LoadSource::load(&source, Some(2)).expect("opaque rank 2 after");
+    assert_eq!(
+        r2_after.age_ms, 0,
+        "opaque rank 2 must reset age_ms once no pending submissions remain: {r2_after:?}"
+    );
+
+    drop(s1);
+    drop(s2);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
