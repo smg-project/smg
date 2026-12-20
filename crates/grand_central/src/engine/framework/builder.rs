@@ -6,11 +6,13 @@ use std::sync::Arc;
 use super::{Binding, Engine, Profile};
 use crate::{
     document::spec::Needs,
+    policies::consistent_hashing::SharedRing,
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
 pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
+    own_rings: Vec<Option<SharedRing>>,
     max_report_age_ms: Option<u64>,
     sent_credits: Vec<Arc<DispatchCredit>>,
     sent_of: Vec<Option<usize>>,
@@ -24,6 +26,7 @@ impl EngineBuilder {
         let _ = stage_table;
         Self {
             profiles: Vec::new(),
+            own_rings: Vec::new(),
             max_report_age_ms,
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
@@ -57,7 +60,12 @@ impl EngineBuilder {
         self.profiles.len()
     }
 
-    pub(crate) fn push(&mut self, profile: Profile, asked: Option<Arc<DispatchCredit>>) {
+    pub(crate) fn push(
+        &mut self,
+        profile: Profile,
+        asked: Option<Arc<DispatchCredit>>,
+        ring: Option<SharedRing>,
+    ) {
         let read = asked.map(|asked| {
             let listed = |count: &Arc<DispatchCredit>| Arc::ptr_eq(count, &asked);
             match self.sent_credits.iter().position(listed) {
@@ -69,6 +77,7 @@ impl EngineBuilder {
             }
         });
         self.sent_of.push(read);
+        self.own_rings.push(ring);
         self.profiles.push(profile);
     }
 }
@@ -87,6 +96,7 @@ impl Engine {
         needs: Needs,
     ) -> Self {
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
+        engine.own_rings = build.own_rings;
         engine.max_report_age_ms = build.max_report_age_ms;
         engine.sent_credits = build.sent_credits;
         engine.count_sends();

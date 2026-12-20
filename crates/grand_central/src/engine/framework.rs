@@ -39,7 +39,9 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
+        consistent_hashing::{LentRing, SharedRing},
+        prefix_hash::HeadRule,
+        random::Random,
         round_robin::RoundRobin,
     },
     stages::{
@@ -5392,6 +5394,7 @@ fn live_reader_beside(bindings: &[Binding], at: usize, named_by: &[NamedBy]) -> 
 #[derive(Debug)]
 pub struct Engine {
     profiles: Vec<Arc<Profile>>,
+    own_rings: Vec<Option<SharedRing>>,
     #[cfg(feature = "in-process")]
     born: Vec<u64>,
     bindings: Vec<Entry>,
@@ -6936,6 +6939,7 @@ impl Engine {
             keepers,
             takers,
             sent_credits: Vec::new(),
+            own_rings: Vec::new(),
             one_whole_count: false,
             tells: Tells::Whole,
             #[cfg(feature = "in-process")]
@@ -7112,6 +7116,7 @@ impl Engine {
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
+            self.own_rings[at] = standing.own_rings.get(stood).and_then(Clone::clone);
             self.born[at] = standing.born[stood];
         }
     }
@@ -9257,8 +9262,10 @@ impl Engine {
         }
         let first = marks.first();
         if first != 0 {
-            if first & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty() {
-                if marks.engines() {
+            if first & (Marks::ENGINES | Marks::OWNS) != 0
+                && (!pool.engines.is_empty() || pool.places.is_some())
+            {
+                if marks.engines() && !pool.engines.is_empty() {
                     return run_engines(self, index, facts, pool, set, cx, buf);
                 }
                 if marks.owns() && facts.ring_key() != 0 {
@@ -9430,8 +9437,8 @@ impl Engine {
             return Some(self.shadow_session_affinity(index, facts, pool, set, cx, scratch));
         }
         let buf = &mut scratch.single;
-        if !pool.engines.is_empty() {
-            if marks.engines() {
+        if !pool.engines.is_empty() || pool.places.is_some() {
+            if marks.engines() && !pool.engines.is_empty() {
                 return Some(run_engines(self, index, facts, pool, set, cx, buf));
             }
             if marks.owns() && facts.ring_key() != 0 {

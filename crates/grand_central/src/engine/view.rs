@@ -1945,7 +1945,11 @@ impl<'a> Engines<'a> {
         if ends.last().is_some_and(|&end| end as usize == rows.len()) {
             Self { pool, rows, ends }
         } else {
-            Self::default()
+            Self {
+                pool,
+                rows: &[],
+                ends: &[],
+            }
         }
     }
 

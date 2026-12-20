@@ -867,3 +867,53 @@ fn the_size_of_a_block_changes_no_pick_under_a_preset_that_reads_no_block() {
         }
     }
 }
+
+#[test]
+fn an_unlent_ring_walks_on_demand_after_learning_the_pool() {
+    let engine = preset("consistent_hashing");
+    let fresh = preset("consistent_hashing");
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let _ = decided(&engine, &keyed(1, &members));
+    for key in 1..=32u64 {
+        let decision = decided(&engine, &keyed(key, &members)).decision;
+        let pick = decision.pick().expect("a pick");
+        assert!(
+            pick.trace.drew_first(),
+            "key {key}: steady-state unlent ring must walk on demand"
+        );
+        let expected = targets(&decided(&fresh, &keyed(key, &members)).decision);
+        assert_eq!(targets(&decision), expected, "key {key}");
+    }
+    let gone = targets(&decided(&engine, &keyed(7, &members)).decision)[0];
+    engine.forget(list[gone.0 as usize].url());
+    let after = decided(&engine, &keyed(7, &members)).decision;
+    assert_ne!(targets(&after)[0].1, gone.1, "departed owner is skipped");
+    let twice: Arc<[Arc<dyn Worker>]> = list.iter().chain([&list[0]]).cloned().collect();
+    let twice = PublishedList::new(twice);
+    let _ = decided(&engine, &keyed(1, &twice));
+    let dup = decided(&engine, &keyed(2, &twice)).decision;
+    assert!(
+        !dup.pick().expect("a pick").trace.drew_first(),
+        "duplicate ids must fall back to the whole pass"
+    );
+    let mut next = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    next.generation = 2;
+    let applied = AppliedSpec::validate(&next).expect("validates");
+    engine.apply(applied).expect("applies");
+    let after_stale = decided(&engine, &keyed(7, &members)).decision;
+    assert_ne!(targets(&after_stale)[0].1, gone.1, "fence survives reload");
+    let remaining: Arc<[Arc<dyn Worker>]> = list
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != gone.0 as usize)
+        .map(|(_, w)| Arc::clone(w))
+        .collect();
+    let live_members = PublishedList::new(remaining);
+    let _ = decided(&engine, &keyed(1, &live_members));
+    let reloaded = decided(&engine, &keyed(5, &live_members)).decision;
+    assert!(
+        reloaded.pick().expect("a pick").trace.drew_first(),
+        "reloaded generation keeps on-demand own-ring walk"
+    );
+}

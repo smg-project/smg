@@ -331,6 +331,11 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn membership_epoch(&self) -> u64 {
+        self.clock.membership_epoch()
+    }
+
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);
@@ -622,7 +627,7 @@ pub struct PoolRecords {
     carrying: Box<[Cut]>,
     engine_rows: Box<[u32]>,
     engine_ends: Box<[u32]>,
-    number: u32,
+    pub(crate) number: u32,
     generation: u64,
     signals: Arc<[SignalColumn]>,
     reported: ArcSwapOption<Reported>,
