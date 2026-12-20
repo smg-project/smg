@@ -269,9 +269,10 @@ fn wake_leave_and_sweep_prune_empty_entries_while_preserving_booked_turns() {
 
     spec.pool().free.set(0);
     let t3 = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
-    assert!(tickets
-        .waited(t3, &spec, now + TERMS.queue_timeout)
-        .is_some());
+    assert!(matches!(
+        tickets.waited(t3, &spec, now + TERMS.queue_timeout),
+        Waited::Hint(_)
+    ));
     assert!(tickets.file.lock().held.is_empty());
     assert!(!spec.pool().waits.get());
     tickets.sweep(&spec, now + TERMS.queue_timeout + DISPATCH_TTL);
@@ -517,5 +518,146 @@ fn filed_back_without_lent_room_prunes_empty_order() {
     assert!(
         engine.tickets.file.lock().held.is_empty(),
         "filed_back with lent=None must prune emptied order and held"
+    );
+}
+
+#[test]
+fn stale_waited_racing_reload_clears_current_room_waits() {
+    let now = Instant::now();
+    let before = Spec::of(0);
+    let tickets = Tickets::default();
+    let turned = held(tickets.admit(&asked(-100, 1), before.pool(), &before, now));
+    let waiting = held(tickets.admit(&asked(-100, 2), before.pool(), &before, now));
+    before.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, before.pool(), now);
+    assert_eq!(stands(&tickets, turned), Some(Wait::Now));
+    assert_eq!(stands(&tickets, waiting), None);
+
+    let after = Spec::default()
+        .later()
+        .with(ADMISSION, MODEL, Pool::with_room(0));
+    tickets.pushing().applied(&after, now);
+    assert!(
+        after.pool().waits.get(),
+        "reload keeps waiting ticket on new room"
+    );
+
+    let late = now + TERMS.queue_timeout;
+    assert_eq!(tickets.waited(waiting, &before, late), Waited::Earlier);
+    assert!(matches!(
+        tickets.waited(waiting, &after, late),
+        Waited::Hint(_)
+    ));
+    assert!(tickets.give_up(turned, &after, late));
+    assert!(tickets.file.lock().held.is_empty());
+    assert!(
+        !after.pool().waits.get(),
+        "stale waited racing reload must not leave current room WAITS flag set"
+    );
+}
+
+#[test]
+fn draining_oversized_orders_rejects_tombstoned_spare() {
+    struct ManyModels(Vec<(String, Pool)>);
+    impl Rooms for ManyModels {
+        type Room<'a> = &'a Pool;
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<&'a Pool> {
+            (admission == ADMISSION)
+                .then(|| self.0.iter().find(|(m, _)| m == model).map(|(_, p)| p))
+                .flatten()
+        }
+        fn number(&self) -> u64 {
+            0
+        }
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let now = Instant::now();
+    let pool_with = || Pool {
+        terms: Terms {
+            queue_size: 256,
+            ..TERMS
+        },
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 256,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        }]),
+        ..Pool::with_room(0)
+    };
+    let rooms = ManyModels(
+        (0..56_u64)
+            .map(|i| (format!("m_{i}"), pool_with()))
+            .collect(),
+    );
+    let tickets = Tickets::default();
+    let mut ids = Vec::new();
+    for (i, (model, pool)) in rooms.0.iter().enumerate() {
+        let req = Asked {
+            model,
+            ..asked(-100, i as u64 + 1)
+        };
+        ids.push(held(tickets.admit(&req, pool, &rooms, now)));
+    }
+    assert_eq!(tickets.file.lock().held[ADMISSION].orders.len(), 56);
+    for id in ids {
+        assert!(tickets.give_up(id, &rooms, now));
+    }
+    let file = tickets.file.lock();
+    assert!(file.held.is_empty());
+    assert!(
+        file.spare_held.orders.is_none(),
+        "oversized drained orders map must not be cached in spare_held (cap={:?})",
+        file.spare_held.orders.as_ref().map(FxHashMap::capacity)
+    );
+}
+
+#[test]
+fn draining_oversized_rings_rejects_tombstoned_spare() {
+    let now = Instant::now();
+    let fair_pool = Pool {
+        terms: Terms {
+            queue_size: 200,
+            ..TERMS
+        },
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 200,
+            queue_order: QueueOrder::TenantFair,
+            reserved_share: 0.0,
+        }])
+        .over([-100]),
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, fair_pool);
+    let tickets = Tickets::default();
+    let mut ids = Vec::new();
+    for i in 1..=112_u64 {
+        let req = Asked {
+            tenant: 1,
+            ..asked(-100, i)
+        };
+        ids.push(held(tickets.admit(&req, spec.pool(), &spec, now)));
+    }
+    assert_eq!(
+        tickets.file.lock().held[ADMISSION].orders[MODEL]
+            .tenants
+            .as_deref()
+            .map(tenant_fair::Rings::len),
+        Some(112)
+    );
+    for id in ids {
+        assert!(tickets.give_up(id, &spec, now));
+    }
+    let file = tickets.file.lock();
+    assert!(file.held.is_empty());
+    assert!(
+        file.spare_held.rings.is_none(),
+        "oversized drained rings must not be cached in spare_held"
     );
 }

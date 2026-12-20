@@ -43,7 +43,7 @@ fn a_longest_wait_counts_the_wait_the_ticket_was_issued() {
     let unwatched = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
     let wait = TERMS.queue_timeout;
     let hint = tickets.waited(late, &spec, now + wait + Duration::from_millis(3));
-    assert!(hint.is_some(), "its longest wait passed");
+    assert!(matches!(hint, Waited::Hint(_)), "its longest wait passed");
     assert_eq!(ended(spec.pool()), [(-100, TicketEnd::Waited, wait)]);
     tickets.sweep(&spec, now + wait + DISPATCH_TTL);
     assert!(tickets.waiter(unwatched).is_none(), "the upkeep took it");
@@ -219,7 +219,10 @@ fn a_ticket_that_leaves_ahead_of_the_push_counts_its_end_under_its_name() {
     let after = Spec::default().later();
     tickets.give_up(given_up, &after, now + Duration::from_secs(2));
     let late = now + TERMS.queue_timeout;
-    assert!(tickets.waited(waited, &after, late).is_some());
+    assert!(matches!(
+        tickets.waited(waited, &after, late),
+        Waited::Hint(_)
+    ));
     tickets.sweep(&after, late + DISPATCH_TTL);
     assert!(tickets.waiter(unread).is_none(), "the upkeep took it");
     let named = |band, end, secs| (ADMISSION.to_owned(), band, end, Duration::from_secs(secs));
