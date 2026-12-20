@@ -1819,32 +1819,54 @@ impl ChainIndex {
             return false;
         }
         refs.sort_unstable_by_key(|at| at.run);
+        let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
+        let mut rest = refs.as_slice();
+        while let Some((first, tail)) = rest.split_first() {
+            let run = first.run;
+            if run != GONE {
+                prefetch_read(std::ptr::from_ref(self.slab.run(run)));
+            }
+            let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
+                (tail, &[][..])
+            } else {
+                let count = tail.iter().take_while(|at| at.run == run).count();
+                tail.split_at(count)
+            };
+            groups.push((*first, same));
+            rest = next;
+        }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
         let mut work: Vec<Removal> = Vec::new();
         let mut freed = FreedRuns::Empty;
         let mut forgot = false;
-        let mut rest = refs.as_slice();
-        while let Some((first, tail)) = rest.split_first() {
-            let run = first.run;
-            let count = tail.iter().take_while(|at| at.run == run).count();
-            let (same, next) = tail.split_at(count);
+        for &(first, same) in groups.as_slice().iter().rev() {
             offsets.clear();
             offsets.push(first.offset);
             offsets.extend(same.iter().map(|at| at.offset));
-            forgot |= self.remove_from_run(worker, run, None, &mut offsets, &mut work, &mut freed);
+            forgot |=
+                self.remove_from_run(worker, first.run, None, &mut offsets, &mut work, &mut freed);
             self.recycle(&mut freed);
-            rest = next;
+            if !work.is_empty() {
+                forgot |= self.drain_forwarded(worker, &mut work, &mut freed);
+            }
         }
+        forgot
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_forwarded(&self, worker: u32, work: &mut Vec<Removal>, freed: &mut FreedRuns) -> bool {
+        let mut forgot = false;
         while let Some(mut removal) = work.pop() {
             forgot |= self.remove_from_run(
                 worker,
                 removal.run,
                 removal.generation,
                 &mut removal.offsets,
-                &mut work,
-                &mut freed,
+                work,
+                freed,
             );
-            self.recycle(&mut freed);
+            self.recycle(freed);
         }
         forgot
     }

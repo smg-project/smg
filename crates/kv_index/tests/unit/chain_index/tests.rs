@@ -2626,7 +2626,7 @@ fn a_removal_over_two_runs_forgets_the_worker_whichever_run_it_reads_first() {
 #[test]
 fn inline_two_handles_empty_inline_spill_and_repeated_drains() {
     let mut list: InlineTwo<u32> = InlineTwo::Empty;
-    assert_eq!(list.as_slice(), &[]);
+    assert_eq!(list.as_slice(), &[] as &[u32]);
     let mut out = Vec::new();
     list.drain_into(|x| out.push(x));
     assert!(out.is_empty());
@@ -2635,7 +2635,7 @@ fn inline_two_handles_empty_inline_spill_and_repeated_drains() {
     assert_eq!(list.as_slice(), &[10]);
     list.drain_into(|x| out.push(x));
     assert_eq!(out, vec![10]);
-    assert_eq!(list.as_slice(), &[]);
+    assert_eq!(list.as_slice(), &[] as &[u32]);
     out.clear();
     list.drain_into(|x| out.push(x));
     assert!(out.is_empty());
@@ -2645,7 +2645,7 @@ fn inline_two_handles_empty_inline_spill_and_repeated_drains() {
     assert_eq!(list.as_slice(), &[20, 30]);
     list.drain_into(|x| out.push(x));
     assert_eq!(out, vec![20, 30]);
-    assert_eq!(list.as_slice(), &[]);
+    assert_eq!(list.as_slice(), &[] as &[u32]);
     out.clear();
     list.drain_into(|x| out.push(x));
     assert!(out.is_empty());
@@ -2656,7 +2656,7 @@ fn inline_two_handles_empty_inline_spill_and_repeated_drains() {
     assert_eq!(list.as_slice(), &[1, 2, 3, 4, 5]);
     list.drain_into(|x| out.push(x));
     assert_eq!(out, vec![1, 2, 3, 4, 5]);
-    assert_eq!(list.as_slice(), &[]);
+    assert_eq!(list.as_slice(), &[] as &[u32]);
     out.clear();
     list.drain_into(|x| out.push(x));
     assert!(out.is_empty());
@@ -2928,4 +2928,83 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
         &mut freed,
     ));
     assert_eq!(dead_offsets, vec![3, 1]);
+}
+
+#[test]
+fn removing_deep_segmented_chain_in_one_batch_avoids_deep_recursion() {
+    let depth = 2_000usize;
+    let lengths = vec![1usize; depth];
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let words_before = words_in_use(&index);
+    let mut map = ChainBlockMap::default();
+    let (_, blocks) = build_segmented_chain(&index, w, &mut map, 70, &lengths);
+    let stats_before = index.stats();
+    assert_eq!(stats_before.runs_live, depth);
+    let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
+
+    let (index, map) = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            index.apply_removed(w, &all, &mut map);
+            (index, map)
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    assert!(map.is_empty());
+    let stats_after = index.stats();
+    assert_eq!(stats_after.runs_live, 0);
+    assert_eq!(stats_after.runs_died, stats_before.runs_died + depth);
+    assert_eq!(stats_after.runs_free, stats_before.runs_free + depth);
+    assert_eq!(words_in_use(&index), words_before);
+    assert!(index.debug_blocks().is_empty());
+}
+
+#[test]
+fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let chain_a: Vec<ContentHash> = (0..4).map(|p| content(71, p)).collect();
+    let chain_b: Vec<ContentHash> = (0..4).map(|p| content(72, p)).collect();
+    let blocks_a = blocks_of(&chain_a);
+    let blocks_b = blocks_of(&chain_b);
+    let mut reference = ReferenceIndexer::new();
+
+    index
+        .apply_stored(w, &blocks_a, None, &mut map)
+        .expect("store a");
+    reference
+        .apply_stored(w, &blocks_a, None)
+        .expect("ref store a");
+    index
+        .apply_stored(w, &blocks_b, None, &mut map)
+        .expect("store b");
+    reference
+        .apply_stored(w, &blocks_b, None)
+        .expect("ref store b");
+
+    index.apply_removed(w, &[blocks_b[1].seq_hash], &mut map);
+    reference.apply_removed(w, &[blocks_b[1].seq_hash]);
+    assert_eq!(index.stats().runs_free, 0);
+
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let batch = [
+        blocks_a[1].seq_hash,
+        blocks_b[2].seq_hash,
+        blocks_b[3].seq_hash,
+    ];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+
+    assert_eq!(index.worker_block_count(w), 4);
+    assert_eq!(map.len(), 4);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
+    assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }
