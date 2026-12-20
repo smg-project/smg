@@ -1,14 +1,3 @@
-//! The arguments object a tagged assembler writes, one `ToolCallArguments` fragment at a time.
-//!
-//! A tagged syntax writes no JSON: the assembler does, and every fragment carries as its source
-//! the output bytes it accounts for. [`Object`] keeps that bookkeeping in one place, the bytes
-//! carried for the next event's source and the members written so far, and writes what every
-//! object needs: `{` before the first member and `, ` before every other, `}` or `{}` at the
-//! close, the carried bytes dropped as the template's wrapping before a report or reported
-//! themselves. For the assemblers that type a value by the request's tools it also writes the
-//! member: a declared string streamed from its first fragment and closed with its quote, a string
-//! that may be null held until its text says, any other value written whole at its close.
-
 use std::borrow::Cow;
 
 use crate::{
@@ -19,7 +8,6 @@ use crate::{
     },
 };
 
-/// How a value is written, decided when it opens.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Mode {
     /// A declared string, pushed piece by piece once its opening fragment is out.
@@ -30,21 +18,16 @@ pub(super) enum Mode {
     Undecided,
 }
 
-/// The arguments object of the call at `index`, as it is written.
 #[derive(Clone, Debug)]
 pub(super) struct Object {
     pub(super) index: u32,
-    /// Bytes no event has accounted for yet, in order; the next event takes them as its source.
-    /// An assembler that holds a name or a value by its position in here (a whole value, up to
-    /// its close) writes or reports it before any other event takes the bytes: no position
-    /// outlives the bytes it points into.
+    /// An assembler that holds a value by its position in here writes or reports it before any
+    /// other event takes the bytes: no position outlives the bytes it points into.
     pub(super) carried: String,
-    /// Members written so far.
     written: u32,
 }
 
 impl Object {
-    /// An empty object for the call at `index`, nothing carried.
     pub(super) fn new(index: u32) -> Self {
         Self {
             index,
@@ -53,12 +36,10 @@ impl Object {
         }
     }
 
-    /// Whether no member was written yet.
     pub(super) fn is_empty(&self) -> bool {
         self.written == 0
     }
 
-    /// `{` before the first member, `, ` before every other.
     fn separator(&self) -> &'static str {
         if self.written == 0 {
             "{"
@@ -67,7 +48,6 @@ impl Object {
         }
     }
 
-    /// A fragment of the arguments, with `source` as the bytes it accounts for.
     pub(super) fn push_fragment<'d>(
         &self,
         json: impl Into<Cow<'d, str>>,
@@ -81,30 +61,19 @@ impl Object {
         });
     }
 
-    /// `}` after the members, or `{}` when there were none, with `source` as its bytes.
     pub(super) fn close<'d>(&mut self, source: Text<'d>, out: &mut Events<'d>) {
         let json = if self.written == 0 { "{}" } else { "}" }.to_string();
         self.push_fragment(json, source, out);
     }
 
-    /// The carried bytes refused ([`refuse`](super::refuse)): a `Malformed` event of no bytes
-    /// with `why`, then the bytes as `Dropped { MalformedCall }`; nothing when none.
     pub(super) fn refuse(&mut self, why: MalformedReason, out: &mut Events) {
         super::refuse(std::mem::take(&mut self.carried), why, out);
     }
 
-    /// Whitespace carried before text that is reported: the template's, after a tag the syntax
-    /// read, dropped so the report holds only the text (after text released already an assembler
-    /// keeps it with the report instead); nothing when none.
     pub(super) fn drop_carried(&mut self, out: &mut Events) {
         crate::event::drop_carried(std::mem::take(&mut self.carried), out);
     }
 
-    /// The next bytes of the value under `key`, whose text starts at `start` in the carried
-    /// bytes, by its `mode`: a whole value is carried to its close; a string that may be null is
-    /// carried until its text rules the null words out, then opened and streamed; a declared
-    /// string is streamed as it arrives. The bytes are the delta's (`Cow::Borrowed`, which a
-    /// streamed piece's fragment keeps) or the assembler's own (`Cow::Owned`: bytes it held).
     pub(super) fn value_bytes<'d>(
         &mut self,
         key: &str,
@@ -122,7 +91,6 @@ impl Object {
                 self.carried.push_str(&text);
                 let so_far = &self.carried[start..];
                 if !NULL_WORDS.iter().any(|word| word.starts_with(so_far)) {
-                    // Not null after all: open the string and stream what arrived.
                     let arrived = self.carried.split_off(start);
                     *mode = Mode::Streaming { opened: false };
                     self.stream(key, mode, Cow::Owned(arrived), out);
@@ -132,11 +100,6 @@ impl Object {
         }
     }
 
-    /// A piece of the streamed string under `key`: the member opens on the first, `{"key": "` or
-    /// `, "key": "` with the carried bytes as its source; every piece is pushed as its own
-    /// source. A piece of the delta reaches its fragment borrowed, text and source alike, as the
-    /// JSON syntax's fragments do; its text is escaped into a copy where a character needs it,
-    /// and a piece the assembler held is the fragment's own.
     fn stream<'d>(&mut self, key: &str, mode: &mut Mode, text: Cow<'d, str>, out: &mut Events<'d>) {
         let Mode::Streaming { opened } = mode else {
             return;
@@ -165,7 +128,6 @@ impl Object {
         self.push_fragment(json, source, out);
     }
 
-    /// A member written whole: `"key": json` after the separator, counted as written.
     pub(super) fn member(&mut self, key: &str, json: &str) -> String {
         let mut member = String::with_capacity(key.len() + json.len() + 8);
         member.push_str(self.separator());
@@ -176,7 +138,6 @@ impl Object {
         member
     }
 
-    /// The value closed: `fragment`, with the carried bytes and the closing `tag` as its source.
     pub(super) fn close_member(&mut self, fragment: String, tag: &str, out: &mut Events) {
         let mut source = std::mem::take(&mut self.carried);
         source.push_str(tag);
@@ -267,7 +228,6 @@ mod tests {
         object.drop_carried(&mut out);
         object.carried.push('x');
         object.refuse(MalformedReason::TextBetweenTags, &mut out);
-        // Refused: the counted event of no bytes, then the bytes as the model's failed call.
         assert_eq!(
             fragments(&out),
             vec![

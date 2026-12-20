@@ -1,7 +1,3 @@
-//! Native Kubernetes Gateway API runtime. The controller, leader election, watchers and dynamic
-//! listeners share one shutdown token. [`GatewayApiRuntimeOptions::from_router_config`] scopes
-//! namespaced watches to the target Gateway's namespace and requests to its listeners.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
@@ -88,34 +84,22 @@ pub enum GatewayApiRuntimeError {
 
 const BIND_RETRY_MIN: Duration = Duration::from_secs(1);
 const BIND_RETRY_MAX: Duration = Duration::from_secs(30);
-/// Extra time past the listener drain budget that shutdown waits for tasks.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct GatewayApiRuntimeOptions {
-    /// Controller name matched on `GatewayClass.spec.controllerName`.
     pub controller_name: String,
-    /// Watch namespaced resources in this namespace, or all namespaces for `None`.
     pub namespace: Option<String>,
-    /// GatewayClass name (used to derive the default leader-election Lease name).
     pub gateway_class_name: String,
-    /// Optional Gateway name (used to derive the default leader-election Lease name).
     pub gateway_name: Option<String>,
-    /// Restrict binding and matching to `<namespace>/<name>`. `None` considers all listeners.
     pub target_gateway: Option<ObjectKey>,
-    /// Optional explicit Lease name for leader-elected status writes.
     pub lease_name: Option<String>,
     /// Lease namespace defaults to `namespace`, then nonempty `POD_NAMESPACE`, then `"default"`.
     pub lease_namespace: Option<String>,
-    /// Opt-in watch for TLS `Secret` resources (listener certs and backend client certs).
     pub watch_secrets: bool,
-    /// Opt into `BackendTLSPolicy` and CA `ConfigMap` watches. Both backend policies and
-    /// `Gateway.spec.tls.frontend` client certificate validation use these CA maps.
     pub watch_backend_tls: bool,
-    /// Opt-in watch for cluster `Namespace` labels (`allowedRoutes.namespaces.from: Selector`).
     pub watch_namespace_labels: bool,
-    /// Addresses published in `Gateway.status.addresses`. When empty, existing
-    /// addresses written by external controllers are left untouched.
+    /// When empty, existing addresses written by external controllers are left untouched.
     pub gateway_addresses: Vec<GatewayStatusAddress>,
     /// SMG's own Kubernetes Service accepted as `InferencePool.spec.endpointPickerRef`
     /// (for GAIE <=v1.5 pools where the field is required).
@@ -123,12 +107,9 @@ pub struct GatewayApiRuntimeOptions {
     /// Ports reserved for static SMG listeners (data, admin, probe, metrics, mesh)
     /// that dynamic Gateway API listeners must never attempt to bind.
     pub reserved_ports: BTreeSet<u16>,
-    /// Listener bind, timeout, connection-limit, and drain settings.
     pub listener_config: ListenerSetConfig,
     pub dispatcher_config: GatewayApiDispatcherConfig,
     pub service_proxy_config: ServiceProxyConfig,
-    /// Process-local policies for registration probes, health checks and load reads.
-    /// See [`GatewayApiRuntime::pool_backend_tls`] for publication order.
     pub pool_backend_tls: Arc<PoolBackendTlsRegistry>,
 }
 
@@ -157,7 +138,6 @@ impl Default for GatewayApiRuntimeOptions {
 }
 
 impl GatewayApiRuntimeOptions {
-    /// Require a target Gateway and reserve the static listener ports.
     pub fn from_router_config(
         router_config: &RouterConfig,
         bind_ip: IpAddr,
@@ -246,7 +226,6 @@ impl GatewayApiRuntimeOptions {
     }
 }
 
-/// Bindings from [`plan_listeners`] across all Gateways with no reserved ports.
 pub fn snapshot_to_listener_bindings(state: &CompiledGatewayState) -> Vec<ListenerBinding> {
     snapshot_to_listener_bindings_filtered(state, None, &BTreeSet::new())
 }
@@ -259,13 +238,8 @@ fn snapshot_to_listener_bindings_filtered(
     plan_listeners(state, target_gateway, reserved_ports).0
 }
 
-/// Use the same listeners for bindings and dispatch. Filter by `target_gateway` when set and
-/// skip reserved ports and ports mixing HTTP and HTTPS. Merge HTTPS hostnames into one SNI
-/// table per port. A port with no valid certificate and key pair cannot serve HTTPS.
-///
-/// Each HTTPS listener needs a valid pair covering its hostname if it has one. Exclude rejected
-/// listeners from dispatch so another listener's wildcard or default certificate on the port
-/// cannot make them reachable. Drop status updates because dispatch ignores them.
+/// Exclude HTTPS listeners without a valid certificate pair covering their hostname, so another
+/// listener's wildcard or default certificate on the port cannot make them reachable.
 pub fn plan_listeners(
     state: &CompiledGatewayState,
     target_gateway: Option<&ObjectKey>,
@@ -332,7 +306,6 @@ pub fn plan_listeners(
     (bindings, scoped)
 }
 
-/// Pair [`snapshot_to_listener_bindings`] with default listener settings except for `bind_ip`.
 pub fn snapshot_to_listener_set(
     state: &CompiledGatewayState,
     bind_ip: IpAddr,
@@ -404,14 +377,8 @@ fn resolve_pool_backend_tls(
     }
 }
 
-/// Plan discovery targets and worker TLS policies together for `target_gateway`.
-/// A per-port (`sectionName`), invalid or unresolved `BackendTLSPolicy` or a broken Gateway
-/// `spec.tls.backend.clientCertificateRef` yields a warning, `PoolTransport::Invalid` and no
-/// policy entry for the affected target.
-///
 /// Derive `PoolTransport::Tls` from the worker policy so its 32-byte digest agrees with
 /// `DiscoveredWorker.expected_pool_tls_digest` and, for HTTP, `PoolBackendTlsRegistry`.
-/// Only HTTP policies enter the map. Projection yields no endpoints for gRPC pools with TLS.
 pub fn plan_inference_pools(
     state: &CompiledGatewayState,
     target_gateway: Option<&ObjectKey>,
@@ -478,8 +445,6 @@ pub fn plan_inference_pools(
     (targets, policies)
 }
 
-/// Require explicit plaintext permission for HTTP and gRPC. A missing TLS policy can also
-/// mean invalid TLS, unsupported gRPC with TLS or a pool that lost its last route.
 fn plaintext_pools_from_targets(targets: &[InferencePoolTarget]) -> HashSet<InferencePoolKey> {
     targets
         .iter()
@@ -488,7 +453,6 @@ fn plaintext_pools_from_targets(targets: &[InferencePoolTarget]) -> HashSet<Infe
         .collect()
 }
 
-/// Pod and EndpointSlice projection targets with transport resolved by [`plan_inference_pools`].
 pub fn snapshot_to_inference_pool_targets(
     state: &CompiledGatewayState,
     target_gateway: Option<&ObjectKey>,
@@ -496,7 +460,6 @@ pub fn snapshot_to_inference_pool_targets(
     plan_inference_pools(state, target_gateway).0
 }
 
-/// Dispatcher state from [`plan_listeners`] with no reserved ports.
 pub fn scope_snapshot_to_gateway(
     state: &CompiledGatewayState,
     target_gateway: Option<&ObjectKey>,
@@ -504,7 +467,6 @@ pub fn scope_snapshot_to_gateway(
     plan_listeners(state, target_gateway, &BTreeSet::new()).1
 }
 
-/// Requires namespace and name. Skip ports outside `1..=65535` when populating `ServicePortStore`.
 pub fn service_ports_of(service: &Service) -> Option<(String, String, Vec<ServicePort>)> {
     let namespace = service.metadata.namespace.clone()?;
     let name = service.metadata.name.clone()?;
@@ -528,16 +490,11 @@ pub fn service_ports_of(service: &Service) -> Option<(String, String, Vec<Servic
     Some((namespace, name, ports))
 }
 
-/// Without a local discovery host (e.g. on a follower), pools require controller-supplied workers
-/// labelled `smg.ai/discovery-provider=inference-pool` and `smg.ai/inference-pool=<ns>/<name>`.
-/// Without such workers those requests return `503 inference_pool_unavailable`.
+/// Without a local discovery host, pools require controller-supplied workers labelled
+/// `smg.ai/discovery-provider=inference-pool` and `smg.ai/inference-pool=<ns>/<name>`, else `503`.
 pub struct InferencePoolIntegration {
-    /// Gateway data-plane router (`apps.data`) wrapped by [`inference_pool_router`].
     pub data: Router,
-    /// Local Pod discovery sends projected workers to this host's registry and job queue.
-    /// `None` disables local discovery.
     pub host: Option<Arc<dyn DiscoveryHost>>,
-    /// Shared with [`GatewayApiRuntimeOptions::pool_backend_tls`].
     pub pool_backend_tls: Arc<PoolBackendTlsRegistry>,
 }
 
@@ -590,8 +547,6 @@ const INFERENCE_POOL_ALLOWED_PATHS: &[&str] = &[
     "/v1/audio/transcriptions",
 ];
 
-/// Allow only POST to exact inference paths. Other methods and paths, including stored-response
-/// GET and DELETE, return `404 route_not_available_for_inference_pool`.
 pub fn inference_pool_router(data: Router) -> Router {
     data.layer(from_fn(allow_inference_pool_route))
 }
@@ -620,9 +575,8 @@ pub struct GatewayApiRuntime {
 }
 
 impl GatewayApiRuntime {
-    /// Start the reconciler and listeners without a live cluster. `inference_router` must enforce
-    /// the request's `Arc<InferencePoolScope>` extension. With `None`, `InferencePool` backends
-    /// return `503` (see [`GatewayApiDispatcher::new`]).
+    /// `inference_router` must enforce the request's `Arc<InferencePoolScope>` extension; with
+    /// `None`, `InferencePool` backends return `503`.
     pub fn start_with_snapshot(
         snapshot: GatewaySnapshotHandle,
         endpoint_slices: Arc<EndpointSliceStore>,
@@ -703,7 +657,6 @@ impl GatewayApiRuntime {
             plan_inference_pools(&initial_state, options.target_gateway.as_ref());
         let initial_plaintext = plaintext_pools_from_targets(&initial_targets);
         let pool_backend_tls = options.pool_backend_tls;
-        // Apply the `pool_backend_tls` publication order even before creating the channel.
         pool_backend_tls.replace_snapshot(initial_pool_tls, initial_plaintext);
         #[cfg(test)]
         if let Some(observer) = &on_targets_published {
@@ -736,10 +689,7 @@ impl GatewayApiRuntime {
         })
     }
 
-    /// Returns `(None, None)` immediately when `router_config.gateway_api.enabled` is false.
-    /// On successful startup returns both shutdown token and runtime. Without `inference`, even
-    /// accepted `InferencePool` backends return `503`. Otherwise see [`InferencePoolIntegration`]
-    /// for routing and optional local Pod discovery.
+    /// Without `inference`, even accepted `InferencePool` backends return `503`.
     pub async fn start_if_enabled(
         router_config: &RouterConfig,
         bind_ip: IpAddr,
@@ -771,8 +721,6 @@ impl GatewayApiRuntime {
         Ok((Some(shutdown), Some(runtime)))
     }
 
-    /// Start Kubernetes watches and leader election with [`Self::start_with_snapshot`]'s router
-    /// contract. Local `InferencePool` Pod discovery requires `discovery_host`.
     pub async fn start_kubernetes(
         inference_router: Option<Router>,
         discovery_host: Option<Arc<dyn DiscoveryHost>>,
@@ -910,7 +858,6 @@ impl GatewayApiRuntime {
         Ok(runtime)
     }
 
-    /// Returns the actual bound address of the dynamic listener for `port`, if active.
     pub async fn active_addr(&self, port: u16) -> Option<SocketAddr> {
         self.listener_manager.active_addr(port).await
     }
@@ -919,10 +866,8 @@ impl GatewayApiRuntime {
         self.pool_targets_rx.clone()
     }
 
-    /// At startup and on each new snapshot, atomically replace TLS policies and explicit
-    /// plaintext permissions before publishing [`Self::pool_targets`]. Registration must see the
-    /// policy before HTTPS probes. Stale plaintext probes must stop immediately, including when
-    /// a pool loses its last route.
+    /// Replace TLS policies and plaintext permissions before publishing [`Self::pool_targets`]:
+    /// registration must see the policy before HTTPS probes, and stale plaintext probes must stop.
     pub fn pool_backend_tls(&self) -> &Arc<PoolBackendTlsRegistry> {
         &self.pool_backend_tls
     }
@@ -931,12 +876,10 @@ impl GatewayApiRuntime {
         &self.dispatcher
     }
 
-    /// Service backends answer `503` until endpoint discovery completes its initial sync.
     pub fn is_ready(&self) -> bool {
         self.dispatcher.is_ready()
     }
 
-    /// Current publication version of the dispatcher's Gateway-scoped snapshot.
     pub fn scoped_snapshot_version(&self) -> u64 {
         self.scoped_snapshot.version()
     }
@@ -970,7 +913,6 @@ impl Drop for GatewayApiRuntime {
     }
 }
 
-/// Run until cancellation, then attempt graceful [`GatewayApiRuntime::shutdown`].
 pub async fn run_gateway_api_runtime(
     inference_router: Option<Router>,
     discovery_host: Option<Arc<dyn DiscoveryHost>>,
@@ -1136,7 +1078,6 @@ impl SnapshotReconciler {
         if !Arc::ptr_eq(&self.last_published_state, &state) {
             let (targets, pool_tls) = plan_inference_pools(&state, self.target_gateway.as_ref());
             let plaintext_pools = plaintext_pools_from_targets(&targets);
-            // Keep `GatewayApiRuntime::pool_backend_tls` publication order.
             self.pool_backend_tls
                 .replace_snapshot(pool_tls, plaintext_pools);
             self.scoped_publisher.publish(scoped_state);
@@ -1317,8 +1258,6 @@ fn compile_port_sni_table(
     Some((table, accepted))
 }
 
-/// Validate each ref separately to isolate missing Secrets and bad pairs. Use the first certificate
-/// that parses, matches its key and covers `hostname` if supplied.
 fn resolve_listener_cert(
     state: &CompiledGatewayState,
     port: u16,

@@ -23,7 +23,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{transforms::bandlimited_resample_exact, AudioPreProcessor, DecodedAudio},
+    audio::{
+        finite::all_finite_f32, transforms::bandlimited_resample_exact, AudioPreProcessor,
+        DecodedAudio,
+    },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
@@ -229,7 +232,7 @@ impl MuseSparkAudioProcessor {
                     "audio clip at batch index {clip_index} contains no samples"
                 )));
             }
-            if clip.samples.iter().any(|sample| !sample.is_finite()) {
+            if !all_finite_f32(&clip.samples) {
                 return Err(TransformError::ShapeError(format!(
                     "audio clip at batch index {clip_index} contains a non-finite sample"
                 )));
@@ -398,6 +401,51 @@ mod tests {
         let mut clip = decoded(100, 24_000);
         clip.samples[5] = f32::NAN;
         assert!(processor.preprocess_decoded(&[clip]).is_err());
+    }
+
+    /// Pins per-clip refusal order and batch index text across `[valid, NaN]`,
+    /// `[NaN, over-cap]`, and `[empty, NaN]` batches.
+    #[test]
+    fn batch_refusal_order_names_the_first_invalid_clip() {
+        let processor = MuseSparkAudioProcessor::default();
+        let valid = decoded(100, 24_000);
+        let mut nan_clip = decoded(100, 24_000);
+        nan_clip.samples[73] = f32::NAN;
+        let mut tail_inf = decoded(37, 24_000);
+        tail_inf.samples[36] = f32::INFINITY;
+        let over_cap = decoded(100_000, 1);
+        let empty = decoded(0, 24_000);
+
+        let check_err = |err: TransformError, expected: &str| {
+            assert!(
+                matches!(&err, TransformError::ShapeError(msg) if msg == expected),
+                "expected ShapeError({expected:?}), got {err:?}"
+            );
+        };
+        check_err(
+            processor
+                .preprocess_decoded(&[valid.clone(), nan_clip.clone()])
+                .unwrap_err(),
+            "audio clip at batch index 1 contains a non-finite sample",
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[valid, tail_inf])
+                .unwrap_err(),
+            "audio clip at batch index 1 contains a non-finite sample",
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[nan_clip.clone(), over_cap])
+                .unwrap_err(),
+            "audio clip at batch index 0 contains a non-finite sample",
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[empty, nan_clip])
+                .unwrap_err(),
+            "audio clip at batch index 0 contains no samples",
+        );
     }
 
     #[test]

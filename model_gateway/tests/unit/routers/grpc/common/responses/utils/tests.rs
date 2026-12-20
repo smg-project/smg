@@ -14,11 +14,6 @@ use crate::routers::grpc::common::responses::test_support::{
     completed_response, response_storage_over,
 };
 
-/// A chain ending in a record its client asked not to store is no
-/// previous response (the loaders of both model families call this; the
-/// item-reference resolver shares its predicate); a stored chain is
-/// returned, an unknown id refused the same way: 404, the resource the
-/// request names is absent.
 #[tokio::test]
 async fn an_unstored_record_is_no_previous_response() {
     let storage: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
@@ -44,7 +39,6 @@ async fn an_unstored_record_is_no_previous_response() {
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 }
 
-/// A store read one record at a time (the trait's own chain walk), counted.
 struct CountedReads {
     inner: MemoryResponseStorage,
     reads: AtomicUsize,
@@ -62,8 +56,6 @@ response_storage_over! {
     }
 }
 
-/// A previous response the caller may not read is refused after one read
-/// of the store; a chain is walked no further than the first such record.
 #[tokio::test]
 async fn a_previous_response_the_caller_may_not_read_is_refused_after_one_read() {
     let counted = Arc::new(CountedReads {
@@ -99,10 +91,6 @@ async fn a_previous_response_the_caller_may_not_read_is_refused_after_one_read()
     );
 }
 
-/// `background: true` with `store: false`, the public API's probe: the
-/// result is written over the record the client polls and nothing is
-/// linked to the conversation; a foreground `store: false` response
-/// stores nothing at all.
 #[tokio::test]
 async fn an_unstored_background_response_finishes_in_its_record_and_the_history_keeps_nothing() {
     let conversation_storage: Arc<dyn ConversationStorage> =
@@ -196,7 +184,6 @@ async fn an_unstored_background_response_finishes_in_its_record_and_the_history_
         .is_none());
 }
 
-/// A response store that is down: every call answers a storage error.
 struct DownResponseStorage;
 
 #[async_trait::async_trait]
@@ -247,9 +234,6 @@ impl ResponseStorage for DownResponseStorage {
     }
 }
 
-/// A foreground response the client expects stored whose record could
-/// not be written is reported to the caller with the store-class code; an
-/// unstored request has nothing to report.
 #[tokio::test]
 async fn a_foreground_stored_response_whose_record_was_not_written_is_reported() {
     let conversation_storage: Arc<dyn ConversationStorage> =
@@ -311,10 +295,6 @@ async fn a_foreground_stored_response_whose_record_was_not_written_is_reported()
     .expect("nothing to store, nothing to report");
 }
 
-/// A stored response gives its `temperature` and `top_p` to a `GET` of
-/// its id as the answer itself gave them, not widened to 64 bits: the
-/// record of a stored response, the queued record of a background one
-/// and the record an unstored background run ends in.
 #[tokio::test]
 async fn a_get_of_a_stored_response_reads_the_sampling_numbers_unwidened() {
     use crate::endpoints::responses::get_response;
@@ -377,9 +357,6 @@ async fn a_get_of_a_stored_response_reads_the_sampling_numbers_unwidened() {
     assert_eq!(read("resp_q").await, exact);
 }
 
-/// A background response deleted while its work ran (its record is gone
-/// when the result arrives): the result is not stored under the id again
-/// and nothing of it reaches the conversation; the delete holds.
 #[tokio::test]
 async fn a_background_result_whose_record_was_deleted_is_not_stored() {
     let conversation_storage: Arc<dyn ConversationStorage> =
@@ -450,8 +427,6 @@ async fn a_background_result_whose_record_was_deleted_is_not_stored() {
     );
 }
 
-/// A store that takes the write and then answers a timeout: the call's
-/// bound ran out after the store had accepted the write.
 struct TimingOutAfterWriteStorage {
     inner: MemoryResponseStorage,
     timeouts_left: AtomicUsize,
@@ -478,10 +453,6 @@ response_storage_over! {
     }
 }
 
-/// A background response's terminal persist retried after a timeout
-/// whose write had landed: the retry finds the record closed with this
-/// run's own result and links the items into the conversation, as the
-/// first attempt would have had its answer arrived.
 #[tokio::test(start_paused = true)]
 async fn a_retried_terminal_persist_whose_first_write_landed_links_its_items() {
     let conversation_storage: Arc<dyn ConversationStorage> =
@@ -557,9 +528,6 @@ async fn a_retried_terminal_persist_whose_first_write_landed_links_its_items() {
     );
 }
 
-/// The public API's function-tool keys say how the API calls a tool, not
-/// what the model calls, so the chat template's copy of a function tool,
-/// alone or in a namespace, carries none of them.
 #[test]
 fn the_chat_templates_function_tools_leave_out_the_apis_tool_keys() {
     let function = serde_json::json!({
@@ -595,9 +563,6 @@ fn the_chat_templates_function_tools_leave_out_the_apis_tool_keys() {
     }
 }
 
-/// A tool only code may call (`allowed_callers` without `direct`) is
-/// refused, whether a function or custom tool, alone or in a namespace,
-/// and a tool the model may call directly is served.
 #[test]
 fn a_tool_without_a_direct_caller_is_refused() {
     let request = |tools: Value| -> ResponsesRequest {
@@ -765,7 +730,6 @@ fn a_responses_usage_is_the_sum_of_its_model_calls() {
     let mut total = None;
     add_model_call_usage(&mut total, None);
     assert!(total.is_none());
-    // One call: what a response served by a single call reports.
     let first = Usage::from_counts(11, 5).with_cached_tokens(4);
     add_model_call_usage(&mut total, Some(&first));
     assert_eq!(
@@ -832,9 +796,6 @@ fn custom_tool_input_extracts_input_or_preserves_raw_arguments() {
     assert_eq!(custom_tool_input(""), "");
 }
 
-/// The ask for one name answers as the set of custom names does: a top-level
-/// custom tool by its own name, a custom member by its namespaced name, and
-/// no other name.
 #[test]
 fn one_custom_tool_name_is_asked_as_the_set_of_names_answers() {
     let request: ResponsesRequest = serde_json::from_value(json!({

@@ -1,7 +1,5 @@
 #[test]
 fn the_allocator_of_the_lib_tests_is_found() {
-    // The lib's tests declare jemalloc as their allocator (lib.rs),
-    // so the one allocation moves its count.
     assert!(super::jemalloc_is_global());
 }
 

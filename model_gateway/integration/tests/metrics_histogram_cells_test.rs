@@ -1,12 +1,3 @@
-//! A gateway that serves its own scrape records its histogram families in the
-//! per-worker store's fixed cells: the scrape still reads every line of such
-//! a family, once, and the exporter's handle alone no longer holds it.
-//!
-//! Drives the recorder `start_prometheus` installs, the call the gateway's
-//! start makes right after it, and the metrics HTTP server. This file is its
-//! own test binary (process): the call holds for the life of the process, and
-//! the suites that read the exporter's handle alone run in other processes.
-
 use metrics::histogram;
 use smg::{
     observability::{

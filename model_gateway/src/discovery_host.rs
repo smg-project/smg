@@ -1,6 +1,3 @@
-//! The gateway as the host of worker discovery: the providers reconcile
-//! against its registry, and its job queue takes what a pass finds.
-
 use std::sync::Arc;
 
 use openai_protocol::worker::WorkerSpec;

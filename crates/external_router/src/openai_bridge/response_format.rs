@@ -1,27 +1,18 @@
-//! `ResponseFormat` enum.
-
 use serde::{Deserialize, Serialize};
 use smg_mcp::{BuiltinToolType, ResponseFormatConfig};
 
-/// Format for transforming MCP responses to OpenAI-shaped output items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseFormat {
-    /// Pass through MCP result unchanged as `mcp_call` output.
     #[default]
     Passthrough,
-    /// Transform to OpenAI `web_search_call` format.
     WebSearchCall,
-    /// Transform to OpenAI `code_interpreter_call` format.
     CodeInterpreterCall,
-    /// Transform to OpenAI `file_search_call` format.
     FileSearchCall,
-    /// Transform to OpenAI `image_generation_call` format.
     ImageGenerationCall,
 }
 
 impl ResponseFormat {
-    /// Inverse of [`smg_mcp::BuiltinToolType::response_format`]; `None` for `Passthrough`.
     pub const fn to_builtin_tool_type(self) -> Option<BuiltinToolType> {
         match self {
             ResponseFormat::Passthrough => None,

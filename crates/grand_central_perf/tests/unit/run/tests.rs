@@ -7,7 +7,6 @@ use super::*;
 
 const STATUS: &str = "Name:\tin_process\nVmPeak:\t  200000 kB\nVmHWM:\t    9200 kB\nVmRSS:\t    9100 kB\nRssAnon:\t    5300 kB\nRssFile:\t    3800 kB\nRssShmem:\t       0 kB\nThreads:\t2\n";
 
-/// A shell line as a program's line: the shell is the program.
 fn shell(line: &str) -> Vec<String> {
     vec!["-c".to_string(), line.to_string()]
 }
@@ -19,7 +18,6 @@ fn the_words_of_a_result_line_are_its_key_value_words() {
     assert_eq!(words["cell"], "power_of_two");
     assert_eq!(words["decisions"], "60000");
     assert_eq!(words["ns_per_decision"], "392.3");
-    // A line's name, a word with no `=`, is no word of it.
     let asked = words_of("policy_asked_placing/answered/8 requests=4000 answered=4000\n");
     assert_eq!(asked.len(), 2);
     assert_eq!(asked["requests"], "4000");
@@ -35,9 +33,7 @@ fn a_read_keeps_the_largest_sets_and_the_last_file_part() {
     let mut memory = Memory::default();
     memory.take(STATUS);
     memory.take(&STATUS.replace("5300", "4100").replace("3800", "3900"));
-    // A process that is leaving has no memory lines: such a read is none.
     memory.take("Name:\tin_process\nState:\tZ (zombie)\n");
-    // A record with no anonymous part would read as a set of nothing: it is none too.
     memory.take("VmHWM:\t   99999 kB\nVmRSS:\t   99999 kB\n");
     assert_eq!(
         memory,
@@ -95,7 +91,6 @@ fn a_status_whose_name_is_cut_inside_a_character_is_read_for_its_memory() {
 )]
 fn a_plain_run_of_a_program_whose_name_is_cut_inside_a_character_gives_its_memory() {
     let scratch = tempfile::tempdir().unwrap();
-    // The kernel names a process by its file, so a script under this name has a cut name.
     let program = scratch.path().join("αβγδεζηθ");
     // A child writes it, so no fork of another test holds it open to write ("Text file busy").
     let written = Command::new("/bin/sh")
@@ -124,7 +119,6 @@ fn a_plain_run_gives_its_words_and_its_memory() {
     assert_eq!(ran.number("decisions").unwrap(), 3.0);
     assert_eq!(ran.number("ns_per_decision").unwrap(), 1.5);
     assert!(ran.number("absent").is_err() && ran.number("cell").is_err());
-    // A word that is no finite number is no figure.
     assert!(ran.number("rate").is_err() && ran.number("top").is_err());
     assert!(
         ran.memory.samples > 0 && ran.memory.rss_kb > 0,
@@ -150,7 +144,6 @@ fn a_run_that_fails_says_what_the_program_said() {
     assert!(absent.is_err());
 }
 
-/// A program file of its own, which says `cell=shell`.
 fn script(dir: &Path) -> PathBuf {
     let path = dir.join("program");
     fs::write(&path, "#!/bin/sh\necho cell=shell\n").unwrap();
@@ -158,7 +151,6 @@ fn script(dir: &Path) -> PathBuf {
     path
 }
 
-/// While it lives, `program` is open for writing, so no start of it succeeds.
 fn writer(program: &Path) -> File {
     OpenOptions::new().append(true).open(program).unwrap()
 }
@@ -171,7 +163,6 @@ fn writer(program: &Path) -> File {
 fn a_plain_run_starts_a_program_whose_file_a_child_still_holds_open_for_writing() {
     let scratch = tempfile::tempdir().unwrap();
     let program = script(scratch.path());
-    // The holder lives until its input closes, a moment after the run began.
     let mut holder = Command::new("cat")
         .stdin(Stdio::piped())
         .stdout(writer(&program))
@@ -202,7 +193,6 @@ fn a_start_is_tried_again_only_for_a_busy_program_file_and_only_so_often() {
     let mut command = Command::new(&program);
     command.stdout(Stdio::null());
 
-    // The first pause closes the file: the next try starts the program, and its time begins there.
     // The pause is a real one, for a child of another test that may hold the file as well.
     let mut held = Some(writer(&program));
     let mut freed = None;
@@ -215,7 +205,6 @@ fn a_start_is_tried_again_only_for_a_busy_program_file_and_only_so_often() {
     assert!(child.wait().unwrap().success());
     assert!(freed.is_some_and(|freed| freed <= began));
 
-    // A file that stays busy fails the start after the tries it is given, with the system's error.
     let _held = writer(&program);
     let mut pauses = 0;
     let error = spawn_past_busy_file_with(&mut command, 2, || {
@@ -225,7 +214,6 @@ fn a_start_is_tried_again_only_for_a_busy_program_file_and_only_so_often() {
     .unwrap_err();
     assert_eq!((error.kind(), pauses), (ErrorKind::ExecutableFileBusy, 2));
 
-    // Any other error is returned at once.
     let mut absent = Command::new(scratch.path().join("absent"));
     let mut pauses = 0;
     let error = spawn_past_busy_file_with(&mut absent, BUSY_TRIES, || pauses += 1).unwrap_err();
@@ -255,10 +243,8 @@ fn a_pinned_run_names_its_cores_ahead_of_what_wraps_the_program() {
 fn the_instructions_of_a_count_file_are_the_sum_of_its_instruction_lines() {
     let one = "# started on a day\n\n3012345,,instructions:u,1000,100.00,,\n";
     assert_eq!(instructions_of(one), Some(3_012_345.0));
-    // Two kinds of cores, each with a line of its own, and an event that is not asked.
     let two = "2000000,,cpu_core/instructions:u/,1,100.00,,\n12345,,cpu_atom/instructions:u/,1,100.00,,\n77,,cycles:u,1,100.00,,\n";
     assert_eq!(instructions_of(two), Some(2_012_345.0));
-    // A count the machine did not make is none.
     assert_eq!(
         instructions_of("<not counted>,,instructions:u,0,0.00,,\n"),
         None
@@ -270,14 +256,10 @@ fn the_instructions_of_a_count_file_are_the_sum_of_its_instruction_lines() {
 fn a_run_asked_for_no_counters_counts_nothing() {
     let (counter, note) = choose(Counters::Off, None).unwrap();
     assert!(counter.is_none() && note.contains("by request"));
-    // Asked by `auto`, the answer is the machine's: a note either way, never an error.
     let (_, note) = choose(Counters::Auto, None).unwrap();
     assert!(!note.is_empty());
 }
 
-/// The probe reads its output as a run's count is read: every row that names
-/// instructions, summed. A machine with two kinds of cores prints a row a kind, and
-/// the kind the probe did not run on is not counted: the other row's count stands.
 #[test]
 fn a_probe_counts_where_any_instruction_row_holds_a_count() {
     let one = "3012345,,instructions:u,1000,100.00,,\n";
@@ -286,20 +268,16 @@ fn a_probe_counts_where_any_instruction_row_holds_a_count() {
         "<not counted>,,cpu_atom/instructions:u/,0,0.00,,\n912345,,cpu_core/instructions:u/,1000,100.00,,\n";
     let (counts, note) = probe_says(Counter::Perf, first_kind_idle);
     assert!(counts, "{note}");
-    // No row with a count: the machine counts none, and the note says so.
     let none_counted =
         "<not counted>,,cpu_atom/instructions:u/,0,0.00,,\n<not supported>,,cpu_core/instructions:u/,0,0.00,,\n";
     let (counts, note) = probe_says(Counter::Perf, none_counted);
     assert!(!counts && note.contains("no count"), "{note}");
     let (counts, note) = probe_says(Counter::Perf, "77,,cycles:u,1,100.00,,\n");
     assert!(!counts && note.contains("no count"), "{note}");
-    // A row that counted nothing is no counter either.
     let (counts, note) = probe_says(Counter::Perf, "0,,instructions:u,0,100.00,,\n");
     assert!(!counts && note.contains("no instruction"), "{note}");
 }
 
-/// The probe runs where the counted runs do: on the cores the run was given, by the
-/// event of a counted run.
 #[test]
 fn the_probe_is_pinned_to_the_runs_own_cores() {
     let bare = probe_words(Counter::Perf, None).join(" ");
@@ -313,8 +291,6 @@ fn the_probe_is_pinned_to_the_runs_own_cores() {
     );
 }
 
-/// A counted run writes its count to a file of its own: `perf stat`'s by `-o`, and
-/// valgrind's log, which holds the count, by `--log-file`.
 #[test]
 fn a_counted_run_writes_its_count_to_the_counters_own_file() {
     assert_eq!(
@@ -327,8 +303,6 @@ fn a_counted_run_writes_its_count_to_the_counters_own_file() {
     );
 }
 
-/// The log of a counted run under valgrind 3.22, the cache model off: its count carries
-/// commas, and an older valgrind spaces its name as `I   refs`.
 const CACHEGRIND_LOG: &str = "==3876650== Cachegrind, a high-precision tracing profiler
 ==3876650== Copyright (C) 2002-2017, and GNU GPL'd, by Nicholas Nethercote et al.
 ==3876650== Using Valgrind-3.22.0 and LibVEX; rerun with -h for copyright info
@@ -346,7 +320,6 @@ fn the_instructions_of_a_cachegrind_log_are_its_i_refs_line() {
     let older = "==7== I   refs:      1,234\n==7== I1  misses:        10\n";
     assert_eq!(valgrind_instructions_of(older), Some(1_234.0));
     assert_eq!(valgrind_instructions_of("I refs: 77\n"), Some(77.0));
-    // A log cut before its summary, and one whose count is no number, give none.
     let cut = CACHEGRIND_LOG.replace("I refs:        150,241,437", "");
     assert_eq!(valgrind_instructions_of(&cut), None);
     assert_eq!(valgrind_instructions_of("==7== I refs: many\n"), None);
@@ -356,7 +329,6 @@ fn the_instructions_of_a_cachegrind_log_are_its_i_refs_line() {
     assert!(!counts && note.contains("no count"), "{note}");
 }
 
-/// The two counters count apart: each gives an id of its own, and the setup names it.
 #[test]
 fn each_counter_has_an_id_of_its_own() {
     assert_eq!(Counter::Perf.metric(), "user_instructions_per_decision");
@@ -367,7 +339,6 @@ fn each_counter_has_an_id_of_its_own() {
     assert!(Counter::Valgrind.text().contains("PMU is absent"));
 }
 
-/// Asked for valgrind by name where it cannot count, a run stops, and says why.
 #[test]
 fn counters_asked_by_name_where_their_tool_cannot_count_are_an_error() {
     let error = choose(Counters::Valgrind, Some("not-a-cpu-list")).unwrap_err();

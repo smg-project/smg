@@ -22,8 +22,6 @@ async fn guard_returns_inner_response_when_not_cancelled() {
 
 #[tokio::test]
 async fn without_an_admission_token_the_inner_response_passes_through() {
-    // Legacy mode: the extractor yields no token, and the guard runs the
-    // work as it is; it must never short-circuit to Preempted.
     let guard = PreemptionGuard::default();
     let resp = guard.guard(async { StatusCode::OK.into_response() }).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -34,7 +32,6 @@ async fn guard_returns_preempted_when_token_cancelled() {
     let token = CancellationToken::new();
     token.cancel();
     let guard = PreemptionGuard(Some(token));
-    // The work future never completes, so only the cancel arm can win.
     let resp = guard.guard(pending::<Response>()).await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
@@ -56,7 +53,6 @@ async fn from_extensions_reads_the_admission_token_or_holds_none() {
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
-/// The guard adds the wait for its token to the work, not a second copy of it.
 #[test]
 fn a_guard_holds_its_work_once() {
     let work = async {
@@ -72,7 +68,6 @@ fn a_guard_holds_its_work_once() {
     );
 }
 
-/// Work that never answers and holds `held` until it is dropped.
 fn waiting_work(held: &Arc<()>) -> impl Future<Output = Response> {
     let held = Arc::clone(held);
     async move {
@@ -81,7 +76,6 @@ fn waiting_work(held: &Arc<()>) -> impl Future<Output = Response> {
     }
 }
 
-/// The guard's own future is still held when the work is seen dropped.
 #[test]
 fn a_preemption_while_the_work_waits_wakes_the_guard_to_drop_the_work_and_answer_preempted() {
     struct Woken(AtomicBool);
@@ -108,7 +102,6 @@ fn a_preemption_while_the_work_waits_wakes_the_guard_to_drop_the_work_and_answer
     assert_eq!(Arc::strong_count(&held), 1, "the work outlived the answer");
 }
 
-/// The edge ends a preempted request's body, so an answer its work has ready is not returned.
 #[tokio::test]
 async fn a_preempted_request_is_answered_preempted_without_a_poll_of_its_work() {
     // Sixty-four requests: an order drawn at each poll would run the work of some.
@@ -129,7 +122,6 @@ async fn a_preempted_request_is_answered_preempted_without_a_poll_of_its_work() 
     }
 }
 
-/// Both land while the work waits; with no preemption, the answer is returned.
 #[test]
 fn an_answer_that_lands_with_the_preemption_is_not_returned() {
     for preempt in [true, false] {
@@ -160,7 +152,6 @@ fn an_answer_that_lands_with_the_preemption_is_not_returned() {
     }
 }
 
-/// A client that leaves drops the guard's future, and the work goes with it.
 #[test]
 fn a_guard_dropped_while_its_work_waits_drops_the_work() {
     let held = Arc::new(());

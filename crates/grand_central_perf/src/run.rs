@@ -432,7 +432,6 @@ pub fn instructions_of(text: &str) -> Option<f64> {
 /// An older valgrind spaces the line as `I   refs`.
 pub fn valgrind_instructions_of(text: &str) -> Option<f64> {
     text.lines().find_map(|line| {
-        // A log line opens with the process's number between two `==`.
         let said = line.splitn(3, "==").nth(2).unwrap_or(line).trim_start();
         let count = said.strip_prefix('I')?.trim_start().strip_prefix("refs:")?;
         count
@@ -455,7 +454,6 @@ pub fn counted(
 ) -> Result<(f64, Ran)> {
     let (out, err) = streams(scratch)?;
     let count_file = scratch.join(counter.file());
-    // The file of the run before this one goes first: no count is read twice.
     match fs::remove_file(&count_file) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
             return Err(err).with_context(|| format!("clearing {}", count_file.display()));

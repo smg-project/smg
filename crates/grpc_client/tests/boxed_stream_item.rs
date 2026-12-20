@@ -1,10 +1,3 @@
-//! Every engine's `generate` stream yields its response message in a box: the
-//! decoder builds the message once on the heap and every reader above moves a
-//! pointer. On the by-value shape (the message itself as the stream item, boxed
-//! by the first reader and moved whole by each one after it) the type pins below
-//! do not compile, and the decode pins show the boxed decode is the by-value
-//! decode, byte for byte, on each engine's wire.
-
 use futures::Stream;
 use prost::Message;
 use smg_grpc_client::{
@@ -13,8 +6,6 @@ use smg_grpc_client::{
     vllm_engine::proto::generate_response::Response as VllmResponse,
 };
 
-/// The item of an engine stream is `Result<Box<M>, Status>`: a type pin, not a
-/// size one, so it reads the same on every engine's message size.
 fn yields_boxed<S, M>()
 where
     S: Stream<Item = Result<Box<M>, tonic::Status>>,
@@ -30,10 +21,6 @@ fn every_engine_stream_yields_its_message_in_a_box() {
     yields_boxed::<tokenspeed_scheduler::AbortOnDropStream, _>();
 }
 
-/// The boxed decode of a response is the by-value decode of the same bytes,
-/// and encodes back to them: prost's `Message` for `Box<M>` on each engine's
-/// response type, one field set per wire (the request id where the wire has
-/// one, a token chunk where it has not).
 #[expect(
     clippy::expect_used,
     reason = "a decode of the bytes the same message just encoded cannot fail; a failure is the test's finding"

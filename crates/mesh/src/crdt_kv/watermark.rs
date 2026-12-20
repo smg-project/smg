@@ -4,23 +4,18 @@ use super::{operation::Operation, replica::ReplicaId};
 
 pub type CrdtVersion = (u64, ReplicaId);
 
-/// Tracks one peer's acknowledged versions by key in a compacted, multi-author log.
-/// A higher version on another key cannot mask a dropped or late write on the next round.
-/// Versions must follow LWW order by `(Lamport timestamp, replica_id)` so a new
-/// winner at the same timestamp still gets sent.
+/// Tracks one peer's acknowledged versions per key, ordered by `(Lamport timestamp, replica_id)` so
+/// a new winner at the same timestamp still gets sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CrdtWatermark {
     versions: HashMap<String, CrdtVersion>,
 }
 
 impl CrdtWatermark {
-    /// Empty watermark — every op is allowed (a fresh peer gets the full set).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Builds a receiver's acknowledgment from the highest supplied version per key.
-    /// Clones each distinct key once.
     pub fn from_ops(ops: &[Operation]) -> Self {
         let mut versions: HashMap<String, CrdtVersion> = HashMap::new();
         for op in ops {
@@ -35,7 +30,6 @@ impl CrdtWatermark {
         Self { versions }
     }
 
-    /// Allow unacknowledged keys and writes strictly newer than the key's acknowledged version.
     pub fn allows(&self, op: &Operation) -> bool {
         match self.get(op.key()) {
             Some(acked) => (op.timestamp(), op.replica_id()) > acked,
@@ -47,8 +41,6 @@ impl CrdtWatermark {
         self.versions.get(key).copied()
     }
 
-    /// Per-key maxima make updates monotone, idempotent and commutative, so duplicate
-    /// or out-of-order acknowledgments cannot move a watermark backwards.
     pub fn merge_max(&mut self, other: &CrdtWatermark) {
         for (key, &id) in &other.versions {
             match self.versions.get_mut(key) {
@@ -60,8 +52,6 @@ impl CrdtWatermark {
         }
     }
 
-    /// Like [`Self::merge_max`], but consumes received pairs without cloning keys
-    /// or building a temporary map.
     pub fn merge_max_owned<I>(&mut self, iter: I)
     where
         I: IntoIterator<Item = (String, CrdtVersion)>,
@@ -86,7 +76,6 @@ impl CrdtWatermark {
 }
 
 impl FromIterator<(String, CrdtVersion)> for CrdtWatermark {
-    /// Rebuild a wire acknowledgment with [`CrdtWatermark::merge_max_owned`].
     fn from_iter<I: IntoIterator<Item = (String, CrdtVersion)>>(iter: I) -> Self {
         let mut watermark = Self::new();
         watermark.merge_max_owned(iter);

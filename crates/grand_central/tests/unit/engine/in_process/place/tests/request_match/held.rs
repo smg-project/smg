@@ -1,8 +1,3 @@
-//! A ticket keeps the first call's estimate through its turn, even if the cache changes or the
-//! model's workers teach the host another block size. The turn uses its booking without a second
-//! admission count. Once spent, the ticket has no stored estimate, so resubmitting it here takes a
-//! fresh one.
-
 use std::{
     future::Future,
     pin::pin,
@@ -14,12 +9,10 @@ use crate::engine::framework::admission::AdmissionResult;
 
 const ONE_QUEUE: &str = r#""queues":[{"priority":-1,"size":1,"timeout_ms":1000}]"#;
 
-/// An arrival of the upper queue may put a request of the lower one out ahead of its first byte.
 const PUTTING_OUT: &str = r#""size":2,"queues":[
     {"priority":-1,"size":2,"timeout_ms":1000,"can_preempt":true},
     {"priority":-11,"size":2,"timeout_ms":1000,"preemptible":"before_first_byte"}]"#;
 
-/// Only `part` can queue requests here, for negative priorities at a limit of one send per worker.
 fn holding_part() -> (&'static InProcess, Arc<ChainIndex>) {
     let index = Arc::new(ChainIndex::new());
     let engine = holding_part_over(Arc::new(Hands(Arc::clone(&index))), ONE_QUEUE);
@@ -62,7 +55,6 @@ fn counted(engine: &InProcess, result: AdmissionResult) -> u64 {
     count
 }
 
-/// At the turn, zero held blocks would select `cold` and a fresh estimate would select `warm`.
 #[tokio::test]
 async fn a_held_request_is_placed_at_its_turn_by_the_binding_its_first_estimate_named() {
     let (engine, index) = holding_part();
@@ -80,7 +72,6 @@ async fn a_held_request_is_placed_at_its_turn_by_the_binding_its_first_estimate_
             ticket,
             ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
         };
-        // The placement as its host keeps it, past the request's own text.
         engine.place(&request).map(Placement::kept)
     };
     let placed_by = |placed: &Placement<'_>, id: &str| {

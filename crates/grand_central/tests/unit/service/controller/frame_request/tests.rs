@@ -111,7 +111,6 @@ fn making<R>(
     made(&frame, &mut Lists::default(), LEFT, check)
 }
 
-/// An already-built request provides the baseline for the frame maker over the same lists.
 struct Stated<'a> {
     request: Request<'a>,
     members: &'a PublishedList,
@@ -133,7 +132,6 @@ impl LendsLists for Stated<'_> {
     }
 }
 
-/// A frame's maker that says its request plain, as no controller's does.
 struct SaysPlain<'a>(FrameRequest<'a>);
 
 impl RequestMaker for SaysPlain<'_> {
@@ -184,11 +182,8 @@ fn shed_of(decided: Decided) -> (ShedReason, &'static str) {
     }
 }
 
-/// The checked frame retains advertised wires and total budget. The made request uses the
-/// remaining budget, no wires, and the places the maker was handed.
 #[test]
 fn every_field_of_a_frame_reaches_the_request_its_maker_makes() {
-    // Use a prompt-keyed ring deep enough to retain all three text hashes.
     let spec = applied(&preset("prefix_hash"));
     let frame = Checked::new(full()).expect("a frame the record holds");
     assert_eq!(
@@ -245,7 +240,6 @@ fn every_field_of_a_frame_reaches_the_request_its_maker_makes() {
     assert_eq!((facts.budget_micros, facts.now_micros), (1_500, 0));
     assert!(facts.affinity.is_empty() && facts.named.is_none());
     assert!(facts.signal_cells.is_none());
-    // A keyed request fingerprints the model name when computing its session.
     assert_eq!(facts.model_fingerprint, ModelFingerprint::NONE);
 
     assert_eq!(
@@ -286,7 +280,6 @@ fn every_field_of_a_frame_reaches_the_request_its_maker_makes() {
     assert_eq!(answered.into_id(), [7, 8, 9]);
 }
 
-/// The controller counts keyed requests through decisions on file, using the session number.
 #[test]
 fn a_keyed_frames_request_says_its_keys_requests_are_counted() {
     let spec = applied(&preset("random"));
@@ -309,7 +302,6 @@ fn a_keyed_frames_request_says_its_keys_requests_are_counted() {
     assert!(!counted(None));
 }
 
-/// Unkeying clears the request-ID provenance and the key's counted flag along with both keys.
 #[test]
 fn a_request_made_with_no_key_states_neither_of_its_frames_keys() {
     let spec = applied(&preset("random"));
@@ -331,7 +323,6 @@ fn a_request_made_with_no_key_states_neither_of_its_frames_keys() {
     assert_eq!(bare.block_hashes, keyed.block_hashes);
 }
 
-/// Ring positions belong to the key and both sides of a pair read the same list.
 #[test]
 fn a_request_lent_a_ring_states_its_frames_places_beside_it() {
     #[derive(Debug)]
@@ -409,7 +400,6 @@ fn a_later_frames_request_holds_nothing_of_an_earlier_frames_lists() {
     assert_eq!(constraints.excluded, [WorkerId(5)]);
 }
 
-/// The buffers keep their capacity after a shorter or empty frame.
 #[test]
 fn a_decider_makes_request_after_request_on_the_same_buffers() {
     let spec = applied(&preset("random"));
@@ -460,7 +450,6 @@ fn a_decider_makes_request_after_request_on_the_same_buffers() {
 
 #[test]
 fn a_frame_with_nothing_set_makes_a_request_of_the_records_defaults() {
-    // Every request must carry an ID, even when testing defaults.
     let bare = proto::DecideRequest {
         request_id: vec![1],
         ..proto::DecideRequest::default()
@@ -529,7 +518,6 @@ fn an_enum_is_made_by_its_number_and_a_number_that_names_no_value_is_refused_by_
     );
 }
 
-/// Text hashes require their byte window because the view's block size is in tokens.
 #[test]
 fn a_text_frame_that_states_no_window_is_refused_by_its_field() {
     let refused = |frame| Checked::new(frame).expect_err("refused");
@@ -558,7 +546,6 @@ fn a_text_frame_that_states_no_window_is_refused_by_its_field() {
     assert_eq!(read, (HashKind::Text, 64));
 }
 
-/// Plain tenant names are fingerprinted on read, while supplied fingerprints pass through.
 #[test]
 fn a_key_is_made_in_the_form_its_frame_carries() {
     let tenant = |form: Option<Form>| {
@@ -579,8 +566,6 @@ fn a_key_is_made_in_the_form_its_frame_carries() {
     assert_eq!(making(unset, |facts, _| facts.session_key.hash), 0);
 }
 
-/// The hash form is the session's value, already scoped to model and phase, so it
-/// is not scoped again.
 #[test]
 fn a_frames_session_key_names_the_contracts_session_in_either_form() {
     let sessions: [(proto::Phase, u64); 4] = [
@@ -621,8 +606,6 @@ fn a_frames_session_key_names_the_contracts_session_in_either_form() {
         let read = named(proto::Phase::Single, absent.clone());
         assert_eq!(read, (0, 0, None), "{absent:?}");
     }
-    // The one value that would give the fingerprint no key has is no key's
-    // session: its frame is refused where it is checked.
     let keyless = edited(|facts| {
         facts.phase = proto::Phase::Single.into();
         facts.session_key = Some(proto::Identity {
@@ -633,7 +616,6 @@ fn a_frames_session_key_names_the_contracts_session_in_either_form() {
     assert_eq!(refused, Refusal::OutOfRange("facts.session_key.hash"));
 }
 
-/// Header names and list length share the view's limit of 256.
 #[test]
 fn a_count_past_its_records_width_is_made_at_its_widest_and_a_header_past_256_names_is_refused() {
     let frame = edited(|facts| {
@@ -659,7 +641,6 @@ fn a_count_past_its_records_width_is_made_at_its_widest_and_a_header_past_256_na
         Checked::new(frame).expect_err("a name past the record's"),
         Refusal::OutOfRange("facts.headers.name")
     );
-    // An empty header takes two wire bytes and a separate decoded record.
     let headers = |count| edited(|facts| facts.headers = vec![proto::Header::default(); count]);
     let read = making(headers(256), |facts, _| facts.headers.len());
     assert_eq!(read, 256);
@@ -698,8 +679,6 @@ fn a_count_past_its_records_width_is_made_at_its_widest_and_a_header_past_256_na
     assert_eq!(stating(0), (None, WireModes::NONE));
 }
 
-/// Dispatch addresses the answer's targets by index, so the maker asks for a full pick even under
-/// a keyed ring.
 #[test]
 fn a_frames_decision_names_its_alternates() {
     let engine = engine("round_robin");
@@ -735,8 +714,6 @@ fn a_frames_decision_names_its_alternates() {
     assert_eq!(named.len(), MAX_TARGETS, "a keyed frame: {named:?}");
 }
 
-/// A request told a snapshot picks by its reports; one told none reads the
-/// engine's own, empty here.
 #[test]
 fn a_request_told_a_load_snapshot_is_decided_by_its_reports() {
     let engine = engine("least_load");
@@ -782,17 +759,13 @@ fn the_hashes_past_what_the_document_reads_are_cut_and_the_first_kept() {
         let spec = applied(document);
         maker.make(&spec).facts.block_hashes.to_vec()
     };
-    // A prefix key 256 tokens deep, in blocks of the view's 32 tokens.
     let mut keyed = preset("prefix_hash");
     keyed.view.block_size = Some(32);
     assert_eq!(read(&keyed), (1..=8).collect::<Vec<u64>>());
-    // A stage with no depth of its own reads to the view's cap.
     assert_eq!(read(&preset("cache_aware")), (1..=12).collect::<Vec<u64>>());
     assert_eq!(read(&preset("random")), Vec::<u64>::new());
 }
 
-/// Convert spec token depth using the frame's block size, or the view's size for
-/// unsized token hashes.
 #[test]
 fn the_hashes_are_cut_in_blocks_of_the_frames_own_size_and_kind() {
     let mut keyed = preset("prefix_hash");
@@ -841,7 +814,6 @@ fn a_hint_of_0_reaches_the_engine_which_refuses_a_single_request_not_answered_fo
     );
 }
 
-/// `subset-hint` zero sheds a pair as `NoEndpoints`, as in gateway routing.
 #[test]
 fn a_pairs_frame_is_decided_over_its_two_lists_and_shed_where_it_hints_0() {
     let mut document =
@@ -902,12 +874,10 @@ fn a_pairs_frame_is_decided_over_its_two_lists_and_shed_where_it_hints_0() {
     );
 }
 
-/// Address fingerprints cannot substitute for store IDs in tried or excluded lists.
 #[test]
 fn a_frame_names_a_worker_by_the_stores_id_over_a_list_that_states_it() {
     let engine = engine("random");
     let list = pool(4);
-    // The store's id of the worker at each place of the list.
     let stored = |place: usize| WorkerId(1_000 + place as u64);
     let mut place = 0;
     let stating = PublishedList::with_facts(Arc::clone(&list), |_| {
@@ -994,7 +964,6 @@ fn a_positive_subset_hint_reaches_no_stage() {
     );
 }
 
-/// Rotation state is per engine, so run both sequences in the same order on separate engines.
 #[test]
 fn a_frame_and_the_equal_request_stated_ahead_decide_alike() {
     for name in ["round_robin", "random", "power_of_two"] {
@@ -1034,7 +1003,6 @@ fn a_frame_and_the_equal_request_stated_ahead_decide_alike() {
     }
 }
 
-/// Returns the entry's IDs after its partition page and the number of tokens each page represents.
 fn entry_of(
     (hashes, block_size, kind): (&[u64], u32, proto::HashKind),
     depth: usize,
@@ -1066,7 +1034,6 @@ const HASHES: [u64; 2] = [0xAAAA_AAAA_1111_1111, 0xBBBB_BBBB_2222_2222];
 const TOKENS: proto::HashKind = proto::HashKind::Token;
 const TEXT: proto::HashKind = proto::HashKind::Text;
 
-/// The named entry and request use the same hash prefix even when the spec itself reads no hashes.
 #[test]
 fn a_frames_entry_is_each_block_hash_as_one_page() {
     let (a, b) = ([0x1111_1111, 0xAAAA_AAAA], [0x2222_2222, 0xBBBB_BBBB]);
@@ -1101,8 +1068,6 @@ fn a_frame_that_states_no_block_size_names_blocks_of_the_documents_size() {
     assert_eq!(entry, Some((vec![low, high], 6)));
 }
 
-/// Token-hash pages fall back to the spec's block size when the frame states none;
-/// with neither, no entry.
 #[test]
 fn a_block_of_one_token_names_its_entry() {
     let tokens = |block_size, block| {
@@ -1115,8 +1080,6 @@ fn a_block_of_one_token_names_its_entry() {
     assert_eq!(tokens(0, 0), None, "no size to state");
 }
 
-/// A text window must represent a whole number of tokens to key a page, regardless of
-/// the spec's block size.
 #[test]
 fn a_frame_of_text_names_its_entry_a_page_a_window() {
     let text = |window| entry_of((&HASHES, window, TEXT), 2, 16);
@@ -1130,7 +1093,6 @@ fn a_frame_of_text_names_its_entry_a_page_a_window() {
     assert_eq!(text(8), blocks, "the same pages behind the lead");
 }
 
-/// As in `Table::under_one_block`, a lone hash with a stated sub-block token count has no entry.
 #[test]
 fn a_frame_under_one_block_names_no_entry() {
     let entry_in = |kind: proto::HashKind, hashes: &[u64], tokens: u32, block_size: u32| {
@@ -1149,7 +1111,6 @@ fn a_frame_under_one_block_names_no_entry() {
         key.map(|key| (key.tokens.len() - key.marker) / SentTrees::PAGE)
     };
     let entry = |hashes: &[u64], tokens: u32, size: u32| entry_in(TOKENS, hashes, tokens, size);
-    // A window of 32 bytes stands for eight tokens.
     assert_eq!(entry_in(TEXT, &HASHES[..1], 7, 32), None, "under a window");
     assert_eq!(entry_in(TEXT, &HASHES[..1], 8, 32), Some(1));
     assert_eq!(entry(&HASHES[..1], 7, 8), None, "under one of its own");
@@ -1183,7 +1144,6 @@ fn a_frames_entry_is_led_by_its_partitions_page() {
     let key_of = |partition| keyed(partition, TOKENS);
     let one = key_of(0x5555_5555_3333_3333);
     let other = key_of(0x6666_6666_3333_3333);
-    // What a gateway states for a request of no partition.
     let plain_seed = crate::engine::HashSeeds::PLAIN.partition;
     let plain = key_of(plain_seed);
     let unset = key_of(0);
@@ -1210,7 +1170,6 @@ fn a_frames_entry_is_led_by_its_partitions_page() {
     assert_eq!(matched(&text), 0, "a frame of text");
 }
 
-/// The key states the frame's block size as is, even where two blocks' tokens pass 32 bits.
 #[test]
 fn an_entry_holds_a_page_a_block_whatever_size_its_frame_states() {
     let hashes = [1, 2, 3, 4];

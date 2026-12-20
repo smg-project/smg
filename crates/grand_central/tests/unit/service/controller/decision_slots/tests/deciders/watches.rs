@@ -1,8 +1,5 @@
-//! Lease handoffs during decisions and between jobs.
-
 use super::*;
 
-/// With the turn free, even an early refusal must make room for a blocked hand in one request.
 #[tokio::test]
 async fn a_refused_request_applies_what_a_full_ring_holds() {
     let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
@@ -12,7 +9,6 @@ async fn a_refused_request_applies_what_a_full_ring_holds() {
         let (go, word) = std_mpsc::sync_channel(1);
         (Step::Hold { reached, go: word }, held, go)
     };
-    // At the clock read the decider owns the job, so the hand leaves frames for it.
     let (first, held, go) = hold();
     bed.script.steps.lock().push_back(first);
     assert_eq!(bed.submit(frame(2, 1)), None);
@@ -53,7 +49,6 @@ async fn a_refused_request_applies_what_a_full_ring_holds() {
     }
 }
 
-/// With the turn free, the decider applies the release before reading counts and issuing again.
 #[tokio::test]
 async fn a_frame_handed_while_a_decider_decides_is_applied_by_that_decider() {
     let told = Arc::new(Mutex::new(Vec::new()));
@@ -86,7 +81,6 @@ async fn a_frame_handed_while_a_decider_decides_is_applied_by_that_decider() {
     bed.answer().await;
     let released = |count| (id(count), Some(ReleaseReason::ClientGone));
     assert_eq!(*told.lock(), [(id(1), None), released(1), (id(2), None)]);
-    // Here the hand can apply the release itself or meet the decider's final take.
     bed.store.hand(&hand, LeaseId(id(2)), gone);
     settled(|| told.lock().len() >= 4).await;
     assert_eq!(told.lock()[3], released(2));
@@ -127,7 +121,6 @@ impl Picker for Named {
     }
 }
 
-/// Lease events run as the file's decider regardless of which thread applies the frame.
 #[tokio::test]
 async fn a_decision_and_its_leases_events_act_as_the_leases_decider() {
     let named = Arc::new(Mutex::new(Vec::new()));
@@ -184,7 +177,6 @@ impl Picker for Threads {
     }
 }
 
-/// With leases on file and no jobs, the watching decider must apply each release by its next look.
 #[tokio::test]
 async fn a_frame_handed_on_a_lull_is_applied_by_its_leases_decider() {
     let threads = Arc::new(Mutex::new(Vec::new()));
@@ -205,7 +197,6 @@ async fn a_frame_handed_on_a_lull_is_applied_by_its_leases_decider() {
     watching(&bed, 0).await;
 }
 
-/// The hand or the lone decider's final take must apply the idle frame before the hand returns.
 #[tokio::test]
 async fn a_controllers_only_decider_keeps_no_watch() {
     let threads = Arc::new(Mutex::new(Vec::new()));
@@ -225,12 +216,10 @@ async fn a_controllers_only_decider_keeps_no_watch() {
     assert_eq!(bed.store.watches(), 0, "no look is owed");
 }
 
-/// Here the decider starts its watch at a look with leases and ends it at a look with none.
 async fn watching(bed: &Bed, files: usize) {
     settled(|| bed.store.watches() == files).await;
 }
 
-/// Simulate an empty queue to check the wait after each look without relying on elapsed time.
 #[test]
 fn a_watching_deciders_wait_doubles_over_a_quiet_file_and_falls_at_a_frame() {
     let bed = bed(Some(preset("random", 1)), true, (1, 8), []);
@@ -278,7 +267,6 @@ fn a_decider_with_no_place_yet_waits_with_no_bound() {
     assert_eq!(bed.store.watches(), 0);
 }
 
-/// With `Counted`, apply frames still queued on the other idle, watched file before reading counts.
 #[tokio::test]
 async fn a_decision_whose_stage_may_refuse_by_reports_applies_what_waits_at_the_other_files() {
     use crate::service::controller::lifecycle::tests::{a_completed, a_dispatched};
@@ -305,7 +293,6 @@ async fn a_decision_whose_stage_may_refuse_by_reports_applies_what_waits_at_the_
     lifecycle::dispatched(&bed.store, &hand, &a_dispatched(lease), at).expect("the frame reads");
     lifecycle::tests::completed(&bed.store, &hand, &a_completed(lease, picked(&answer)))
         .expect("the frame reads");
-    // The other model shares these workers, so counts must reflect completion before the pick.
     bed.ask(frame_for(&models[1], 2, 1)).await;
     let rows = rows.lock();
     let read: u32 = rows[1].iter().map(|(count, _)| count).sum();

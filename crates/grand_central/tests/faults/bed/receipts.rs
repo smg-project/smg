@@ -393,7 +393,6 @@ async fn a_conflict_cannot_date_recovery_or_hide_behind_an_old_write() {
     let killed = time::Instant::now().into_std();
     let promoted = killed + PACE;
     let next = promoted + PACE;
-    // A gateway can dispatch locally after the controller picked an unusable target.
     for local in [false, true] {
         let fleet = received(url, [(7, promoted), (0, next), (1, next)]);
         let gateway =
@@ -587,7 +586,6 @@ async fn a_local_send_needs_the_gateways_pick_for_that_request_and_worker() {
     let url = "http://127.0.0.1:9010";
     let missing = json!({"code": "DECISION_NOT_KEPT"});
     let sent = time::Instant::now().into_std();
-    // Request 9 can use the last counted send before the earlier pick for 7 arrives.
     let signal = sent + Duration::from_secs(1);
     let killed = UNIX_EPOCH + Duration::from_secs(1);
     let promoted = signal + Duration::from_secs(3);
