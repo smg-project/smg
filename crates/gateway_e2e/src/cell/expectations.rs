@@ -41,8 +41,7 @@ impl Entry {
         beside.or_else(|| match &self.expectation {
             Expectation::Answers(answers) => answers.unsupported(),
             Expectation::Received(counts) => counts.unsupported(),
-            Expectation::Metric(metric) => metric.unsupported(),
-            Expectation::Peak(_) => None,
+            Expectation::Metric(_) | Expectation::Peak(_) => None,
         })
     }
 }

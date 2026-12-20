@@ -398,7 +398,11 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "- received: { idle: ~ }",
             "a count, or a map of `min` and `max`",
         ),
-        (", is: 20 }", " }", "has none of `is`, `min` and `max`"),
+        (
+            ", is: 20 }",
+            " }",
+            "has none of `is`, `min`, `max` and `rose`",
+        ),
         (
             "prompt_tokens: 16000, open: true",
             "prompt_tokens: 16000, open: true, held: true",
@@ -427,7 +431,7 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
         (
             "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
             "metric: { name: smg_held }",
-            "step 2 of the script: the metric `smg_held` has none of `is`, `min` and `max`",
+            "step 2 of the script: the metric `smg_held` has none of `is`, `min`, `max` and `rose`",
         ),
         (
             "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
@@ -1501,7 +1505,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             condition,
         )
     };
-    let metric = |words: &str| edited("is: 20 }", &format!("is: 20, {words} }}"));
     let answers = |words: &str| {
         edited(
             "      one_worker: true\n",
@@ -1667,18 +1670,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 2 of the script: `ended`",
         ),
         (
-            metric("since: start"),
-            "entry 3 of the expected answers: `metric.since`",
-        ),
-        (
-            metric("until: end"),
-            "entry 3 of the expected answers: `metric.until`",
-        ),
-        (
-            metric("rose: { min: 1 }"),
-            "entry 3 of the expected answers: `metric.rose`",
-        ),
-        (
             edited("worker: \"${idle}\" }", "policy: { not: controller } }"),
             "the map `{ not: x }`",
         ),
@@ -1735,18 +1726,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             edited("open: true }", "open: true, ends: ~ }"),
             "step 1 of the script: `send.ends`",
-        ),
-        (
-            metric("since: ~"),
-            "entry 3 of the expected answers: `metric.since`",
-        ),
-        (
-            metric("until: ~"),
-            "entry 3 of the expected answers: `metric.until`",
-        ),
-        (
-            metric("rose: ~"),
-            "entry 3 of the expected answers: `metric.rose`",
         ),
         (
             answers("stream: ~"),
@@ -3202,6 +3181,149 @@ expect:
         (
             valid.replace("{ as: one }", "{ as: one, to: d1 }"),
             "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn metric_since_until_and_rose_are_validated_at_load() {
+    let valid = "
+shows: Metric marks and deltas.
+workers: [{ name: a }]
+script:
+  - mark: m1
+  - send: { as: one }
+  - mark: m2
+  - send: { as: two }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+  - metric: { name: smg_count, since: m1, rose: 2 }
+  - metric: { name: smg_count, since: m1, until: m2, rose: { min: 1, max: 2 }, is: 1 }
+  - metric: { name: smg_count, until: m2, min: 1, max: 2 }
+";
+    parse(valid).unwrap();
+
+    let held_before = "
+shows: Metric read at a mark before a held send.
+workers: [{ name: a }]
+script:
+  - send: { as: prime }
+  - mark: before-hold
+  - send: { as: q, open: true, held: true }
+  - until: { metric: { name: smg_policy_admission_held, is: 1 } }
+  - mark: after-hold
+expect:
+  - answers: { of: prime, status: 200 }
+  - metric: { name: smg_router_request_body_path_total, until: before-hold, is: 1 }
+";
+    parse(held_before).unwrap();
+
+    let ctl = "
+shows: Controller marks.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - pause: lead
+  - mark: paused
+  - resume: lead
+  - mark: running
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_count, since: paused, rose: 1 }
+  - metric: { name: smg_count, of: lead, since: running, rose: 1 }
+";
+    parse(ctl).unwrap();
+
+    let with_until_step = |words: &str| {
+        valid.replace(
+            "  - mark: m2",
+            &format!("  - until: {{ metric: {{ name: smg_count, {words} }} }}\n  - mark: m2"),
+        )
+    };
+    for (text, want) in [
+        (
+            valid.replace("since: m1, rose: 2", "since: ~, rose: 2"),
+            "`metric.since` is null",
+        ),
+        (
+            valid.replace("until: m2, min: 1", "until: ~, min: 1"),
+            "`metric.until` is null",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: ~"),
+            "`metric.rose` is null",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: {}"),
+            "has `rose` with neither `min` nor `max`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: .nan"),
+            "expects a value that is no number",
+        ),
+        (
+            valid.replace("rose: { min: 1, max: 2 }", "rose: { min: .nan, max: 2 }"),
+            "expects a value that is no number",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, is: 2"),
+            "names `since` without `rose`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "rose: 2"),
+            "names `rose` without `since`",
+        ),
+        (
+            valid.replace("until: m2, min: 1, max: 2", "until: m2"),
+            "has none of `is`, `min`, `max` and `rose`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: gone, rose: 2"),
+            "no mark is named `gone`",
+        ),
+        (
+            valid.replace("until: m2, min: 1", "until: gone, min: 1"),
+            "no mark is named `gone`",
+        ),
+        (
+            valid.replace("since: m1, until: m2", "since: m2, until: m1"),
+            "the mark `m1` stands before `m2`",
+        ),
+        (
+            valid.replace("since: m1, until: m2", "since: m1, until: m1"),
+            "`since` and `until` both name the mark `m1`",
+        ),
+        (
+            with_until_step("since: m1, rose: 1"),
+            "`metric.since` in `until` is not supported yet",
+        ),
+        (
+            with_until_step("until: m1, is: 1"),
+            "`metric.until` in `until` is not supported yet",
+        ),
+        (
+            with_until_step("rose: 1"),
+            "`metric.rose` in `until` is not supported yet",
+        ),
+        (
+            held_before.replace("until: before-hold", "until: after-hold"),
+            "can move when a held request of step 3 is placed",
+        ),
+        (
+            ctl.replace("of: lead, since: running", "of: lead, since: paused"),
+            "the controller replica is not running at mark `paused`",
+        ),
+        (
+            ctl.replace(
+                "of: lead, since: running, rose: 1",
+                "of: lead, until: paused, is: 1",
+            ),
+            "the controller replica is not running at mark `paused`",
         ),
     ] {
         let got = refusal(&text);

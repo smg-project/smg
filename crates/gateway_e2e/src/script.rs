@@ -182,6 +182,9 @@ pub struct Seen {
         serialize_with = "marks_ms"
     )]
     pub marks: BTreeMap<String, Duration>,
+    /// Metrics pages scraped at each `mark` step, keyed by mark then program name.
+    #[serde(skip)]
+    pub mark_metrics: BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
     /// When each request of each open send ended, from the script's start, or
     /// `None` where it stood open until the script ended.
     #[serde(
@@ -206,6 +209,18 @@ impl Seen {
         } else {
             self.metrics_of.get(name).map(Vec::as_slice)
         }
+    }
+
+    /// Returns the page of `name` (or the first gateway) at `mark`, or at script end.
+    pub fn page_at(&self, mark: Option<&str>, name: Option<&str>) -> Option<&[Sample]> {
+        let Some(m) = mark else {
+            return name.map_or(Some(&self.metrics), |n| self.page(n));
+        };
+        let gw = self.gateways.first().map_or("gateway", String::as_str);
+        self.mark_metrics
+            .get(m)?
+            .get(name.unwrap_or(gw))
+            .map(Vec::as_slice)
     }
 }
 
@@ -333,6 +348,7 @@ async fn run_steps<'a>(
     // send holds: the `until` behind it waits for that count to rise.
     let mut held: Option<(f64, u64)> = None;
     let id_headers = cell.request_id_headers();
+    let mut controller_running = bed.controller_name().is_some();
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
         match step {
@@ -352,7 +368,19 @@ async fn run_steps<'a>(
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::Mark(name) => {
-                seen.marks.insert(name.clone(), started.elapsed());
+                let at_mark = started.elapsed();
+                let mut pages = BTreeMap::new();
+                let mut targets = bed.gateway_names();
+                let ctl = controller_running.then(|| bed.controller_name()).flatten();
+                targets.extend(ctl.map(str::to_string));
+                for p in targets {
+                    let page = page_beside(open, client, bed, Some(&p))
+                        .await
+                        .with_context(at)?;
+                    pages.insert(p, page);
+                }
+                seen.marks.insert(name.clone(), at_mark);
+                seen.mark_metrics.insert(name.clone(), pages);
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
             Step::Spec(spec) => {
@@ -388,6 +416,15 @@ async fn run_steps<'a>(
             Step::Pause(_) => bed.pause_controller().await.with_context(at)?,
             Step::Resume(_) => membership::resume(bed, open).await.with_context(at)?,
             unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
+        }
+        let ctl = bed.controller_name();
+        match step {
+            Step::Pause(_) => controller_running = false,
+            Step::Resume(_) => controller_running = true,
+            Step::Kill(Kill::Process(p)) | Step::Restart(p) if ctl == Some(p.as_str()) => {
+                controller_running = matches!(step, Step::Restart(_));
+            }
+            _ => {}
         }
         bed.all_alive().with_context(at)?;
     }

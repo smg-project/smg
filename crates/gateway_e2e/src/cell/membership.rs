@@ -64,6 +64,10 @@ impl<'a> Tracker<'a> {
         })
     }
 
+    pub(super) fn controller_running(&self) -> bool {
+        self.replica == Replica::Running
+    }
+
     /// A `pause` freezes the controller replica and a `resume` wakes it: no
     /// other process yet.
     pub(super) fn freeze_or_wake(

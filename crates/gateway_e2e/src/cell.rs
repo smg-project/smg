@@ -658,7 +658,7 @@ impl Cell {
         let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut marks: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut marks: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step
         // after it.
         let mut held_at = None;
@@ -747,7 +747,8 @@ impl Cell {
                     }
                     Condition::Metric(metric) => {
                         if let Some(word) = metric.unsupported() {
-                            return Err(not_supported_yet(word)).with_context(at);
+                            return Err(not_supported_yet(&format!("{word} in `until`")))
+                                .with_context(at);
                         }
                         metric.check(&filled, &known_page).with_context(at)?;
                     }
@@ -780,8 +781,9 @@ impl Cell {
                         "{}: the mark name `{name}` is not small letters, digits and dashes",
                         at()
                     );
+                    let entry = (index, membership.controller_running());
                     ensure!(
-                        marks.insert(name.as_str(), index).is_none(),
+                        marks.insert(name.as_str(), entry).is_none(),
                         "{}: two marks are named `{name}`",
                         at()
                     );
@@ -1001,7 +1003,7 @@ impl Cell {
                                 "{}: the header `{name}` names `less_seconds_since` without `min`",
                                 at()
                             );
-                            let Some(&mark_at) = marks.get(mark.as_str()) else {
+                            let Some(&(mark_at, _)) = marks.get(mark.as_str()) else {
                                 bail!("{}: no mark is named `{mark}`", at());
                             };
                             ensure!(
@@ -1033,8 +1035,33 @@ impl Cell {
                 }
                 Expectation::Metric(metric) => {
                     metric.check(&filled, &known_page).with_context(at)?;
+                    let ctl =
+                        leader.is_some() && metric.of.as_ref().and_then(Option::as_deref) == leader;
+                    let u_at = (|| -> Result<Option<usize>> {
+                        let mut pos = [None, None];
+                        for (i, m) in metric.marks().into_iter().enumerate() {
+                            let Some(m) = m else { continue };
+                            let &(p, up) = marks
+                                .get(m)
+                                .with_context(|| format!("no mark is named `{m}`"))?;
+                            ensure!(
+                                up || !ctl,
+                                "the controller replica is not running at mark `{m}`"
+                            );
+                            pos[i] = Some((p, m));
+                        }
+                        if let [Some((sa, s)), Some((ua, u))] = pos {
+                            ensure!(ua != sa, "`since` and `until` both name the mark `{s}`");
+                            ensure!(ua > sa, "the mark `{u}` stands before `{s}`");
+                        }
+                        Ok(pos[1].map(|(p, _)| p))
+                    })()
+                    .with_context(at)?;
                     let name = metric.name.as_str();
-                    if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
+                    let after = u_at.is_none_or(|p| held_at.is_some_and(|h| p + 1 >= h));
+                    if let Some(held) =
+                        held_at.filter(|_| after && !COUNTED_AT_DECISION.contains(&name))
+                    {
                         bail!(
                             "{}: `{name}` can move when a held request of step {held} is placed, \
                              after the script's end: read it in an `until`",

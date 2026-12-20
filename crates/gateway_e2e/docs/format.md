@@ -225,10 +225,10 @@ Nor are `each`, the count of each worker alone, and `fleet`, the workers' count 
 |---|---|
 | `name` | The series' name. |
 | `labels` | Labels a sample must carry. The samples that carry them all are added up. |
-| `is`, `min`, `max` | The value itself, the least value, the greatest value. One at least. |
+| `is`, `min`, `max` | The value itself, the least value, the greatest value. One of these or `rose` at least. |
 | `of` | The gateway or controller replica whose page is read, or `each` gateway alone. Refused as `null`. Unwritten, the first gateway. |
-| `since`, `until` | Marks: the value is read at `until`, and a rise from `since`. Not supported yet. |
-| `rose` | A count, or a map of `min` and `max`: how much the value rose between the marks. Not supported yet. |
+| `since`, `until` | Marks (refused as `null`, and in `until` steps): the value is read at `until` (unwritten, the script's end), and `rose` from `since` (must stand before `until`). No mark reads a controller replica that is killed or frozen. |
+| `rose` | A value, or a map of `min` and `max` (refused as `null` or empty): how much the value rose from `since` to `until` (or the script's end). Requires `since`, and `since` requires `rose`. A series absent at `since` counts as 0; one absent at both reads rose by 0. |
 
 A label's value is the text written: `band: 0` and `le: 0.50` name the values `0` and `0.50`.
 A label's value may also be `{ not: x }`, any value but `x`; that is not supported yet.

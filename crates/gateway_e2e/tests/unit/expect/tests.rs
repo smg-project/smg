@@ -299,10 +299,6 @@ fn an_entry_with_a_word_the_harness_cannot_run_is_a_finding() {
         ("received: { idle: 18, fleet: 20 }", "`received.fleet`"),
         ("received: { idle: 18, fleet: ~ }", "`received.fleet`"),
         (
-            "metric: { name: smg_worker_requests_total, is: 20, since: start }",
-            "`metric.since`",
-        ),
-        (
             "answers: { of: burst, status: { 200: 18, 429: 2 }, still_open: 0 }",
             "`answers.still_open`",
         ),
@@ -891,4 +887,65 @@ fn header_less_seconds_since_reads_elapsed_time_from_a_mark() {
     let zero = findings_of(&at_boundary("0"), paired);
     assert_eq!(zero.len(), 1, "{zero:?}");
     assert!(zero[0].contains("it is at least 1"), "{zero:?}");
+}
+
+#[test]
+fn a_metric_reads_values_and_rises_between_marks_across_programs() {
+    use std::time::Duration;
+    let seen = Seen {
+        gateways: vec!["g1".to_string(), "g2".to_string()],
+        metrics: metrics::parse("smg_picks 5\n"),
+        metrics_of: BTreeMap::from([
+            ("g2".to_string(), metrics::parse("smg_picks 4\n")),
+            ("lead".to_string(), metrics::parse("smg_sheds 3\n")),
+        ]),
+        marks: BTreeMap::from([
+            ("m1".to_string(), Duration::from_millis(10)),
+            ("paused".to_string(), Duration::from_millis(20)),
+        ]),
+        mark_metrics: BTreeMap::from([
+            (
+                "m1".to_string(),
+                BTreeMap::from([
+                    ("g1".to_string(), metrics::parse("smg_picks 2\n")),
+                    ("g2".to_string(), metrics::parse("smg_picks 2\n")),
+                    ("lead".to_string(), metrics::parse("smg_sheds 1\n")),
+                ]),
+            ),
+            (
+                "paused".to_string(),
+                BTreeMap::from([
+                    ("g1".to_string(), metrics::parse("smg_picks 3\n")),
+                    ("g2".to_string(), metrics::parse("smg_picks 3\n")),
+                ]),
+            ),
+        ]),
+        ..Seen::default()
+    };
+    let held = findings_of(
+        &seen,
+        "
+  - metric: { of: each, name: smg_picks, since: m1, until: paused, rose: 1 }
+  - metric: { of: lead, name: smg_sheds, since: m1, rose: 2 }
+  - metric: { name: smg_picks, until: paused, is: 3 }
+",
+    );
+    assert_eq!(held, Vec::<String>::new());
+
+    let wrong = findings_of(
+        &seen,
+        "
+  - metric: { of: each, name: smg_picks, since: paused, rose: 2 }
+  - metric: { of: lead, name: smg_sheds, since: paused, rose: 1 }
+  - metric: { of: each, name: smg_picks, since: gone, rose: 1 }
+",
+    );
+    assert_eq!(
+        wrong,
+        [
+            "`g2`: smg_picks{} rose by 1 since `paused`, where the cell expects 2",
+            "`lead`: no metrics page was read at mark `paused`",
+            "the mark `gone` did not run",
+        ]
+    );
 }

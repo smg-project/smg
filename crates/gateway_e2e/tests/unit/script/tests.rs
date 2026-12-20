@@ -446,3 +446,117 @@ expect: [{ answers: { of: one, status: 200 } }]
     assert!(pid().is_some_and(|third| third != second));
     bed.stop().await;
 }
+
+fn http_page(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn marks_scrape_metrics_for_since_until_and_rose_expectations() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &idle_admin("http:7001", 0), "http:7001");
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|read| match read {
+            0 => http_page("smg_count 1\n"),
+            1 => http_page("smg_count 3\nsmg_created 2\nsmg_gone 4\n"),
+            _ => http_page("smg_count 6\nsmg_created 5\n"),
+        })
+    );
+    let cell = crate::cell::parse(
+        "
+shows: Marks capture metric scrapes for delta checks.
+workers: [{ name: a }]
+script:
+  - mark: m1
+  - mark: m2
+expect:
+  - metric: { name: smg_count, since: m1, until: m2, rose: 2, is: 3 }
+  - metric: { name: smg_count, since: m2, rose: { min: 2, max: 4 } }
+  - metric: { name: smg_count, until: m1, is: 1 }
+  - metric: { name: smg_created, since: m1, until: m2, rose: 2 }
+  - metric: { name: smg_refused, since: m1, rose: 0 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let seen = run(&cell, &mut bed, &client).await.unwrap();
+    assert_eq!(
+        crate::expect::check(&cell, &seen, &str::to_string),
+        Vec::<String>::new()
+    );
+
+    let broken = crate::cell::parse(
+        "
+shows: Broken deltas fail.
+workers: [{ name: a }]
+script:
+  - mark: m1
+  - mark: m2
+expect:
+  - metric: { name: smg_refused, since: m1, rose: 1 }
+  - metric: { name: smg_count, since: m1, until: m2, rose: 0 }
+  - metric: { name: smg_gone, since: m2, rose: 0 }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::expect::check(&broken, &seen, &str::to_string),
+        [
+            "smg_refused{} rose by 0 since `m1`, where the cell expects 1",
+            "smg_count{} rose by 2 from `m1` to `m2`, where the cell expects 0",
+            "the metrics page has no sample of smg_gone{}",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mark_skips_controller_metrics_while_controller_is_paused() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let ctl_hits = Arc::new(AtomicUsize::new(0));
+    let seen_hits = Arc::clone(&ctl_hits);
+    let ctl_server = writing(move |_| {
+        seen_hits.fetch_add(1, Ordering::SeqCst);
+        http_page("smg_ctl 1\n")
+    });
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &idle_admin("http:7001", 0), "http:7001");
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|read| http_page(&format!("smg_gw {}\n", read + 1)))
+    );
+    with_standing_controller(&mut bed, root.path(), &ctl_server).await;
+
+    let cell = crate::cell::parse(
+        "
+shows: A mark while the controller is paused scrapes gateways alone.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - pause: lead
+  - mark: paused
+  - resume: lead
+expect:
+  - metric: { name: smg_gw, since: paused, rose: 1 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let seen = run(&cell, &mut bed, &client).await.unwrap();
+    assert_eq!(
+        crate::expect::check(&cell, &seen, &str::to_string),
+        Vec::<String>::new()
+    );
+    // start_controller (/readiness) + resume (/readiness) + finish_seen (/metrics) = 3.
+    assert_eq!(ctl_hits.load(Ordering::SeqCst), 3);
+    bed.stop().await;
+}
