@@ -24,8 +24,9 @@ const KEPT_LIST: &str = "model_gateway/integration/tests/catalogue/published_ser
 const SOURCE_ROOTS: &[&str] = &["model_gateway/src", "crates"];
 const FORMAT_OPEN: char = '\x01';
 const FORMAT_CLOSE: char = '\x02';
-/// A family named by a literal or by a constant, with or without its module path.
-const FAMILY_NAME: &str = r#"^\s*(?:"([a-z][a-z0-9_]*)"|(?:[a-z_][a-z0-9_]*::)*([A-Z][A-Z0-9_]*))"#;
+/// A literal or a constant, with or without its module path, that ends the family's argument.
+const FAMILY_NAME: &str =
+    r#"^\s*(?:"([a-z][a-z0-9_]*)"|(?:[a-z_][a-z0-9_]*::)*([A-Z][A-Z0-9_]*))\s*(?:[,;)}]|\z)"#;
 
 #[derive(Default)]
 struct Family {
@@ -288,18 +289,76 @@ fn type_headers_keep_literals_and_resolve_visible_placeholders() {
             None,
         ),
         (
+            r##"let mut name = NEW; name = dynamic(); writeln!(page, "# TYPE {name} gauge");"##,
+            None,
+        ),
+        (
+            r##"let mut name = NEW; name = NEW.trim(); writeln!(page, "# TYPE {name} gauge");"##,
+            None,
+        ),
+        (
+            r##"let name: &str; name = NEW; writeln!(page, "# TYPE {name} gauge");"##,
+            Some("new gauge labels=?"),
+        ),
+        (
             r##"{ let name = NEW; } writeln!(page, "# TYPE {name} gauge");"##,
             None,
         ),
     ] {
         let code = format!(r#"const NEW: &str = "new"; {page}"#);
-        let families = families_in_sources(&[(PathBuf::new(), without_comments(&code))]);
-        let rows: Vec<_> = families
-            .iter()
-            .map(|(name, family)| family.line(name))
-            .collect();
-        assert_eq!(rows, expected.as_slice(), "{page}");
+        assert_eq!(page_rows(&code), expected.as_slice(), "{page}");
     }
+}
+
+#[test]
+fn type_headers_follow_writes_to_the_same_binding_across_blocks() {
+    for change in [
+        r#"name = "second";"#,
+        "{ name = SECOND; }",
+        r#"name = SECOND; { let mut name = "other"; name = "inner"; }"#,
+        r#"name = SECOND; name == "other";"#,
+        r#"name = SECOND; page.name = "other";"#,
+        r#"name = SECOND; let help = "name = UNKNOWN;";"#,
+        "name = dynamic(); name = SECOND;",
+    ] {
+        let code = format!(
+            r##"const SECOND: &str = "second";
+                let mut name = "first";
+                writeln!(page, "# TYPE {{name}} gauge");
+                {change}
+                writeln!(page, "# TYPE {{name}} gauge");"##
+        );
+        assert_eq!(
+            page_rows(&code),
+            ["first gauge labels=?", "second gauge labels=?"],
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn literal_contents_cannot_hide_a_later_header_binding() {
+    for prefix in [
+        r#"const _: char = '"';"#,
+        r#"const _: u8 = b'"';"#,
+        r##"let _ = r#"a " quote"#;"##,
+        r##"let _ = br#"a " quote"#;"##,
+        r##"let _ = cr#"a " quote"#;"##,
+        r#"let _ = "a \" quote";"#,
+        "let _ = \"continued\\\n    string\";",
+    ] {
+        let code = format!(
+            r##"{prefix} let name = "latency"; writeln!(page, "# TYPE {{name}} histogram");"##
+        );
+        assert_eq!(page_rows(&code), ["latency histogram labels=?"], "{prefix}");
+    }
+}
+
+fn page_rows(code: &str) -> Vec<String> {
+    families_in_sources(&[(PathBuf::new(), without_comments(code))])
+        .iter()
+        .map(|(name, family)| family.line(name))
+        .collect()
 }
 
 #[test]
@@ -473,9 +532,10 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
     ))
     .expect("a valid pattern");
     let scope_tokens = Regex::new(
-        r#"(?x) "(?:\\.|[^"\\])*(?:"|\z)
+        r#"(?x) "[^"]*(?:"|\z)
               | [{}]
-              | \blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;{}]+)?="#,
+              | \blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;{}]+)?[=;]
+              | \b(\w+)\s*="#,
     )
     .expect("a valid pattern");
     for (file, (_, code)) in sources.iter().enumerate() {
@@ -541,22 +601,37 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
     families
 }
 
-/// A placeholder uses the innermost visible binding, or the identifier itself for a constant.
+/// A placeholder reads the last assignment to the nearest binding, or a constant if unbound.
 fn visible_binding<'a>(before: &'a str, variable: &'a str, tokens: &Regex) -> &'a str {
-    let mut value = variable;
-    let mut outer = Vec::new();
+    let mut scopes = vec![None];
     for token in tokens.captures_iter(before) {
         let site = token.get(0).expect("a scope token");
+        let after = &before[site.end()..];
         match site.as_str() {
-            "{" => outer.push(value),
-            "}" => value = outer.pop().unwrap_or(variable),
+            "{" => scopes.push(None),
+            "}" => {
+                scopes.pop();
+            }
             _ if token.get(1).is_some_and(|name| name.as_str() == variable) => {
-                value = &before[site.end()..];
+                let value = if site.as_str().ends_with(';') {
+                    ""
+                } else {
+                    after
+                };
+                *scopes.last_mut().expect("a declaration has a scope") = Some(value);
+            }
+            _ if token.get(2).is_some_and(|name| name.as_str() == variable)
+                && before[..site.start()].trim_end().ends_with([';', '{', '}'])
+                && !after.starts_with(['=', '>']) =>
+            {
+                if let Some(value) = scopes.iter_mut().flatten().next_back() {
+                    *value = after;
+                }
             }
             _ => {}
         }
     }
-    value
+    scopes.into_iter().flatten().next_back().unwrap_or(variable)
 }
 
 fn closure_calls<'a>(
@@ -665,7 +740,7 @@ fn without_comments(text: &str) -> String {
     let mask = |c: char| match c {
         '{' => FORMAT_OPEN,
         '}' => FORMAT_CLOSE,
-        '(' | ')' | '[' | ']' | ',' => ' ',
+        '(' | ')' | '[' | ']' | ',' | '"' => ' ',
         _ => c,
     };
     let mut out = String::with_capacity(text.len());
@@ -685,9 +760,7 @@ fn without_comments(text: &str) -> String {
                 }
                 i += 2;
             }
-            'r' if matches!(next, Some('"' | '#'))
-                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_')) =>
-            {
+            'r' if matches!(next, Some('"' | '#')) => {
                 let hashes = chars[i + 1..].iter().take_while(|c| **c == '#').count();
                 if chars.get(i + 1 + hashes) != Some(&'"') {
                     out.push('r');
