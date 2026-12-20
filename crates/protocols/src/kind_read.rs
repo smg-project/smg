@@ -70,8 +70,13 @@ pub(crate) trait ByKind: Sized {
     const EXPECTING: &'static str;
     /// The kind, read from the value of the key.
     type Kind: for<'de> Deserialize<'de>;
-    /// The value of that kind from the other keys of the object.
-    fn of_kind<'de, D: Deserializer<'de>>(kind: Self::Kind, rest: D) -> Result<Self, D::Error>;
+    /// Reads one value of `kind` from the other keys of the object and pushes
+    /// it into `out`.
+    fn push_of_kind<'de, D: Deserializer<'de>>(
+        kind: Self::Kind,
+        rest: D,
+        out: &mut Vec<Self>,
+    ) -> Result<(), D::Error>;
 }
 
 /// What stands before the kind key in an item: each key and its value.
@@ -88,55 +93,91 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for List<T> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut items = Vec::new();
-        let mut before = Vec::new();
-        while let Some(item) = seq.next_element_seed(Item(&mut before, PhantomData))? {
-            items.push(item);
-        }
+        let mut before: Option<Before<'de>> = None;
+        while seq
+            .next_element_seed(Item {
+                items: &mut items,
+                before: &mut before,
+            })?
+            .is_some()
+        {}
         Ok(items)
     }
 }
 
-struct Item<'a, 'de, T>(&'a mut Before<'de>, PhantomData<T>);
+struct Item<'a, 'de, T> {
+    items: &'a mut Vec<T>,
+    before: &'a mut Option<Before<'de>>,
+}
 
 impl<'de, T: ByKind + Deserialize<'de>> DeserializeSeed<'de> for Item<'_, 'de, T> {
-    type Value = T;
+    type Value = ();
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         // What the item before this one kept is dropped here.
-        self.0.clear();
+        if let Some(before) = self.before.as_mut() {
+            before.clear();
+        }
         deserializer.deserialize_any(self)
     }
 }
 
+#[cold]
+#[inline(never)]
+fn push_first_before<'de>(slot: &mut Option<Before<'de>>, key: Cow<'de, str>) {
+    slot.get_or_insert_with(Vec::new).push((key, Held::Null));
+}
+
+#[cold]
+#[inline(never)]
+fn collect_before<'a, 'de, A: MapAccess<'de>, T: ByKind>(
+    has_first: bool,
+    before_slot: &'a mut Option<Before<'de>>,
+    map: &mut A,
+) -> Result<&'a mut [(Cow<'de, str>, Held<'de>)], A::Error> {
+    if !has_first {
+        return Err(de::Error::missing_field(T::KEY));
+    }
+    let before = before_slot.get_or_insert_with(Vec::new);
+    if let Some((_, slot)) = before.last_mut() {
+        *slot = map.next_value_seed(Hold)?;
+    }
+    loop {
+        match map.next_key_seed(Key)? {
+            None => return Err(de::Error::missing_field(T::KEY)),
+            Some(key) if key == T::KEY => return Ok(before.as_mut_slice()),
+            Some(key) => before.push((key, map.next_value_seed(Hold)?)),
+        }
+    }
+}
+
 impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for Item<'_, 'de, T> {
-    type Value = T;
+    type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(T::EXPECTING)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
-        T::deserialize(SeqAccessDeserializer::new(seq))
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        let item = T::deserialize(SeqAccessDeserializer::new(seq))?;
+        self.items.push(item);
+        Ok(())
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
-        let mut key = map.next_key_seed(Key)?;
-        let before: &mut [(Cow<'de, str>, Held<'de>)] = if key.as_deref() == Some(T::KEY) {
+    #[inline]
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let first = map.next_key_seed(FirstKey::<T> {
+            before: self.before,
+            of: PhantomData,
+        })?;
+        let before: &mut [(Cow<'de, str>, Held<'de>)] = if first == Some(true) {
             &mut []
         } else {
-            let before = self.0;
-            loop {
-                match key {
-                    None => return Err(de::Error::missing_field(T::KEY)),
-                    Some(key) if key == T::KEY => break,
-                    Some(key) => before.push((key, map.next_value_seed(Hold)?)),
-                }
-                key = map.next_key_seed(Key)?;
-            }
-            before.as_mut_slice()
+            collect_before::<A, T>(first.is_some(), self.before, &mut map)?
         };
         let kind = map.next_value_seed(PhantomData::<T::Kind>)?;
-        T::of_kind(
+        T::push_of_kind(
             kind,
             MapAccessDeserializer::new(Rest {
                 before,
@@ -145,7 +186,89 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for Item<'_, 'de, T> {
                 of: PhantomData::<T>,
                 map,
             }),
+            self.items,
         )
+    }
+}
+
+/// Checks whether an item's first key is `T::KEY` without returning a `Cow` on
+/// the common kind-first path; any other key is stashed in `before`.
+struct FirstKey<'a, 'de, T> {
+    before: &'a mut Option<Before<'de>>,
+    of: PhantomData<T>,
+}
+
+impl<'de, T: ByKind> DeserializeSeed<'de> for FirstKey<'_, 'de, T> {
+    type Value = bool;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de, T: ByKind> Visitor<'de> for FirstKey<'_, 'de, T> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string key")
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<bool, E> {
+        if v == T::KEY {
+            Ok(true)
+        } else {
+            push_first_before(self.before, Cow::Borrowed(v));
+            Ok(false)
+        }
+    }
+
+    #[inline]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+        if v == T::KEY {
+            Ok(true)
+        } else {
+            push_first_before(self.before, Cow::Owned(v.to_owned()));
+            Ok(false)
+        }
+    }
+}
+
+/// Rejects a duplicate `T::KEY` and hands every other key straight to `K`
+/// without allocating or wrapping in `Cow`.
+struct RejectKey<K, T>(K, PhantomData<T>);
+
+impl<'de, K: DeserializeSeed<'de>, T: ByKind> DeserializeSeed<'de> for RejectKey<K, T> {
+    type Value = K::Value;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<K::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de, K: DeserializeSeed<'de>, T: ByKind> Visitor<'de> for RejectKey<K, T> {
+    type Value = K::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string key")
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<K::Value, E> {
+        if v == T::KEY {
+            return Err(de::Error::duplicate_field(T::KEY));
+        }
+        self.0.deserialize(BorrowedStrDeserializer::new(v))
+    }
+
+    #[inline]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<K::Value, E> {
+        if v == T::KEY {
+            return Err(de::Error::duplicate_field(T::KEY));
+        }
+        self.0.deserialize(StrDeserializer::new(v))
     }
 }
 
@@ -176,16 +299,6 @@ impl<'de> Visitor<'de> for Key {
     }
 }
 
-fn hand_key<'de, K: DeserializeSeed<'de>, E: de::Error>(
-    seed: K,
-    key: Cow<'de, str>,
-) -> Result<K::Value, E> {
-    match key {
-        Cow::Borrowed(key) => seed.deserialize(BorrowedStrDeserializer::new(key)),
-        Cow::Owned(key) => seed.deserialize(key.into_deserializer()),
-    }
-}
-
 /// The keys of an item but the one that names its kind: what stood before it,
 /// then what follows. A second such key is refused as the derived read refuses it.
 struct Rest<'a, 'de, A, T> {
@@ -196,32 +309,27 @@ struct Rest<'a, 'de, A, T> {
     map: A,
 }
 
-impl<'de, A: MapAccess<'de>, T: ByKind> MapAccess<'de> for Rest<'_, 'de, A, T> {
-    type Error = A::Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
+impl<'de, A: MapAccess<'de>, T: ByKind> Rest<'_, 'de, A, T> {
+    #[cold]
+    #[inline(never)]
+    fn next_before_key<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, A::Error> {
-        if let Some((key, _)) = self.before.get(self.at) {
-            self.held = true;
-            return match *key {
-                Cow::Borrowed(key) => seed.deserialize(BorrowedStrDeserializer::new(key)),
-                Cow::Owned(ref key) => seed.deserialize(StrDeserializer::new(key)),
-            }
-            .map(Some);
+        self.held = true;
+        match self.before[self.at].0 {
+            Cow::Borrowed(key) => seed.deserialize(BorrowedStrDeserializer::new(key)),
+            Cow::Owned(ref key) => seed.deserialize(StrDeserializer::new(key)),
         }
-        match self.map.next_key_seed(Key)? {
-            None => Ok(None),
-            Some(key) if key == T::KEY => Err(de::Error::duplicate_field(T::KEY)),
-            Some(key) => hand_key(seed, key).map(Some),
-        }
+        .map(Some)
     }
 
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
-        if !self.held {
-            return self.map.next_value_seed(Strict(seed));
-        }
+    #[cold]
+    #[inline(never)]
+    fn next_before_value<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, A::Error> {
         self.held = false;
         let value = self
             .before
@@ -229,6 +337,29 @@ impl<'de, A: MapAccess<'de>, T: ByKind> MapAccess<'de> for Rest<'_, 'de, A, T> {
             .map(|(_, value)| std::mem::take(value));
         self.at += 1;
         seed.deserialize(Replayed(value.unwrap_or_default(), PhantomData))
+    }
+}
+
+impl<'de, A: MapAccess<'de>, T: ByKind> MapAccess<'de> for Rest<'_, 'de, A, T> {
+    type Error = A::Error;
+
+    #[inline]
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        if self.at < self.before.len() {
+            return self.next_before_key(seed);
+        }
+        self.map.next_key_seed(RejectKey::<K, T>(seed, PhantomData))
+    }
+
+    #[inline]
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        if !self.held {
+            return self.map.next_value_seed(Strict(seed));
+        }
+        self.next_before_value(seed)
     }
 }
 
@@ -842,13 +973,14 @@ macro_rules! by_kind {
     (@f $ctx:tt [$($done:tt)*] [$($names:ident)*] [$($keep:tt)*] $field:ident : $fty:ty, $($more:tt)*) => {
         $crate::kind_read::by_kind!(@f $ctx [$($done)* $($keep)* $field: $fty,] [$($names)* $field] [] $($more)*)
     };
-    (@f ($name:ident $variant:ident $rest:ident) [$($done:tt)*] [$($names:ident)*] []) => {{
+    (@f ($name:ident $variant:ident $rest:ident $out:ident) [$($done:tt)*] [$($names:ident)*] []) => {{
         #[derive(serde::Deserialize)]
         struct __ByKindFields {
             $($done)*
         }
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
-        Ok($name::$variant { $($names: fields.$names),* })
+        $out.push($name::$variant { $($names: fields.$names),* });
+        Ok(())
     }};
     (
         $(#[$($emeta:tt)*])*
@@ -866,7 +998,7 @@ macro_rules! by_kind {
             $crate::kind_read::by_kind!(@known $(#[$($emeta)*])*);
             $( $crate::kind_read::by_kind!(@known $(#[$($vmeta)*])*); )*
 
-            // A field's type is named again inside `of_kind`, where these items
+            // A field's type is named again inside `push_of_kind`, where these items
             // are in scope too: they carry names no type of a caller has.
             #[derive(serde::Deserialize)]
             #[serde(variant_identifier)]
@@ -879,12 +1011,13 @@ macro_rules! by_kind {
                 const EXPECTING: &'static str = concat!("internally tagged enum ", stringify!($name));
                 type Kind = __ByKindKind;
 
-                fn of_kind<'de, __D: serde::Deserializer<'de>>(
+                fn push_of_kind<'de, __D: serde::Deserializer<'de>>(
                     kind: __ByKindKind,
                     rest: __D,
-                ) -> ::std::result::Result<Self, __D::Error> {
+                    out: &mut ::std::vec::Vec<Self>,
+                ) -> ::std::result::Result<(), __D::Error> {
                     match kind {
-                        $( __ByKindKind::$variant => $crate::kind_read::by_kind!(@f ($name $variant rest) [] [] [] $($body)*), )*
+                        $( __ByKindKind::$variant => $crate::kind_read::by_kind!(@f ($name $variant rest out) [] [] [] $($body)*), )*
                     }
                 }
             }
@@ -1048,8 +1181,36 @@ mod tests {
         use serde::de::DeserializeSeed;
 
         let body = r#"{"ids":[1,2],"kind":"numbers"}"#;
-        let read: Result<Wrapped, _> = super::Item(&mut Vec::new(), std::marker::PhantomData)
-            .deserialize(&mut serde_json::Deserializer::from_str(body));
-        assert_eq!(read.ok(), Some(Wrapped::Numbers { list: vec![1, 2] }));
+        let mut items: Vec<Wrapped> = Vec::new();
+        let mut before = None;
+        let read = super::Item {
+            items: &mut items,
+            before: &mut before,
+        }
+        .deserialize(&mut serde_json::Deserializer::from_str(body));
+        assert!(read.is_ok());
+        assert_eq!(items, vec![Wrapped::Numbers { list: vec![1, 2] }]);
+    }
+
+    /// Mixed kind-first, kind-late, escaped-key, and empty lists match the
+    /// derived read when the lazy `before` buffer is reused across items.
+    #[test]
+    fn mixed_order_and_escaped_keys_match_derived_read() {
+        let cases = [
+            r#"{"model":"m","messages":[]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"a"},{"content":"b","role":"assistant"},{"role":"user","\u0063ontent":"c"},{"\u0063ontent":"d","\u0072ole":"user"}]}"#,
+            r#"{"model":"m","messages":[{"\u0072ole":"user","content":"a"},{"role":"user","content":"b","\u0072ole":"user"}]}"#,
+            r#"{"model":"m","messages":[{"content":"a","role":"user","role":"user"}]}"#,
+        ];
+        for body in cases {
+            let direct_res = direct::<ChatCompletionRequest, _>(|| {
+                serde_json::from_str::<ChatCompletionRequest>(body)
+            });
+            let derived_res = serde_json::from_str::<ChatCompletionRequest>(body);
+            assert_eq!(direct_res.is_ok(), derived_res.is_ok(), "{body}");
+            if let (Ok(d), Ok(s)) = (direct_res, derived_res) {
+                assert_eq!(format!("{:?}", d.messages), format!("{:?}", s.messages));
+            }
+        }
     }
 }
