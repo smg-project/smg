@@ -598,12 +598,6 @@ fn a_wait_that_ran_out_reads_client_where_the_hello_ahead_of_its_release_holds_n
 
 #[test]
 fn a_ticket_filed_under_an_unbooked_dispatches_late_mark_has_its_turn_behind_that_dispatch() {
-    use std::{cell::Cell, rc::Rc};
-
-    use crate::engine::framework::admission::booked::tests::{
-        at_the_crossing, at_the_rejudge, released,
-    };
-
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.generation = 1;
     let limits = serde_json::json!({
@@ -655,22 +649,11 @@ fn a_ticket_filed_under_an_unbooked_dispatches_late_mark_has_its_turn_behind_tha
         "unheld band lease booked nothing"
     );
 
-    let release = move || {
-        bed.0.with_snapshot(|world| {
-            let admitted = world.spec().engine().admitted().expect("an admission");
-            released(admitted, 0);
-        });
-    };
-    at_the_crossing(move || at_the_crossing(release));
-    let ticket = Rc::new(Cell::new(None));
-    let filed_ticket = Rc::clone(&ticket);
-    at_the_rejudge(move || {
-        let decision = asked(bed, (3, GATEWAY), None, false);
-        let id = match decision {
+    let ticket = late_mark(bed, 0, move || {
+        match asked(bed, (3, GATEWAY), None, false) {
             Decision::Queue(queue) => Some(queue.ticket),
             _ => None,
-        };
-        filed_ticket.set(id);
+        }
     });
     let frame = a_dispatched(unbooked.id.0);
     lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");

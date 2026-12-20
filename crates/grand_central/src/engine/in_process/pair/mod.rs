@@ -1548,20 +1548,6 @@ fn issue_decode_caught(
     told.unwrap_or_else(|| decode_side(facts, decision, prefill))
 }
 
-fn issue_decode_in_line(
-    own: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
-    decision: &Decision,
-    prefill: &Lease,
-) -> Option<Lease> {
-    let document = own.document;
-    let issued = issue_decode_caught(own, document.spec.engine(), facts, decision, prefill);
-    if issued.is_some() && document.admits {
-        own.wake_owed(document);
-    }
-    issued
-}
-
 /// Notify only the issuing generation's stages. Use this path for all decode
 /// issues if an admission keeps bookings. In the lease's own document, end the decode
 /// booking if send counts take it at issue. A side hidden from its profile by
@@ -2162,7 +2148,7 @@ pub(super) fn issued(
         Some(held) => {
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
-                issue_decode_in_line(own, facts, decision, held.lease)
+                issue_decode_caught(own, document.spec.engine(), facts, decision, held.lease)
             } else {
                 issue_decode_apart(own, facts, decision, held.decision, held.lease)
             };

@@ -454,14 +454,7 @@ fn a_stage_that_unwinds_a_pairs_filing_leaves_its_booking_under_the_lease() {
     assert_eq!(booked_on(store), (vec![0.0, 0.0], 0), "both parts end");
 }
 
-#[test]
-fn a_ticket_filed_under_a_controllers_unbooked_pair_issue_late_mark_has_its_turn_behind_it() {
-    use std::{cell::Cell, rc::Rc};
-
-    use crate::engine::framework::admission::booked::tests::{
-        at_the_crossing, at_the_rejudge, released,
-    };
-
+fn two_decodes_bed() -> &'static Bed {
     let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets");
     document.generation = 1;
     let limits = serde_json::json!({
@@ -471,31 +464,25 @@ fn a_ticket_filed_under_a_controllers_unbooked_pair_issue_late_mark_has_its_turn
             { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
         ],
     });
-    let bed: &'static Bed = Box::leak(Box::new(one_each_bed(holding_with(
+    Box::leak(Box::new(one_each_bed(holding_with(
         document,
         limits,
         StageRegistry::builtin(),
-    ))));
+    ))))
+}
+
+#[test]
+fn a_ticket_filed_under_a_controllers_unbooked_pair_issue_late_mark_has_its_turn_behind_it() {
+    let bed = two_decodes_bed();
     let (store, objects) = (&bed.0, &bed.1);
     let _first = filed_pair(bed, (1, true), 1)
         .expect("files")
         .expect("first pair");
-    let release = move || {
-        bed.0.with_snapshot(|world| {
-            let admitted = world.spec().engine().admitted().expect("an admission");
-            released(admitted, 1);
-        });
-    };
-    at_the_crossing(move || at_the_crossing(release));
-    let ticket = Rc::new(Cell::new(None));
-    let filed_ticket = Rc::clone(&ticket);
-    at_the_rejudge(move || {
-        let decision = pair_answered(bed, pair_frame(3, true), false);
-        let id = match decision {
+    let ticket = late_mark(bed, 1, move || {
+        match pair_answered(bed, pair_frame(3, true), false) {
             Decision::Queue(queue) => Some(queue.ticket),
             _ => None,
-        };
-        filed_ticket.set(id);
+        }
     });
     let mut unheld = pair_frame(2, false);
     unheld.facts.as_mut().expect("facts").priority = 0;
@@ -524,26 +511,7 @@ fn a_ticket_filed_under_a_controllers_unbooked_pair_issue_late_mark_has_its_turn
 
 #[test]
 fn a_ticket_filed_under_a_controllers_unbooked_decode_call_late_mark_has_its_turn_behind_it() {
-    use std::{cell::Cell, rc::Rc};
-
-    use crate::engine::framework::admission::booked::tests::{
-        at_the_crossing, at_the_rejudge, released,
-    };
-
-    let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets");
-    document.generation = 1;
-    let limits = serde_json::json!({
-        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
-        "decode": [
-            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
-        ],
-    });
-    let bed: &'static Bed = Box::leak(Box::new(one_each_bed(holding_with(
-        document,
-        limits,
-        StageRegistry::builtin(),
-    ))));
+    let bed = two_decodes_bed();
     let (store, objects) = (&bed.0, &bed.1);
     let hand = open(store, GATEWAY);
     let now = Instant::now();
@@ -569,22 +537,11 @@ fn a_ticket_filed_under_a_controllers_unbooked_decode_call_late_mark_has_its_tur
     let dispatched = sent(&prefill, proto::Side::Prefill, 0);
     lifecycle::dispatched(store, &hand, &dispatched, now).expect("prefill dispatched");
 
-    let release = move || {
-        bed.0.with_snapshot(|world| {
-            let admitted = world.spec().engine().admitted().expect("an admission");
-            released(admitted, 1);
-        });
-    };
-    at_the_crossing(move || at_the_crossing(release));
-    let ticket = Rc::new(Cell::new(None));
-    let filed_ticket = Rc::clone(&ticket);
-    at_the_rejudge(move || {
-        let decision = pair_answered(bed, pair_frame(3, true), false);
-        let id = match decision {
+    let ticket = late_mark(bed, 1, move || {
+        match pair_answered(bed, pair_frame(3, true), false) {
             Decision::Queue(queue) => Some(queue.ticket),
             _ => None,
-        };
-        filed_ticket.set(id);
+        }
     });
     let call = at_call(2, prefill.id, WireModes::NONE, None);
     let (_, issued) = leased_call(store, objects, call, now);

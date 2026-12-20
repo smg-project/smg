@@ -1,4 +1,4 @@
-//! Owed wakes behind pair first decisions that book nothing and decode calls that take their decode.
+//! Owed wakes behind pair first decisions and decode calls that take their decode.
 
 use std::{cell::Cell, rc::Rc};
 
