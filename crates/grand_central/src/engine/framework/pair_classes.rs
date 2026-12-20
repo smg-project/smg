@@ -11,6 +11,8 @@ pub struct PartnerClasses {
     listed: Box<[u32]>,
     first_ends: Box<[u32]>,
     first_listed: Box<[u32]>,
+    table_ids: Box<[u32]>,
+    first_ids: Box<[u32]>,
     one_pair: bool,
 }
 
@@ -115,6 +117,8 @@ impl PartnerClasses {
             listed: listed.into(),
             first_ends: first_ends.into(),
             first_listed: first_listed.into(),
+            table_ids: Box::default(),
+            first_ids: Box::default(),
             one_pair: false,
         }
         .with_its_word()
@@ -136,6 +140,8 @@ impl PartnerClasses {
             listed,
             first_ends,
             first_listed,
+            table_ids: Box::default(),
+            first_ids: Box::default(),
             one_pair: false,
         }
         .with_its_word()
@@ -150,7 +156,43 @@ impl PartnerClasses {
             && whole(&self.decodes)
             && self.pairs(0, 0)
             && !self.pairs_first(0, 0);
+        fn slice_ids<'a>(
+            ids: &mut FxHashMap<&'a [u32], u32>,
+            ends: &[u32],
+            listed: &'a [u32],
+        ) -> Box<[u32]> {
+            let mut start = 0;
+            ends.iter()
+                .map(|&end| {
+                    let slice = listed.get(start..end as usize).unwrap_or(&[]);
+                    start = end as usize;
+                    if slice.is_empty() {
+                        return 0;
+                    }
+                    let next = ids.len() as u32 + 1;
+                    *ids.entry(slice).or_insert(next)
+                })
+                .collect()
+        }
+        let mut ids = FxHashMap::default();
+        self.table_ids = slice_ids(&mut ids, &self.ends, &self.listed);
+        self.first_ids = slice_ids(&mut ids, &self.first_ends, &self.first_listed);
         self
+    }
+
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn partner_id(&self, class: u32, first: bool) -> u32 {
+        let Some(at) = class.checked_sub(1).map(|i| i as usize) else {
+            return 0;
+        };
+        if first {
+            self.first_ids.get(at).copied().unwrap_or(0)
+        } else if self.ends.is_empty() {
+            class
+        } else {
+            self.table_ids.get(at).copied().unwrap_or(0)
+        }
     }
 
     /// Returns `false` if either requested length exceeds its class list, because the extra rows

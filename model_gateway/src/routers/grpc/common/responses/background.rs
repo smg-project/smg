@@ -514,19 +514,25 @@ async fn close_retrying(
     }
 }
 
+fn non_empty_error_code(response: &Response) -> Option<String> {
+    let code = error::extract_error_code_from_response(response);
+    (!code.is_empty()).then(|| code.to_string())
+}
+
 pub(crate) async fn error_object(response: Response) -> Value {
     let status = response.status();
+    let ext_code = non_empty_error_code(&response);
     let body = to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
-    error_object_from(status, &body)
+    error_object_from(status, ext_code.as_deref(), &body)
 }
 
-fn error_object_from(status: StatusCode, body: &[u8]) -> Value {
+fn error_object_from(status: StatusCode, ext_code: Option<&str>, body: &[u8]) -> Value {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let error = &parsed["error"];
-    let code = error["code"]
-        .as_str()
+    let code = ext_code
+        .or_else(|| error["code"].as_str().filter(|s| !s.is_empty()))
         .map(str::to_string)
         .unwrap_or_else(|| {
             if status.is_client_error() {
@@ -542,6 +548,14 @@ fn error_object_from(status: StatusCode, body: &[u8]) -> Value {
     json!({ "code": code, "message": message })
 }
 
+pub(crate) async fn split_error(response: Response) -> (Value, Response) {
+    let ext_code = non_empty_error_code(&response);
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
+    let error = error_object_from(parts.status, ext_code.as_deref(), &bytes);
+    (error, Response::from_parts(parts, Body::from(bytes)))
+}
+
 pub(crate) async fn close_before_stream(
     storage: &Arc<dyn ResponseStorage>,
     request_context: Option<StorageRequestContext>,
@@ -551,10 +565,8 @@ pub(crate) async fn close_before_stream(
     if response.status().is_success() {
         return response;
     }
-    let (parts, body) = response.into_parts();
-    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
-    let error = error_object_from(parts.status, &bytes);
-    info!(response_id = %id, status = %parts.status, "Background stream failed before it opened");
+    let (error, response) = split_error(response).await;
+    info!(response_id = %id, status = %response.status(), "Background stream failed before it opened");
     if close(
         storage,
         id,
@@ -584,7 +596,7 @@ pub(crate) async fn close_before_stream(
             .await;
         });
     }
-    Response::from_parts(parts, Body::from(bytes))
+    response
 }
 
 pub(crate) type BackgroundWork = Box<

@@ -157,8 +157,7 @@ impl StageBuild<'_> {
         profile_sent(self.sent, self.sent_settings)
     }
 
-    /// A report older than `view.max_report_age_ms` reads as none; a stage that reads `row.load`
-    /// itself sees the report at any age.
+    /// Reads a row's load report at any age, as a stage reading `row.load` sees it.
     pub fn load_report_reader(&self) -> LoadReportReader {
         self.reports
     }
