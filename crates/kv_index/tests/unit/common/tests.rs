@@ -1,0 +1,267 @@
+use std::{
+    hash::BuildHasher,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+};
+
+use rustc_hash::FxBuildHasher;
+
+use super::{
+    credit_size_row, intern_tenant, InternedTenant, SizeKey, SizeMap, TenantHashBuilder, TenantId,
+    TenantMap,
+};
+use crate::{token_tree::PAGE_SIZE, TokenTree, Tree};
+
+/// Every intern of a name hands back the pool's one key, and the handle the
+/// key gives a caller is one allocation too.
+#[test]
+fn the_pool_holds_one_key_a_name() {
+    let first = intern_tenant("http://one-key-a-name:8000");
+    let again = intern_tenant("http://one-key-a-name:8000");
+    let other = intern_tenant("http://one-key-a-name:8001");
+    assert!(first == again);
+    assert!(Arc::ptr_eq(&first, &again), "one handle a name");
+    assert!(first != other);
+    let handle: TenantId = again.into();
+    assert!(Arc::ptr_eq(&handle, &first));
+    assert_eq!(handle.as_ref(), "http://one-key-a-name:8000");
+}
+
+/// The pool's entry of a name is aligned to 64 bytes and fills them, so no
+/// other heap block lies in the bytes a lookup by key reads.
+#[test]
+fn the_pools_entry_fills_its_64_bytes() {
+    assert_eq!(align_of::<InternedTenant>(), 64);
+    assert_eq!(size_of::<InternedTenant>(), 64);
+}
+
+/// A key hashes to the word its name hashes to under `TenantHashBuilder` and
+/// `FxBuildHasher`, so a map keeps the name's bucket order and a lookup by
+/// name lands where the key stands.
+#[test]
+fn a_key_hashes_as_its_name() {
+    let maps = TenantHashBuilder::default();
+    for name in [
+        "",
+        "w",
+        "worker-7",
+        "http://worker-0000000000000000000000000000000000017:8000",
+    ] {
+        let key = intern_tenant(name);
+        let by_key = maps.hash_one(&key);
+        assert_eq!(by_key, maps.hash_one(name), "{name:?} by name");
+        let own: TenantId = Arc::from(name);
+        assert_eq!(by_key, maps.hash_one(&own), "{name:?} by a caller's handle");
+        assert_eq!(
+            by_key,
+            FxBuildHasher.hash_one(name),
+            "{name:?} under FxBuildHasher"
+        );
+    }
+}
+
+/// A tenant map answers alike for the pool's key, for the name and for a
+/// caller's own handle of the name, which is not the pool's allocation.
+#[test]
+fn a_tenant_map_finds_a_key_by_handle_and_by_name() {
+    let name = "http://by-handle-and-by-name:8000";
+    let map: TenantMap<u64> = TenantMap::with_hasher(TenantHashBuilder::default());
+    let key = intern_tenant(name);
+    let absent = intern_tenant("http://by-handle-and-by-name:8001");
+    let own: TenantId = Arc::from(name);
+    assert!(!Arc::ptr_eq(&own, &key));
+    map.insert(key.clone(), 7);
+
+    assert_eq!(map.get(&key).map(|stamp| *stamp), Some(7));
+    assert_eq!(map.get(name).map(|stamp| *stamp), Some(7));
+    assert_eq!(map.get(&own).map(|stamp| *stamp), Some(7));
+    assert!(!map.contains_key(&absent));
+    assert!(!map.contains_key("http://by-handle-and-by-name:8001"));
+
+    *map.get_mut(&own).expect("by a caller's handle") = 8;
+    assert_eq!(map.get(&key).map(|stamp| *stamp), Some(8));
+    assert_eq!(map.remove(name).map(|(_, stamp)| stamp), Some(8));
+    assert!(map.is_empty());
+}
+
+/// The trees' public calls take a caller's own handle of a tenant's name as
+/// they take the pool's: size, eviction and removal read the same rows.
+#[test]
+fn the_trees_take_a_callers_own_handle() {
+    let name = "http://callers-own-handle:8000";
+    let own: TenantId = Arc::from(name);
+    assert!(!Arc::ptr_eq(&own, &intern_tenant(name)));
+
+    let tokens: Vec<u32> = (0..4 * PAGE_SIZE as u32).collect();
+    let token_tree = TokenTree::new();
+    token_tree.insert_tokens(&tokens, name);
+    assert_eq!(token_tree.tenant_token_size(&own), tokens.len());
+    token_tree.evict_tenant(&own, 0);
+    assert_eq!(token_tree.tenant_token_size(&own), 0);
+    token_tree.insert_tokens(&tokens, name);
+    token_tree.remove_tenant_all(&own);
+    assert!(token_tree.get_tenant_token_counts().is_empty());
+
+    let string_tree = Tree::new();
+    string_tree.insert_text("a prompt the tenant holds", name);
+    let held = string_tree.tenant_char_size(&own);
+    assert!(held > 0);
+    assert_eq!(held, string_tree.tenant_char_size(&intern_tenant(name)));
+    string_tree.evict_by_tenant(&own, 0);
+    assert_eq!(string_tree.tenant_char_size(&own), 0);
+    string_tree.insert_text("a prompt the tenant holds", name);
+    string_tree.remove_tenant_all(&own);
+    assert!(string_tree.get_tenant_char_count().is_empty());
+}
+
+/// A tree's size row answers alike for the pool's key, for the name and for
+/// a caller's own handle of the name. Its key holds the pool's handle beside
+/// the pool's key, three words, so a lookup by handle compares the name
+/// with no step through the key.
+#[test]
+fn a_size_row_is_found_by_key_by_handle_and_by_name() {
+    let name = "http://size-row-by-handle:8000";
+    let rows = SizeMap::with_hasher(TenantHashBuilder::default());
+    let key = intern_tenant(name);
+    let absent = intern_tenant("http://size-row-by-handle:8001");
+    let own: TenantId = Arc::from(name);
+    assert!(!Arc::ptr_eq(&own, &key));
+    rows.insert(SizeKey::from(key.clone()), 7);
+
+    assert_eq!(rows.get(&key).map(|size| *size), Some(7));
+    assert_eq!(rows.get(name).map(|size| *size), Some(7));
+    assert_eq!(rows.get(&own).map(|size| *size), Some(7));
+    assert!(!rows.contains_key(&absent));
+    assert!(!rows.contains_key("http://size-row-by-handle:8001"));
+
+    assert_eq!(size_of::<SizeKey>(), 3 * size_of::<usize>());
+    let row = rows.get(&own).expect("by a caller's handle");
+    assert!(row.key().key == key);
+    assert!(Arc::ptr_eq(&row.key().id, &key), "the pool's handle");
+    assert_eq!(row.key().to_string(), name);
+    drop(row);
+
+    *rows.get_mut(name).expect("by name") = 8;
+    assert_eq!(rows.remove(&own).map(|(_, size)| size), Some(8));
+    assert!(rows.is_empty());
+}
+
+/// A size row's key hashes to the word its name hashes to, as a node map's
+/// key does, so lookups by key and by name land in the same bucket.
+#[test]
+fn a_size_rows_key_hashes_as_its_name() {
+    let maps = TenantHashBuilder::default();
+    for name in ["", "w", "worker-7", "http://worker-17:8000"] {
+        let key = intern_tenant(name);
+        let row = SizeKey::from(key.clone());
+        assert_eq!(maps.hash_one(&row), maps.hash_one(&key), "{name:?} by key");
+        assert_eq!(maps.hash_one(&row), maps.hash_one(name), "{name:?} by name");
+        assert_eq!(
+            maps.hash_one(&row),
+            FxBuildHasher.hash_one(name),
+            "{name:?} under FxBuildHasher"
+        );
+    }
+}
+
+#[test]
+fn tenant_key_and_size_key_debug_and_equality() {
+    let name_a = "http://key-debug-eq:8000";
+    let name_b = "http://key-debug-eq:8001";
+    let key_a = intern_tenant(name_a);
+    let key_b = intern_tenant(name_b);
+    let size_a1 = SizeKey::from(key_a.clone());
+    let size_a2 = SizeKey::from(intern_tenant(name_a));
+    let size_b = SizeKey::from(key_b.clone());
+
+    assert_eq!(format!("{key_a:?}"), format!("{name_a:?}"));
+    assert_eq!(format!("{size_a1:?}"), format!("{name_a:?}"));
+    assert_eq!(size_a1, size_a2);
+    assert_ne!(size_a1, size_b);
+}
+
+#[test]
+fn colliding_keys_stay_distinct_in_tenant_and_size_maps() {
+    let hasher = TenantHashBuilder::default();
+    let name_a = "http://h2-collide-0:8000";
+    let hash_a = hasher.hash_one(name_a);
+    let name_b = (1_u32..)
+        .map(|i| format!("http://h2-collide-{i}:8000"))
+        .find(|cand| {
+            let h = hasher.hash_one(cand.as_str());
+            (h >> 55) == (hash_a >> 55) && (h & 0xf) == (hash_a & 0xf)
+        })
+        .expect("collision on top 9 bits (H2 + 4-shard index) and low 4 bucket bits");
+
+    let key_a = intern_tenant(name_a);
+    let key_b = intern_tenant(&name_b);
+    let tenants: TenantMap<u64> =
+        TenantMap::with_hasher_and_shard_amount(TenantHashBuilder::default(), 4);
+    tenants.insert(key_a.clone(), 11);
+    tenants.insert(key_b.clone(), 22);
+    assert_eq!(tenants.len(), 2);
+    assert_eq!(tenants.get(&key_a).map(|v| *v), Some(11));
+    assert_eq!(tenants.get(&key_b).map(|v| *v), Some(22));
+
+    let sizes: SizeMap = SizeMap::with_hasher_and_shard_amount(TenantHashBuilder::default(), 4);
+    sizes.insert(SizeKey::from(key_a.clone()), 33);
+    sizes.insert(SizeKey::from(key_b.clone()), 44);
+    assert_eq!(sizes.len(), 2);
+    assert_eq!(sizes.get(&key_a).map(|v| *v), Some(33));
+    assert_eq!(sizes.get(&key_b).map(|v| *v), Some(44));
+    assert_eq!(sizes.get(name_a).map(|v| *v), Some(33));
+    assert_eq!(sizes.get(name_b.as_str()).map(|v| *v), Some(44));
+}
+
+#[test]
+fn credit_size_row_accumulates_under_concurrent_first_insert() {
+    struct AbortOnPanic<'a>(&'a AtomicBool);
+    impl Drop for AbortOnPanic<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 512;
+    const DELTA: usize = 3;
+
+    let key = intern_tenant("http://credit-race:8000");
+    let maps: Vec<SizeMap> = (0..ROUNDS)
+        .map(|_| SizeMap::with_hasher_and_shard_amount(TenantHashBuilder::default(), 4))
+        .collect();
+    let ready = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        for _ in 0..THREADS {
+            let key = key.clone();
+            let maps = &maps;
+            let ready = &ready;
+            let aborted = &aborted;
+            scope.spawn(move || {
+                let _abort = AbortOnPanic(aborted);
+                for (round, map) in maps.iter().enumerate() {
+                    let target = (round + 1) * THREADS;
+                    ready.fetch_add(1, Ordering::AcqRel);
+                    while ready.load(Ordering::Acquire) < target {
+                        if aborted.load(Ordering::Acquire) {
+                            return;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    credit_size_row(map, &key, DELTA);
+                }
+            });
+        }
+    });
+
+    for map in &maps {
+        assert_eq!(map.get(&key).map(|v| *v), Some(THREADS * DELTA));
+    }
+}

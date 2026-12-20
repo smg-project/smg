@@ -2459,7 +2459,7 @@ fn test_match_and_insert_with_splices_no_suffix_under_a_detached_node() {
             tree.root.children.is_empty(),
             "the eviction detaches the emptied node"
         );
-        node.tenant_last_access_time.insert(Arc::clone(&w1), 0);
+        node.tenant_last_access_time.insert(w1.clone(), 0);
         Some("w1")
     });
 
@@ -3602,4 +3602,75 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
         path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
         PathLookup::Detached
     );
+}
+
+#[test]
+fn attach_counted_drops_zero_row_only_when_off_root() {
+    let tenant_key = intern_tenant("http://attach-counted-race:8000");
+
+    let mut dropped = false;
+    for _ in 0..64 {
+        let tree = Tree::new();
+        tree.insert_text("hello", "http://attach-counted-other:8000");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        ensure_tenant_row(&tree.tenant_char_count, &tenant_key);
+        let entered = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            let guard = tree.tenant_char_count.get_mut(&tenant_key).unwrap();
+            scope.spawn(|| {
+                entered.store(true, Ordering::Release);
+                tree.attach_counted(&node, &tenant_key, 10);
+            });
+            while !entered.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            for _ in 0..64 {
+                thread::yield_now();
+            }
+            node.tenant_last_access_time.insert(tenant_key.clone(), 1);
+            drop(guard);
+        });
+
+        assert_eq!(tree.total_char_size(), "hello".len() + NODE_WEIGHT);
+        if !tree.tenant_char_count.contains_key(&tenant_key) {
+            dropped = true;
+            break;
+        }
+    }
+    assert!(dropped, "zero row must be dropped when tenant is off root");
+
+    let mut kept = false;
+    for _ in 0..64 {
+        let tree = Tree::new();
+        tree.insert_text("hello", "http://attach-counted-other:8000");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        tree.root
+            .tenant_last_access_time
+            .insert(tenant_key.clone(), 0);
+        let entered = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            let guard = tree.tenant_char_count.entry(tenant_key.clone().into());
+            scope.spawn(|| {
+                entered.store(true, Ordering::Release);
+                tree.attach_counted(&node, &tenant_key, 10);
+            });
+            while !entered.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            for _ in 0..64 {
+                thread::yield_now();
+            }
+            node.tenant_last_access_time.insert(tenant_key.clone(), 1);
+            drop(guard);
+        });
+
+        assert_eq!(tree.total_char_size(), "hello".len() + NODE_WEIGHT);
+        if tree.tenant_char_count.get(&tenant_key).map(|v| *v) == Some(0) {
+            kept = true;
+            break;
+        }
+    }
+    assert!(kept, "zero row must stay when tenant is still on root");
 }
