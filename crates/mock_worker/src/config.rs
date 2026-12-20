@@ -498,6 +498,9 @@ impl Config {
         if let Some(blocks) = kv_blocks {
             cfg.engine.kv_capacity_tokens = blocks * u64::from(cfg.engine.block_size);
         }
+        if cfg.engine.block_size == 0 {
+            return Err("--block-size must be at least 1".to_string());
+        }
         if cfg.http_count == 0 && cfg.grpc_count == 0 && cfg.zmq_count == 0 {
             return Err(format!(
                 "nothing to do: pass --http-count, --grpc-count, and/or --zmq-count\n\n{}",
@@ -2339,5 +2342,35 @@ mod tests {
         let no_period =
             parse(&[&two[..], &["--zmq-lockstep"]].concat()).expect_err("no step period");
         assert!(no_period.contains("--zmq-step-ms"), "{no_period}");
+    }
+
+    #[test]
+    fn block_size_must_be_at_least_one() {
+        let flag = parse(&["--http-count", "1", "--block-size", "0"])
+            .expect_err("zero --block-size is refused");
+        assert!(flag.contains("--block-size"), "{flag}");
+
+        let dir = tempfile::tempdir().expect("tempdir for calibration");
+        let fit = dir.path().join("zero-block.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill": [16.5, 0.015, 4e-7], "decode": [5.7, 54.0, -25.7], "block_size": 0}"#,
+        )
+        .expect("write calibration");
+        let timing = format!("fit:{}", fit.display());
+        let from_fit = parse(&["--http-count", "1", "--timing", &timing])
+            .expect_err("zero calibration block_size is refused");
+        assert!(from_fit.contains("--block-size"), "{from_fit}");
+
+        let overridden = parse(&[
+            "--http-count",
+            "1",
+            "--timing",
+            &timing,
+            "--block-size",
+            "16",
+        ])
+        .expect("explicit --block-size overrides zero in calibration");
+        assert_eq!(overridden.engine.block_size, 16);
     }
 }
