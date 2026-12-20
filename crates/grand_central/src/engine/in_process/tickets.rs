@@ -720,9 +720,17 @@ struct Ticket {
 }
 
 impl Ticket {
-    fn turn(&mut self, now: Instant, booked: TurnBooking) {
+    fn mark_turned(&mut self, now: Instant, booked: TurnBooking) {
         self.stands = Stands::Turned(now, booked);
+    }
+
+    fn notify_turn(&self) {
         self.waiter.end(NOW);
+    }
+
+    fn turn(&mut self, now: Instant, booked: TurnBooking) {
+        self.mark_turned(now, booked);
+        self.notify_turn();
     }
 
     fn booked_room(&self) -> Option<u64> {
@@ -926,13 +934,16 @@ impl File {
                 } else {
                     TurnBooking::None
                 };
-                ticket.turn(now, booked);
+                ticket.mark_turned(now, booked);
                 Self::tell(told, ticket, id);
                 turned = true;
             }
             // No rings or by-size order here: tested before the loop.
             order.leave_first_unsized(filed.as_deref());
             *waiting = waiting.saturating_sub(1);
+            if let Some(ticket) = filed {
+                ticket.notify_turn();
+            }
             if unlisted && turned {
                 break;
             }
@@ -964,12 +975,15 @@ impl File {
                 } else {
                     TurnBooking::None
                 };
-                ticket.turn(now, booked);
+                ticket.mark_turned(now, booked);
                 Self::tell(told, ticket, id);
                 turned = true;
             }
             order.leave_first(filed.as_deref());
             *waiting = waiting.saturating_sub(1);
+            if let Some(ticket) = filed {
+                ticket.notify_turn();
+            }
             if unlisted && turned {
                 break;
             }
@@ -1015,10 +1029,11 @@ impl File {
                 }
                 ticket.counts = Counts::Aged;
                 ticket.starved = true;
-                ticket.turn(now, TurnBooking::Aged(room.number()));
+                ticket.mark_turned(now, TurnBooking::Aged(room.number()));
                 Self::tell(turned, ticket, id);
                 order.leave(&(band, id), ticket);
                 *waiting = waiting.saturating_sub(1);
+                ticket.notify_turn();
                 true
             });
         }
@@ -1249,10 +1264,11 @@ impl File {
             if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
                 break;
             }
-            ticket.turn(now, TurnBooking::Room(room.number()));
+            ticket.mark_turned(now, TurnBooking::Room(room.number()));
             Self::tell(turned, ticket, id);
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
+            ticket.notify_turn();
         }
         if order.len() > 1 {
             Self::chosen(tickets, turned, (order, waiting), room, now);
@@ -1294,10 +1310,11 @@ impl File {
                 }
                 break;
             }
-            ticket.turn(now, TurnBooking::Room(room.number()));
+            ticket.mark_turned(now, TurnBooking::Room(room.number()));
             Self::tell(turned, ticket, id);
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
+            ticket.notify_turn();
         }
         if order.len() > 1 {
             Self::chosen(tickets, turned, (order, waiting), room, now);
@@ -1377,12 +1394,15 @@ impl File {
             };
             let booked = room.book(ticket.part, ticket.pools, Some(band));
             if booked {
-                ticket.turn(now, TurnBooking::Room(room.number()));
+                ticket.mark_turned(now, TurnBooking::Room(room.number()));
                 Self::tell(turned, ticket, at.1);
                 order.leave(&at, ticket);
                 *waiting = waiting.saturating_sub(1);
             }
             by.went(order, at, booked);
+            if booked {
+                ticket.notify_turn();
+            }
         }
     }
 
@@ -2445,13 +2465,14 @@ impl Tickets {
                         ticket.counts = Counts::Nothing;
                     }
                     if ticket.stands == Stands::Waiting {
-                        ticket.turn(now, TurnBooking::None);
+                        ticket.mark_turned(now, TurnBooking::None);
                         if let Some(held) = file.held.get_mut(admission) {
                             if let Some(order) = held.orders.get_mut(back.model) {
                                 order.leave(&(Reverse(ticket.band), id), ticket);
                             }
                             held.waiting = held.waiting.saturating_sub(1);
                         }
+                        ticket.notify_turn();
                     }
                     let deferred = booked.and_then(|room| {
                         let ages = room.entries().ages();

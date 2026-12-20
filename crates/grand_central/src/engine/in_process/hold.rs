@@ -105,6 +105,7 @@ pub(super) struct Booking<'m> {
 }
 
 thread_local! {
+    /// A `Booking` dropped while unwinding leaves its turn here; the enclosing `Loaded::caught` drains it.
     static DROPPED_TURN: Cell<Option<(Arc<LoadLimits>, Arc<str>)>> = const { Cell::new(None) };
 }
 
@@ -178,15 +179,16 @@ struct UnbookHoldGuard<'a> {
 }
 
 impl UnbookHoldGuard<'_> {
-    fn finish(mut self) -> (bool, Option<Arc<str>>) {
-        let model = self.model.take();
-        let lifted = if self.held {
+    fn lift(&mut self) -> bool {
+        if self.held {
             self.held = false;
-            self.load_limits.end_unbook_hold_quiet()
-        } else {
-            false
-        };
-        (lifted, model)
+            return self.load_limits.end_unbook_hold_quiet();
+        }
+        false
+    }
+
+    fn disarm(mut self) {
+        self.model = None;
     }
 }
 
@@ -293,13 +295,14 @@ impl Booking<'_> {
         if let Some(admitted) = admitted {
             rechecked |= admitted.recheck_unobservable_in_flight(load_limits);
         }
-        let released = hold.released || rechecked;
-        let (lifted, model) = hold.finish();
-        if let Some(model) = model {
-            if (released || lifted || load_limits.reads_in_flight()) && load_limits.has_waiters() {
-                own.wake_one(own.document, load_limits, &model);
+        let lifted = hold.lift();
+        hold.released |= rechecked || lifted;
+        if let Some(model) = hold.model.as_deref() {
+            if (hold.released || load_limits.reads_in_flight()) && load_limits.has_waiters() {
+                own.wake_one(own.document, load_limits, model);
             }
         }
+        hold.disarm();
         self.finish_paid(false);
     }
 

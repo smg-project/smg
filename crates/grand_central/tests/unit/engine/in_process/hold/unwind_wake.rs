@@ -539,7 +539,7 @@ async fn panicking_waker_during_booking_drop_recovery_does_not_abort_and_counts_
     let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
 
-    let members = PublishedList::new(pool(1));
+    let members = PublishedList::new(pool(2));
     let place = |ticket: Option<Ticket>| {
         engine.place(&request(
             -100,
@@ -551,19 +551,26 @@ async fn panicking_waker_during_booking_drop_recovery_does_not_abort_and_counts_
 
     let mut p1 = place(None).expect("req1 places");
     p1.sent(Side::Single);
+    let mut p1b = place(None).expect("req1b places");
+    p1b.sent(Side::Single);
     let Err(Unplaced::Held(t2)) = place(None) else {
         panic!("t2 must queue");
     };
     let Err(Unplaced::Held(t3)) = place(None) else {
         panic!("t3 must queue");
     };
+    let Err(Unplaced::Held(t4)) = place(None) else {
+        panic!("t4 must queue");
+    };
     let mut turn2 = pin!(engine.turn(t2));
     let mut turn3 = pin!(engine.turn(t3));
+    let mut turn4 = pin!(engine.turn(t4));
     let mut noop_cx = Context::from_waker(Waker::noop());
     let bad_waker = Waker::from(Arc::new(PanickingWake));
     let mut bad_cx = Context::from_waker(&bad_waker);
     assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
     assert!(turn3.as_mut().poll(&mut bad_cx).is_pending());
+    assert!(turn4.as_mut().poll(&mut noop_cx).is_pending());
 
     p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
     drop(p1);
@@ -581,8 +588,22 @@ async fn panicking_waker_during_booking_drop_recovery_does_not_abort_and_counts_
         1,
         "waker panic during recovery wake must count under word_caught"
     );
+    p1b.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p1b);
+    assert_eq!(
+        turn4.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "t4 must wake when the second slot frees without t3 blocking the waiting order"
+    );
+    assert_eq!(engine.unheard(), 1, "t3 must not be notified a second time");
     assert_eq!(turn3.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
-    drop(place(Some(t3)).expect("t3 still places cleanly"));
+    let mut p3 = place(Some(t3)).expect("t3 still places cleanly");
+    let mut p4 = place(Some(t4)).expect("t4 places cleanly");
+    p3.sent(Side::Single);
+    p4.sent(Side::Single);
+    p3.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    p4.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop((p3, p4));
 }
 
 #[tokio::test]
@@ -627,8 +648,8 @@ async fn end_turn_refresh_panics_roll_back_booking_before_waking_next_waiter() {
     drop(place(None).expect("staffs unobservable worker"));
     let mut noop_cx = Context::from_waker(Waker::noop());
 
-    // Both pre-unbook (3rd recheck) and post-unbook (4th recheck) unwinds in `Booking::end_turn`.
-    for recheck_to_panic in [3_usize, 4] {
+    // Pre-unbook (3rd), post-unbook (4th), and wake_one (5th) unwinds in `Booking::end_turn`.
+    for recheck_to_panic in [3_usize, 4, 5] {
         let g = Placed::from(Arc::clone(&custom)).guard(None);
         let Err(Unplaced::Held(t2)) = place(None) else {
             panic!("t2 must queue at 1/1");
@@ -732,4 +753,133 @@ async fn shadow_panic_while_live_pair_booking_is_alive_does_not_double_wake() {
     drop(p2);
     assert_eq!(turn3.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
     drop(place(Some(t3)).expect("t3 places after p2 ends"));
+}
+
+#[tokio::test]
+async fn nested_fault_in_panic_payload_drop_does_not_steal_outer_recovery_wake() {
+    struct TriggerNestedOnDrop {
+        other: &'static InProcess,
+        members: PublishedList,
+    }
+    impl Drop for TriggerNestedOnDrop {
+        fn drop(&mut self) {
+            let _ = self.other.place(&request(
+                -100,
+                0,
+                None,
+                WorkerLists::Single(self.members.lent()),
+            ));
+        }
+    }
+    struct PayloadPanicFilter {
+        armed: Arc<AtomicBool>,
+        other: &'static InProcess,
+        other_members: PublishedList,
+    }
+    impl std::fmt::Debug for PayloadPanicFilter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("PayloadPanicFilter")
+        }
+    }
+    impl Filter for PayloadPanicFilter {
+        fn name(&self) -> &'static str {
+            "payload-panic"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                std::panic::panic_any(TriggerNestedOnDrop {
+                    other: self.other,
+                    members: PublishedList::new(Arc::clone(self.other_members.lent().workers)),
+                });
+            }
+            true
+        }
+    }
+
+    let mut other_spec = stock("round_robin");
+    other_spec
+        .profiles
+        .get_mut("round_robin")
+        .expect("round_robin profile")
+        .pick = "panics".into();
+    let mut other_catalog = StageRegistry::builtin();
+    other_catalog
+        .picker("panics", || Box::new(Panics))
+        .expect("free picker name");
+    let other_applied =
+        AppliedSpec::validate_in(&other_spec, &other_catalog, &[]).expect("valid other spec");
+    let other: &'static InProcess = Box::leak(Box::new(InProcess::new(other_applied)));
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut spec = holding(
+        stock("round_robin"),
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] }),
+        4,
+    );
+    spec.profiles
+        .get_mut("round_robin")
+        .expect("round_robin profile")
+        .filter
+        .push(FilterSpec::from("payload-panic"));
+    let mut catalog = StageRegistry::builtin().holding_requests();
+    let armed_for_filter = Arc::clone(&armed);
+    let other_workers = pool(1);
+    catalog
+        .filter("payload-panic", move || {
+            Box::new(PayloadPanicFilter {
+                armed: Arc::clone(&armed_for_filter),
+                other,
+                other_members: PublishedList::new(Arc::clone(&other_workers)),
+            })
+        })
+        .expect("free filter name");
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let members = PublishedList::new(pool(1));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut p1 = place(None).expect("req1 places");
+    p1.sent(Side::Single);
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("t2 must queue");
+    };
+    let Err(Unplaced::Held(t3)) = place(None) else {
+        panic!("t3 must queue");
+    };
+    let mut turn2 = pin!(engine.turn(t2));
+    let mut turn3 = pin!(engine.turn(t3));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+    assert!(turn3.as_mut().poll(&mut noop_cx).is_pending());
+
+    p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p1);
+    assert_eq!(turn2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    assert!(!admitted.takes_owed());
+
+    armed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        place(Some(t2)).err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted))
+    );
+    assert_eq!(other.faults(), 1, "nested fault in payload drop must run");
+    assert_eq!(
+        turn3.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "outer fault handler must retain dropped turn before release(payload) runs"
+    );
+    assert!(!admitted.takes_owed());
+    drop(place(Some(t3)).expect("t3 places cleanly"));
 }

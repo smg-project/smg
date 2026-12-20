@@ -1138,8 +1138,8 @@ impl InProcess {
         &self.clock
     }
 
-    /// How many stage panics were caught during lease issue, dispatch, completion, release or
-    /// membership changes.
+    /// How many panics were caught during lease issue, dispatch, completion, release, membership
+    /// changes, or waking the next queued waiter after a faulted ticketed placement.
     #[must_use]
     pub fn unheard(&self) -> u64 {
         self.held.words.load(Ordering::Relaxed)
@@ -1658,9 +1658,10 @@ impl Loaded<'_, '_> {
     #[cold]
     #[inline(never)]
     fn faulted(self, payload: Box<dyn Any + Send>) -> DecisionRefused {
+        let dropped = hold::take_dropped_turn();
         release(payload);
         self.held.decisions.fetch_add(1, Ordering::Relaxed);
-        if let Some((room, model)) = hold::take_dropped_turn() {
+        if let Some((room, model)) = dropped {
             let owned = self
                 .document
                 .spec
@@ -1677,28 +1678,29 @@ impl Loaded<'_, '_> {
         }
         DecisionRefused::Faulted
     }
-}
 
-impl InProcess {
     /// Set `asking` only during a host rule call. As in [`Made::asks`], its panic must reach the
-    /// caller with its payload and count no engine fault. Other panics follow [`Loaded::caught`].
+    /// caller with its payload and count no engine fault. Other panics follow [`Self::caught`].
     #[inline(always)]
     fn caught_asking<R>(
-        &self,
+        self,
         asking: &Cell<bool>,
         decide: impl FnOnce() -> Result<R, DecisionRefused>,
     ) -> Result<R, DecisionRefused> {
         match catch_unwind(AssertUnwindSafe(decide)) {
             Ok(decided) => decided,
-            Err(payload) if asking.get() => resume_unwind(payload),
-            Err(payload) => {
-                release(payload);
-                self.held.decisions.fetch_add(1, Ordering::Relaxed);
-                Err(DecisionRefused::Faulted)
+            Err(payload) if asking.get() => {
+                if let Some((room, _)) = hold::take_dropped_turn() {
+                    room.owe();
+                }
+                resume_unwind(payload)
             }
+            Err(payload) => Err(self.faulted(payload)),
         }
     }
+}
 
+impl InProcess {
     /// Like [`Decides::decide_under`] with a clock read once to date a decision.
     pub fn decide_at(
         &self,
