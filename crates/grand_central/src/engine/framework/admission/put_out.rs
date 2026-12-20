@@ -743,7 +743,11 @@ impl LoadLimits {
         let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
         let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
         let on_if = if pool == 0 && load.live_worker.is_some() {
-            load.in_flight()
+            let live = load.in_flight();
+            if live == i64::MAX {
+                return false;
+            }
+            live
         } else {
             0
         };
