@@ -292,10 +292,13 @@ fn a_pool_rayon_held_before_the_start_stays_with_a_warning() {
 fn wait_until_parked(thread_name: &str) {
     use std::{fs, path::Path, time::Instant};
 
+    use rustix::io::Errno;
+
     let read_task = |path: &Path| match fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(error)
-            if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(3) =>
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) =>
         {
             None
         }
@@ -310,20 +313,16 @@ fn wait_until_parked(thread_name: &str) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => panic!("read /proc/self/task entry: {error}"),
             };
-            let path = entry.path();
-            let Some(comm) = read_task(&path.join("comm")) else {
+            let Some(stat) = read_task(&entry.path().join("stat")) else {
                 continue;
             };
-            if comm.trim() != thread_name {
-                continue;
-            }
-            let Some(stat) = read_task(&path.join("stat")) else {
-                continue;
-            };
-            let state = stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.split_whitespace().next());
-            if state == Some("S") {
+            // One read for name and state: a new thread has its creator's name until it sets one.
+            let parked = stat.rsplit_once(')').is_some_and(|(head, rest)| {
+                head.split_once(" (")
+                    .is_some_and(|(_, name)| name == thread_name)
+                    && rest.split_whitespace().next() == Some("S")
+            });
+            if parked {
                 return;
             }
         }
