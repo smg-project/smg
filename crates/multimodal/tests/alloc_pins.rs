@@ -4097,3 +4097,36 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
 
     std::fs::write(&completed, b"ok").expect("record child completion");
 }
+
+#[test]
+fn torch_aa_weights_allocates_no_zeroed_table() {
+    use common::counting_alloc::OWN_ZEROED;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let img_4k = DynamicImage::ImageRgb8(RgbImage::new(3840, 2160));
+    let nemotron = NemotronOmniProcessor::new();
+    let zeroed = std::thread::scope(|s| {
+        s.spawn(|| {
+            OWN_ZEROED.set([0, 0]);
+            let out = nemotron
+                .preprocess_wire(&[&img_4k], EncoderDtype::BFloat16)
+                .expect("wire")
+                .expect("nemotron 4k");
+            let counts = OWN_ZEROED.get();
+            returned(out);
+            counts
+        })
+        .join()
+        .expect("zeroed thread")
+    });
+    assert_eq!(
+        zeroed,
+        [0, 0],
+        "4K NemotronOmni wire must make 0 zeroed allocations (got {zeroed:?})"
+    );
+}

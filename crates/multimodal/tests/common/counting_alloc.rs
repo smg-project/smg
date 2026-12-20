@@ -32,6 +32,8 @@ pub fn process_peak_bytes() -> usize {
 thread_local! {
     pub static OWN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
 
+    pub static OWN_ZEROED: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+
     pub static HELD: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 
     pub static HELD_BYTES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
@@ -151,6 +153,20 @@ unsafe impl GlobalAlloc for Counting {
         hold(layout.size(), true);
         // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
         unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        OWN_ZEROED.with(|z| {
+            let [calls, bytes] = z.get();
+            z.set([calls + 1, bytes + layout.size()]);
+        });
+        // SAFETY: matches `GlobalAlloc::alloc_zeroed`'s default behavior.
+        let ptr = unsafe { self.alloc(layout) };
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is non-null and valid for `layout.size()` bytes.
+            unsafe { std::ptr::write_bytes(ptr, 0, layout.size()) };
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
