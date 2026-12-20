@@ -10,6 +10,9 @@ use super::{
     tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed, Size, TakingAlone,
     Told, Wait, EVERY, TENANTS,
 };
+// `Charged` and `Limit` are named only by doc links of this module.
+#[cfg(doc)]
+use super::{Charged, Limit};
 
 pub(super) const SHARDS: usize = 16;
 

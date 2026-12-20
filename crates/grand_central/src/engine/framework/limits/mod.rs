@@ -24,6 +24,8 @@ pub(crate) mod spending;
 mod tenants;
 
 pub(crate) use charged::{true_up, untrued, Charged, EndCounts, Held};
+#[cfg(doc)]
+use tenants::Shard;
 use tenants::Tenants;
 
 pub(crate) const TENANTS: usize = 65_536;
