@@ -65,6 +65,10 @@ impl Room for LoadLimits {
         Self::unbooking_closed(self)
     }
 
+    fn has_turns_out(&self) -> bool {
+        Self::has_turns_out(self)
+    }
+
     fn unstaffed(&self) -> bool {
         Self::unstaffed(self)
     }

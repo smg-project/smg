@@ -3091,3 +3091,55 @@ async fn canceling_head_ticket_promotes_next_arrival_to_preempt_a_remaining_vict
     assert_eq!(engine.turn(t2).await, Turn::Now);
     drop((v1, w1));
 }
+
+#[tokio::test]
+async fn promoted_head_preempts_second_victim_sharing_one_worker_after_first_turn_places() {
+    let two_per_worker =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = holding(stock("round_robin"), 1, two_per_worker, 8);
+    let engine = hosted(&putting_out(document));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v0, w0) = (v0.expect("room"), w0.expect("listed"));
+    let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v1, w1) = (v1.expect("room"), w1.expect("listed"));
+
+    let (first, _) = place(-5, None);
+    let Err(Unplaced::Held(t1)) = first.map(|_| ()) else {
+        panic!("worker full: first arrival takes a ticket");
+    };
+    let (second, _) = place(-5, None);
+    let Err(Unplaced::Held(t2)) = second.map(|_| ()) else {
+        panic!("worker full: second arrival takes a ticket");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+
+    let ((evicted_v, evicted_w), (remaining_v, remaining_w)) = if put_out(&w1).is_some() {
+        ((v1, w1), (v0, w0))
+    } else {
+        assert!(put_out(&w0).is_some(), "one victim must be put out");
+        ((v0, w0), (v1, w1))
+    };
+    drop((evicted_v, evicted_w));
+    assert_eq!(engine.turn(t1).await, Turn::Now);
+
+    let placed_first = single_on(engine, &members, 0, -5, Some(t1))
+        .expect("first promoted ticket fills the shared worker");
+    assert_eq!(
+        counted_out(engine),
+        Some(2),
+        "promoted second ticket must preempt the co-located victim once the first turn fills the worker"
+    );
+    assert!(put_out(&remaining_w).is_some());
+
+    drop((remaining_v, remaining_w));
+    assert_eq!(engine.turn(t2).await, Turn::Now);
+    let placed_second = single_on(engine, &members, 0, -5, Some(t2))
+        .expect("second ticket takes the room freed by the co-located victim");
+    drop((placed_first, placed_second));
+}

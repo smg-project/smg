@@ -92,6 +92,9 @@ pub(crate) trait Room {
     fn unbooking_closed(&self) -> bool {
         false
     }
+    fn has_turns_out(&self) -> bool {
+        false
+    }
     fn unstaffed(&self) -> bool;
     /// Reading clears it; the next pass of the load limits sets it again while it holds.
     fn unlisted(&self) -> bool;
@@ -159,6 +162,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn unbooking_closed(&self) -> bool {
         (**self).unbooking_closed()
+    }
+
+    fn has_turns_out(&self) -> bool {
+        (**self).has_turns_out()
     }
 
     fn unstaffed(&self) -> bool {
@@ -684,10 +691,12 @@ impl Counts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seek {
+    /// Never seeks (put-back, re-asked ticket, or a band without `can_preempt`).
     Idle,
     /// An arrival or deferred recheck holds the exclusive right to attempt one
     /// eviction for this ticket outside the file lock.
     Claimed,
+    /// Armed at filing or put off until unblocked; may seek once at queue head.
     Deferred,
 }
 
@@ -1076,6 +1085,7 @@ impl File {
             if ticket.stands != Stands::Waiting
                 || ticket.under != self.under
                 || ticket.seek == Seek::Claimed
+                || now >= ticket.waiter.deadline
             {
                 return None;
             }
@@ -1093,11 +1103,6 @@ impl File {
         if order.first() != Some(&(Reverse(band), id))
             || Self::order_has_starved(&self.tickets, order, entries, now)
         {
-            if !entries.puts_out() || entries.right_of(stated).is_some() {
-                if let Some(ticket) = self.tickets.get_mut(&id) {
-                    ticket.seek = Seek::Deferred;
-                }
-            }
             return None;
         }
         if let Some(ticket) = self.tickets.get_mut(&id) {
@@ -1116,6 +1121,7 @@ impl File {
             let (lowest, highest) = entry.bands;
             let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
             let first = order.range(run).next();
+            let first = first.filter(|&at| Some(at) != order.first());
             let first = first.and_then(|(_, id)| tickets.get(id));
             let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
             let starved = Starved::of((highest, now, threshold));
@@ -1161,6 +1167,7 @@ impl File {
             if ticket.stands != Stands::Waiting
                 || ticket.under != self.under
                 || ticket.seek != Seek::Deferred
+                || now >= ticket.waiter.deadline
             {
                 return None;
             }
@@ -1210,6 +1217,7 @@ impl File {
         if ticket.seek != Seek::Deferred
             || ticket.stands != Stands::Waiting
             || ticket.under != under
+            || now >= ticket.waiter.deadline
             || room.unbooking_closed()
             || !room.sought(ticket.stated).1
             || Self::order_has_starved(tickets, order, room.entries(), now)
@@ -2184,26 +2192,23 @@ impl Tickets {
         }
         let deferred_left =
             deferred_left.filter(|DeferredSeek(id, _, _)| locked.still_waiting(*id));
-        let deferred_head = woke_starved
+        let deferred_head = (woke_starved && !matches!(answer, Admitted::Arrived { .. }))
             .then(|| locked.deferred_for(asked.admission, asked.model, room, rooms.number(), now))
             .flatten()
-            .filter(|head| {
-                deferred_left
-                    .as_ref()
-                    .is_none_or(|DeferredSeek(id, _, _)| id != head)
-            });
+            .filter(|&head| deferred_left.as_ref().is_none_or(|d| d.0 != head))
+            .map(|head| DeferredSeek(head, rooms.number(), room));
         drop(locked);
         self.seek_deferred(deferred_left, now);
-        self.seek_deferred_on(deferred_head, rooms.number(), room, now);
+        self.seek_deferred(deferred_head, now);
         (answer, taken_paid)
     }
 
     /// The rest of a filing under entries that may evict (`can_preempt`), after
     /// [`Self::admit`] filed ticket `id` under `band` and handed over its hold of the lock as
     /// `locked`. First the filing's pass, under that hold, if an entry says a non-`fifo` order.
-    /// Then, with the lock released, the arrival looks for one request to evict
-    /// ([`Self::sought`]), unless it stated a ticket: an ask that keeps an older leader's number
-    /// looks for nobody, though its request may be listed ([`Self::listed`]). Answers the
+    /// Fresh arrivals in a `can_preempt` band arm [`Seek::Deferred`] and look once
+    /// ([`Self::sought`]); others stay [`Seek::Idle`] and only list ([`Self::listed`]). Any
+    /// deferred head unblocked by `starved_ahead` or `lines_up` seeks first. Answers the
     /// ticket, with `wait` as its longest wait and `filed` as it counts.
     ///
     /// Out of line so that [`Self::admit`] stays small for a spec without the right.
@@ -2229,10 +2234,12 @@ impl Tickets {
         }
         let can_seek = asked.ticket.is_none() && room.entries().right_of(asked.band).is_some();
         if can_seek {
-            if let Some(ticket) = locked.tickets.get_mut(&id) {
-                if ticket.stands == Stands::Waiting {
-                    ticket.seek = Seek::Deferred;
-                }
+            if let Some(t) = locked
+                .tickets
+                .get_mut(&id)
+                .filter(|t| t.stands == Stands::Waiting)
+            {
+                t.seek = Seek::Deferred;
             }
         }
         let deferred_left =
@@ -2240,15 +2247,11 @@ impl Tickets {
         let deferred_head = (woke_starved || chooses)
             .then(|| locked.deferred_for(asked.admission, asked.model, room, lent, now))
             .flatten()
-            .filter(|&head| {
-                head != id
-                    && deferred_left
-                        .as_ref()
-                        .is_none_or(|DeferredSeek(left, _, _)| *left != head)
-            });
+            .filter(|&head| head != id && deferred_left.as_ref().is_none_or(|d| d.0 != head))
+            .map(|head| DeferredSeek(head, lent, room));
         drop(locked);
         self.seek_deferred(deferred_left, now);
-        self.seek_deferred_on(deferred_head, lent, room, now);
+        self.seek_deferred(deferred_head, now);
         if can_seek {
             self.sought(id, room, band, now);
         } else {
@@ -2313,14 +2316,18 @@ impl Tickets {
                     return;
                 }
                 PutOut::None => return,
-                PutOut::Deferred => {
+                res @ (PutOut::Deferred | PutOut::TurnsOut) => {
                     #[cfg(test)]
-                    tests::run_at_the_seek_deferred();
+                    if res == PutOut::Deferred {
+                        tests::run_at_the_seek_deferred();
+                    }
                     let mut file = self.file.lock();
                     if !file.defer_seek(id) {
                         return;
                     }
-                    if room.unbooking_closed() {
+                    if (res == PutOut::Deferred && room.unbooking_closed())
+                        || (res == PutOut::TurnsOut && room.has_turns_out())
+                    {
                         return;
                     }
                     let Some(next) = file.claim_deferred_seek(id, lent, room, now) else {
@@ -2334,15 +2341,9 @@ impl Tickets {
 
     pub(super) fn seek_deferred<R: Room>(&self, deferred: Option<DeferredSeek<R>>, now: Instant) {
         if let Some(DeferredSeek(id, lent, room)) = deferred {
-            self.seek_deferred_on(Some(id), lent, &room, now);
-        }
-    }
-
-    fn seek_deferred_on(&self, deferred: Option<u64>, lent: u64, room: &dyn Room, now: Instant) {
-        if let Some(id) = deferred {
-            let seeker = self.file.lock().claim_deferred_seek(id, lent, room, now);
+            let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
             if let Some(seeker) = seeker {
-                self.seek_with(id, lent, room, seeker, now);
+                self.seek_with(id, lent, &room, seeker, now);
             }
         }
     }

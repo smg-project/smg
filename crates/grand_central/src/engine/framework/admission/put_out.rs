@@ -673,6 +673,7 @@ pub(crate) enum PutOut {
     Evicted(i32),
     None,
     Deferred,
+    TurnsOut,
 }
 
 /// Keep the report separate so a large send cannot round away a small excess.
@@ -935,6 +936,7 @@ impl LoadLimits {
         if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
             return PutOut::None;
         }
+        let had_turns = self.has_turns_out();
         // Read anew at each look: a dispatch between the two can take the room it saw.
         let untaken = || {
             arrival.map_or(0, |(part, pools)| {
@@ -963,6 +965,8 @@ impl LoadLimits {
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
             return if deferred.get() {
                 PutOut::Deferred
+            } else if had_turns || self.has_turns_out() {
+                PutOut::TurnsOut
             } else {
                 PutOut::None
             };
@@ -976,7 +980,7 @@ impl LoadLimits {
     pub(crate) fn put_out(&self, band: i32, arrival: Option<(Part, u8)>) -> Option<i32> {
         match self.put_out_checked(band, arrival) {
             PutOut::Evicted(band) => Some(band),
-            PutOut::None | PutOut::Deferred => None,
+            PutOut::None | PutOut::Deferred | PutOut::TurnsOut => None,
         }
     }
 

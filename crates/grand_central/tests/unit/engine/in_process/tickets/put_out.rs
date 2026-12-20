@@ -939,3 +939,285 @@ fn waiting_tickets_promoted_to_head_seek_once_across_turn_cancel_timeout_and_sta
         "put-back ticket in a can_preempt queue must never seek"
     );
 }
+
+#[test]
+fn expired_promoted_head_does_not_seek_when_earlier_ticket_times_out() {
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let t1 = held(tickets.admit(&asked(-5, 1), spec.pool(), &spec, now));
+    let t2 = held(tickets.admit(&asked(-5, 2), spec.pool(), &spec, now));
+    let t3 = held(tickets.admit(
+        &asked(-5, 3),
+        spec.pool(),
+        &spec,
+        now + Duration::from_secs(5),
+    ));
+    assert_eq!(seekers(&spec), [-5], "initial head sought once");
+
+    let expired = now + Duration::from_secs(10);
+    assert!(tickets.waited(t1, &spec, expired).is_some());
+    assert_eq!(
+        seekers(&spec),
+        [-5],
+        "expired promoted ticket must not seek before its own timeout runs"
+    );
+
+    assert!(tickets.waited(t2, &spec, expired).is_some());
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5],
+        "unexpired third ticket seeks once promoted past the expired second ticket"
+    );
+    assert!(tickets.give_up(t3, &spec, expired));
+}
+
+#[test]
+fn promoted_head_past_its_own_starvation_threshold_still_seeks() {
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 1_000,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let t1 = held(tickets.admit(&asked(-5, 1), spec.pool(), &spec, now));
+    let t2 = held(tickets.admit(&asked(-5, 2), spec.pool(), &spec, now));
+    let low = held(tickets.admit(&asked(-50, 3), spec.pool(), &spec, now));
+    assert_eq!(seekers(&spec), [-5]);
+
+    let high_aged = now + Duration::from_millis(500);
+    assert!(tickets.give_up(t1, &spec, high_aged));
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5],
+        "promoted head past its own starvation threshold must still seek when no other ticket is starved"
+    );
+    assert!(tickets.give_up(t2, &spec, high_aged));
+
+    let t3 = held(tickets.admit(&asked(-5, 4), spec.pool(), &spec, high_aged));
+    let low_aged = now + Duration::from_millis(1_000);
+    let t4 = held(tickets.admit(&asked(-5, 5), spec.pool(), &spec, low_aged));
+    assert_eq!(seekers(&spec), [-5, -5, -5]);
+    assert!(tickets.give_up(t3, &spec, low_aged));
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5, -5],
+        "a starved lower-band ticket must still block the promoted high head"
+    );
+    assert!(tickets.give_up(low, &spec, low_aged));
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5, -5, -5],
+        "high head seeks once the starved lower-band ticket leaves"
+    );
+    assert!(tickets.give_up(t4, &spec, low_aged));
+}
+
+#[test]
+fn starved_exit_with_arrived_caller_keeps_deferred_head_for_next_wake() {
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+        BandTerms {
+            bands: (-20, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+        BandTerms {
+            bands: (-100, -21),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let _starved = held(tickets.admit(&asked(-50, 1), spec.pool(), &spec, now));
+    let later = now + Duration::from_millis(500);
+    let mid = held(tickets.admit(&asked(-15, 2), spec.pool(), &spec, later));
+    assert!(seekers(&spec).is_empty(), "blocked by starved low ticket");
+
+    spec.pool().free.set(2);
+    let answer = tickets.admit(&asked(-5, 3), spec.pool(), &spec, later);
+    assert!(
+        matches!(answer, Admitted::Arrived { .. }),
+        "higher arrival takes the second free slot: {answer:?}"
+    );
+    assert!(
+        seekers(&spec).is_empty(),
+        "deferred head must stay Deferred while the Arrived caller's slot is unrecorded"
+    );
+
+    spec.pool().free.set(0);
+    tickets.reported(&spec, later);
+    assert_eq!(
+        seekers(&spec),
+        [-15],
+        "deferred head seeks on the next wake once the room is full"
+    );
+    assert!(tickets.give_up(mid, &spec, later));
+}
+
+#[test]
+fn non_fifo_lines_up_and_full_queue_starved_exit_promote_deferred_head_once() {
+    let best_fit_entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 10_000,
+            queue_size: 8,
+            queue_order: QueueOrder::BestFit,
+            reserved_share: 0.0,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+
+    let make_best_fit = || {
+        let pool = Pool {
+            by_tokens: Cell::new(true),
+            entries: best_fit_entries,
+            terms: Terms {
+                queue_size: 8,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        Spec::default().with(ADMISSION, MODEL, pool)
+    };
+    let of_tokens = |seed: u64, tokens: u32| Asked {
+        part: Part {
+            tokens,
+            uncached: 0,
+        },
+        ..asked(-5, seed)
+    };
+
+    // Case 1: lines_up -> fits_behind turns old head t1, promoting deferred head t2 (head != id).
+    let spec = make_best_fit();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let t1 = held(tickets.admit(&of_tokens(1, 32), spec.pool(), &spec, now));
+    let t2 = held(tickets.admit(&of_tokens(2, 64), spec.pool(), &spec, now));
+    assert_eq!(seekers(&spec), [-5]);
+    spec.pool().free.set(32);
+    let _t3 = held(tickets.admit(&of_tokens(3, 16), spec.pool(), &spec, now));
+    assert_eq!(
+        stands(&tickets, t1),
+        Some(Wait::Now),
+        "lines_up best-fit pass turned old head t1"
+    );
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5],
+        "promoted deferred head t2 sought once after lines_up turned t1"
+    );
+    assert!(tickets.give_up(t2, &spec, now));
+
+    // Case 2: lines_up turns old head t1, leaving the arrival itself at head (head == id).
+    let spec = make_best_fit();
+    let tickets = Tickets::default();
+    let t1 = held(tickets.admit(&of_tokens(10, 32), spec.pool(), &spec, now));
+    assert_eq!(seekers(&spec), [-5]);
+    spec.pool().free.set(32);
+    let t2 = held(tickets.admit(&of_tokens(11, 16), spec.pool(), &spec, now));
+    assert_eq!(stands(&tickets, t1), Some(Wait::Now));
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5],
+        "arrival promoted to head by lines_up seeks exactly once"
+    );
+    assert!(tickets.give_up(t2, &spec, now));
+
+    // Case 3: starved_ahead turns starved low ticket while non-holding arrival answers Full.
+    let spec = full(best_fit_entries);
+    let tickets = Tickets::default();
+    let _starved = held(tickets.admit(&asked(-50, 20), spec.pool(), &spec, now));
+    let later = now + Duration::from_millis(500);
+    let high = held(tickets.admit(&asked(-5, 21), spec.pool(), &spec, later));
+    assert!(seekers(&spec).is_empty(), "blocked by starved low ticket");
+
+    spec.pool().free.set(1);
+    let non_holding = Asked {
+        holds: false,
+        ..asked(-5, 22)
+    };
+    let answer = tickets.admit(&non_holding, spec.pool(), &spec, later);
+    assert!(
+        matches!(answer, Admitted::Full { .. }),
+        "non-holding arrival must answer Full: {answer:?}"
+    );
+    assert_eq!(
+        seekers(&spec),
+        [-5],
+        "woke_starved at end of admit_with_aged seeks the unblocked deferred head"
+    );
+    assert!(tickets.give_up(high, &spec, later));
+}

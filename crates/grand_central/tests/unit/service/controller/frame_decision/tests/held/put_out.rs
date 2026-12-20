@@ -405,3 +405,54 @@ fn a_burst_of_arrivals_names_the_next_victim_as_each_promoted_head_takes_the_fro
     assert!(placed_second.pick().is_some(), "second turn taken up");
     assert!(session.take_named().is_empty());
 }
+
+#[test]
+fn two_victims_on_one_worker_name_the_second_once_the_first_turn_places() {
+    let document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    let load_limit = serde_json::json!({
+        "limit": 2,
+        "metrics": [{ "name": "sent.requests" }],
+        "reopen_at_percent": 50,
+    });
+    let spec = granting(
+        document,
+        serde_json::json!({ "single": [load_limit] }),
+        true,
+    );
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(spec).expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let sent = two_sent(&bed, &hand);
+
+    let first = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    let second = ticket_of(&answered(&bed, arrival(4, None), OTHER, false));
+    assert_eq!(session.take_named(), [sent[1].id.0]);
+
+    completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
+    assert_eq!(turned(store, OTHER), [first]);
+    assert!(
+        session.take_named().is_empty(),
+        "co-located victim waits while the shared worker stays open for the first turn"
+    );
+
+    let placed_first = answered(&bed, arrival(3, Some(first)), OTHER, false);
+    assert!(placed_first.pick().is_some(), "first turn fills worker 0");
+    assert_eq!(
+        session.take_named(),
+        [sent[0].id.0],
+        "releasing the first turn must name the remaining victim on the shared worker"
+    );
+
+    completed(store, &hand, &ended_with_no_byte(&sent[0])).expect("the frame reads");
+    assert_eq!(counted_out(store), Some(2));
+    assert_eq!(tries(store), [0, 2, 0]);
+    assert_eq!(turned(store, OTHER), [second]);
+    let placed_second = answered(&bed, arrival(4, Some(second)), OTHER, false);
+    assert!(placed_second.pick().is_some(), "second turn taken up");
+}
