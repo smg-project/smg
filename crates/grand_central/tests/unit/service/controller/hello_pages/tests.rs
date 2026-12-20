@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use tonic::{Code, Status};
 
-use super::{asserted, by_key, restore_pins, Asserted, KeysRead, Pages, Pinned, LEASES_MAX, STEP};
+use super::{
+    asserted, by_key, restore_pins, Asserted, KeysRead, Pages, Pinned, RestoreCounts, LEASES_MAX,
+    STEP,
+};
 use crate::{
     document::{AppliedSpec, PolicySpec},
     engine::{
@@ -803,4 +806,16 @@ fn a_stated_pin_follows_a_worker_that_was_registered_again() {
     );
     assert!(!table.restored(key(3), nine, 0, later + SECOND, ends));
     assert_eq!(table.pins(key(3)), Some([eight, NONE]));
+}
+
+/// Each welcomed `Hello` adds what stands restored of its pages and the rest of what they
+/// listed, the leases and then the pins, and a clone reads what the first one counted.
+#[test]
+fn the_counts_of_welcomed_hellos_add_up_for_each_clone() {
+    let counts = RestoreCounts::default();
+    let scraped = counts.clone();
+    assert_eq!(scraped.read(), [[0; 2]; 2]);
+    counts.welcomed([3, 2], [1, 2]);
+    counts.welcomed([1, 4], [0, 2]);
+    assert_eq!(scraped.read(), [[1, 3], [4, 2]]);
 }

@@ -887,9 +887,10 @@ pub(crate) fn plan_gateway(
 /// Gateways, by Gateway and listener index. `plans` are the Gateways as
 /// planned without them, oldest first: a programmed listener claims its port,
 /// protocol and hostname, and a later Gateway's listener on that port
-/// conflicts when its protocol differs (`ProtocolConflict`) or its hostname
-/// overlaps the claimed one (`HostnameConflict`). Listeners of one Gateway
-/// never conflict here; [`plan_gateway`] checks those.
+/// conflicts when its protocol or its TLS client validation differs
+/// (`ProtocolConflict`) or its hostname overlaps the claimed one
+/// (`HostnameConflict`). Listeners of one Gateway never conflict here;
+/// [`plan_gateway`] checks those.
 pub(crate) fn cross_gateway_conflicts(
     plans: &[&GatewayPlan],
 ) -> BTreeMap<ObjectKey, Vec<Conflict>> {

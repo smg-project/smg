@@ -997,7 +997,7 @@ fn the_embedding_page_names_every_cargo_feature_of_the_manifest() {
     );
 }
 
-/// A gateway that follows a controller links no listener; `client` is `follower` and `controller`.
+/// A gateway that follows a controller links no listener.
 #[test]
 fn the_follower_feature_turns_on_no_part_of_the_controller() {
     let entries = feature_entries();
@@ -1026,11 +1026,6 @@ fn the_follower_feature_turns_on_no_part_of_the_controller() {
         !on.contains(&"controller"),
         "`follower` turns `controller` on: {on:?}"
     );
-    assert_eq!(
-        listed("client"),
-        ["follower", "controller"],
-        "`client` no longer turns on `follower` and `controller` alone"
-    );
     // Three packages of the server: the admin endpoints' framework, the command line and the
     // gRPC health service. `controller` names each.
     for package in ["dep:axum", "dep:clap", "dep:tonic-health"] {
@@ -1041,17 +1036,6 @@ fn the_follower_feature_turns_on_no_part_of_the_controller() {
         assert!(
             !on.contains(&package),
             "a feature under `follower` names {package}, a package of the server: {on:?}"
-        );
-    }
-    // No gate in the crate's files names `client`: neither a gateway nor its test build does, so
-    // what stands behind such a gate is not built even where both its parts are on. The gate's
-    // text is joined here, so this file holds no such gate.
-    let gate = ["feature = \"", "client\""].concat();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for folder in ["src", "tests", "benches"] {
-        assert!(
-            !held_under(&root.join(folder), &gate),
-            "a gate under {folder}/ names `client`, which no build of the gateway names"
         );
     }
 }

@@ -3077,10 +3077,9 @@ fn the_match_counts_the_input_on_every_way_a_walk_stops() {
 
 #[test]
 fn the_fused_walk_counts_whole_nodes_of_wide_characters_in_characters() {
-    // Full-node matches reuse cached `char_count()` rather than rescanning.
-    // Every probe crosses a whole node with 2-, 3-, or 4-byte characters before
-    // ending, running past a leaf, missing a child, or stopping in the next
-    // node; counting a whole node in bytes overstates both character counts.
+    // Full-node matches reuse cached `char_count()` instead of rescanning.
+    // Probes cross 2-, 3-, or 4-byte whole nodes before ending, missing a child,
+    // or stopping mid-node; byte counts would overstate both character counts.
     let tree = Tree::new();
     let texts = [
         "héllo wörld",
@@ -3129,11 +3128,9 @@ fn the_fused_walk_counts_whole_nodes_of_wide_characters_in_characters() {
 
 #[test]
 fn the_fused_walk_counts_a_stop_inside_a_node_in_characters() {
-    // Partial matches count only the shared byte prefix in `counted_prefix`.
-    // For multi-byte pairs, `near` differs from `wide` only in the last UTF-8
-    // byte so byte mismatches land mid-character; `lead` shifts stops across
-    // 8-byte word boundaries in the first node and below a full match.
-    // Counting a stop in bytes overstates `matched_char_count`.
+    // Partial stops count the shared byte prefix in `counted_prefix`; byte
+    // counts overstate `matched_char_count`. Multi-byte `near` differs only in
+    // the last UTF-8 byte (mid-char); `lead` shifts stops across 8-byte edges.
     for (wide, near) in [('a', 'b'), ('é', 'è'), ('中', '丮'), ('😀', '😁')] {
         for lead in 0..=8 {
             let tree = Tree::new();

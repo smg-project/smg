@@ -610,7 +610,8 @@ fn a_pairs_prefill_close_that_panics_while_its_decode_sides_close_unwinds_stops_
     assert_eq!(closed_after_prefill.read(), (2, 2));
 }
 
-/// A panic payload whose drop panics with another: `n` more `DropPanics`, then a `&str`.
+/// A panic payload whose drop panics with another: a count (`.0`) of more `DropPanics`, then
+/// a `&str`.
 struct DropPanics(u8);
 
 impl Drop for DropPanics {

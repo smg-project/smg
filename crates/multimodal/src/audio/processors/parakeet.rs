@@ -229,7 +229,7 @@ impl ParakeetAudioProcessor {
         let mut clips_per_item = Vec::with_capacity(audios.len());
         let mut frames_per_item = Vec::with_capacity(audios.len());
         let mut row_cursor = 0usize;
-        with_log_mel_scratch(frontend, n_mels, |scratch| {
+        frontend.with_scratch(n_mels, |scratch| {
             for audio in audios {
                 let samples = self.resampled(audio)?;
                 if samples.len() > max_samples {
@@ -369,12 +369,12 @@ struct LogMelScratch {
 }
 
 impl LogMelScratch {
-    fn new(frontend: &LogMelFrontend, n_mels: usize) -> Self {
+    fn new(fft_len: usize, n_mels: usize) -> Self {
         Self {
             signal: [0.0_f32; CHUNK_SIGNAL_LEN],
             power: [ChunkFrames([0.0_f32; FRAMES_PER_CHUNK]); BINS],
             frames: vec![Complex32::new(0.0, 0.0); FRAMES_PER_CHUNK * N_FFT],
-            fft_scratch: vec![Complex32::new(0.0, 0.0); frontend.fft.get_inplace_scratch_len()],
+            fft_scratch: vec![Complex32::new(0.0, 0.0); fft_len],
             sums: vec![-0.0; n_mels],
             vars: vec![-0.0; n_mels],
         }
@@ -389,49 +389,6 @@ thread_local! {
     static LOG_MEL_SCRATCH: RefCell<Option<Box<LogMelScratch>>> = const { RefCell::new(None) };
 }
 
-fn with_log_mel_scratch<R>(
-    frontend: &LogMelFrontend,
-    n_mels: usize,
-    f: impl FnOnce(&mut LogMelScratch) -> R,
-) -> R {
-    let fft_len = frontend.fft.get_inplace_scratch_len();
-    let kept = LOG_MEL_SCRATCH
-        .try_with(|slot| slot.borrow_mut().take())
-        .ok()
-        .flatten();
-    let mut scratch = match kept {
-        Some(mut s) => {
-            if s.fft_scratch.len() < fft_len {
-                s.fft_scratch.reserve_exact(fft_len - s.fft_scratch.len());
-                s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
-            }
-            if s.sums.len() != n_mels {
-                if s.sums.len() < n_mels {
-                    s.sums.reserve_exact(n_mels - s.sums.len());
-                    s.vars.reserve_exact(n_mels - s.vars.len());
-                }
-                s.sums.resize(n_mels, -0.0);
-                s.vars.resize(n_mels, -0.0);
-            }
-            s
-        }
-        None => Box::new(LogMelScratch::new(frontend, n_mels)),
-    };
-    let out = f(&mut scratch);
-    if scratch.sums.capacity() <= MAX_KEPT_MELS
-        && scratch.vars.capacity() <= MAX_KEPT_MELS
-        && scratch.fft_scratch.capacity() <= MAX_KEPT_FFT_SCRATCH
-    {
-        let _ = LOG_MEL_SCRATCH.try_with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if guard.is_none() {
-                *guard = Some(scratch);
-            }
-        });
-    }
-    out
-}
-
 impl LogMelFrontend {
     fn build(params: &ParakeetAudioParams) -> Self {
         let bins = N_FFT / 2 + 1;
@@ -444,6 +401,45 @@ impl LogMelFrontend {
             bands,
             fft: FftPlanner::<f32>::new().plan_fft_forward(N_FFT),
         }
+    }
+
+    fn with_scratch<R>(&self, n_mels: usize, f: impl FnOnce(&mut LogMelScratch) -> R) -> R {
+        let fft_len = self.fft.get_inplace_scratch_len();
+        let kept = LOG_MEL_SCRATCH
+            .try_with(|slot| slot.borrow_mut().take())
+            .ok()
+            .flatten();
+        let mut scratch = match kept {
+            Some(mut s) => {
+                if s.fft_scratch.len() < fft_len {
+                    s.fft_scratch.reserve_exact(fft_len - s.fft_scratch.len());
+                    s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
+                }
+                if s.sums.len() != n_mels {
+                    if s.sums.len() < n_mels {
+                        s.sums.reserve_exact(n_mels - s.sums.len());
+                        s.vars.reserve_exact(n_mels - s.vars.len());
+                    }
+                    s.sums.resize(n_mels, -0.0);
+                    s.vars.resize(n_mels, -0.0);
+                }
+                s
+            }
+            None => Box::new(LogMelScratch::new(fft_len, n_mels)),
+        };
+        let out = f(&mut scratch);
+        if scratch.sums.capacity() <= MAX_KEPT_MELS
+            && scratch.vars.capacity() <= MAX_KEPT_MELS
+            && scratch.fft_scratch.capacity() <= MAX_KEPT_FFT_SCRATCH
+        {
+            let _ = LOG_MEL_SCRATCH.try_with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if guard.is_none() {
+                    *guard = Some(scratch);
+                }
+            });
+        }
+        out
     }
 
     /// Fill `out` (`[size / HOP_LENGTH, n_mels]`), zero-padding `actual` to `size` samples.
@@ -925,7 +921,7 @@ mod tests {
 
         let fe = LogMelFrontend::build(&processor.params);
         let n_mels = processor.params.n_mels;
-        let mut sc = LogMelScratch::new(&fe, n_mels);
+        let mut sc = LogMelScratch::new(fe.fft.get_inplace_scratch_len(), n_mels);
         let mut raw = vec![0.0_f32; FRAMES_PER_CHUNK * n_mels];
         let s = &mixed.samples;
         fill_chunk_frames(s, s.len(), &fe.window, 0, &mut sc.signal, &mut sc.frames);

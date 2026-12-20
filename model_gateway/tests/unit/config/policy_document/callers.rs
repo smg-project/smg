@@ -5,6 +5,7 @@
 use smg_grand_central::document::{CanarySpec, ProfileNames};
 
 use super::*;
+use crate::observability::logging::test_support::traced_lines_assert;
 
 /// A spec whose first binding matches by `matcher`, the fields of a JSON
 /// object, ahead of a binding that takes every request.
@@ -450,7 +451,7 @@ fn a_failed_read_of_the_schedulers_settings_leaves_the_built_spec_without_a_cap(
     };
     let spec = config.policy_document().expect("the settings' spec");
     assert!(spec.tenants.is_empty());
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         let said = "the spec built from the routing settings takes no priority cap";
         let warnings = lines
             .iter()

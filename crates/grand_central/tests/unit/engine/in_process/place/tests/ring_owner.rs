@@ -242,7 +242,7 @@ fn a_keyed_request_behind_nine_workers_it_cannot_send_to_is_placed_on_the_tenth(
     }
 }
 
-/// Without `healthy`, the owner alone leaves three asks of four. A rule limits the reach to 12.
+/// The owner-only first ask is free, leaving three asks of four. A rule limits the reach to 12.
 #[test]
 fn a_keyed_requests_call_reaches_thirteen_workers_and_no_more() {
     let engine = unfiltered();

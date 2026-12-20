@@ -28,7 +28,7 @@ async fn main() -> ExitCode {
         .with_ansi(std::io::stdout().is_terminal())
         .init();
 
-    // Help goes to stdout and succeeds.
+    // Help goes to stdout and succeeds, so `mock-worker --help` also shows that the binary runs.
     if std::env::args()
         .skip(1)
         .any(|arg| arg == "-h" || arg == "--help")

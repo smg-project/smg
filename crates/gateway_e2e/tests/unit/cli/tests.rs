@@ -667,14 +667,9 @@ fn finish_interruptibly_skips_folder_removal_when_interrupted() {
         },
         |outcome| {
             after_ran = true;
-            close_after_report(
-                outcome,
-                &out,
-                Some(folder),
-                &mut Vec::new(),
-                &mut Vec::new(),
-            )
+            close_after_report(outcome, &out, Some(folder))
         },
+        io::sink(),
     );
     drop(release_tx);
     let kept = out.exists();
@@ -686,48 +681,49 @@ fn finish_interruptibly_skips_folder_removal_when_interrupted() {
 }
 
 #[test]
-fn close_after_report_removes_passing_folder_and_keeps_failed_folder() {
+fn close_after_report_removes_passing_folder_and_keeps_failed_or_replaced_folder() {
     let (passed_out, passed_folder) = suite::new_run_folder().unwrap();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let passed_code = close_after_report(
+    let passed = close_after_report(
         FinishOutcome::RemoveIfMade,
         &passed_out,
         Some(passed_folder),
-        &mut stdout,
-        &mut stderr,
     );
     let passed_removed = !passed_out.exists();
     let _ = fs::remove_dir_all(&passed_out);
 
-    assert_eq!(passed_code, suite::ALL_PASSED);
+    assert_eq!(passed, (suite::ALL_PASSED, None));
     assert!(passed_removed, "passing run folder was not removed");
-    assert!(
-        stderr.is_empty(),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&stderr)
-    );
 
     let (failed_out, failed_folder) = suite::new_run_folder().unwrap();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let failed_code = close_after_report(
+    let failed = close_after_report(
         FinishOutcome::Keep(suite::A_CELL_FAILED),
         &failed_out,
         Some(failed_folder),
-        &mut stdout,
-        &mut stderr,
     );
     let failed_kept = failed_out.exists();
     let _ = fs::remove_dir_all(&failed_out);
 
-    assert_eq!(failed_code, suite::A_CELL_FAILED);
+    assert_eq!(failed, (suite::A_CELL_FAILED, None));
     assert!(failed_kept, "failed run folder was removed");
-    assert!(
-        stderr.is_empty(),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&stderr)
+
+    let (replaced_out, replaced_folder) = suite::new_run_folder().unwrap();
+    fs::remove_dir(&replaced_out).unwrap();
+    fs::create_dir(&replaced_out).unwrap();
+    fs::write(replaced_out.join("keep"), "mine").unwrap();
+    let replaced = close_after_report(
+        FinishOutcome::RemoveIfMade,
+        &replaced_out,
+        Some(replaced_folder),
     );
+    let replacement_kept = replaced_out.join("keep").is_file();
+    let _ = fs::remove_dir_all(&replaced_out);
+
+    let error = format!(
+        "removing {}: the run folder was replaced",
+        replaced_out.display()
+    );
+    assert_eq!(replaced, (suite::ALL_PASSED, Some(error)));
+    assert!(replacement_kept, "the folder that replaced it was emptied");
 }
 
 #[test]
@@ -759,15 +755,8 @@ fn finish_interruptibly_does_not_delete_folder_when_signaled_during_report() {
                 &mut stderr,
             )
         },
-        |finished| {
-            close_after_report(
-                finished,
-                &out,
-                Some(folder),
-                &mut Vec::new(),
-                &mut Vec::new(),
-            )
-        },
+        |finished| close_after_report(finished, &out, Some(folder)),
+        io::sink(),
     );
     let exists = out.exists();
     let _ = fs::remove_dir_all(&out);
@@ -776,6 +765,89 @@ fn finish_interruptibly_does_not_delete_folder_when_signaled_during_report() {
         (code == ExitCode::from(suite::ALL_PASSED) && !exists)
             || (code == ExitCode::from(StopSignal::Terminate.exit_code()) && exists),
         "inconsistent exit code {code:?} vs folder exists={exists}"
+    );
+}
+
+const REMOVAL_ERROR: &str = "removing the run folder: refused";
+
+struct WriteWith<F>(F);
+
+impl<F: FnMut(&[u8])> Write for WriteWith<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (self.0)(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn finish_interruptibly_with_error_line(
+    report_panics: bool,
+    stderr: impl Write + Send + 'static,
+) -> ExitCode {
+    let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+    let signals = runtime.block_on(async { Signals::install() }).unwrap();
+    finish_interruptibly(
+        runtime,
+        signals,
+        move || {
+            assert!(!report_panics, "no report");
+            FinishOutcome::RemoveIfMade
+        },
+        |_| (suite::ALL_PASSED, Some(REMOVAL_ERROR.to_string())),
+        stderr,
+    )
+}
+
+#[test]
+fn finish_interruptibly_exits_when_signaled_during_a_blocked_error_line_write() {
+    let _serial = SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ended = [false, true].map(|report_panics| {
+        let (release, wait) = mpsc::channel::<()>();
+        let (written, done) = mpsc::channel();
+        let mut wait = Some(wait);
+        let stderr = WriteWith(move |_: &[u8]| {
+            if let Some(wait) = wait.take() {
+                RaiseOnFlush.flush().unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+                let _ = written.send(());
+            }
+        });
+        let code = finish_interruptibly_with_error_line(report_panics, stderr);
+        let write = done.try_recv();
+        drop(release);
+        (code, write)
+    });
+    let terminated = ExitCode::from(StopSignal::Terminate.exit_code());
+    let still_blocked = Err(mpsc::TryRecvError::Empty);
+    assert_eq!(ended, [(terminated, still_blocked); 2]);
+}
+
+#[test]
+fn finish_interruptibly_writes_the_error_line_and_keeps_the_exit_code() {
+    let _serial = SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let [removal_failed, report_panicked] = [false, true].map(|report_panics| {
+        let (written, chunks) = mpsc::channel();
+        let stderr = WriteWith(move |chunk: &[u8]| {
+            let _ = written.send(chunk.to_vec());
+        });
+        let code = finish_interruptibly_with_error_line(report_panics, stderr);
+        let line = String::from_utf8(chunks.iter().flatten().collect()).unwrap();
+        (code, line)
+    });
+    let line = format!("gateway-e2e: {REMOVAL_ERROR}\n");
+    assert_eq!(removal_failed, (ExitCode::from(suite::ALL_PASSED), line));
+    let (code, line) = report_panicked;
+    assert_eq!(code, ExitCode::from(NO_RUN));
+    assert!(
+        line.starts_with("gateway-e2e: reporting failed: ") && line.ends_with('\n'),
+        "{line:?}"
     );
 }
 
@@ -962,5 +1034,121 @@ fn report_mutants_to_propagates_non_broken_pipe_errors_for_empty_plan() {
     assert_eq!(
         report_mutants_to(&report, &mut FailingWriter(io::ErrorKind::BrokenPipe)).unwrap(),
         suite::ALL_PASSED
+    );
+}
+
+struct FailingFlush(io::ErrorKind);
+
+impl Write for FailingFlush {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::new(self.0, "simulated flush failure"))
+    }
+}
+
+fn cells_args(root: &Path) -> CellsArgs {
+    CellsArgs {
+        cells: root.to_path_buf(),
+    }
+}
+
+fn coverage_args(root: &Path, check: bool) -> CoverageCmd {
+    CoverageCmd {
+        cells: cells_args(root),
+        check,
+    }
+}
+
+fn list_and_coverage<W: Write>(out: impl Fn() -> W) -> [Result<ExitCode, String>; 3] {
+    let root = tempfile::tempdir().unwrap();
+    cell_at(root.path(), "plans/alone", "");
+    [
+        list(cells_args(root.path()), &mut out()),
+        coverage(coverage_args(root.path(), false), &mut out()),
+        coverage(coverage_args(root.path(), true), &mut out()),
+    ]
+    .map(|answer| answer.map_err(|error| format!("{error:#}")))
+}
+
+#[test]
+fn list_prints_a_line_a_cell_and_coverage_its_tables_or_its_findings_then_the_totals() {
+    let root = tempfile::tempdir().unwrap();
+    cell_at(root.path(), "plans/alone", "");
+    cell_at(root.path(), "plans/beside", "");
+    let read = Coverage::read(&load(root.path(), &[]).unwrap()).unwrap();
+    let totals = read.totals();
+
+    let mut listed = Vec::new();
+    let code = list(cells_args(root.path()), &mut listed).unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        String::from_utf8(listed).unwrap(),
+        "plans/alone: A cell.\nplans/beside: A cell.\n"
+    );
+
+    let cases = [
+        (false, read.tables(), ExitCode::SUCCESS),
+        (true, read.findings().join("\n") + "\n", ExitCode::FAILURE),
+    ];
+    for (check, body, expected) in cases {
+        let mut printed = Vec::new();
+        let code = coverage(coverage_args(root.path(), check), &mut printed).unwrap();
+        assert_eq!(code, expected, "check: {check}");
+        assert_eq!(
+            String::from_utf8(printed).unwrap(),
+            format!("{body}{totals}\n"),
+            "check: {check}"
+        );
+    }
+}
+
+/// The crate's own cells are the one input whose check is clean: the gaps file must be exact
+/// for them, by the coverage test over the same folder.
+#[test]
+fn a_clean_coverage_check_prints_the_totals_alone_and_exits_0() {
+    let cells = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let read = Coverage::read(&load(&cells, &[]).unwrap()).unwrap();
+    let mut printed = Vec::new();
+    let code = coverage(coverage_args(&cells, true), &mut printed).unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        String::from_utf8(printed).unwrap(),
+        format!("{}\n", read.totals())
+    );
+}
+
+#[test]
+fn list_and_coverage_ignore_broken_pipe() {
+    let closed = io::ErrorKind::BrokenPipe;
+    let written = [
+        Ok(ExitCode::SUCCESS),
+        Ok(ExitCode::SUCCESS),
+        Ok(ExitCode::FAILURE),
+    ];
+    assert_eq!(list_and_coverage(Vec::<u8>::new), written);
+    assert_eq!(list_and_coverage(|| FailingWriter(closed)), written);
+    assert_eq!(list_and_coverage(|| FailingFlush(closed)), written);
+}
+
+#[test]
+fn list_and_coverage_propagate_non_broken_pipe_errors() {
+    let full = io::ErrorKind::StorageFull;
+    let refused = |cause: &str| {
+        [
+            Err(format!("writing list: {cause}")),
+            Err(format!("writing coverage: {cause}")),
+            Err(format!("writing coverage: {cause}")),
+        ]
+    };
+    assert_eq!(
+        list_and_coverage(|| FailingWriter(full)),
+        refused("simulated write failure")
+    );
+    assert_eq!(
+        list_and_coverage(|| FailingFlush(full)),
+        refused("simulated flush failure")
     );
 }

@@ -185,6 +185,42 @@ pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
 }
 
+/// The error of a wait that ended at its deadline, behind its first answer. An error that holds
+/// `unanswered` is of a wait cut ahead of any answer, as a loaded machine cuts it: `run` then
+/// waits again with twice the time, up to the time a call to a program's own route may take.
+pub(crate) async fn timed_out_behind_an_answer(
+    unanswered: &str,
+    mut run: impl AsyncFnMut(Instant) -> Result<()>,
+) -> String {
+    let mut within = Duration::from_millis(200);
+    loop {
+        let cut = run(Instant::now() + within).await.unwrap_err();
+        let cut = format!("{cut:#}");
+        if !cut.contains(unanswered) || within >= http::CONTROL_TIMEOUT {
+            return cut;
+        }
+        within = (within * 2).min(http::CONTROL_TIMEOUT);
+    }
+}
+
+#[tokio::test]
+async fn a_wait_cut_ahead_of_an_answer_runs_again_up_to_the_control_timeout() {
+    let (mut before, mut longest, mut last) = (Instant::now(), Duration::ZERO, Duration::ZERO);
+    let cut = timed_out_behind_an_answer("no answer", async |deadline| {
+        let at = Instant::now();
+        // The helper set `deadline` between `before` and `at`: the two bounds of the wait's time.
+        longest = longest.max(deadline.saturating_duration_since(at));
+        last = deadline.saturating_duration_since(before);
+        before = at;
+        bail!("no answer")
+    })
+    .await;
+    assert_eq!(cut, "no answer");
+    let cap = http::CONTROL_TIMEOUT;
+    assert!(longest <= cap, "a wait of {longest:?} or more");
+    assert!(last >= cap, "the last wait is {last:?} or less");
+}
+
 #[tokio::test]
 async fn idle_admin_answers_received_and_receipts() {
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);

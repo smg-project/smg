@@ -236,6 +236,8 @@ impl Filter for OutsideClass {
 /// pass sheds here, it retries under the rule across all open classes.
 #[test]
 fn a_placed_prefills_shadow_starts_from_what_the_run_that_stood_read() {
+    // Prefill class 1 pairs with decode classes 1 and 2, and its first partner is decode
+    // class 1. Prefill class 2 pairs with decode class 2 alone and has no first partner.
     let table = PairTable::new(&[2, 3], &[1, 2, 2]);
     let first = FirstPartners::new(&[1, 1], &[1]);
     assert_eq!(first.within(&table), Ok(()));
