@@ -1,4 +1,3 @@
-//! Compatibility of the optional encode pipeline with the public wrapper.
 #![expect(
     clippy::expect_used,
     reason = "test setup and reference failures must fail the test"
@@ -142,11 +141,6 @@ fn normalized_added_tokens_match_after_normalization() {
     compare(&reference, &ours);
 }
 
-/// A sentencepiece-style vocabulary as a legacy conversion writes it (a
-/// single-character vocabulary, the markers added as tokens matched after
-/// normalization, among them a special one, and two raw special tokens),
-/// with the reference class's pipeline installed over it: no normalizer, and
-/// a `Metaspace` pre-tokenizer whose prepend scheme the test picks.
 const SENTENCEPIECE_STYLE_TOKENIZER_JSON: &str = r#"{
     "version": "1.0", "truncation": null, "padding": null,
     "added_tokens": [
@@ -168,12 +162,6 @@ const SENTENCEPIECE_STYLE_TOKENIZER_JSON: &str = r#"{
         "merges": []}
 }"#;
 
-/// Texts around the markers and the special tokens: a marker that opens the
-/// text (with the rest of a thinking turn behind it), a marker behind a
-/// space, after a newline, between letters; a special token matched after
-/// normalization that opens the text and one between letters (the split
-/// after each takes the word marker under `always`); the raw special tokens;
-/// plain text.
 const MARKER_TEXTS: &[&str] = &[
     "<think>\nthinking </think> done<|im_end|>\n",
     "</think>a",
@@ -189,9 +177,6 @@ const MARKER_TEXTS: &[&str] = &[
     "",
 ];
 
-/// The fixture with its markers matched raw (`normalized: false`) when
-/// `markers_after_normalization` is false: the library keeps an added token's
-/// flags once it is in the vocabulary, so the variant is read from the file.
 fn sentencepiece_fixture(scheme: PrependScheme, markers_after_normalization: bool) -> Tokenizer {
     let json = if markers_after_normalization {
         SENTENCEPIECE_STYLE_TOKENIZER_JSON.to_owned()
@@ -207,11 +192,6 @@ fn sentencepiece_fixture(scheme: PrependScheme, markers_after_normalization: boo
     reference
 }
 
-/// Under a `Metaspace` pre-tokenizer and no normalizer, the pipeline cuts the
-/// added tokens matched after normalization where the reference does, before
-/// the word marker is prepended: no marker piece in front of a marker token
-/// that opens the text (`first`), the marker on the split after one
-/// (`always`); the same texts with the markers matched raw, the control.
 #[test]
 fn added_tokens_matched_after_normalization_are_cut_before_the_word_marker() {
     for scheme in [
@@ -247,10 +227,6 @@ fn added_tokens_matched_after_normalization_are_cut_before_the_word_marker() {
     }
 }
 
-/// An added token matched after normalization that could reach into a raw
-/// one (`a<|im_end|>` over `<|im_end|>`): the reference's raw pass takes the
-/// raw token first, a single pass would take the longer one, so the
-/// tokenizer keeps the established encoder, which agrees with the reference.
 #[test]
 fn an_added_token_that_could_reach_into_a_raw_one_keeps_the_established_encoder() {
     let mut reference = sentencepiece_fixture(PrependScheme::First, true);
@@ -266,9 +242,6 @@ fn an_added_token_that_could_reach_into_a_raw_one_keeps_the_established_encoder(
     );
 }
 
-/// The fixture with more added tokens spliced into its `added_tokens` array
-/// (the library keeps a token's flags once it is in the vocabulary, so the
-/// variants are made in the file), under the reference class's pipeline.
 fn fixture_with_added_tokens(scheme: PrependScheme, tokens: &str) -> Tokenizer {
     let json = SENTENCEPIECE_STYLE_TOKENIZER_JSON.replace(
         r#""added_tokens": ["#,
@@ -283,12 +256,6 @@ fn fixture_with_added_tokens(scheme: PrependScheme, tokens: &str) -> Tokenizer {
     reference
 }
 
-/// A `single_word` token among the tokens matched after normalization: one
-/// pass judges its boundary against the token after it over the whole text
-/// (`cd` before the raw `ef` in `cdef` is rejected), where the reference's
-/// second pass judges it at the end of the piece the raw cut leaves (`cd` is
-/// the piece, and is taken), so the tokenizer keeps the established encoder,
-/// which agrees with the reference.
 #[test]
 fn a_single_word_added_token_keeps_the_established_encoder() {
     let reference = fixture_with_added_tokens(
@@ -309,13 +276,6 @@ fn a_single_word_added_token_keeps_the_established_encoder() {
     compare_texts(&reference, &ours, MARKER_TEXTS);
 }
 
-/// A strip that would take whitespace the neighbouring token's content
-/// holds: a raw `lstrip` token after a token matched after normalization
-/// that ends in a space (`b ` then `<a>` in `b <a>`), and a `rstrip` token
-/// matched after normalization before a raw token that starts with a space
-/// (`<x>` then ` <y>` in `<x> <y>`). The reference cuts the raw token
-/// first; one pass gives the space to whichever match comes first. Both
-/// shapes keep the established encoder, which agrees with the reference.
 #[test]
 fn a_strip_that_could_take_a_neighbours_whitespace_keeps_the_established_encoder() {
     let lstrip_after = fixture_with_added_tokens(
@@ -336,7 +296,6 @@ fn a_strip_that_could_take_a_neighbours_whitespace_keeps_the_established_encoder
     assert!(!ours.uses_v1_encoder());
     compare_texts(&rstrip_before, &ours, &["<x> <y>", "<x>  <y>", "a<x> <y>b"]);
 
-    // The mirror shapes agree in either order, so they take the pipeline.
     let mirror = fixture_with_added_tokens(
         PrependScheme::First,
         r#"{"id": 34, "content": " b", "single_word": false, "lstrip": false, "rstrip": false, "normalized": true, "special": false},
@@ -347,9 +306,6 @@ fn a_strip_that_could_take_a_neighbours_whitespace_keeps_the_established_encoder
     compare_texts(&mirror, &ours, &["<a> b", "<a>  b", "a<a> bc"]);
 }
 
-/// `encode_special_tokens` set: the reference's raw pass leaves a special
-/// token's text to its second pass, one pass has moved on, so the tokenizer
-/// keeps the established encoder, which agrees with the reference.
 #[test]
 fn encode_special_tokens_with_added_tokens_after_normalization_keeps_the_established_encoder() {
     let mut reference = sentencepiece_fixture(PrependScheme::First, true);
@@ -461,7 +417,6 @@ fn configured_bos_eos_template_and_streaming_survive_the_adapter() {
 #[test]
 fn both_cache_levels_preserve_ids_on_hits_and_changing_suffixes() {
     let mut reference = fixture();
-    // Prefix caching is used on rendered chat text (without an EOS-appending processor).
     reference.with_post_processor(None::<TemplateProcessing>);
     let ours = Arc::new(HuggingFaceTokenizer::from_tokenizer(reference.clone()));
     for (l0, l1) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -493,7 +448,6 @@ fn both_cache_levels_preserve_ids_on_hits_and_changing_suffixes() {
     }
 }
 
-/// Long cache batches preserve IDs and ordering under the gateway's outer pool.
 #[test]
 fn cached_long_batch_matches_reference_inside_rayon_pool() {
     let reference = fixture();
@@ -532,7 +486,6 @@ fn cached_long_batch_matches_reference_inside_rayon_pool() {
     }
 }
 
-/// Run explicitly with the four pinned model directories from the benchmark.
 #[test]
 #[ignore = "requires SMG_V1_TOKENIZER_DIRS (comma-separated tokenizer directories)"]
 fn real_models_match_on_unicode_batches_caches_and_concurrent_calls() {

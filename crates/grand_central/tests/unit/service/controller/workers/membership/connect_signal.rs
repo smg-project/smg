@@ -1,8 +1,3 @@
-//! Control registrations default to health checks even on in-place updates. With checks off,
-//! writing a row triggers a connect signal. Equal retries can signal rows still awaiting it.
-//! With `wait_ready`, the reply reflects the row after the attempt, even if the term ended.
-//! Without it, the reply reflects the row before the attempt.
-
 use smg_worker::identity::basic::ConnectionMode;
 
 use super::*;
@@ -93,8 +88,6 @@ fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal(
     );
 }
 
-/// An add can resume only with missing ranks and matching existing rows. The retry's term
-/// also governs signals to unchanged ranks still waiting for them.
 #[test]
 fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
     use proto::rank_row::Made;
@@ -242,7 +235,6 @@ fn a_registration_that_states_no_policy_is_checked_whatever_stood_under_its_url(
     door.register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
         .expect("registered");
     assert_eq!(status(URL), Some(WorkerStatus::Ready));
-    // Replacing the model here carries no status over. Checked rows reject handshake waits.
     let other = proto::WorkerSpec {
         models: vec!["model-b".to_owned()],
         ..spec(URL)
@@ -265,7 +257,6 @@ fn a_registration_that_states_no_policy_is_checked_whatever_stood_under_its_url(
     );
     assert_eq!(status(URL), Some(WorkerStatus::Pending));
 
-    // Re-enabling checks in place leaves the current status for the prober to judge.
     let third = "grpc://10.0.0.7:8000";
     door.register(&operator(), under(TERM), &ask(unchecked(third), Mode::Add))
         .expect("registered");
@@ -280,7 +271,6 @@ fn a_registration_that_states_no_policy_is_checked_whatever_stood_under_its_url(
     );
 }
 
-/// A checked gRPC worker like one built by discovery.
 fn built(url: &str, model: &str) -> Arc<dyn Worker> {
     let worker = <BasicWorkerBuilder>::new(url)
         .connection_mode(ConnectionMode::Grpc)

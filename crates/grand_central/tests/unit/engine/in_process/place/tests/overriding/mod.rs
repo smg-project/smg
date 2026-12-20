@@ -1,5 +1,3 @@
-//! `InProcess::place_overriding` ignores profile names on locked bindings, the default.
-
 use super::*;
 use crate::{
     document::spec::{Override, ProfileNames, SpecError},
@@ -20,7 +18,6 @@ pub(super) const DECLINED: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// `first` and `shade` pick the first healthy worker. `turns` rotates among healthy workers.
 pub(super) fn spec(binding: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -37,7 +34,6 @@ pub(super) fn spec(binding: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("the spec parses")
 }
 
-/// `override: allowed` requires a host that declares it passes request profile names to placement.
 pub(super) fn naming(document: &PolicySpec) -> InProcess {
     let catalog = StageRegistry::builtin().naming_profiles();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
@@ -74,7 +70,6 @@ pub(super) fn rotates(places: &[usize]) -> bool {
     places.windows(2).all(|turn| turn[1] == (turn[0] + 1) % 4)
 }
 
-/// `turns` must rotate as a direct binding would. Plain calls consume no turns here.
 #[test]
 fn a_request_that_names_a_profile_is_decided_by_that_profile() {
     let allowed = engine(r#"{ "profile": "first", "override": "allowed" }"#);
@@ -104,7 +99,6 @@ fn a_request_that_names_a_profile_is_decided_by_that_profile() {
     );
 }
 
-/// Even with overrides allowed, a binding cannot use its shadow profile for live requests.
 #[test]
 fn a_name_the_binding_cannot_take_declines_the_request() {
     let allowed = engine(r#"{ "profile": "first", "shadow": "shade", "override": "allowed" }"#);
@@ -122,7 +116,6 @@ fn a_name_the_binding_cannot_take_declines_the_request() {
     assert_eq!(label, "turns", "a profile the binding could name");
 }
 
-/// The host judges an override against the spec with that profile bound directly.
 #[test]
 fn a_profile_the_hosts_judge_refuses_is_one_no_request_names() {
     fn refusal() -> SpecError {
@@ -156,7 +149,6 @@ fn a_profile_the_hosts_judge_refuses_is_one_no_request_names() {
     assert_eq!(refused.err(), Some(refusal()));
 }
 
-/// An empty name or the binding's own name shares the rotation with plain calls.
 #[test]
 fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
     let bindings = [
@@ -191,7 +183,6 @@ fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
     }
 }
 
-/// Omitting `not-overloaded` rules out the preset's single-pick path for `whole`.
 #[test]
 fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
     for own in ["whole", "turns"] {
@@ -231,7 +222,6 @@ fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
     }
 }
 
-/// Here a valid override still fails at `binding`. An invalid name fails at `PROFILE_OVERRIDE`.
 #[test]
 fn a_pair_under_a_spec_that_binds_no_pair_is_declined_whatever_it_names() {
     let engine = engine(r#"{ "profile": "first", "override": "allowed" }"#);
@@ -249,7 +239,6 @@ fn a_pair_under_a_spec_that_binds_no_pair_is_declined_whatever_it_names() {
     assert_eq!(nobody, Some(DECLINED), "a name no profile bears");
 }
 
-/// No later decision reads a single request's profile name, so it needs no number.
 #[test]
 fn a_single_request_names_a_profile_whose_name_has_no_number() {
     let allowed = spec(r#"{ "profile": "first", "override": "allowed" }"#);
@@ -260,7 +249,6 @@ fn a_single_request_names_a_profile_whose_name_has_no_number() {
     assert_eq!(placed.map(|placed| placed.profile).ok(), Some("turns"));
 }
 
-/// Both profiles use the active spec's stage objects and share pins under the binding's rule.
 #[test]
 fn a_named_profile_keeps_the_specs_stages_and_its_session_pins() {
     let engine = hosted(naming(&manual_allowed()));
@@ -429,7 +417,6 @@ fn a_spec_put_in_force_mid_call_leaves_the_profile_a_request_named() {
     });
 }
 
-/// Sampling is per thread and spec, including both plain and named requests.
 #[test]
 fn one_sample_count_runs_across_the_profiles_a_threads_requests_name() {
     let mut document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
@@ -457,7 +444,6 @@ fn one_sample_count_runs_across_the_profiles_a_threads_requests_name() {
     assert_eq!(kept, every_third);
 }
 
-/// A thread reserves a run for the spec with one write to the shared lease counter.
 #[test]
 fn one_run_of_lease_ids_serves_the_profiles_a_threads_requests_name() {
     let engine = hosted(naming(&manual_allowed()));
@@ -477,7 +463,6 @@ fn one_run_of_lease_ids_serves_the_profiles_a_threads_requests_name() {
     assert_eq!(taken, LeaseId::OWN + ID_RUN, "eight ids of one run");
 }
 
-/// Overrides require inputs for all profiles. The locked binding needs only those of `first`.
 #[test]
 fn the_spec_in_force_says_what_a_named_request_reads() {
     let document = |word: Override| {
@@ -515,7 +500,6 @@ fn the_spec_in_force_says_what_a_named_request_reads() {
     assert_eq!(answers, [own; 3], "the binding's own profile alone");
 }
 
-/// Naming the binding's own profile still permits the canary draw.
 #[test]
 fn a_named_request_is_not_drawn_by_its_bindings_canary() {
     let canary = r#""canary": { "profile": "shade", "percent": 100 }"#;
@@ -538,7 +522,6 @@ fn a_named_request_is_not_drawn_by_its_bindings_canary() {
     assert!(rotates(&named), "{named:?}: the named profile takes turns");
 }
 
-/// Overriding with the canary's own profile still skips the draw and keeps the shadow.
 #[test]
 fn a_shadow_beside_a_canary_counts_every_request_the_canary_left() {
     let canary = r#""canary": { "profile": "turns", "percent": 50 }"#;

@@ -3,10 +3,6 @@
 //
 // Mirrors Python `vllm/v1/serial_utils.py` `encode_ndarray`/`encode_tensor`.
 
-//! Numpy arrays and tensors on the wire, laid out as the engine's `encode_ndarray` and
-//! `encode_tensor` write them: `WireNdArray`, its data inline or in an auxiliary frame once it
-//! reaches `TENSOR_AUX_MIN_BYTES`.
-
 use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, fmt};
 
 use bytemuck::{cast_slice, Pod};
@@ -68,8 +64,7 @@ impl Serialize for ByteSlice<'_> {
     }
 }
 
-/// Write `payload` as a msgpack extension value of type `code` (the
-/// `_ExtStruct` newtype is how `rmp_serde` spells one).
+/// The `_ExtStruct` newtype is how `rmp_serde` spells an extension value.
 pub(crate) fn serialize_ext<S>(
     code: i8,
     payload: &[u8],
@@ -84,15 +79,12 @@ where
 /// Python ndarray/tensor wire tuple encoded as `(dtype, shape, data)`.
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub struct WireNdArray {
-    /// The dtype as the wire spells it (`"float32"`, `"<i8"`). A spelling in the known table
-    /// ([`known_spelling`]) is borrowed at decode, so it costs no string; any other is kept.
     #[serde(deserialize_with = "deserialize_dtype")]
     pub dtype: Cow<'static, str>,
     pub shape: Vec<usize>,
     pub data: WireArrayData,
 }
 
-/// A dtype spelling, borrowed from the known table when it is in it.
 fn deserialize_dtype<'de, D>(deserializer: D) -> std::result::Result<Cow<'static, str>, D::Error>
 where
     D: Deserializer<'de>,
@@ -173,8 +165,7 @@ impl WireNdArray {
         ))
     }
 
-    /// bool tensor/ndarray: one byte per element (`torch.bool` storage), not a
-    /// packed bitmap. `false -> 0`, `true -> 1`.
+    /// One byte per element (`torch.bool` storage), not a packed bitmap.
     pub fn from_bool(shape: Vec<usize>, data: Vec<bool>) -> std::result::Result<Self, String> {
         validate_element_count(&shape, data.len())?;
         Ok(Self {
@@ -240,7 +231,6 @@ impl WireNdArray {
     }
 }
 
-/// Validate that the shape product matches the data length.
 fn validate_element_count(shape: &[usize], len: usize) -> std::result::Result<(), String> {
     let expected = checked_numel(shape)
         .ok_or_else(|| format!("tensor shape product overflows usize: {shape:?}"))?;
@@ -256,13 +246,12 @@ fn validate_element_count(shape: &[usize], len: usize) -> std::result::Result<()
 /// Same wire shape as [`WireNdArray`]; multimodal payloads use it for tensors.
 pub type WireTensor = WireNdArray;
 
-/// Array/tensor payload inside [`WireNdArray`]: an inline raw-view ext, or a one-based index
-/// into the multipart aux-frame list.
+/// Array/tensor payload inside [`WireNdArray`]: an inline raw-view ext, or a one-based index into
+/// the multipart aux-frame list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireArrayData {
     /// Index of the aux frame holding this array's raw bytes (one-based).
     AuxIndex(usize),
-    /// Inline raw bytes of this array/tensor.
     RawView(Bytes),
 }
 
@@ -285,12 +274,9 @@ impl WireArrayData {
 }
 
 thread_local! {
-    /// The primary frame of the message under decode ([`decode_within_frame`]); an inline raw
-    /// view inside it shares the frame's buffer.
     static DECODING_FRAME: RefCell<Option<Bytes>> = const { RefCell::new(None) };
 }
 
-/// Restores the frame an enclosing decode was reading when a scope ends.
 struct FrameScope(Option<Bytes>);
 
 impl Drop for FrameScope {
@@ -299,23 +285,18 @@ impl Drop for FrameScope {
     }
 }
 
-/// Run `decode` as the decode of `frame`, a message's primary frame: every inline raw view it
-/// meets inside that frame becomes a refcounted slice of it, as an auxiliary frame does
-/// ([`resolve_array_bytes`]). A raw view decoded outside such a scope, or read out of another
-/// buffer, is copied.
+/// Every inline raw view decoded inside `frame` becomes a refcounted slice of it; a raw view
+/// decoded outside such a scope, or read out of another buffer, is copied.
 pub fn decode_within_frame<T>(frame: &Bytes, decode: impl FnOnce() -> T) -> T {
     let _scope = FrameScope(DECODING_FRAME.with(|current| current.replace(Some(frame.clone()))));
     decode()
 }
 
-/// Whether `view` lies inside `frame`'s buffer (or that of a [`Bytes`] sharing it).
 pub(crate) fn lies_within(frame: &Bytes, view: &[u8]) -> bool {
     let (frame, view) = (frame.as_ptr_range(), view.as_ptr_range());
     frame.start <= view.start && view.end <= frame.end
 }
 
-/// `view` as [`Bytes`]: a slice of the frame under decode if it lies inside that frame's
-/// buffer, a copy otherwise.
 pub(crate) fn frame_view_bytes(view: &[u8]) -> Bytes {
     DECODING_FRAME.with(|current| {
         current
@@ -329,7 +310,6 @@ pub(crate) fn frame_view_bytes(view: &[u8]) -> Bytes {
     })
 }
 
-/// The payload of a raw-view ext as [`Bytes`], through [`frame_view_bytes`].
 struct RawViewPayload(Bytes);
 
 impl<'de> Deserialize<'de> for RawViewPayload {
@@ -453,16 +433,15 @@ impl Serialize for WireArrayData {
 }
 
 /// Tensors of at least this many bytes travel as auxiliary frames of the same message, sharing
-/// their [`Bytes`] storage ([`encode_with_aux_frames`]). Smaller ones stay inline: copying
-/// them costs less than the payload-metadata clone the extraction takes.
+/// their [`Bytes`] storage ([`encode_with_aux_frames`]).
 pub const TENSOR_AUX_MIN_BYTES: usize = 32 * 1024;
 
-/// A wire value that carries tensors, implemented by a request payload over its own shape so
-/// the send side can move large tensors into auxiliary frames without knowing that shape.
+/// A wire value that carries tensors, implemented by a request payload over its own shape so the
+/// send side can move large tensors into auxiliary frames without knowing that shape.
 pub trait TensorFields {
     /// Visit every tensor payload, in wire order.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData));
-    /// Visit every tensor payload mutably, in the same order.
+    /// Visit every tensor payload mutably, in wire order.
     fn for_each_tensor_mut(&mut self, visit: &mut dyn FnMut(&mut WireArrayData));
 }
 
@@ -524,11 +503,9 @@ pub enum TensorPlacement {
     /// Every tensor stays inline: none reaches [`TENSOR_AUX_MIN_BYTES`], or the payload already
     /// addresses auxiliary frames (a caller's indices, which a second extraction would rebase).
     Inline,
-    /// At least one tensor leaves the payload as an auxiliary frame.
     AuxFrames,
 }
 
-/// The placement of `payload`'s tensors.
 pub fn tensor_placement<T: TensorFields + ?Sized>(payload: &T) -> TensorPlacement {
     let mut large = false;
     let mut indexed = false;
@@ -543,11 +520,8 @@ pub fn tensor_placement<T: TensorFields + ?Sized>(payload: &T) -> TensorPlacemen
     }
 }
 
-/// Encode `payload` as msgpack with its large tensors as auxiliary frames, in visiting order and
-/// addressed one-based (frame 0 is the payload itself). A payload whose tensors stay inline
-/// ([`tensor_placement`]) is encoded without a clone; `payload` is never changed. `capacity` is
-/// reserved for the buffer ([`encode_msgpack_with_capacity`]; [`super::add_request_capacity`]
-/// for an add-request).
+/// Large tensors become auxiliary frames in visiting order, addressed one-based (frame 0 is the
+/// payload); `payload` is never changed.
 pub fn encode_with_aux_frames<T>(payload: &T, capacity: usize) -> Result<(Vec<u8>, Vec<Bytes>)>
 where
     T: Serialize + Clone + TensorFields + fmt::Debug,
@@ -555,7 +529,6 @@ where
     encode_with_aux_frames_by(payload, |wire| encode_msgpack_with_capacity(wire, capacity))
 }
 
-/// Split auxiliary frames before serializing the request in its negotiated form.
 pub(crate) fn encode_with_aux_frames_by<T: Clone + TensorFields>(
     payload: &T,
     encode: impl FnOnce(&T) -> Result<Vec<u8>>,
@@ -563,7 +536,6 @@ pub(crate) fn encode_with_aux_frames_by<T: Clone + TensorFields>(
     if tensor_placement(payload) == TensorPlacement::Inline {
         return Ok((encode(payload)?, Vec::new()));
     }
-    // Tensor storage is `Bytes`: the clone and the frames below share every buffer.
     let mut wire = payload.clone();
     let mut frames = Vec::new();
     wire.for_each_tensor_mut(&mut |data| {
@@ -585,8 +557,8 @@ pub struct DecodedArray2<T> {
     pub data: Vec<T>,
 }
 
-/// Resolve an array payload to raw bytes, following an aux-frame index into
-/// `frames` (frame 0 is the primary msgpack, so indices are one-based).
+/// Resolve an array payload to raw bytes, following an aux-frame index into `frames` (frame 0 is
+/// the primary msgpack, so indices are one-based).
 pub fn resolve_array_bytes(value: WireArrayData, field: &str, frames: &[Bytes]) -> Result<Bytes> {
     match value {
         WireArrayData::RawView(bytes) => Ok(bytes),
@@ -600,7 +572,6 @@ pub fn resolve_array_bytes(value: WireArrayData, field: &str, frames: &[Bytes]) 
                     ),
                 )
             })?;
-            // Aux frames are refcounted buffers off the wire: share, do not copy.
             Ok(frame.clone())
         }
     }
@@ -710,8 +681,8 @@ pub struct DecodedFloatTensor {
     pub data: Vec<f32>,
 }
 
-/// Decode a floating-point tensor of any rank (float32, float16, bfloat16 or
-/// float64 elements) to `f32` values.
+/// Decode a floating-point tensor of any rank (float32, float16, bfloat16 or float64 elements) to
+/// `f32` values.
 pub fn decode_tensor_f32(
     value: WireNdArray,
     field: &str,
@@ -732,7 +703,6 @@ pub fn decode_tensor_f32(
     Ok(DecodedFloatTensor { shape, data })
 }
 
-/// `bytes` as `u32` values, read as `scalar` integers in `endianness`, one vector of their count.
 fn decode_int_as_u32(
     bytes: &[u8],
     scalar: ScalarType,
@@ -756,7 +726,6 @@ fn decode_int_as_u32(
     }
 }
 
-/// `bytes` as `N`-byte integers through `read`, each converted to `u32`.
 fn ints_as_u32<const N: usize, I>(
     bytes: &[u8],
     field: &str,
@@ -786,8 +755,6 @@ mod tests {
     use super::*;
     use crate::codec::{encode_msgpack, hex};
 
-    /// A raw-view array decoded within its message's frame shares the buffer; from a plain slice,
-    /// it is copied.
     #[test]
     fn an_inline_raw_view_decoded_within_its_frame_shares_the_frame() {
         let array = WireNdArray::from_raw("<i8", vec![2], 1_i64.to_le_bytes().repeat(2));
@@ -808,7 +775,6 @@ mod tests {
         );
         assert_eq!(view, array.data.as_raw_view().unwrap());
 
-        // A scope over another buffer: the view is not in it, so it is copied.
         let other = Bytes::from(vec![0_u8; frame.len()]);
         let elsewhere: WireNdArray =
             decode_within_frame(&other, || rmp_serde::from_slice(&frame)).unwrap();
@@ -817,8 +783,6 @@ mod tests {
         assert_eq!(elsewhere, array);
     }
 
-    /// A known dtype spelling is borrowed and an unknown one kept; each encodes back to the bytes
-    /// it came from.
     #[test]
     fn a_dtype_spelling_is_borrowed_when_known_and_kept_otherwise() {
         for (spelling, known) in [("<i8", true), ("float32", true), ("complex64", false)] {
@@ -839,8 +803,6 @@ mod tests {
         }
     }
 
-    /// The integer columns' conversion to `u32` refuses, by name, a negative value and a length
-    /// that is no whole number of elements.
     #[test]
     fn integer_columns_convert_in_one_pass_and_refuse_what_is_not_u32() {
         let ids = |values: &[i64]| {
@@ -892,7 +854,6 @@ mod tests {
         assert_eq!(f32_tensor.dtype, "float32");
         assert_eq!(f32_tensor.shape, vec![2]);
         let f32_raw_view = f32_tensor.data.into_raw_view().expect("raw view");
-        // Zero-copy: the raw view aliases the original allocation.
         assert_eq!(f32_raw_view.as_ptr(), f32_data_ptr);
         assert_eq!(
             f32_raw_view,
@@ -934,7 +895,6 @@ mod tests {
                     .collect::<Vec<_>>(),
             ),
         );
-        // frame 0 = primary (unused here), frame 1 = the array bytes.
         let raw = arr.data.as_raw_view().expect("raw").clone();
         let framed = vec![Bytes::new(), raw];
         let via_aux = WireNdArray {
@@ -953,13 +913,11 @@ mod tests {
         let frame = Bytes::from(vec![1_u8, 2, 3, 4]);
         let frames = vec![Bytes::new(), frame.clone()];
         let resolved = resolve_array_bytes(WireArrayData::AuxIndex(1), "ids", &frames).unwrap();
-        // Zero-copy: the resolved payload aliases the received frame.
         assert_eq!(resolved.as_ptr(), frame.as_ptr());
     }
 
-    /// Golden bytes from vLLM's `MsgpackEncoder` (vLLM 0.30.1rc1) for
-    /// `torch.tensor([0.25, -1.5, 3.0])` in float32, bfloat16 and float16:
-    /// `(dtype, shape, raw-view ext)` with the dtype as the torch name.
+    /// Golden bytes from vLLM's `MsgpackEncoder` (vLLM 0.30.1rc1) for `torch.tensor([0.25, -1.5,
+    /// 3.0])`.
     #[test]
     fn decode_tensor_f32_reads_vllm_encoded_torch_tensors() {
         for (pin, dtype) in [
@@ -980,8 +938,7 @@ mod tests {
         }
     }
 
-    /// A tensor over the inline threshold rides as an aux frame; the wire tuple carries the
-    /// index (`93 a7 float32 91 60 01`).
+    /// The wire tuple carries the aux index: `93 a7 float32 91 60 01`.
     #[test]
     fn decode_tensor_f32_follows_an_aux_frame_index() {
         let wire: WireNdArray =
@@ -1006,9 +963,6 @@ mod tests {
         assert!(error.to_string().contains("expected dtype in"), "{error}");
     }
 
-    /// Tensors leave the payload at the auxiliary size, not below; a payload already addressing
-    /// frames keeps every tensor inline; the frames follow visiting order and share the tensors'
-    /// storage, and the caller's payload is untouched.
     #[test]
     fn large_tensors_leave_the_payload_as_frames_in_order_without_a_copy() {
         let tensor = |n: usize| WireNdArray::from_raw("uint8", vec![n], vec![n as u8; n]);

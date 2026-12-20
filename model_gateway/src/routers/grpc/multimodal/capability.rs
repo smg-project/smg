@@ -1,7 +1,3 @@
-//! Use the same gRPC modality matrix in preparation, worker selection and assembly.
-//! Preparation checks declared parts against the model's pool. Selection checks the chosen
-//! runtime before request building, and assembly rechecks it as a safeguard.
-
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
@@ -29,30 +25,17 @@ use crate::routers::{
     error,
 };
 
-/// Worker labels, connection modes and engines are fixed at construction. Each membership
-/// snapshot computes these facts on first use. Later reads reuse them without scanning
-/// workers (see [`ModelWorkerSnapshot::media`]).
-///
-/// [`ModelWorkerSnapshot::media`]: crate::routers::common::snapshot::ModelWorkerSnapshot::media
 #[derive(Debug)]
 pub(crate) struct MediaFacts {
-    /// The smallest encoder budget a worker advertises.
     pub(super) encoder_budget: Option<usize>,
-    /// Per modality, the smallest item limit a worker advertises.
     pub(super) item_limits: HashMap<Modality, EngineItemLimit>,
     language_model_only: WithoutEncoder,
-    /// The engines of the gRPC-pipeline workers, sorted, each once.
     pipeline_engines: Vec<RuntimeType>,
-    /// At least one gRPC-pipeline worker processes media references itself.
     pipeline_takes_refs: bool,
 }
 
-/// A role is language-model-only if it has registered workers and all say `supports_vision=false`.
-/// A missing label counts as capable. Check only the first role to receive pixels, since
-/// other roles may lack encoders. Use regular workers for regular routing, prefill for
-/// prefill/decode pairs and encode for encode/prefill/decode fleets.
-/// Decode never receives pixels first. Selection checks it separately when it must run the
-/// encoder itself, as for multiple samples.
+/// A role is language-model-only if it has registered workers and all say `supports_vision=false`;
+/// a missing label counts as capable.
 #[derive(Clone, Copy, Debug)]
 struct WithoutEncoder {
     regular: bool,
@@ -107,7 +90,6 @@ fn read_media_facts(workers: &[Arc<dyn Worker>]) -> MediaFacts {
     }
 }
 
-/// Read the model generation's [`MediaFacts`]. An unserved model uses an empty membership.
 pub(super) fn media_facts<T>(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -119,12 +101,8 @@ pub(super) fn media_facts<T>(
     }
 }
 
-/// Pass the prefill worker. For single-sample vLLM reference requests, this must match
-/// `sequential_pd::solicits_identity`. Dispatch requests media identity on NIXL and on
-/// Mooncake with a minted engine ID (`mints_kv_engine_id` checks without warning).
-/// No other connector qualifies. Lenient pairing allows a prefill without a connector,
-/// but the stripped decode side needs that identity ([`decode_takes_media_identity`])
-/// and refuses the request without it.
+/// For single-sample vLLM reference requests, this must match `sequential_pd::solicits_identity`;
+/// the stripped decode side refuses the request without the prefill's media identity.
 pub(crate) fn prefill_returns_media_identity(worker: &dyn Worker) -> bool {
     let spec = &worker.metadata().spec;
     spec.runtime_type == RuntimeType::Vllm
@@ -135,10 +113,6 @@ pub(crate) fn prefill_returns_media_identity(worker: &dyn Worker) -> bool {
         }
 }
 
-/// [`WithoutEncoder`] treats empty and mixed pools for this role as capable, even if the
-/// vision workers are unhealthy. For pixel requests, selection enforces [`request_needs_vision`]
-/// and refuses if no candidate has an encoder. When a pair's prefill workers are down,
-/// selection returns the same `no_available_workers` 503 as for text.
 fn model_workers_language_model_only(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -157,14 +131,8 @@ fn pixel_modalities(plan: &MediaPlan) -> Vec<Modality> {
         .collect()
 }
 
-/// Check declared parts before fetching, decoding or preprocessing media. Empty plans pass.
-/// Set `pixels_go_to` to the first role that receives pixels (see `WithoutEncoder`).
-/// For images or video sent to a language-model-only role, return the public API's 400
-/// before checking the matrix. Name only the pixel modalities, even in a mixed request.
-/// With zero encoder cache, vLLM admits such a request but never schedules it.
-/// Then check engine support via `ensure_pool_takes_modalities`. Set `router_processes`
-/// whenever the gateway processes the items, including `--mm-processing router` and requests
-/// that other modes send through the gateway's own pipeline.
+/// With zero encoder cache, vLLM admits a pixel request to a language-model-only role but never
+/// schedules it, so it is refused with a 400 first.
 pub(crate) fn ensure_model_accepts_media(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -182,7 +150,6 @@ pub(crate) fn ensure_model_accepts_media(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        // Keep role names consistent with worker selection's vision refusal.
         let workers = match pixels_go_to {
             WorkerType::Prefill => "prefill workers",
             WorkerType::Encode => "encode workers",
@@ -200,11 +167,8 @@ pub(crate) fn ensure_model_accepts_media(
     ensure_pool_takes_modalities(registry, model_id, plan, router_processes)
 }
 
-/// Leave an empty pipeline pool to selection. HTTP workers belong to another router.
-/// The matrix requires at least one supporting engine per modality. Selection checks the
-/// chosen engine separately. If any pipeline worker accepts references, defer all modalities
-/// (including audio) to the reference checks unless `router_processes` is set. Router
-/// processing sends no references, so the matrix still applies.
+/// If any pipeline worker accepts references, all modalities defer to the reference checks unless
+/// `router_processes` is set.
 fn ensure_pool_takes_modalities(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -232,8 +196,7 @@ fn ensure_pool_takes_modalities(
     })
 }
 
-/// Preparation and selection must give the same code and message for the same unsupported
-/// pair. Pass the pool's distinct engines in preparation or the selected engine alone.
+/// Preparation and selection must give the same code and message for the same unsupported pair.
 fn unsupported_modality_message(runtimes: &[RuntimeType], modality: Modality) -> String {
     match runtimes {
         [runtime] => format!("backend {runtime} does not support {modality} inputs"),
@@ -248,8 +211,7 @@ fn unsupported_modality_message(runtimes: &[RuntimeType], modality: Modality) ->
     }
 }
 
-/// Keep the matrix in sync with backend assembly. Precomputed image embeddings are a
-/// TokenSpeed EPD feature. A `MediaPlan` can declare them even though `MediaBatch` cannot.
+/// Keep the matrix in sync with backend assembly.
 pub(crate) fn runtime_supports_modality(runtime: RuntimeType, modality: Modality) -> bool {
     match modality {
         Modality::Image => matches!(
@@ -262,7 +224,6 @@ pub(crate) fn runtime_supports_modality(runtime: RuntimeType, modality: Modality
     }
 }
 
-/// Check the format declared by `ModelProcessorSpec::encoder_input_format`.
 pub(crate) fn runtime_reads_format(runtime: RuntimeType, format: EncoderInputFormat) -> bool {
     match format {
         EncoderInputFormat::Reference => true,
@@ -270,8 +231,7 @@ pub(crate) fn runtime_reads_format(runtime: RuntimeType, format: EncoderInputFor
     }
 }
 
-/// Every gRPC-pipeline worker registered for this model must read the format. An empty pool
-/// passes so worker selection can report the missing workers.
+/// An empty pool passes so worker selection can report the missing workers.
 pub(crate) fn fleet_reads_format(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -285,9 +245,8 @@ pub(crate) fn fleet_reads_format(
     })
 }
 
-/// A mixed pool can pass preparation even if the selected engine rejects a modality.
-/// A worker with a different engine may also register after preparation or after the
-/// processor spec was applied, so check the encoder input format too.
+/// A worker with a different engine may register after preparation, so the selected engine is
+/// rechecked here.
 pub(crate) fn ensure_backend_supports_modalities(
     runtime: RuntimeType,
     intermediate: &MultimodalIntermediate,
@@ -311,8 +270,6 @@ fn is_pixel_modality(modality: Modality) -> bool {
     matches!(modality, Modality::Image | Modality::Video)
 }
 
-/// Selection requires a vision encoder for pixels in either the router's decoded batches
-/// or the request's plan for worker-side processing.
 pub(crate) fn request_needs_vision(
     intermediate: Option<&MultimodalIntermediate>,
     refs: Option<&MediaPlan>,
@@ -325,7 +282,6 @@ pub(crate) fn request_needs_vision(
     decoded.chain(referenced).any(is_pixel_modality)
 }
 
-/// Count decoded and referenced items by kind for Grand Central, excluding image embeddings.
 /// The counts must hold pixels exactly when [`request_needs_vision`] is true.
 pub(crate) fn media_counts(
     intermediate: Option<&MultimodalIntermediate>,
@@ -393,7 +349,6 @@ mod tests {
         }
     }
 
-    /// The multimodal gRPC path does not route to these runtimes.
     #[test]
     fn non_grpc_runtimes_support_no_modality() {
         for runtime in [RuntimeType::Unspecified, RuntimeType::External] {
@@ -661,7 +616,6 @@ mod tests {
             }
         }
 
-        /// Only native SGLang reference workers may fetch and preprocess video here.
         #[test]
         fn sglang_video_requires_an_advertised_native_media_processor() {
             use crate::routers::grpc::multimodal::refs::MM_PROCESSOR_LABEL;

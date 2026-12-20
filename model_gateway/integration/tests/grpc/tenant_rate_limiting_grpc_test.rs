@@ -1,13 +1,5 @@
-//! Direct `RouterTrait` calls bypass HTTP middleware. Each call must supply its own
+//! Direct `RouterTrait` calls bypass HTTP middleware, so each call must supply its own
 //! `TenantRequestMeta` for the same tenant via `fresh_tenant`.
-//!
-//! In the six-token cases, the gateway reserves two tokens. Settling the engine's five
-//! leaves one, too little for a second reservation. The estimate alone would leave four.
-//! Generate and transcription settle both prompt and completion tokens, as chat does.
-//!
-//! Generate and Completion cover the impossible-budget case for the `RateLimitReserveStage`
-//! they share with Chat and Messages. PD dispatch uses the same reservation and settlement
-//! rules but needs separate prefill and decode workers.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -59,13 +51,10 @@ use uuid::Uuid;
 
 use crate::common;
 
-/// `MockTokenizer` counts only known words. Both words here count toward the reserve.
 const PROMPT_TEXT: &str = "Hello world";
 const ESTIMATED_INPUT_TOKENS: u32 = 2;
 const MODEL: &str = "tenant-rl-test-model";
 
-/// The canned worker's final reply reports one prompt token regardless of input
-/// and exactly `output_tokens` completion tokens.
 async fn start_mock_grpc_worker(output_tokens: u32) -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -75,8 +64,6 @@ async fn start_mock_grpc_worker(output_tokens: u32) -> u16 {
     .await
 }
 
-/// `Tokens` and `Requests` isolate one per-minute limit by keeping the other out of reach.
-/// `KeptRequests` tests the request budget with [`KeepingBackend`] instead of the in-memory policy.
 #[derive(Clone, Copy)]
 enum Budget {
     Tokens(u32),
@@ -107,8 +94,6 @@ impl Budget {
     }
 }
 
-/// Model durable idempotency. Repeated charge IDs are admitted without another debit,
-/// even after settlement, close or abandonment.
 struct KeepingBackend {
     requests: u32,
     seen: Mutex<HashSet<Uuid>>,
@@ -246,7 +231,6 @@ fn fresh_tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("integration-test-tenant"))
 }
 
-/// A fresh bucket starts full, so a denial with a finite wait requires a prior debit.
 #[tokio::test]
 async fn denial_returns_429_with_retry_after() {
     let grpc_port = start_mock_grpc_worker(4).await;
@@ -345,8 +329,6 @@ async fn completion_denial_reaches_the_client() {
     );
 }
 
-// Successful embeddings and classification settle only the engine's reported prompt tokens.
-
 #[derive(Clone)]
 struct EmbedEngine {
     prompt_tokens: u32,
@@ -415,11 +397,8 @@ fn classify_request() -> ClassifyRequest {
     .unwrap()
 }
 
-/// The name must select the transcription family, which sends a chat-shaped generation.
 const ASR_MODEL: &str = "qwen3-asr-tenant-rl-test-model";
 
-/// With `TemplateText`, the mock skips media processing and counts only the caller's prompt.
-/// Map the canned token IDs (100 and up) to words so the transcript decodes to text.
 async fn build_transcription_router(
     budget: Option<Budget>,
     output_tokens: u32,
@@ -596,7 +575,6 @@ async fn transcription_settles_the_engine_counts() {
     );
 }
 
-/// As in chat, an engine error closes the reservation unsettled. A refund would admit request two.
 #[tokio::test]
 async fn a_failed_embeddings_request_keeps_its_reservation_debit() {
     let (router, _dir) = build_embed_router(
@@ -627,9 +605,6 @@ async fn a_failed_embeddings_request_keeps_its_reservation_debit() {
     );
 }
 
-// Each Responses iteration draws on the same tenant budget as chat, streamed or not.
-
-/// The mock `role: content` template adds no known words to the two-token prompt.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -659,7 +634,6 @@ fn responses_request(model: &str, stream: bool, tools: Value) -> ResponsesReques
     .unwrap()
 }
 
-/// For streamed replies, check the full SSE body for the final answer.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -682,12 +656,8 @@ const TOOL_LOOP_MODEL: &str = "tenant-rl-tool-loop-model";
 
 const FINAL_ANSWER: &str = "Final answer after tools";
 
-/// The probe must reserve 12 tokens under the mock vocabulary.
 const PROBE_TEXT: &str = "Hello world Hello world Hello world Hello world Hello world Hello world";
 
-/// With MCP tools, the scripted engine's tokens decode to one `brave_web_search` call,
-/// then to [`FINAL_ANSWER`] once the result is in the prompt. Each generation reports
-/// one prompt token and `output_tokens` completion tokens. The caller must stop the MCP server.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -828,7 +798,6 @@ async fn a_responses_tool_loop_reserves_once_per_iteration() {
     }
 }
 
-/// With [`KeepingBackend`], reusing the ID would make iteration two free and let the probe fit.
 #[tokio::test]
 async fn a_responses_tool_loop_reserves_under_a_charge_id_per_iteration() {
     for stream in [false, true] {
@@ -863,7 +832,6 @@ async fn a_responses_tool_loop_reserves_under_a_charge_id_per_iteration() {
     }
 }
 
-/// The probe would fit if either iteration skipped its debit or paid only its two-token estimate.
 #[tokio::test]
 async fn a_responses_tool_loop_settles_each_iteration_with_the_engine_counts() {
     for stream in [false, true] {

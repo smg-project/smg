@@ -1,9 +1,5 @@
-//! A side's column follows list order. With no index, both sides share a model's sent-prefix
-//! record but each list sees only its own workers.
-
 use super::*;
 
-/// Growth counts blocks gained since admission. Age is measured at the request instant.
 #[test]
 fn a_sides_column_holds_each_workers_facts_and_what_it_holds_of_the_request() {
     let (affinity, _, index) = hosted(true);
@@ -58,7 +54,6 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
     let sent_to_one = [(0, 0), (0, 4), (0, 0), (0, 0)];
     let (column_of, read) = prefills.column(&facts, Phase::Prefill);
     assert_eq!(held(&column_of), sent_to_one);
-    // The worker must be on the list and the table must match both model and phase.
     let read = read.expect("the record speaks for the prefills");
     let (list, stranger) = (&prefills.pool, WorkerId(999));
     record_by_column(list, Phase::Prefill, &facts, read, &column_of, stranger);
@@ -110,7 +105,6 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// Only the pick's own entry can make a whole match last used this tick count as a repeat.
 #[test]
 fn a_write_handed_no_entry_for_its_worker_is_no_repeat() {
     let (affinity, _, _) = hosted(false);
@@ -139,7 +133,6 @@ fn a_write_handed_no_entry_for_its_worker_is_no_repeat() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// Text bypasses the block index even if it covers every worker, as in Classic's per-side trees.
 #[test]
 fn a_sides_column_holds_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -187,7 +180,6 @@ fn a_sides_column_holds_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
         by_index
     );
 
-    // The table read a second on finds a block for every prefill.
     store(&index, 2, &other);
     let later = NOW + SECOND;
     let (column_of, read) = prefills.column(&request(&asked, 7, later), Phase::Prefill);
@@ -199,7 +191,6 @@ fn a_sides_column_holds_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// Here token reads and writes use the record only for workers with no indexed blocks.
 #[test]
 fn a_sides_column_keeps_the_record_beside_an_index() {
     let (affinity, _, index) = hosted(true);
@@ -223,7 +214,6 @@ fn a_sides_column_keeps_the_record_beside_an_index() {
     assert_eq!(held(&column_of), [(2, 0), (0, 4), (0, 0), (0, 0)]);
 }
 
-/// A standalone decode uses its own phase. Here the index and record both contribute.
 #[test]
 fn a_decode_request_asked_alone_writes_nothing_for_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -258,7 +248,6 @@ fn a_decode_request_asked_alone_writes_nothing_for_a_worker_the_index_holds_bloc
     let merged = Bed::new(affinity, handed_whole(), 4);
     assert!(merged.decide(&decode(), Some(1)).is_none());
     assert_eq!(handed(&merged), by_index);
-    // Reading sent prefixes alone exposes any stray write for the indexed worker.
     let alone = Bed {
         pool: PoolAffinity::default(),
         spec: named_no_row(reading_alone),
@@ -274,7 +263,6 @@ fn a_decode_request_asked_alone_writes_nothing_for_a_worker_the_index_holds_bloc
     assert_eq!(handed(&merged), [(0, 0), (2, 0), (0, 0), (0, 4)]);
 }
 
-/// Duplicate ids must resolve in one lookup to the same row as binary search on sorted ids.
 #[test]
 fn a_list_finds_a_recorded_workers_row_by_its_id() {
     let ids = [WorkerId(40), WorkerId(7), WorkerId(13), WorkerId(2)];

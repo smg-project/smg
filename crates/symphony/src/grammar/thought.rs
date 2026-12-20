@@ -1,5 +1,3 @@
-//! The marker pair that bounds a thought in the output or at the start of a turn.
-
 use super::{CallSyntax, Emits, Format};
 
 impl Format {
@@ -43,7 +41,6 @@ impl Format {
         Some((open, close))
     }
 
-    /// The opener and preferred close if the model can start its turn with a thought.
     pub(super) fn thought_from_the_turn_start(&self) -> Option<(&str, &str)> {
         let reasoning = self.state_emitting(Emits::Reasoning)?;
         let opens_from_start = self

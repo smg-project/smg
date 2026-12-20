@@ -41,7 +41,6 @@ fn test_config_clone() {
 }
 #[test]
 fn test_wasm_instantiation_performance_threshold() {
-    // A simple WASM module forcing memory allocation
     const WASM_WAT: &str = r#"
             (module
                 (memory (export "memory") 1)
@@ -54,11 +53,9 @@ fn test_wasm_instantiation_performance_threshold() {
 
     let iterations = 1000;
 
-    //  Scenario A: Baseline (No Pool, No Cache)
     let engine_standard = Engine::default();
     let start_standard = Instant::now();
     for _ in 0..iterations {
-        // Simulate compilation + instantiation overhead
         let module = wasmtime::Module::new(&engine_standard, WASM_WAT).unwrap();
         let mut store = Store::new(&engine_standard, ());
         let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
@@ -69,7 +66,6 @@ fn test_wasm_instantiation_performance_threshold() {
     }
     let duration_standard = start_standard.elapsed();
 
-    // --- Scenario B: Optimized (Pool + Cache)
     let mut pool_config = PoolingAllocationConfig::default();
 
     pool_config.total_core_instances(100);
@@ -79,11 +75,9 @@ fn test_wasm_instantiation_performance_threshold() {
 
     let engine_pooled = Engine::new(&config).unwrap();
 
-    // Setup LRU Cache
     let cache_capacity = NonZeroUsize::new(100).unwrap();
     let mut cache: LruCache<Vec<u8>, wasmtime::Module> = LruCache::new(cache_capacity);
 
-    // Pre-warm cache (simulating the "cached" state)
     let key = WASM_WAT.as_bytes().to_vec();
     let module_compiled = wasmtime::Module::new(&engine_pooled, WASM_WAT).unwrap();
     cache.push(key.clone(), module_compiled);
@@ -100,7 +94,6 @@ fn test_wasm_instantiation_performance_threshold() {
     }
     let duration_pooled = start_pooled.elapsed();
 
-    // Verify Speedup
     let standard_secs = duration_standard.as_secs_f64();
     let pooled_secs = duration_pooled.as_secs_f64();
 
@@ -114,13 +107,10 @@ fn test_wasm_instantiation_performance_threshold() {
     }
 }
 
-/// A task as a call queues it, and the receiver its caller waits on.
 fn queued_task() -> (WasmTask, oneshot::Receiver<Result<WasmComponentOutput>>) {
     component_task([0; 32], Vec::new())
 }
 
-/// A task of the component under `sha256_hash`, compiled from `wasm_bytes` where the worker
-/// holds none under that key, and the receiver its caller waits on.
 fn component_task(
     sha256_hash: [u8; 32],
     wasm_bytes: Vec<u8>,
@@ -152,21 +142,17 @@ fn only_the_last_worker_to_leave_closes_the_pool_and_drops_its_queue() {
         alive: Arc::clone(&alive),
         receiver: receiver.clone(),
     };
-    // Two tasks are queued: a guard that dropped the first alone would leave the caller of the
-    // second waiting.
     let (task, mut answer) = queued_task();
     let (later_task, mut later_answer) = queued_task();
     assert!(sender.try_send(task).is_ok());
     assert!(sender.try_send(later_task).is_ok());
 
-    // A worker is left: the pool stays open and the queued tasks wait for that worker.
     drop(first);
     assert!(!sender.is_closed());
     assert_eq!(receiver.len(), 2);
     assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
     assert!(matches!(later_answer.try_recv(), Err(TryRecvError::Empty)));
 
-    // No worker is left: the pool is closed and the caller of every queued task reads an error.
     drop(last);
     assert!(sender.is_closed());
     assert_eq!(receiver.len(), 0);
@@ -174,14 +160,12 @@ fn only_the_last_worker_to_leave_closes_the_pool_and_drops_its_queue() {
     assert!(matches!(later_answer.try_recv(), Err(TryRecvError::Closed)));
 }
 
-/// The smallest component: its preamble alone. It compiles, and it exports no world.
 const EMPTY_COMPONENT: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
 
 #[tokio::test]
 async fn a_task_whose_caller_stopped_waiting_is_not_run() {
-    // A worker keeps the component a task compiles under the key of that task, so a later task
-    // that names the key with no bytes gets past compiling only where an earlier task with that
-    // key ran. One such probe a key counts the tasks that ran with no caller left.
+    // A worker caches the compiled component under the task's key, so a later task with that key
+    // and no bytes gets past compiling only if an earlier task with that key ran.
     let keys = [[1; 32], [2; 32], [3; 32]];
     let (sender, receiver) = async_channel::unbounded();
     for key in keys {
@@ -195,7 +179,6 @@ async fn a_task_whose_caller_stopped_waiting_is_not_run() {
         assert!(sender.try_send(task).is_ok());
         probes.push(answer);
     }
-    // No sender is left: the worker leaves once it has taken every queued task.
     drop(sender);
     WasmThreadPool::worker_loop(0, receiver, WasmRuntimeConfig::default()).await;
 
