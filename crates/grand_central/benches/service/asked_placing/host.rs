@@ -53,8 +53,6 @@ fn row(objects: &Objects<Members>, store: &MemoryStore, at: usize, role: Role) -
     written.expect("the store takes the write").id()
 }
 
-/// Signal readiness on connect. Try to build HTTP clients before the first decision
-/// so their construction won't compete with the session's first frames.
 fn fill(objects: &Objects<Members>, store: &MemoryStore, roles: &[Role]) -> Vec<WorkerId> {
     let ready = |(at, role): (usize, &Role)| {
         let id = row(objects, store, at, *role);
@@ -75,18 +73,14 @@ fn fill(objects: &Objects<Members>, store: &MemoryStore, roles: &[Role]) -> Vec<
     rows
 }
 
-/// A controller served on a thread and a runtime of its own.
 pub(super) struct Served {
-    /// Its gateway listener's address.
     pub(super) addr: SocketAddr,
-    /// The ids of the rows it holds for its workers, in their order.
     pub(super) rows: Vec<WorkerId>,
     stop: oneshot::Sender<()>,
     thread: thread::JoinHandle<()>,
 }
 
 impl Served {
-    /// Stops the controller, which ends every session on it.
     pub(super) fn stop(self) {
         drop(self.stop);
         self.thread
@@ -95,12 +89,10 @@ impl Served {
     }
 }
 
-/// Like `serve_fleet`, wait for leadership. With zero workers, reported ends name unknown rows.
 pub(super) fn serve(workers: usize) -> Served {
     serve_fleet(spec(), vec![Role::Single; workers])
 }
 
-/// Returns once the controller leads, with row IDs in `roles` order.
 pub(super) fn serve_fleet(document: AppliedSpec, roles: Vec<Role>) -> Served {
     let (ready, bound) = mpsc::channel();
     let serving = move || {
@@ -155,7 +147,6 @@ pub(super) fn serve_fleet(document: AppliedSpec, roles: Vec<Role>) -> Served {
     }
 }
 
-/// Returns a standing session and the runtime that drives its link.
 pub(super) fn dialed(addr: SocketAddr) -> (runtime::Runtime, Link) {
     let dials = runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -177,12 +168,10 @@ pub(super) struct Host {
 }
 
 impl Host {
-    /// Returns row IDs in published list order, as in [`Self::of`].
     pub(super) fn over(workers: usize, link: Link) -> (Self, Vec<WorkerId>) {
         Self::of(spec(), &vec![Role::Single; workers], link)
     }
 
-    /// The published list and row IDs follow `roles` order.
     pub(super) fn of(document: AppliedSpec, roles: &[Role], link: Link) -> (Self, Vec<WorkerId>) {
         let store = MemoryStore::new();
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));

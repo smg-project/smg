@@ -255,7 +255,7 @@ smg-grand-central = { git = "https://github.com/smg-project/smg", features = ["c
 - `controller`: the listeners, the command line and `controller::run`.
 - `worker-host`: the cache-event feed. `controller` turns it on: a controller reads cache events from each gRPC worker whose row asks for them and names a model.
 - `kubernetes`: the Lease election the Helm chart's replicas use.
-- `client`: the reference client of the protocol. The example's tests ask
+- `follower`: the reference client of the protocol. The example's tests ask
   the started controller its decisions through it.
 - The default features hold the WebAssembly plugin host.
 

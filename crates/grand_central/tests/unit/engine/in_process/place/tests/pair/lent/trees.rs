@@ -1,8 +1,3 @@
-//! These cache-aware pairs can defer hashing only for token IDs with a prompt entry and a
-//! count that fits `u32`. Both lists must report trees under the current spec, so the first
-//! call on fresh lists hashes up front. After deferral, a side that cannot use its tree reads
-//! and writes the sent-prefix record using the blocks hashed by the decision.
-
 use kv_index::TokenTree;
 
 use super::{
@@ -31,7 +26,6 @@ impl CacheIndexes for SideTrees {
     }
 }
 
-/// On later turns both matches exceed the classic gateway's threshold, so it keeps the pair too.
 #[test]
 fn a_pairs_conversation_placed_by_the_one_call_goes_back_to_its_pair() {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
@@ -83,7 +77,6 @@ fn lent(pages: [usize; 2]) -> (&'static InProcess, [Arc<TokenTree>; 2]) {
     (engine, trees)
 }
 
-/// Initial block hash count and whether the decision later hashed the whole prompt.
 fn hashed_by(call: &Call) -> (usize, bool) {
     let mut stated = RequestFacts::default();
     let made = call.hashes.get().expect("the call made its request");
@@ -92,7 +85,6 @@ fn hashed_by(call: &Call) -> (usize, bool) {
     (stated.block_hashes.len(), late)
 }
 
-/// Returns worker positions, the `hashed_by` result and the prefill's overlap in blocks.
 fn asked(
     engine: &'static InProcess,
     lists: &Lists,
@@ -111,7 +103,6 @@ fn asked(
     (lists.places(&placed), hashed_by(&call), stated)
 }
 
-/// The pick must report prefill overlap in blocks even without hashing.
 #[test]
 fn a_pair_inside_its_sides_trees_is_made_with_no_block_hashed() {
     let (engine, trees) = lent([16; 2]);
@@ -140,7 +131,6 @@ fn a_pair_inside_its_sides_trees_is_made_with_no_block_hashed() {
     assert_eq!(held, pair.map(|id| vec![id]));
 }
 
-/// The entry is queried only at the prefill page size, so the decode cannot use its larger pages.
 #[test]
 fn a_side_that_walks_no_tree_is_read_the_list_its_decision_hashes() {
     let (engine, trees) = lent([16, 32]);
@@ -197,7 +187,6 @@ fn a_pair_that_walks_no_tree_is_hashed_at_its_making() {
     assert!(hashed.0 > 0 && !hashed.1, "a text: hashed at its making");
 }
 
-/// An entry can be present without supplying a key for either tree.
 struct Unnamed;
 
 impl PromptEntry for Unnamed {
@@ -241,7 +230,6 @@ fn a_pair_whose_entry_names_nothing_reads_the_record_by_the_list_its_decision_ha
     assert_eq!(held, [vec![], vec![]], "no tree was walked for it");
 }
 
-/// The cells still hold the first spec's values, so the new spec cannot use them to skip hashing.
 #[test]
 fn a_lists_word_is_read_under_the_decisions_own_document() {
     let (engine, trees) = lent([16; 2]);
@@ -290,7 +278,6 @@ impl CacheIndexes for OneTree {
     }
 }
 
-/// Hashing up front for the other side saves an extra copy of the request facts.
 #[test]
 fn a_pair_one_side_of_which_holds_a_tree_is_hashed_at_its_making() {
     for side in [Phase::Prefill, Phase::Decode] {
@@ -332,7 +319,6 @@ fn a_pair_one_side_of_which_holds_a_tree_is_hashed_at_its_making() {
     }
 }
 
-/// Models a controller before the first stored block, with an optional model block size.
 struct NoTree(Arc<kv_index::ChainIndex>, Option<u32>);
 
 impl CacheIndexes for NoTree {
@@ -345,9 +331,6 @@ impl CacheIndexes for NoTree {
     }
 }
 
-/// Keep pairs in flight so load favors the other workers on a second call without a match.
-/// Sent prefixes use whole blocks at the host's size in tokens, defaulting to the view's page
-/// size. Classic uses whole pages at the view's size (`model_gateway/src/policies/cache_aware.rs`).
 fn pairs_lent_no_tree(size: Option<u32>, page: u32, prompts: [&[u32]; 3]) -> [(usize, usize); 3] {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
     let mut document = pair.expect("the pair presets");
@@ -381,7 +364,6 @@ fn pairs_lent_no_tree(size: Option<u32>, page: u32, prompts: [&[u32]; 3]) -> [(u
     })
 }
 
-/// Both policies agree here if the host omits the block size or it matches the page size.
 #[test]
 fn a_pairs_side_lent_no_tree_sticks_by_the_whole_blocks_its_prompt_was_hashed_by() {
     let run = |first: u32, count: u32| -> Vec<u32> { (first..first + count).collect() };

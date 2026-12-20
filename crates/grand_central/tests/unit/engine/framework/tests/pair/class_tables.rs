@@ -50,7 +50,6 @@ fn a_class_lists_what_the_table_holds_for_it_and_its_own_number_under_none() {
     assert!(backwards.of(&2).is_empty());
 }
 
-/// A last entry above the total entry count forces the width check to read each list separately.
 #[test]
 fn a_tables_width_is_one_past_the_largest_class_its_lists_hold() {
     let agree = |table: &PairTable<'_>, width: usize, what: &str| {
@@ -77,12 +76,10 @@ fn a_tables_width_is_one_past_the_largest_class_its_lists_hold() {
             &format!("{lists:?}"),
         );
     }
-    // Each list depends on its own two ends, even if a previous list was invalid.
     agree(&PairTable::new(&[3], &[1, 2]), 1, "an end past the entries");
     agree(&PairTable::new(&[3, 0, 1], &[2, 1]), 3, "ends out of order");
 }
 
-/// At construction, check the table and any first partners once. Report the first failing clause.
 #[test]
 fn a_hosts_validation_names_the_clause_a_table_fails() {
     let validate = |ends: &[u32], classes: &[u32]| PairTable::new(ends, classes).validate();
@@ -140,7 +137,6 @@ fn a_hosts_question_names_the_clause_first_partners_fail() {
     assert_eq!(FirstPartners::default().within(&table), Ok(()), "none");
     assert_eq!(within(&[1, 1], &[1]), Ok(()), "one class's alone");
     assert_eq!(within(&[2, 3, 4], &[1, 2, 2, 3]), Ok(()), "every partner");
-    // First partners use the table's class numbers, which may exceed their own entry count.
     assert_eq!(within(&[0, 0, 1], &[3]), Ok(()), "above the count");
     assert_eq!(within(&[1, 0], &[1]), lists(PairTableError::EndsDescend));
     assert_eq!(within(&[2], &[1]), lists(PairTableError::EndPastLists));
@@ -162,7 +158,6 @@ fn a_hosts_question_names_the_clause_first_partners_fail() {
     );
 }
 
-/// Even with invalid class numbers, the bitset width must stay within the entry count plus one.
 #[test]
 fn a_number_above_the_count_of_a_tables_entries_is_no_class_of_the_table() {
     let dense = PairTable::new(&[2], &[1, 2]);
@@ -196,7 +191,6 @@ fn a_number_above_the_count_of_a_tables_entries_is_no_class_of_the_table() {
     assert_eq!(PairTable::capped(far, 3), 4);
     assert_eq!(PairTable::capped(u32::MAX, 0), 1);
 
-    // On unsorted input the cutoff is unreliable, but the size bound still holds.
     for unordered in [[u32::MAX, 1, far], [far, u32::MAX, 1], [2, u32::MAX, far]] {
         let table = PairTable::new(&[3], &unordered);
         assert!(table.width() <= 4, "{unordered:?}: {}", table.width());
@@ -204,7 +198,6 @@ fn a_number_above_the_count_of_a_tables_entries_is_no_class_of_the_table() {
     }
 }
 
-/// Lists can retain an invalid zero, even for shed reporting. It must never match a row.
 #[test]
 fn a_listed_class_zero_is_no_class_of_the_table() {
     let alone = PairTable::new(&[1], &[0]);
@@ -256,7 +249,6 @@ fn a_prefill_pairs_with_the_decodes_of_every_class_its_class_lists() {
         1,
         Needs::default(),
     );
-    // Class 3 serves both prefill classes with one decode row.
     let mut prefills = classed_rows(&[1, 2]);
     let decodes = classed_rows(&[1, 2, 3, 0]);
     let lists: [&[u32]; 2] = [&[1, 3], &[2, 3]];
@@ -286,7 +278,6 @@ fn the_partner_pass_ends_at_the_decode_that_opens_the_tables_last_class() {
     assert_eq!(scratch.classes, [1, 2]);
     assert_eq!(open.as_slice(), [2, 1]);
 
-    // An external filter still sees all five decodes, then the three in the chosen class.
     static ASKS: AtomicU32 = AtomicU32::new(0);
     #[derive(Debug)]
     struct Asked;
@@ -367,7 +358,6 @@ fn a_prefill_class_has_a_partner_when_any_class_it_lists_holds_an_open_decode() 
 #[test]
 fn under_a_table_a_shed_is_named_by_the_decodes_a_routable_prefill_lists() {
     let engine = strict_pair_engine();
-    // The only routable prefill lists the unhealthy decode alone.
     let mut prefills = classed_rows(&[1, 2]);
     prefills[1].health.healthy = false;
     let mut decodes = classed_rows(&[2, 3, 1]);
@@ -379,14 +369,11 @@ fn under_a_table_a_shed_is_named_by_the_decodes_a_routable_prefill_lists() {
         Some((ShedReason::NoEndpoints, "healthy")),
         "the routable prefill's partner names the shed"
     );
-    // With both prefills routable, overload removes the last partner. The unlisted decode
-    // is below threshold, so the pool is not saturated and `partnered` explains the shed.
     prefills[1].health.healthy = true;
     assert_eq!(
         shed_of(&decide_tabled(&engine, &prefills, &decodes, &lists)),
         Some((ShedReason::NoEndpoints, PARTNERED))
     );
-    // Without a table, matching nonzero classes pair. This binding sheds if all are overloaded.
     let mut engine = engine;
     engine.shed_when_all_vetoed(0);
     let prefills = classed_rows(&[100]);
@@ -491,7 +478,6 @@ fn a_class_zero_prefill_pairs_with_no_decode_whoever_hands_it() {
         1,
         Needs::default(),
     );
-    // The valid pair keeps the prefill pool open so the picker can return the filtered class 0.
     let prefills = classed_rows(&[0, 1]);
     let decodes = classed_rows(&[0, 1]);
     let lists: [&[u32]; 1] = [&[1]];
@@ -525,7 +511,6 @@ fn a_listed_class_zero_stops_a_debug_build_and_pairs_nothing_in_a_release_build(
     );
     let beside = decide_tabled(&engine, &prefills, &decodes, &[&[0, 2]]);
     assert_eq!(decodes_of(&beside), [1], "{beside:?}");
-    // An unhealthy class-0 decode cannot explain the loss of a partner.
     let mut down = classed_rows(&[0, 2]);
     down[0].health.healthy = false;
     assert_eq!(
@@ -544,13 +529,11 @@ fn a_listed_class_zero_stops_a_debug_build_and_pairs_nothing_in_a_release_build(
 fn a_misnamed_table_stops_a_debug_build_and_costs_a_release_build_its_pairs() {
     let engine = strict_pair_engine();
     let prefills = classed_rows(&[1]);
-    // A list out of order: the process stands, whatever the list pairs.
     let decodes = classed_rows(&[1, 2]);
     let decision = decide_tabled(&engine, &prefills, &decodes, &[&[2, 1]]);
     assert!(decision.pick().is_some() || shed_of(&decision).is_some());
 }
 
-/// Expansion must preserve worker order, the shed reason and stage, and the survivor count.
 #[test]
 fn a_table_decides_as_the_same_fleet_spelled_a_decode_row_a_prefill_class() {
     fn engine_of(picker: Box<dyn Picker>) -> Engine {
@@ -569,7 +552,6 @@ fn a_table_decides_as_the_same_fleet_spelled_a_decode_row_a_prefill_class() {
         };
         Engine::new(vec![profile], vec![pair_binding()], 1, Needs::default())
     }
-    /// Include both unpaired class 0 and a class beyond the table.
     fn row(draw: &mut Draw, position: u32, classes: u32) -> Candidate {
         Candidate {
             pair_class: draw.below(classes as usize + 2) as u32,
@@ -621,7 +603,6 @@ fn a_table_decides_as_the_same_fleet_spelled_a_decode_row_a_prefill_class() {
                     .collect()
             })
             .collect();
-        // A table numbers densely: a class no list drew joins one.
         for class in 1..=decode_classes {
             if !lists.iter().any(|list| list.contains(&class)) {
                 let list = &mut lists[draw.below(prefill_classes as usize)];
@@ -635,7 +616,6 @@ fn a_table_decides_as_the_same_fleet_spelled_a_decode_row_a_prefill_class() {
         let decodes: Vec<Candidate> = (0..draw.below(9) as u32)
             .map(|position| row(&mut draw, position, decode_classes))
             .collect();
-        // Keep unlisted decodes in the expanded pool as unpaired rows.
         let mut rows: Vec<Candidate> = Vec::new();
         for decode in &decodes {
             let before = rows.len();

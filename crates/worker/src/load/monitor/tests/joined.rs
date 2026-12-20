@@ -1,12 +1,8 @@
-//! The first publication of a registration and the answers that can replace it.
-
 use tokio::time;
 
 use super::*;
 use crate::test_support::RefusedAddress;
 
-/// The starting record stands, for admission alone, by the time the
-/// engine of the worker that joined is asked.
 #[tokio::test]
 async fn a_worker_that_joins_starts_idle_until_its_engine_answers() {
     let (registry, monitor) = build_monitor();
@@ -24,7 +20,6 @@ async fn a_worker_that_joins_starts_idle_until_its_engine_answers() {
     assert!(snapshot.report_or_kept(worker.url()).is_none());
 }
 
-/// Lag recovery preserves samples. Only a stop ends the monitor's run.
 #[tokio::test]
 async fn each_ready_worker_holds_a_sample_after_a_start_or_a_rebuild() {
     let (registry, monitor) = build_monitor();
@@ -346,7 +341,6 @@ async fn an_empty_poll_publishes_only_the_ranks_the_sink_keeps() {
     assert_eq!(sampled_at, at - PUSHED_ONE_WAY_MARGIN);
 }
 
-/// An omitted rank joins the poll's publication only while its push is unpublished or newer.
 #[tokio::test(start_paused = true)]
 async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() {
     let now = time::Instant::now().into_std();
@@ -363,7 +357,6 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     let polled = Some(vec![(0, 0), (1, 7)]);
     let answered = Some(vec![(1, 0), (2, 7)]);
     let rank_one = Some(vec![(1, 7)]);
-    // Rank 0 is published. The host's sink, the answer, rank 1's receipt, the publication.
     let cases = [
         (false, &partial, before, polled.clone()),
         (false, &partial, now, polled.clone()),
@@ -417,7 +410,6 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     }
 }
 
-/// A host's overload writer that counts the readings it is given.
 #[derive(Default)]
 struct CountedWriter(AtomicU64);
 
@@ -444,7 +436,6 @@ impl LoadConsumer for CountedWriter {
     }
 }
 
-/// A poll that drops a rank from the verdict judges again; a writer needs a polled row.
 #[tokio::test(start_paused = true)]
 async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush_order() {
     let now = time::Instant::now().into_std();
@@ -458,8 +449,6 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
     let mut alone = answer_of(1, 0);
     alone.loads[0].max_total_num_tokens = 100;
     let saturated = || pushed(0).token_usage(1.0);
-    // The pushed rank, record and receipt, the polled answer, the veto after
-    // the poll, and whether a writer takes the poll as a reading.
     let cases = [
         (
             1,
@@ -903,7 +892,6 @@ async fn a_push_at_the_end_of_a_tick_outlasts_every_poll_outcome() {
     }
 }
 
-/// The reset comes from another thread, or from the callback itself as a restart.
 #[tokio::test(start_paused = true)]
 async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_next() {
     enum During {
@@ -984,7 +972,6 @@ async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_nex
     }
 }
 
-/// A routing side whose first trim restarts the monitor.
 #[derive(Default)]
 struct RestartsAtTrim(Mutex<Option<Weak<WorkerMonitor>>>);
 
@@ -1030,10 +1017,8 @@ async fn a_restart_from_a_trim_leaves_no_rank_load_of_the_run_it_ended() {
     monitor.stop().await;
 }
 
-/// Two groups of a two-model engine: one loop of the run claims all its ranks at once.
 #[tokio::test(start_paused = true)]
 async fn one_loop_of_the_run_asks_an_engine_for_all_its_ranks() {
-    // Whether the run ends between the asks, and whether the second asks inside the first.
     for (restarted, inside) in [(false, false), (false, true), (true, false)] {
         let (registry, monitor, sink) =
             build_recording(PollMode::Poll, PolledRanks::default(), true, false);
@@ -1125,8 +1110,6 @@ async fn a_poll_from_a_stopped_run_cannot_publish_before_or_after_restart() {
     }
 }
 
-/// Whether `worker` comes to hold no record (`None`) or a sample that is a
-/// starting record or not (`Some`), within a minute.
 async fn comes_to(loads: &mut LoadReceiver, worker: &Arc<dyn Worker>, held: Option<bool>) -> bool {
     let holds = |loads: &Arc<LoadSnapshot>| loads.sample_for(worker).map(|s| s.starting) == held;
     let changed = loads.wait_for(holds);
@@ -1136,8 +1119,6 @@ async fn comes_to(loads: &mut LoadReceiver, worker: &Arc<dyn Worker>, held: Opti
     )
 }
 
-/// A worker that turns `Ready` holding no record, after failed first
-/// probes or a leave that evicted its record, starts idle.
 #[tokio::test(start_paused = true)]
 async fn a_worker_that_turns_ready_holding_no_record_starts_idle() {
     for left in [WorkerStatus::Failed, WorkerStatus::NotReady] {
@@ -1348,7 +1329,6 @@ async fn a_fallback_gauge_poll_is_sampled_when_the_fallback_begins_not_when_nati
     let poll = poll_group_once(&monitor, &key, interval, tick);
     tokio::pin!(poll);
 
-    // Socket I/O runs on the live clock; pause only while each handler blocks.
     tokio::select! {
         () = &mut poll => panic!("poll finished before reaching /v1/loads"),
         res = native_rx => res.expect("native probe reached worker"),

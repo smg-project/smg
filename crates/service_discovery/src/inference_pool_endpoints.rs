@@ -1,28 +1,5 @@
-//! `EndpointSlice`-backed worker projection for Gateway API `InferencePool`s.
-//!
-//! For engines at addresses outside `Pod.status.podIP` (`hostNetwork`, virtual nodes, remote
-//! accelerators, or selector-less `EndpointSlice`s carrying IPv4, IPv6 or DNS FQDNs), this module
-//! projects ready [`ResolvedEndpoint`]s from watched `EndpointSlice`s or an [`EndpointSnapshot`]
-//! into pool-scoped endpoints and reconciler workers:
-//!
-//! - matches only in the pool key's namespace, by Service name ([`EndpointSliceSource::Service`])
-//!   or label selector ([`EndpointSliceSource::Selector`]);
-//! - selects ports by the pool's target port numbers and, optionally, a port name; with neither,
-//!   only the Service's unnamed port, as [`EndpointSliceStore::endpoints_for_port`] reads `None`,
-//!   so a metrics or sidecar port never becomes a worker;
-//! - skips slices being deleted and unready/terminating endpoints (the store behind an
-//!   [`EndpointSnapshot`] applies the same rule);
-//! - keeps IPv4, bracketed IPv6 and DNS FQDN authorities verbatim (needed for RDMA
-//!   `bootstrap_host` compatibility) under `http://` or `grpc://` (`kubernetes.io/h2c`), failing
-//!   closed on an unknown `app_protocol`;
-//! - optionally maps slice role labels (`encode` > `prefill` > `decode`) to [`WorkerType`],
-//!   defaulting to [`WorkerType::Regular`];
-//! - keys a worker's identity on its pool, the backing Pod's UID when the slice names one, the
-//!   address and the port, so a Pod recreated at the same address is a new instance;
-//! - orders pools by [`InferencePoolKey`] and endpoints by `(address, port)`, stamping
-//!   `smg.ai/inference-pool` on every worker.
-//!
-//! [`EndpointSliceStore::endpoints_for_port`]: super::endpoint_slice::EndpointSliceStore::endpoints_for_port
+//! `EndpointSlice`-backed worker projection for Gateway API `InferencePool`s, for engines at
+//! addresses outside `Pod.status.podIP`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -48,16 +25,11 @@ use super::{
     provider::DiscoveredWorker,
 };
 
-/// Why an [`InferencePoolSliceTarget`] specification cannot be projected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferencePoolSliceError {
-    /// Service name was empty.
     EmptyServiceName,
-    /// Label selector stated no requirements and would sweep the namespace.
     EmptySelector,
-    /// Pool `app_protocol` was neither `http` nor `kubernetes.io/h2c`.
     UnsupportedAppProtocol(String),
-    /// A target port of zero.
     InvalidTargetPorts,
 }
 
@@ -77,17 +49,12 @@ impl fmt::Display for InferencePoolSliceError {
 
 impl std::error::Error for InferencePoolSliceError {}
 
-/// How an `InferencePool` selects `EndpointSlice`s in its own namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointSliceSource {
-    /// Match slices carrying `kubernetes.io/service-name=<service>`.
     Service(String),
-    /// Match slices whose labels satisfy this non-empty selector.
     Selector(LabelSelectorMatcher),
 }
 
-/// Optional label selectors mapping `EndpointSlice` labels to a disaggregated
-/// [`WorkerType`] in `encode` -> `prefill` -> `decode` precedence order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleSelectors {
     pub encode: Option<LabelSelectorMatcher>,
@@ -96,7 +63,6 @@ pub struct RoleSelectors {
 }
 
 impl RoleSelectors {
-    /// Resolve the worker role for `labels`, ignoring any empty matcher.
     pub fn worker_type_for(&self, labels: Option<&BTreeMap<String, String>>) -> WorkerType {
         let matches = |sel: Option<&LabelSelectorMatcher>| {
             sel.is_some_and(|m| !m.is_empty() && m.matches_optional(labels))
@@ -113,7 +79,6 @@ impl RoleSelectors {
     }
 }
 
-/// One validated `EndpointSlice`-backed `InferencePool` projection target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferencePoolSliceTarget {
     key: InferencePoolKey,
@@ -125,9 +90,6 @@ pub struct InferencePoolSliceTarget {
 }
 
 impl InferencePoolSliceTarget {
-    /// Project endpoints for `service_name` in the pool's namespace, on the
-    /// port named `port_name` (`None` for the Service's unnamed port, unless
-    /// [`Self::with_target_ports`] selects by number).
     pub fn for_service(
         key: InferencePoolKey,
         service_name: impl Into<String>,
@@ -148,9 +110,6 @@ impl InferencePoolSliceTarget {
         })
     }
 
-    /// Project endpoints from `EndpointSlice`s matching `selector` in the
-    /// pool's namespace, on the port named `port_name` as in
-    /// [`Self::for_service`].
     pub fn for_selector(
         key: InferencePoolKey,
         selector: LabelSelectorMatcher,
@@ -170,9 +129,7 @@ impl InferencePoolSliceTarget {
         })
     }
 
-    /// Select only endpoints on these port numbers (the `InferencePool`'s
-    /// `targetPorts`, deduplicated in the order given). With target ports set,
-    /// an unset port name matches any name; a set one must match too.
+    /// With target ports set, an unset port name matches any name; a set one must match too.
     pub fn with_target_ports(mut self, ports: &[u16]) -> Result<Self, InferencePoolSliceError> {
         if ports.contains(&0) {
             return Err(InferencePoolSliceError::InvalidTargetPorts);
@@ -186,9 +143,8 @@ impl InferencePoolSliceTarget {
         Ok(self)
     }
 
-    /// Attach disaggregated role selectors (`encode` / `prefill` / `decode`). Only
-    /// [`project_endpoints_from_slices`] applies them; [`project_endpoints_from_snapshot`] skips
-    /// a target that has a non-empty one.
+    /// Only `project_endpoints_from_slices` applies role selectors;
+    /// `project_endpoints_from_snapshot` skips a target that has a non-empty one.
     pub fn with_role_selectors(mut self, role_selectors: RoleSelectors) -> Self {
         self.role_selectors = role_selectors;
         self
@@ -218,7 +174,6 @@ impl InferencePoolSliceTarget {
         &self.role_selectors
     }
 
-    /// Whether `slice` belongs to this target's namespace and matches its source.
     pub fn selects_slice(&self, slice: &EndpointSlice) -> bool {
         if slice.metadata.deletion_timestamp.is_some() {
             return false;
@@ -233,9 +188,8 @@ impl InferencePoolSliceTarget {
         }
     }
 
-    /// Whether `endpoint` is on a port this target serves: one of its target
-    /// port numbers when set, and the named port when a name is set. With
-    /// neither, only the unnamed port matches.
+    /// With neither target ports nor a port name, only the unnamed port matches, so a metrics or
+    /// sidecar port never becomes a worker.
     fn matches_port(&self, endpoint: &ResolvedEndpoint) -> bool {
         if !self.target_ports.is_empty() && !self.target_ports.contains(&endpoint.port) {
             return false;
@@ -269,7 +223,6 @@ fn parse_app_protocol(
     }
 }
 
-/// One ready `EndpointSlice` endpoint projected for an `InferencePool`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferencePoolSliceEndpoint {
     pub pool: InferencePoolKey,
@@ -278,13 +231,10 @@ pub struct InferencePoolSliceEndpoint {
     pub connection_mode: ConnectionMode,
     pub worker_type: WorkerType,
     pub target_pod: Option<String>,
-    /// The UID of the Pod behind the endpoint, when the slice names one.
     pub target_pod_uid: Option<String>,
 }
 
 impl InferencePoolSliceEndpoint {
-    /// `http://{host}:{port}` or `grpc://{host}:{port}`, preserving bracketed
-    /// IPv6 addresses and DNS FQDNs verbatim.
     pub fn url(&self) -> String {
         let scheme = match self.connection_mode {
             ConnectionMode::Grpc => "grpc",
@@ -293,10 +243,8 @@ impl InferencePoolSliceEndpoint {
         format!("{scheme}://{}:{}", self.address, self.port)
     }
 
-    /// The worker instance's identity: the pool, the backing Pod's UID when the slice names
-    /// one, the address and the port. The UID makes a Pod recreated at the same address a new
-    /// instance; the address keeps it unique when one Pod is published at several addresses
-    /// (a dual-stack Service's IPv4 and IPv6 slices).
+    /// The UID makes a Pod recreated at the same address a new instance; the address keeps it
+    /// unique when one Pod is published at several addresses.
     pub fn discovery_id(&self) -> String {
         match &self.target_pod_uid {
             Some(uid) => format!("{}:{uid}:{}:{}", self.pool, self.address, self.port),
@@ -305,13 +253,8 @@ impl InferencePoolSliceEndpoint {
     }
 }
 
-/// Project [`EndpointSliceSource::Service`] targets from a lock-free [`EndpointSnapshot`],
-/// ordered by pool key then `(address, port)`.
-///
-/// The snapshot keeps endpoints, not slice labels, so it cannot apply [`RoleSelectors`]: a
-/// target with role selectors is skipped with a warning, not projected as
-/// [`WorkerType::Regular`]. [`EndpointSliceSource::Selector`] targets are skipped too. Use
-/// [`project_endpoints_from_slices`] for both.
+/// The snapshot keeps endpoints, not slice labels, so a target with role selectors is skipped with
+/// a warning, not projected as [`WorkerType::Regular`].
 pub fn project_endpoints_from_snapshot(
     targets: &[InferencePoolSliceTarget],
     snapshot: &EndpointSnapshot,
@@ -354,12 +297,8 @@ pub fn project_endpoints_from_snapshot(
     out
 }
 
-/// Project [`EndpointSliceSource::Service`] and [`EndpointSliceSource::Selector`] targets from
-/// watched `EndpointSlice`s, applying role selectors per slice and skipping slices being deleted.
-///
-/// Ordered by pool key, then `(address, port)`. When several slices of one pool publish the
-/// same address and port, the slice whose name sorts first wins, and with it the endpoint's
-/// role and backing Pod.
+/// When several slices of one pool publish the same address and port, the slice whose name sorts
+/// first wins, and with it the endpoint's role and backing Pod.
 pub fn project_endpoints_from_slices(
     targets: &[InferencePoolSliceTarget],
     slices: &[Arc<EndpointSlice>],
@@ -407,18 +346,12 @@ pub fn project_endpoints_from_slices(
     out
 }
 
-/// An `EndpointSlice` endpoint that an earlier `InferencePool` already claims
-/// at the same `(address, port)` and that the reconciler's `DesiredState` will
-/// therefore drop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowedInferencePoolSliceEndpoint {
     pub endpoint: InferencePoolSliceEndpoint,
     pub kept_by: InferencePoolKey,
 }
 
-/// The endpoints in `endpoints` (as [`project_endpoints_from_slices`] or
-/// [`project_endpoints_from_snapshot`] returns them, pools in key order) that
-/// an earlier pool already publishes at the same `(address, port)`.
 pub fn shadowed_inference_pool_slice_endpoints(
     endpoints: &[InferencePoolSliceEndpoint],
 ) -> Vec<ShadowedInferencePoolSliceEndpoint> {
@@ -442,10 +375,8 @@ pub fn shadowed_inference_pool_slice_endpoints(
     shadowed
 }
 
-/// Projected `EndpointSlice` endpoints as reconciler [`DiscoveredWorker`] records.
-///
 /// A caller that also wants [`shadowed_inference_pool_slice_endpoints`] projects once, passes
-/// `&endpoints` to it, then moves `endpoints` here, so both read the same projection.
+/// `&endpoints` to it, then moves `endpoints` here.
 #[cfg_attr(
     not(test),
     expect(

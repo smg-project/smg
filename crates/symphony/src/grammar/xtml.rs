@@ -1,26 +1,5 @@
-//! Kimi K3's structural tag: the block of calls, written from the table's markers, the tags'
-//! spelling and the request's tools.
-//!
-//! The table gives the block its close and its ways in (`Format::ways_into`): Kimi K3's prompt
-//! leaves the thought open in thinking mode and the answer otherwise, and a block the model could
-//! not reach from there would force the calls inside a region the model can never close. So the
-//! tag has one way in per state the block is entered from, each a path the table has: from the
-//! thought or the answer, its close and then the row into the block from where the close returns;
-//! from the turn itself, its own row. Each way is closed by the block's close, and its first text
-//! triggers the tag. Inside, one or more calls, each `<|open|>call tool="NAME" index="N"<|sep|>`,
-//! its arguments and the call's close, with the name as the request gives it (`&` and `"` escaped
-//! as the template does).
-//!
-//! The arguments follow the tool's schema: one argument tag per property, in the schema's order,
-//! each optional unless the schema requires it, its `type` attribute and value pinned by the
-//! property's type. A string is written as it is, so its value is any text up to a marker; a
-//! string `enum` is one of its values; a number, an object or an array is JSON the property's
-//! schema accepts, with the tool's definitions attached so a `$ref` inside it still resolves; a
-//! boolean is JSON `true` or `false`; `null` is the word. A property the schema leaves untyped, or
-//! one whose `$ref` points at nothing, keeps its key but takes any type and any value; a schema
-//! without properties takes any number of such arguments. The engine then accepts exactly what
-//! the attributed assembler reads with Kimi's tags
-//! ([`tagged::attributed`](crate::tagged::attributed)).
+//! Kimi K3's structural tag: its prompt leaves the thought open in thinking mode and the answer
+//! otherwise, so the tag has one way into the block per state it is entered from.
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
@@ -35,9 +14,6 @@ use crate::tagged::attributed::Tags;
 /// The call's count of the turn's calls, from one.
 const INDEX: &str = "[1-9][0-9]*";
 
-/// The block of calls for `tools`, entered by `ways_in`, as many as `count` lets the model write,
-/// or `None` for a table whose calls sit in no block. The argument tags are written in `tags`'
-/// spelling, the one the assembler reads them in.
 pub(super) fn calls(
     markers: &CallMarkers<'_>,
     ways_in: &[WayIn<'_>],
@@ -63,7 +39,6 @@ pub(super) fn calls(
     Some(block_of(ways_in, content, block.close, count))
 }
 
-/// One call: the call's opener and the tool's name, its index, the arguments and the call's close.
 fn call(markers: &CallMarkers<'_>, tags: &Tags, name: &str, parameters: &Value) -> Grammar {
     Grammar::Sequence(vec![
         Grammar::ConstString(format!("{}{}\" index=\"", markers.call_open, escape(name))),
@@ -74,8 +49,6 @@ fn call(markers: &CallMarkers<'_>, tags: &Tags, name: &str, parameters: &Value) 
     ])
 }
 
-/// The arguments the tool's schema asks for: one tag per property, in the schema's order, each
-/// optional unless required; any arguments at all for a schema without properties.
 fn arguments(tags: &Tags, parameters: &Value) -> Grammar {
     schema::arguments(
         parameters,
@@ -84,8 +57,6 @@ fn arguments(tags: &Tags, parameters: &Value) -> Grammar {
     )
 }
 
-/// One argument tag: the key, the type the property's schema pins and a value of that type, or
-/// the key with any type and any value when the schema pins none.
 fn argument(tags: &Tags, key: &str, schema: &Value, definitions: Definitions<'_>) -> Grammar {
     let key = escape(key);
     let end = tags.tag_end.text();
@@ -120,15 +91,12 @@ fn any_argument(tags: &Tags) -> Grammar {
     ])
 }
 
-/// The text of a quoted attribute: no quote, and not the start of a marker.
 fn attribute_text() -> Grammar {
     Grammar::AnyText {
         excludes: vec!["\"".to_string(), "<|".to_string()],
     }
 }
 
-/// A value written as it is: any text up to a marker (one of the tags' structural tokens, or
-/// the marker that ends a tag), a lone `<` or `|` included.
 fn any_value(tags: &Tags) -> Grammar {
     Grammar::AnyText {
         excludes: tags
@@ -153,14 +121,12 @@ mod tests {
     use super::*;
     use crate::{formats, testing::tool};
 
-    /// An argument tag's opener for `key`, typed `type_name`.
     fn argument_open(key: &str, type_name: &str) -> String {
         format!("<|open|>argument key=\"{key}\" type=\"{type_name}\"<|sep|>")
     }
 
     const ARGUMENT_CLOSE: &str = "<|close|>argument<|sep|>";
 
-    /// The first call of the tag's first way in, as JSON.
     fn first_call(tools: &[Tool]) -> Value {
         let payload = formats::kimi_k3()
             .grammar(tools, true, false)
@@ -171,7 +137,6 @@ mod tests {
 
     #[test]
     fn a_call_pins_its_framing_and_the_tools_name() {
-        // The opener with the name, the index, `"<|sep|>`, the arguments, the call's close.
         let call = first_call(&[tool(
             "get_weather",
             value!({"type": "object", "properties": {"city": {"type": "string"}}}),
@@ -194,8 +159,6 @@ mod tests {
 
     #[test]
     fn the_arguments_follow_the_schema_one_tag_per_property_in_its_order() {
-        // A required string as any text up to a marker, a required integer as `number` with the
-        // property's schema, an optional string enum as one of its values inside `optional`.
         let call = first_call(&[tool(
             "get_weather",
             value!({
@@ -308,8 +271,6 @@ mod tests {
         let slots = call["elements"][3]["elements"]
             .as_array()
             .expect("four slots");
-        // The `$ref` lends its target's type, and the definition it reaches travels with the
-        // schema; the unreached one does not.
         assert_eq!(
             slots[0]["elements"][0]["value"],
             "<|open|>argument key=\"count\" type=\"number\"<|sep|>"
@@ -344,10 +305,6 @@ mod tests {
 
     #[test]
     fn a_pointer_inside_a_definition_counts_as_the_propertys_own() {
-        // The definitions travel with the property's schema, so a pointer at nothing, or to the
-        // root, inside a definition the property names reaches the engine as surely as one in the
-        // property itself: that property pins nothing. A definition that names itself is followed
-        // once and resolves, so a recursive tree keeps its schema, the definitions attached.
         let call = first_call(&[tool(
             "t",
             value!({

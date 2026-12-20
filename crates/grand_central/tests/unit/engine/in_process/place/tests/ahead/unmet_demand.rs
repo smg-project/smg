@@ -1,9 +1,3 @@
-//! Hard demands on a single request when some workers fail the demand.
-//! Once the list has records, stock rotation can pick directly for an otherwise plain
-//! first attempt if some workers qualify. Retries, route rules and nonrotating profiles
-//! use the decision path here. So do specs naming a routing source or requiring a lease
-//! or sample. The call holds matching places only when a pick can follow.
-
 use super::{
     met_demand::{kinds, over, stating, stating_facts, HELD},
     *,
@@ -23,7 +17,6 @@ fn preset_showing(name: &str) -> &'static InProcess {
     showing(PolicySpec::preset(name).expect("a built-in preset"))
 }
 
-/// `held` selects the `HELD` runtime demand. `shown` counts header reads.
 fn shown_over<'a>(
     members: &'a PublishedList,
     held: bool,
@@ -38,12 +31,10 @@ fn shown_over<'a>(
 #[derive(Debug)]
 struct Asked {
     landed: Result<usize, Unplaced>,
-    /// Whether the request was made: it was shown a header.
     made: bool,
     held_to: Option<Vec<u32>>,
 }
 
-/// Pass the request's own headers as `shown` to distinguish a decision from an identical pick.
 fn asked(
     engine: &'static InProcess,
     request: &PlaceRequest<'_>,
@@ -83,7 +74,6 @@ fn held_with_id(members: &PublishedList) -> PlaceRequest<'_> {
     }
 }
 
-/// Stock rotation must give a demand and an equivalent route rule the same turn order.
 #[test]
 fn a_demand_a_worker_fails_lands_where_its_decision_landed_it() {
     let places = [0, 1, 2].map(|road| {
@@ -124,8 +114,6 @@ fn a_demand_a_worker_fails_lands_where_its_decision_landed_it() {
     assert_eq!(places[0], by_turns, "by turns");
 }
 
-/// At rest the direct pick must use the same rotation key as the full decision.
-/// Here one kind above four workers uses its cached key. Smaller sets or two kinds fold rows.
 #[test]
 fn a_held_demands_turn_at_rest_is_its_decisions_at_every_size() {
     let on_runtime = |at: usize| !at.is_multiple_of(3);
@@ -178,7 +166,6 @@ fn a_held_demands_turn_at_rest_is_its_decisions_at_every_size() {
     }
 }
 
-/// Two matching kinds need a separate list per call, even when the places agree.
 #[test]
 fn a_held_call_is_lent_the_places_of_the_one_kind_that_meets_its_demand() {
     let engine = hosted(preset("round_robin"));
@@ -212,7 +199,6 @@ fn a_held_call_is_lent_the_places_of_the_one_kind_that_meets_its_demand() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// The first decision builds the list's records. A budget alone does not prevent later picks.
 #[test]
 fn a_first_attempt_is_held_and_picked_among_the_workers_that_meet_its_demand() {
     let engine = preset_showing("round_robin");
@@ -257,7 +243,6 @@ fn a_first_attempt_is_held_and_picked_among_the_workers_that_meet_its_demand() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// A direct pick cannot supply the routing value.
 #[test]
 fn a_spec_that_names_a_routing_value_keeps_it() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -372,7 +357,6 @@ fn a_demand_no_worker_meets_is_refused_as_it_was() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// An unbound rotation profile cannot make the selected profile take turns.
 #[test]
 fn a_place_that_takes_no_turns_holds_no_request() {
     fn beside_a_rotation() -> &'static InProcess {
@@ -404,7 +388,6 @@ fn a_place_that_takes_no_turns_holds_no_request() {
     }
 }
 
-/// The first model's cached choice can veto a hold. Other models still need their own spec lookup.
 #[test]
 fn a_lists_kept_word_says_whether_a_hold_follows() {
     let text = r#"{

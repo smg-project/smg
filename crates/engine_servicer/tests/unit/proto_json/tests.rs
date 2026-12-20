@@ -17,7 +17,6 @@ fn the_capacity_figures_join_the_launchers_entries_under_the_python_servicers_ke
         scheduler_info.fields["is_generation"].kind,
         Some(Kind::BoolValue(true))
     ));
-    // A page size past i32 saturates, as every figure on this wire does.
     insert_capacity(&mut scheduler_info, 0, u64::MAX, 0);
     assert_eq!(number_of(&scheduler_info, "page_size"), f64::from(i32::MAX));
 }

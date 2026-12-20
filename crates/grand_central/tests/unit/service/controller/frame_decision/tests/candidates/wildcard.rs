@@ -1,6 +1,3 @@
-//! The registry wildcard covers every worker of the requested role across models. A model name
-//! limits that role to workers serving the model. An unserved name gives the decision no list.
-
 use smg_worker::UNKNOWN_MODEL_ID;
 
 use super::*;
@@ -15,7 +12,6 @@ fn stating(mut frame: proto::DecideRequest, model: &str) -> proto::DecideRequest
     frame
 }
 
-/// Count alternates too. Every frame must yield a pick.
 fn singles_named(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -52,12 +48,10 @@ fn two_paired_models() -> (
     (store, objects, prefills, decodes)
 }
 
-/// The host sends no prompt for an unread body and prompt blocks for a parsed one with no model.
 #[test]
 fn a_frame_that_states_the_wildcard_is_decided_over_every_single_worker() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    // Three singles of the first model, and a worker of each other role.
     let (firsts, _) = fleet(&store, &objects);
     let second = |name: &str| {
         ready(
@@ -114,7 +108,6 @@ fn a_frame_that_states_a_name_nobody_serves_is_shed_over_no_list() {
     );
 }
 
-/// With the wildcard, the prefill and decode may serve different models.
 #[test]
 fn a_pairs_frame_that_states_the_wildcard_is_decided_over_every_side_worker() {
     let (store, objects, prefills, decodes) = two_paired_models();
