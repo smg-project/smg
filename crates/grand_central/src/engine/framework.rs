@@ -1914,28 +1914,22 @@ impl Scratch {
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) const fn decode_turn(&self) -> Option<DecodeOrigin> {
-        match self.decode.turned {
-            Some(profile) => Some(DecodeOrigin {
-                profile,
-                among_first: self.among_first,
-            }),
-            None => None,
-        }
+    pub(crate) fn decode_turn(&self) -> Option<DecodeOrigin> {
+        self.decode.turned.map(|profile| DecodeOrigin {
+            profile,
+            among_first: self.among_first,
+        })
     }
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn set_decode_turn(&mut self, turn: Option<DecodeOrigin>) {
-        match turn {
-            Some(origin) => {
-                self.decode.turned = Some(origin.profile);
-                self.among_first = origin.among_first;
-            }
-            None => {
-                self.decode.turned = None;
-                self.decode.partners = 0;
-            }
+        self.decode.turned = turn.map(|origin| {
+            self.among_first = origin.among_first;
+            origin.profile
+        });
+        if turn.is_none() {
+            (self.single.partners, self.decode.partners) = (0, 0);
         }
     }
 
@@ -9962,7 +9956,7 @@ impl Engine {
                             let c = &candidates[i as usize];
                             if owner != first {
                                 #[cfg(feature = "in-process")]
-                                {
+                                if WRITE_SESSIONS {
                                     buf.turned = None;
                                 }
                                 pick.targets.lead(Target {
@@ -10186,6 +10180,10 @@ impl Engine {
         cx: &Constraints<'_>,
         buf: &mut Buffers,
     ) -> Option<Decision> {
+        #[cfg(feature = "in-process")]
+        if buf.turnless {
+            return None;
+        }
         let (at, candidates) = (usize::from(index), set.candidates);
         let sized = candidates.len() >= DRAW_FROM || pool.word.is_some();
         if !(set.plain() && sized && self.marks[at].turns() && !places::stated(cx)) {
@@ -10245,9 +10243,9 @@ impl Engine {
         let mut targets = Targets::new();
         let picker: &dyn Picker = match assignment {
             Assignment::Delegate => {
-                let p = self.planned_at(index);
                 #[cfg(feature = "in-process")]
-                if buf.partners != 0 && !cx.excluded.is_empty() {
+                if !buf.turnless && buf.partners != 0 && !cx.excluded.is_empty() {
+                    let p = self.planned_at(index);
                     if let Some(pick) = pair::kept_decode(index, p, cx, buf.partners)
                         .and_then(|at| buf.keep_place(p, facts, candidates, at, LiftedVeto::None))
                     {
@@ -10262,11 +10260,18 @@ impl Engine {
                     }
                     return turned;
                 }
-                score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
+                let p = self.planned_at(index);
                 #[cfg(feature = "in-process")]
-                if buf.partners != 0 && !targets.is_empty() {
-                    buf.turned = Some(index);
+                if buf.turnless {
+                    score_and_pick::<true>(p, facts, candidates, buf, &mut targets);
+                } else {
+                    score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
+                    if buf.partners != 0 && !targets.is_empty() {
+                        buf.turned = Some(index);
+                    }
                 }
+                #[cfg(not(feature = "in-process"))]
+                score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
                 profile.picker.as_ref()
             }
             Assignment::Random => {
@@ -10358,6 +10363,22 @@ impl Engine {
             .as_ref()
             .map_or(Assignment::Delegate, |rule| rule.assignment);
         let placing = placed_by(declared, self.marks[usize::from(index)].by_assignment());
+        struct Restore<'a>(&'a mut Scratch, bool, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                #[cfg(feature = "in-process")]
+                {
+                    self.0.single.partners = 0;
+                    self.0.decode.partners = 0;
+                }
+                if self.2 {
+                    std::mem::swap(&mut self.0.sessions_found, &mut self.0.decode_found);
+                }
+                if self.1 {
+                    std::mem::swap(&mut self.0.single, &mut self.0.decode);
+                }
+            }
+        }
         let reads = DECODE && (SHADOW || keeps);
         if DECODE {
             std::mem::swap(&mut scratch.single, &mut scratch.decode);
@@ -10365,7 +10386,9 @@ impl Engine {
         if reads {
             std::mem::swap(&mut scratch.sessions_found, &mut scratch.decode_found);
         }
-        let decision = match &binding.sessions {
+        let guard = Restore(scratch, DECODE, reads);
+        let scratch = &mut *guard.0;
+        match &binding.sessions {
             Some(rule) if !facts.session_key.is_none() => {
                 if SHADOW {
                     self.decide_with_session::<false, false, false, false>(
@@ -10407,14 +10430,7 @@ impl Engine {
                 }
             }
             _ => self.assign::<false>(profile, index, placing, facts, pool, set, cx, scratch),
-        };
-        if reads {
-            std::mem::swap(&mut scratch.sessions_found, &mut scratch.decode_found);
         }
-        if DECODE {
-            std::mem::swap(&mut scratch.single, &mut scratch.decode);
-        }
-        decision
     }
 
     #[inline(never)]

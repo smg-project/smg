@@ -1041,3 +1041,234 @@ fn partner_classes_assigns_canonical_partner_ids() {
     assert_eq!(classes.partner_id(c0, true), 0);
     assert_eq!(classes.partner_id(0, false), 0);
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_session_shadow_replaying_a_standing_claim_preserves_the_live_decode_turn() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    };
+
+    #[derive(Debug)]
+    struct ClaimsWhileScoring {
+        armed: Arc<AtomicBool>,
+        engine: Arc<OnceLock<Engine>>,
+        decodes: Vec<Candidate>,
+        prefills: Vec<Candidate>,
+    }
+    impl Lifecycle for ClaimsWhileScoring {}
+    impl Scorer for ClaimsWhileScoring {
+        fn name(&self) -> &'static str {
+            "claims-while-scoring"
+        }
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            _: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            if facts.phase == Phase::Decode && self.armed.swap(false, Ordering::Relaxed) {
+                if let Some(engine) = self.engine.get() {
+                    let mut other = Scratch::new();
+                    let pools = PairPools::of(&self.prefills, &self.decodes);
+                    let drop_others = [self.decodes[0].id, self.decodes[1].id];
+                    let cx = Constraints {
+                        excluded: &drop_others,
+                        ..Constraints::default()
+                    };
+                    let _ = engine.decide_pair(
+                        facts,
+                        &PoolFacts::default(),
+                        pools,
+                        &Constraints::default(),
+                        &cx,
+                        &mut other,
+                    );
+                }
+            }
+            out[..kept.len()].fill(0.5);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let (prefills, decodes) = (classed_rows(&[1]), classed_rows(&[1; 3]));
+    let armed = Arc::new(AtomicBool::new(false));
+    let shared_engine = Arc::new(OnceLock::new());
+    let prefill = round_robin_profile();
+    let live_decode = Profile {
+        filters: vec![Box::new(NotTried)],
+        scorers: vec![WeightedScorer::of(
+            Box::new(ClaimsWhileScoring {
+                armed: Arc::clone(&armed),
+                engine: Arc::clone(&shared_engine),
+                decodes: decodes.clone(),
+                prefills: prefills.clone(),
+            }),
+            1.0,
+        )],
+        ..round_robin_profile()
+    };
+    let shadow_decode = Profile {
+        filters: Vec::new(),
+        picker: Box::new(Passthrough),
+        ..round_robin_profile()
+    };
+    let binding = Binding {
+        profile: 0,
+        decode_profile: Some(1),
+        decode_shadow: Some(2),
+        sessions: Some(SessionRule {
+            sides: SessionSides::Decode,
+            ..SESSIONS
+        }),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![prefill, live_decode, shadow_decode],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    assert!(shared_engine.set(engine).is_ok());
+    let engine = shared_engine.get().expect("engine");
+    let pools = PairPools::of(&prefills, &decodes);
+    let facts = RequestFacts {
+        session_key: Identity::plain("k"),
+        ..request(7)
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let drop_two = [decodes[2].id];
+    let cx_live = Constraints {
+        excluded: &drop_two,
+        ..cx
+    };
+    let mut scratch = Scratch::new();
+    armed.store(true, Ordering::Relaxed);
+    let live = engine.decide_pair(&facts, &pool, pools, &cx, &cx_live, &mut scratch);
+    let before = scratch.decode_turn().expect("live decode turn");
+    assert_eq!(before.profile, 1);
+
+    let pick = live.pick().expect("live pick");
+    let lends = |_| None;
+    let shadow = engine
+        .shadow_side(
+            0,
+            PairSide::Decode,
+            &facts,
+            &pool,
+            pools,
+            &cx,
+            &cx_live,
+            pick,
+            &mut scratch,
+            &lends,
+        )
+        .expect("shadow decision");
+    assert_eq!(
+        shadow
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(2)
+    );
+    assert_eq!(scratch.decode_turn(), Some(before));
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_panic_during_delegated_decode_placement_restores_scratch_and_clears_partners() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Debug)]
+    struct PanicsOnDecode(Arc<AtomicBool>);
+    impl Lifecycle for PanicsOnDecode {}
+    impl Scorer for PanicsOnDecode {
+        fn name(&self) -> &'static str {
+            "panics-on-decode"
+        }
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            _: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            assert!(
+                !(facts.phase == Phase::Decode && self.0.load(Ordering::Relaxed)),
+                "simulated decode scorer panic"
+            );
+            out[..kept.len()].fill(0.5);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let shared = Profile {
+        scorers: vec![WeightedScorer::of(
+            Box::new(PanicsOnDecode(Arc::clone(&armed))),
+            1.0,
+        )],
+        ..round_robin_profile()
+    };
+    let binding = Binding {
+        profile: 0,
+        decode_profile: Some(0),
+        sessions: Some(SessionRule {
+            sides: SessionSides::Any,
+            ..SESSIONS
+        }),
+        ..pair_binding()
+    };
+    let engine = Engine::new(vec![shared], vec![binding], 1, Needs::default());
+    let (prefills, decodes) = (classed_rows(&[1; 2]), classed_rows(&[1; 2]));
+    let pools = PairPools::of(&prefills, &decodes);
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let mut scratch = Scratch::new();
+    let facts_panic = RequestFacts {
+        session_key: Identity::plain("p0"),
+        ..request(7)
+    };
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        engine.decide_pair(&facts_panic, &pool, pools, &cx, &cx, &mut scratch)
+    }));
+    assert!(caught.is_err());
+
+    armed.store(false, Ordering::Relaxed);
+    scratch.set_decode_turn(None);
+    let missed = [prefills[1].id];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let _lent = Lent::of(
+        Some(DecodeTurn {
+            place: 1,
+            profile: 0,
+            partners_id: 1,
+        }),
+        &missed,
+    );
+    let mut picked_prefills = Vec::new();
+    for key in ["p1", "p2"] {
+        let facts = RequestFacts {
+            session_key: Identity::plain(key),
+            ..request(7)
+        };
+        let decision = engine.decide_pair(&facts, &pool, pools, &again, &again, &mut scratch);
+        let prefill = decision
+            .pick()
+            .and_then(|p| p.targets.first())
+            .expect("a pair")
+            .position;
+        picked_prefills.push(prefill);
+    }
+    assert_ne!(
+        picked_prefills[0], picked_prefills[1],
+        "{picked_prefills:?}"
+    );
+}

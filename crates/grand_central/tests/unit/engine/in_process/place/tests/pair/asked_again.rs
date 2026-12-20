@@ -540,3 +540,44 @@ fn an_unpinned_session_under_delegate_keeps_its_decode_turn_and_a_pinned_session
         assert_eq!(lists.places(&placement).1, taken[0]);
     }
 }
+
+#[test]
+fn a_turnless_probe_under_delegate_session_takes_no_real_decode_turn() {
+    let engine = filtered(DecodePick::WithPrefill, &[], |document| {
+        document.view.headers.push("x-session-id".into());
+        let rule: SessionsSpec = serde_json::from_str(
+            r#"{"sticky_header":"x-session-id","assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
+        )
+        .expect("valid session spec");
+        document.sessions.insert("sticky".into(), rule);
+        document.bindings[0].sessions = Some("sticky".into());
+    });
+    let lists = Lists::of(2, 3);
+    let classes = lists.every();
+    let prefills = [lists.prefills[0].url(), lists.prefills[1].url()];
+    let rejected_decode = lists.decodes[2].url();
+    let mut taken = [0; 3];
+    for i in 0..12 {
+        let key = format!("probe-{i}");
+        let headers = [("x-session-id", key.as_str())];
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            if worker.url() == rejected_decode {
+                return false;
+            }
+            if !prefills.contains(&worker.url()) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        taken[lists.places(&placement).1] += 1;
+    }
+    assert_eq!(taken, [6, 6, 0]);
+}

@@ -611,10 +611,6 @@ impl Engine {
                     Some(&mut decode_full),
                     scratch,
                 );
-                #[cfg(feature = "in-process")]
-                {
-                    scratch.decode.partners = 0;
-                }
             } else {
                 // The partners carry the decode profile's fold, as
                 // the prefill side carries its own. The side's pick
