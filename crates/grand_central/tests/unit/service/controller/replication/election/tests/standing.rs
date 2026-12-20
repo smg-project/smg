@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::logs::CapturedLogs;
 
 struct Away {
     lease: MemoryLease,
@@ -335,22 +336,15 @@ fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let (words, heard) = mpsc::channel();
     words.send(Word::Stop).expect("the stop is queued");
-    let lines = Logged(Arc::new(Mutex::new(Vec::new())));
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let seen = tracing::subscriber::with_default(subscriber, || {
-        run_loop(
-            &mut elector,
-            &Arc::new(MemoryStore::new()),
-            &standing,
-            &heard,
-            &StepFailures::default(),
-        )
-    });
-    let text = String::from_utf8(lines.0.lock().clone()).expect("tracing writes utf-8");
+    let logs = CapturedLogs::start();
+    let seen = run_loop(
+        &mut elector,
+        &Arc::new(MemoryStore::new()),
+        &standing,
+        &heard,
+        &StepFailures::default(),
+    );
+    let text = logs.text();
     let expected = ElectionObservation {
         holder: String::new(),
         term: 9,

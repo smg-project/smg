@@ -21,6 +21,13 @@ type AtSync = Box<dyn FnOnce() -> io::Result<()>>;
 
 thread_local! {
     static AT_SYNC: Cell<Option<(usize, AtSync)>> = const { Cell::new(None) };
+    static AT_MISSING_DIR: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+pub(super) fn before_missing_dir_check() {
+    if let Some(action) = AT_MISSING_DIR.take() {
+        action();
+    }
 }
 
 pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
@@ -811,6 +818,42 @@ fn a_temporarily_missing_directory_keeps_a_failed_step_down_until_restored(
     assert!(a.is_holder());
     fs::rename(&moved, &sub).expect("restore lease dir");
     assert_eq!(a.tick(t0 + 3 * S)?, TickOutcome::Waiting { term: 1 });
+    assert!(!a.is_holder());
+    let stored = FileLease::new(&path).read()?.expect("released");
+    assert!(stored.is_released(), "{stored:?}");
+    assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_directory_restored_during_a_not_found_read_returns_its_lease_record() -> Result<(), ElectError>
+{
+    let root = tempfile::tempdir().expect("a temp dir");
+    let sub = root.path().join("lease_dir");
+    let moved = root.path().join("lease_dir.away");
+    fs::create_dir(&sub).expect("create lease dir");
+    let path = sub.join("lease");
+    let mut a = Elector::on_file(
+        FileLease::new(&path),
+        "a@host:1".to_owned(),
+        ElectionSettings::default(),
+    )?;
+    let t0 = Instant::now() + AHEAD;
+    assert_eq!(a.tick(t0)?, TickOutcome::Acquired { term: 1 });
+    fs::rename(&sub, &moved).expect("hide lease dir");
+    assert!(matches!(
+        a.step_down(None, t0 + S),
+        Err(ElectError::Io { .. })
+    ));
+    assert!(a.is_holder());
+    let restore_from = moved.clone();
+    let restore_to = sub.clone();
+    AT_MISSING_DIR.set(Some(Box::new(move || {
+        fs::rename(&restore_from, &restore_to).expect("restore lease dir during NotFound");
+    })));
+    assert_eq!(a.tick(t0 + 2 * S)?, TickOutcome::Waiting { term: 1 });
+    assert!(AT_MISSING_DIR.take().is_none(), "hook fired");
     assert!(!a.is_holder());
     let stored = FileLease::new(&path).read()?.expect("released");
     assert!(stored.is_released(), "{stored:?}");

@@ -1438,8 +1438,14 @@ fn a_leaving_tick_releases_a_renewal_that_landed_with_its_answer_lost() {
     let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
     let t0 = Instant::now() + AHEAD;
     a.lead_at(t0);
+    let before = lease.clone().read().expect("read").expect("initial record");
     lost_answers.store(1, Ordering::Relaxed);
     a.tick(t0 + S).expect_err("the answer was lost");
+    let renewed = lease.clone().read().expect("read").expect("renewed record");
+    assert!(
+        renewed.renewed_at_micros > before.renewed_at_micros,
+        "renewal did not land: before={before:?} renewed={renewed:?}"
+    );
     write_fails.store(1, Ordering::Relaxed);
     a.step_down(None, t0 + S)
         .expect_err("the write was refused");

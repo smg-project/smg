@@ -47,11 +47,12 @@ impl FileLease {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return match fs::metadata(directory_of(&self.path)) {
-                    Ok(meta) if meta.is_dir() => Ok(None),
-                    Ok(_) => Err(self.io(err)),
-                    Err(dir_err) => Err(self.io(dir_err)),
-                };
+                #[cfg(test)]
+                tests::before_missing_dir_check();
+                match self.read_missing(err)? {
+                    Some(bytes) => bytes,
+                    None => return Ok(None),
+                }
             }
             Err(err) => return Err(self.io(err)),
         };
@@ -65,6 +66,61 @@ impl FileLease {
                 place: self.place(),
                 detail: err.to_string(),
             })
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(feature = "operator", feature = "wasm")
+    ))]
+    fn read_missing(&self, original: io::Error) -> Result<Option<Vec<u8>>, ElectError> {
+        use io::Read;
+        use rustix::fs::{Mode, OFlags};
+
+        let Some(name) = self.path.file_name() else {
+            return Err(self.io(original));
+        };
+        let dir = rustix::io::retry_on_intr(|| {
+            rustix::fs::open(
+                directory_of(&self.path),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .map_err(|err| self.io(err.into()))?;
+        let opened = match rustix::io::retry_on_intr(|| {
+            rustix::fs::openat(&dir, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+        }) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let err: io::Error = err.into();
+                return if err.kind() == io::ErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(self.io(err))
+                };
+            }
+        };
+        let mut bytes = Vec::new();
+        File::from(opened)
+            .read_to_end(&mut bytes)
+            .map_err(|err| self.io(err))?;
+        Ok(Some(bytes))
+    }
+
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(feature = "operator", feature = "wasm")
+    )))]
+    fn read_missing(&self, original: io::Error) -> Result<Option<Vec<u8>>, ElectError> {
+        match fs::metadata(directory_of(&self.path)) {
+            Ok(meta) if meta.is_dir() => match fs::read(&self.path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(self.io(err)),
+            },
+            Ok(_) => Err(self.io(original)),
+            Err(dir_err) => Err(self.io(dir_err)),
+        }
     }
 
     pub(super) fn read_term(&self) -> Result<LeaseRecord, ElectError> {
