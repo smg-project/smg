@@ -115,13 +115,15 @@ async fn tools_within<S: rmcp::service::Service<RoleClient>>(
     bound: Duration,
     client: &RunningService<RoleClient, S>,
     server_key: &str,
+    log_label: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
-    let listing = Box::pin(tools_of(client, server_key, category));
+    let log_label = printable_label(log_label);
+    let listing = Box::pin(tools_of(client, server_key, log_label, category));
     match tokio::time::timeout(bound, listing).await {
         Ok(listed) => listed,
         Err(_) => {
-            warn!("Listing tools from '{}' did not end in time", server_key);
+            warn!("Listing tools from '{}' did not end in time", log_label);
             Err("the tool listing did not end in time".to_string())
         }
     }
@@ -146,15 +148,17 @@ async fn listed_within<T>(
 async fn tools_of<S: rmcp::service::Service<RoleClient>>(
     client: &RunningService<RoleClient, S>,
     server_key: &str,
+    log_label: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
+    let log_label = printable_label(log_label);
     let listing = walk_pages(|cursor| async move {
         let page = client.peer().list_tools(Some(page_at(cursor))).await?;
         Ok::<_, ServiceError>((page.tools, page.next_cursor))
     });
     match listing.await {
         Ok(tools) => {
-            info!("Discovered {} tools from '{}'", tools.len(), server_key);
+            info!("Discovered {} tools from '{}'", tools.len(), log_label);
             Ok(tools
                 .into_iter()
                 .enumerate()
@@ -166,7 +170,7 @@ async fn tools_of<S: rmcp::service::Service<RoleClient>>(
                 .collect())
         }
         Err(e) => {
-            warn!("Failed to list tools from '{}': {}", server_key, e);
+            warn!("Failed to list tools from '{}': {}", log_label, e);
             Err(e)
         }
     }
@@ -805,7 +809,7 @@ impl StaticConnector {
         let key = config.name.as_str();
         let bound = self.listing_bound;
         let (tools, list_error) =
-            match tools_within(bound, client.as_ref(), key, ToolCategory::Static).await {
+            match tools_within(bound, client.as_ref(), key, key, ToolCategory::Static).await {
                 Ok(tools) => (tools, None),
                 Err(message) => (Vec::new(), Some(message)),
             };
@@ -942,7 +946,7 @@ impl McpOrchestrator {
                             // are cleared only when their own listing succeeded.
                             let key = request.server_key.as_str();
                             let Ok(tools) =
-                                tools_within(bound, client.as_ref(), key, ToolCategory::Static)
+                                tools_within(bound, client.as_ref(), key, key, ToolCategory::Static)
                                     .await
                             else {
                                 continue;
@@ -1931,6 +1935,7 @@ impl McpOrchestrator {
             self.reconnect_attempt_bound,
             client.as_ref(),
             &server_key,
+            printable_label(&config.name),
             ToolCategory::Dynamic,
         )
         .await
@@ -2180,6 +2185,7 @@ impl<'a> McpRequestContext<'a> {
             self.orchestrator.reconnect_attempt_bound,
             &client,
             &config.name,
+            printable_label(&config.name),
             ToolCategory::Dynamic,
         )
         .await

@@ -2448,7 +2448,7 @@ async fn list_paging(
     let (server_io, client_io) = tokio::io::duplex(4096);
     let (server, client) = tokio::join!(server.serve(server_io), ().serve(client_io));
     let (_server, client) = (server.unwrap(), client.unwrap());
-    let listing = tools_of(&client, "paging", ToolCategory::Dynamic);
+    let listing = tools_of(&client, "paging", "paging", ToolCategory::Dynamic);
     let listed = timeout(Duration::from_secs(20), listing)
         .await
         .expect("the listing ends");
@@ -3111,10 +3111,18 @@ async fn connect_dynamic_server_times_out_when_tool_listing_stalls() {
         Some("the tool listing did not end in time")
     );
     assert!(!orchestrator.connection_pool.is_listed(&first.pool_key));
+    assert_eq!(
+        orchestrator
+            .pooled_tools(&first.pool_key)
+            .expect("pooled entry exists after timeout")
+            .len(),
+        0
+    );
     assert!(orchestrator
         .list_tools_for_servers(std::slice::from_ref(&first.server_key))
         .is_empty());
 
+    orchestrator.reconnect_attempt_bound = Duration::from_secs(5);
     let second = timeout(
         Duration::from_secs(5),
         orchestrator.connect_dynamic_server(streamable("dyn-stalled", &server.url)),
@@ -3124,6 +3132,12 @@ async fn connect_dynamic_server_times_out_when_tool_listing_stalls() {
     .expect("second listing succeeds");
     assert_eq!(second.list_error, None);
     assert!(orchestrator.connection_pool.is_listed(&second.pool_key));
+    let pooled = orchestrator
+        .pooled_tools(&second.pool_key)
+        .expect("pooled entry exists after retry");
+    assert_eq!(pooled.len(), 1);
+    assert_eq!(pooled[0].tool_name(), "lookup");
+    assert_eq!(pooled[0].category, ToolCategory::Dynamic);
     let listed = orchestrator.list_tools_for_servers(std::slice::from_ref(&second.server_key));
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].tool_name(), "lookup");
@@ -3131,11 +3145,54 @@ async fn connect_dynamic_server_times_out_when_tool_listing_stalls() {
 }
 
 #[tokio::test]
+async fn connect_dynamic_server_timeout_warning_uses_sanitized_label_not_url() {
+    let server = DynamicListServer::start(ListToolsOutcome::Stall);
+    let mut orchestrator = McpOrchestrator::new_test();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
+    let secret_url = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+
+    let warnings = Warnings::default();
+    let _default = tracing::subscriber::set_default(warnings.clone());
+
+    for (name, expected_label) in [
+        ("dyn-secret", "dyn-secret"),
+        (secret_url.as_str(), "unnamed"),
+    ] {
+        warnings.0.lock().clear();
+        let connected = timeout(
+            Duration::from_secs(5),
+            orchestrator.connect_dynamic_server(streamable(name, &secret_url)),
+        )
+        .await
+        .expect("stalled tools/list must time out at listing bound")
+        .expect("stalled listing returns ConnectedServer with list_error");
+        assert_eq!(connected.server_key, secret_url);
+        assert_eq!(
+            connected.list_error.as_deref(),
+            Some("the tool listing did not end in time")
+        );
+        let logged = warnings.0.lock().clone();
+        assert_eq!(
+            logged,
+            [format!(
+                "Listing tools from '{expected_label}' did not end in time"
+            )]
+        );
+        assert!(
+            logged
+                .iter()
+                .all(|msg| !msg.contains("s3cr3t") && !msg.contains("tok123")),
+            "warning leaked URL secrets: {logged:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn request_context_add_dynamic_server_times_out_when_tool_listing_stalls() {
     let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
     let stalled = DynamicListServer::start(ListToolsOutcome::Stall);
     let mut orchestrator = McpOrchestrator::new_test();
-    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(300);
     orchestrator
         .tool_inventory
         .insert_entry(ToolEntry::from_server_tool(
@@ -3242,7 +3299,13 @@ async fn tools_within_times_out_at_bound_and_tags_category() {
     let bound = Duration::from_millis(20);
     let err = timeout(
         Duration::from_secs(5),
-        tools_within(bound, &silent_client, "slow-dyn", ToolCategory::Dynamic),
+        tools_within(
+            bound,
+            &silent_client,
+            "http://user:secret@slow.example/mcp?k=1",
+            "slow-dyn",
+            ToolCategory::Dynamic,
+        ),
     )
     .await
     .expect("tools_within must end at its bound")
@@ -3264,10 +3327,17 @@ async fn tools_within_times_out_at_bound_and_tags_category() {
     let (_fast_server, fast_client) = (fast_server.unwrap(), fast_client.unwrap());
     for category in [ToolCategory::Static, ToolCategory::Dynamic] {
         pages.store(0, Ordering::SeqCst);
-        let entries = tools_within(Duration::from_secs(5), &fast_client, "fast", category)
-            .await
-            .expect("fast tools/list succeeds");
+        let entries = tools_within(
+            Duration::from_secs(5),
+            &fast_client,
+            "http://fast.example/mcp",
+            "fast",
+            category,
+        )
+        .await
+        .expect("fast tools/list succeeds");
         assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].server_key(), "http://fast.example/mcp");
         assert_eq!(entries[0].category, category);
     }
 }
