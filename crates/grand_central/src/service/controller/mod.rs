@@ -27,6 +27,7 @@ mod settings;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
+mod warm_up;
 pub(crate) mod wire;
 pub(crate) mod workers;
 
@@ -654,13 +655,16 @@ impl Controller {
 
     /// On `shutdown`, the election thread closes the fence before it tries to release the lease.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
-        self.serve_until(shutdown, std::future::pending()).await
+        let warm = warm_up::executable(self.config.controller_id.clone());
+        Box::pin(self.serve_with(shutdown, std::future::pending(), warm)).await
     }
 
-    async fn serve_until(
+    /// Tests resolve `fault` for a listener failure and `warm` to gate or skip warm-up.
+    async fn serve_with<W>(
         self,
         shutdown: impl Future<Output = ()>,
         fault: impl Future<Output = Error>,
+        warm: impl Future<Output = W>,
     ) -> Result<(), Error> {
         self.names_its_port()?;
         let dial = self.tell_follows();
@@ -841,14 +845,40 @@ impl Controller {
                 .await
                 .map_err(Error::Admin)
         });
+        let mut shutdown = pin!(shutdown);
+        let mut fault = pin!(fault);
+        // Warm before election: no lease is taken and nothing reports ready or leader while cold.
+        let early = tokio::select! {
+            biased;
+            joined = tasks.join_next() => Some(Err(match joined {
+                Some(Ok(Err(error))) => error,
+                Some(Err(join)) => Error::Task(join.to_string()),
+                Some(Ok(Ok(()))) | None => Error::Stopped,
+            })),
+            error = &mut fault => Some(Err(error)),
+            () = &mut shutdown => Some(Ok(())),
+            _ = warm => None,
+        };
+        if let Some(result) = early {
+            phase.send_replace(Phase::Draining);
+            let result = drain_early(&mut tasks, result).await;
+            match &result {
+                Ok(()) => info!(controller_id = %config.controller_id, "stopped"),
+                Err(error) => error!(
+                    controller_id = %config.controller_id,
+                    %error,
+                    "the serve ended before the shutdown"
+                ),
+            }
+            return result;
+        }
         let mut looks = shared.steps();
         let mut election = shared
             .elect(elector, standing)
             .map_err(Error::ElectionThread)?;
         metrics.election(election.failed_steps());
 
-        let mut shutdown = pin!(shutdown);
-        let mut fault = pin!(fault);
+        // Keep the rollout blocked until the first successful lease observation.
         let first_look = async { looks.wait_for(|standing| standing.looked).await.is_ok() };
         let starting = tokio::select! {
             looked = first_look => if looked { None } else { Some(Leave::Election) },
@@ -964,6 +994,25 @@ impl Controller {
         }
         result
     }
+}
+
+async fn drain_early(
+    tasks: &mut JoinSet<Result<(), Error>>,
+    mut result: Result<(), Error>,
+) -> Result<(), Error> {
+    tasks.abort_all();
+    while let Some(joined) = tasks.join_next().await {
+        if result.is_ok() {
+            match joined {
+                Ok(Err(error)) => result = Err(error),
+                Err(join) if !join.is_cancelled() => {
+                    result = Err(Error::Task(join.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+    result
 }
 
 /// Sole writer of the role and named health. Publish each new term even if leadership looks
