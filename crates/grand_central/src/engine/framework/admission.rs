@@ -3089,7 +3089,10 @@ impl Admitted {
                     continue;
                 }
                 let over = since.load.over.load(SeqCst);
-                if over & OVER_MASK != 0 || since.load.restating.load(SeqCst) & 1 != 0 {
+                if over & OVER_MASK != 0
+                    || since.load.restating.load(SeqCst) & 1 != 0
+                    || since.load.load_panicked.load(SeqCst)
+                {
                     since.rejudged();
                 } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
                     since.load_limits.resized(since.pool);

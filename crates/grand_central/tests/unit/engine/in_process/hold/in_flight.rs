@@ -7709,3 +7709,122 @@ async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
     );
     assert_eq!(rechecks.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_panicked() {
+    use std::{panic::panic_any, sync::atomic::AtomicUsize};
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "random" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 100,
+                        "metrics": [
+                            { "name": "sent.tokens", "multiplier": 1.0 },
+                            { "name": "sent.in_flight", "multiplier": 25.0 }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 4,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 100,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid mixed first-fit spec");
+    let engine = counting_hosted(&spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens40: Vec<u32> = (0..40).collect();
+    let tokens20: Vec<u32> = (0..20).collect();
+    let place = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let mut p1 = place(&tokens40, None).expect("40 tokens fit");
+    let g1 = p1.guard(None);
+    let rx = place(&tokens40, None).expect("transient booking crosses 100/100");
+    let Err(Unplaced::Held(t)) = place(&tokens20, None) else {
+        panic!("20-token ticket (cost 45) must queue at 130/100");
+    };
+    let mut turn = pin!(engine.turn(t));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    drop(rx);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let armed_hook = Arc::clone(&armed);
+    let panicked_hook = Arc::clone(&panicked);
+    let _guard = on_worker_load(move |_| {
+        if armed_hook.load(Ordering::SeqCst) {
+            panicked_hook.fetch_add(1, Ordering::SeqCst);
+            panic_any("worker load panics during sizing");
+        }
+    });
+    let Err(Unplaced::Held(t2)) = place(&tokens20, None) else {
+        panic!("sizing panic must hold arrival");
+    };
+    assert_eq!(panicked.load(Ordering::SeqCst), 1, "sizing read must panic");
+    engine.give_up(t2, ReleaseReason::ClientGone);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    woke.0.store(false, Ordering::SeqCst);
+
+    p1.ended(
+        Side::Single,
+        Outcome {
+            side: Side::Single,
+            served: WorkerId(0),
+            status: 200,
+            class: TransportClass::Ok,
+            ttft_micros: 0,
+            duration_micros: 0,
+            tokens_in: 40,
+            tokens_out: 0,
+            tokens_cached: 0,
+        },
+    );
+    assert!(
+        !woke.0.load(Ordering::SeqCst),
+        "completion must not wake starved ticket while worker load is panicked"
+    );
+    assert!(
+        turn.as_mut().poll(&mut cx).is_pending(),
+        "starved first-fit ticket must stay pending until a healthy restate"
+    );
+
+    armed.store(false, Ordering::SeqCst);
+    engine.sweep(tokio::time::Instant::now().into_std());
+    assert!(woke.0.load(Ordering::SeqCst), "healthy restate must wake t");
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((
+        place(&tokens20, Some(t)).expect("t places after healthy restate"),
+        g1,
+        p1,
+    ));
+}
