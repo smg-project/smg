@@ -1633,3 +1633,169 @@ fn canary_draw_fallback_writes_each_worker_once() {
         );
     }
 }
+
+#[test]
+fn plain_draw_through_pool_records_writes_an_overlapping_holder_and_warming_row_once() {
+    use crate::engine::view::Cap;
+
+    let spec = applied("cache_aware");
+    let workers = fleet(64);
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let cx = Constraints::default();
+
+    let single_holder = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 8,
+        predicted_blocks: 0,
+    }];
+    let mixed_holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 12,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 3,
+            overlap_blocks: 8,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 7,
+            overlap_blocks: 4,
+            predicted_blocks: 0,
+        },
+    ];
+    struct Case<'a> {
+        label: &'a str,
+        holders: &'a [AffinityHolder],
+        overlapping_warming: &'a [u32],
+        disjoint_warming: &'a [u32],
+    }
+    let cases = [
+        Case {
+            label: "same-row",
+            holders: &single_holder,
+            overlapping_warming: &[0],
+            disjoint_warming: &[],
+        },
+        Case {
+            label: "mixed-overlap",
+            holders: &mixed_holders,
+            overlapping_warming: &[0, 2, 7, 12],
+            disjoint_warming: &[2, 12],
+        },
+    ];
+
+    let mut rows = Vec::new();
+    let mut scratch = Scratch::default();
+    for Case {
+        label,
+        holders,
+        overlapping_warming,
+        disjoint_warming,
+    } in cases
+    {
+        for seed in [7u64, 0, 1, 2, 3, 4, 5, 6] {
+            let now = Instant::now();
+            let live = Live::at(spec.engine(), &clock, now, None, None);
+            for (again, cap) in [
+                (false, Cap::Unsaid),
+                (true, Cap::Filled),
+                (true, Cap::ReadPast),
+            ] {
+                let mut overlap_facts = RequestFacts {
+                    seed,
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: overlapping_warming,
+                        cap,
+                        ..AffinityRows::default()
+                    }),
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|w| w.set(0));
+                let overlap = if again {
+                    decide_or_again(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut overlap_facts,
+                        &cx,
+                    )
+                } else {
+                    decide(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut overlap_facts,
+                        &cx,
+                    )
+                };
+                let overlap_writes = RECORDS_WRITTEN.with(Cell::get);
+
+                let mut disjoint_facts = RequestFacts {
+                    seed,
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: disjoint_warming,
+                        cap,
+                        ..AffinityRows::default()
+                    }),
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|w| w.set(0));
+                let disjoint = if again {
+                    decide_or_again(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut disjoint_facts,
+                        &cx,
+                    )
+                } else {
+                    decide(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut disjoint_facts,
+                        &cx,
+                    )
+                };
+                let disjoint_writes = RECORDS_WRITTEN.with(Cell::get);
+
+                assert!(
+                    overlap.trace().drew_first() && disjoint.trace().drew_first(),
+                    "{label} again={again} cap={cap:?} seed {seed}: must draw"
+                );
+                assert_eq!(
+                    overlap_writes, disjoint_writes,
+                    "{label} again={again} cap={cap:?} seed {seed}: overlapping row wrote twice"
+                );
+
+                let whole_facts = RequestFacts {
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: overlapping_warming,
+                        cap: Cap::Unsaid,
+                        ..AffinityRows::default()
+                    }),
+                    ..overlap_facts
+                };
+                let (whole_rows, pool_facts) = pool.write(&workers, &live, &mut rows);
+                let whole =
+                    spec.engine()
+                        .decide(&whole_facts, &pool_facts, whole_rows, &cx, &mut scratch);
+                assert_eq!(
+                    targets(&overlap),
+                    targets(&whole),
+                    "{label} again={again} cap={cap:?} seed {seed}: drawn targets match whole pass"
+                );
+            }
+        }
+    }
+}
