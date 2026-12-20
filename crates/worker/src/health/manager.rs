@@ -173,18 +173,21 @@ struct ProfileVerb {
     doing: &'static str,
     done: &'static str,
     call: &'static str,
+    operation: &'static str,
 }
 
 const PROFILE_START: ProfileVerb = ProfileVerb {
     doing: "Starting",
     done: "started",
     call: "start",
+    operation: "start_profile",
 };
 
 const PROFILE_STOP: ProfileVerb = ProfileVerb {
     doing: "Stopping",
     done: "stopped",
     call: "stop",
+    operation: "stop_profile",
 };
 
 impl WorkerManager {
@@ -1804,41 +1807,6 @@ impl WorkerManager {
             .collect()
     }
 
-    async fn admin_fan_out<K, N, F, Fut>(
-        workers: Vec<Arc<dyn Worker>>,
-        name: N,
-        op: F,
-    ) -> (Vec<K>, Vec<(K, String)>)
-    where
-        N: Fn(&dyn Worker) -> K,
-        F: Fn(Arc<dyn Worker>) -> Fut,
-        Fut: Future<Output = WorkerResult<()>>,
-    {
-        let futures: Vec<_> = workers
-            .into_iter()
-            .map(|worker| {
-                let key = name(worker.as_ref());
-                let fut = op(worker);
-                async move { (key, fut.await) }
-            })
-            .collect();
-
-        let results: Vec<(K, WorkerResult<()>)> = stream::iter(futures)
-            .buffer_unordered(MAX_CONCURRENT)
-            .collect()
-            .await;
-
-        let mut successful = Vec::new();
-        let mut failed = Vec::new();
-        for (key, result) in results {
-            match result {
-                Ok(()) => successful.push(key),
-                Err(e) => failed.push((key, e.to_string())),
-            }
-        }
-        (successful, failed)
-    }
-
     fn admin_target_workers<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         url_filter: Option<&str>,
@@ -2191,40 +2159,60 @@ impl WorkerManager {
         (result, successful_keys)
     }
 
-    /// Start a profiling run on all workers, or only on the one matching `worker_url`.
+    /// Start a profiling run on all workers, or only on the one matching `worker_url`; the result
+    /// names workers by redacted URL.
     pub async fn start_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         options: &ProfileOptions,
         worker_url: Option<&str>,
     ) -> ProfileResult {
         let options = options.clone();
-        Self::admin_profile(worker_registry, worker_url, &PROFILE_START, move |w| {
-            let options = options.clone();
-            async move { w.start_profile(&options).await }
-        })
+        let zmq_options = options.clone();
+        Self::admin_profile(
+            worker_registry,
+            worker_url,
+            &PROFILE_START,
+            move |w| {
+                let options = options.clone();
+                async move { w.start_profile(&options).await }
+            },
+            move |c| {
+                let options = zmq_options.clone();
+                async move { c.start_profile(&options).await }
+            },
+        )
         .await
     }
 
-    /// Stop the in-flight profiling run on all workers, or only on the one matching `worker_url`.
+    /// Stop the in-flight profiling run on all workers, or only on the one matching `worker_url`;
+    /// the result names workers by redacted URL.
     pub async fn stop_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         worker_url: Option<&str>,
     ) -> ProfileResult {
-        Self::admin_profile(worker_registry, worker_url, &PROFILE_STOP, |w| async move {
-            w.stop_profile().await
-        })
+        Self::admin_profile(
+            worker_registry,
+            worker_url,
+            &PROFILE_STOP,
+            |w| async move { w.stop_profile().await },
+            |c| async move { c.stop_profile().await },
+        )
         .await
     }
 
-    async fn admin_profile<G: Generation, F, Fut>(
+    async fn admin_profile<G, F, Fut, Z, ZFut>(
         worker_registry: &WorkerRegistry<G>,
         worker_url: Option<&str>,
         verb: &ProfileVerb,
         op: F,
+        zmq_op: Z,
     ) -> ProfileResult
     where
+        G: Generation,
         F: Fn(Arc<dyn Worker>) -> Fut,
         Fut: Future<Output = WorkerResult<()>>,
+        Z: Fn(Arc<dyn EngineConnection>) -> ZFut,
+        ZFut: Future<Output = Result<AdminAnswer, tonic::Status>>,
     {
         let workers = Self::admin_target_workers(worker_registry, worker_url);
         let total_workers = workers.len();
@@ -2245,7 +2233,81 @@ impl WorkerManager {
 
         info!("{} profiling on {} workers", verb.doing, total_workers);
 
-        let (successful, failed) = Self::admin_fan_out(workers, |w| w.url().to_string(), op).await;
+        let mut direct = Vec::with_capacity(workers.len());
+        let mut zmq = HashMap::new();
+        let mut failed = Vec::new();
+        for worker in workers {
+            if matches!(worker.connection_mode(), ConnectionMode::Zmq) {
+                let redacted = worker.redacted_url().to_string();
+                let raw = worker.url().to_string();
+                match worker
+                    .engine_connection()
+                    .await
+                    .and_then(|conn| admin_backend_client(&raw, verb.operation, conn))
+                {
+                    Ok(client) => {
+                        let key = Arc::as_ptr(&client).cast::<()>().addr();
+                        zmq.entry(key)
+                            .or_insert_with(|| (client, Vec::new()))
+                            .1
+                            .push((redacted, raw));
+                    }
+                    Err(e) => {
+                        let err = e.display_redacted(&raw, &redacted);
+                        failed.push((redacted, err));
+                    }
+                }
+            } else {
+                direct.push(worker);
+            }
+        }
+
+        // Workers sharing one ZMQ connection share one profile call; all calls share MAX_CONCURRENT.
+        let operation = verb.operation;
+        let calls: Vec<_> = direct
+            .into_iter()
+            .map(|worker| {
+                let redacted = worker.redacted_url().to_string();
+                let raw = worker.url().to_string();
+                let fut = op(worker);
+                futures::future::Either::Left(async move {
+                    match fut.await {
+                        Ok(()) => (vec![redacted], Vec::new()),
+                        Err(e) => {
+                            let err = e.display_redacted(&raw, &redacted);
+                            (Vec::new(), vec![(redacted, err)])
+                        }
+                    }
+                })
+            })
+            .chain(zmq.into_values().map(|(client, ranks)| {
+                let fut = zmq_op(client);
+                futures::future::Either::Right(async move {
+                    let outcome = fut.await;
+                    let (mut ok, mut err) = (Vec::new(), Vec::new());
+                    for (redacted, raw) in ranks {
+                        match admin_grpc_result(&raw, operation, outcome.clone()) {
+                            Ok(()) => ok.push(redacted),
+                            Err(e) => {
+                                let msg = e.display_redacted(&raw, &redacted);
+                                err.push((redacted, msg));
+                            }
+                        }
+                    }
+                    (ok, err)
+                })
+            }))
+            .collect();
+
+        let outcomes: Vec<_> = stream::iter(calls)
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect()
+            .await;
+        let mut successful = Vec::new();
+        for (ok, err) in outcomes {
+            successful.extend(ok);
+            failed.extend(err);
+        }
 
         let message = if failed.is_empty() {
             format!(

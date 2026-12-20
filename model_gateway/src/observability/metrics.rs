@@ -31,7 +31,7 @@ use smg_worker::metrics::{
     series::{WorkerSeries, WorkerSeriesRecorder},
     writers::{
         describe_series as describe_worker_series, intern_string, KV_EVENT_APPLY_SECONDS,
-        KV_EVENT_LAG_SECONDS,
+        KV_EVENT_LAG_SECONDS, PD_ADMISSION_WINDOW,
     },
 };
 
@@ -764,7 +764,7 @@ pub(crate) fn init_metrics() {
         "PD dispatches shed because no decode admission slot freed in time"
     );
     describe_gauge!(
-        "smg_pd_admission_window",
+        PD_ADMISSION_WINDOW,
         "Running window the PD admission gate bounds a decode worker by; 0 when admission is off for that worker"
     );
 
@@ -2086,9 +2086,14 @@ impl Metrics {
 
     /// The PD gate claims slots against the decode worker's running window. When the engine
     /// reports none, the gate abstains for that worker and the gauge reads zero.
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `smg_worker::metrics::writers::Metrics::set_pd_admission_window`, which tracks \
+                plain-recorder cleanup on the worker's metric handles"
+    )]
     pub fn set_pd_admission_window(worker_url: &str, window: Option<u16>) {
         let worker = intern_string(worker_url);
-        gauge!("smg_pd_admission_window", "worker" => worker).set(window.map_or(0.0, f64::from));
+        gauge!(PD_ADMISSION_WINDOW, "worker" => worker).set(window.map_or(0.0, f64::from));
     }
 
     /// Set the number of requests SMG has admitted to a prefill worker.

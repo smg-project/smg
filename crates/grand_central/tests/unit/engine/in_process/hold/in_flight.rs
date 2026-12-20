@@ -845,7 +845,6 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
             }),
             4,
         );
-        spec.view.max_report_age_ms = Some(15_000);
         spec.admissions
             .get_mut("batch")
             .expect("batch admission")
@@ -1188,7 +1187,6 @@ async fn auto_share_preemption_weights_reported_credit_by_one() {
         }),
         4,
     );
-    spec.view.max_report_age_ms = Some(15_000);
     // `0.0` encodes `share: auto` on `Admission::share`.
     spec.admissions
         .get_mut("batch")
@@ -2212,17 +2210,12 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
         },
     );
     assert!(
-        turn4.as_mut().poll(&mut cx4).is_pending(),
-        "20-token ticket still waits until a restate drains the completed 40-token send"
-    );
-    woke4.0.store(false, Ordering::SeqCst);
-    let g4_2 = p4.guard(None);
-    assert_eq!(list4[0].load(), 2);
-    assert!(
         woke4.0.load(Ordering::SeqCst),
-        "combined first-fit restate must wake 20-token ticket (cost 45) when 40 tokens freed"
+        "completing request 1's 40-token send must wake 20-token ticket (cost 45)"
     );
     assert_eq!(turn4.as_mut().poll(&mut cx4), Poll::Ready(Turn::Now));
+    let g4_2 = p4.guard(None);
+    assert_eq!(list4[0].load(), 2);
     drop((
         place4(&tokens20, Some(t4)).expect("20-token ticket (cost 45) fits in 50 remaining room"),
         g4_2,
@@ -7221,6 +7214,68 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
     }
 }
 
+#[tokio::test]
+async fn completion_wake_does_not_scan_unrelated_unobservable_workers() {
+    use std::sync::atomic::AtomicUsize;
+
+    let raw = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let members = PublishedList::new(Arc::clone(&list));
+    let spec = random_spec(
+        1,
+        json!({
+            "single": [{
+                "limit": 1,
+                "metrics": [
+                    { "name": "sent.requests" },
+                    { "name": "sent.in_flight", "multiplier": 0.5 }
+                ]
+            }]
+        }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let place_on = |worker: &Arc<dyn Worker>, ticket: Option<Ticket>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                admits: Some(&admits),
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let mut p0 = place_on(&w0, None).expect("w0 fits");
+    p0.sent(Side::Single);
+    let mut p1 = place_on(&w1, None).expect("w1 fits");
+    p1.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+    else {
+        panic!("third request must wait while both workers are at 1/1");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let scans = Arc::new(AtomicUsize::new(0));
+    let scans_hook = Arc::clone(&scans);
+    at_the_unobservable_recheck(move |_| {
+        scans_hook.fetch_add(1, Ordering::SeqCst);
+    });
+    p0.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(woke.0.load(Ordering::SeqCst), "completion must wake ticket");
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    assert_eq!(
+        scans.load(Ordering::SeqCst),
+        0,
+        "completion wake must not invoke a fleet-wide unobservable worker scan"
+    );
+    drop((p0, p1, place_on(&w0, Some(ticket)).expect("turn places")));
+}
+
 fn two_model_spec(model_a: &str, a_limits: Value, model_b: &str, b_limits: Value) -> PolicySpec {
     serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
@@ -7651,4 +7706,160 @@ async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
         "wake_one must clear a stale WAITS flag when file.tickets is empty"
     );
     assert_eq!(rechecks.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_panicked() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::engine::in_process::hold::{step, Step};
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "random" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 100,
+                        "metrics": [
+                            { "name": "sent.tokens", "multiplier": 1.0 },
+                            { "name": "sent.in_flight", "multiplier": 25.0 }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 4,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 100,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid mixed first-fit spec");
+    let engine = counting_hosted(&spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens40: Vec<u32> = (0..40).collect();
+    let tokens20: Vec<u32> = (0..20).collect();
+    let place = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let mut p1 = place(&tokens40, None).expect("40 tokens fit");
+    let g1 = p1.guard(None);
+    let rx = place(&tokens40, None).expect("transient booking crosses 100/100");
+    let start = tokio::time::Instant::now().into_std();
+    let doc = engine.in_force();
+    let room = doc.room("batch", MODEL, FIRST).expect("admission room");
+    let facts = RequestFacts {
+        model: MODEL,
+        priority: -100,
+        prompt_tokens: 20,
+        ..RequestFacts::default()
+    };
+    let Step::Answer(Decision::Queue(q1)) = step(
+        engine.under(&doc),
+        &room,
+        &facts,
+        FIRST,
+        None,
+        None,
+        start,
+        true,
+    ) else {
+        panic!("20-token ticket (cost 45) must queue at 130/100");
+    };
+    let t = Ticket {
+        id: q1.ticket,
+        max_wait_micros: q1.max_wait_micros,
+    };
+    let mut turn = pin!(engine.turn(t));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    drop(rx);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let armed_hook = Arc::clone(&armed);
+    let panicked_hook = Arc::clone(&panicked);
+    let _guard = on_worker_load(move |_| {
+        if armed_hook.load(Ordering::SeqCst) {
+            panicked_hook.fetch_add(1, Ordering::SeqCst);
+            panic_any("worker load panics during sizing");
+        }
+    });
+    let Step::Answer(Decision::Queue(q2)) = step(
+        engine.under(&doc),
+        &room,
+        &facts,
+        FIRST,
+        None,
+        None,
+        start,
+        true,
+    ) else {
+        panic!("sizing panic must hold arrival");
+    };
+    assert_eq!(panicked.load(Ordering::SeqCst), 1, "sizing read must panic");
+    engine.tickets.give_up(q2.ticket, &*doc, start);
+    assert!(
+        turn.as_mut().poll(&mut cx).is_pending(),
+        "cancelling t2 at the fixed instant must not grant t early"
+    );
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    woke.0.store(false, Ordering::SeqCst);
+
+    p1.ended(
+        Side::Single,
+        Outcome {
+            side: Side::Single,
+            served: WorkerId(0),
+            status: 200,
+            class: TransportClass::Ok,
+            ttft_micros: 0,
+            duration_micros: 0,
+            tokens_in: 40,
+            tokens_out: 0,
+            tokens_cached: 0,
+        },
+    );
+    assert!(
+        !woke.0.load(Ordering::SeqCst),
+        "completion must not wake starved ticket while worker load is panicked"
+    );
+    assert!(
+        turn.as_mut().poll(&mut cx).is_pending(),
+        "starved first-fit ticket must stay pending until a healthy restate"
+    );
+
+    armed.store(false, Ordering::SeqCst);
+    engine.sweep(tokio::time::Instant::now().into_std());
+    assert!(woke.0.load(Ordering::SeqCst), "healthy restate must wake t");
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((
+        place(&tokens20, Some(t)).expect("t places after healthy restate"),
+        g1,
+        p1,
+    ));
 }

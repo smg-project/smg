@@ -2104,9 +2104,9 @@ struct IntegrationArgs {
     mesh_port: u16,
 
     /// Where to join, as `ip:port` of other members' mesh listeners, space- or
-    /// comma-separated. In its first rounds the node dials each entry once, unless
-    /// it holds a live member there already. After that, while it holds no live
-    /// member, the entries are dialed in turn under the retry backoff. On
+    /// comma-separated. Each entry is dialed under its retry backoff until it
+    /// answers live or a live member is held there, even while other members
+    /// are live; with no live member, all entries are dialed in turn. On
     /// Kubernetes `--router-selector` finds the members instead.
     #[arg(long, num_args = 0.., value_delimiter = ',')]
     mesh_peer_urls: Vec<String>,

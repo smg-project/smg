@@ -622,7 +622,7 @@ It reads its parameters there, and it can ask three things more.
 | Call | What it hands |
 |---|---|
 | `build.dispatch_credit()` | The profile's tally of sends, a `DispatchCredit`. |
-| `build.load_report_reader()` | The view's reading of a load report, a `LoadReportReader`. |
+| `build.load_report_reader()` | A reading of a row's load report, a `LoadReportReader`. |
 | `build.signal_column(name)` | The column of a signal the spec declares. [Named signals](#named-signals) covers it. |
 
 **The tally of sends.**
@@ -674,11 +674,7 @@ It reads its parameters there, and it can ask three things more.
 - A scorer keeps the `LoadReportReader` value, opens one pass a decision with `pass(facts)` and asks `of(row)` for a row's report.
   A filter calls `read(facts, row)` in `keep`.
 
-- Under `view.max_report_age_ms` a report older than the limit reads as none, as it does for the built-in scorers.
-  A report exactly at the limit is still read.
-
-- A spec that sets no limit reads every report.
-  A stage that reads `row.load` itself gets the report at any age.
+- It reads a row's report at any age: the report that a stage that reads `row.load` itself gets.
 
 ### Named signals
 

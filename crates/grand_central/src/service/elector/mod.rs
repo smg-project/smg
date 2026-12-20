@@ -742,10 +742,14 @@ impl Elector {
     }
 
     /// Returns true on success or if a reread finds a release at or above our term, false otherwise
-    /// (including when we held nothing); on error the record is kept for retry.
+    /// (including when nothing is held or pending); on error the record is kept for retry.
     pub fn release(&mut self) -> Result<bool, ElectError> {
-        let Some(mine) = self.held.clone() else {
-            return Ok(false);
+        let mine = match self.held.clone() {
+            Some(mine) => mine,
+            None => match self.pending_take()? {
+                Some(mine) => mine,
+                None => return Ok(false),
+            },
         };
         // Close the fence before the write: a landed release can let another replica take.
         self.fence.set(mine.term, mine.take(), None);
@@ -771,8 +775,9 @@ impl Elector {
                 self.held = None;
                 self.attempted = None;
                 self.opens = None;
+                let at = self.latest();
                 if let Some(observation) = &mut self.observed {
-                    observation.since = observation.since.max(Instant::now());
+                    observation.since = observation.since.max(at);
                     observation.record = released;
                     observation.pending = false;
                 }
@@ -798,6 +803,42 @@ impl Elector {
                 }
             }
         }
+    }
+
+    fn pending_take(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        let attempted = self
+            .attempted
+            .as_ref()
+            .filter(|record| !record.is_released())
+            .cloned();
+        let pending = self
+            .observed
+            .as_ref()
+            .filter(|seen| seen.pending)
+            .map(|seen| seen.record.clone());
+        if attempted.is_none() && pending.is_none() {
+            return Ok(None);
+        }
+        let stored = self.read_lease()?;
+        self.observe_again(stored.as_ref());
+        let Some(mine) = stored.filter(|stored| {
+            !stored.is_released()
+                && (attempted.as_ref() == Some(stored) || pending.as_ref() == Some(stored))
+        }) else {
+            return Ok(None);
+        };
+        self.waits |= !self.alone && matches!(self.backend, Backend::Files { .. });
+        self.opens = Some(self.opening(self.waits, self.latest()));
+        self.took();
+        let at = self.stepped.unwrap_or_else(Instant::now);
+        self.hold = Some(self.hold.map_or(at, |until| until.max(at)));
+        self.started = false;
+        if self.attempted.as_ref() == Some(&mine) {
+            self.attempted = None;
+        }
+        self.attempted_sync = None;
+        self.held = Some(mine.clone());
+        Ok(Some(mine))
     }
 
     /// Returns true only for a release, never for raising its term.
@@ -879,12 +920,33 @@ impl Elector {
         current: Option<LeaseRecord>,
         mine: &LeaseRecord,
     ) -> Result<TickOutcome, ElectError> {
+        let mut target = mine.clone();
+        if current.as_ref() != Some(&target) {
+            match (current, self.attempted.take()) {
+                (Some(stored), Some(attempted)) if stored == attempted && !stored.is_released() => {
+                    self.held = Some(stored.clone());
+                    target = stored;
+                }
+                (Some(stored), _) if stored.is_released() && stored.term >= target.term => {
+                    self.held = None;
+                    self.opens = None;
+                    self.fence.set(target.term, target.take(), None);
+                    return Ok(TickOutcome::Waiting {
+                        term: self.highest_term(),
+                    });
+                }
+                (current, _) => return Ok(self.lose(target.term, current)),
+            }
+        }
         if self.release()? {
             return Ok(TickOutcome::Waiting {
                 term: self.highest_term(),
             });
         }
-        Ok(self.lose(mine.term, current.filter(|record| record != mine)))
+        Ok(self.lose(
+            target.term,
+            self.observed().cloned().filter(|record| record != &target),
+        ))
     }
 
     fn wrote(&self, record: &LeaseRecord) -> bool {

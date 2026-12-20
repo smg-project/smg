@@ -3329,4 +3329,294 @@ mod openapi_admin_schema_tests {
         }
         ctx.shutdown().await;
     }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub servers live for the duration of the test process"
+    )]
+    async fn profile_routes_redact_worker_urls_in_206_responses_and_match_openapi_schemas() {
+        use std::{sync::Arc, time::Duration};
+
+        use axum::{routing::post, Router};
+        use openai_protocol::{
+            model_card::ModelCard,
+            worker::{ConnectionMode, HealthCheckConfig},
+        };
+        use smg::routers::grpc::backend_client::BasicWorkerBuilder;
+        use smg_worker::identity::basic::WorkerType;
+        use tokio::sync::watch;
+
+        async fn spawn_profile_stub(status: StatusCode) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route("/start_profile", post(move || async move { status }))
+                .route("/stop_profile", post(move || async move { status }));
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        }
+
+        let doc = serde_json::to_value(openapi_gen::document().expect("openapi doc"))
+            .expect("serialize openapi doc");
+        let ok_base = spawn_profile_stub(StatusCode::OK).await;
+        let fail_base = spawn_profile_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let ok_addr = ok_base.strip_prefix("http://").unwrap();
+        let fail_addr = fail_base.strip_prefix("http://").unwrap();
+        let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+        let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
+
+        let mut config = RouterConfig::builder()
+            .regular_mode(vec![])
+            .round_robin_policy()
+            .host("127.0.0.1")
+            .port(4398)
+            .request_timeout_secs(60)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        config.health_check.disable_health_check = true;
+        let ctx = AppTestContext::new_with_config(config, vec![]).await;
+        for url in [&ok_url, &fail_url] {
+            let worker = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new("llama"))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Http)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            ctx.app_context.worker_registry.register(worker).unwrap();
+        }
+        let app = ctx.create_app();
+
+        for path in ["/start_profile", "/stop_profile"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::empty())
+                .expect("profile request");
+            let resp = app.clone().oneshot(req).await.expect("206 response");
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{path}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body bytes");
+            let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            for secret in ["user:", "oksecret", "qok", "admin:", "failsecret", "qfail"] {
+                assert!(
+                    !raw_text.contains(secret),
+                    "{path} 206 leaked `{secret}`: {raw_text}"
+                );
+            }
+            let body: Value = serde_json::from_str(&raw_text).expect("json body");
+            assert_eq!(
+                body["successful"],
+                serde_json::json!([format!("http://***@{ok_addr}")]),
+                "{path}"
+            );
+            assert_eq!(
+                body["failed"][0]["worker"],
+                serde_json::json!(format!("http://***@{fail_addr}")),
+                "{path}"
+            );
+            check_route_response(&doc, path, StatusCode::PARTIAL_CONTENT, &body, path)
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let targeted = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "url": fail_url }).to_string(),
+                ))
+                .expect("targeted profile request");
+            let resp = app.clone().oneshot(targeted).await.expect("targeted 206");
+            assert_eq!(
+                resp.status(),
+                StatusCode::PARTIAL_CONTENT,
+                "{path} targeted"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body bytes");
+            let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            for secret in ["admin:", "failsecret", "qfail"] {
+                assert!(
+                    !raw_text.contains(secret),
+                    "{path} targeted 206 leaked `{secret}`: {raw_text}"
+                );
+            }
+            let body: Value = serde_json::from_str(&raw_text).expect("json body");
+            assert_eq!(body["successful"], serde_json::json!([]), "{path} targeted");
+            assert_eq!(
+                body["failed"][0]["worker"],
+                serde_json::json!(format!("http://***@{fail_addr}")),
+                "{path} targeted"
+            );
+            check_route_response(&doc, path, StatusCode::PARTIAL_CONTENT, &body, "targeted")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let missing = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "url": "http://user:misssecret@missing:8000?token=qmiss" })
+                        .to_string(),
+                ))
+                .expect("missing profile request");
+            let resp = app.clone().oneshot(missing).await.expect("missing 404");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} missing");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body bytes");
+            let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            for secret in ["misssecret", "qmiss"] {
+                assert!(
+                    !raw_text.contains(secret),
+                    "{path} 404 leaked `{secret}`: {raw_text}"
+                );
+            }
+            let body: Value = serde_json::from_str(&raw_text).expect("json body");
+            check_route_response(&doc, path, StatusCode::NOT_FOUND, &body, "missing")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+        }
+
+        let digit_host_url = "http://pebble@2130706433";
+        for path in ["/start_profile", "/stop_profile"] {
+            let mut cfg = RouterConfig::builder()
+                .regular_mode(vec![])
+                .round_robin_policy()
+                .host("127.0.0.1")
+                .port(4397)
+                .request_timeout_secs(60)
+                .worker_startup_timeout_secs(5)
+                .worker_startup_check_interval_secs(1)
+                .max_concurrent_requests(64)
+                .queue_timeout_secs(60)
+                .build_unchecked();
+            cfg.health_check.disable_health_check = true;
+            let removal_ctx = AppTestContext::new_with_config(cfg, vec![]).await;
+            let (removed_tx, removed_rx) = watch::channel::<Option<bool>>(None);
+
+            let digit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let digit_addr = digit_listener.local_addr().unwrap();
+            let digit_rx = removed_rx.clone();
+            let digit_app = Router::new().route(
+                path,
+                post(move || {
+                    let mut rx = digit_rx.clone();
+                    async move {
+                        let _ = rx.wait_for(Option::is_some).await;
+                        StatusCode::OK
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(digit_listener, digit_app).await;
+            });
+            let digit_stub = format!("http://{digit_addr}");
+            removal_ctx
+                .app_context
+                .worker_registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(digit_host_url)
+                        .model(ModelCard::new("llama"))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Http)
+                        .http_request_base_url(&digit_stub)
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        })
+                        .build(),
+                ))
+                .unwrap();
+
+            let reg_for_hook = Arc::clone(&removal_ctx.app_context.worker_registry);
+            let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hook_addr = hook_listener.local_addr().unwrap();
+            let hook_app = Router::new().route(
+                path,
+                post(move || {
+                    let reg = Arc::clone(&reg_for_hook);
+                    let tx = removed_tx.clone();
+                    async move {
+                        let _ = tx.send(Some(reg.remove_by_url(digit_host_url).is_some()));
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(hook_listener, hook_app).await;
+            });
+            let hook_url = format!("http://{hook_addr}");
+            removal_ctx
+                .app_context
+                .worker_registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(&hook_url)
+                        .model(ModelCard::new("llama"))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Http)
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        })
+                        .build(),
+                ))
+                .unwrap();
+
+            let resp = tokio::time::timeout(
+                Duration::from_secs(10),
+                removal_ctx.create_app().oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("removal profile request"),
+                ),
+            )
+            .await
+            .expect("profile removal request must not stall")
+            .expect("removal 206");
+            assert_eq!(
+                *removed_rx.borrow(),
+                Some(true),
+                "{path}: hook must remove digit-host worker during fan-out"
+            );
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{path} removal");
+            assert!(removal_ctx
+                .app_context
+                .worker_registry
+                .get_by_url(digit_host_url)
+                .is_none());
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body bytes");
+            let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            assert!(
+                !raw_text.contains("pebble"),
+                "{path} removal 206 leaked `pebble`: {raw_text}"
+            );
+            let body: Value = serde_json::from_str(&raw_text).expect("json body");
+            assert_eq!(
+                body["successful"],
+                serde_json::json!(["http://***@2130706433"]),
+                "{path} removal"
+            );
+            assert_eq!(body["failed"][0]["worker"], serde_json::json!(hook_url));
+            check_route_response(&doc, path, StatusCode::PARTIAL_CONTENT, &body, "removal")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+            removal_ctx.shutdown().await;
+        }
+        ctx.shutdown().await;
+    }
 }

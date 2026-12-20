@@ -358,7 +358,8 @@ impl Encoders {
             Some(Owed::Counts(send)) => send,
             _ => return None,
         };
-        release(named);
+        named.one = false;
+        let _ = ROOM.try_with(|slot| slot.replace(Some(named)));
         Some(send)
     }
 

@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicUsize, Ordering as AtomicOrdering},
-    Mutex,
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Mutex,
+    },
 };
 
 use axum::http::{header::RETRY_AFTER, StatusCode};
@@ -38,7 +41,7 @@ async fn admit_alone(
 }
 
 fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
-    let mut labels = std::collections::HashMap::new();
+    let mut labels = HashMap::new();
     if let Some(window) = window {
         labels.insert("max_running_requests".to_string(), window.to_string());
     }
@@ -508,9 +511,14 @@ async fn an_unreported_window_is_announced_and_published_as_zero() {
     let logs = every_line();
     use crate::observability::metrics::test_support::render_with_recorder;
 
+    let registry = Arc::new(WorkerRegistry::new());
+    let w_open = decode_worker("grpc://127.0.0.1:9907", None);
+    let w_bound = decode_worker("grpc://127.0.0.1:9908", Some(64));
+    registry.register(Arc::clone(&w_open));
+    registry.register(Arc::clone(&w_bound));
     let rendered = render_with_recorder(|| {
-        announce_decode_window(decode_worker("grpc://127.0.0.1:9907", None).as_ref());
-        announce_decode_window(decode_worker("grpc://127.0.0.1:9908", Some(64)).as_ref());
+        announce_decode_window(&registry, &w_open);
+        announce_decode_window(&registry, &w_bound);
     });
     logs.assert(|lines: &[&str]| {
         let warned: Vec<&&str> = lines
@@ -546,13 +554,15 @@ async fn an_unreported_window_is_announced_and_published_as_zero() {
 fn a_window_a_record_states_moves_the_gauge() {
     use crate::observability::metrics::test_support::render_with_recorder;
 
+    let registry = Arc::new(WorkerRegistry::new());
     let decode = decode_worker("grpc://127.0.0.1:9910", None);
+    registry.register(Arc::clone(&decode));
     let rendered = render_with_recorder(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("a runtime");
         runtime.block_on(async {
-            announce_decode_window(decode.as_ref());
+            announce_decode_window(&registry, &decode);
             decode.record_running_window(&stating(8));
             tokio::task::yield_now().await;
         });
@@ -568,15 +578,18 @@ fn a_window_a_record_states_moves_the_gauge() {
 fn the_gauge_follows_the_window_of_a_rebuilt_decode() {
     use crate::observability::metrics::test_support::render_with_recorder;
 
+    let registry = Arc::new(WorkerRegistry::new());
     let decode = decode_worker("grpc://127.0.0.1:9911", None);
     let rendered = render_with_recorder(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("a runtime");
         runtime.block_on(async {
-            announce_decode_window(decode.as_ref());
+            registry.register(Arc::clone(&decode));
+            announce_decode_window(&registry, &decode);
             let rebuilt: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&decode).build());
-            follow_rebuilt_decode_window(rebuilt.as_ref());
+            registry.register_or_replace(Arc::clone(&rebuilt));
+            follow_rebuilt_decode_window(&registry, &rebuilt);
             rebuilt.record_running_window(&stating(8));
             tokio::task::yield_now().await;
         });
@@ -604,7 +617,9 @@ fn only_decode_workers_are_announced() {
             .health_config(no_health_check())
             .build(),
     );
-    let rendered = render_with_recorder(|| announce_decode_window(prefill.as_ref()));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&prefill));
+    let rendered = render_with_recorder(|| announce_decode_window(&registry, &prefill));
     assert!(!logs.contain("PD admission is off"));
     assert!(!rendered.contains("smg_pd_admission_window{"), "{rendered}");
 }
@@ -1014,4 +1029,408 @@ async fn wait_histogram_and_queued_gauge_track_held_requests() {
 
     drop(admitted_a);
     drop(holder_b);
+}
+
+#[test]
+fn http_decode_worker_reports_admission_off_without_warning() {
+    use crate::observability::{
+        logging::test_support::every_line, metrics::test_support::render_with_recorder,
+    };
+
+    let logs = every_line();
+    let http_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9919")
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Http)
+            .label("max_running_requests", "32")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&http_decode));
+    assert_eq!(admission_window(http_decode.as_ref()), None);
+    let rendered = render_with_recorder(|| announce_decode_window(&registry, &http_decode));
+    assert!(!logs.contain("PD admission is off for this decode worker"));
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9919\""))
+        .unwrap_or_else(|| panic!("no window gauge:\n{rendered}"));
+    assert!(line.ends_with(" 0"), "{line}");
+}
+
+#[test]
+fn followed_decode_windows_drain_tracks_incarnations_changes_removals_and_role_flips() {
+    use std::collections::BTreeMap;
+
+    use smg_grand_central::{
+        engine::{Role, WireModes},
+        store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts, WorkerPatch},
+    };
+    use smg_worker::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    use crate::observability::logging::test_support::every_line;
+
+    const URL: &str = "grpc://127.0.0.1:9921";
+    let logs = every_line();
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    let objects = Objects::new(Arc::clone(&registry));
+    let store = MemoryStore::new();
+    let followed = FollowedDecodeWindows::new(&registry, false);
+
+    let facts = |role: Role, incarnation: u64, window: Option<u16>| WorkerFacts {
+        key: URL.to_owned(),
+        engine: URL.to_owned(),
+        incarnation,
+        role,
+        wire_modes: WireModes::GRPC,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        labels: window
+            .map(|w| BTreeMap::from([("max_running_requests".to_owned(), w.to_string())]))
+            .unwrap_or_default(),
+        health: HealthPolicy {
+            probes: false,
+            ..HealthPolicy::default()
+        },
+        ..WorkerFacts::default()
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        let render = || {
+            let mut out = String::new();
+            series.render_into(&mut out);
+            out
+        };
+
+        let row1 = objects
+            .upsert(&store, facts(Role::Decode, 1, None), Registrant::Control)
+            .expect("row1 upsert")
+            .id();
+        followed.drain(&registry, &objects);
+        assert!(
+            render().contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 0")),
+            "{}",
+            render()
+        );
+        assert_eq!(followed.warned_rows.lock().len(), 1);
+
+        let rev = objects.read_row(row1).expect("row1").revision;
+        objects
+            .patch(
+                &store,
+                row1,
+                WorkerPatch {
+                    labels: Some(BTreeMap::from([(
+                        "max_running_requests".to_owned(),
+                        "24".to_owned(),
+                    )])),
+                    ..WorkerPatch::default()
+                },
+                rev,
+            )
+            .expect("relabel row1");
+        followed.drain(&registry, &objects);
+        assert!(
+            render().contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 24")),
+            "{}",
+            render()
+        );
+
+        objects
+            .upsert(&store, facts(Role::Decode, 2, None), Registrant::Control)
+            .expect("row2 incarnation");
+        followed.drain(&registry, &objects);
+        assert!(
+            render().contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 0")),
+            "{}",
+            render()
+        );
+        assert_eq!(
+            followed.warned_rows.lock().len(),
+            1,
+            "superseded row1 must be pruned from warned_rows"
+        );
+
+        let prefill_row = objects
+            .upsert(&store, facts(Role::Prefill, 3, None), Registrant::Control)
+            .expect("role flip to prefill")
+            .id();
+        followed.drain(&registry, &objects);
+        assert!(
+            !render().contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}}")),
+            "{}",
+            render()
+        );
+        assert!(followed.warned_rows.lock().is_empty());
+
+        let rev = objects.read_row(prefill_row).expect("prefill").revision;
+        objects
+            .remove(&store, prefill_row, rev)
+            .expect("remove prefill");
+        followed.drain(&registry, &objects);
+    });
+
+    logs.assert(|lines: &[&str]| {
+        let warns = lines
+            .iter()
+            .filter(|line| {
+                line.contains("PD admission is off for this decode worker") && line.contains(URL)
+            })
+            .count();
+        if warns == 2 {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected 2 warnings (row1 and row2) for {URL}, got {warns}"
+            ))
+        }
+    });
+}
+
+#[test]
+fn delayed_non_decode_rebuild_does_not_clear_newer_decoders_gauge() {
+    use smg_worker::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    const URL: &str = "grpc://127.0.0.1:9922";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let stale_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let newer_decode = decode_worker(URL, Some(64));
+    let registry = Arc::new(WorkerRegistry::new());
+    metrics::with_local_recorder(&recorder, || {
+        registry.register(Arc::clone(&stale_prefill));
+        registry.register_or_replace_clearing_drain(Arc::clone(&newer_decode));
+        announce_decode_window(&registry, &newer_decode);
+
+        follow_rebuilt_decode_window(&registry, &stale_prefill);
+
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        assert!(
+            rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 64")),
+            "stale non-decode rebuild must not clear a newer decoder's gauge:\n{rendered}"
+        );
+    });
+}
+
+#[test]
+fn local_role_changing_replacement_from_decode_to_prefill_clears_gauge() {
+    use smg_worker::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    const URL: &str = "grpc://127.0.0.1:9923";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let decode = decode_worker(URL, Some(16));
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    metrics::with_local_recorder(&recorder, || {
+        registry.register(Arc::clone(&decode));
+        announce_decode_window(&registry, &decode);
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        assert!(
+            rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 16")),
+            "{rendered}"
+        );
+
+        registry.register_or_replace_clearing_drain(Arc::clone(&prefill));
+        announce_decode_window(&registry, &prefill);
+
+        rendered.clear();
+        series.render_into(&mut rendered);
+        assert!(
+            !rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}}")),
+            "role-changing replacement away from Decode must clear the gauge:\n{rendered}"
+        );
+    });
+}
+
+#[test]
+fn queued_load_window_move_does_not_recreate_gauge_after_role_change_to_prefill() {
+    use smg_worker::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    const URL: &str = "grpc://127.0.0.1:9924";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let decode = decode_worker(URL, None);
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    metrics::with_local_recorder(&recorder, || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime");
+        runtime.block_on(async {
+            registry.register(Arc::clone(&decode));
+            announce_decode_window(&registry, &decode);
+            decode.record_running_window(&stating(8));
+            registry.register_or_replace_clearing_drain(Arc::clone(&prefill));
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        });
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        assert!(
+            !rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}}")),
+            "queued window move must not recreate gauge after role change:\n{rendered}"
+        );
+    });
+}
+
+#[test]
+fn stale_decode_announce_and_rebuild_do_not_recreate_gauge_after_role_change() {
+    use smg_worker::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    const URL: &str = "grpc://127.0.0.1:9925";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let stale_decode = decode_worker(URL, Some(64));
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    metrics::with_local_recorder(&recorder, || {
+        registry.register(Arc::clone(&stale_decode));
+        registry.register_or_replace_clearing_drain(Arc::clone(&prefill));
+
+        follow_rebuilt_decode_window(&registry, &stale_decode);
+        announce_decode_window(&registry, &stale_decode);
+
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        assert!(
+            !rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}}")),
+            "stale decode publish must not recreate gauge after role change:\n{rendered}"
+        );
+    });
+}
+
+#[test]
+fn followed_decode_windows_drain_recovers_after_broadcast_lag() {
+    use smg_grand_central::{
+        engine::{Role, WireModes},
+        store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+    };
+    use smg_worker::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    use crate::observability::logging::test_support::every_line;
+
+    const URL: &str = "grpc://127.0.0.1:9926";
+    const CHURN_URL: &str = "grpc://127.0.0.1:9927";
+    let logs = every_line();
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    let objects = Objects::new(Arc::clone(&registry));
+    let store = MemoryStore::new();
+    let followed = FollowedDecodeWindows::new(&registry, false);
+
+    let decode_row = objects
+        .upsert(
+            &store,
+            WorkerFacts {
+                key: URL.to_owned(),
+                engine: URL.to_owned(),
+                incarnation: 1,
+                role: Role::Decode,
+                wire_modes: WireModes::GRPC,
+                models: vec!["m".to_owned()],
+                dp_size: 1,
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+        .expect("decode row")
+        .id();
+
+    let throwaway: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(CHURN_URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    for _ in 0..520 {
+        let id = registry
+            .register(Arc::clone(&throwaway))
+            .expect("throwaway registers");
+        registry.remove(&id);
+    }
+
+    metrics::with_local_recorder(&recorder, || {
+        followed.drain(&registry, &objects);
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        assert!(
+            rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 0")),
+            "lagged rescan must publish dropped decode window:\n{rendered}"
+        );
+    });
+    assert!(followed.warned_rows.lock().contains(&decode_row));
+    logs.assert(|lines: &[&str]| {
+        let warns = lines
+            .iter()
+            .filter(|line| {
+                line.contains("PD admission is off for this decode worker") && line.contains(URL)
+            })
+            .count();
+        if warns == 1 {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected 1 warning after lag recovery, got {warns}"
+            ))
+        }
+    });
 }
