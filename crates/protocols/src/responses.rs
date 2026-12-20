@@ -4600,25 +4600,27 @@ impl Normalizable for ResponsesRequest {
     /// 2. Apply parallel_tool_calls defaults
     /// 3. Apply store field defaults
     fn normalize(&mut self) {
-        let has_declared_tools = all_declared_tools(self).next().is_some();
+        if self.tool_choice.is_none() || self.parallel_tool_calls.is_none() {
+            let has_declared_tools = has_declared_tools(self);
 
-        // 1. Apply tool_choice defaults (preserve any caller-supplied value)
-        if self.tool_choice.is_none() {
-            if has_declared_tools {
-                self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto));
-            } else if self.tools.is_some()
-                && self.previous_response_id.is_none()
-                && self.conversation.is_none()
-            {
-                // A continuation can inherit inline tools. Leave its choice
-                // open until the backend has loaded the preceding turn.
-                self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
+            // 1. Apply tool_choice defaults (preserve any caller-supplied value)
+            if self.tool_choice.is_none() {
+                if has_declared_tools {
+                    self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto));
+                } else if self.tools.is_some()
+                    && self.previous_response_id.is_none()
+                    && self.conversation.is_none()
+                {
+                    // A continuation can inherit inline tools. Leave its choice
+                    // open until the backend has loaded the preceding turn.
+                    self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
+                }
             }
-        }
 
-        // 2. Apply default for parallel_tool_calls if tools are present
-        if self.parallel_tool_calls.is_none() && (self.tools.is_some() || has_declared_tools) {
-            self.parallel_tool_calls = Some(true);
+            // 2. Apply default for parallel_tool_calls if tools are present
+            if self.parallel_tool_calls.is_none() && (self.tools.is_some() || has_declared_tools) {
+                self.parallel_tool_calls = Some(true);
+            }
         }
 
         // 3. Ensure store defaults to true if not specified
@@ -4757,6 +4759,57 @@ pub fn validate_conversation_id(conv: &ConversationRef) -> Result<(), Validation
         ));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn any_valid_discovered_tool(tools: &[Value]) -> bool {
+    tools
+        .iter()
+        .any(|value| ResponseTool::deserialize(value).is_ok())
+}
+
+#[inline(never)]
+fn items_have_declared_tools(items: &[ResponseInputOutputItem]) -> bool {
+    items.iter().any(|item| match item {
+        ResponseInputOutputItem::AdditionalTools { tools, .. } => !tools.is_empty(),
+        ResponseInputOutputItem::ToolSearchOutput { tools, .. } => {
+            !tools.is_empty() && any_valid_discovered_tool(tools)
+        }
+        _ => false,
+    })
+}
+
+#[inline(never)]
+fn items_have_tool_source(items: &[ResponseInputOutputItem]) -> bool {
+    items.iter().any(|item| match item {
+        ResponseInputOutputItem::AdditionalTools { tools, .. } => !tools.is_empty(),
+        ResponseInputOutputItem::ToolSearchOutput { tools, .. } => !tools.is_empty(),
+        _ => false,
+    })
+}
+
+/// Whether `request` declares any top-level, inline, or valid discovered tool.
+fn has_declared_tools(request: &ResponsesRequest) -> bool {
+    if request.tools.as_deref().is_some_and(|t| !t.is_empty()) {
+        return true;
+    }
+    match &request.input {
+        ResponseInput::Items(items) => items_have_declared_tools(items),
+        ResponseInput::Text(_) => false,
+    }
+}
+
+/// Whether `request` carries any non-empty tool declaration source without
+/// deserializing discovered tool payloads.
+fn has_any_tool_source(request: &ResponsesRequest) -> bool {
+    if request.tools.as_deref().is_some_and(|t| !t.is_empty()) {
+        return true;
+    }
+    match &request.input {
+        ResponseInput::Items(items) => items_have_tool_source(items),
+        ResponseInput::Text(_) => false,
+    }
 }
 
 /// Iterate over top-level, inline, and discovered tool declarations.
@@ -5042,7 +5095,7 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
     //    hold for OpenAI's own models only; a self-hosted model passes these
     //    shapes through to the engine, whose grammar compiler decides what it
     //    can constrain (see `profile::is_openai_vendor_model`).
-    if is_openai_vendor_model(&request.model) {
+    if needs_openai_structured_output_rules(request) && is_openai_vendor_model(&request.model) {
         validate_openai_structured_output_rules(request)?;
     }
 
@@ -5056,27 +5109,44 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
     Ok(())
 }
 
+/// Whether `request` has a declared tool or a structured text format that
+/// `validate_openai_structured_output_rules` inspects.
+fn needs_openai_structured_output_rules(request: &ResponsesRequest) -> bool {
+    matches!(
+        request.text.as_ref().and_then(|t| t.format.as_ref()),
+        Some(
+            TextFormat::JsonSchema {
+                strict: Some(true),
+                ..
+            } | TextFormat::JsonObject
+        )
+    ) || has_any_tool_source(request)
+}
+
 /// The public OpenAI API's structured-output rules: a strict function schema
 /// (a top-level function's or a namespace member's) or a strict `json_schema`
 /// text format pins `additionalProperties: false` on every object node, and a
 /// `json_object` format needs the word "json" somewhere in the prompt
 /// (instructions or input text).
+#[inline(never)]
 fn validate_openai_structured_output_rules(
     request: &ResponsesRequest,
 ) -> Result<(), ValidationError> {
-    for (tool, _) in all_declared_tools(request) {
-        match tool.as_ref() {
-            ResponseTool::Function(function_tool) => {
-                validate_strict_function_schema(&function_tool.function)?;
-            }
-            ResponseTool::Namespace(namespace) => {
-                for member in &namespace.tools {
-                    if let NamespaceTool::Function(function_tool) = member {
-                        validate_strict_function_schema(&function_tool.function)?;
+    if has_any_tool_source(request) {
+        for (tool, _) in all_declared_tools(request) {
+            match tool.as_ref() {
+                ResponseTool::Function(function_tool) => {
+                    validate_strict_function_schema(&function_tool.function)?;
+                }
+                ResponseTool::Namespace(namespace) => {
+                    for member in &namespace.tools {
+                        if let NamespaceTool::Function(function_tool) = member {
+                            validate_strict_function_schema(&function_tool.function)?;
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
