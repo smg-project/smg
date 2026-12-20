@@ -124,12 +124,13 @@ impl ChargedHere {
         }
     }
 
-    /// The gateway gave request `id` up: its charge is no one's to claim.
+    /// The gateway gave request `id` up, counted as `end`: its charge is no one's to claim.
     #[cfg(feature = "controller")]
     pub(super) fn release(
         &mut self,
         id: u64,
         gateway: GatewayId,
+        end: TicketEnd,
         rooms: &impl Rooms,
         now: Instant,
     ) {
@@ -137,7 +138,12 @@ impl ChargedHere {
             return;
         }
         if let Some(mut paid) = self.0.remove(&id) {
-            paid.ended(rooms, TicketEnd::Client, now);
+            let until = if end == TicketEnd::Waited {
+                paid.deadline.min(now)
+            } else {
+                now
+            };
+            paid.ended(rooms, end, until);
         }
     }
 

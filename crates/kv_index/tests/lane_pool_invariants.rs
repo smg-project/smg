@@ -256,7 +256,7 @@ fn events_enqueued_while_worker_is_running_are_rescheduled_without_loss() {
 fn idle_lane_steals_from_busy_nonzero_lane_and_preserves_peer_hints() {
     assert_steal_from_serving_lane(2, 1, 0);
 
-    // Keep lane 1 blocked while lane 0 drains so clearing lane 0's bit cannot erase lane 1's bit.
+    // Start lane 1 first so setting or clearing lane 0's bit cannot erase lane 1's bit.
     let pool: LanePool<(), u32> = LanePool::new(LanePoolConfig {
         lanes: 3,
         max_workers: 4,
@@ -274,14 +274,14 @@ fn idle_lane_steals_from_busy_nonzero_lane_and_preserves_peer_hints() {
     std::thread::scope(|scope| {
         let release0 = gate0.release_on_drop();
         let release1 = gate1.release_on_drop();
-        let handle0 = scope.spawn(|| {
-            run_lane_pausing_first_apply(&pool, 0, &gate0, Some(2), |_, _| {});
-        });
         let handle1 = scope.spawn(|| {
             run_lane_pausing_first_apply(&pool, 1, &gate1, None, |_, _| {});
         });
-        assert!(gate0.wait_entered());
         assert!(gate1.wait_entered());
+        let handle0 = scope.spawn(|| {
+            run_lane_pausing_first_apply(&pool, 0, &gate0, Some(2), |_, _| {});
+        });
+        assert!(gate0.wait_entered());
         assert!(pool.has_stealable());
 
         drop(release0);
@@ -511,6 +511,22 @@ fn has_stealable_tracks_live_enqueues_and_partial_steals() {
     assert_eq!(pair.metrics().applied, 3);
     assert_eq!(pair.queued(), 0);
     assert!(!pair.has_stealable());
+
+    let stopped: LanePool<(), u32> = LanePool::new(LanePoolConfig {
+        lanes: 2,
+        max_workers: 2,
+        depth_cap: 8,
+        batch: 1,
+        steal_after: 0,
+    });
+    stopped.enqueue(0, 0, 1).unwrap();
+    stopped.enqueue(0, 0, 2).unwrap();
+    stopped.enqueue(0, 1, 3).unwrap();
+    assert_eq!(run_batches(&stopped, 0, 1), vec![(0, 1)]);
+    assert!(!stopped.has_stealable());
+    assert!(drain_lane(&stopped, 1).is_empty());
+    assert_eq!(stopped.metrics().steals, 0);
+    assert_eq!(stopped.queued(), 2);
 }
 
 #[test]
@@ -640,7 +656,7 @@ fn max_queued_samples_only_at_256_event_boundaries() {
 
     let multi: LanePool<(), u32> = LanePool::new(LanePoolConfig {
         lanes: 2,
-        max_workers: 1,
+        max_workers: 2,
         depth_cap: 512,
         batch: 3,
         steal_after: 0,
@@ -648,13 +664,16 @@ fn max_queued_samples_only_at_256_event_boundaries() {
     for event in 0..260 {
         multi.enqueue(1, 0, event).unwrap();
     }
+    for event in 0..3 {
+        multi.enqueue(0, 1, event).unwrap();
+    }
     assert_eq!(run_batches(&multi, 1, 85).len(), 255);
     assert_eq!(multi.metrics().applied, 255);
-    assert_eq!(multi.queued(), 5);
+    assert_eq!(multi.queued(), 8);
     assert_eq!(multi.metrics().max_queued, 0);
 
     assert_eq!(run_batches(&multi, 1, 1).len(), 3);
     assert_eq!(multi.metrics().applied, 258);
-    assert_eq!(multi.queued(), 2);
-    assert_eq!(multi.metrics().max_queued, 2);
+    assert_eq!(multi.queued(), 5);
+    assert_eq!(multi.metrics().max_queued, 5);
 }
