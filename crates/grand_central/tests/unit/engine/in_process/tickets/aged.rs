@@ -601,7 +601,11 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
             booked: Some((PART, 1))
         }
     );
-    assert!(aged, "admit_with_aged must keep aged headroom after close");
+    assert_eq!(
+        aged,
+        Some((Arc::from(MODEL), true)),
+        "admit_with_aged must keep aged headroom after close"
+    );
 
     let (passed, aged) =
         tickets.admit_with_aged(&again(-10, normal), spec.pool(), &spec, closed_at);
@@ -611,12 +615,16 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
             booked: Some((PART, 1))
         }
     );
-    assert!(!aged, "ordinary turn must not report aged after close");
+    assert_eq!(
+        aged,
+        Some((Arc::from(MODEL), false)),
+        "ordinary turn must not report aged after close"
+    );
 
     let (admitted, aged) =
         tickets.admit_with_aged(&again(-100, ungranted), spec.pool(), &spec, closed_at);
     assert!(matches!(admitted, Admitted::Closed { .. }));
-    assert!(!aged);
+    assert_eq!(aged, None);
     assert!(tickets.give_up(ungranted, &spec, closed_at));
     assert_eq!(
         ended(spec.pool()),
@@ -654,7 +662,7 @@ fn a_closed_starved_turn_has_no_reserved_headroom_on_a_later_document() {
     ));
     let (passed, aged) = tickets.admit_with_aged(&again(-100, low), after.pool(), &after, at_age);
     assert_eq!(passed, Admitted::Passed { booked: None });
-    assert!(!aged);
+    assert_eq!(aged, None);
     assert!(ended(after.pool()).is_empty());
 }
 
