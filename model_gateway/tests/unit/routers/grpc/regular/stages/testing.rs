@@ -1,14 +1,27 @@
 //! Test support for the regular stages: shared gateway components and a builder client on a mock
 //! engine.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
-use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use llm_tokenizer::{
+    chat_template::{ChatTemplateContentFormat, ChatTemplateParams},
+    traits::{
+        ChatTemplateOutput, Decoder, Encoder, Encoding, RendererCapabilities, SpecialTokens,
+        Tokenizer,
+    },
+    MockTokenizer, TokenizerRegistry,
+};
 use openai_protocol::{
-    chat::ChatCompletionRequest, model_card::ModelCard, worker::MmProcessingMode,
+    chat::ChatCompletionRequest,
+    model_card::ModelCard,
+    worker::{HealthCheckConfig, MmProcessingMode},
 };
 use smg_grpc_client::{vllm_proto, VllmEngineClient};
-use smg_worker::identity::basic::WorkerType;
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 use tokio::task::JoinHandle;
 
 use crate::routers::{
@@ -183,4 +196,236 @@ pub(crate) fn assert_fixed_request_plan(
     };
     assert_eq!(tag, FORCED_CALL_TAG);
     assert!(!first_token);
+}
+
+pub(crate) struct SwappingTokenizer {
+    inner: MockTokenizer,
+    on_first_capabilities: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl SwappingTokenizer {
+    pub(crate) fn new(
+        inner: MockTokenizer,
+        on_first_capabilities: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            inner,
+            on_first_capabilities: Mutex::new(Some(Box::new(on_first_capabilities))),
+        }
+    }
+}
+
+impl Encoder for SwappingTokenizer {
+    fn encode(&self, input: &str, add_special_tokens: bool) -> anyhow::Result<Encoding> {
+        self.inner.encode(input, add_special_tokens)
+    }
+
+    fn encode_batch(
+        &self,
+        inputs: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<Encoding>> {
+        self.inner.encode_batch(inputs, add_special_tokens)
+    }
+}
+
+impl Decoder for SwappingTokenizer {
+    fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> anyhow::Result<String> {
+        self.inner.decode(token_ids, skip_special_tokens)
+    }
+}
+
+impl Tokenizer for SwappingTokenizer {
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn get_special_tokens(&self) -> &SpecialTokens {
+        self.inner.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.inner.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        self.inner.id_to_token(id)
+    }
+
+    fn eos_token_ids(&self) -> &[u32] {
+        self.inner.eos_token_ids()
+    }
+
+    fn renderer_capabilities(&self) -> RendererCapabilities {
+        if let Some(callback) = self.on_first_capabilities.lock().expect("swap lock").take() {
+            callback();
+        }
+        self.inner.renderer_capabilities()
+    }
+
+    fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
+        self.inner.chat_template_content_format()
+    }
+
+    fn chat_template_content_format_for_request(
+        &self,
+        has_tools: bool,
+    ) -> ChatTemplateContentFormat {
+        self.inner
+            .chat_template_content_format_for_request(has_tools)
+    }
+
+    fn apply_chat_template(
+        &self,
+        messages: &[serde_json::Value],
+        params: ChatTemplateParams,
+    ) -> anyhow::Result<String> {
+        self.inner.apply_chat_template(messages, params)
+    }
+
+    fn apply_chat_template_with_encoding(
+        &self,
+        messages: &[serde_json::Value],
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+    ) -> anyhow::Result<ChatTemplateOutput> {
+        self.inner
+            .apply_chat_template_with_encoding(messages, params, assistant_prefix)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+pub(crate) fn tiny_png_base64() -> String {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(56, 56))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode 56x56 PNG");
+    STANDARD.encode(png)
+}
+
+pub(crate) struct MultimodalSwapFixture {
+    pub(crate) _dir_v1: tempfile::TempDir,
+    pub(crate) _dir_v2: tempfile::TempDir,
+    pub(crate) tokenizer_v1: Arc<dyn Tokenizer>,
+    pub(crate) config_registry: Arc<MultimodalConfigRegistry>,
+    pub(crate) swapped: Arc<AtomicBool>,
+    pub(crate) components: Arc<SharedComponents>,
+}
+
+pub(crate) async fn register_swapping_multimodal_model(
+    tokenizer_registry: &Arc<TokenizerRegistry>,
+    config_registry: &Arc<MultimodalConfigRegistry>,
+    worker_registry: &Arc<WorkerRegistry>,
+    model: &str,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Arc<dyn Tokenizer>,
+    Arc<AtomicBool>,
+) {
+    let dir_v1 = tempfile::tempdir().expect("v1 config dir");
+    std::fs::write(
+        dir_v1.path().join("config.json"),
+        r#"{"model_type": "qwen2_vl", "image_token_id": 151655}"#,
+    )
+    .expect("write v1 config");
+    let dir_v2 = tempfile::tempdir().expect("v2 config dir");
+    std::fs::write(
+        dir_v2.path().join("config.json"),
+        r#"{"model_type": "step3_vl", "image_token_id": 128080}"#,
+    )
+    .expect("write v2 config");
+
+    let source_v1 = dir_v1.path().to_str().expect("utf-8 v1 path").to_owned();
+    let source_v2 = dir_v2.path().to_str().expect("utf-8 v2 path").to_owned();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let tok_v2: Arc<dyn Tokenizer> =
+        Arc::new(MockTokenizer::new().with_tokens(&[("<im_patch>", 128080)]));
+
+    let registry_for_swap = Arc::clone(tokenizer_registry);
+    let config_for_swap = Arc::clone(config_registry);
+    let swapped_for_hook = Arc::clone(&swapped);
+    let model_name = model.to_owned();
+    let tokenizer_v1: Arc<dyn Tokenizer> = Arc::new(SwappingTokenizer::new(
+        MockTokenizer::new().with_tokens(&[("<|image_pad|>", 151655)]),
+        move || {
+            let removed = registry_for_swap.remove(&model_name);
+            assert!(removed.as_ref().is_some_and(|entry| entry.id == "tok-v1"));
+            config_for_swap.remove("tok-v1");
+            let replacement = Arc::clone(&tok_v2);
+            futures::FutureExt::now_or_never(registry_for_swap.load(
+                "tok-v2",
+                &model_name,
+                &source_v2,
+                || std::future::ready(Ok(replacement)),
+            ))
+            .expect("uncontended load completes on first poll")
+            .expect("register v2 tokenizer");
+            swapped_for_hook.store(true, Ordering::SeqCst);
+        },
+    ));
+
+    let loaded = Arc::clone(&tokenizer_v1);
+    tokenizer_registry
+        .load("tok-v1", model, &source_v1, || async move { Ok(loaded) })
+        .await
+        .expect("register v1 tokenizer");
+    worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:9831")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new(model))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .expect("register worker");
+
+    (dir_v1, dir_v2, tokenizer_v1, swapped)
+}
+
+pub(crate) async fn multimodal_swap_fixture(model: &str) -> MultimodalSwapFixture {
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let config_registry = Arc::new(MultimodalConfigRegistry::with_tokenizer_registry(
+        Arc::clone(&tokenizer_registry),
+    ));
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let (dir_v1, dir_v2, tokenizer_v1, swapped) = register_swapping_multimodal_model(
+        &tokenizer_registry,
+        &config_registry,
+        &worker_registry,
+        model,
+    )
+    .await;
+
+    let mut multimodal = MultimodalComponents::new(
+        Arc::clone(&config_registry),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .expect("multimodal components");
+    multimodal.processing = MmProcessingMode::Router;
+
+    let base = Arc::into_inner(components_over(tokenizer_registry, worker_registry))
+        .expect("unique components");
+    let components = Arc::new(SharedComponents {
+        multimodal: Some(Arc::new(multimodal)),
+        ..base
+    });
+    MultimodalSwapFixture {
+        _dir_v1: dir_v1,
+        _dir_v2: dir_v2,
+        tokenizer_v1,
+        config_registry,
+        swapped,
+        components,
+    }
 }
