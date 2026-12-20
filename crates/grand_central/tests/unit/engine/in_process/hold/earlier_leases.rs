@@ -1,12 +1,15 @@
 //! A word of a lease that is told behind a later document ends its request's booking in the
-//! lease's own document, while that document lives. The document in force never held the
-//! booking, and counts none of it.
+//! lease's own table, while that document lives or still holds a booking. The document in force
+//! never held the booking, and counts none of it.
 
 use std::{cell::Cell, rc::Rc, sync::mpsc, thread, time::Duration};
 
 use super::*;
 use crate::engine::{
-    framework::admission::booked::tests::{records, worker_on_reader},
+    framework::admission::{
+        at_the_in_flight_read,
+        booked::tests::{bookings_charged, records, worker_on_reader},
+    },
     in_process::{
         tests::{keeping_admitted, lookups},
         SpecHandle,
@@ -523,4 +526,133 @@ fn a_surviving_booking_table_leaves_the_index_once_its_last_booking_ends() {
         2,
         "empty gen 1 table is pruned at the next apply"
     );
+}
+
+#[test]
+fn a_load_panic_during_release_still_removes_the_record_and_prunes_the_table() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = |generation: u64| {
+        let ll = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let document = holding(stock("round_robin"), generation, ll, 8);
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
+    };
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1))));
+    let members = PublishedList::new(pool(1));
+    let place = || engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())));
+    let first = place().expect("room");
+    let (gone, on) = {
+        let earlier = engine.spec();
+        let admitted = earlier.engine().admitted().expect("admission");
+        (Arc::downgrade(admitted), worker_on_reader(admitted, 0))
+    };
+    assert_eq!(on(), 1);
+    engine.apply(spec(2)).expect("applies");
+    drop(place().expect("gen 2 drops gen 1"));
+    assert_eq!(gone.strong_count(), 0, "gen 1 Admitted was dropped");
+
+    at_the_in_flight_read(|| panic!("load read panics during release"));
+    drop(first);
+    assert_eq!(on(), 0, "booking tally cleared before rejudge panicked");
+
+    engine.apply(spec(3)).expect("applies");
+    assert_eq!(
+        kept_documents(engine),
+        2,
+        "gen 1 table pruned despite panic during release"
+    );
+}
+
+#[test]
+fn dropping_admitted_clears_auxiliary_maps_of_a_surviving_booking_table() {
+    let charged_singles = |generation: u64| {
+        let mut doc = singles(generation);
+        let rate =
+            json!([{ "by": "admission", "output_tokens_per_minute": 100_000, "mode": "enforce" }]);
+        doc.admissions.get_mut("batch").expect("batch").rate_limits =
+            serde_json::from_value(rate).expect("rate limits");
+        doc
+    };
+    let engine = hosted(&charged_singles(1));
+    let members = PublishedList::new(pool(1));
+    let place = || engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())));
+    let first = place().expect("room");
+    let (gone, table, on) = {
+        let earlier = engine.spec();
+        let admitted = earlier.engine().admitted().expect("admission");
+        let weak_table = Arc::downgrade(&admitted.shared_bookings());
+        assert_eq!(
+            bookings_charged(&weak_table.upgrade().expect("live")),
+            1,
+            "charge recorded beside booking"
+        );
+        (
+            Arc::downgrade(admitted),
+            weak_table,
+            worker_on_reader(admitted, 0),
+        )
+    };
+    engine
+        .apply(validated(&charged_singles(2)))
+        .expect("applies");
+    drop(place().expect("gen 2 drops gen 1"));
+    assert_eq!(gone.strong_count(), 0, "gen 1 Admitted was dropped");
+    {
+        let surviving = table.upgrade().expect("table survives for booked request");
+        assert_eq!(
+            bookings_charged(&surviving),
+            0,
+            "auxiliary charge maps cleared when Admitted dropped"
+        );
+        assert!(surviving.has_bookings(), "booking record preserved");
+    }
+    drop(first);
+    assert_eq!(on(), 0);
+    engine
+        .apply(validated(&charged_singles(3)))
+        .expect("applies");
+    assert_eq!(kept_documents(engine), 2);
+}
+
+#[test]
+fn a_pending_decode_retry_record_keeps_its_dropped_documents_table_alive() {
+    let engine = hosted(&pairs(1));
+    let sides = Sides::two();
+    let req = sides.request(true);
+    let mut pair = engine.place(&req).expect("room");
+    let (_, lease_id, _) = pair.listed_as().expect("pair holds a lease");
+    pair.sent(Side::Prefill);
+    let (gone, decode_on) = {
+        let earlier = engine.spec();
+        let admitted = earlier.engine().admitted().expect("admission");
+        (Arc::downgrade(admitted), worker_on_reader(admitted, 1))
+    };
+    assert_eq!(decode_on(), 1);
+    engine.apply(validated(&pairs(2))).expect("gen 2 applies");
+    drop(engine.place(&req).expect("gen 2 drops gen 1"));
+    assert_eq!(gone.strong_count(), 0, "gen 1 Admitted was dropped");
+    assert_eq!(pair.decode_again(&req), Ok(()));
+    assert_eq!(decode_on(), 0, "asked_by_call cleared decode pool");
+
+    engine.apply(validated(&pairs(3))).expect("gen 3 applies");
+    assert_eq!(
+        kept_documents(engine),
+        3,
+        "pools == 0 && asked record keeps gen 1 table alive"
+    );
+
+    engine
+        .bookings_of(1)
+        .expect("gen 1 table survived")
+        .books_again(Key::Lease(lease_id));
+    assert_eq!(
+        decode_on(),
+        1,
+        "books_again restored decode pool from surviving table"
+    );
+    drop(pair);
+    assert_eq!(decode_on(), 0);
+    engine.apply(validated(&pairs(4))).expect("gen 4 applies");
+    assert_eq!(kept_documents(engine), 2);
 }

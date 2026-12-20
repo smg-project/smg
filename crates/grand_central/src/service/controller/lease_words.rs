@@ -114,8 +114,8 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// limits' part of a single's end or release ([`Settles`]). [`tell`] makes it ahead of the word,
 /// so both end behind the word, and all the same where a stage's call unwinds the telling. A
 /// value made for the limits alone names no pool. A single's lease ends its one pool at every
-/// word; a pair's has [`PairEnds`]. The lease's own document is asked, by the generation named
-/// beside the lease's number: behind a later document the booking ends there while it lives.
+/// word; a pair's has [`PairEnds`]. The lease's own table is asked by generation: behind a later
+/// document the booking ends there while it lives or still holds bookings.
 struct Unbooks<'a>(&'a StoreSnapshot, (u64, LeaseId), u8, Option<Settles<'a>>);
 
 impl Drop for Unbooks<'_> {

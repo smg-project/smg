@@ -1484,7 +1484,7 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
 /// stands chosen books on to its send, and the load limit reads the pair
 /// until then ([`Bookings::books_again`]). The pair's own document is
 /// asked: behind a later document the part stands again there, while
-/// that document lives.
+/// that document lives or its table still holds the booking.
 ///
 /// [`Bookings::books_again`]: crate::engine::framework::admission::booked::Bookings::books_again
 pub(super) fn decode_stands_again(own: Loaded<'_, '_>, (generation, key): BookingKey) {

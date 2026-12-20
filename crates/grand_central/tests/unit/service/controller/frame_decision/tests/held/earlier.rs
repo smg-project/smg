@@ -1,5 +1,5 @@
 //! A word of a lease on file that is told behind a later document ends its request's booking in
-//! the lease's own document, while that document lives. The document in force never held it.
+//! the lease's own table, while that document lives or still holds a booking.
 
 use super::*;
 use crate::engine::framework::admission::{

@@ -519,8 +519,8 @@ pub(crate) fn ends_behind(held: &HeldDecision<'_>, said: Said) -> Option<(Key, u
     Some((booked(held.decision, held.lease)?, pools, leaves))
 }
 
-/// Ends what [`ends_behind`] found of a request's booking in `admitted`, its lease's own
-/// document's, as [`single`] and [`pair`] do. A dispatch ends its side's part with no send:
+/// Ends what [`ends_behind`] found of a request's booking in `bookings`, its lease's own
+/// document's table, as [`single`] and [`pair`] do. A dispatch ends its side's part with no send:
 /// the engine in force counts that send.
 #[cold]
 #[inline(never)]

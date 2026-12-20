@@ -719,7 +719,6 @@ impl LazyBookings {
         self.0.get_or_init(Arc::default)
     }
 
-    #[cfg(test)]
     pub(super) fn get(&self) -> Option<&Arc<Bookings>> {
         self.0.get()
     }
@@ -730,8 +729,8 @@ impl LazyBookings {
     }
 }
 
-/// What stands under one engine until the words of each request's lease
-/// end it, by the key of each one's request.
+/// Per-document booking table; only [`Admitted`] inserts records, while `&Bookings` only settles
+/// or restores existing ones.
 #[derive(Debug, Default)]
 pub(crate) struct Bookings([Mutex<Standing>; SHARDS]);
 
@@ -743,8 +742,23 @@ impl Bookings {
         &self.0[at % SHARDS]
     }
 
-    pub(crate) fn has_bookings(&self) -> bool {
+    pub(in crate::engine) fn has_bookings(&self) -> bool {
         self.0.iter().any(|shard| !shard.lock().booked.is_empty())
+    }
+
+    pub(super) fn clear_auxiliary(&self) {
+        for shard in &self.0 {
+            let _old = {
+                let mut s = shard.lock();
+                (
+                    std::mem::take(&mut s.charged),
+                    std::mem::take(&mut s.chosen),
+                    std::mem::take(&mut s.asked),
+                    #[cfg(feature = "controller")]
+                    std::mem::take(&mut s.outs),
+                )
+            };
+        }
     }
 }
 
@@ -884,14 +898,13 @@ impl Admitted {
             return false;
         };
         let booking = record.get_mut();
-        let moved = booking.sent(pool, went, sent, |member| {
-            self.sent_beside(went, sent.0, sent.1, member);
-        });
         booking.asked = false;
-        if booking.pools == 0 {
-            record.remove();
+        let beside = |member: &Arc<Since>| self.sent_beside(went, sent.0, sent.1, member);
+        if booking.pools & !pool == 0 {
+            record.remove().sent(pool, went, sent, beside)
+        } else {
+            booking.sent(pool, went, sent, beside)
         }
-        moved
     }
 
     /// The decodes' part of the booking under `key` books on to its
@@ -960,10 +973,12 @@ impl Bookings {
             return;
         };
         let booking = record.get_mut();
-        booking.ends(pools);
-        booking.asked &= released;
-        if booking.pools == 0 && !booking.asked {
-            record.remove();
+        let asked = booking.asked && released;
+        if booking.pools & !pools == 0 && !asked {
+            record.remove().ends(pools);
+        } else {
+            booking.asked = asked;
+            booking.ends(pools);
         }
     }
 
@@ -979,7 +994,7 @@ impl Bookings {
     /// that lease never reach it. A lease whose own number keeps a booking
     /// already takes no second: the moved one ends at once.
     #[cfg(feature = "controller")]
-    pub(crate) fn rekey(&self, seed: u64, lease: u64) {
+    fn rekey(&self, seed: u64, lease: u64) {
         let (from, to) = (Key::Seed(seed), Key::Lease(lease));
         let Some(mut booking) = self.of(from).lock().booked.remove(&from) else {
             return;
@@ -999,7 +1014,7 @@ impl Bookings {
     /// the record stays until the pair's next word: the call may take no
     /// decode, and the part then stands again ([`Self::books_again`]).
     /// One lock, the one this word took before it kept the record.
-    pub(crate) fn asked_by_call(&self, key: Key, kept: bool) {
+    pub(in crate::engine) fn asked_by_call(&self, key: Key, kept: bool) {
         let mut records = self.of(key).lock();
         let Some(booking) = records.booked.get_mut(&key) else {
             return;
@@ -1019,7 +1034,7 @@ impl Bookings {
     /// A decode that stands chosen leaves with its prefill, so the mark of
     /// a side that goes at its own instant is cleared. A pair that no call
     /// asked, or that keeps no record under this engine, books nothing.
-    pub(crate) fn books_again(&self, key: Key) {
+    pub(in crate::engine) fn books_again(&self, key: Key) {
         let mut kept = self.of(key).lock();
         let Some(booking) = kept.booked.get_mut(&key) else {
             return;
@@ -1036,7 +1051,7 @@ impl Bookings {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
+    pub(in crate::engine) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(key) = booked(held.decision, held.lease) {
             // A release that ends the prefill is the pair's last word.
             self.end(key, pools, pools & FIRST == 0);
@@ -1052,7 +1067,7 @@ impl Bookings {
     /// as [`Self::ended`] is.
     #[cold]
     #[inline(never)]
-    pub(crate) fn left(&self, held: &HeldDecision<'_>) {
+    pub(in crate::engine) fn left(&self, held: &HeldDecision<'_>) {
         let Some(key) = booked(held.decision, held.lease) else {
             return;
         };
@@ -1068,9 +1083,10 @@ impl Bookings {
         if booking.to_send && booking.pools & DECODES != 0 {
             return;
         }
-        booking.ends(DECODES);
-        if booking.pools == 0 {
-            record.remove();
+        if booking.pools & !DECODES == 0 {
+            record.remove().ends(DECODES);
+        } else {
+            booking.ends(DECODES);
         }
     }
 }

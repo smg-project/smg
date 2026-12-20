@@ -1916,6 +1916,14 @@ pub(crate) struct Admitted {
     in_flight_wake: OnceLock<InFlightWake>,
 }
 
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if let Some(bookings) = self.bookings.get().filter(|b| Arc::strong_count(b) > 1) {
+            bookings.clear_auxiliary();
+        }
+    }
+}
+
 impl Admitted {
     pub(crate) fn new(bindings: usize, max_age_micros: u64) -> Self {
         Self {
@@ -1950,8 +1958,12 @@ impl Admitted {
         }
     }
 
-    pub(crate) fn bookings(&self) -> &Arc<booked::Bookings> {
+    pub(crate) fn bookings(&self) -> &booked::Bookings {
         self.bookings.table()
+    }
+
+    pub(in crate::engine) fn shared_bookings(&self) -> Arc<booked::Bookings> {
+        Arc::clone(self.bookings.table())
     }
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {

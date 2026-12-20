@@ -4,7 +4,7 @@ use std::sync::{atomic::Ordering::SeqCst, Arc};
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Standing, SHARDS};
+use super::{Admitted, Bookings, Standing, SHARDS};
 
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
@@ -79,6 +79,17 @@ pub(crate) fn room(admitted: &Admitted) -> usize {
             .map(|kept| kept.lock().booked.capacity())
             .sum()
     })
+}
+
+pub(crate) fn bookings_charged(bookings: &Bookings) -> usize {
+    bookings
+        .0
+        .iter()
+        .map(|kept| {
+            let kept = kept.lock();
+            kept.charged.len() + kept.chosen.len() + kept.asked.len()
+        })
+        .sum()
 }
 
 pub(crate) fn charged(admitted: &Admitted) -> usize {

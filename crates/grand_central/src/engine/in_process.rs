@@ -714,9 +714,17 @@ impl InProcess {
         tests::run_keeping_admitted();
         let live = kept.as_deref().into_iter().flatten();
         let live = live
-            .filter(|(_, table)| Arc::strong_count(table) > 1 || table.has_bookings())
+            .filter(|(g, table)| {
+                // Count > 1 means Admitted still owns its clone (or a reader holds one briefly).
+                let alive = Arc::strong_count(table) > 1;
+                let survives = !alive && table.has_bookings();
+                if survives {
+                    tracing::debug!(generation = *g, "orphaned booking table kept");
+                }
+                alive || survives
+            })
             .cloned();
-        let added = admitted.map(|on| (document.spec.generation(), Arc::clone(on.bookings())));
+        let added = admitted.map(|on| (document.spec.generation(), on.shared_bookings()));
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
         self.bookings_under
