@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+import ipaddress
 import queue
 import re
 import threading
 import time
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlparse
 
 from .constants import host_port
 
 _DP_RANK_SUFFIX = re.compile(r"@\d+$")
+
+
+def is_loopback_target(target: str) -> bool:
+    """Whether a gRPC ``host:port`` target points at the local host (shared wall clock)."""
+    parsed = urlparse(f"grpc://{target}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def grpc_target_from_worker_url(url: str) -> str:
@@ -60,24 +76,48 @@ def _is_mixed_clear_batch(batch: Any) -> bool:
     return "cleared" in kinds and any(kind != "cleared" for kind in kinds)
 
 
-def _has_blocks_stored(batch: Any) -> bool:
+def _contains_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> bool:
+    n = len(needle)
+    if n == 0:
+        return True
+    limit = len(haystack) - n + 1
+    if limit <= 0:
+        return False
+    first = needle[0]
+    needle_tuple = tuple(needle)
+    for idx in range(limit):
+        if haystack[idx] == first and tuple(haystack[idx : idx + n]) == needle_tuple:
+            return True
+    return False
+
+
+def _has_blocks_stored(batch: Any, expected_tokens: Sequence[int] | None = None) -> bool:
     if is_load_only_batch(batch) or batch.HasField("snapshot") or not batch.events:
         return False
-    return any(event.WhichOneof("data") == "stored" for event in batch.events)
+    for event in batch.events:
+        if event.WhichOneof("data") != "stored":
+            continue
+        if expected_tokens is None:
+            return True
+        stored_tokens = [token_id for block in event.stored.blocks for token_id in block.token_ids]
+        if _contains_subsequence(stored_tokens, expected_tokens):
+            return True
+    return False
 
 
 def _rank_of(batch: Any) -> int | None:
     return batch.dp_rank if batch.HasField("dp_rank") else None
 
 
-def _describe_batch(batch: Any, *, fresh: bool) -> str:
+def _describe_batch(batch: Any, *, fresh: bool, after_min_ts: bool | None = None) -> str:
     rank = _rank_of(batch)
     snapshot = batch.HasField("snapshot")
     load_only = is_load_only_batch(batch)
     kinds = batch_event_kinds(batch)
+    ts_part = "" if after_min_ts is None else f" after_min_ts={after_min_ts}"
     return (
         f"seq={batch.sequence_number} dp_rank={rank} snapshot={snapshot} "
-        f"load_only={load_only} fresh={fresh} kinds={kinds}"
+        f"load_only={load_only} fresh={fresh}{ts_part} kinds={kinds}"
     )
 
 
@@ -313,8 +353,15 @@ class VllmKvEventStream:
             drained += delta
             if saw_heartbeat:
                 # Flush any batches already buffered behind the heartbeat so a
-                # pre-POST boundary cannot leave an earlier clear in the queue.
+                # pre-POST boundary cannot leave an earlier clear in the queue,
+                # while still enforcing hard_deadline under continuous producers.
                 while True:
+                    if time.monotonic() >= hard_deadline:
+                        raise AssertionError(
+                            f"SubscribeKvEvents drain did not settle within {timeout:.1f}s "
+                            f"(target={self.target}, drained={drained}, "
+                            f"pending_snapshot={snapshot_progress})"
+                        )
                     try:
                         next_kind, next_payload = self._queue.get_nowait()
                     except queue.Empty:
@@ -323,6 +370,12 @@ class VllmKvEventStream:
                         next_kind, next_payload, snapshot_progress
                     )
                     drained += extra
+                if time.monotonic() >= hard_deadline:
+                    raise AssertionError(
+                        f"SubscribeKvEvents drain did not settle within {timeout:.1f}s "
+                        f"(target={self.target}, drained={drained}, "
+                        f"pending_snapshot={snapshot_progress})"
+                    )
                 if snapshot_progress is None:
                     return drained
             now = time.monotonic()
@@ -332,11 +385,64 @@ class VllmKvEventStream:
         and no further buffered batches remain in the local queue."""
         return self.drain_initial(timeout=timeout, require_heartbeat=True)
 
-    def wait_for_blocks_stored(self, *, timeout: float = 10.0) -> Any:
-        """Wait for a fresh, live, non-snapshot batch containing ``KvBlocksStored``."""
+    def drain_buffered(self, *, timeout: float = 10.0) -> int:
+        """Drain batches already buffered in the local queue before ``timeout`` expires."""
         self._ensure_open()
         if timeout <= 0:
             raise ValueError("timeout must be positive")
+        hard_deadline = time.monotonic() + timeout
+        drained = 0
+        snapshot_progress: tuple[int, int] | None = None
+
+        while True:
+            if time.monotonic() >= hard_deadline:
+                raise AssertionError(
+                    f"SubscribeKvEvents buffered drain did not settle within {timeout:.1f}s "
+                    f"(target={self.target}, drained={drained}, "
+                    f"pending_snapshot={snapshot_progress})"
+                )
+            try:
+                kind, payload = self._queue.get_nowait()
+            except queue.Empty:
+                if snapshot_progress is None:
+                    return drained
+                remaining = hard_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError(
+                        f"SubscribeKvEvents buffered drain did not settle within {timeout:.1f}s "
+                        f"(target={self.target}, drained={drained}, "
+                        f"pending_snapshot={snapshot_progress})"
+                    ) from None
+                try:
+                    kind, payload = self._queue.get(timeout=remaining)
+                except queue.Empty:
+                    raise AssertionError(
+                        f"SubscribeKvEvents buffered drain did not settle within {timeout:.1f}s "
+                        f"(target={self.target}, drained={drained}, "
+                        f"pending_snapshot={snapshot_progress})"
+                    ) from None
+            snapshot_progress, delta, _ = self._consume_drain_item(kind, payload, snapshot_progress)
+            drained += delta
+
+    def wait_for_blocks_stored(
+        self,
+        *,
+        timeout: float = 10.0,
+        expected_tokens: Sequence[int] | None = None,
+    ) -> Any:
+        """Wait for a fresh, live, non-snapshot batch containing ``KvBlocksStored``.
+
+        When ``expected_tokens`` is supplied, requires a stored event whose
+        concatenated ``KvBlock.token_ids`` contain ``expected_tokens`` as a
+        contiguous subsequence, giving a KV-specific boundary that does not
+        depend on optional load heartbeats.
+        """
+        self._ensure_open()
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        needle = tuple(expected_tokens) if expected_tokens is not None else None
+        if needle is not None and not needle:
+            raise ValueError("expected_tokens must be non-empty")
         deadline = time.monotonic() + timeout
         observed: list[str] = []
         load_only_count = 0
@@ -368,7 +474,7 @@ class VllmKvEventStream:
                 continue
             fresh = self._is_fresh(batch)
             self._record_watermark(batch)
-            if fresh and _has_blocks_stored(batch):
+            if fresh and _has_blocks_stored(batch, needle):
                 return batch
             observed.append(_describe_batch(batch, fresh=fresh))
 
@@ -378,13 +484,19 @@ class VllmKvEventStream:
             f"load_only={load_only_count}, observed={observed})"
         )
 
-    def wait_for_all_blocks_cleared(self, *, timeout: float = 10.0) -> Any:
+    def wait_for_all_blocks_cleared(
+        self,
+        *,
+        timeout: float = 10.0,
+        min_timestamp: float | None = None,
+    ) -> Any:
         """Wait for a fresh, live, standalone ``AllBlocksCleared`` batch.
 
         Ignores empty ``load_only`` heartbeats, rejects ``load_only`` batches
-        carrying events, relay snapshot chunks, and stale sequence numbers, and
-        fails immediately on a live mixed batch combining ``cleared`` with
-        another event type.
+        carrying events, relay snapshot chunks, stale sequence numbers, and
+        (when ``min_timestamp`` is set) batches whose publisher timestamp
+        predates ``min_timestamp``. Fails immediately on a live mixed batch
+        combining ``cleared`` with another event type.
         """
         self._ensure_open()
         if timeout <= 0:
@@ -420,15 +532,23 @@ class VllmKvEventStream:
                 continue
             fresh = self._is_fresh(batch)
             self._record_watermark(batch)
-            if fresh and is_standalone_all_blocks_cleared(batch):
+            after_min_ts = min_timestamp is None or batch.timestamp >= min_timestamp
+            if fresh and after_min_ts and is_standalone_all_blocks_cleared(batch):
                 return batch
-            if fresh and _is_mixed_clear_batch(batch):
+            if fresh and after_min_ts and _is_mixed_clear_batch(batch):
                 raise AssertionError(
                     f"expected standalone AllBlocksCleared batch before next generation, "
-                    f"got mixed batch: {_describe_batch(batch, fresh=fresh)} "
+                    f"got mixed batch: "
+                    f"{_describe_batch(batch, fresh=fresh, after_min_ts=after_min_ts)} "
                     f"(target={self.target})"
                 )
-            observed.append(_describe_batch(batch, fresh=fresh))
+            observed.append(
+                _describe_batch(
+                    batch,
+                    fresh=fresh,
+                    after_min_ts=None if min_timestamp is None else after_min_ts,
+                )
+            )
 
         raise AssertionError(
             f"no standalone AllBlocksCleared batch arrived within {timeout:.1f}s "

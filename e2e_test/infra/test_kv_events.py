@@ -20,8 +20,24 @@ from infra.kv_events import (
     VllmKvEventStream,
     grpc_target_from_worker_url,
     is_load_only_batch,
+    is_loopback_target,
     is_standalone_all_blocks_cleared,
 )
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("127.0.0.1:50111", True),
+        ("[::1]:50111", True),
+        ("localhost:50111", True),
+        ("10.0.0.5:30000", False),
+        ("worker.internal:30000", False),
+        ("", False),
+    ],
+)
+def test_is_loopback_target(target: str, expected: bool) -> None:
+    assert is_loopback_target(target) is expected
 
 
 @pytest.mark.parametrize(
@@ -54,7 +70,33 @@ def test_grpc_target_from_worker_url_rejects_invalid_urls(url: str, fragment: st
         grpc_target_from_worker_url(url)
 
 
-def _stored_batch(common_pb2: Any, seq: int, *, dp_rank: int = 0, block_hash: int = 101) -> Any:
+def _fake_tokenize(text: str) -> list[int]:
+    """Deterministic byte-level tokenizer used by the loopback fake gateway and worker."""
+    return [b + 256 for b in text.encode("utf-8")]
+
+
+def _stored_batch(
+    common_pb2: Any,
+    seq: int,
+    *,
+    dp_rank: int = 0,
+    block_hash: int = 101,
+    token_ids: list[int] | None = None,
+) -> Any:
+    raw = list(range(16)) if token_ids is None else list(token_ids)
+    blocks = [
+        common_pb2.KvBlock(
+            block_hash=block_hash + idx,
+            token_ids=raw[offset : offset + 16],
+            block_size=16,
+        )
+        for idx, offset in enumerate(range(0, max(16, len(raw) - (len(raw) % 16)), 16))
+        if len(raw[offset : offset + 16]) == 16
+    ]
+    if not blocks:
+        blocks = [
+            common_pb2.KvBlock(block_hash=block_hash, token_ids=raw, block_size=len(raw) or 16)
+        ]
     return common_pb2.KvEventBatch(
         sequence_number=seq,
         timestamp=time.time(),
@@ -62,15 +104,7 @@ def _stored_batch(common_pb2: Any, seq: int, *, dp_rank: int = 0, block_hash: in
         events=[
             common_pb2.KvCacheEvent(
                 event_id=seq + 1,
-                stored=common_pb2.KvBlocksStored(
-                    blocks=[
-                        common_pb2.KvBlock(
-                            block_hash=block_hash,
-                            token_ids=list(range(16)),
-                            block_size=16,
-                        )
-                    ]
-                ),
+                stored=common_pb2.KvBlocksStored(blocks=blocks),
             )
         ],
     )
@@ -96,10 +130,11 @@ def _cleared_batch(
     *,
     dp_rank: int = 0,
     with_load: bool = True,
+    timestamp: float | None = None,
 ) -> Any:
     batch = common_pb2.KvEventBatch(
         sequence_number=seq,
-        timestamp=time.time(),
+        timestamp=time.time() if timestamp is None else timestamp,
         dp_rank=dp_rank,
         events=[
             common_pb2.KvCacheEvent(
@@ -281,16 +316,17 @@ def test_load_only_batch_carrying_events_is_rejected() -> None:
             ctrl.push(_load_only_batch(common_pb2, seq=0))
             sub.drain_until_heartbeat(timeout=2.0)
 
+            rejection = r"^load_only batch unexpectedly carried KV events"
             ctrl.push(bad_clear)
-            with pytest.raises(AssertionError, match="load_only"):
+            with pytest.raises(AssertionError, match=rejection):
                 sub.wait_for_all_blocks_cleared(timeout=2.0)
 
             ctrl.push(bad_clear)
-            with pytest.raises(AssertionError, match="load_only"):
+            with pytest.raises(AssertionError, match=rejection):
                 sub.wait_for_blocks_stored(timeout=2.0)
 
             ctrl.push(bad_clear)
-            with pytest.raises(AssertionError, match="load_only"):
+            with pytest.raises(AssertionError, match=rejection):
                 sub.drain_until_heartbeat(timeout=2.0)
 
 
@@ -518,19 +554,29 @@ def _fake_flush_gateway(
 ) -> Iterator[Any]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            if self.path != "/flush_cache":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(length) if length else b""
+            if self.path == "/v1/tokenize":
+                req = json.loads(body.decode("utf-8"))
+                prompt = req["prompt"]
+                tokens = _fake_tokenize(prompt)
+                payload = json.dumps(
+                    {"tokens": tokens, "count": len(tokens), "char_count": len(prompt)}
+                ).encode("utf-8")
+            elif self.path == "/flush_cache":
+                on_flush()
+                payload = json.dumps(
+                    {
+                        "status": "success",
+                        "workers_flushed": 1,
+                        "total_workers": 1,
+                        "total_grpc_workers": 1,
+                    }
+                ).encode("utf-8")
+            else:
                 self.send_response(404)
                 self.end_headers()
                 return
-            on_flush()
-            payload = json.dumps(
-                {
-                    "status": "success",
-                    "workers_flushed": 1,
-                    "total_workers": 1,
-                    "total_grpc_workers": 1,
-                }
-            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -592,13 +638,18 @@ def test_vllm_flush_cache_e2e_test_requires_immediate_all_blocks_cleared(
         def on_chat_create(**kwargs: Any) -> Any:
             nonlocal seq, queued_clear
             messages = kwargs.get("messages", [])
-            prompts.append(messages[-1]["content"] if messages else "")
+            prompt = messages[-1]["content"] if messages else ""
+            prompts.append(prompt)
             seq += 1
             if queued_clear:
                 queued_clear = False
                 ctrl.push(_cleared_batch(common_pb2, seq=seq))
                 seq += 1
-            ctrl.push(_stored_batch(common_pb2, seq=seq, block_hash=1000 + seq))
+            ctrl.push(
+                _stored_batch(
+                    common_pb2, seq=seq, block_hash=1000 + seq, token_ids=_fake_tokenize(prompt)
+                )
+            )
             ctrl.push(_load_only_batch(common_pb2, seq=seq))
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
 
@@ -653,9 +704,12 @@ def test_delayed_historical_replay_cannot_satisfy_noop_flush(
 
         def on_chat_create(**kwargs: Any) -> Any:
             messages = kwargs.get("messages", [])
-            prompts.append(messages[-1]["content"] if messages else "")
+            prompt = messages[-1]["content"] if messages else ""
+            prompts.append(prompt)
             assert replay_delivered.wait(timeout=2.0)
-            ctrl.push(_stored_batch(common_pb2, seq=12, block_hash=12))
+            ctrl.push(
+                _stored_batch(common_pb2, seq=12, block_hash=12, token_ids=_fake_tokenize(prompt))
+            )
             ctrl.push(_load_only_batch(common_pb2, seq=12))
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
 
@@ -686,8 +740,11 @@ def test_pre_post_boundary_excludes_already_queued_clear(
 
         def on_chat_create(**kwargs: Any) -> Any:
             messages = kwargs.get("messages", [])
-            prompts.append(messages[-1]["content"] if messages else "")
-            ctrl.push(_stored_batch(common_pb2, seq=1, block_hash=101))
+            prompt = messages[-1]["content"] if messages else ""
+            prompts.append(prompt)
+            ctrl.push(
+                _stored_batch(common_pb2, seq=1, block_hash=101, token_ids=_fake_tokenize(prompt))
+            )
             ctrl.push(_cleared_batch(common_pb2, seq=2))
             ctrl.push(_load_only_batch(common_pb2, seq=2))
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
@@ -749,3 +806,135 @@ def test_vllm_flush_cache_skips_for_non_vllm_runtime(
             ("grpc", "fake-model", client, gateway)
         )
     assert not called
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
+def test_vllm_flush_cache_passes_without_load_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When scheduler stats are disabled (no load_only heartbeats), TestFlushCacheVllm
+    still establishes a KV-specific boundary via the populate prompt's stored tokens."""
+    from router import test_admin_ops as admin_ops
+
+    _set_runtime(monkeypatch, "vllm")
+    monkeypatch.setattr(admin_ops, "KV_EVENT_TIMEOUT", 1.0)
+
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        # Historical replay with zero load records / heartbeats.
+        ctrl.push(_stored_batch(common_pb2, seq=10, block_hash=10))
+        ctrl.push(_cleared_batch(common_pb2, seq=11, with_load=False))
+        prompts: list[str] = []
+        seq = 11
+
+        def on_chat_create(**kwargs: Any) -> Any:
+            nonlocal seq
+            messages = kwargs.get("messages", [])
+            prompt = messages[-1]["content"] if messages else ""
+            prompts.append(prompt)
+            seq += 1
+            ctrl.push(
+                _stored_batch(
+                    common_pb2, seq=seq, block_hash=100 + seq, token_ids=_fake_tokenize(prompt)
+                )
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        def on_flush() -> None:
+            nonlocal seq
+            seq += 1
+            ctrl.push(_cleared_batch(common_pb2, seq=seq, with_load=False))
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=on_chat_create))
+        )
+        with _fake_flush_gateway(f"grpc://{target}", on_flush) as gateway:
+            admin_ops.TestFlushCacheVllm().test_flush_cache_full_cycle(
+                ("grpc", "fake-model", client, gateway)
+            )
+        assert len(prompts) == 2
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
+def test_in_transit_pre_post_clear_cannot_satisfy_noop_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An AllBlocksCleared published before POST /flush_cache but delivered during a no-op
+    POST must be rejected by publisher timestamp on colocated workers."""
+    from router import test_admin_ops as admin_ops
+
+    _set_runtime(monkeypatch, "vllm")
+    monkeypatch.setattr(admin_ops, "KV_EVENT_TIMEOUT", 0.4)
+
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        ctrl.push(_load_only_batch(common_pb2, seq=0))
+        prompts: list[str] = []
+        stale_clear_ts: float | None = None
+
+        def on_chat_create(**kwargs: Any) -> Any:
+            nonlocal stale_clear_ts
+            messages = kwargs.get("messages", [])
+            prompt = messages[-1]["content"] if messages else ""
+            prompts.append(prompt)
+            ctrl.push(
+                _stored_batch(common_pb2, seq=10, block_hash=100, token_ids=_fake_tokenize(prompt))
+            )
+            ctrl.push(_load_only_batch(common_pb2, seq=10))
+            # Record a clear timestamp strictly before POST /flush_cache starts.
+            stale_clear_ts = time.time() - 0.1
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        def on_noop_flush_delivering_in_transit_clear() -> None:
+            # Flush itself emits nothing; the earlier clear arrives in transit during POST.
+            assert stale_clear_ts is not None
+            ctrl.push(_cleared_batch(common_pb2, seq=11, timestamp=stale_clear_ts))
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=on_chat_create))
+        )
+        with _fake_flush_gateway(
+            f"grpc://{target}", on_noop_flush_delivering_in_transit_clear
+        ) as gateway:
+            case = admin_ops.TestFlushCacheVllm()
+            with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
+                case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+            assert len(prompts) == 1
+
+
+def test_drain_until_heartbeat_enforces_deadline_under_continuous_queue_replenishment() -> None:
+    """Continuous replenishment behind a heartbeat must fail at hard_deadline, not return OK."""
+
+    class _ReplenishingQueue(queue.Queue[tuple[str, Any]]):
+        def __init__(self, initial: list[tuple[str, Any]], batch_fn: Callable[[int], Any]) -> None:
+            super().__init__()
+            for item in initial:
+                self.put(item)
+            self._batch_fn = batch_fn
+            self._seq = 1
+            self._stop_at = time.monotonic() + 0.25
+
+        def get_nowait(self) -> tuple[str, Any]:
+            if time.monotonic() < self._stop_at:
+                self._seq += 1
+                return ("batch", self._batch_fn(self._seq))
+            raise queue.Empty
+
+    with _fake_vllm_server() as (target, _ctrl, common_pb2):
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            sub._queue = _ReplenishingQueue(
+                [("batch", _load_only_batch(common_pb2, seq=0))],
+                lambda s: _stored_batch(common_pb2, seq=s),
+            )
+            start = time.monotonic()
+            with pytest.raises(AssertionError, match="did not settle"):
+                sub.drain_until_heartbeat(timeout=0.05)
+            assert time.monotonic() - start < 0.2
+
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            sub._queue = _ReplenishingQueue(
+                [],
+                lambda s: _stored_batch(common_pb2, seq=s),
+            )
+            start = time.monotonic()
+            with pytest.raises(AssertionError, match="did not settle"):
+                sub.drain_buffered(timeout=0.05)
+            assert time.monotonic() - start < 0.2

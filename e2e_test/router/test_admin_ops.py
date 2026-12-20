@@ -21,7 +21,11 @@ from pathlib import Path
 import httpx
 import pytest
 from infra.constants import Runtime, get_runtime
-from infra.kv_events import VllmKvEventStream, grpc_target_from_worker_url
+from infra.kv_events import (
+    VllmKvEventStream,
+    grpc_target_from_worker_url,
+    is_loopback_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +46,27 @@ def _wait_for_trace_artifacts(output_dir: Path) -> list[Path]:
                 return files
         time.sleep(1.0)
     return []
+
+
+def _tokenize_populate_prompt(gateway, model: str) -> tuple[str, tuple[int, ...]]:
+    """Build a unique multi-block prompt and an interior token slice invariant to chat wrapping."""
+    segment = f"\n{uuid.uuid4().hex} flush"
+    populate_prompt = segment * 20
+    resp = httpx.post(
+        f"{gateway.base_url}/v1/tokenize",
+        json={"model": model, "prompt": segment * 3},
+        timeout=FLUSH_TIMEOUT,
+    )
+    assert resp.status_code == 200, resp.text
+    tokens = resp.json()["tokens"]
+    assert isinstance(tokens, list) and tokens and all(isinstance(t, int) for t in tokens), tokens
+    if len(tokens) >= 12:
+        start = len(tokens) // 3 + 1
+        marker = tuple(tokens[start : start + min(8, len(tokens) - start - 1)])
+    else:
+        marker = tuple(tokens)
+    assert marker, f"empty marker tokens from {tokens}"
+    return populate_prompt, marker
 
 
 class FlushCacheBehavior:
@@ -184,28 +209,32 @@ class TestFlushCacheVllm(FlushCacheBehavior):
         assert len(workers) == 1, f"expected 1 registered worker, got {workers}"
         target = grpc_target_from_worker_url(workers[0].url)
 
-        # Unique, multi-block prompt so a pooled worker must store fresh KV blocks.
-        populate_prompt = f"Flush cache check {uuid.uuid4().hex}: " + " ".join(
-            f"item{i}" for i in range(64)
-        )
-
         with VllmKvEventStream(target) as kv_stream:
-            kv_stream.drain_until_heartbeat(timeout=KV_EVENT_TIMEOUT)
+            populate_prompt, marker_tokens = _tokenize_populate_prompt(gateway, model)
 
             client.chat.completions.create(
                 model=model,
                 messages=[{"role": "user", "content": populate_prompt}],
                 max_tokens=8,
             )
-            stored_batch = kv_stream.wait_for_blocks_stored(timeout=KV_EVENT_TIMEOUT)
+            # KV-specific boundary: wait for a store carrying our unique prompt tokens
+            # so historical replay is drained without depending on optional load heartbeats.
+            stored_batch = kv_stream.wait_for_blocks_stored(
+                timeout=KV_EVENT_TIMEOUT,
+                expected_tokens=marker_tokens,
+            )
             logger.info("pre-flush KV store batch: seq=%d", stored_batch.sequence_number)
 
-            # Pre-POST boundary: exclude any clear already queued before /flush_cache.
-            kv_stream.drain_until_heartbeat(timeout=KV_EVENT_TIMEOUT)
+            kv_stream.drain_buffered(timeout=KV_EVENT_TIMEOUT)
+            flush_started_at = time.time()
             self._assert_flush_cache(gateway, backend)
 
             # Standalone AllBlocksCleared must arrive before the next generation starts (#13121).
-            cleared_batch = kv_stream.wait_for_all_blocks_cleared(timeout=KV_EVENT_TIMEOUT)
+            min_clear_ts = flush_started_at if is_loopback_target(target) else None
+            cleared_batch = kv_stream.wait_for_all_blocks_cleared(
+                timeout=KV_EVENT_TIMEOUT,
+                min_timestamp=min_clear_ts,
+            )
             logger.info(
                 "post-flush standalone AllBlocksCleared batch: seq=%d",
                 cleared_batch.sequence_number,
