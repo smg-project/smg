@@ -1539,6 +1539,15 @@ fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
         ring.rebuild_buckets();
         assert_exact(&ring, "edge-and-duplicate");
     }
+    let mut tied = Ring::new();
+    tied.add_many(ids(9).into_iter().map(|id| (id, 7)));
+    let b = (key_position(7) >> tied.bucket_shift) as usize;
+    assert!(
+        tied.buckets[b + 1] - tied.buckets[b] > 8,
+        "nine tied entries must hit the binary-search branch"
+    );
+    assert_eq!(owner(&tied, 7), WorkerId(1_000));
+    assert_exact(&tied, "tied-oversized-bucket");
 }
 
 #[test]
@@ -1583,6 +1592,16 @@ fn ordered_pool_beside_shared_pools_walks_past_draw_bound_foreign_misses() {
         scorer.own(&keyed(3292), &pool3, &third, &mut |_| true, &mut kept),
         "key 3292: healthy ordered pool must walk past DRAW_BOUND foreign MANY_POOLS misses"
     );
+    {
+        let ring = scorer.ring();
+        let (marks, _) = ring.marks();
+        assert!(
+            ring.around(3292)
+                .take(DRAW_BOUND as usize)
+                .all(|member| marks[member as usize] == MANY_POOLS),
+            "key 3292 must meet DRAW_BOUND foreign members before pool 3's first"
+        );
+    }
     let plain = ConsistentHash::new(None);
     let mut expected: Vec<(f32, u32)> = scored(&plain, &keyed(3292), &third)
         .into_iter()
