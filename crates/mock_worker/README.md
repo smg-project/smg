@@ -427,8 +427,9 @@ cargo run --release -p mock-worker -- \
 ```
 
 `--timing fit:<path>` replaces the uncalibrated polynomials with a hardware
-calibration the GPU harness writes. Prefill comes either from a measured
-point table (`prefill_table_ms: [[tokens, ms], ...]`, or the harness's
+calibration written by the [`calibrate`](#calibrating-timing) binary (or any
+JSON in the same layout). Prefill comes either from a measured
+point table (`prefill_table_ms: [[tokens, ms], ...]`, or the map form
 `prefill_points_ms: {"<tokens>": {"median_ms": ..}}`), interpolated linearly
 and extrapolated with the last slope, together with a pass-total form for
 batched prefills (`prefill_pass_ms: {"intercept_ms", "ms_per_token"}`, from a
@@ -1286,3 +1287,22 @@ pause and resume, a cache reset) and sampling the gateway's `/metrics` once a
 minute. The memory reading that matters is the gateway allocator's live bytes
 at idle, hour over hour; its RSS shows how much the allocator keeps, not what
 is live.
+
+## Calibrating timing
+
+The `calibrate` binary (`cargo run --release -p mock-worker --bin calibrate`)
+measures an OpenAI-compatible streaming endpoint and writes a calibration JSON
+that `mock-worker --engine realistic --timing fit:<path>` loads. For each
+length in `--lengths`, it sends `--repeats` sequential streaming requests with
+unique prompts (no prefix hit) and `max_tokens: 1`, recording the endpoint's
+reported uncached prompt tokens (`prompt_tokens - cached_tokens` from `usage`,
+falling back to the requested length with a stderr note when a stream carries no
+`usage`) and median TTFT into `prefill_table_ms`, together with the default
+decode polynomial (and `--kv-capacity-tokens` when given).
+
+```bash
+target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
+  --lengths 128,512,1024,4096 --repeats 3 --out /tmp/calibration.json
+target/release/mock-worker --engine realistic --http-base-port 9001 --http-count 1 \
+  --timing fit:/tmp/calibration.json
+```

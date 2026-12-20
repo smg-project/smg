@@ -1,0 +1,514 @@
+use std::{
+    io::Write,
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use clap::Args;
+use futures::StreamExt;
+use serde_json::{json, Value};
+
+use crate::engine::TimingModel;
+
+const WORDS: [&str; 8] = [
+    "time", "year", "people", "way", "day", "thing", "life", "world",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct Measurements {
+    pub prefill: Vec<(f64, f64)>,
+    pub batched_prefill: Vec<(f64, f64)>,
+    pub decode: Vec<(f64, f64)>,
+    pub kv_capacity_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FitOutput {
+    pub json: Value,
+    pub notes: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CalibrateConfig {
+    #[arg(long)]
+    pub endpoint: String,
+    #[arg(long, default_value = "mock-model")]
+    pub model: String,
+    #[arg(long, value_delimiter = ',', default_values_t = [128, 256, 512, 1024, 2048, 4096])]
+    pub lengths: Vec<usize>,
+    #[arg(long, default_value_t = 3)]
+    pub repeats: usize,
+    #[arg(long)]
+    pub kv_capacity_tokens: Option<u64>,
+    #[arg(long, default_value_t = 120)]
+    pub timeout_secs: u64,
+    #[arg(long, value_parser = parse_json_object)]
+    pub chat_template_kwargs: Option<Value>,
+    #[arg(long, default_value_t = 7)]
+    pub seed: u64,
+}
+
+pub fn parse_json_object(raw: &str) -> Result<Value, String> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) if v.is_object() => Ok(v),
+        Ok(_) => Err(format!("expected a JSON object, got {raw}")),
+        Err(e) => Err(format!("not JSON: {e}")),
+    }
+}
+
+pub fn median(values: &[f64]) -> Option<f64> {
+    let mut xs: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    xs.sort_by(f64::total_cmp);
+    let n = xs.len();
+    (n > 0).then(|| 0.5 * (xs[(n - 1) / 2] + xs[n / 2]))
+}
+
+fn finite(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    pts.iter()
+        .copied()
+        .filter(|p| p.0.is_finite() && p.1.is_finite())
+        .collect()
+}
+
+/// Sort prefill points by token count and collapse repeated x via median.
+pub fn fit_prefill_table(points: &[(f64, f64)]) -> Vec<[f64; 2]> {
+    let mut pts: Vec<_> = finite(points)
+        .into_iter()
+        .filter_map(|(x, y)| (x >= 0.0).then_some((x + 0.0, y)))
+        .collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < pts.len() {
+        let (x0, start) = (pts[i].0, i);
+        while i < pts.len() && (pts[i].0 - x0).abs() <= 1e-9 {
+            i += 1;
+        }
+        let ys: Vec<f64> = pts[start..i].iter().map(|p| p.1).collect();
+        if let Some(m) = median(&ys) {
+            out.push([x0, m]);
+        }
+    }
+    out
+}
+
+fn line_stats(pts: &[(f64, f64)]) -> (f64, f64, Option<f64>) {
+    let n = pts.len() as f64;
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    (mx, my, (sxx > 1e-12).then_some(sxy / sxx))
+}
+
+/// Least-squares line `[intercept, slope]` (slope >= 0); constant when x does not vary.
+pub fn fit_line(points: &[(f64, f64)]) -> Option<([f64; 2], Option<String>)> {
+    let pts = finite(points);
+    if pts.is_empty() {
+        return None;
+    }
+    let (mx, my, slope) = line_stats(&pts);
+    let Some(raw) = slope else {
+        let note = "batched prefill < 2 distinct totals: fitted constant".into();
+        return Some(([my, 0.0], Some(note)));
+    };
+    let s = raw.max(0.0);
+    Some(([my - s * mx, s], None))
+}
+
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let piv = (col..3).max_by(|&r1, &r2| a[r1][col].abs().total_cmp(&a[r2][col].abs()))?;
+        if a[piv][col].abs() <= 1e-18 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        for row in (col + 1)..3 {
+            let f = a[row][col] / a[col][col];
+            for k in col..3 {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0.0; 3];
+    for row in (0..3).rev() {
+        let rem: f64 = ((row + 1)..3).map(|k| a[row][k] * x[k]).sum();
+        x[row] = (b[row] - rem) / a[row][row];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+/// Least-squares quadratic `[d, e, f]` over utilisation `u`; drops degree below 3 distinct `u`.
+pub fn fit_poly2(points: &[(f64, f64)]) -> ([f64; 3], Option<String>) {
+    let mut pts = finite(points);
+    if pts.is_empty() {
+        let msg = "no decode points: wrote default decode polynomial".into();
+        return (TimingModel::POLY_DECODE, Some(msg));
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let distinct = pts
+        .windows(2)
+        .filter(|w| (w[1].0 - w[0].0).abs() > 1e-9)
+        .count()
+        + 1;
+    let (mx, my, slope) = line_stats(&pts);
+    let linear = slope.map_or([my, 0.0, 0.0], |e| [my - e * mx, e, 0.0]);
+    if distinct < 2 {
+        let msg = format!("decode < 3 distinct utilisations ({distinct}): fitted degree 0");
+        return ([my, 0.0, 0.0], Some(msg));
+    }
+    if distinct == 2 {
+        let msg = "decode < 3 distinct utilisations (2): fitted degree 1".into();
+        return (linear, Some(msg));
+    }
+    // Center t = u - mx so the 3x3 normal matrix stays conditioned at small u.
+    let (mut a, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
+    for &(u, y) in &pts {
+        let p = [1.0, u - mx, (u - mx).powi(2)];
+        for r in 0..3 {
+            b[r] += p[r] * y;
+            for c in 0..3 {
+                a[r][c] += p[r] * p[c];
+            }
+        }
+    }
+    match solve_3x3(a, b) {
+        Some([c0, c1, c2]) => ([c0 - c1 * mx + c2 * mx * mx, c1 - 2.0 * c2 * mx, c2], None),
+        None => (
+            linear,
+            Some("decode normal equations singular: fitted degree 1".into()),
+        ),
+    }
+}
+
+pub fn fit_calibration(input: &Measurements) -> Result<FitOutput> {
+    let table = fit_prefill_table(&input.prefill);
+    ensure!(!table.is_empty(), "no prefill points measured");
+    let mut notes = Vec::new();
+    let ([d, e, f], decode_note) = fit_poly2(&input.decode);
+    notes.extend(decode_note);
+    let mut json = json!({
+        "prefill_table_ms": table,
+        "decode_fit_vs_utilisation_ms": {"d_ms": d, "e_ms_per_u": e, "f_ms_per_u2": f},
+    });
+    if table.len() == 1 {
+        let a = table[0][1];
+        json["prefill_fit_ms"] = json!({"a_ms": a, "b_ms_per_token": 0.0, "c_ms_per_token2": 0.0});
+        notes.push("prefill < 2 distinct lengths: wrote constant prefill_fit_ms fallback".into());
+    }
+    if let Some(([b0, b1], note)) = fit_line(&input.batched_prefill) {
+        json["prefill_pass_ms"] = json!({"intercept_ms": b0, "ms_per_token": b1});
+        notes.extend(note);
+    }
+    if let Some(cap) = input.kv_capacity_tokens {
+        json["kv_capacity_tokens"] = json!(cap);
+    }
+    Ok(FitOutput { json, notes })
+}
+
+pub fn resolve_uncached_tokens(usage: Option<(u32, u32)>, requested: usize) -> (u32, bool) {
+    match usage {
+        Some((p, c)) => (p.saturating_sub(c), false),
+        None => (u32::try_from(requested).unwrap_or(u32::MAX), true),
+    }
+}
+
+pub fn unique_prompt(seed: u64, nonce: u64, word_count: usize) -> String {
+    let mut out = format!("cal{nonce}");
+    let mut x = nonce
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(seed ^ 0xD1B5_4A32_D192_ED03);
+    for _ in 1..word_count {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.push(' ');
+        out.push_str(WORDS[((z ^ (z >> 31)) % WORDS.len() as u64) as usize]);
+    }
+    out
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "installs TLS crypto provider first"
+)]
+fn http_client(timeout: Duration) -> Result<reqwest::Client> {
+    crate::tls::install_crypto_provider();
+    Ok(reqwest::Client::builder().timeout(timeout).build()?)
+}
+
+fn observe_sse_line(
+    line: &str,
+    first: &mut Option<Instant>,
+    usage: &mut Option<(u32, u32)>,
+) -> Result<()> {
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+        return Ok(());
+    };
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        return Ok(());
+    };
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        bail!("stream error: {err}");
+    }
+    let choice = v.pointer("/choices/0");
+    let delta = choice.and_then(|c| c.get("delta"));
+    let has_tok = ["content", "reasoning_content", "reasoning"]
+        .into_iter()
+        .filter_map(|k| delta?.get(k)?.as_str())
+        .any(|s| !s.is_empty());
+    let done = choice
+        .and_then(|c| c.get("finish_reason"))
+        .is_some_and(|f| !f.is_null());
+    if has_tok || done {
+        first.get_or_insert_with(Instant::now);
+    }
+    if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+        let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let cached = u
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .or_else(|| u.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        *usage = Some((prompt, cached));
+    }
+    Ok(())
+}
+
+async fn stream_prefill(
+    client: &reqwest::Client,
+    url: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(Option<(u32, u32)>, f64)> {
+    tokio::time::timeout(timeout, async {
+        let started = Instant::now();
+        let resp = client.post(url).json(body).send().await.context("send")?;
+        let status = resp.status();
+        ensure!(status.is_success(), "HTTP {}", status.as_u16());
+        let (mut stream, mut buf) = (resp.bytes_stream(), Vec::new());
+        let (mut first, mut usage) = (None, None);
+        while let Some(chunk) = stream.next().await {
+            buf.extend_from_slice(&chunk.context("read stream")?);
+            while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = buf.drain(..=nl).collect();
+                observe_sse_line(&String::from_utf8_lossy(&raw), &mut first, &mut usage)?;
+            }
+        }
+        if !buf.is_empty() {
+            observe_sse_line(&String::from_utf8_lossy(&buf), &mut first, &mut usage)?;
+        }
+        let first = first.ok_or_else(|| anyhow!("stream produced no tokens"))?;
+        Ok((usage, (first - started).as_secs_f64() * 1000.0))
+    })
+    .await
+    .map_err(|_| anyhow!("request timed out after {}s", timeout.as_secs()))?
+}
+
+pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutput> {
+    let valid = !cfg.lengths.is_empty()
+        && !cfg.lengths.contains(&0)
+        && cfg.repeats > 0
+        && cfg.kv_capacity_tokens != Some(0);
+    ensure!(valid, "positive lengths, repeats, kv_capacity_tokens");
+    let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
+    let client = http_client(timeout)?;
+    let url = format!("{}/v1/chat/completions", cfg.endpoint.trim_end_matches('/'));
+    let (mut prefill, mut nonce, mut warned) = (Vec::new(), 0u64, false);
+    for &len in &cfg.lengths {
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for _ in 0..cfg.repeats {
+            nonce += 1;
+            let prompt = unique_prompt(cfg.seed, nonce, len);
+            let mut body = json!({
+                "model": cfg.model, "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 1, "temperature": 0, "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            if let Some(kwargs) = &cfg.chat_template_kwargs {
+                body["chat_template_kwargs"] = kwargs.clone();
+            }
+            let (usage, ms) = stream_prefill(&client, &url, &body, timeout)
+                .await
+                .with_context(|| format!("prefill len={len}"))?;
+            let (u, fallback) = resolve_uncached_tokens(usage, len);
+            if fallback && !warned {
+                warned = true;
+                let _ = writeln!(log, "note: endpoint returned no usage in stream; falling back to requested prompt lengths");
+            }
+            xs.push(f64::from(u));
+            ys.push(ms);
+        }
+        let (x, y) = (
+            median(&xs).context("no prefill")?,
+            median(&ys).context("no prefill")?,
+        );
+        prefill.push((x, y));
+        let _ = writeln!(
+            log,
+            "prefill len={len} uncached={x:.0} ttft_ms={y:.2} repeats={}",
+            cfg.repeats
+        );
+    }
+    let fit = fit_calibration(&Measurements {
+        prefill,
+        kv_capacity_tokens: cfg.kv_capacity_tokens,
+        ..Default::default()
+    })?;
+    for note in &fit.notes {
+        let _ = writeln!(log, "note: {note}");
+    }
+    Ok(fit)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    use super::*;
+    use crate::{
+        config::Config,
+        engine::{Calibration, EngineParams},
+        http,
+    };
+
+    #[test]
+    fn fits_recover_synthetic_table_line_and_quadratic_and_load_into_timing_model() {
+        let want_table = [
+            (128.0, 22.0),
+            (512.0, 41.0),
+            (2048.0, 95.0),
+            (4096.0, 170.0),
+        ];
+        let (pb, pm, want_dec, cap) = (30.0, 0.015, [4.5, 24.0, -6.0], 100_000u64);
+        let fit = fit_calibration(&Measurements {
+            prefill: vec![want_table[3], want_table[0], want_table[2], want_table[1]],
+            batched_prefill: [2048.0, 4096.0, 8192.0].map(|t| (t, pb + pm * t)).to_vec(),
+            decode: [0.05, 0.25, 0.55, 0.85]
+                .map(|u| (u, want_dec[0] + want_dec[1] * u + want_dec[2] * u * u))
+                .to_vec(),
+            kv_capacity_tokens: Some(cap),
+        })
+        .expect("fit succeeds");
+        assert!(fit.notes.is_empty(), "{:?}", fit.notes);
+        let cal = Calibration::from_value(&fit.json).expect("Calibration::from_value loads output");
+        assert_eq!(cal.kv_capacity_tokens, Some(cap));
+        let TimingModel::Calibrated {
+            table,
+            pass_intercept_ms,
+            pass_ms_per_token,
+            decode,
+        } = TimingModel::fitted(&cal)
+        else {
+            panic!("expected Calibrated timing model");
+        };
+        assert_eq!(table.len(), want_table.len());
+        for ((x, y), (wx, wy)) in table.iter().zip(want_table) {
+            assert!((x - wx).abs() < 1e-6 && (y - wy).abs() < 1e-6);
+        }
+        assert!((pass_intercept_ms - pb).abs() < 1e-6 && (pass_ms_per_token - pm).abs() < 1e-9);
+        for (got, want) in decode.iter().zip(want_dec) {
+            assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn degenerate_inputs_follow_documented_fallbacks() {
+        let one = fit_calibration(&Measurements {
+            prefill: vec![(512.0, 40.0)],
+            batched_prefill: vec![(2048.0, 75.0)],
+            decode: vec![(0.2, 12.0)],
+            kv_capacity_tokens: Some(4096),
+        })
+        .expect("single-point fit");
+        let TimingModel::Polynomial { prefill, decode } =
+            TimingModel::fitted(&Calibration::from_value(&one.json).expect("loads"))
+        else {
+            panic!("single prefill point falls back to Polynomial");
+        };
+        assert_eq!(prefill, [40.0, 0.0, 0.0]);
+        assert_eq!(decode, [12.0, 0.0, 0.0]);
+        assert!(one.notes.iter().any(|n| n.contains("degree 0")));
+        assert_eq!(
+            fit_prefill_table(&[(256.0, 10.0), (256.0, 30.0), (256.0, 20.0), (128.0, 8.0)]),
+            vec![[128.0, 8.0], [256.0, 20.0]]
+        );
+        let ([d, e, f], note) = fit_poly2(&[(0.1, 7.0), (0.5, 15.0), (0.5, 15.0)]);
+        assert!((d - 5.0).abs() < 1e-9 && (e - 20.0).abs() < 1e-9 && f == 0.0 && note.is_some());
+        assert_eq!(fit_poly2(&[]).0, TimingModel::POLY_DECODE);
+    }
+
+    #[test]
+    fn resolve_uncached_tokens_prefers_reported_usage_and_falls_back_when_absent() {
+        assert_eq!(resolve_uncached_tokens(Some((140, 16)), 128), (124, false));
+        assert_eq!(resolve_uncached_tokens(Some((12, 20)), 128), (0, false));
+        assert_eq!(resolve_uncached_tokens(None, 128), (128, true));
+    }
+
+    #[tokio::test]
+    async fn driver_round_trips_against_in_process_realistic_http_worker() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let worker_cfg = Arc::new(Config {
+            realistic: true,
+            engine: EngineParams {
+                timing: TimingModel::Polynomial {
+                    prefill: [5.0, 0.12, 0.0],
+                    decode: TimingModel::POLY_DECODE,
+                },
+                kv_capacity_tokens: 4096,
+                ..EngineParams::default()
+            },
+            ..Config::default()
+        });
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server = http::serve_with_listener_until(worker_cfg, listener, async {
+            let _ = stop_rx.await;
+        });
+        let cfg = CalibrateConfig {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            model: "mock-model".into(),
+            lengths: vec![32, 256, 1024],
+            repeats: 2,
+            kv_capacity_tokens: Some(4096),
+            timeout_secs: 30,
+            chat_template_kwargs: None,
+            seed: 7,
+        };
+        let mut log = Vec::new();
+        let ((), fit) = tokio::join!(server, async {
+            let res = run(&cfg, &mut log).await;
+            let _ = stop_tx.send(());
+            res
+        });
+        let log_text = String::from_utf8(log).expect("utf8 log");
+        assert_eq!(
+            log_text
+                .matches("falling back to requested prompt lengths")
+                .count(),
+            1,
+            "fallback warning printed once: {log_text}"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cal.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&fit.expect("sweep").json).unwrap(),
+        )
+        .unwrap();
+        let cal = Calibration::load(path.to_str().unwrap()).expect("Calibration::load succeeds");
+        let TimingModel::Calibrated { table, .. } = TimingModel::fitted(&cal) else {
+            panic!("expected Calibrated");
+        };
+        assert_eq!(table.len(), 3, "{table:?}");
+        assert_eq!((table[0].0, table[1].0, table[2].0), (32.0, 256.0, 1024.0));
+        assert!(
+            table[0].1 < table[1].1 && table[1].1 < table[2].1,
+            "{table:?}"
+        );
+        assert_eq!(cal.kv_capacity_tokens, Some(4096));
+    }
+}
