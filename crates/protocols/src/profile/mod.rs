@@ -64,10 +64,36 @@ enum Registered {
 }
 
 /// The registered names, recorded once at startup from the configured model
-/// aliases ([`ProviderProfile::register_model_aliases`]).
-fn registry() -> &'static RwLock<HashMap<String, Registered>> {
-    static REGISTRY: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+/// aliases ([`ProviderProfile::register_model_aliases`]). Backed directly by
+/// [`OnceLock`]: `REGISTRY.get()` is a single `Acquire` load returning `None`
+/// until the first non-empty registration, so empty-registry lookups skip the
+/// `RwLock` with zero extra atomic checks on non-empty registries.
+static REGISTRY: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
+
+#[inline]
+fn for_model_in(
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    model: &str,
+) -> ProviderProfile {
+    match entries.get() {
+        None => ProviderProfile::from_model_segments(model),
+        Some(lock) => for_model_registered(model, lock),
+    }
+}
+
+#[inline(never)]
+fn for_model_registered(
+    model: &str,
+    lock: &RwLock<HashMap<String, Registered>>,
+) -> ProviderProfile {
+    let registered = lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(model)
+        .map(|registered| match registered {
+            Registered::Alias { profile, .. } | Registered::Contract { profile, .. } => *profile,
+        });
+    registered.unwrap_or_else(|| ProviderProfile::from_model_segments(model))
 }
 
 /// Whether `model` is served under a name that satisfies `names`. A name
@@ -81,7 +107,18 @@ fn registry() -> &'static RwLock<HashMap<String, Registered>> {
 /// that model, and a served model under one version's names as that version
 /// whichever of its names the request carries.
 fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
-    let registry = registry().read().unwrap_or_else(|e| e.into_inner());
+    served_under_in(&REGISTRY, model, names)
+}
+
+fn served_under_in(
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    model: &str,
+    names: impl Fn(&str) -> bool,
+) -> bool {
+    let Some(lock) = entries.get() else {
+        return names(model);
+    };
+    let registry = lock.read().unwrap_or_else(|e| e.into_inner());
     let agree = |vendor_names: &[Arc<str>]| vendor_names.iter().all(|name| names(name));
     match registry.get(model) {
         None
@@ -187,17 +224,11 @@ impl ProviderProfile {
     /// narrower: only the calibrated V4 / V4.1 model segments and the
     /// `deepseek-flash` alias select its profile; older versions and
     /// unrecognized suffixes keep the default.
+    #[inline]
     pub fn for_model(model: &str) -> Self {
-        let registered = registry()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(model)
-            .map(|registered| match registered {
-                Registered::Alias { profile, .. } | Registered::Contract { profile, .. } => {
-                    *profile
-                }
-            });
-        registered.unwrap_or_else(|| Self::from_model_segments(model))
+        #[cfg(all(test, feature = "axum"))]
+        count_for_model_call();
+        for_model_in(&REGISTRY, model)
     }
 
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
@@ -316,11 +347,42 @@ impl ProviderProfile {
     /// as it always was, and one vendor's name for another vendor's model
     /// as that model.
     pub fn register_model_aliases<'a>(aliases: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        Self::register_aliases_in(&REGISTRY, aliases);
+    }
+
+    fn register_aliases_in<'a>(
+        entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+        aliases: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) {
         let aliases: Vec<(&str, &str)> = aliases.into_iter().collect();
-        let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
+        if aliases.is_empty() {
+            return;
+        }
+        if let Some(lock) = entries.get() {
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            Self::insert_aliases(&mut map, &aliases);
+            return;
+        }
+        // Populate the first batch inside `get_or_init` so readers never see an
+        // empty `RwLock`; if another thread won the race, apply `first` under write.
+        let mut first = Some(aliases);
+        let lock = entries.get_or_init(|| {
+            let mut map = HashMap::new();
+            if let Some(batch) = first.take() {
+                Self::insert_aliases(&mut map, &batch);
+            }
+            RwLock::new(map)
+        });
+        if let Some(batch) = first {
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            Self::insert_aliases(&mut map, &batch);
+        }
+    }
+
+    fn insert_aliases(map: &mut HashMap<String, Registered>, aliases: &[(&str, &str)]) {
         // First the served models' contracts, from their own names or their
         // vendor-named aliases ...
-        for (alias, canonical) in &aliases {
+        for (alias, canonical) in aliases {
             let own = Self::from_model_segments(canonical);
             if own.is_vendor_contract() {
                 continue;
@@ -361,7 +423,7 @@ impl ProviderProfile {
             }
         }
         // ... then every alias resolves to its served model's profile.
-        for (alias, canonical) in &aliases {
+        for (alias, canonical) in aliases {
             let profile = match map.get(*canonical) {
                 Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
                     *profile
@@ -405,12 +467,12 @@ impl ProviderProfile {
     /// letters, so a segment's first byte selects the few tests that can
     /// hold for it, and a segment that starts with none of them (most
     /// segments of a self-hosted id) is passed without a comparison. A chat
-    /// request is read through here several times: once to normalize it,
-    /// once to validate it, once more for the stages. A name added under a
-    /// new first letter needs its arm in `from_model_segments_scan` (and
-    /// `is_openai_vendor_model_scan` for OpenAI names): external lists check
-    /// their first letters when the crate is built, and the tests compare
-    /// the plain reading of every test on every segment.
+    /// request is read through here once in the entry check, and again on the
+    /// serving stages. A name added under a new first letter needs its arm in
+    /// `from_model_segments_scan` (and `is_openai_vendor_model_scan` for
+    /// OpenAI names): external lists check their first letters when the crate
+    /// is built, and the tests compare the plain reading of every test on
+    /// every segment.
     fn from_model_segments(model: &str) -> Self {
         let bytes = model.as_bytes();
         if bytes.len() < MIN_VENDOR_SEGMENT_LEN {
@@ -423,8 +485,8 @@ impl ProviderProfile {
     /// normalization first (MiniMax merges the root messages into one
     /// leading root), then every message drops the extension struct that
     /// belongs to another provider, so a foreign field never reaches a
-    /// backend or a chat template. Runs from `Normalizable::normalize`, so it
-    /// covers every request that enters through `ValidatedJson`; the HTTP
+    /// backend or a chat template. Runs from `Normalizable::normalize` and
+    /// `ValidatedJson`, so it covers every buffered request; the HTTP
     /// router's streamed pass-through forwards the raw body and skips it.
     /// `normalize` calls it after migrating the deprecated `functions` and
     /// `function_call`, so a rule reads the tools and the tool choice from
@@ -442,34 +504,27 @@ impl ProviderProfile {
             | ProviderProfile::OpenAi
             | ProviderProfile::Generic => {}
         }
-        let mut dropped: Vec<&'static str> = Vec::new();
+        let mut dropped_count = 0usize;
+        let mut dropped_mask = 0u8;
         for message in &mut req.messages {
-            let role = match message {
-                ChatMessage::System { ext, .. } => retain_if(ext, self).then_some("system"),
-                ChatMessage::User { ext, .. } => retain_if(ext, self).then_some("user"),
-                ChatMessage::Assistant { ext, .. } => retain_if(ext, self).then_some("assistant"),
-                ChatMessage::Developer { ext, .. } => retain_if(ext, self).then_some("developer"),
+            let bit = match message {
+                ChatMessage::System { ext, .. } => u8::from(retain_if(ext, self)) * DROPPED_SYSTEM,
+                ChatMessage::User { ext, .. } => u8::from(retain_if(ext, self)) * DROPPED_USER,
+                ChatMessage::Assistant { ext, .. } => {
+                    u8::from(retain_if(ext, self)) * DROPPED_ASSISTANT
+                }
+                ChatMessage::Developer { ext, .. } => {
+                    u8::from(retain_if(ext, self)) * DROPPED_DEVELOPER
+                }
                 ChatMessage::Tool { .. }
                 | ChatMessage::Function { .. }
-                | ChatMessage::Root { .. } => None,
+                | ChatMessage::Root { .. } => 0,
             };
-            dropped.extend(role);
+            dropped_count += usize::from(bit != 0);
+            dropped_mask |= bit;
         }
-        if !dropped.is_empty() {
-            // One line per request rather than per message, and the distinct
-            // roles rather than one entry per message: the path is client
-            // controlled, so both the line count and the line size must be
-            // bounded. The model id is what makes a miss diagnosable.
-            let count = dropped.len();
-            dropped.sort_unstable();
-            dropped.dedup();
-            tracing::warn!(
-                model = %req.model,
-                active = ?self,
-                dropped = count,
-                roles = %dropped.join(","),
-                "dropped message extensions that belong to another provider's profile"
-            );
+        if dropped_count > 0 {
+            warn_dropped_extensions(&req.model, self, dropped_count, dropped_mask);
         }
         match self {
             ProviderProfile::DeepSeek => deepseek::normalize_chat(req),
@@ -605,9 +660,69 @@ impl ProviderProfile {
     }
 }
 
+/// Bitmask entries for message roles whose foreign extensions were stripped by
+/// [`ProviderProfile::normalize_chat`], ordered alphabetically for logging.
+const DROPPED_ASSISTANT: u8 = 1 << 0;
+const DROPPED_DEVELOPER: u8 = 1 << 1;
+const DROPPED_SYSTEM: u8 = 1 << 2;
+const DROPPED_USER: u8 = 1 << 3;
+
+fn format_dropped_roles(mask: u8) -> String {
+    let mut roles = String::new();
+    for (bit, name) in [
+        (DROPPED_ASSISTANT, "assistant"),
+        (DROPPED_DEVELOPER, "developer"),
+        (DROPPED_SYSTEM, "system"),
+        (DROPPED_USER, "user"),
+    ] {
+        if mask & bit != 0 {
+            if !roles.is_empty() {
+                roles.push(',');
+            }
+            roles.push_str(name);
+        }
+    }
+    roles
+}
+
+/// Logs once per request when [`ProviderProfile::normalize_chat`] drops
+/// message extensions belonging to another provider. Kept out of line so the
+/// common path with no dropped extensions stays small and allocates nothing.
+#[cold]
+#[inline(never)]
+fn warn_dropped_extensions(model: &str, active: ProviderProfile, count: usize, mask: u8) {
+    // One line per request with distinct roles: the path is client controlled,
+    // so line count and line size must stay bounded. The model id makes a miss
+    // diagnosable.
+    tracing::warn!(
+        model = %model,
+        active = ?active,
+        dropped = count,
+        roles = %format_dropped_roles(mask),
+        "dropped message extensions that belong to another provider's profile"
+    );
+}
+
 /// The count of call ids of one assistant turn up to which a tool result
 /// searches their list; a turn of more calls answers its results from a set.
 const SCANNED_CALL_IDS: usize = 128;
+
+#[cfg(all(test, feature = "axum"))]
+thread_local! {
+    /// Count of [`ProviderProfile::for_model`] calls on this thread, used by
+    /// unit tests to assert single-lookup extraction inside `ValidatedJson`.
+    static FOR_MODEL_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "axum"))]
+fn count_for_model_call() {
+    FOR_MODEL_CALLS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(all(test, feature = "axum"))]
+fn for_model_calls() -> u64 {
+    FOR_MODEL_CALLS.with(std::cell::Cell::get)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1936,6 +2051,499 @@ mod tests {
                 None,
                 "{profile:?} leaves tool-result pairing to the engine"
             );
+        }
+    }
+
+    #[test]
+    fn empty_alias_registry_skips_rwlock_until_an_alias_is_registered() {
+        let local: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
+        assert!(local.get().is_none());
+
+        assert_eq!(for_model_in(&local, "m"), ProviderProfile::Generic);
+        assert_eq!(for_model_in(&local, "gpt-4o"), ProviderProfile::OpenAi);
+        assert!(served_under_in(&local, "kimi-k3", |name| name == "kimi-k3"));
+        assert!(
+            local.get().is_none(),
+            "reads on an empty registry must not initialize or lock the RwLock"
+        );
+
+        // An empty startup registration must preserve the lock-free fast path.
+        ProviderProfile::register_aliases_in(&local, std::iter::empty());
+        assert!(local.get().is_none());
+
+        // Concurrent readers and a second writer racing the first non-empty
+        // registration observe only linearizable states and lose no aliases.
+        std::thread::scope(|scope| {
+            let local_ref = &local;
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(move || {
+                        for _ in 0..500 {
+                            let seen = for_model_in(local_ref, "served-concurrent");
+                            assert!(
+                                seen == ProviderProfile::Generic || seen == ProviderProfile::Kimi,
+                                "unexpected profile {seen:?}"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            let second_writer = scope.spawn(move || {
+                ProviderProfile::register_aliases_in(
+                    local_ref,
+                    [("glm-5.3-concurrent", "served-glm-concurrent")],
+                );
+            });
+            ProviderProfile::register_aliases_in(
+                local_ref,
+                [("kimi-k3-concurrent", "served-concurrent")],
+            );
+            second_writer.join().expect("second writer joined");
+            for handle in readers {
+                handle.join().expect("reader thread joined");
+            }
+        });
+
+        assert!(local.get().is_some());
+        assert_eq!(
+            for_model_in(&local, "served-concurrent"),
+            ProviderProfile::Kimi
+        );
+        assert_eq!(
+            for_model_in(&local, "kimi-k3-concurrent"),
+            ProviderProfile::Kimi
+        );
+        assert!(served_under_in(&local, "served-concurrent", |name| {
+            name == "kimi-k3-concurrent"
+        }));
+        assert_eq!(
+            for_model_in(&local, "served-glm-concurrent"),
+            ProviderProfile::Zai
+        );
+    }
+
+    #[test]
+    fn standalone_validate_resolves_provider_profile_without_normalize() {
+        use validator::{Validate, ValidateArgs};
+
+        fn assert_validate_args<T: for<'a> ValidateArgs<'a, Args = ()>>() {}
+        assert_validate_args::<ChatCompletionRequest>();
+
+        let openai_both_limits: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+            "max_completion_tokens": 32
+        }))
+        .expect("deserializes");
+        assert!(
+            openai_both_limits.validate().is_err(),
+            "direct validate() on OpenAI model must still enforce profile rules"
+        );
+        assert!(
+            openai_both_limits.validate_with_args(()).is_err(),
+            "ValidateArgs::validate_with_args(()) on ChatCompletionRequest must hold"
+        );
+        assert!(
+            Some(openai_both_limits).validate_with_args(()).is_err(),
+            "Option<ChatCompletionRequest> must remain ValidateArgs-compatible"
+        );
+
+        let kimi_bad_temp: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.3
+        }))
+        .expect("deserializes");
+        assert!(
+            kimi_bad_temp.validate().is_err(),
+            "direct validate() on Kimi K3 model must still enforce profile rules"
+        );
+
+        let zai_disabled: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "glm-5.3-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"}
+        }))
+        .expect("deserializes");
+        assert!(
+            zai_disabled.validate().is_err(),
+            "direct validate() on GLM-5.3 model must still enforce profile rules"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn validated_json_resolves_chat_provider_profile_once() {
+        use axum::{body::Body, extract::FromRequest, http::Request};
+
+        use crate::validated::ValidatedJson;
+
+        for (body, expect_ok) in [
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                true,
+            ),
+            (
+                r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+                true,
+            ),
+            (
+                r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"max_completion_tokens":16}"#,
+                false,
+            ),
+            (
+                r#"{"model":"kimi-k3","messages":[{"role":"user","content":"hi"}]}"#,
+                true,
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            let before = for_model_calls();
+            let result = ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await;
+            let calls = for_model_calls() - before;
+            assert_eq!(result.is_ok(), expect_ok, "{body}");
+            assert_eq!(
+                calls, 1,
+                "ValidatedJson must resolve ProviderProfile::for_model once per chat request, got {calls} for {body}"
+            );
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn reentrant_standalone_validate_during_normalize_chat_resolves_own_profile() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::{body::Body, extract::FromRequest, http::Request};
+        use validator::Validate;
+
+        use crate::validated::{Normalizable, ValidatedJson};
+
+        struct ReentrantSubscriber {
+            fired: Arc<AtomicBool>,
+            standalone_refused: Arc<AtomicBool>,
+        }
+
+        impl tracing::Subscriber for ReentrantSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {
+                if self.fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let mut openai_req: ChatCompletionRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "model": "gpt-4o",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 8,
+                        "max_completion_tokens": 16
+                    }))
+                    .expect("deserializes");
+                // Re-entrant standalone normalize() + validate() must neither
+                // inherit the outer Generic profile nor corrupt it.
+                openai_req.normalize();
+                if openai_req.validate().is_err() {
+                    self.standalone_refused.store(true, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let standalone_refused = Arc::new(AtomicBool::new(false));
+        let subscriber = ReentrantSubscriber {
+            fired: Arc::clone(&fired),
+            standalone_refused: Arc::clone(&standalone_refused),
+        };
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        // Outer Generic request triggers `warn_dropped_extensions` during
+        // `normalize_chat` and carries both token caps (allowed for Generic,
+        // refused for OpenAI).
+        let outer = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "s", "tools": [{"type": "function", "function": {"name": "f"}}]},
+                {"role": "user", "content": "hi"}
+            ],
+            "max_tokens": 8,
+            "max_completion_tokens": 16
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(outer))
+            .expect("request builds");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime builds");
+        let outcome = runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            req,
+            &(),
+        ));
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "tracing subscriber must run during normalize_chat"
+        );
+        assert!(
+            standalone_refused.load(Ordering::SeqCst),
+            "re-entrant standalone OpenAI validate() must still refuse both token limits"
+        );
+        assert!(
+            outcome.is_ok(),
+            "outer Generic request must keep its own profile after re-entrant OpenAI normalize()"
+        );
+    }
+
+    #[test]
+    fn normalize_chat_drops_foreign_extensions_with_exact_role_mask() {
+        use std::sync::Mutex;
+
+        type CapturedEvents = Arc<Mutex<Vec<(Option<u64>, Option<String>)>>>;
+
+        struct EventCapture(CapturedEvents);
+
+        struct FieldRecorder {
+            dropped: Option<u64>,
+            roles: Option<String>,
+        }
+
+        impl tracing::field::Visit for FieldRecorder {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "dropped" {
+                    self.dropped = Some(value);
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "roles" {
+                    self.roles = Some(format!("{value:?}"));
+                }
+            }
+        }
+
+        impl tracing::Subscriber for EventCapture {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut rec = FieldRecorder {
+                    dropped: None,
+                    roles: None,
+                };
+                event.record(&mut rec);
+                if rec.dropped.is_some() || rec.roles.is_some() {
+                    self.0
+                        .lock()
+                        .expect("events lock")
+                        .push((rec.dropped, rec.roles));
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(EventCapture(Arc::clone(&events)));
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        let tool = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+        let mut generic: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "qwen3-8b",
+            "messages": [
+                {"role": "system", "content": "s", "tools": tool},
+                {"role": "user", "content": "u", "tools": tool},
+                {"role": "assistant", "content": "a", "tools": tool},
+                {"role": "developer", "content": "d", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Generic.normalize_chat(&mut generic);
+        for message in &generic.messages {
+            match message {
+                ChatMessage::System { ext, .. } => assert!(ext.tools.is_none()),
+                ChatMessage::User { ext, .. } => assert!(ext.tools.is_none()),
+                ChatMessage::Assistant { ext, .. } => assert!(ext.tools.is_none()),
+                ChatMessage::Developer { ext, .. } => assert!(ext.tools.is_none()),
+                _ => {}
+            }
+        }
+
+        let mut user_only: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "qwen3-8b",
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Generic.normalize_chat(&mut user_only);
+
+        let recorded = events.lock().expect("events lock");
+        assert_eq!(
+            recorded.as_slice(),
+            &[
+                (Some(4), Some("assistant,developer,system,user".to_string())),
+                (Some(1), Some("user".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_completion_request_json_schema_preserves_numeric_range_bounds() {
+        let schema = serde_json::to_value(schemars::schema_for!(ChatCompletionRequest))
+            .expect("schema serializes");
+        let props = &schema["properties"];
+        for (field, min, max) in [
+            ("frequency_penalty", Some(-2.0), Some(2.0)),
+            ("presence_penalty", Some(-2.0), Some(2.0)),
+            ("temperature", Some(0.0), Some(2.0)),
+            ("repetition_penalty", Some(0.0), Some(2.0)),
+            ("min_p", Some(0.0), Some(1.0)),
+            ("n", Some(1.0), Some(128.0)),
+            ("max_tokens", Some(1.0), None),
+            ("max_completion_tokens", Some(1.0), None),
+            ("top_logprobs", Some(0.0), Some(20.0)),
+            ("min_tokens", Some(0.0), None),
+        ] {
+            let prop = &props[field];
+            assert_eq!(
+                prop["minimum"].as_f64(),
+                min,
+                "{field} minimum mismatch: {prop}"
+            );
+            assert_eq!(
+                prop["maximum"].as_f64(),
+                max,
+                "{field} maximum mismatch: {prop}"
+            );
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn validated_json_rejects_every_chat_field_validation_rule() {
+        use axum::{
+            body::Body,
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+
+        use crate::validated::ValidatedJson;
+
+        for (body, expected_param, expected_code) in [
+            (r#"{"model":"m","messages":[]}"#, "messages", "empty_array"),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"frequency_penalty":2.5}"#,
+                "frequency_penalty",
+                "decimal_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"logit_bias":{"1":101.0}}"#,
+                "logit_bias",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#,
+                "max_tokens",
+                "integer_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0}"#,
+                "max_completion_tokens",
+                "integer_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"n":129}"#,
+                "n",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"presence_penalty":-2.5}"#,
+                "presence_penalty",
+                "decimal_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":""}"#,
+                "stop",
+                "invalid_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":2.5}"#,
+                "temperature",
+                "decimal_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_logprobs":21}"#,
+                "top_logprobs",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":0.0}"#,
+                "top_p",
+                "decimal_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"verbosity":"loud"}"#,
+                "verbosity",
+                "unsupported_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_k":0}"#,
+                "top_k",
+                "invalid_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"min_p":1.5}"#,
+                "min_p",
+                "decimal_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"repetition_penalty":2.5}"#,
+                "repetition_penalty",
+                "decimal_above_max_value",
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            let Err(response) =
+                ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+            else {
+                panic!("expected 400 for {expected_param}: {body}");
+            };
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body reads");
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("json envelope");
+            assert_eq!(envelope["error"]["param"], expected_param, "{envelope}");
+            assert_eq!(envelope["error"]["code"], expected_code, "{envelope}");
         }
     }
 }

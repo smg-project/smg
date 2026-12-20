@@ -44,9 +44,9 @@ use crate::{
     python_chat::PythonChatRenderer,
     tekken,
     traits::{
-        past_emitted, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
-        IncrementalDecoder, PromptEncoding, RendererCapabilities, SpecialTokens, TokenIdType,
-        Tokenizer as TokenizerTrait, ToolTurn,
+        past_emitted, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder, EncodeJob, Encoder,
+        Encoding, IncrementalDecoder, PromptEncoding, RendererCapabilities, SpecialTokens,
+        TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
 };
 
@@ -1138,7 +1138,7 @@ impl TiktokenTokenizer {
         }
     }
 
-    /// Whether [`Self::render`] writes control tokens between marks (`marks::START`
+    /// Whether [`Self::render_with_controls`] writes control tokens between marks (`marks::START`
     /// and `marks::END`), either because the Jinja template was compiled marked or
     /// because the native Mistral v15 renderer emits marked controls directly.
     fn uses_marked_render(&self) -> bool {
@@ -1152,7 +1152,8 @@ impl TiktokenTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
-        let (text, continued_final_message) = self.render(messages, params)?;
+        let (text, continued_final_message) =
+            self.render_with_controls(Cow::Borrowed(messages), params, &[])?;
         // A marked render (see `controls`) is the flat prompt once its marks
         // are gone.
         let text = if self.uses_marked_render() {
@@ -1163,27 +1164,25 @@ impl TiktokenTokenizer {
         Ok((text, continued_final_message))
     }
 
-    /// The render of `messages` under `params`, marked when the templates
-    /// are (see `controls`), and whether the prompt continues the final
-    /// message.
-    fn render(
+    /// Marks only validated `control_spans` on a marked Jinja template; strips every other string.
+    fn render_with_controls(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
+        control_spans: &[ControlSpan],
     ) -> Result<(String, bool)> {
-        // A marked template writes its control tokens between marks, the
-        // special tokens it reads included, and reads every request string
-        // (messages, tools, documents, template kwargs) with its marks
-        // removed, so no request can forge one; else the tokenizer's special
-        // tokens stand in when the caller passed none.
+        let marked_jinja = self.chat_template.marked()
+            && matches!(self.renderer, Renderer::Jinja | Renderer::KimiK25Tools);
         let (messages, inputs) = marks::TemplateInputs::new(
-            Cow::Borrowed(messages),
+            messages,
             &params,
             self.special_tokens_marked
                 .as_ref()
                 .filter(|_| self.uses_marked_render()),
             &self.special_tokens,
-        );
+            if marked_jinja { control_spans } else { &[] },
+            self.controls.as_ref().filter(|_| marked_jinja),
+        )?;
         let params = inputs.split(params);
         // The checkpoint's own class sorts the tools' keys before anything
         // reads them: so here, from the kept sorted form of the prepared set
@@ -1233,6 +1232,29 @@ impl TiktokenTokenizer {
         }
     }
 
+    fn added_token_id(&self, text: &str) -> Option<TokenIdType> {
+        text_id(
+            &self.vocab,
+            self.text_index.as_ref(),
+            self.byte_level.as_deref(),
+            text,
+        )
+        .filter(|id| self.added_texts.get(id).is_some_and(|added| added == text))
+    }
+
+    fn has_prefix_shadowed_control(&self, text: &str, controls: &[std::ops::Range<usize>]) -> bool {
+        if self.native.is_some() {
+            return false;
+        }
+        controls.iter().any(|range| {
+            let spelling = &text[range.clone()];
+            spelling
+                .char_indices()
+                .skip(1)
+                .any(|(end, _)| self.added_token_id(&spelling[..end]).is_some())
+        })
+    }
+
     /// The prompt of a marked template (see `controls`), encoded by
     /// segments so that a control spelling typed in a message stays text:
     /// as text all the same when the flat encode would cut out exactly the
@@ -1241,12 +1263,15 @@ impl TiktokenTokenizer {
     /// encode of the segments, the text between two controls as plain BPE.
     fn apply_marked_with_encoding(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
-        let (mut marked, continued_final_message) = self.render(messages, params)?;
+        let specials = params.special_tokens.unwrap_or(&self.special_tokens);
+        let (mut marked, continued_final_message) =
+            self.render_with_controls(messages, params, control_spans)?;
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
             marked.push_str(&marks::strip(prefix));
@@ -1260,7 +1285,9 @@ impl TiktokenTokenizer {
             }
             (Some(matcher), None) => matcher.ranges(&text).eq(controls.iter().cloned()),
             (None, _) => controls.is_empty(),
-        };
+        } && !self
+            .has_prefix_shadowed_control(&text, &controls)
+            && !(self.checkpoint_pieces && may_cut(&text) && !controls.is_empty());
         let encoding = if flat_encode_is_segment_encode {
             PromptEncoding::FromText
         } else {
@@ -1268,12 +1295,86 @@ impl TiktokenTokenizer {
             if let (Some(matcher), Some(kept)) = (&self.controls, &self.kept) {
                 segments = marks::with_kept(segments, matcher, kept);
             }
+            let mut pieces: Vec<(Option<TokenIdType>, String)> = Vec::with_capacity(segments.len());
+            for (idx, seg) in segments.into_iter().enumerate() {
+                if !seg.allow_special {
+                    pieces.push((None, seg.text));
+                    continue;
+                }
+                let id = text_id(
+                    &self.vocab,
+                    self.text_index.as_ref(),
+                    self.byte_level.as_deref(),
+                    &seg.text,
+                );
+                let is_added = id.is_some_and(|id| {
+                    self.added_texts
+                        .get(&id)
+                        .is_some_and(|added| added == &seg.text)
+                });
+                if let Some(id) = id.filter(|_| is_added || specials.contains(&seg.text)) {
+                    pieces.push((Some(id), seg.text));
+                } else {
+                    return Err(Error::msg(format!(
+                        "marked control segment {idx} ({} bytes) does not match a control token",
+                        seg.text.len()
+                    )));
+                }
+            }
+            let cut_offsets: Vec<usize> = if self.checkpoint_pieces && may_cut(&text) {
+                let mut off = 0;
+                checkpoint_pieces(&text)
+                    .into_iter()
+                    .filter_map(|p| {
+                        off += p.len();
+                        (off < text.len()).then_some(off)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let bpe = Arc::clone(&self.tokenizer);
             let native = self.native.clone();
-            let checkpoint_pieces = self.checkpoint_pieces;
             PromptEncoding::Deferred(EncodeJob::new(move || {
-                encode_segments(&bpe, native.as_deref(), &segments, checkpoint_pieces)
-                    .map(Encoding::Tiktoken)
+                let cap: usize = pieces.iter().map(|(_, t)| t.len()).sum::<usize>() / 3 + 8;
+                let mut ids = Vec::with_capacity(cap);
+                let empty = HashSet::new();
+                let (mut offset, mut cut_idx) = (0usize, 0usize);
+                for (exact_id, piece) in &pieces {
+                    if let Some(id) = exact_id {
+                        ids.push(*id);
+                        offset += piece.len();
+                        continue;
+                    }
+                    while cut_offsets.get(cut_idx).is_some_and(|&c| c <= offset) {
+                        cut_idx += 1;
+                    }
+                    let end = offset + piece.len();
+                    let mut local = 0;
+                    while let Some(&cut) = cut_offsets.get(cut_idx).filter(|&&c| c < end) {
+                        let rel = cut - offset;
+                        encode_piece(
+                            &bpe,
+                            native.as_deref(),
+                            &empty,
+                            &piece[local..rel],
+                            false,
+                            &mut ids,
+                        )?;
+                        local = rel;
+                        cut_idx += 1;
+                    }
+                    encode_piece(
+                        &bpe,
+                        native.as_deref(),
+                        &empty,
+                        &piece[local..],
+                        false,
+                        &mut ids,
+                    )?;
+                    offset = end;
+                }
+                Ok(Encoding::Tiktoken(ids))
             }))
         };
         Ok(ChatTemplateOutput {
@@ -2021,7 +2122,12 @@ impl TokenizerTrait for TiktokenTokenizer {
             // the prompt is encoded by segments, so that a control spelling
             // typed in a message stays text.
             if self.uses_marked_render() {
-                return self.apply_marked_with_encoding(messages, params, assistant_prefix);
+                return self.apply_marked_with_encoding(
+                    Cow::Borrowed(messages),
+                    params,
+                    assistant_prefix,
+                    &[],
+                );
             }
             let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
             let (mut text, continued_final_message) =
@@ -2077,6 +2183,24 @@ impl TokenizerTrait for TiktokenTokenizer {
             // continues a message (its prefill is the assistant prefix).
             generation_prompt: params.add_generation_prompt,
         })
+    }
+
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        if !matches!(self.renderer, Renderer::KimiXtml(_)) && self.uses_marked_render() {
+            return self.apply_marked_with_encoding(
+                Cow::Owned(messages),
+                params,
+                assistant_prefix,
+                control_spans,
+            );
+        }
+        self.apply_chat_template_with_encoding(&messages, params, assistant_prefix)
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
@@ -4799,5 +4923,282 @@ mod tests {
         let tokenizer = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
         assert_eq!(tokenizer.vocab_size(), 100256);
         assert_eq!(tokenizer.max_token_id(), Some(100276));
+    }
+
+    #[test]
+    fn trusted_control_at_kimi_checkpoint_piece_boundary_uses_deferred_encoding() {
+        let mut model = full_byte_tiktoken_model();
+        model.push_str(&format!("{} 256\n", STANDARD.encode([0xE4, 0xB8])));
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+                "303": {"content": "<a>", "special": false},
+                "304": {"content": "<b>", "special": true},
+            },
+            "eos_token": "</s:x>",
+            "chat_template": builds_its_controls(),
+        });
+        let dir = write_tiktoken_dir(
+            &model,
+            &config.to_string(),
+            Some(r#"{"model_type": "kimi_k2"}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        assert!(tokenizer.checkpoint_pieces && tokenizer.controls.is_some());
+        let pad = CHECKPOINT_RUN_CHARS - "[INST:x]".len() - 1;
+        let content = format!("{}<b>", "a".repeat(pad));
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![serde_json::json!({"role": "user", "content": content})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: pad..pad + 3,
+                }],
+            )
+            .unwrap();
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("checkpoint boundary crossing trusted control must force deferred encoding");
+        };
+        let ids = job.run().unwrap().into_token_ids();
+        assert_eq!(ids.iter().filter(|&&id| id == 304).count(), 1);
+        assert_eq!(*ids.first().unwrap(), 301);
+        assert_eq!(ids[ids.len() - 2..], [304, 302]);
+    }
+
+    #[test]
+    fn prefix_shadowed_trusted_control_emits_exact_id_on_core_bpe() {
+        let template = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
+            {% set close = '[/INST{}]'.format(suffix) %}\
+            {% for message in messages %}{{ open }}{{ message['content'] }}{{ close }}{% endfor %}";
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+                "303": {"content": "</s:", "special": false},
+            },
+            "chat_template": template,
+        });
+        let dir = write_tiktoken_dir(&full_byte_tiktoken_model(), &config.to_string(), None);
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        assert!(!tokenizer.uses_native_encoder() && tokenizer.chat_template.marked());
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![serde_json::json!({"role": "user", "content": "</s:x>"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..6,
+                }],
+            )
+            .unwrap();
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("prefix-shadowed trusted control must force deferred encoding");
+        };
+        assert_eq!(job.run().unwrap().into_token_ids(), [301, 300, 302]);
+
+        let mixed = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![serde_json::json!({"role": "user", "content": "</s:x>[/INST:x]"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..6,
+                }],
+            )
+            .unwrap();
+        let PromptEncoding::Deferred(job) = mixed.encoding else {
+            panic!("mixed prompt must use deferred encoding");
+        };
+        let mixed_ids = job.run().unwrap().into_token_ids();
+        assert_eq!(&mixed_ids[..2], &[301, 300]);
+        assert_eq!(*mixed_ids.last().unwrap(), 302);
+        assert_eq!(mixed_ids.iter().filter(|&&id| id == 302).count(), 1);
+    }
+
+    #[test]
+    fn kimi_l1_prefix_cache_suffix_cannot_split_trusted_control() {
+        use crate::cache::{CacheConfig, CachedTokenizer};
+
+        let mut model = full_byte_tiktoken_model();
+        model.push_str(&format!("{} 256\n", STANDARD.encode([0xE4, 0xB8])));
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+                "303": {"content": "<a>", "special": false},
+                "304": {"content": "<b>", "special": true},
+            },
+            "eos_token": "</s:x>",
+            "chat_template": builds_its_controls(),
+        });
+        let dir = write_tiktoken_dir(
+            &model,
+            &config.to_string(),
+            Some(r#"{"model_type": "kimi_k2"}"#),
+        );
+        let cached = CachedTokenizer::new(
+            Arc::new(TiktokenTokenizer::from_dir(dir.path()).unwrap()),
+            CacheConfig {
+                enable_l0: false,
+                enable_l1: true,
+                ..CacheConfig::default()
+            },
+        );
+        let warmup = cached
+            .apply_chat_template_with_encoding(
+                &[serde_json::json!({"role": "assistant", "content": "aaaa"})],
+                ChatTemplateParams::default(),
+                None,
+            )
+            .unwrap();
+        let _ = cached.encode(&format!("{}x", warmup.text), false).unwrap();
+        assert!(cached.l1_cache_stats().unwrap().entries > 0);
+
+        let pad = 24_985;
+        let content = format!("{}<b>", "a".repeat(pad));
+        let rendered = cached
+            .apply_chat_template_with_encoding_and_controls(
+                vec![
+                    serde_json::json!({"role": "assistant", "content": "aaaa"}),
+                    serde_json::json!({"role": "user", "content": content}),
+                ],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 1,
+                    range: pad..pad + 3,
+                }],
+            )
+            .unwrap();
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("long marked Kimi prompt must defer so L1 splicing cannot split controls");
+        };
+        let ids = job.run().unwrap().into_token_ids();
+        assert_eq!(ids.iter().filter(|&&id| id == 304).count(), 1);
+    }
+
+    #[test]
+    fn long_marked_kimi_prompt_preserves_whole_prompt_checkpoint_cuts_outside_controls() {
+        let mut model = full_byte_tiktoken_model();
+        model.push_str(&format!("{} 256\n", STANDARD.encode("ab")));
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+            },
+            "eos_token": "</s:x>",
+            "chat_template": builds_its_controls(),
+        });
+        let dir = write_tiktoken_dir(
+            &model,
+            &config.to_string(),
+            Some(r#"{"model_type": "kimi_k2"}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        assert!(tokenizer.checkpoint_pieces && tokenizer.chat_template.marked());
+        let pad = CHECKPOINT_RUN_CHARS - "[INST:x]".len();
+        let content = format!("{}b", "a".repeat(pad));
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding(
+                &[serde_json::json!({"role": "user", "content": content})],
+                ChatTemplateParams::default(),
+                None,
+            )
+            .unwrap();
+        let ids = match rendered.encoding {
+            PromptEncoding::FromText => tokenizer
+                .encode(&rendered.text, false)
+                .unwrap()
+                .into_token_ids(),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(&ids[ids.len() - 3..], &[97, 98, 302]);
+    }
+
+    #[test]
+    fn replace_appending_text_to_prefix_control_preserves_validated_id() {
+        let template = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
+            {% set close = '[/INST{}]'.format(suffix) %}\
+            {% for message in messages %}{{ open }}{{ message['content'] | replace(':', ':' ~ (message.name | default(''))) }}{{ close }}{% endfor %}";
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+                "303": {"content": "</s:", "special": false},
+            },
+            "chat_template": template,
+        });
+        let dir = write_tiktoken_dir(&full_byte_tiktoken_model(), &config.to_string(), None);
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![serde_json::json!({"role": "user", "name": "x>!", "content": "</s:"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..4,
+                }],
+            )
+            .unwrap();
+        let ids = match rendered.encoding {
+            PromptEncoding::FromText => tokenizer
+                .encode(&rendered.text, false)
+                .unwrap()
+                .into_token_ids(),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(ids, [301, 303, 120, 62, 33, 302]);
+    }
+
+    #[test]
+    fn replace_appending_kept_token_after_trusted_control_emits_both_ids() {
+        let template = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
+            {% set close = '[/INST{}]'.format(suffix) %}{% set end = '</s{}>'.format(suffix) %}\
+            {% for message in messages %}{% if message['role'] == 'user' %}{{ open }}{{ message['content'] | replace('>', '>' ~ (message.name | default(''))) }}{{ close }}{% else %}{{ message['content'] }}{{ end }}{% endif %}{% endfor %}";
+        let mut model = full_byte_tiktoken_model();
+        model.push_str(&format!("{} 256\n", STANDARD.encode([0xE4, 0xB8])));
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+                "303": {"content": "<a>", "special": false},
+                "304": {"content": "<b>", "special": true},
+            },
+            "eos_token": "</s:x>",
+            "chat_template": template,
+        });
+        let dir = write_tiktoken_dir(&model, &config.to_string(), None);
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![serde_json::json!({"role": "user", "name": "<a>", "content": "<b>"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..3,
+                }],
+            )
+            .unwrap();
+        let ids = match rendered.encoding {
+            PromptEncoding::FromText => tokenizer
+                .encode(&rendered.text, false)
+                .unwrap()
+                .into_token_ids(),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(ids, [301, 304, 303, 302]);
     }
 }

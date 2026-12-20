@@ -727,7 +727,8 @@ impl WorkerService {
 
         queue.submit_claimed(job).await.map_err(|e| {
             // No 202 goes out, so nothing may keep this URL reserved (#1533).
-            self.worker_registry.release_reservation(&worker_url);
+            self.worker_registry
+                .release_reservation_if_id(&worker_url, &worker_id);
             WorkerServiceError::QueueSubmitFailed { message: e }
         })?;
 
