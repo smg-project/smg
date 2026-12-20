@@ -4,28 +4,11 @@ use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Data shared by workflow steps. Persistence and recovery require serializable
-/// state except for fields marked `#[serde(skip)]`.
-///
-/// ```ignore
-/// #[derive(Debug, Clone, Serialize, Deserialize)]
-/// pub struct MyWorkflowData {
-///     pub config: MyConfig,
-///     pub result: Option<MyResult>,
-///     #[serde(skip, default)]
-///     pub app_context: Option<Arc<AppContext>>,
-/// }
-///
-/// impl WorkflowData for MyWorkflowData {
-///     fn workflow_type() -> &'static str { "my_workflow" }
-/// }
-/// ```
+/// Persistence and recovery require serializable state except for fields marked `#[serde(skip)]`.
 pub trait WorkflowData: Serialize + DeserializeOwned + Send + Sync + Clone + 'static {
-    /// Human-readable name for logging and identification
     fn workflow_type() -> &'static str;
 }
 
-/// Unique identifier for a workflow definition
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkflowId(String);
 
@@ -41,7 +24,6 @@ impl fmt::Display for WorkflowId {
     }
 }
 
-/// Unique identifier for a workflow instance
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkflowInstanceId(Uuid);
 
@@ -63,7 +45,6 @@ impl fmt::Display for WorkflowInstanceId {
     }
 }
 
-/// Unique identifier for a workflow step
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StepId(String);
 
@@ -108,7 +89,6 @@ pub enum BackoffStrategy {
 pub enum FailureAction {
     /// Fails the workflow once it settles. Independent steps can still run.
     FailWorkflow,
-    /// Treats the failure as a skip so dependent steps can proceed.
     ContinueNextStep,
     /// Replaces the policy limit with `u32::MAX` attempts. Only retryable failures
     /// qualify, and cancellation stops further attempts.
@@ -190,7 +170,6 @@ impl<D: WorkflowData> WorkflowState<D> {
     }
 }
 
-/// `D` holds all state the steps share. See [`WorkflowData`] for persistence requirements.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "D: Serialize",

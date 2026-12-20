@@ -1,10 +1,5 @@
-//! For either index, a single token hash may cover a partial block. Check the token count
-//! against the request's hashing block size. An unstated count or a second hash bypasses
-//! this check, as does text. Hash indexes still require a token key at a boundary.
-
 use super::*;
 
-/// `Table::depths` skips boundaries below one block and yields each whole-block depth once.
 #[test]
 fn two_boundaries_that_end_in_one_block_are_one_depth() {
     let (affinity, _, _) = hosted(false);
@@ -59,12 +54,10 @@ fn sized(size: u32, count: u32) -> PromptHashes {
     PromptHashes::under_document(&spec, Some(size), Some(&ids), None, HashSeeds::PLAIN)
 }
 
-/// Classic's tree stores whole pages and its accounting uses whole blocks.
 #[test]
 fn under_a_tree_index_a_prompt_under_one_block_has_no_key() {
     let (affinity, _, _) = hosted(false);
     let tree = Bed::new(affinity, preset("cache_aware"), 2);
-    // The size that hashed the prompt, the prompt's ids, its keys.
     let rows = [
         (BLOCK, BLOCK / 2, 0),
         (BLOCK, BLOCK - 1, 0),
@@ -93,12 +86,10 @@ fn under_a_tree_index_a_prompt_under_one_block_has_no_key() {
     assert_eq!(keys_of(&tree, &stated), 1);
 }
 
-/// Under a hash index, Classic uses expected wait below the first boundary, without a map key.
 #[test]
 fn under_a_hash_index_a_prompt_under_one_block_has_no_key() {
     let (affinity, _, _) = hosted(false);
     let hash = Bed::new(affinity, hashed_at(&[BLOCK], 60), 2);
-    // The prompt's ids, its keys.
     let rows = [
         (BLOCK / 2, 0),
         (BLOCK - 1, 0),
@@ -123,7 +114,6 @@ fn under_a_hash_index_a_prompt_under_one_block_has_no_key() {
     assert_eq!(keys_of(&deeper, &request(&short, 7, NOW)), 0);
 }
 
-/// With no tree lent by the host, the pair side reads the sent-prefix record.
 #[test]
 fn a_pairs_side_records_nothing_of_a_prompt_under_one_block() {
     let (affinity, _, _) = hosted(false);
@@ -163,7 +153,6 @@ fn under_an_accounting_time_a_prompt_under_one_block_names_nobody() {
     assert_eq!(bed.holders(&whole, NOW + 100 * MS), [(2, 0, 1)]);
 }
 
-/// Advancing the leave count keeps writes based on the old count out of the new record.
 #[test]
 fn a_record_keyed_anew_counts_on_from_the_one_it_replaces() {
     let affinity = Affinity::default();

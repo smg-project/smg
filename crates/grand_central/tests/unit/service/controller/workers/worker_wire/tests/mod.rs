@@ -43,13 +43,10 @@ fn spec() -> proto::WorkerSpec {
     }
 }
 
-/// What the row of these facts weighs under its own labels.
 fn weight(facts: &WorkerFacts) -> usize {
     super::weight(facts, &facts.labels)
 }
 
-/// The facts of a registration over a row of `standing`, through the
-/// door's own entry.
 fn facts(spec: &proto::WorkerSpec, standing: Option<&WorkerFacts>) -> Result<WorkerFacts, Refused> {
     let row = standing.map(|facts| WorkerRow {
         facts: facts.clone(),
@@ -58,13 +55,10 @@ fn facts(spec: &proto::WorkerSpec, standing: Option<&WorkerFacts>) -> Result<Wor
     registration(spec, |_| row).map(|(facts, _)| facts)
 }
 
-/// A name of `bytes` bytes.
 fn text(bytes: usize) -> String {
     "a".repeat(bytes)
 }
 
-/// A registration whose row weighs `bytes`: three labels at a value's
-/// bound and a fourth that fills the rest.
 fn weighing(bytes: usize) -> proto::WorkerSpec {
     let mut stated = proto::WorkerSpec {
         labels: ["a", "b", "c"]
@@ -80,8 +74,6 @@ fn weighing(bytes: usize) -> proto::WorkerSpec {
     stated
 }
 
-/// A store row with every fact the wire's row tells set to a value of
-/// its own.
 fn full() -> WorkerRow {
     let facts = WorkerFacts {
         key: URL.to_owned(),

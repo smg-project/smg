@@ -1,28 +1,5 @@
-//! The Lark spelling of a grammar for the llguidance grammar backend.
-//!
-//! That backend reads every added token of the worker's vocabulary as a special token: no byte
-//! literal and no text lexeme matches one, a token reference does. So a fixed word the vocabulary
-//! has as a token is spelled as the token beside its bytes, `(<tool_call> | "<tool_call>")`; free
-//! text is a text lexeme interleaved with the added tokens it may hold (every added token except
-//! one equal to, holding or standing inside a word the text may not hold), `T (A T)*` with `A` a
-//! range of token ids; and a fixed word that follows free text is folded into the text's head,
-//! since the lexer takes the longest match and a greedy lexeme would run past the word: the text
-//! ends at the word's bytes through a lazy lexeme, or at the word's leading token by itself; a
-//! token node that follows the text is reached by the token alone, never by its bytes, so a
-//! vocabulary without the token refuses the grammar. The words a text may not hold are the `& ~`
-//! operators of its lexeme's regex. A token that begins or ends a word the text may not hold,
-//! spelled across several tokens, gets one transition in every state of the text: the text
-//! before it may not end with the word's leading bytes, or, in the state of the token the word
-//! begins with, may not be the bytes between the two tokens; the text after a token the word
-//! begins with may not start with the word's remaining bytes, a later token of the word read as
-//! its bytes (the head spells a later token as itself or its bytes). A token the text leaves out
-//! (one equal to a word, holding one, inside one between bytes, or beside another token in one)
-//! is read as bytes wherever a word holds it, so it never names a state. A fixed word the text
-//! may not hold that follows it or not (an optional constant, or an optional token, which the
-//! vocabulary must have as any token node) stays writable in the text,
-//! since a text ends at one following word. The spelling is one Lark
-//! text, what the engines' grammar fields take; a node the Lark cannot carry refuses the grammar
-//! by name.
+//! The Lark spelling of a grammar for llguidance, which reads every added token as a special token:
+//! no byte literal or text lexeme matches one, only a token reference does.
 
 use std::{
     borrow::Cow,
@@ -35,20 +12,14 @@ use serde_json::Value;
 use super::super::{Bound, Grammar, Tag};
 use crate::format::Whitespace;
 
-/// The added tokens of a worker's vocabulary, by text, with its end-of-sequence token: the tokens
-/// the llguidance backend reads as special, which the Lark names wherever free text may hold them
-/// and wherever a fixed word is one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddedTokens {
     ids: HashMap<String, u32>,
-    /// Every text, longest first: the order a word is scanned for the tokens it holds.
     longest_first: Vec<String>,
     eos: Option<u32>,
 }
 
 impl AddedTokens {
-    /// The tokens from (text, id) pairs and the end-of-sequence id; an empty text is dropped, a
-    /// repeated text keeps its first id.
     pub fn new(tokens: impl IntoIterator<Item = (String, u32)>, eos: Option<u32>) -> Self {
         let mut ids: HashMap<String, u32> = HashMap::new();
         for (text, id) in tokens {
@@ -65,17 +36,14 @@ impl AddedTokens {
         }
     }
 
-    /// The token's id, when the vocabulary has `text` as one token.
     pub fn id(&self, text: &str) -> Option<u32> {
         self.ids.get(text).copied()
     }
 
-    /// How many tokens the vocabulary adds.
     pub fn len(&self) -> usize {
         self.ids.len()
     }
 
-    /// Whether the vocabulary adds no token.
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
@@ -255,10 +223,6 @@ pub struct Lark {
 }
 
 impl Grammar {
-    /// The grammar as one Lark text for the llguidance backend, spelled for the vocabulary's
-    /// added `tokens`; the error names what the Lark cannot carry (a JSON schema in a style other
-    /// than JSON, a schema that accepts nothing, an embedded EBNF grammar, a token the vocabulary
-    /// lacks).
     pub fn to_lark(&self, tokens: &AddedTokens) -> Result<Lark, Inexpressible> {
         let mut lowering = Lowering::new(tokens);
         let (start, _) = lowering.lower(self, None, &[])?;
@@ -291,10 +255,7 @@ fn regex_escape(text: &str) -> String {
     out
 }
 
-/// A regex node as the Lark's `/.../` terminal: a slash the pattern does not escape is escaped;
-/// a backslash and the character after it are kept as they are, so an escaped slash stays one.
-/// An empty pattern is the empty literal: `//` opens a Lark comment, and an empty pattern
-/// matches the empty text, as the empty literal does.
+/// An empty pattern is spelled as the empty literal, because `//` opens a Lark comment.
 fn regex_lark(pattern: &str) -> String {
     if pattern.is_empty() {
         return "\"\"".to_string();
@@ -318,7 +279,6 @@ fn regex_lark(pattern: &str) -> String {
     out
 }
 
-/// A Lark string literal in JSON escape syntax, non-ASCII kept as it is.
 fn literal(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
@@ -345,7 +305,6 @@ fn ranges(ids: &[u32]) -> String {
     format!("<[{}]>", parts.join(","))
 }
 
-/// Whether a token's text is its own reference in the Lark, `<name>`.
 fn is_token_shaped(text: &str) -> bool {
     let Some(inner) = text.strip_prefix('<').and_then(|t| t.strip_suffix('>')) else {
         return false;
@@ -368,7 +327,6 @@ fn sorted_unique(words: &[String]) -> BTreeSet<&str> {
     words.iter().map(String::as_str).collect()
 }
 
-/// The texts a bound names, the empty ones left out.
 fn bound_words(end: &Bound) -> Vec<String> {
     match end {
         Bound::Text(text) => {
@@ -382,19 +340,14 @@ fn bound_words(end: &Bound) -> Vec<String> {
     }
 }
 
-/// One part of the fixed word free text runs up to: bytes the tree writes as a constant or a
-/// tag's begin (spelled as bytes, or as the tokens the vocabulary has for pieces of them), or a
-/// token node, spelled by the token alone and never by its bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Part {
     Bytes(String),
     Token(String),
 }
 
-/// A fixed word as its parts, adjacent byte parts joined.
 type Word = Vec<Part>;
 
-/// `parts` with the empty ones dropped and adjacent byte parts joined.
 fn merge_parts(parts: Vec<Part>) -> Word {
     let mut out: Word = Vec::with_capacity(parts.len());
     for part in parts {
@@ -410,7 +363,6 @@ fn merge_parts(parts: Vec<Part>) -> Word {
     out
 }
 
-/// The word's text, a token part by the token's text.
 fn word_text(parts: &[Part]) -> String {
     parts
         .iter()
@@ -420,7 +372,6 @@ fn word_text(parts: &[Part]) -> String {
         .collect()
 }
 
-/// A word the tree writes as bytes (a tag's end, a trigger) as parts; empty for an empty text.
 fn bytes_word(text: &str) -> Word {
     if text.is_empty() {
         Vec::new()
@@ -433,9 +384,6 @@ fn bytes_words(words: &[String]) -> Vec<Word> {
     words.iter().map(|word| bytes_word(word.as_str())).collect()
 }
 
-/// The fixed word a node begins with, when the node is anchored on one, as parts: a constant's
-/// text, a tag's begin, a token node (kept as a token: it is spelled by the token alone), the
-/// leading constants and tokens of a sequence.
 fn word_of(node: &Grammar) -> Option<Word> {
     let parts = match node {
         Grammar::ConstString(value) => vec![Part::Bytes(value.clone())],
@@ -474,8 +422,6 @@ fn word_of(node: &Grammar) -> Option<Word> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// The fixed words of a node that may be left out whole, each as the part its node writes: an
-/// optional constant or token, or an optional choice of them.
 fn left_out(node: &Grammar) -> Option<Vec<Part>> {
     let Grammar::Optional(content) = node else {
         return None;
@@ -491,8 +437,6 @@ fn left_out(node: &Grammar) -> Option<Vec<Part>> {
     }
 }
 
-/// `node` with its leading word `parts` taken away (the head of a text consumed them); `None`
-/// when the node does not begin with them. A token part is consumed by a token node alone.
 fn after_word(node: &Grammar, parts: &[Part]) -> Option<Grammar> {
     let parts = merge_parts(parts.to_vec());
     let [first, more @ ..] = parts.as_slice() else {
@@ -590,8 +534,6 @@ fn after_word(node: &Grammar, parts: &[Part]) -> Option<Grammar> {
     }
 }
 
-/// A piece of a fixed word: bytes, a piece the vocabulary has as one token (spelled as the token
-/// or its bytes), or a token node of the tree (spelled by the token alone).
 enum Piece {
     Bytes(String),
     Token(String),
@@ -606,36 +548,25 @@ impl Piece {
     }
 }
 
-/// The vocabulary's added tokens against the words free text may not hold.
 #[derive(Default)]
 struct Classes {
-    /// The tokens the text may hold anywhere.
     free: Vec<u32>,
-    /// Token text -> the remaining bytes of the forbidden words it begins, a later token of the
-    /// word as its bytes: the text after the token may not start with one.
     prefix: BTreeMap<String, Vec<String>>,
-    /// Token text -> the leading bytes of the forbidden words it ends, each with the token that
-    /// stood before those bytes in the word (`None` when none did): the text before the token may
-    /// not end with one, or, in the state after that token, may not be one (the bytes between the
-    /// two tokens are the whole lexeme there).
+    /// The text before the token may not end with one of the leading bytes, or, in the state after
+    /// the preceding token (`None` when none), may not be one.
     suffix: Suffixes,
 }
 
 type Suffixes = BTreeMap<String, Vec<(String, Option<String>)>>;
 
-/// The rule names of free text, one per state: the start, and after each token that begins a
-/// forbidden word.
 type StateNames = BTreeMap<Option<String>, String>;
 
 struct Lowering<'a> {
     tokens: &'a AddedTokens,
     rules: Vec<String>,
-    /// Terminal body -> name.
     terminals: HashMap<String, String>,
     terminal_lines: Vec<String>,
-    /// (excludes, forbid) -> the names of the free-text rules.
     text_memo: HashMap<(Vec<String>, Vec<String>), StateNames>,
-    /// (excludes, forbid, word) -> the name of the head rule.
     head_memo: HashMap<(Vec<String>, Vec<String>, Word), String>,
     notes: Vec<String>,
     n: usize,
@@ -654,8 +585,6 @@ impl<'a> Lowering<'a> {
             n: 0,
         }
     }
-
-    // -- names ------------------------------------------------------------------------------
 
     fn fresh(&mut self, prefix: &str) -> String {
         self.n += 1;
@@ -682,8 +611,6 @@ impl<'a> Lowering<'a> {
         name
     }
 
-    // -- tokens and literals ----------------------------------------------------------------
-
     fn token_ref(&self, text: &str) -> Result<String, Inexpressible> {
         let id = self
             .tokens
@@ -704,7 +631,6 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// A fixed word, the pieces the vocabulary has as tokens spelled as the token or its bytes.
     fn lit(&self, text: &str) -> Result<String, Inexpressible> {
         if text.is_empty() {
             return Ok("\"\"".to_string());
@@ -718,11 +644,8 @@ impl<'a> Lowering<'a> {
         Ok(pieces.join(" "))
     }
 
-    // -- free text --------------------------------------------------------------------------
-
-    /// The regex body of free text holding none of `excludes` and ending with `suffix`: the
-    /// words are held out of the text before the suffix only, never out of the suffix itself nor
-    /// across the boundary, since the suffix is a fixed word's bytes and not the text's.
+    /// The words are held out of the text before the suffix only, never out of the suffix or across
+    /// the boundary, since the suffix is a fixed word's bytes.
     fn text_body(excludes: &[String], suffix: &str) -> String {
         let suffix = regex_escape(suffix);
         let mut body = format!("/(?s:.*){suffix}/");
@@ -768,9 +691,7 @@ impl<'a> Lowering<'a> {
         self.terminal(body)
     }
 
-    /// The states of free text after the tokens that begin a forbidden word, the start first. A
-    /// token that stood before a suffix piece in a word begins that word, so it has a prefix
-    /// entry of its own (the word's remaining bytes); the entry is only guaranteed here, so the
+    /// A token that stood before a suffix piece needs a prefix entry, guaranteed only here, so the
     /// piece's lexeme can name the state it follows.
     fn tails(classes: &mut Classes) -> Vec<Option<String>> {
         let preceding: BTreeSet<String> = classes
@@ -787,11 +708,6 @@ impl<'a> Lowering<'a> {
         tails
     }
 
-    /// The alternatives every state of free text shares after its own lexeme: a free token and
-    /// the start state; then one transition per token that begins or ends a forbidden word: the
-    /// lexeme before it may not end with the leading bytes no token preceded, nor be the bytes
-    /// that followed this state's token in a word, and the token lands in a state of its own when
-    /// it begins a word, in the start state otherwise.
     fn continuations(
         &mut self,
         excludes: &[String],
@@ -836,10 +752,6 @@ impl<'a> Lowering<'a> {
         Ok(alts)
     }
 
-    /// The free-text rules for (`excludes`, `forbid`), one per state: the text lexeme, then any
-    /// run of (token, text) pairs where a free token takes a plain text, a prefix-piece token a
-    /// text not starting with its remaining bytes, and a suffix-piece token follows a text not
-    /// ending with its leading bytes.
     fn text_rules(
         &mut self,
         excludes: &[String],
@@ -886,7 +798,6 @@ impl<'a> Lowering<'a> {
         Ok(names)
     }
 
-    /// Free text: the text lexeme, interleaved with the added tokens it may hold.
     fn text_expr(
         &mut self,
         excludes: &[String],
@@ -895,10 +806,6 @@ impl<'a> Lowering<'a> {
         Ok(self.text_rules(excludes, forbid)?[&None].clone())
     }
 
-    /// For each word, the rule of free text (holding none of `excludes`) up to and including the
-    /// word, after any run of text and the added tokens the text may hold: the byte spelling as a
-    /// lazy lexeme, and the token spelling, where the text ends at the word's leading token by
-    /// itself; a word that holds a token node has the token spelling alone, the token required.
     fn heads(
         &mut self,
         excludes: &[String],
@@ -988,7 +895,6 @@ impl<'a> Lowering<'a> {
         Ok(out)
     }
 
-    /// Free text up to and including the first of the `follow` words.
     fn lazy_text(
         &mut self,
         excludes: &[String],
@@ -1006,8 +912,6 @@ impl<'a> Lowering<'a> {
             format!("({})", exprs.join(" | "))
         })
     }
-
-    // -- leaves -----------------------------------------------------------------------------
 
     fn json_schema(
         &mut self,
@@ -1057,12 +961,6 @@ impl<'a> Lowering<'a> {
         Ok(format!("%json {text}"))
     }
 
-    // -- the tree ---------------------------------------------------------------------------
-
-    /// The elements of a sequence; free text before a fixed word (the next constant, the next
-    /// tag's begin, the leading word of the next sequence) folds the word into its head, and the
-    /// last text takes the enclosing `follow` words. Returns the expressions and whether the
-    /// `follow` words were consumed.
     fn elements(
         &mut self,
         nodes: &[Grammar],
@@ -1078,9 +976,8 @@ impl<'a> Lowering<'a> {
                 _ => None,
             };
             if let Some(mut excludes) = text {
-                // A fixed word the text may not hold that follows it or not (a thought's close
-                // before a call the request owes): the lexer ends a text at one following word,
-                // so the text holds the word here, and what follows the word follows the text.
+                // The lexer ends a text at one following word, so the text holds an optional word
+                // it may not hold, and what follows the word follows the text.
                 if let Some(words) = nodes.get(i + 1).and_then(|next| left_out(next.as_ref())) {
                     let held = |excluded: &String, word: &Part| match word {
                         Part::Bytes(text) | Part::Token(text) => excluded == text,
@@ -1135,8 +1032,6 @@ impl<'a> Lowering<'a> {
         Ok((out, false))
     }
 
-    /// A node's expression and whether it consumed the `follow` words (the fixed words that end
-    /// the enclosing tag, folded into the head of a text that stands last).
     fn lower(
         &mut self,
         node: &Grammar,
@@ -1180,8 +1075,6 @@ impl<'a> Lowering<'a> {
                 let any = alts.iter().any(|(_, consumed)| *consumed);
                 let all = !alts.is_empty() && alts.iter().all(|(_, consumed)| *consumed);
                 if let Some(follow) = follow.filter(|_| any && !all) {
-                    // the alternatives that did not take the follow words take them here, so
-                    // every alternative ends the same way
                     let tail = self.ends(follow)?;
                     alts = alts
                         .into_iter()
@@ -1233,7 +1126,6 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// The fixed words that end a tag, as one literal or an alternation.
     fn ends(&self, words: &[String]) -> Result<String, Inexpressible> {
         let words: Vec<&String> = words.iter().filter(|w| !w.is_empty()).collect();
         match words.as_slice() {
@@ -1269,8 +1161,6 @@ impl<'a> Lowering<'a> {
         Ok(parts.join(" "))
     }
 
-    /// Free text until a trigger opens one of the tags, then the tag; with `at_least_one` the
-    /// first tag at once; with `stop_after_first` nothing after the first tag.
     fn triggered_tags(
         &mut self,
         triggers: &[String],
@@ -1319,7 +1209,6 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// The tags one after another with the separator between them, no free text.
     fn tags_with_separator(
         &mut self,
         tags: &[Tag],
@@ -1356,8 +1245,6 @@ impl<'a> Lowering<'a> {
             format!("({one} {more})?")
         })
     }
-
-    // -- the text ---------------------------------------------------------------------------
 
     fn text(&self, start: &str) -> String {
         let mut out = String::from("%llguidance {}\nstart: ");

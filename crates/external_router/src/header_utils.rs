@@ -20,16 +20,14 @@ pub const ROUTING_TOKENS_HINT_MAX_IDS: usize = 512;
 pub const ROUTING_TOKENS_HINT_MAX_BYTES: usize = 4096;
 pub const ROUTING_KEY_HINT_MAX_BYTES: usize = 128;
 
-/// Routing hints affect placement only, never authorization. `x-smg-routing-tokens` takes
-/// comma-separated decimal `u32` IDs. Malformed hints or those over the ID or byte limit
-/// return `None` for body-derived routing without rejecting the request.
+/// Routing hints affect placement only, never authorization. Malformed or over-limit hints return
+/// `None` for body-derived routing without rejecting the request.
 pub fn parse_routing_tokens_hint(headers: Option<&HeaderMap>) -> Option<Vec<u32>> {
     let value = headers?.get(&HEADER_ROUTING_TOKENS)?.as_bytes();
     if value.is_empty() || value.len() > ROUTING_TOKENS_HINT_MAX_BYTES {
         return None;
     }
     let text = std::str::from_utf8(value).ok()?;
-    // Each ID except the last needs at least two bytes (digit and comma), so no growth is needed.
     let mut ids = Vec::with_capacity(ROUTING_TOKENS_HINT_MAX_IDS.min(value.len() / 2 + 1));
     for part in text.split(',') {
         if ids.len() == ROUTING_TOKENS_HINT_MAX_IDS {
@@ -43,8 +41,6 @@ pub fn parse_routing_tokens_hint(headers: Option<&HeaderMap>) -> Option<Vec<u32>
     Some(ids)
 }
 
-/// Extract a routing-key hint from `name`: opaque non-empty UTF-8. Over-cap
-/// or non-UTF-8 values are ignored (`None`), never an error.
 pub fn extract_routing_key_hint_named<'a>(
     headers: Option<&'a HeaderMap>,
     name: &HeaderName,
@@ -56,7 +52,6 @@ pub fn extract_routing_key_hint_named<'a>(
     std::str::from_utf8(value).ok()
 }
 
-/// Extract the `x-smg-routing-key` hint (the default routing-key header).
 pub fn extract_routing_key_hint(headers: Option<&HeaderMap>) -> Option<&str> {
     extract_routing_key_hint_named(headers, &HEADER_ROUTING_KEY)
 }
@@ -73,7 +68,6 @@ pub fn anthropic_beta_named(headers: &HeaderMap, name: &str) -> bool {
     )
 }
 
-/// Declared size of the incoming raw body; pre-sizes reserialization buffers.
 pub fn content_length(headers: Option<&HeaderMap>) -> Option<usize> {
     headers?
         .get(http::header::CONTENT_LENGTH)?
@@ -105,7 +99,6 @@ pub fn is_smg_mcp_enabled(headers: Option<&HeaderMap>) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("enabled"))
 }
 
-/// Copy request headers for worker forwarding, skipping values that fail `to_str`.
 pub fn copy_request_headers(req: &Request<Body>) -> Vec<(String, String)> {
     req.headers()
         .iter()
@@ -118,9 +111,8 @@ pub fn copy_request_headers(req: &Request<Body>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Keep all values of each header accepted by `should_forward_header_no_alloc` in order
-/// (e.g. `set-cookie`). If `transfer-encoding` is present, drop `content-length` so the
-/// gateway controls framing (RFC 9112 §6.3).
+/// If `transfer-encoding` is present, drop `content-length` so the gateway controls framing (RFC
+/// 9112 §6.3).
 pub fn preserve_response_headers(reqwest_headers: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let framed_by_transfer_coding = reqwest_headers.contains_key(http::header::TRANSFER_ENCODING);
@@ -137,11 +129,8 @@ pub fn preserve_response_headers(reqwest_headers: &HeaderMap) -> HeaderMap {
     headers
 }
 
-/// Identify the serving replica so clients can locate pod logs and trace retries.
-/// Callers must mask URL userinfo and retain a DP-aware worker's `@<rank>` suffix.
-/// The URL reaches clients and the access log.
-/// Call after [`preserve_response_headers`] to override any upstream value. A URL that cannot
-/// be encoded as a header value leaves the headers unchanged.
+/// Callers must mask URL userinfo and keep a DP-aware worker's `@<rank>` suffix; the URL reaches
+/// clients and the access log. Call after [`preserve_response_headers`].
 pub fn insert_routed_worker_id(headers: &mut HeaderMap, worker_url: &str) {
     if let Ok(value) = HeaderValue::from_str(worker_url) {
         headers.insert(HEADER_ROUTED_WORKER_ID.clone(), value);
@@ -154,10 +143,8 @@ pub fn is_smg_owned_error_code_header(name: &str) -> bool {
     name.eq_ignore_ascii_case(HEADER_X_SMG_ERROR_CODE)
 }
 
-/// Use one case-insensitive filter for buffered responses and OpenAI-style streams via
-/// [`preserve_response_headers`] and for Messages streams via `build_sse_response`.
-/// Exclude hop-by-hop fields and SMG's error marker. Omit `server` to hide upstream software
-/// and version, as on gateway responses. Only the gateway's CORS layer writes `access-control-*`.
+/// Omit `server` to hide upstream software and version; only the gateway's CORS layer writes
+/// `access-control-*`.
 pub(crate) fn should_forward_header_no_alloc(name: &str) -> bool {
     const ACCESS_CONTROL_PREFIX: &str = "access-control-";
 
@@ -239,10 +226,6 @@ impl ApiProvider {
         extract_auth_header(headers, worker_api_key)
     }
 
-    /// For Anthropic and Gemini, if `to_str` succeeds, strip a leading `Bearer ` regardless
-    /// of case (RFC 7235) and trim the key. A nonempty key sets Anthropic's `x-api-key`
-    /// and `anthropic-version` or Gemini's `x-goog-api-key`. Other providers pass the
-    /// supplied `Authorization` through unchanged.
     pub fn apply_headers(
         self,
         mut req: reqwest::RequestBuilder,
@@ -300,8 +283,6 @@ pub fn apply_provider_headers(
     ApiProvider::from_url(url).apply_headers(req, auth_header)
 }
 
-/// Pass the caller's `Authorization` through unchanged so tenants can use their own keys.
-/// Only if absent, try the worker's key with the `Bearer` prefix.
 pub fn extract_auth_header(
     headers: Option<&HeaderMap>,
     worker_api_key: Option<&String>,
@@ -316,9 +297,8 @@ pub fn extract_auth_header(
         .or_else(|| worker_api_key.and_then(|k| HeaderValue::from_str(&format!("Bearer {k}")).ok()))
 }
 
-/// Use this on worker requests to apply [`extract_auth_header`] once and forward the other
-/// allowed headers. Do not set `Authorization` separately. `RequestBuilder::header` appends,
-/// so setting the worker key first would put it ahead of the caller's credentials.
+/// Do not set `Authorization` separately: `RequestBuilder::header` appends, so a worker key set
+/// first would precede the caller's credentials.
 pub fn apply_forwarded_request_headers(
     mut builder: reqwest::RequestBuilder,
     headers: Option<&HeaderMap>,
@@ -342,7 +322,6 @@ pub fn apply_forwarded_request_headers(
     builder
 }
 
-/// Keep allowed headers for internal use, including MCP tool calls.
 pub fn extract_forwardable_request_headers(headers: Option<&HeaderMap>) -> HashMap<String, String> {
     let Some(headers) = headers else {
         return HashMap::new();
@@ -378,7 +357,6 @@ pub fn should_forward_request_header(name: &str) -> bool {
     const REQUEST_ID_PREFIX: &str = "x-request-id-";
 
     name.eq_ignore_ascii_case("authorization")
-        // Engines use these to select the /v1/messages API version and betas.
         || name.eq_ignore_ascii_case("anthropic-version")
         || name.eq_ignore_ascii_case("anthropic-beta")
         || name.eq_ignore_ascii_case("x-request-id")

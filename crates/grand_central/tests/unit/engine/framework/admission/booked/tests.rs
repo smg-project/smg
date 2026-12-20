@@ -17,9 +17,6 @@ pub(crate) fn booked(admitted: &Admitted) -> usize {
     parts
 }
 
-/// Limits follow [`Admitted::uses`] order, with counted workers sorted by address within each.
-/// Load includes the last restatement plus unsent picks and sends since, weighted by the rule.
-/// Turns count admitted requests without a worker across all pools. Each ends at the placing call.
 pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
     let kept = admitted.kept.lock();
     let mut loads = Vec::new();
@@ -62,8 +59,6 @@ pub(crate) fn room(admitted: &Admitted) -> usize {
     shards.map(|kept| kept.lock().booked.capacity()).sum()
 }
 
-/// Pending charge records include chosen and issued decodes.
-/// None may outlive the request's last word.
 pub(crate) fn charged(admitted: &Admitted) -> usize {
     let shards = admitted.bookings.0.iter();
     let words = shards.map(|kept| {
@@ -73,7 +68,6 @@ pub(crate) fn charged(admitted: &Admitted) -> usize {
     words.sum()
 }
 
-/// Prefill's last word drops the charge record without adjustment if decode is still chosen.
 pub(crate) fn chosen(admitted: &Admitted) -> usize {
     let shards = admitted.bookings.0.iter();
     shards.map(|kept| kept.lock().chosen.len()).sum()

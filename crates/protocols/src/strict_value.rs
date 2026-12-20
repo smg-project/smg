@@ -1,13 +1,5 @@
-//! A JSON value read with every repeated key refused.
-//!
-//! [`Value`]'s own reader keeps the last of a repeated key at every depth, so a
-//! hand-written reader that buffers a value before its typed read hides the
-//! repeat the typed read would refuse. Such a reader buffers through this one.
-//! It refuses every repeat, also where the typed read would keep the last value
-//! (a map, a free-form value) or pass over the key (one it does not know): a
-//! reader that must keep those reads them itself.
-//! The refusal is in serde's words for a duplicate field; its place is the
-//! deserializer's to name, as it is for the derived readers.
+//! A JSON value read with every repeated key refused, since [`Value`]'s own reader keeps the last
+//! of a repeated key and so hides the repeat from a later typed read.
 
 use std::{collections::HashSet, fmt};
 
@@ -46,13 +38,6 @@ where
     Ok(fields)
 }
 
-/// The entries of an object in arrival order, each value read by
-/// [`StrictValue`], for a reader that walks the few keys of one object: no
-/// map is built. A repeated key is refused when it is met, as
-/// [`strict_entries`] refuses it. A walk over the keys met so far tells a
-/// repeat while they are few; past [`WALKED_KEYS`] a hashed set does, so no
-/// object makes the check quadratic. The entries start with room for eight,
-/// which holds most such objects in one allocation.
 pub(crate) fn strict_fields<'de, A: MapAccess<'de>>(
     entries: &mut A,
 ) -> Result<Vec<(String, Value)>, A::Error> {
@@ -77,8 +62,6 @@ pub(crate) fn strict_fields<'de, A: MapAccess<'de>>(
 /// More keys than any object read by [`strict_fields`] has by its shape.
 const WALKED_KEYS: usize = 16;
 
-/// Builds what [`Value`]'s own reader builds (the same scalars, the same
-/// ordered map) and refuses a key repeated in an object at any depth.
 pub(crate) struct StrictValue;
 
 impl<'de> DeserializeSeed<'de> for StrictValue {
@@ -149,8 +132,6 @@ impl<'de> Visitor<'de> for StrictValue {
 mod tests {
     use super::*;
 
-    /// The strict reader builds every accepted value as the plain value reader does: the same
-    /// scalars and key order, nested as deep as the input goes.
     #[test]
     fn the_strict_value_reader_builds_an_accepted_value_as_the_plain_reader_does() {
         let text = r#"{"z":1,"a":[true,null,-2,3.5,1e3,"s",{"y":{"x":[[]]},"b":{}}],"m":18446744073709551615}"#;
@@ -162,8 +143,6 @@ mod tests {
         assert_eq!(strict.to_string(), plain.to_string());
     }
 
-    /// The ordered reader keeps arrival order and refuses a repeated key: among few keys (the
-    /// walk), among many (the hashed set) and below the object's own keys.
     #[test]
     fn the_ordered_reader_keeps_arrival_order_and_refuses_a_repeated_key() {
         struct Fields;

@@ -4,8 +4,6 @@ use smg_worker::health::resilience::{
 
 use super::*;
 
-/// An h2 error in the source chain means connection failure, even when `ENHANCE_YOUR_CALM`
-/// maps to `RESOURCE_EXHAUSTED`. The worker's own capacity response still means pushback.
 #[test]
 fn an_http2_fault_under_the_call_is_a_retryable_502_whatever_its_code() {
     use smg_grpc_client::h2::{Error, Reason};
@@ -30,8 +28,6 @@ fn an_http2_fault_under_the_call_is_a_retryable_502_whatever_its_code() {
     );
 }
 
-/// The trailer reports that the engine could not continue under the constraint. The client
-/// gets the worker's message.
 #[test]
 fn a_constraint_failure_is_a_terminal_422_the_breaker_does_not_sample() {
     use smg_grpc_client::constraint_failed_status;
@@ -56,7 +52,6 @@ fn a_constraint_failure_is_a_terminal_422_the_breaker_does_not_sample() {
     assert!(plain.constraint_failure_response().is_none());
 }
 
-/// The trailer identifies an unenforceable constraint. The client gets the worker's message.
 #[test]
 fn a_constraint_refusal_is_a_terminal_400_the_breaker_does_not_sample() {
     use smg_grpc_client::constraint_refused_status;
@@ -82,8 +77,6 @@ fn a_constraint_refusal_is_a_terminal_400_the_breaker_does_not_sample() {
     assert_eq!(plain.breaker_status(), Some(400));
 }
 
-/// The router's reason must follow the same classification, including socket disconnects.
-/// Unclassified codes fall back to `other`.
 #[test]
 fn a_status_names_the_reason_behind_its_class() {
     use metrics_labels::*;
@@ -156,7 +149,6 @@ fn a_status_names_the_reason_behind_its_class() {
     }
 }
 
-/// The router counting the HTTP response cannot see the original gRPC status.
 #[test]
 fn the_http_answer_of_a_status_carries_its_reason() {
     use super::super::metrics::ErrorReason;
@@ -204,7 +196,6 @@ async fn a_status_says_whether_the_worker_answered() {
     }
 }
 
-/// Grand Central gets no end status for a failure the breaker skips.
 #[test]
 fn a_failure_tells_the_engine_what_the_breaker_samples_and_who_answered() {
     assert_eq!(
@@ -238,7 +229,6 @@ fn invalid_argument_maps_to_400_and_is_not_a_circuit_breaker_failure() {
     assert!(!DEFAULT_RETRYABLE_STATUS_CODES.contains(&400));
 }
 
-/// Cancellation on the worker's side counts against the worker.
 #[test]
 fn a_cancelled_call_maps_to_502_and_is_a_retryable_circuit_breaker_failure() {
     let status = tonic::Status::cancelled("operation was canceled");
@@ -278,8 +268,6 @@ fn resource_exhausted_maps_to_429_capacity_pushback() {
     assert_eq!(ok.breaker_status(), Some(200));
 }
 
-/// Worker media reports map request faults to 400 and host faults to 502. Missing or unknown
-/// codes default to `media_fetch_failed` unless the status identifies a gRPC size refusal.
 #[test]
 fn a_media_fault_answers_for_the_media_and_is_no_breaker_sample() {
     let client = WorkerMediaFault::Client.stamp(tonic::Status::invalid_argument(
@@ -290,7 +278,6 @@ fn a_media_fault_answers_for_the_media_and_is_no_breaker_sample() {
     assert_eq!(client.http_status(), StatusCode::BAD_REQUEST);
     assert_eq!(client.media_code(), MediaErrorCode::FetchFailed);
     assert_eq!(client.breaker_status(), None);
-    // For identified fetches, log worker details and send the gateway's fault-specific text.
     assert_eq!(
         client.media_message(WorkerMediaFault::Client),
         MEDIA_FETCH_FAILED_CLIENT
@@ -320,7 +307,6 @@ fn a_media_fault_answers_for_the_media_and_is_no_breaker_sample() {
     assert_eq!(too_large.http_status(), StatusCode::BAD_REQUEST);
     assert_eq!(too_large.media_code(), MediaErrorCode::TooLarge);
     assert_eq!(too_large.breaker_status(), None);
-    // These size and payload refusals describe the request, so the worker's words reach the client.
     assert_eq!(
         too_large.media_message(WorkerMediaFault::Client),
         too_large.message()
@@ -387,12 +373,10 @@ fn a_media_fault_answers_for_the_media_and_is_no_breaker_sample() {
         "media_from_the_future",
     );
     assert_eq!(unknown.media_code(), MediaErrorCode::FetchFailed);
-    // The fallback code alone does not identify a fetch.
     assert_eq!(unknown.media_message(WorkerMediaFault::Client), "new words");
 }
 
-/// This case models a Python servicer's 256 MiB receive limit. The refusal requires gRPC
-/// core's server prefix on `RESOURCE_EXHAUSTED`.
+/// The refusal requires gRPC core's server prefix on `RESOURCE_EXHAUSTED`.
 #[test]
 fn a_workers_refusal_of_a_message_above_its_receive_limit_is_the_requests_size() {
     use crate::routers::{
@@ -445,7 +429,6 @@ fn a_workers_refusal_of_a_message_above_its_receive_limit_is_the_requests_size()
     assert_eq!(pushback.breaker_status(), Some(429));
 }
 
-/// Tonic 0.14's decoder refused the answer to a valid request. Match the HTTP size limit response.
 #[test]
 fn a_worker_message_above_the_receive_bound_is_an_upstream_fault() {
     use crate::routers::common::retry::is_retryable_response;
@@ -468,7 +451,6 @@ fn a_worker_message_above_the_receive_bound_is_an_upstream_fault() {
     assert_eq!(plain.breaker_status(), Some(400));
 }
 
-/// Without a code trailer, only words identifying a fetch warrant the gateway's message.
 #[test]
 fn a_fault_without_a_code_keeps_the_words_that_name_no_fetch() {
     for message in [
@@ -488,7 +470,6 @@ fn a_fault_without_a_code_keeps_the_words_that_name_no_fetch() {
     }
 }
 
-/// Without a trailer, the connector's fetch wording on `UNAVAILABLE` implicates the media host.
 #[test]
 fn a_fetch_failure_in_the_connectors_words_is_read_without_the_trailer() {
     for message in [

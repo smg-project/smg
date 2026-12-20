@@ -1,18 +1,11 @@
-//! Ergo: a turn is a label, `<ctrl0>`, the text and `<ctrl100>`. An assistant turn writes its
-//! thought between `<ctrl1>` and `<ctrl2>` (always, empty where it has none), then the content,
-//! then each tool call as one JSON object with the members `name` and `arguments` between
-//! `<ctrl3>` and `<ctrl4>`, call after call with nothing between. The generation prompt ends
-//! with the open thought, and with its closer where thinking is off, so an output begins inside
-//! the thought or with the content. The format carries no call id.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Ergo: the thought between `<ctrl1>` and `<ctrl2>`, then content, then each call as a JSON object
+//! with `name` and `arguments` between `<ctrl3>` and `<ctrl4>`; no call id.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     shape::{CallLayout, Layout, Segment, Slot, Written},
 };
 
-/// The Ergo table.
 pub fn ergo() -> Format {
     Format::new("ergo")
         .terminal("think_open", "<ctrl1>")
@@ -67,7 +60,6 @@ mod tests {
         Declared,
     };
 
-    /// The events of an output handed over in `pieces` behind `prompt` (none where it is empty).
     fn run_pieces(prompt: &str, pieces: &[&str]) -> Vec<Event<'static>> {
         let mut parser = Engine::new(ergo(), Declared::default());
         let mut out = Events::new();
@@ -105,10 +97,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// The turn as the template writes it behind the prompt that opens the thought, whole and at
-    /// every cut in two: the thought, the content on either side of a call, each call with its
-    /// name and its arguments, and an empty object for a call that writes no arguments. With no
-    /// prompt and no opener the thought's closer is text.
     #[test]
     fn a_turn_reads_behind_the_prompt_that_opens_the_thought() {
         const OPEN: &str = "User<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>";
@@ -118,13 +106,11 @@ mod tests {
         const ROME: &str =
             r#"<ctrl3>{"name": "get_weather", "arguments": {"city": "Rome"}}<ctrl4>"#;
         const BARE: &str = r#"<ctrl3>{"name": "get_time"}<ctrl4>"#;
-        // The call as the template writes it: the object compact, no blank in it.
         const COMPACT: &str =
             r#"<ctrl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ctrl4>"#;
         let paris = ("get_weather", r#"{"city": "Paris"}"#);
         let rome = ("get_weather", r#"{"city": "Rome"}"#);
         let compact = ("get_weather", r#"{"city":"Paris"}"#);
-        // The prompt and the output, then its thought, its content and its calls.
         let rows = [
             (
                 OPEN,
@@ -214,11 +200,6 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The tag of a forced call writes the template's text inside the markers: the object compact
-    /// and with no newline (the compact row of the case above), as the table's layout gives the
-    /// call's header and trailer. The layout fits the table; one whose header does not hold the
-    /// name, or that names a close, does not; and one that does not fit shapes nothing, the tag
-    /// then being the family's.
     #[test]
     fn a_forced_calls_tag_is_the_templates() {
         let grammar = ergo()
