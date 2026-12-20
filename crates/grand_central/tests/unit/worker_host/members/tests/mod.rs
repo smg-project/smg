@@ -732,7 +732,7 @@ fn the_first_lend_after_a_membership_write_uses_the_precomputed_cut() {
     let replica = Replica::new();
     let assert_precomputed = |generation: &Arc<Members>, expected_len: usize, label: &str| {
         assert!(generation.is_cut(), "{label}: by_role cut before lend");
-        let _held = replica.objects.lock_held_for_test();
+        let held = replica.objects.lock_held_for_test();
         let (tell, told) = mpsc::channel();
         let result = thread::scope(|scope| {
             scope.spawn(|| {
@@ -743,7 +743,9 @@ fn the_first_lend_after_a_membership_write_uses_the_precomputed_cut() {
                 tell.send((lent.workers.len(), reach.worker_count(), calls))
                     .expect("the case waits");
             });
-            told.recv_timeout(Duration::from_secs(5))
+            let result = told.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            result
         });
         let (lent_len, reach_len, calls) = result.expect("lent/reach takes no held lock");
         assert_eq!(calls, 0, "{label}: zero fixed_facts calls on lent/reach");
@@ -782,7 +784,7 @@ fn the_first_lend_after_a_membership_write_uses_the_precomputed_cut() {
     let fleet = replica.objects.registry().global_generation();
     assert_precomputed(&gen_m, 2, "join model");
     assert_precomputed(&gen_m2, 2, "join second model");
-    assert_precomputed(&fleet, 2, "join fleet");
+    assert!(!fleet.is_cut(), "join leaves fleet lazy");
 
     // 2. Replace dropping a model (put_beside): both kept and left model generations precomputed.
     write_models(SINGLE_0, vec![MODEL.into()], true);
@@ -795,21 +797,42 @@ fn the_first_lend_after_a_membership_write_uses_the_precomputed_cut() {
     let fleet_rep = replica.objects.registry().global_generation();
     assert_precomputed(&gen_m_rep, 2, "replace kept model");
     assert_precomputed(&gen_m2_rep, 1, "replace left model");
-    assert_precomputed(&fleet_rep, 2, "replace fleet");
+    assert!(!fleet_rep.is_cut(), "replace leaves fleet lazy");
 
     // 3. Remove (end).
     replica.remove(SINGLE_1);
     let gen_end = replica.generation();
     let fleet_end = replica.objects.registry().global_generation();
     assert_precomputed(&gen_end, 1, "remove model");
-    assert_precomputed(&fleet_end, 1, "remove fleet");
+    assert!(!fleet_end.is_cut(), "remove leaves fleet lazy");
 
-    // 4. Restore / reconcile with restate (maker changes while facts stand).
+    // 4. Restore / reconcile laying 2 rows inside batch_membership + restate on unchanged row.
     let mut cut = replica.objects.checkpoint(&replica.store);
     cut.rows[0].maker = Registrant::provider("static", "k").expect("provider");
+    let mut added = cut.rows[0].clone();
+    added.id = WorkerId(99);
+    added.facts.key = SINGLE_1.to_string();
+    added.facts.engine = SINGLE_1.to_string();
+    added.facts.vision = false;
+    let mut added2 = added.clone();
+    added2.id = WorkerId(100);
+    added2.facts.key = "http://single-2:8000".to_string();
+    added2.facts.engine = added2.facts.key.clone();
+    cut.rows.push(added);
+    cut.rows.push(added2);
     assert!(replica.objects.restore_from(&replica.store, cut));
     let gen_rest = replica.generation();
-    assert_precomputed(&gen_rest, 1, "reconcile/restate model");
+    assert!(
+        !Arc::ptr_eq(&gen_rest, &gen_end),
+        "restore published a new generation"
+    );
+    assert_precomputed(&gen_rest, 3, "reconcile model");
+    assert!(
+        !replica.objects.registry().global_generation().is_cut(),
+        "reconcile leaves fleet lazy"
+    );
+    replica.remove("http://single-2:8000");
+    replica.remove(SINGLE_1);
 
     // 5. Generation::again shares the precomputed cut with a fresh cell.
     let before = replica.generation();
@@ -824,21 +847,21 @@ fn the_first_lend_after_a_membership_write_uses_the_precomputed_cut() {
     assert!(!ptr::eq(b_lent.cell, a_lent.cell), "fresh cell");
 
     // 6. Generation::of takes neither held lock nor runtime summary lock.
-    let _held = replica.objects.lock_held_for_test();
+    let held = replica.objects.lock_held_for_test();
     let state = again.members()[0].runtime_state().expect("runtime state");
-    let _rt = state.lock_routing_summaries_for_test();
+    let rt = state.lock_routing_summaries_for_test();
     let (tell, told) = mpsc::channel();
-    thread::scope(|scope| {
+    let uninit = thread::scope(|scope| {
         scope.spawn(|| {
             let built = Members::of(Arc::clone(again.members()));
             tell.send(!built.is_cut()).expect("the case waits");
         });
-        let uninit = told
-            .recv_timeout(Duration::from_secs(5))
-            .expect("Generation::of takes no held or runtime lock");
-        assert!(uninit, "Generation::of leaves by_role uninitialized");
-    });
-    drop((_rt, _held));
+        let result = told.recv_timeout(Duration::from_secs(5));
+        drop((rt, held));
+        result
+    })
+    .expect("Generation::of takes no held or runtime lock");
+    assert!(uninit, "Generation::of leaves by_role uninitialized");
 
     // 7. Stray registry write outside Objects falls back lazily and omits the stray.
     replica.register_stray();
@@ -849,6 +872,98 @@ fn the_first_lend_after_a_membership_write_uses_the_precomputed_cut() {
     assert_eq!(take_fixed_facts_calls(), 1, "lazy fallback runs once");
     assert_eq!(stray_lent.workers.len(), 1, "stray omitted");
     assert!(stray_gen.is_cut(), "cut cached after fallback");
+}
+
+#[test]
+fn refreshed_worker_removed_or_replaced_precomputes_previously_indexed_models() {
+    use crate::worker_host::objects::take_fixed_facts_calls;
+
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(SINGLE_1, Role::Single, false);
+    let w0 = Arc::clone(
+        replica
+            .generation()
+            .members()
+            .iter()
+            .find(|w| w.url() == SINGLE_0)
+            .expect("single 0"),
+    );
+    assert!(replica
+        .objects
+        .registry()
+        .refresh_models(&w0, vec![ModelCard::new("n")]));
+    replica.remove(SINGLE_0);
+
+    let after_remove = replica.generation();
+    assert!(
+        after_remove.is_cut(),
+        "model m after removing refreshed worker must be precomputed"
+    );
+    let _ = take_fixed_facts_calls();
+    assert_eq!(
+        replica.lent(&after_remove, Role::Single),
+        [(SINGLE_1, false)]
+    );
+    assert_eq!(take_fixed_facts_calls(), 0);
+
+    // Replace case: refresh SINGLE_0 to model "n", then upsert it on model "p".
+    replica.write(SINGLE_0, Role::Single, false);
+    let w0 = Arc::clone(
+        replica
+            .generation()
+            .members()
+            .iter()
+            .find(|w| w.url() == SINGLE_0)
+            .expect("single 0 again"),
+    );
+    assert!(replica
+        .objects
+        .registry()
+        .refresh_models(&w0, vec![ModelCard::new("n")]));
+    let facts = WorkerFacts {
+        key: SINGLE_0.to_string(),
+        engine: SINGLE_0.to_string(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec!["p".into()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    replica
+        .objects
+        .upsert(&replica.store, facts, Registrant::Control)
+        .expect("store takes replace");
+    let after_replace = replica.generation();
+    assert!(
+        after_replace.is_cut(),
+        "model m after replacing refreshed worker must be precomputed"
+    );
+    let _ = take_fixed_facts_calls();
+    assert_eq!(
+        replica.lent(&after_replace, Role::Single),
+        [(SINGLE_1, false)]
+    );
+    assert_eq!(take_fixed_facts_calls(), 0);
+
+    // Fleet generation stays lazy on unbatched writes and shares cut on publish_again once cut.
+    let fleet = replica.objects.registry().global_generation();
+    assert!(
+        !fleet.is_cut(),
+        "fleet generation stays lazy on unbatched writes"
+    );
+    let _ = take_fixed_facts_calls();
+    let f1 = replica.objects.lent(&fleet, Role::Single);
+    assert_eq!(take_fixed_facts_calls(), 1, "fleet lazy fallback runs once");
+    assert_eq!(f1.workers.len(), 2);
+    replica.objects.registry().publish_again();
+    let fleet2 = replica.objects.registry().global_generation();
+    assert!(fleet2.is_cut(), "publish_again preserves cut fleet");
+    let _ = take_fixed_facts_calls();
+    let f2 = replica.objects.lent(&fleet2, Role::Single);
+    assert_eq!(take_fixed_facts_calls(), 0);
+    assert!(Arc::ptr_eq(f1.workers, f2.workers), "fleet cut shared");
+    assert!(!ptr::eq(f1.cell, f2.cell), "fleet cell rotated");
 }
 
 mod encode;
