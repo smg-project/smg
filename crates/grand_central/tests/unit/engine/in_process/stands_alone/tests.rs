@@ -205,7 +205,8 @@ fn a_phase_its_plan_pairs_no_side_of_stands_alone_at_both_entries() {
 }
 
 /// Encode belongs to the pair only under `epd`. Three-list encode requests use a separate entry.
-/// Without a matching binding, every phase stands alone on one list.
+/// Without a matching binding, every phase stands alone on one list and is declined as
+/// `PolicyDeclined`.
 #[test]
 fn both_entries_answer_every_phase_over_every_shape_of_lists_alike() {
     let none = Answer::Shed(ShedReason::NoEndpoints, "none");

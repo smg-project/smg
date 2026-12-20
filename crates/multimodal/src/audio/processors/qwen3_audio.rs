@@ -345,7 +345,7 @@ impl Qwen3AudioProcessor {
         let mut token_counts = Vec::with_capacity(batch_size);
         let mut item_sizes = Vec::with_capacity(batch_size);
 
-        with_mel_scratch(frontend, &self.params, |scratch| {
+        frontend.with_scratch(&self.params, |scratch| {
             for (features, waveform) in all_features.chunks_exact_mut(clip_values).zip(&waveforms) {
                 let feature_length = (waveform.len() / self.params.hop_length).min(max_frames);
                 frontend.log_mel(
@@ -590,11 +590,11 @@ struct MelScratch {
 }
 
 impl MelScratch {
-    fn new(frontend: &MelFrontend, params: &Qwen3AudioParams) -> Self {
+    fn new(fft_len: usize, params: &Qwen3AudioParams) -> Self {
         let fft_bins = params.n_fft / 2 + 1;
         Self {
             frames: vec![Complex32::new(0.0, 0.0); FRAMES_PER_CHUNK * params.n_fft],
-            fft_scratch: vec![Complex32::new(0.0, 0.0); frontend.fft.get_inplace_scratch_len()],
+            fft_scratch: vec![Complex32::new(0.0, 0.0); fft_len],
             power_cols: vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins],
         }
     }
@@ -609,52 +609,6 @@ thread_local! {
     static MEL_SCRATCH: RefCell<Option<MelScratch>> = const { RefCell::new(None) };
 }
 
-fn with_mel_scratch<R>(
-    frontend: &MelFrontend,
-    params: &Qwen3AudioParams,
-    f: impl FnOnce(&mut MelScratch) -> R,
-) -> R {
-    let frames_len = FRAMES_PER_CHUNK * params.n_fft;
-    let fft_len = frontend.fft.get_inplace_scratch_len();
-    let fft_bins = params.n_fft / 2 + 1;
-    let kept = MEL_SCRATCH
-        .try_with(|slot| slot.borrow_mut().take())
-        .ok()
-        .flatten();
-    let mut scratch = match kept {
-        Some(mut s) => {
-            if s.frames.len() < frames_len {
-                s.frames.reserve_exact(frames_len - s.frames.len());
-                s.frames.resize(frames_len, Complex32::new(0.0, 0.0));
-            }
-            if s.fft_scratch.len() < fft_len {
-                s.fft_scratch.reserve_exact(fft_len - s.fft_scratch.len());
-                s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
-            }
-            if s.power_cols.len() < fft_bins {
-                s.power_cols.reserve_exact(fft_bins - s.power_cols.len());
-            }
-            s.power_cols
-                .resize(fft_bins, ChunkFrames([0.0; FRAMES_PER_CHUNK]));
-            s
-        }
-        None => MelScratch::new(frontend, params),
-    };
-    let out = f(&mut scratch);
-    if scratch.frames.capacity() <= MAX_KEPT_FRAMES
-        && scratch.fft_scratch.capacity() <= MAX_KEPT_FFT_SCRATCH
-        && scratch.power_cols.capacity() <= MAX_KEPT_POWER_COLS
-    {
-        let _ = MEL_SCRATCH.try_with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if guard.is_none() {
-                *guard = Some(scratch);
-            }
-        });
-    }
-    out
-}
-
 impl MelFrontend {
     fn build(params: &Qwen3AudioParams) -> Self {
         let fft_bins = params.n_fft / 2 + 1;
@@ -667,6 +621,52 @@ impl MelFrontend {
             bands,
             fft: FftPlanner::<f32>::new().plan_fft_forward(params.n_fft),
         }
+    }
+
+    fn with_scratch<R>(
+        &self,
+        params: &Qwen3AudioParams,
+        f: impl FnOnce(&mut MelScratch) -> R,
+    ) -> R {
+        let frames_len = FRAMES_PER_CHUNK * params.n_fft;
+        let fft_len = self.fft.get_inplace_scratch_len();
+        let fft_bins = params.n_fft / 2 + 1;
+        let kept = MEL_SCRATCH
+            .try_with(|slot| slot.borrow_mut().take())
+            .ok()
+            .flatten();
+        let mut scratch = match kept {
+            Some(mut s) => {
+                if s.frames.len() < frames_len {
+                    s.frames.reserve_exact(frames_len - s.frames.len());
+                    s.frames.resize(frames_len, Complex32::new(0.0, 0.0));
+                }
+                if s.fft_scratch.len() < fft_len {
+                    s.fft_scratch.reserve_exact(fft_len - s.fft_scratch.len());
+                    s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
+                }
+                if s.power_cols.len() < fft_bins {
+                    s.power_cols.reserve_exact(fft_bins - s.power_cols.len());
+                }
+                s.power_cols
+                    .resize(fft_bins, ChunkFrames([0.0; FRAMES_PER_CHUNK]));
+                s
+            }
+            None => MelScratch::new(fft_len, params),
+        };
+        let out = f(&mut scratch);
+        if scratch.frames.capacity() <= MAX_KEPT_FRAMES
+            && scratch.fft_scratch.capacity() <= MAX_KEPT_FFT_SCRATCH
+            && scratch.power_cols.capacity() <= MAX_KEPT_POWER_COLS
+        {
+            let _ = MEL_SCRATCH.try_with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if guard.is_none() {
+                    *guard = Some(scratch);
+                }
+            });
+        }
+        out
     }
 
     /// The normalised log-mel rows of one clip into `out` (`n_mels` rows of `stride` values,

@@ -527,7 +527,7 @@ fn each_rank_keeps_its_own_hit_rate_throughput_and_queue() {
     assert_eq!(tracker.estimate_at(2, 1, now), LoadEstimate::default());
 }
 
-/// Every write a load record reads bumps the signal once it is made; refused reads and samples
+/// Every write a load record reads bumps the signal once it is made; reads and refused samples
 /// do not.
 #[test]
 fn every_write_bumps_the_load_signal_and_a_read_does_not() {

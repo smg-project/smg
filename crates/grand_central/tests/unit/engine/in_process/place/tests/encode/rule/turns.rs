@@ -302,7 +302,8 @@ fn a_ruled_encode_request_that_lends_a_cell_takes_the_turns_it_took_with_none() 
     }
 }
 
-/// When the rule rejects every prefill, the cell records zero places and skips decode.
+/// The cell records zero places for whichever list the rule empties. When that list is the
+/// prefills, decode is never checked.
 #[test]
 fn an_encode_request_that_lends_a_cell_takes_no_turn_where_its_rule_takes_no_worker_of_a_list() {
     let words = [

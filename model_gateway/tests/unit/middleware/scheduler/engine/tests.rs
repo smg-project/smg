@@ -436,7 +436,7 @@ async fn test_starvation_override_promotes_stale_bulk_head() {
 }
 
 fn dummy_capacity_watch(initial: u16) -> watch::Receiver<u16> {
-    // This isolated test can leak the sender to keep the watch open throughout dispatch.
+    // Test-only helper: leaking the sender keeps the watch open throughout dispatch.
     let (tx, rx) = watch::channel(initial);
     std::mem::forget(tx);
     rx
@@ -1139,7 +1139,7 @@ fn victim_by_rule(admitted: &[SchedulerPermit], waiter: Class) -> Option<&Arc<In
 fn test_find_victim_is_the_newest_of_the_lowest_class_over_mixed_admissions_and_releases() {
     let sched = PriorityScheduler::new(&preempt_settings(), 64).unwrap();
     let mut admitted: Vec<SchedulerPermit> = Vec::new();
-    // Out-of-order releases exercise slot reuse in a repeatable sequence.
+    // Out-of-order releases make `AdmissionOrder` reuse freed places, in a repeatable sequence.
     let mut state = 0x9e37_79b9_u32;
     let mut next = |bound: usize| {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

@@ -8,7 +8,9 @@
 //! building a request. A same-attempt `asked_again` can still use that path. A retry takes
 //! a whole decision. A token charge needs a lease for settlement (see `trued`).
 //! In these tests a whole decision consults the list's load limits, leaving a record that
-//! picks and draws alone do not.
+//! picks and draws alone do not. Held requests are covered under `in_process/hold`, the
+//! counters under `framework/limits`, and what the engine keeps of a spec's limits under
+//! `framework/admission` (all in `tests/unit/engine`).
 
 use std::{
     cell::Cell,

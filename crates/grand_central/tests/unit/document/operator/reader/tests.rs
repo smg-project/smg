@@ -466,7 +466,7 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
 }
 
 /// An admission that writes `key`, a name the read does not know, beside its required fields is
-/// refused by its path, in the words any such key gets; also when the admission is off.
+/// refused by its path, in the words any such key gets, though the admission is off.
 fn an_admissions_key_is_unknown(key: &str) {
     let refusal_of = |key: &str| {
         let document = format!(

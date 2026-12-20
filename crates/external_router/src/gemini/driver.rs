@@ -16,9 +16,8 @@ use super::{
 /// For **non-streaming** requests the `ResponseProcessing` step produces the
 /// HTTP response via `StepResult::Response`.
 ///
-/// For **streaming** requests the SSE response is built by the router before
-/// spawning this function; the streaming steps send events through
-/// `ctx.streaming.sse_tx` and return `StepResult::Response` when done.
+/// For **streaming** requests both streaming steps return a 501 response for now, and the
+/// driver returns it.
 pub(crate) async fn execute(ctx: &mut RequestContext) -> Response {
     loop {
         let result = match ctx.state {

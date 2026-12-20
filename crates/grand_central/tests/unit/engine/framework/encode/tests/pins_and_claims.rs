@@ -1,21 +1,18 @@
-//! The encode pass's pins and claims, and where a gateway's sticky map differs from them (the
-//! design records it under its decision 13).
+//! The encode pass's pins and claims, and where a gateway's sticky map and `manual` policy differ
+//! from them (the design records it under its decision 13).
 //!
-//! A gateway's sticky map writes a role's pin where the role is selected
-//! (`model_gateway/src/policies/registry.rs:875`, and `:856` at the cap). Its three-sided selection
-//! picks the pair first (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2655`)
-//! and assigns the encoders behind it (`:2700-2707`): an assignment that fails returns with both
-//! roles' pins where the pair's selection wrote them. The pair's own selection leaves its prefill's
-//! pin so behind a decode its policy declines
-//! (`model_gateway/src/routers/common/placement.rs:3147-3148`, `:3210-3212`). The map follows a
-//! pin under its cap among the workers the selection holds eligible, and asks the role's policy
-//! nothing there (`registry.rs:833-836`; the eligible workers at `worker_selection.rs:2651-2654`).
-//! These lines are main's at `9b72a221d`.
+//! A gateway's sticky map writes a role's pin where the role is selected, and at the cap too
+//! (`model_gateway/src/policies/registry.rs`). Its three-sided selection picks the pair first and
+//! assigns the encoders behind it
+//! (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`): an assignment that fails
+//! returns with both roles' pins where the pair's selection wrote them.
+//! The pair's own selection leaves its prefill's pin so behind a decode its policy declines
+//! (`model_gateway/src/routers/common/placement.rs`).
 //!
 //! The `manual` policy writes a key's entry for a role where it selects that role's worker
-//! (`model_gateway/src/policies/manual.rs:357-365`). The selection picks its pair first
-//! (`worker_selection.rs:2660`) and assigns the encoders behind it (`:2705-2712`): an assignment
-//! that fails returns with both entries written. These lines are main's at `13f5cbe29`.
+//! (`model_gateway/src/policies/manual.rs`). Its selection picks its pair first and assigns the
+//! encoders behind it (`worker_selection.rs`): an assignment that fails returns with both entries
+//! written.
 
 use std::sync::Mutex;
 
@@ -39,8 +36,7 @@ fn ruled(word: spec::RulePlaced) -> Engine {
 }
 
 /// Tells `engine`'s session table that both sides of `pick` went out for `facts`, a side at a time
-/// as a host commits a pair: each side's lease states its own session and verdict, the decode
-/// side's as the first target's pair keeps it.
+/// as a host commits a pair, the decode side's verdict as the first target's pair keeps it.
 fn dispatched(engine: &Engine, facts: &RequestFacts<'_>, pick: &Pick) {
     let target = pick.targets.first().expect("a target");
     let pair = target.pair.expect("a pair");
@@ -88,7 +84,6 @@ fn a_rules_pick_states_who_placed_it_beside_a_side_held_to_places() {
     let stages = (PlacedBy::Stages, false);
     for word in [spec::RulePlaced::Told, spec::RulePlaced::Untold] {
         let rule = (PlacedBy::Rule, word == spec::RulePlaced::Untold);
-        // Which sides are held to places: none, the prefills, the decodes, both.
         for (prefills, decodes) in [(false, false), (true, false), (false, true), (true, true)] {
             let case = format!("{word:?}: prefills held {prefills}, decodes held {decodes}");
             let engine = ruled(word);
@@ -109,7 +104,9 @@ fn a_rules_pick_states_who_placed_it_beside_a_side_held_to_places() {
             assert_eq!(words(&first), [stages; 2], "{case}: a new key");
             dispatched(&engine, &facts, first.pick().expect("a pair"));
             // The loads point away from each side's second row by then: the next request follows
-            // both pins, each inside its side's places and past the loads.
+            // both pins, each inside its side's places and past the loads. A gateway's sticky map
+            // does the same: it follows a pin under its cap among the workers its selection holds
+            // eligible, and asks the role's policy nothing there (the header's two files).
             (bed.prefills[1].in_flight, bed.decodes[1].in_flight) = (20, 20);
             let (next, _) = bed.decide_asked(&engine, &facts, &pool);
             assert_eq!(pair_of(&next), (1, 1), "{case}: the pins");
@@ -127,7 +124,7 @@ fn an_item_turned_away_behind_its_pair_takes_back_the_pairs_claims() {
         profile.filters.push(Box::new(RefusesTheKey));
     }
     refold(&mut engine);
-    // Two rows a side, the first the emptier. A request of two items: the first is placed, and
+    // Two rows a side, the first the emptier, and a request of two items: the first is placed,
     // the second's stage turns the request away. The pair's decision has claimed the new key's
     // prefill and decode ahead of any dispatch, and the request goes to neither.
     let both = vec![Identity::hashed(11), Identity::hashed(12)];
@@ -140,9 +137,9 @@ fn an_item_turned_away_behind_its_pair_takes_back_the_pairs_claims() {
     let (new, pool) = (keyed(&bed, 7), bed.asked().1);
     let (turned, _) = bed.decide_asked(&engine, &new, &pool);
     assert_eq!(shed_of(&turned).1, "refuses-the-key");
-    // The key's next request carries an item the engine keeps, and the loads point at each
-    // side's second row by then: the stages place both its sides again. A claim left standing led
-    // it to the pair the first never reached, as the rule's own.
+    // The key's next request carries an item the engine keeps, and the loads point at each side's
+    // second row by then: the stages place both sides again. A claim left standing led it to the
+    // pair the first never reached, as the rule's own.
     bed.keys.clone_from(&kept);
     (bed.prefills[0].in_flight, bed.decodes[0].in_flight) = (9, 9);
     let (next, _) = bed.decide_asked(&engine, &new, &pool);
@@ -200,8 +197,8 @@ fn verdicts(decision: &Decision) -> [SessionVerdict; 2] {
     [pick.session_verdict, pair.decode_verdict.on(pair.decode_id)]
 }
 
-/// The claims are taken back so where the rule's own assignment made them: under the manual policy
-/// on the pair's two sides, as a gateway's settings say the encode mode.
+/// The claims are taken back so where the rule's own assignment made them: the manual policy on
+/// the pair's two sides, as a gateway's settings say the encode mode.
 #[test]
 fn an_item_turned_away_takes_back_the_claims_the_rules_assignment_made() {
     let mut engine = manual_pairs();
@@ -209,9 +206,8 @@ fn an_item_turned_away_takes_back_the_claims_the_rules_assignment_made() {
         profile.filters.push(Box::new(RefusesTheKey));
     }
     refold(&mut engine);
-    // Two rows a side, the first the emptier: the rule places a new key's prefill and decode
-    // there and claims both. A request of two items: the first is placed, and the second's stage
-    // turns the request away.
+    // Two rows a side and two items, as above: the rule places a new key's prefill and decode on
+    // the first row, the emptier, and claims both.
     let both = vec![Identity::hashed(11), Identity::hashed(12)];
     let kept = vec![Identity::hashed(11)];
     let mut bed = Bed::new();
@@ -222,9 +218,8 @@ fn an_item_turned_away_takes_back_the_claims_the_rules_assignment_made() {
     let (new, pool) = (keyed(&bed, 7), bed.asked().1);
     let (turned, _) = bed.decide_asked(&engine, &new, &pool);
     assert_eq!(shed_of(&turned).1, "refuses-the-key");
-    // The key's next request carries an item the engine keeps, and the
-    // loads point at each side's second row by then. The rule claims that
-    // pair: a claim left standing led the key to the first.
+    // As above, the loads point at each side's second row by then. The rule claims that pair: a
+    // claim left standing led the key to the first.
     bed.keys.clone_from(&kept);
     (bed.prefills[0].in_flight, bed.decodes[0].in_flight) = (9, 9);
     let (next, _) = bed.decide_asked(&engine, &new, &pool);
@@ -235,8 +230,7 @@ fn an_item_turned_away_takes_back_the_claims_the_rules_assignment_made() {
     );
     let claimed = [1_001, 2_001].map(|id| SessionVerdict::Claimed(WorkerId(id)));
     assert_eq!(verdicts(&next), claimed);
-    // Another key is served on that pair, and the loads then point at each side's first row. Its
-    // request that is turned away moves no pin.
+    // As above, a served key's turned-away request moves no pin.
     let served = keyed(&bed, 8);
     let (first, _) = bed.decide_asked(&engine, &served, &pool);
     assert_eq!(pair_of(&first), (1, 1));
@@ -294,8 +288,7 @@ impl framework::Filter for ClaimsLater {
 }
 
 /// The withdrawal is dated by the request's instant on each side, so it takes back this decision's
-/// claims alone. One that stated no instant is known by its worker alone, and took a later
-/// claim back.
+/// claims alone: one that stated no instant, known by its worker alone, took a later claim back.
 #[test]
 fn an_item_turned_away_leaves_a_later_decisions_claims_on_both_sides() {
     let mut engine = manual_pairs();
@@ -311,11 +304,11 @@ fn an_item_turned_away_leaves_a_later_decisions_claims_on_both_sides() {
             .push(Box::new(ClaimsLater(Arc::clone(&staged))));
     }
     refold(&mut engine);
-    // The cases above state the instant 0, as every other request of this bed does, so they hold no
-    // instant; a pair's own withdrawal is held so by
+    // The two withdrawal cases above state the instant 0, as every other request of this bed does,
+    // so they hold no instant; a pair's own withdrawal is held so by
     // `a_pair_that_sheds_leaves_a_later_decisions_claim_on_its_prefill`.
-    // Two rows a side, the first the emptier: the rule claims it on each side. A request of two
-    // items: the first is placed, and the second's stage turns the request away.
+    //
+    // Two rows a side and two items, as above: the rule claims the first row on each side.
     let mut bed = Bed::new();
     bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 5)];
     bed.prefill_classes = vec![1, 1];
