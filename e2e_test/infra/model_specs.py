@@ -5,7 +5,6 @@ Each model spec defines:
 - tp: Tensor parallelism size (number of GPUs needed)
 - features: List of features this model supports (for test filtering)
 - sglang_args: Optional SGLang-specific CLI arguments
-- sglang_sm80_sm90_args: Optional SGLang CLI arguments added only on NVIDIA SM80-SM90 GPUs
 - vllm_args: Optional vLLM-specific CLI arguments
 - trtllm_args: Optional TensorRT-LLM CLI arguments
 """
@@ -15,8 +14,7 @@ from __future__ import annotations
 import json
 import os
 
-from .constants import SERVICER_WARMUP_BUDGET_SECS, get_gpu_vendor
-from .process_utils import nvidia_gpu_compute_capabilities
+from .constants import SERVICER_WARMUP_BUDGET_SECS
 
 # Environment variable for local model paths (CI uses local copies for speed)
 ROUTER_LOCAL_MODEL_PATH = os.environ.get("ROUTER_LOCAL_MODEL_PATH", "")
@@ -231,10 +229,6 @@ MODEL_SPECS: dict[str, dict] = {
             "--mem-fraction-static=0.85",
             "--enable-multimodal",
         ],
-        # SGLang FA3 asserts SM>=80 and SM<=90; omit elsewhere so SGLang auto-selects.
-        "sglang_sm80_sm90_args": [
-            "--attention-backend=fa3",
-        ],
         "vllm_args": [
             "--max-model-len=196608",
         ],
@@ -274,14 +268,6 @@ def _parse_tp_overrides() -> dict | None:
 _TP_OVERRIDES = _parse_tp_overrides()
 
 
-def _is_nvidia_sm80_sm90() -> bool:
-    """Return True when NVIDIA GPUs are present and all are SM80-SM90."""
-    if get_gpu_vendor() != "nvidia":
-        return False
-    caps = nvidia_gpu_compute_capabilities()
-    return bool(caps) and all((8, 0) <= cap <= (9, 0) for cap in caps)
-
-
 def get_model_spec(model_id: str) -> dict:
     """Get spec for a specific model, raising KeyError if not found."""
     if model_id not in MODEL_SPECS:
@@ -291,12 +277,6 @@ def get_model_spec(model_id: str) -> dict:
         override = _TP_OVERRIDES.get(model_id)
         if isinstance(override, int) and override > 0:
             spec["tp"] = override
-    sm80_sm90_args = spec.pop("sglang_sm80_sm90_args", None)
-    if sm80_sm90_args:
-        sglang_args = list(spec.get("sglang_args", ()))
-        if _is_nvidia_sm80_sm90():
-            sglang_args.extend(sm80_sm90_args)
-        spec["sglang_args"] = sglang_args
     return spec
 
 

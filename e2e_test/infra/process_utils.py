@@ -373,38 +373,6 @@ def _nvidia_smi_used_mib(gpu_ids: list[int]) -> dict[int, int] | None:
     return used
 
 
-def nvidia_gpu_compute_capabilities() -> list[tuple[int, int]] | None:
-    """``(major, minor)`` CUDA compute capabilities via ``nvidia-smi``, or ``None`` if unavailable.
-
-    Returns ``None`` if ``nvidia-smi`` fails or any non-empty output line
-    cannot be parsed as ``<major>.<minor>``.
-    """
-    try:
-        out = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=compute_cap",
-                "--format=csv,noheader",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=True,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    caps: list[tuple[int, int]] = []
-    for line in out.splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
-        parts = raw.split(".")
-        if len(parts) != 2 or not all(p.isascii() and p.isdigit() for p in parts):
-            return None
-        caps.append((int(parts[0]), int(parts[1])))
-    return caps or None
-
-
 def gpu_compute_apps(gpu_ids: list[int]) -> dict[int, list[tuple[int, int | None]]] | None:
     """Compute processes ``nvidia-smi`` lists on each GPU: ``(pid, used MiB)``.
 
