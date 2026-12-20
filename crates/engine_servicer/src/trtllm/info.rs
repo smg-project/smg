@@ -6,7 +6,7 @@ use tonic::Status;
 
 use super::{State, HEALTHY};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, RankStatus},
     load_tracker::LoadEstimate,
 };
 
@@ -147,7 +147,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(trt::SchedulerLoad, bool, Duration)> {
+) -> Option<(trt::SchedulerLoad, RankStatus, Duration)> {
     let client = state.shared.engine().ok()?;
     let max_running_requests = state
         .shared

@@ -7628,3 +7628,36 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
     drop(s2);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn unindexed_engine_pushed_placeholder_preserves_queued_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
+        .expect("servicer starts");
+    let engine = connect_to_frontend(&handshake, EngineId::from(b"unindexed"), ready_response())
+        .await
+        .expect("unindexed mock engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let (mut engine_in, _engine_out) = engine.split();
+    let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
+
+    let _pending = client
+        .generate(generate_request("u1", true, Vec::new()))
+        .await
+        .expect("generate on unindexed engine")
+        .into_inner();
+    recv_add(&mut engine_in).await;
+
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("unindexed placeholder");
+    assert_eq!(pushed.age_ms, 0);
+    assert_eq!(pushed.dp_rank_count, Some(0));
+    assert_eq!(
+        pushed.waiting_uncached_tokens,
+        Some(3),
+        "undated fallback placeholder for unindexed engine must preserve queued work: {pushed:?}"
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}

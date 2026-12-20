@@ -35,6 +35,7 @@ use crate::{
         is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
         Counts as WireCounts, Normalizer, WireBatch,
     },
+    load_report::RankStatus,
     servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
 };
@@ -556,6 +557,10 @@ pub(crate) trait LoadSource: Send + Sync {
     /// relay's to set.
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
 
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Option<Instant>)> {
+        self.load(dp_rank).map(|record| (record, None))
+    }
+
     /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
     /// snapshot chunk or a `load_only` batch.
     fn note_engine_progress(&self) {}
@@ -565,7 +570,7 @@ pub(crate) trait RankLoads: Send + Sync {
     /// Status and record come from a single lookup so a snapshot arriving between two reads cannot
     /// certify an earlier placeholder; `None` while the engine is not connected or for an
     /// unmanaged rank.
-    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)>;
+    fn rank_load_with_status(&self, rank: Option<i32>) -> Option<(common::EngineLoad, RankStatus)>;
 
     #[cfg(test)]
     fn rank_load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
@@ -591,25 +596,24 @@ pub(crate) trait RankLoads: Send + Sync {
     }
 }
 
-/// Sets `waiting_uncached_tokens` from `queued` (`0` for cold placeholders, whose aged timestamp
-/// predates pending prompts so post-sample dispatches keep gateway credit) and `age_ms` from `age`
-/// (rounded up so a sample never reads younger than it is).
+/// Sets `waiting_uncached_tokens` from `queued` (`0` for reservation-dated cold placeholders, whose
+/// aged timestamp predates pending prompts so post-sample dispatches keep gateway credit) and
+/// `age_ms` from `age` (rounded up so a sample never reads younger than it is).
 pub(crate) fn record_with_queue<L>(
     load: &L,
     queued: i32,
-    reported: bool,
+    status: RankStatus,
     age: Duration,
 ) -> common::EngineLoad
 where
     common::EngineLoad: for<'a> From<&'a L>,
 {
     let mut record = common::EngineLoad::from(load);
-    record.waiting_uncached_tokens = Some(if reported {
-        u32::try_from(queued).unwrap_or(0)
-    } else {
-        0
+    record.waiting_uncached_tokens = Some(match status {
+        RankStatus::Cold => 0,
+        RankStatus::Reported(_) | RankStatus::Unindexed => u32::try_from(queued).unwrap_or(0),
     });
-    record.age_ms = u32::try_from(age.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX);
+    record.age_ms = ceil_millis(age);
     record
 }
 
@@ -618,12 +622,14 @@ pub(crate) fn add_queue_age(
     mut batch: common::KvEventBatch,
     queued_at: tokio::time::Instant,
 ) -> common::KvEventBatch {
-    let queued = queued_at.elapsed();
-    if let Some(load) = (!queued.is_zero()).then_some(batch.load.as_mut()).flatten() {
-        let extra = u32::try_from(queued.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX);
-        load.age_ms = load.age_ms.saturating_add(extra);
+    if let Some(load) = batch.load.as_mut() {
+        load.age_ms = load.age_ms.saturating_add(ceil_millis(queued_at.elapsed()));
     }
     batch
+}
+
+fn ceil_millis(duration: Duration) -> u32 {
+    u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// The relay's load source over a servicer state, held weakly (the relay
@@ -635,13 +641,21 @@ pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.load_sample(dp_rank).map(|(record, _)| record)
+    }
+
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Option<Instant>)> {
         let state = self.0.upgrade()?;
-        let (mut record, reported) = state.rank_load_with_status(dp_rank)?;
+        let (mut record, status) = state.rank_load_with_status(dp_rank)?;
         let engine = state.engine_link();
         record.engine_silence_ms = engine.output_silence_ms();
         record.engine_reports_steps = engine.reports_steps();
         record.prefill_pending_tokens = engine.prefill_pending_tokens();
-        record.dp_rank_count = if reported {
+        let sampled_at = match status {
+            RankStatus::Reported(at) => Some(at),
+            RankStatus::Cold | RankStatus::Unindexed => None,
+        };
+        record.dp_rank_count = if sampled_at.is_some() {
             u32::try_from(state.rank_count()).ok()
         } else {
             // 0 marks a zero-filled placeholder for an unreported rank so the
@@ -649,7 +663,7 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             Some(0)
         };
         record.dp_rank_mask = state.rank_mask();
-        Some(record)
+        Some((record, sampled_at))
     }
 
     fn note_engine_progress(&self) {
@@ -661,6 +675,7 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
 
 pub(crate) struct RankClock {
     last_record: Option<common::EngineLoad>,
+    last_sampled_at: Option<Instant>,
     last_sent_at: Option<tokio::time::Instant>,
     idle_heartbeats: u32,
 }
@@ -669,6 +684,7 @@ impl RankClock {
     pub(crate) const fn new() -> Self {
         Self {
             last_record: None,
+            last_sampled_at: None,
             last_sent_at: None,
             idle_heartbeats: 0,
         }
@@ -677,6 +693,7 @@ impl RankClock {
     pub(crate) fn due(
         &mut self,
         record: &common::EngineLoad,
+        sampled_at: Option<Instant>,
         now: tokio::time::Instant,
         heartbeat_interval: Duration,
         heartbeat_backoff: Duration,
@@ -684,7 +701,13 @@ impl RankClock {
         let changed = self
             .last_record
             .as_ref()
-            .is_none_or(|last| load_changed(last, record));
+            .is_none_or(|last| load_changed(last, record))
+            || (sampled_at.is_some()
+                && sampled_at != self.last_sampled_at
+                && matches!(
+                    (record.estimated_running_prefill_tokens, record.estimated_prefill_token_rate),
+                    (Some(w), Some(r)) if w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0
+                ));
         let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
@@ -721,8 +744,14 @@ impl RankClock {
         self.last_sent_at.map(|at| at + after)
     }
 
-    pub(crate) fn sent(&mut self, record: &common::EngineLoad, now: tokio::time::Instant) {
+    pub(crate) fn sent(
+        &mut self,
+        record: &common::EngineLoad,
+        sampled_at: Option<Instant>,
+        now: tokio::time::Instant,
+    ) {
         self.last_record = Some(record.clone());
+        self.last_sampled_at = sampled_at;
         self.last_sent_at = Some(now);
     }
 
@@ -1852,21 +1881,21 @@ impl Subscriber {
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
         let now = tokio::time::Instant::now();
         let rank = batch.dp_rank;
-        batch.load = self
-            .current(rank)
-            .map(|record| self.record(rank, record, false, now));
+        let current = self.current(rank);
+        let sampled_at = current.as_ref().and_then(|(_, at)| *at);
+        batch.load = current.map(|(record, _)| self.record(rank, record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
             clock.published(now);
             if let Some(record) = &batch.load {
-                clock.sent(record, now);
+                clock.sent(record, sampled_at, now);
             }
         }
         batch
     }
 
-    fn current(&self, rank: Option<i32>) -> Option<common::EngineLoad> {
-        self.source.as_ref()?.load(rank)
+    fn current(&self, rank: Option<i32>) -> Option<(common::EngineLoad, Option<Instant>)> {
+        self.source.as_ref()?.load_sample(rank)
     }
 
     fn record(
@@ -1907,21 +1936,22 @@ impl Subscriber {
                 None if self.records_before_first_batch => 0,
                 None => continue,
             };
-            let Some(current) = self.current(Some(rank)) else {
+            let Some((current, sampled_at)) = self.current(Some(rank)) else {
                 continue;
             };
+            let read_at = tokio::time::Instant::now();
             let (interval, backoff) = (self.heartbeat_interval, self.heartbeat_backoff);
             let due = self
                 .clocks
                 .get_mut(index)
-                .is_some_and(|clock| clock.due(&current, now, interval, backoff));
+                .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
             if !due {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
             let record = self.record(Some(rank), current, true, now);
             if let Some(clock) = self.clocks.get_mut(index) {
-                clock.sent(&record, now);
+                clock.sent(&record, sampled_at, now);
             }
             let batch = common::KvEventBatch {
                 sequence_number,
@@ -1931,7 +1961,7 @@ impl Subscriber {
                 snapshot: None,
                 load: Some(record),
             };
-            self.due.push_back((batch, now));
+            self.due.push_back((batch, read_at));
         }
     }
 

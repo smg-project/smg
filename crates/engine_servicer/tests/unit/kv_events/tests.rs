@@ -19,8 +19,12 @@ struct FixedLoads {
 }
 
 impl RankLoads for FixedLoads {
-    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)> {
-        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| (self.record.clone(), true))
+    fn rank_load_with_status(
+        &self,
+        dp_rank: Option<i32>,
+    ) -> Option<(common::EngineLoad, RankStatus)> {
+        (dp_rank.is_none() || dp_rank == Some(self.rank))
+            .then(|| (self.record.clone(), RankStatus::Reported(Instant::now())))
     }
 
     fn engine_link(&self) -> &EngineLink {
@@ -4883,5 +4887,126 @@ async fn queued_due_records_include_queue_wait_in_age_ms() {
     assert!(
         record_of(&second).age_ms >= 125,
         "queued due record must include wait under backpressure: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
+    struct SlowRank0;
+    impl LoadSource for SlowRank0 {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            if rank == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowRank0));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(record_of(&first).age_ms, 10);
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let age_ms = record_of(&second).age_ms;
+    assert!(
+        age_ms < 75,
+        "rank 1 due age_ms must not include rank 0's 100ms read delay (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instant() {
+    struct PrefillSource(Mutex<Instant>);
+    impl LoadSource for PrefillSource {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: 1,
+                estimated_running_prefill_tokens: Some(1_000.0),
+                estimated_prefill_token_rate: Some(2_000.0),
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(
+            &self,
+            dp_rank: Option<i32>,
+        ) -> Option<(common::EngineLoad, Option<Instant>)> {
+            let at = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            self.load(dp_rank).map(|record| (record, Some(at)))
+        }
+    }
+
+    let source = Arc::new(PrefillSource(Mutex::new(Instant::now())));
+    let lab = rank_lab(
+        1,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ],
+    )
+    .await;
+    lab.relay
+        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("single-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(
+        record_of(&first).estimated_running_prefill_tokens,
+        Some(1_000.0)
+    );
+
+    assert!(
+        timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err(),
+        "same sample instant must stay deduplicated until heartbeat"
+    );
+
+    *source.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    let refreshed = timeout(Duration::from_millis(300), stream.next())
+        .await
+        .expect("new sample instant with identical positive work must emit on next tick")
+        .expect("stream open")
+        .expect("batch");
+    assert_eq!(
+        record_of(&refreshed).estimated_running_prefill_tokens,
+        Some(1_000.0)
     );
 }

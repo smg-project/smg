@@ -46,6 +46,9 @@ impl Default for Cadence {
 pub(crate) trait RankedLoads: Send + Sync {
     fn rank_ids(&self, ranks: &mut Vec<i32>);
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad>;
+    fn rank_sample(&self, rank: i32) -> Option<(common::EngineLoad, Option<std::time::Instant>)> {
+        self.rank_record(rank).map(|record| (record, None))
+    }
 }
 
 impl<S: RankLoads> RankedLoads for LoadFromState<S> {
@@ -57,6 +60,10 @@ impl<S: RankLoads> RankedLoads for LoadFromState<S> {
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
         LoadSource::load(self, Some(rank))
+    }
+
+    fn rank_sample(&self, rank: i32) -> Option<(common::EngineLoad, Option<std::time::Instant>)> {
+        LoadSource::load_sample(self, Some(rank))
     }
 }
 
@@ -122,17 +129,18 @@ impl LoadRecordStream {
             };
         for &rank in rank_ids {
             let clock = self.ranks.entry(rank).or_insert_with(RankClock::new);
-            let Some(mut record) = self.source.rank_record(rank) else {
+            let Some((mut record, at)) = self.source.rank_sample(rank) else {
                 continue;
             };
+            let read_at = Instant::now();
             if let Some(at) = moves_by(&record, now, load_tick) {
                 read_by = read_by.min(at);
             }
-            if clock.due(&record, now, heartbeat_interval, heartbeat_backoff) {
+            if clock.due(&record, at, now, heartbeat_interval, heartbeat_backoff) {
                 self.sample += 1;
                 record.sample = self.sample;
                 record.load_only = true;
-                clock.sent(&record, now);
+                clock.sent(&record, at, now);
                 let batch = common::KvEventBatch {
                     sequence_number: 0,
                     timestamp: unix_seconds(),
@@ -141,7 +149,7 @@ impl LoadRecordStream {
                     snapshot: None,
                     load: Some(record),
                 };
-                self.pending.push_back((batch, now));
+                self.pending.push_back((batch, read_at));
             }
             if let Some(at) = clock.heartbeat_at(heartbeat_interval, heartbeat_backoff) {
                 read_by = read_by.min(at);

@@ -8,7 +8,7 @@ use tracing::info;
 
 use super::{State, HEALTHY, SERVER_TYPE};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, RankStatus},
     servicer::proto_token_ids,
 };
 
@@ -247,7 +247,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(vllm::SchedulerLoad, bool, Duration)> {
+) -> Option<(vllm::SchedulerLoad, RankStatus, Duration)> {
     let client = state.shared.engine().ok()?;
     let max_running_requests = state.shared.running_window(state.model.max_num_seqs);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);

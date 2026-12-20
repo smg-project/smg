@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use engine_zmq_client::ConnectedEngine;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
@@ -199,32 +202,40 @@ pub(crate) fn rank_entries_verified<L>(
     (loads, aggregate, verified)
 }
 
-/// `Some((entry, true, age))` when the rank's snapshot came from the engine,
-/// `Some((entry, false, age))` for a zero-filled managed rank, `None` for any unmanaged rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RankStatus {
+    Reported(Instant),
+    Cold,
+    Unindexed,
+}
+
+/// `Some((entry, status, age))` for a reported rank (`Reported(at)`), cold connected rank (`Cold`),
+/// or undated managed fallback (`Unindexed`); `None` for any unmanaged rank.
 pub(crate) fn rank_entry_with_status<L>(
-    load: impl FnOnce(u32) -> Option<Result<(SchedulerLoadSnapshot, Duration), Duration>>,
+    load: impl FnOnce(u32) -> Option<Result<(SchedulerLoadSnapshot, Instant, Duration), Duration>>,
     mut kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
     reported: impl FnOnce(&SchedulerLoadSnapshot, &RankFigures) -> L,
     unreported: impl FnOnce(i32, i32) -> L,
-) -> Option<(L, bool, Duration)> {
+) -> Option<(L, RankStatus, Duration)> {
     let rank = dp_rank.or_else(|| ranks.first().copied()).unwrap_or(0);
     let index = u32::try_from(rank).ok()?;
     let kv_capacity = kv_capacity_tokens(rank);
+    let managed = ranks.contains(&rank);
     match load(index) {
-        Some(Ok((load, age))) => Some((
+        Some(Ok((load, at, age))) => Some((
             reported(&load, &RankFigures::of(&load, kv_capacity)),
-            true,
+            RankStatus::Reported(at),
             age,
         )),
-        Some(Err(age)) if ranks.contains(&rank) => {
-            Some((unreported(rank, kv_capacity), false, age))
-        }
-        None if ranks.contains(&rank) => {
-            Some((unreported(rank, kv_capacity), false, Duration::ZERO))
-        }
-        Some(Err(_)) | None => None,
+        Some(Err(age)) if managed => Some((unreported(rank, kv_capacity), RankStatus::Cold, age)),
+        None if managed => Some((
+            unreported(rank, kv_capacity),
+            RankStatus::Unindexed,
+            Duration::ZERO,
+        )),
+        _ => None,
     }
 }
 

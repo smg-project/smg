@@ -461,3 +461,35 @@ async fn queued_records_include_queue_wait_in_age_ms() {
         "queued rank 1 record must include 150ms queue wait"
     );
 }
+
+#[tokio::test]
+async fn buffered_rank_age_excludes_earlier_rank_read_time() {
+    struct SlowRank0;
+    impl RankedLoads for SlowRank0 {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend_from_slice(&[0, 1]);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            if rank == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let mut load = record(u32::try_from(rank).ok()? + 1, 0);
+            load.age_ms = if rank == 0 { 10 } else { 25 };
+            Some(load)
+        }
+    }
+
+    let mut stream = load_records(Arc::new(SlowRank0), None, cadence());
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(first.load.as_ref().expect("rank 0 load").age_ms, 10);
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let age_ms = second.load.as_ref().expect("rank 1 load").age_ms;
+    assert!(
+        age_ms < 75,
+        "rank 1 age_ms must not include rank 0's 100ms read delay (got {age_ms})"
+    );
+}

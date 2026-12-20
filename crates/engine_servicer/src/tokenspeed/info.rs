@@ -10,7 +10,7 @@ use tonic::Status;
 use super::{generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, RankStatus},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -226,7 +226,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(ts::SchedulerLoad, bool, Duration)> {
+) -> Option<(ts::SchedulerLoad, RankStatus, Duration)> {
     let client = state.shared.engine().ok()?;
     if state.encode_role.is_some() {
         return None;

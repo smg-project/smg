@@ -2049,33 +2049,24 @@ impl<P: EngineProtocol> Client<P> {
         let routing = self.inner.routing.lock();
         let now = std::time::Instant::now();
         let rank = routing.ranks.get(&engine_index);
-        let confirmed_idle =
-            rank.is_some_and(|rank| rank.idle == Idle::Confirmed && rank.inflight.is_empty());
-        let Some(ReceivedLoad {
-            mut load,
-            received_at,
-        }) = routing.load.get(&engine_index).copied()
-        else {
-            let age = rank
-                .and_then(|rank| rank.idle_until)
-                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
-            return Err(age);
+        let Some(mut received) = routing.load.get(&engine_index).copied() else {
+            return Err(rank
+                .and_then(|r| r.idle_until)
+                .map_or(Duration::ZERO, |s| now.saturating_duration_since(s)));
         };
-        if rank.is_some_and(|rank| rank.idle == Idle::Confirmed) {
-            load.active_kv_usage = Some(0.0);
+        let idle = rank.is_some_and(|r| r.idle == Idle::Confirmed);
+        if idle {
+            received.load.active_kv_usage = Some(0.0);
         }
-        let age = if idle_is_current && confirmed_idle {
+        let age = if idle_is_current && idle && rank.is_some_and(|r| r.inflight.is_empty()) {
             Duration::ZERO
-        } else if let Some(since) = idle_is_current
-            .then(|| rank.and_then(|rank| rank.idle_until))
-            .flatten()
-        {
-            now.saturating_duration_since(since.max(received_at))
+        } else if let Some(since) = rank.filter(|_| idle_is_current).and_then(|r| r.idle_until) {
+            now.saturating_duration_since(since.max(received.received_at))
         } else {
-            now.saturating_duration_since(received_at)
+            now.saturating_duration_since(received.received_at)
                 .saturating_add(P::load_stats_cache_window())
         };
-        Ok((load, received_at, age))
+        Ok((received.load, received.received_at, age))
     }
 
     /// The KV-transfer samples each rank reported since the last call, sorted by engine index, with

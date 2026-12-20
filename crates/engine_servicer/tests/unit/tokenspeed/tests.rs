@@ -4413,3 +4413,105 @@ async fn tokenspeed_load_mask_uses_logical_dp_ranks_not_zmq_engine_indices() {
     assert_eq!(seen, [0, 1]);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn identical_positive_prefill_work_reemits_on_new_engine_sample() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+                "estimated_running_prefill_tokens",
+                "estimated_prefill_token_rate",
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let mut loads_stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only stream")
+        .into_inner();
+    let initial = loads_stream.message().bounded().await.unwrap().unwrap();
+    assert_eq!(initial.dp_rank, Some(0));
+
+    let prefill_batch = |work: f64| BatchTokenIDOutSlim {
+        engine_index: 0,
+        num_running: 1,
+        num_waiting: 0,
+        kv_active_pages: 10,
+        kv_total_pages: 100,
+        estimated_running_prefill_tokens: Some(work),
+        estimated_prefill_token_rate: Some(2_000.0),
+        ..Default::default()
+    };
+
+    send(&mut h.engine_out, &prefill_batch(1_000.0)).await;
+    let first = loads_stream
+        .message()
+        .bounded()
+        .await
+        .unwrap()
+        .unwrap()
+        .load
+        .expect("first positive work");
+    assert_eq!(first.estimated_running_prefill_tokens, Some(1_000.0));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), loads_stream.message())
+            .await
+            .is_err(),
+        "unchanged sample instant must not re-emit before the heartbeat"
+    );
+
+    send(&mut h.engine_out, &prefill_batch(1_000.0)).await;
+    let refreshed = tokio::time::timeout(Duration::from_millis(300), loads_stream.message())
+        .await
+        .expect("fresh sample with identical positive prefill work must re-emit before heartbeat")
+        .unwrap()
+        .unwrap()
+        .load
+        .expect("refreshed load");
+    assert_eq!(refreshed.estimated_running_prefill_tokens, Some(1_000.0));
+    assert!(
+        refreshed.age_ms < 100,
+        "refreshed positive-work sample must carry fresh age_ms: {refreshed:?}"
+    );
+
+    send(&mut h.engine_out, &prefill_batch(0.0)).await;
+    let zero = loads_stream
+        .message()
+        .bounded()
+        .await
+        .unwrap()
+        .unwrap()
+        .load
+        .expect("zero prefill work");
+    assert_eq!(zero.estimated_running_prefill_tokens, Some(0.0));
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(&mut h.engine_out, &prefill_batch(0.0)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), loads_stream.message())
+            .await
+            .is_err(),
+        "identical zero-work sample must stay deduplicated until heartbeat"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}

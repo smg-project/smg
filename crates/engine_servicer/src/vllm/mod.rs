@@ -33,6 +33,7 @@ use tonic::service::Routes;
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
     kv_events::{record_with_queue, EndpointLocality, RankLoads},
+    load_report::RankStatus,
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
@@ -184,11 +185,11 @@ impl RankLoads for State {
     fn rank_load_with_status(
         &self,
         dp_rank: Option<i32>,
-    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
-        let (load, reported, age) = info::rank_load_with_status(self, dp_rank)?;
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, RankStatus)> {
+        let (load, status, age) = info::rank_load_with_status(self, dp_rank)?;
         Some((
-            record_with_queue(&load, load.num_waiting_uncached_tokens, reported, age),
-            reported,
+            record_with_queue(&load, load.num_waiting_uncached_tokens, status, age),
+            status,
         ))
     }
 
