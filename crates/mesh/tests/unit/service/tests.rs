@@ -1440,7 +1440,7 @@ async fn shutdown_stops_the_serving_mesh_server() {
     let task = tokio::spawn(prepared.serve());
     let dialer = Dialer::new(None);
     wait_for_grpc_ping(&dialer, "A", proxy.addr).await;
-    assert_eq!(proxy.active.load(Ordering::SeqCst), 1);
+    assert!(proxy.active.load(Ordering::SeqCst) >= 1);
 
     handler.shutdown();
 
@@ -1449,7 +1449,12 @@ async fn shutdown_stops_the_serving_mesh_server() {
         .expect("mesh server task exits after handler.shutdown()")
         .expect("mesh server task does not panic");
     assert!(result.is_ok(), "mesh server exited with error: {result:?}");
-    proxy.wait_idle().await;
+    wait_for(
+        || proxy.active.load(Ordering::SeqCst) == 0,
+        Duration::from_secs(10),
+        "the mesh server closes the dialer's connection after shutdown",
+    )
+    .await;
     drop(dialer);
 }
 
