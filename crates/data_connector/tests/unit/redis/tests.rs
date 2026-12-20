@@ -2382,3 +2382,792 @@ async fn expire_response_surfaces_standalone_script_load_failure() {
     assert_eq!(guard.pttls.get("response:resp_load_err"), Some(&-1));
     assert_eq!(guard.pttls.get("output_item:load_0"), Some(&-1));
 }
+
+#[derive(Default)]
+enum DeleteFault {
+    #[default]
+    None,
+    DropOnEvalsha,
+    StallOnEvalsha(Arc<tokio::sync::Notify>),
+    StallOnSecondDel(Arc<tokio::sync::Notify>),
+    DropBeforeExec,
+    FailItemDel(String),
+    RecreateAfterExec {
+        id: String,
+        item_id: String,
+        safety: String,
+    },
+}
+
+#[derive(Default)]
+struct DeleteFakeState {
+    hashes: HashMap<String, HashMap<String, String>>,
+    strings: HashMap<String, String>,
+    zsets: HashMap<String, HashSet<String>>,
+    scripts: HashMap<String, String>,
+    commands: Vec<Vec<String>>,
+    txns: Vec<Vec<Vec<String>>>,
+    del_cmds: Vec<Vec<String>>,
+    fault: DeleteFault,
+}
+
+impl DeleteFakeState {
+    fn seed_response(
+        &mut self,
+        prefix: Option<&str>,
+        id: &str,
+        raw_col: &str,
+        raw: Option<&Value>,
+        safety_col: &str,
+        safety: Option<&str>,
+    ) {
+        let key = |kind: &str, name: &str| match prefix {
+            Some(owner) => format!("{owner}:{kind}:{name}"),
+            None => format!("{kind}:{name}"),
+        };
+        let mut fields = HashMap::from([("id".to_string(), id.to_string())]);
+        if let Some(raw) = raw {
+            fields.insert(raw_col.to_string(), raw.to_string());
+            for item_id in output_item_ids(raw) {
+                self.strings
+                    .insert(key("output_item", item_id), id.to_string());
+            }
+        }
+        if let Some(safety) = safety {
+            fields.insert(safety_col.to_string(), safety.to_string());
+            self.zsets
+                .entry(key("safety", &format!("{safety}:responses")))
+                .or_default()
+                .insert(id.to_string());
+        }
+        self.hashes.insert(key("response", id), fields);
+    }
+
+    fn apply_cmd(&mut self, args: &[String]) -> String {
+        match args[0].to_ascii_uppercase().as_str() {
+            "HGET" => match self
+                .hashes
+                .get(&args[1])
+                .and_then(|fields| fields.get(&args[2]))
+            {
+                Some(v) => format!("${}\r\n{v}\r\n", v.len()),
+                None => "$-1\r\n".to_string(),
+            },
+            "DEL" => {
+                self.del_cmds.push(args[1..].to_vec());
+                let mut removed = 0usize;
+                for key in &args[1..] {
+                    if self.hashes.remove(key).is_some() || self.strings.remove(key).is_some() {
+                        removed += 1;
+                    }
+                }
+                format!(":{removed}\r\n")
+            }
+            other => format!("-ERR unsupported command {other}\r\n"),
+        }
+    }
+
+    fn run_take_out_gone(&mut self, script: &str, args: &[String]) -> String {
+        assert_eq!(script, TAKE_OUT_GONE_SCRIPT, "unexpected script: {script}");
+        let numkeys: usize = args[2].parse().unwrap();
+        let index = &args[3];
+        let record_keys = &args[4..3 + numkeys];
+        let ids = &args[3 + numkeys..];
+        for (rec_key, id) in record_keys.iter().zip(ids.iter()) {
+            if !self.hashes.contains_key(rec_key) && !self.strings.contains_key(rec_key) {
+                if let Some(set) = self.zsets.get_mut(index) {
+                    set.remove(id);
+                }
+            }
+        }
+        "$-1\r\n".to_string()
+    }
+}
+
+async fn spawn_delete_fake_redis() -> (String, Arc<parking_lot::Mutex<DeleteFakeState>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(parking_lot::Mutex::new(DeleteFakeState::default()));
+    let server_state = Arc::clone(&state);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in-process loopback test server exits when the test runtime drops"
+    )]
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let conn_state = Arc::clone(&server_state);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "in-process loopback test connection exits when client drops"
+            )]
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = socket.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut in_multi = false;
+                let mut dirty = false;
+                let mut queued: Vec<Vec<String>> = Vec::new();
+                while let Some(args) = read_resp_array(&mut reader).await {
+                    let cmd = args[0].to_ascii_uppercase();
+                    if !matches!(cmd.as_str(), "CLIENT" | "PING" | "MULTI" | "EXEC") {
+                        let mut recorded = args.clone();
+                        recorded[0] = cmd.clone();
+                        conn_state.lock().commands.push(recorded);
+                    }
+                    if in_multi && cmd != "EXEC" {
+                        let reply = if cmd == "DEL" {
+                            let guard = conn_state.lock();
+                            if let DeleteFault::FailItemDel(msg) = &guard.fault {
+                                if args[1..].iter().any(|k| k.starts_with("output_item:")) {
+                                    dirty = true;
+                                    format!("-{msg}\r\n")
+                                } else {
+                                    queued.push(args);
+                                    "+QUEUED\r\n".to_string()
+                                }
+                            } else {
+                                queued.push(args);
+                                "+QUEUED\r\n".to_string()
+                            }
+                        } else {
+                            queued.push(args);
+                            "+QUEUED\r\n".to_string()
+                        };
+                        if write_half.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let reply = match cmd.as_str() {
+                        "CLIENT" => "+OK\r\n".to_string(),
+                        "PING" => "+PONG\r\n".to_string(),
+                        "MULTI" => {
+                            in_multi = true;
+                            dirty = false;
+                            queued.clear();
+                            "+OK\r\n".to_string()
+                        }
+                        "EXEC" => {
+                            in_multi = false;
+                            if matches!(conn_state.lock().fault, DeleteFault::DropBeforeExec) {
+                                break;
+                            }
+                            if dirty {
+                                dirty = false;
+                                queued.clear();
+                                "-EXECABORT Transaction discarded because of previous errors.\r\n"
+                                    .to_string()
+                            } else {
+                                let mut guard = conn_state.lock();
+                                guard.txns.push(queued.clone());
+                                let mut out = format!("*{}\r\n", queued.len());
+                                for q in queued.drain(..) {
+                                    out.push_str(&guard.apply_cmd(&q));
+                                }
+                                if matches!(guard.fault, DeleteFault::RecreateAfterExec { .. }) {
+                                    if let DeleteFault::RecreateAfterExec {
+                                        id,
+                                        item_id,
+                                        safety,
+                                    } = std::mem::take(&mut guard.fault)
+                                    {
+                                        let raw = json!({"id": id, "output": [{"id": item_id}]});
+                                        guard.seed_response(
+                                            None,
+                                            &id,
+                                            "raw_response",
+                                            Some(&raw),
+                                            "safety_identifier",
+                                            Some(&safety),
+                                        );
+                                    }
+                                }
+                                out
+                            }
+                        }
+                        "DEL" => {
+                            let stall = {
+                                let guard = conn_state.lock();
+                                match &guard.fault {
+                                    DeleteFault::StallOnSecondDel(n)
+                                        if !guard.del_cmds.is_empty() =>
+                                    {
+                                        Some(Arc::clone(n))
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(notify) = stall {
+                                notify.notify_one();
+                                std::future::pending::<()>().await;
+                            }
+                            let mut guard = conn_state.lock();
+                            if let DeleteFault::FailItemDel(msg) = &guard.fault {
+                                if args[1..].iter().any(|k| k.starts_with("output_item:")) {
+                                    format!("-{msg}\r\n")
+                                } else {
+                                    guard.apply_cmd(&args)
+                                }
+                            } else {
+                                guard.apply_cmd(&args)
+                            }
+                        }
+                        "HGET" => conn_state.lock().apply_cmd(&args),
+                        "EVALSHA" => {
+                            let stall = {
+                                let guard = conn_state.lock();
+                                match &guard.fault {
+                                    DeleteFault::DropOnEvalsha => break,
+                                    DeleteFault::StallOnEvalsha(n) => Some(Arc::clone(n)),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(notify) = stall {
+                                notify.notify_one();
+                                std::future::pending::<()>().await;
+                            }
+                            let mut guard = conn_state.lock();
+                            if let Some(script) = guard.scripts.get(&args[1]).cloned() {
+                                guard.run_take_out_gone(&script, &args)
+                            } else {
+                                "-NOSCRIPT No matching script. Please use EVAL.\r\n".to_string()
+                            }
+                        }
+                        "SCRIPT"
+                            if args
+                                .get(1)
+                                .is_some_and(|sub| sub.eq_ignore_ascii_case("LOAD")) =>
+                        {
+                            let mut guard = conn_state.lock();
+                            let sha = redis::Script::new(&args[2]).get_hash().to_string();
+                            guard.scripts.insert(sha.clone(), args[2].clone());
+                            format!("${}\r\n{sha}\r\n", sha.len())
+                        }
+                        other => format!("-ERR unknown command {other}\r\n"),
+                    };
+                    if write_half.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (format!("redis://{addr}"), state)
+}
+
+fn is_index_cleanup(cmd: &[String]) -> bool {
+    matches!(cmd[0].as_str(), "EVALSHA" | "EVAL" | "ZREM")
+}
+
+fn delete_fake_storage(url: String, schema: Option<SchemaConfig>) -> RedisResponseStorage {
+    RedisResponseStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 2,
+            op_timeout_secs: 5,
+            schema,
+            retention_days: None,
+        })
+        .expect("pool builds without connecting"),
+    )
+}
+
+#[tokio::test]
+async fn delete_response_deletes_output_items_atomically_when_take_out_gone_fails() {
+    let (url, state) = spawn_delete_fake_redis().await;
+    let storage = delete_fake_storage(url, None);
+
+    let raw = json!({"id": "resp_1", "output": [{"id": "rs_1"}, {"id": "msg_1"}]});
+    {
+        let mut guard = state.lock();
+        guard.seed_response(
+            None,
+            "resp_1",
+            "raw_response",
+            Some(&raw),
+            "safety_identifier",
+            Some("sid_1"),
+        );
+        guard.fault = DeleteFault::DropOnEvalsha;
+    }
+
+    let err = storage
+        .delete_response(&ResponseId::from("resp_1"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ResponseStorageError::Unavailable(_)),
+        "expected transport failure from take_out_gone, got {err:?}"
+    );
+
+    let guard = state.lock();
+    assert!(!guard.hashes.contains_key("response:resp_1"));
+    assert!(
+        !guard.strings.contains_key("output_item:rs_1")
+            && !guard.strings.contains_key("output_item:msg_1"),
+        "output-item keys must not be orphaned after take_out_gone fails: {:?}",
+        guard.strings
+    );
+    assert_eq!(
+        guard.del_cmds,
+        vec![vec![
+            "output_item:rs_1".to_string(),
+            "output_item:msg_1".to_string(),
+            "response:resp_1".to_string(),
+        ]]
+    );
+    assert_eq!(guard.txns.len(), 1);
+    assert_eq!(
+        guard.txns[0],
+        vec![
+            vec![
+                "HGET".to_string(),
+                "response:resp_1".to_string(),
+                "safety_identifier".to_string(),
+            ],
+            vec![
+                "DEL".to_string(),
+                "output_item:rs_1".to_string(),
+                "output_item:msg_1".to_string(),
+                "response:resp_1".to_string(),
+            ],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn delete_response_cancellation_at_take_out_gone_never_orphans_output_items() {
+    let (url, state) = spawn_delete_fake_redis().await;
+    let storage = delete_fake_storage(url, None);
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let raw = json!({"id": "resp_cancel", "output": [{"id": "c_rs"}, {"id": "c_msg"}]});
+    {
+        let mut guard = state.lock();
+        guard.seed_response(
+            None,
+            "resp_cancel",
+            "raw_response",
+            Some(&raw),
+            "safety_identifier",
+            Some("sid_cancel"),
+        );
+        guard.fault = DeleteFault::StallOnEvalsha(Arc::clone(&arrived));
+    }
+
+    {
+        let id = ResponseId::from("resp_cancel");
+        let delete = storage.delete_response(&id);
+        tokio::pin!(delete);
+        tokio::select! {
+            res = &mut delete => panic!("expected cancellation at take_out_gone, got {res:?}"),
+            () = arrived.notified() => {}
+        }
+    }
+
+    let guard = state.lock();
+    assert!(!guard.hashes.contains_key("response:resp_cancel"));
+    assert!(
+        !guard.strings.contains_key("output_item:c_rs")
+            && !guard.strings.contains_key("output_item:c_msg"),
+        "cancellation at take_out_gone must not orphan item keys: {:?}",
+        guard.strings
+    );
+}
+
+#[tokio::test]
+async fn delete_response_with_skipped_safety_identifier_deletes_in_one_del() {
+    let (url, state) = spawn_delete_fake_redis().await;
+    let mut skipped = SchemaConfig::default();
+    skipped
+        .responses
+        .skip_columns
+        .insert("safety_identifier".to_string());
+    let storage = delete_fake_storage(url, Some(skipped));
+    let second_del = Arc::new(tokio::sync::Notify::new());
+    let raw = json!({"id": "resp_skip", "output": [{"id": "s_rs"}, {"id": "s_msg"}]});
+    {
+        let mut guard = state.lock();
+        guard.seed_response(
+            None,
+            "resp_skip",
+            "raw_response",
+            Some(&raw),
+            "safety_identifier",
+            None,
+        );
+        guard.fault = DeleteFault::StallOnSecondDel(Arc::clone(&second_del));
+    }
+
+    let id = ResponseId::from("resp_skip");
+    let outcome = tokio::select! {
+        res = storage.delete_response(&id) => Some(res),
+        () = second_del.notified() => None,
+    };
+    assert!(
+        matches!(outcome, Some(Ok(()))),
+        "skipping safety_identifier must delete hash and items in one DEL, got {outcome:?}"
+    );
+    let guard = state.lock();
+    assert!(!guard.hashes.contains_key("response:resp_skip"));
+    assert!(
+        !guard.strings.contains_key("output_item:s_rs")
+            && !guard.strings.contains_key("output_item:s_msg"),
+        "output-item keys must not remain after skip-safety delete: {:?}",
+        guard.strings
+    );
+    assert_eq!(
+        guard.del_cmds,
+        vec![vec![
+            "output_item:s_rs".to_string(),
+            "output_item:s_msg".to_string(),
+            "response:resp_skip".to_string(),
+        ]]
+    );
+}
+
+#[tokio::test]
+async fn delete_response_does_not_clobber_output_items_restored_after_exec() {
+    let (url, state) = spawn_delete_fake_redis().await;
+    let storage = delete_fake_storage(url, None);
+    let raw = json!({"id": "resp_race", "output": [{"id": "race_item"}]});
+    {
+        let mut guard = state.lock();
+        guard.seed_response(
+            None,
+            "resp_race",
+            "raw_response",
+            Some(&raw),
+            "safety_identifier",
+            Some("sid_race"),
+        );
+        guard.fault = DeleteFault::RecreateAfterExec {
+            id: "resp_race".to_string(),
+            item_id: "race_item".to_string(),
+            safety: "sid_race".to_string(),
+        };
+    }
+
+    storage
+        .delete_response(&ResponseId::from("resp_race"))
+        .await
+        .unwrap();
+    let guard = state.lock();
+    assert!(guard.hashes.contains_key("response:resp_race"));
+    assert!(
+        guard.strings.contains_key("output_item:race_item"),
+        "output item of a response re-stored after EXEC must not be clobbered"
+    );
+    assert!(guard
+        .zsets
+        .get("safety:sid_race:responses")
+        .is_some_and(|s| s.contains("resp_race")));
+    assert!(guard.commands.iter().all(|cmd| cmd[0] != "ZREM"));
+}
+
+#[tokio::test]
+async fn delete_response_aborted_transaction_leaves_hash_and_items_intact() {
+    let (url, state) = spawn_delete_fake_redis().await;
+    let storage = delete_fake_storage(url, None);
+    let raw = json!({"id": "resp_abort", "output": [{"id": "a_rs"}, {"id": "a_msg"}]});
+    {
+        let mut guard = state.lock();
+        guard.seed_response(
+            None,
+            "resp_abort",
+            "raw_response",
+            Some(&raw),
+            "safety_identifier",
+            Some("sid_abort"),
+        );
+        guard.fault = DeleteFault::FailItemDel("NOPERM denied".to_string());
+    }
+
+    let err = storage
+        .delete_response(&ResponseId::from("resp_abort"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ResponseStorageError::StorageError(_)),
+        "expected StorageError on NOPERM/EXECABORT, got {err:?}"
+    );
+    {
+        let guard = state.lock();
+        assert!(guard.hashes.contains_key("response:resp_abort"));
+        assert!(guard.strings.contains_key("output_item:a_rs"));
+        assert!(guard.strings.contains_key("output_item:a_msg"));
+        assert!(guard
+            .zsets
+            .get("safety:sid_abort:responses")
+            .is_some_and(|s| s.contains("resp_abort")));
+        assert!(guard.commands.iter().all(|cmd| !is_index_cleanup(cmd)));
+    }
+
+    let (url2, state2) = spawn_delete_fake_redis().await;
+    let storage2 = delete_fake_storage(url2, None);
+    {
+        let mut guard = state2.lock();
+        guard.seed_response(
+            None,
+            "resp_drop",
+            "raw_response",
+            Some(&raw),
+            "safety_identifier",
+            Some("sid_drop"),
+        );
+        guard.fault = DeleteFault::DropBeforeExec;
+    }
+
+    let err = storage2
+        .delete_response(&ResponseId::from("resp_drop"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ResponseStorageError::Unavailable(_)),
+        "expected Unavailable when connection drops before EXEC, got {err:?}"
+    );
+    {
+        let guard = state2.lock();
+        assert!(guard.hashes.contains_key("response:resp_drop"));
+        assert!(guard.strings.contains_key("output_item:a_rs"));
+        assert!(guard.strings.contains_key("output_item:a_msg"));
+        assert!(guard
+            .zsets
+            .get("safety:sid_drop:responses")
+            .is_some_and(|s| s.contains("resp_drop")));
+        assert!(guard.commands.iter().all(|cmd| !is_index_cleanup(cmd)));
+    }
+
+    let (url3, state3) = spawn_delete_fake_redis().await;
+    let mut skipped = SchemaConfig::default();
+    skipped
+        .responses
+        .skip_columns
+        .insert("safety_identifier".to_string());
+    let storage3 = delete_fake_storage(url3, Some(skipped));
+    {
+        let mut guard = state3.lock();
+        guard.seed_response(
+            None,
+            "resp_skip_err",
+            "raw_response",
+            Some(&raw),
+            "safety_identifier",
+            None,
+        );
+        guard.fault = DeleteFault::FailItemDel("NOPERM denied".to_string());
+    }
+
+    let err = storage3
+        .delete_response(&ResponseId::from("resp_skip_err"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ResponseStorageError::StorageError(_)),
+        "expected StorageError on NOPERM DEL, got {err:?}"
+    );
+    let guard3 = state3.lock();
+    assert!(guard3.hashes.contains_key("response:resp_skip_err"));
+    assert!(guard3.strings.contains_key("output_item:a_rs"));
+    assert!(guard3.strings.contains_key("output_item:a_msg"));
+}
+
+#[tokio::test]
+async fn delete_response_handles_normal_missing_and_schema_cases() {
+    let (url, state) = spawn_delete_fake_redis().await;
+    let storage = delete_fake_storage(url, None);
+
+    let raw_ok = json!({"id": "resp_ok", "output": [{"id": "ok_rs"}, {"id": "ok_msg"}]});
+    let raw_no_sid = json!({"id": "resp_no_sid", "output": [{"id": "ns_1"}]});
+    let raw_empty = json!({"id": "resp_empty", "output": []});
+    {
+        let mut guard = state.lock();
+        guard.seed_response(
+            None,
+            "resp_ok",
+            "raw_response",
+            Some(&raw_ok),
+            "safety_identifier",
+            Some("sid_ok"),
+        );
+        guard.seed_response(
+            None,
+            "resp_no_sid",
+            "raw_response",
+            Some(&raw_no_sid),
+            "safety_identifier",
+            None,
+        );
+        guard.seed_response(
+            None,
+            "resp_empty",
+            "raw_response",
+            Some(&raw_empty),
+            "safety_identifier",
+            Some("sid_empty"),
+        );
+    }
+
+    storage
+        .delete_response(&ResponseId::from("resp_ok"))
+        .await
+        .unwrap();
+    {
+        let guard = state.lock();
+        assert!(!guard.hashes.contains_key("response:resp_ok"));
+        assert!(!guard.strings.contains_key("output_item:ok_rs"));
+        assert!(!guard.strings.contains_key("output_item:ok_msg"));
+        assert!(guard
+            .zsets
+            .get("safety:sid_ok:responses")
+            .is_some_and(HashSet::is_empty));
+        assert_eq!(guard.del_cmds.len(), 1);
+        assert!(guard.commands.iter().all(|cmd| cmd[0] != "ZREM"));
+    }
+
+    let before_no_sid = state.lock().commands.len();
+    storage
+        .delete_response(&ResponseId::from("resp_no_sid"))
+        .await
+        .unwrap();
+    {
+        let guard = state.lock();
+        assert!(!guard.hashes.contains_key("response:resp_no_sid"));
+        assert!(!guard.strings.contains_key("output_item:ns_1"));
+        assert_eq!(guard.del_cmds.len(), 2);
+        assert_eq!(
+            guard.del_cmds.last(),
+            Some(&vec![
+                "output_item:ns_1".to_string(),
+                "response:resp_no_sid".to_string(),
+            ])
+        );
+        assert!(guard.commands[before_no_sid..]
+            .iter()
+            .all(|cmd| !is_index_cleanup(cmd)));
+    }
+
+    storage
+        .delete_response(&ResponseId::from("resp_empty"))
+        .await
+        .unwrap();
+    {
+        let guard = state.lock();
+        assert!(!guard.hashes.contains_key("response:resp_empty"));
+        assert!(guard
+            .zsets
+            .get("safety:sid_empty:responses")
+            .is_some_and(HashSet::is_empty));
+        assert_eq!(
+            guard.del_cmds.last(),
+            Some(&vec!["response:resp_empty".to_string()])
+        );
+    }
+
+    let before_cmds = state.lock().commands.len();
+    storage
+        .delete_response(&ResponseId::from("resp_missing"))
+        .await
+        .unwrap();
+    {
+        let guard = state.lock();
+        assert_eq!(
+            guard.del_cmds.last(),
+            Some(&vec!["response:resp_missing".to_string()])
+        );
+        assert!(guard.commands[before_cmds..]
+            .iter()
+            .all(|cmd| !is_index_cleanup(cmd)));
+    }
+
+    let (url_owned, state_owned) = spawn_delete_fake_redis().await;
+    let mut owned = SchemaConfig {
+        owner: Some("acme".to_string()),
+        ..SchemaConfig::default()
+    };
+    owned
+        .responses
+        .columns
+        .insert("raw_response".to_string(), "payload".to_string());
+    owned
+        .responses
+        .columns
+        .insert("safety_identifier".to_string(), "sid".to_string());
+    let storage_owned = delete_fake_storage(url_owned, Some(owned));
+    let raw_owned = json!({"id": "resp_own", "output": [{"id": "own_1"}]});
+    state_owned.lock().seed_response(
+        Some("acme"),
+        "resp_own",
+        "payload",
+        Some(&raw_owned),
+        "sid",
+        Some("s_own"),
+    );
+    storage_owned
+        .delete_response(&ResponseId::from("resp_own"))
+        .await
+        .unwrap();
+    {
+        let guard = state_owned.lock();
+        assert!(!guard.hashes.contains_key("acme:response:resp_own"));
+        assert!(!guard.strings.contains_key("acme:output_item:own_1"));
+        assert!(guard
+            .zsets
+            .get("acme:safety:s_own:responses")
+            .is_some_and(HashSet::is_empty));
+        assert_eq!(
+            guard.del_cmds,
+            vec![vec![
+                "acme:output_item:own_1".to_string(),
+                "acme:response:resp_own".to_string(),
+            ]]
+        );
+    }
+
+    let (url_skip_raw, state_skip_raw) = spawn_delete_fake_redis().await;
+    let mut skip_raw = SchemaConfig::default();
+    skip_raw
+        .responses
+        .skip_columns
+        .insert("raw_response".to_string());
+    let storage_skip_raw = delete_fake_storage(url_skip_raw, Some(skip_raw));
+    state_skip_raw.lock().seed_response(
+        None,
+        "resp_sr",
+        "raw_response",
+        None,
+        "safety_identifier",
+        Some("sid_sr"),
+    );
+    storage_skip_raw
+        .delete_response(&ResponseId::from("resp_sr"))
+        .await
+        .unwrap();
+    {
+        let guard = state_skip_raw.lock();
+        assert!(!guard.hashes.contains_key("response:resp_sr"));
+        assert!(guard
+            .zsets
+            .get("safety:sid_sr:responses")
+            .is_some_and(HashSet::is_empty));
+        assert!(guard.commands.iter().all(
+            |cmd| !(cmd[0] == "HGET" && cmd.get(2).map(String::as_str) == Some("raw_response"))
+        ));
+    }
+
+    let (url_skip_sid, state_skip_sid) = spawn_delete_fake_redis().await;
+    let mut skip_sid = SchemaConfig::default();
+    skip_sid
+        .responses
+        .skip_columns
+        .insert("safety_identifier".to_string());
+    let storage_skip_sid = delete_fake_storage(url_skip_sid, Some(skip_sid));
+    storage_skip_sid
+        .delete_response(&ResponseId::from("resp_missing_skip_sid"))
+        .await
+        .unwrap();
+    assert_eq!(
+        state_skip_sid.lock().del_cmds,
+        vec![vec!["response:resp_missing_skip_sid".to_string()]]
+    );
+}
