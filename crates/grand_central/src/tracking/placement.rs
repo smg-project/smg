@@ -834,9 +834,9 @@ impl Placement<'_> {
     }
 
     /// For a booked in-process single placement, returns the engine door and
-    /// admission booking key so [`Placed::ahead`](crate::tracking::Placed::ahead)
+    /// generation-scoped booking key so [`Placed::ahead`](crate::tracking::Placed::ahead)
     /// can pair its primary guard with the standing booking before dispatch.
-    pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
+    pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::BookingKey)> {
         if self.decode.is_some() {
             return None;
         }
@@ -844,7 +844,7 @@ impl Placement<'_> {
         let door = *held.door()?;
         let leased = held.lease()?;
         let key = booked::booked(held.decision(), &leased.lease)?;
-        Some((door, key))
+        Some((door, (leased.lease.generation, key)))
     }
 
     /// The id of a pair's decode worker, as [`Self::id`] answers the prefill's; `None` where the

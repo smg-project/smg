@@ -599,6 +599,8 @@ pub(crate) struct LoadLimits {
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
+    model: Box<str>,
+    in_flight_slots: Option<(u64, Arc<InFlightSlots>)>,
     /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
@@ -619,6 +621,7 @@ impl LoadLimits {
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
+        in_flight_slots: Option<(u64, Arc<InFlightSlots>)>,
         of: (&str, &Weak<Self>),
     ) -> Self {
         let every = hold.entries.every_level();
@@ -668,6 +671,8 @@ impl LoadLimits {
             hold,
             share: AtomicU64::new(hold.share.to_bits()),
             name: name.into(),
+            model: of.0.into(),
+            in_flight_slots,
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
@@ -676,6 +681,21 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
+        }
+    }
+
+    fn join_in_flight(&self, key: Key, worker: &Arc<dyn Worker>) -> Arc<InFlightSlot> {
+        let Some((g, slots)) = &self.in_flight_slots else {
+            return Arc::new(InFlightSlot::default());
+        };
+        let slot_key = (self.name.clone(), self.model.clone(), key);
+        slots.join(slot_key, worker, *g)
+    }
+
+    pub(super) fn retire_in_flight(&self, key: Key, slot: &Arc<InFlightSlot>) {
+        if let Some((g, slots)) = &self.in_flight_slots {
+            let slot_key = (self.name.clone(), self.model.clone(), key);
+            slots.retire(slot_key, slot, *g);
         }
     }
 
@@ -1007,6 +1027,90 @@ pub(super) struct Since {
     last_unobservable_in_flight: AtomicI64,
 }
 
+/// Packs `(epoch: u32) << 32 | (unsent: u32)` in `state` so picks/releases advance `epoch` in one
+/// atomic op, while `tx_active`/`tx_epoch` bracket `worker.load()` transfers.
+#[derive(Debug, Default)]
+pub(in crate::engine) struct InFlightSlot {
+    state: AtomicU64,
+    tx_active: AtomicU32,
+    tx_epoch: AtomicU64,
+}
+
+impl InFlightSlot {
+    const INC: u64 = (1_u64 << 32) | 1;
+    const DEC: u64 = (1_u64 << 32) - 1;
+    const UNSENT_MASK: u64 = u32::MAX as u64;
+
+    #[inline(always)]
+    pub(super) fn add_unsent(&self, by: i64) {
+        debug_assert!(by == 1 || by == -1);
+        let delta = if by > 0 { Self::INC } else { Self::DEC };
+        let prev = self.state.fetch_add(delta, SeqCst) & Self::UNSENT_MASK;
+        debug_assert!((by > 0 && prev < Self::UNSENT_MASK) || (by < 0 && prev > 0));
+    }
+
+    #[inline(always)]
+    const fn unsent_of(state: u64) -> i64 {
+        (state & Self::UNSENT_MASK) as i64
+    }
+
+    #[inline(always)]
+    pub(super) fn begin_tx(&self) -> InFlightTx<'_> {
+        self.tx_active.fetch_add(1, SeqCst);
+        fence(Release);
+        InFlightTx(self)
+    }
+}
+
+type InFlightSlotKey = (Box<str>, Box<str>, Key);
+type InFlightSlotEntry = (Weak<dyn Worker>, Weak<InFlightSlot>, u64);
+
+#[derive(Debug, Default)]
+pub(crate) struct InFlightSlots(Mutex<FxHashMap<InFlightSlotKey, InFlightSlotEntry>>);
+
+impl InFlightSlots {
+    fn join(
+        &self,
+        k: InFlightSlotKey,
+        worker: &Arc<dyn Worker>,
+        generation: u64,
+    ) -> Arc<InFlightSlot> {
+        let mut map = self.0.lock();
+        if let Some((w, slot, seen)) = map.get_mut(&k) {
+            if w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast::<()>(), object(worker)) {
+                if let Some(slot) = slot.upgrade() {
+                    *seen = (*seen).max(generation);
+                    return slot;
+                }
+            }
+        }
+        let slot = Arc::new(InFlightSlot::default());
+        map.insert(
+            k,
+            (Arc::downgrade(worker), Arc::downgrade(&slot), generation),
+        );
+        slot
+    }
+
+    fn retire(&self, k: InFlightSlotKey, slot: &Arc<InFlightSlot>, generation: u64) {
+        let slot_weak = Arc::downgrade(slot);
+        let mut map = self.0.lock();
+        if let Entry::Occupied(entry) = map.entry(k) {
+            let (_, cur, seen) = entry.get();
+            if cur.strong_count() == 0 || (Weak::ptr_eq(cur, &slot_weak) && *seen <= generation) {
+                entry.remove();
+            }
+        }
+    }
+
+    pub(crate) fn prune(&self) {
+        let mut map = self.0.lock();
+        if !map.is_empty() {
+            map.retain(|_, (w, s, _)| s.strong_count() > 0 && w.strong_count() > 0);
+        }
+    }
+}
+
 /// One membership's counters. A waiting ticket and a listing may observe
 /// them without keeping the worker or its admission alive.
 #[derive(Debug)]
@@ -1028,10 +1132,8 @@ struct WorkerLoad {
     restating: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
-    /// Picks add one until the primary guard takes over, the request sends or it ends.
-    unsent_in_flight: AtomicI64,
-    tx_active: AtomicU32,
-    tx_epoch: AtomicU64,
+    /// First-pool unsent in-flight units, shared across reloads for the same `(admission, model, worker)`.
+    in_flight: Option<Arc<InFlightSlot>>,
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
@@ -1154,7 +1256,7 @@ fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremen
     }
 }
 
-pub(super) struct InFlightTx<'a>(&'a WorkerLoad);
+pub(super) struct InFlightTx<'a>(&'a InFlightSlot);
 
 impl Drop for InFlightTx<'_> {
     #[inline(always)]
@@ -1212,19 +1314,11 @@ fn read_live_load(
 }
 
 impl WorkerLoad {
-    /// When moving live load, surround the transfer with [`defer_in_flight_observers`].
-    #[inline(always)]
-    pub(super) fn begin_in_flight_tx(&self) -> InFlightTx<'_> {
-        self.tx_active.fetch_add(1, SeqCst);
-        // A reader seeing the relaxed load change must also see the open transfer.
-        fence(Release);
-        InFlightTx(self)
-    }
-
     #[inline(always)]
     pub(super) fn add_unsent(&self, by: i64) {
-        let _tx = self.begin_in_flight_tx();
-        self.unsent_in_flight.fetch_add(by, SeqCst);
+        if let Some(slot) = self.in_flight.as_deref() {
+            slot.add_unsent(by);
+        }
     }
 
     #[inline(always)]
@@ -1234,8 +1328,11 @@ impl WorkerLoad {
 
     #[inline(always)]
     fn read_in_flight(&self, mode: ReadMode<'_>) -> i64 {
+        let Some(slot) = self.in_flight.as_deref() else {
+            return 0;
+        };
         let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
-            return self.unsent_in_flight.load(SeqCst);
+            return InFlightSlot::unsent_of(slot.state.load(SeqCst));
         };
         let retry = matches!(mode, ReadMode::Restate);
         let usage_state = match mode {
@@ -1248,19 +1345,23 @@ impl WorkerLoad {
             if was_panicked && !retry {
                 return i64::MAX;
             }
-            let epoch = self.tx_epoch.load(SeqCst);
-            if self.tx_active.load(SeqCst) == 0 {
+            let epoch = slot.tx_epoch.load(SeqCst);
+            let before = slot.state.load(SeqCst);
+            if slot.tx_active.load(SeqCst) == 0 {
                 let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_state)
                 else {
                     return i64::MAX;
                 };
                 #[cfg(test)]
                 run_the_in_flight_step();
-                let unsent = self.unsent_in_flight.load(SeqCst);
+                let after = slot.state.load(SeqCst);
                 // Check active transfers before the epoch. Reversing them would miss a
                 // transfer that finished between checks.
                 fence(Acquire);
-                if self.tx_active.load(SeqCst) == 0 && self.tx_epoch.load(SeqCst) == epoch {
+                if after == before
+                    && slot.tx_active.load(SeqCst) == 0
+                    && slot.tx_epoch.load(SeqCst) == epoch
+                {
                     if !retry && self.load_panicked.load(SeqCst) {
                         return i64::MAX;
                     }
@@ -1272,7 +1373,7 @@ impl WorkerLoad {
                             state.fetch_or(USAGE_READ, Relaxed);
                         }
                     }
-                    return guards.saturating_add(unsent);
+                    return guards.saturating_add(InFlightSlot::unsent_of(after));
                 }
             }
             spins = spins.wrapping_add(1);
@@ -1365,6 +1466,7 @@ const AHEAD_BOOKING_ENDING_DURING_RELEASE: u8 = 5;
 
 #[derive(Debug)]
 pub(super) enum UnsentInFlight {
+    Unsent,
     Taken,
     Ahead(AheadState),
 }
@@ -1429,10 +1531,13 @@ impl AheadState {
     /// Decrement before any completion sink. Restore the unit, due only from the last guard while
     /// the booking stays unsent and active, in the same transfer so readers cannot miss it.
     pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
-        let load = &self.0.member.load;
+        let Some(slot) = self.0.member.load.in_flight.as_deref() else {
+            decrement();
+            return;
+        };
         let ended = {
             let _defer = defer_in_flight_observers();
-            let _tx = load.begin_in_flight_tx();
+            let _tx = slot.begin_tx();
             let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
             if last
                 && self
@@ -1446,12 +1551,12 @@ impl AheadState {
                 run_the_ahead_release_step(&|| {
                     self.0.state.load(SeqCst) == AHEAD_BOOKING_ENDING_DURING_RELEASE
                 });
-                load.unsent_in_flight.fetch_add(1, SeqCst);
+                slot.add_unsent(1);
                 let ended = self.0.state.swap(AHEAD_GUARD_RELEASED, SeqCst)
                     == AHEAD_BOOKING_ENDING_DURING_RELEASE;
                 if ended {
                     // The booking ended inside the release: its unit leaves.
-                    load.unsent_in_flight.fetch_sub(1, SeqCst);
+                    slot.add_unsent(-1);
                 }
                 ended
             } else {
@@ -1459,7 +1564,7 @@ impl AheadState {
                 false
             }
         };
-        if ended {
+        if ended && self.0.member.load.live_worker.is_some() {
             self.0.member.rejudged();
         }
     }
@@ -1867,9 +1972,8 @@ impl Held {
                 restating: AtomicU32::new(0),
                 live_worker: (pool == 0 && load_limits.reads_in_flight())
                     .then(|| Arc::downgrade(&self.worker)),
-                unsent_in_flight: AtomicI64::new(0),
-                tx_active: AtomicU32::new(0),
-                tx_epoch: AtomicU64::new(0),
+                in_flight: (pool == 0)
+                    .then(|| load_limits.join_in_flight((id, first), &self.worker)),
                 rejudge: AtomicBool::new(false),
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
@@ -2163,6 +2267,7 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
+    in_flight_slots: OnceLock<(u64, Arc<InFlightSlots>)>,
 }
 
 impl Drop for Admitted {
@@ -2205,6 +2310,7 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
+            in_flight_slots: OnceLock::new(),
         }
     }
 
@@ -2218,6 +2324,10 @@ impl Admitted {
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
         let _ = self.in_flight_wake.set(InFlightWake { id, wake });
+    }
+
+    pub(crate) fn share_in_flight_slots(&self, generation: u64, slots: Arc<InFlightSlots>) {
+        let _ = self.in_flight_slots.set((generation, slots));
     }
 
     pub(crate) const fn sized(&self) -> bool {
@@ -2529,6 +2639,7 @@ impl Admitted {
                     &self.owes,
                     self.first.get_or_init(FirstPass::default),
                 ),
+                self.in_flight_slots.get().cloned(),
                 (model, own),
             )
         };

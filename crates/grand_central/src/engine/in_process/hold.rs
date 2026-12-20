@@ -3,7 +3,7 @@
 
 use std::{
     cell::Cell,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 
@@ -24,7 +24,7 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{
-            Decision, LimitAmount, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION,
+            Decision, LimitAmount, Pick, Queue, Share, Shed, ShedReason, Target, Trace, ADMISSION,
             ADMISSION_CLOSED,
         },
         decision_engine::{DecideOutcome, Request, RequestMaker},
@@ -182,6 +182,18 @@ impl Drop for RollbackBooking<'_> {
 }
 
 impl Booking<'_> {
+    #[cold]
+    #[inline(never)]
+    fn notify_reloaded_in_flight(&self, own: Loaded<'_, '_>, heard: u8, picked: Option<&Target>) {
+        if let Some(on) = picked.filter(|on| heard & FIRST != 0 && on.pair.is_none()) {
+            if own.document.applied != own.object.applied.load(Ordering::Acquire)
+                || !self.load_limits.reads_in_flight()
+            {
+                own.object.in_flight_picked((on.id, on.dp_rank));
+            }
+        }
+    }
+
     /// Return the turn before waking the next ticket.
     #[inline(always)]
     fn end(self, own: Loaded<'_, '_>) {
@@ -261,6 +273,9 @@ impl Booking<'_> {
                         charged_unrecorded: None,
                         armed: true,
                     });
+                    if own.object.reads_in_flight() {
+                        self.notify_reloaded_in_flight(own, heard, pick.targets.first());
+                    }
                 } else {
                     // A pick that takes no word tells no end: its record
                     // goes, and its part comes off its workers with it.
@@ -341,6 +356,9 @@ impl Booking<'_> {
                     }
                     if let Some(rollback) = rollback.as_mut() {
                         rollback.pools = heard;
+                    }
+                    if own.object.reads_in_flight() {
+                        self.notify_reloaded_in_flight(own, heard, Some(&on));
                     }
                 } else {
                     admitted.unbook(key, heard);

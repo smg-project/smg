@@ -472,13 +472,14 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn picked(&self, part: Part, left: i64) {
-        self.load.on.add(part, left);
-        if self.load.live_worker.is_some() {
-            self.load.add_unsent(1);
+    pub(super) fn picked(&self, part: Part, left: i64, count_in_flight: bool) {
+        let load = &*self.load;
+        load.on.add(part, left);
+        if count_in_flight {
+            load.add_unsent(1);
         }
         if self.unobservable {
-            self.judged_unobservable(part, left);
+            self.judged_unobservable(part, left, count_in_flight);
         } else {
             self.judged();
         }
@@ -486,18 +487,19 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn judged_unobservable(&self, part: Part, left: i64) {
+    fn judged_unobservable(&self, part: Part, left: i64, count_in_flight: bool) {
         struct UndoOnUnwind<'a> {
             since: &'a Since,
             part: Part,
             left: i64,
+            count_in_flight: bool,
             armed: bool,
         }
         impl Drop for UndoOnUnwind<'_> {
             fn drop(&mut self) {
                 if self.armed {
                     self.since
-                        .unpicked_without_rejudge(self.part, self.left, true);
+                        .unpicked_without_rejudge(self.part, self.left, self.count_in_flight);
                 }
             }
         }
@@ -505,6 +507,7 @@ impl Since {
             since: self,
             part,
             left,
+            count_in_flight,
             armed: true,
         };
         self.judged();
@@ -545,7 +548,7 @@ impl Since {
 
     pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
+        if release_in_flight {
             self.load.add_unsent(-1);
         }
         self.rejudged();
@@ -555,7 +558,7 @@ impl Since {
     /// capacity stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
+        if release_in_flight {
             self.load.add_unsent(-1);
         }
         self.load_limits.mark_unobservable_stale();
@@ -845,6 +848,9 @@ impl Since {
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
         let (id, first, _) = self.worker;
+        if let Some(slot) = &self.load.in_flight {
+            self.load_limits.retire_in_flight((id, first), slot);
+        }
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);

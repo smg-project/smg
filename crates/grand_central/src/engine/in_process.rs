@@ -89,7 +89,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, AheadState, FirstPass},
+        admission::{booked, Admitted, AheadState, FirstPass, InFlightSlots},
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
@@ -203,6 +203,7 @@ pub struct InProcess {
     /// What [`Self::keep_bookings`] keeps, published whole so readers take no lock.
     /// Unset until a document keeps a booking, and again behind an apply that finds none.
     bookings_under: ArcSwapOption<Vec<KeptBookings>>,
+    in_flight_slots: OnceLock<Arc<InFlightSlots>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -655,9 +656,14 @@ impl InProcess {
                 tickets.reported(&**in_force, now);
             }
         }));
+        let in_flight_slots = OnceLock::new();
         let wake_id = Arc::as_ptr(&tickets).addr();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
+            admitted.share_in_flight_slots(
+                document.load().spec.generation(),
+                Arc::clone(in_flight_slots.get_or_init(Arc::default)),
+            );
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -684,6 +690,7 @@ impl InProcess {
             hosts: AtomicU32::new(0),
             first,
             bookings_under: ArcSwapOption::empty(),
+            in_flight_slots,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -867,29 +874,54 @@ impl InProcess {
     /// No live count read may see a partial transfer.
     pub(crate) fn pair_primary_guard<R>(
         &self,
-        key: Option<booked::Key>,
+        key: Option<booked::BookingKey>,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
     ) -> (R, Option<AheadState>) {
-        if !self.reads_in_flight.load(Ordering::Acquire) {
+        if key.is_none() && !self.reads_in_flight.load(Ordering::Acquire) {
             return (make_guard(), None);
         }
         let document = self.in_force();
-        let Some(admitted) = document
-            .spec
-            .engine()
-            .admitted()
-            .filter(|admitted| admitted.reads_in_flight())
-        else {
-            return (make_guard(), None);
+        let admitted = document.spec.engine().admitted().map(Arc::as_ref);
+        let current = admitted.filter(|a| a.reads_in_flight());
+        let owned;
+        let (table, booking_key) = match key {
+            Some((g, k)) if g == document.spec.generation() => (
+                admitted.filter(|a| a.holds()).map(Admitted::bookings),
+                Some(k),
+            ),
+            Some((g, k)) => {
+                owned = self.bookings_of(g);
+                (owned.as_deref(), Some(k))
+            }
+            None => (None, None),
         };
         let (guard, state, reopened) =
-            admitted.pair_primary_guard(key, target, is_ahead, make_guard);
+            Admitted::pair_primary_guard(table, current, booking_key, target, is_ahead, make_guard);
         if reopened {
             self.word_caught(|| self.wake_owed(&document));
         }
         (guard, state)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn in_flight_picked(&self, worker: (WorkerId, u16)) {
+        let document = self.document.load();
+        let Some(admitted) = document
+            .spec
+            .engine()
+            .admitted()
+            .filter(|a| a.reads_in_flight())
+        else {
+            return;
+        };
+        self.word_caught(|| {
+            if admitted.judge_in_flight(worker, None) {
+                self.wake_owed(&document);
+            }
+        });
     }
 
     /// Call before dispatch notification for a single placement.
@@ -990,6 +1022,9 @@ impl InProcess {
             self.told_of(stood, document.spec.engine(), held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
+            if held.lease.side == Side::Single && self.reads_in_flight.load(Ordering::Acquire) {
+                self.in_flight_released_at(document, held.target.id, held.target.dp_rank);
+            }
             self.wake_owed(document);
             return;
         }
