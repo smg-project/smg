@@ -2489,8 +2489,8 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     assert_ne!(raw_utf8, raw_ascii);
     assert!(raw_utf8.contains("resum\u{00E9}_\u{65E5}\u{672C}"));
     assert!(raw_ascii.contains("\\u00e9_\\u65e5\\u672c"));
-    // `seen` and `sizing` cost 0 B: each struct is as large as its layout
-    // without them, whatever size std's locks have on the target.
+    // `seen` costs 0 B: `TojsonCache` is as large as its layout without it,
+    // whatever size std's locks have on the target.
     assert_eq!(
         size_of::<TojsonCache>(),
         size_of::<(
@@ -2499,10 +2499,14 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             CacheKind
         )>()
     );
-    assert_eq!(
-        size_of::<TojsonBudget>(),
-        size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize)>()
-    );
+    // `limit` + `sizing` fit where `OnceLock<usize>` sat only where `Mutex<()>`
+    // is at most one word (futex targets such as Linux); pthread targets pay 8 B.
+    if size_of::<Mutex<()>>() <= size_of::<usize>() {
+        assert_eq!(
+            size_of::<TojsonBudget>(),
+            size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize)>()
+        );
+    }
 
     let s_mark = store_calls();
     assert_eq!(
@@ -3110,10 +3114,10 @@ fn prepared_tools_nested_first_use_barrier_hits_on_third_render() {
             },
         )
         .unwrap();
-    for _ in 0..40 {
+    for _ in 0..80 {
         let prep = Arc::new(PreparedTools::new(tools.clone()));
         let barrier = Arc::new(std::sync::Barrier::new(2));
-        std::thread::scope(|scope| {
+        let worker_stores: usize = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..2)
                 .map(|_| {
                     let prep = Arc::clone(&prep);
@@ -3122,6 +3126,7 @@ fn prepared_tools_nested_first_use_barrier_hits_on_third_render() {
                     let messages = &messages;
                     let expected = &expected;
                     scope.spawn(move || {
+                        let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
                         barrier.wait();
                         let got = st
                             .apply(
@@ -3134,13 +3139,16 @@ fn prepared_tools_nested_first_use_barrier_hits_on_third_render() {
                             )
                             .unwrap();
                         assert_eq!(got, *expected);
+                        TOJSON_STORE_CALLS.with(std::cell::Cell::get) - s0
                     })
                 })
                 .collect();
-            for h in handles {
-                h.join().unwrap();
-            }
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
         });
+        assert_eq!(
+            worker_stores, 1,
+            "exactly one concurrent first render must store, got {worker_stores}"
+        );
         let s3 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
         let third = st
             .apply(

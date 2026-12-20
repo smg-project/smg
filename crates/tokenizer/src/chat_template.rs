@@ -1205,8 +1205,8 @@ const EXACT_LIMIT_BIT: usize = 1usize << (usize::BITS - 1);
 const LIMIT_VALUE_MASK: usize = !EXACT_LIMIT_BIT;
 
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
-/// charge via an O(nodes) lower bound (`min_json_len`) and upgraded to exact
-/// `compact_json_len` only on overflow (`+0 B` vs `OnceLock`).
+/// charge via `min_json_len` and upgraded to exact `compact_json_len` on overflow
+/// (`+0 B` where `Mutex<()>` is one word, e.g. Linux; `+8 B` on pthread targets).
 struct TojsonBudget {
     tools: Vec<JsonValue>,
     /// Monotone lazy cap: `0` unsized, else `4 * min_json_len` upgraded once to
