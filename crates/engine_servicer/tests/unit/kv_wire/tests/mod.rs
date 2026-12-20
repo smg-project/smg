@@ -1231,17 +1231,66 @@ fn only_owned_clears_are_owned_clears() {
 
 #[test]
 fn residency_agent_events_match_kvcr_ownership_only() {
+    let bad_kvcr_store = with(
+        with(
+            store(&[1], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(true),
+        ),
+        "ownership",
+        json!("kvcr"),
+    );
+    let bad_kvcr_tokens = with(
+        with(store(&[1], None, &[]), "token_ids", json!([true, 2])),
+        "ownership",
+        json!("KVCR"),
+    );
+    let bad_kvcr_array = json!([
+        "BlockStored",
+        [1],
+        true,
+        [1, 2],
+        2,
+        null,
+        "GPU",
+        null,
+        null,
+        0,
+        "full_attention",
+        null,
+        "LOCAL",
+        "kvcr"
+    ]);
+    let bad_kvcr_remove = with(
+        with(remove(&[1]), "block_hashes", json!([true])),
+        "ownership",
+        json!("kvcr"),
+    );
     let kvcr = batch_from(one(vec![
         with(store(&[1], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
         with(remove(&[1]), "ownership", json!("KVCR")),
         json!({"type": "AllBlocksCleared", "ownership": "kvcr"}),
+        bad_kvcr_store,
+        bad_kvcr_tokens,
+        bad_kvcr_array,
+        bad_kvcr_remove,
     ]));
     assert!(kvcr.events.iter().all(is_residency_agent_event));
 
+    let bad_engine_store = with(
+        with(
+            store(&[1], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(true),
+        ),
+        "ownership",
+        json!("engine"),
+    );
     let engine = batch_from(one(vec![
         store(&[1], None, &[1, 2, 3, 4]),
         remove(&[1]),
         json!({"type": "AllBlocksCleared"}),
+        bad_engine_store,
     ]));
     assert!(!engine.events.iter().any(is_residency_agent_event));
     assert!(!is_residency_agent_event(&WireEvent::Unknown));
@@ -1577,6 +1626,137 @@ fn unreadable_parent_block_hash_is_malformed_not_a_root() {
     )]));
     assert_eq!(
         parsed_bool.events,
-        vec![WireEvent::Malformed("parent_block_hash")]
+        vec![WireEvent::MalformedStored(
+            "parent_block_hash",
+            EventTail {
+                medium: Some("GPU".to_string()),
+                group_idx: Some(0),
+                kv_cache_spec_kind: Some("full_attention".to_string()),
+                ..EventTail::default()
+            },
+        )]
     );
+}
+
+#[test]
+fn rejected_window_store_preserves_group_and_blocks_unadvertised_removal() {
+    use crate::kv_state::LiveState;
+
+    let wide: u64 = 1 << 32;
+    let main_store = |hashes: &[i64], parent: Option<i64>, tokens: Value| {
+        with(
+            with(
+                with(store(hashes, parent, &[]), "block_size", json!(2)),
+                "token_ids",
+                tokens,
+            ),
+            "group_idx",
+            json!(0),
+        )
+    };
+    let bad_window_store = with(
+        with(
+            with(
+                with(store(&[42], None, &[1, 2]), "block_size", json!(2)),
+                "parent_block_hash",
+                json!(true),
+            ),
+            "group_idx",
+            json!(1),
+        ),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let bad_window_array = json!([
+        "BlockStored",
+        [42],
+        true,
+        [1, 2],
+        2,
+        null,
+        "GPU",
+        null,
+        null,
+        2,
+        "sliding_window"
+    ]);
+    let bad_kvcr_window = with(
+        with(
+            with(
+                with(
+                    with(store(&[99], None, &[7, 8]), "block_size", json!(2)),
+                    "parent_block_hash",
+                    json!(true),
+                ),
+                "group_idx",
+                json!(3),
+            ),
+            "kv_cache_spec_kind",
+            json!("sliding_window"),
+        ),
+        "ownership",
+        json!("kvcr"),
+    );
+    let kindless_window_store = with(
+        with(
+            with(store(&[50], None, &[3, 4]), "block_size", json!(2)),
+            "group_idx",
+            json!(1),
+        ),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            main_store(&[42], None, json!([1, 2])),
+            bad_window_store,
+            remove_in(&[42], 1),
+            bad_window_array,
+            remove_in(&[42], 2),
+            bad_kvcr_window,
+            remove_in(&[99], 3),
+        ]),
+        one(vec![
+            main_store(&[43, 44], Some(42), json!([3, 4, wide, 6])),
+            kindless_window_store,
+            remove_in(&[50], 1),
+        ]),
+    ]);
+
+    assert_eq!(batches[0].events.len(), 2, "{:?}", batches[0].events);
+    assert_eq!(stored(&batches[0].events[0]).blocks[0].block_hash, 42);
+    assert_eq!(removed(&batches[0].events[1]).block_hashes, vec![99]);
+    assert_eq!(removed(&batches[0].events[1]).group_idx, Some(3));
+
+    let mut state = LiveState::new();
+    state.apply(&batches[0]);
+    assert_eq!(state.counts().removed, 0);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 42), 1);
+
+    assert_eq!(batches[1].events.len(), 3, "{:?}", batches[1].events);
+    let continuation = stored(&batches[1].events[0]);
+    assert_eq!(continuation.parent_block_hash, Some(42));
+    assert_eq!(continuation.blocks.len(), 1);
+    assert_eq!(continuation.blocks[0].block_hash, 43);
+
+    let advertised = stored(&batches[1].events[1]);
+    assert_eq!(advertised.group_idx, Some(1));
+    assert_eq!(
+        advertised.kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert!(advertised.blocks[0].token_ids.is_empty());
+    assert_eq!(removed(&batches[1].events[2]).block_hashes, vec![50]);
+    assert_eq!(removed(&batches[1].events[2]).group_idx, Some(1));
+
+    state.apply(&batches[1]);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 42), 1);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 43), 1);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 1, 50), 0);
+    assert_eq!(state.blocks(), 2);
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::Malformed), 3);
+    assert_eq!(counts.dropped(DropReason::NonMainAttentionGroup), 2);
+    assert_eq!(counts.dropped(DropReason::WideToken), 1);
+    assert_eq!((counts.group_stores, counts.group_removals), (1, 1));
 }

@@ -964,6 +964,77 @@ def test_unreadable_parent_block_hash_is_malformed_not_a_root():
     assert parsed.missing == "parent_block_hash"
 
 
+def test_rejected_window_store_preserves_group_classification():
+    wide = 1 << 32
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store(
+                        [42],
+                        [1, 2],
+                        block_size=2,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                    _store(
+                        [42],
+                        [1, 2],
+                        block_size=2,
+                        parent_block_hash=True,
+                        group_idx=1,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1},
+                    [
+                        "BlockStored",
+                        [42],
+                        True,
+                        [1, 2],
+                        2,
+                        None,
+                        "GPU",
+                        None,
+                        None,
+                        2,
+                        "sliding_window",
+                    ],
+                    {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 2},
+                    _store(
+                        [43, 44],
+                        [3, 4, wide, 6],
+                        block_size=2,
+                        parent_block_hash=42,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                    _store(
+                        [99],
+                        [7, 8],
+                        block_size=2,
+                        parent_block_hash=True,
+                        group_idx=3,
+                        kv_cache_spec_kind="sliding_window",
+                        ownership="kvcr",
+                    ),
+                    {"type": "BlockRemoved", "block_hashes": [99], "medium": "GPU", "group_idx": 3},
+                ]
+            )
+        ]
+    )
+    events = batches[0].events
+    assert [e.WhichOneof("data") for e in events] == ["stored", "stored", "removed"]
+    assert [b.block_hash for b in events[0].stored.blocks] == [42]
+    assert events[1].stored.parent_block_hash == 42
+    assert [b.block_hash for b in events[1].stored.blocks] == [43]
+    assert list(events[2].removed.block_hashes) == [99]
+    assert counts.dropped == {
+        "malformed": 3,
+        "non_main_attention_group": 2,
+        "wide_token": 1,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
