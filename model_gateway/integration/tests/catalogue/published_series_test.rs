@@ -22,6 +22,8 @@ use super::{repo_root, rust_files};
 
 const KEPT_LIST: &str = "model_gateway/integration/tests/catalogue/published_series.txt";
 const SOURCE_ROOTS: &[&str] = &["model_gateway/src", "crates"];
+const FORMAT_OPEN: char = '\x01';
+const FORMAT_CLOSE: char = '\x02';
 /// A family named by a literal or by a constant, with or without its module path.
 const FAMILY_NAME: &str = r#"^\s*(?:"([a-z][a-z0-9_]*)"|(?:[a-z_][a-z0-9_]*::)*([A-Z][A-Z0-9_]*))"#;
 
@@ -225,12 +227,6 @@ fn registrations_keep_the_kind_and_the_name_after_a_rename() {
                emit(NEW)",
             "new recorded=counter labels=?",
         ),
-        (
-            r##"let name = NEW;
-                let help = "Latency";
-                let _ = writeln!(page, "# HELP {name} {help}\n# TYPE {name} histogram");"##,
-            "new histogram labels=?",
-        ),
     ] {
         let code = format!(r#"describe_gauge!("old", "help"); const NEW: &str = "new"; {record}"#);
         let families = families_in_sources(&[(PathBuf::new(), without_comments(&code))]);
@@ -239,6 +235,70 @@ fn registrations_keep_the_kind_and_the_name_after_a_rename() {
             .map(|(name, family)| family.line(name))
             .collect();
         assert_eq!(rows, [expected, "old gauge labels=?"], "{record}");
+    }
+}
+
+#[test]
+fn type_headers_keep_literals_and_resolve_visible_placeholders() {
+    for (page, expected) in [
+        (
+            r##"writeln!(page, "# TYPE smg_new_total counter");"##,
+            Some("smg_new_total counter labels=?"),
+        ),
+        (
+            r##"let name = NEW; writeln!(page, "# TYPE name histogram");"##,
+            Some("name histogram labels=?"),
+        ),
+        (
+            r##"let name = NEW;
+                let help = "Latency";
+                let _ = writeln!(page, "# HELP {name} {help}\n# TYPE {name} histogram");"##,
+            Some("new histogram labels=?"),
+        ),
+        (
+            r##"writeln!(page, "# TYPE {NEW} gauge");"##,
+            Some("new gauge labels=?"),
+        ),
+        (
+            r##"let name = NEW;
+                if empty { return; }
+                writeln!(page, "# TYPE {name} histogram");"##,
+            Some("new histogram labels=?"),
+        ),
+        (
+            r##"let name = NEW; { writeln!(page, "# TYPE {name} summary"); }"##,
+            Some("new summary labels=?"),
+        ),
+        (
+            r##"let name = NEW; { let name = "other"; }
+                writeln!(page, "# TYPE {name} gauge");"##,
+            Some("new gauge labels=?"),
+        ),
+        (
+            r##"let name = NEW; { let name = "other"; writeln!(page, "# TYPE {name} gauge"); }"##,
+            Some("other gauge labels=?"),
+        ),
+        (
+            r##"let name = NEW; let name: &str = "other";
+                writeln!(page, "# HELP {name} let name = NEW\n# TYPE {name} gauge");"##,
+            Some("other gauge labels=?"),
+        ),
+        (
+            r##"let name = NEW; let name = dynamic(); writeln!(page, "# TYPE {name} gauge");"##,
+            None,
+        ),
+        (
+            r##"{ let name = NEW; } writeln!(page, "# TYPE {name} gauge");"##,
+            None,
+        ),
+    ] {
+        let code = format!(r#"const NEW: &str = "new"; {page}"#);
+        let families = families_in_sources(&[(PathBuf::new(), without_comments(&code))]);
+        let rows: Vec<_> = families
+            .iter()
+            .map(|(name, family)| family.line(name))
+            .collect();
+        assert_eq!(rows, expected.as_slice(), "{page}");
     }
 }
 
@@ -407,24 +467,30 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
         r#"\bFamily\s*\{\s*name:\s*"([a-z][a-z0-9_]*)",\s*kind:\s*"(counter|gauge|histogram|summary)""#,
     )
     .expect("a valid pattern");
-    let typed_page = Regex::new(r"# TYPE\s+(\w+)\s+(counter|gauge|histogram|summary)\b")
-        .expect("a valid pattern");
-    let binding = Regex::new(r"\blet\s+(\w+)\s*=").expect("a valid pattern");
+    let typed_page = Regex::new(&format!(
+        r"(?x) \#\s+TYPE\s+ (?:([\w:]+)|{FORMAT_OPEN}(\w+){FORMAT_CLOSE})
+               \s+(counter|gauge|histogram|summary)\b"
+    ))
+    .expect("a valid pattern");
+    let scope_tokens = Regex::new(
+        r#"(?x) "(?:\\.|[^"\\])*(?:"|\z)
+              | [{}]
+              | \blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;{}]+)?="#,
+    )
+    .expect("a valid pattern");
     for (file, (_, code)) in sources.iter().enumerate() {
         let declarations = hand_written.captures_iter(code).map(|found| {
             let (_, [name, kind]) = found.extract();
             (name.to_owned(), kind)
         });
         let headers = typed_page.captures_iter(code).filter_map(|found| {
-            let (_, [variable, kind]) = found.extract();
-            let before = &code[..found.get(0)?.start()];
-            let block = before.rsplit(['{', '}']).next()?;
-            let bound = binding
-                .captures_iter(block)
-                .filter(|m| &m[1] == variable)
-                .last()?;
-            let name = resolve(file, &block[bound.get(0)?.end()..])?;
-            Some((name, kind))
+            let name = if let Some(literal) = found.get(1) {
+                literal.as_str().to_owned()
+            } else {
+                let before = &code[..found.get(0)?.start()];
+                resolve(file, visible_binding(before, &found[2], &scope_tokens))?
+            };
+            Some((name, found.get(3)?.as_str()))
         });
         for (name, kind) in declarations.chain(headers) {
             let family = families.entry(name).or_default();
@@ -473,6 +539,24 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
         }
     }
     families
+}
+
+/// A placeholder uses the innermost visible binding, or the identifier itself for a constant.
+fn visible_binding<'a>(before: &'a str, variable: &'a str, tokens: &Regex) -> &'a str {
+    let mut value = variable;
+    let mut outer = Vec::new();
+    for token in tokens.captures_iter(before) {
+        let site = token.get(0).expect("a scope token");
+        match site.as_str() {
+            "{" => outer.push(value),
+            "}" => value = outer.pop().unwrap_or(variable),
+            _ if token.get(1).is_some_and(|name| name.as_str() == variable) => {
+                value = &before[site.end()..];
+            }
+            _ => {}
+        }
+    }
+    value
 }
 
 fn closure_calls<'a>(
@@ -575,15 +659,14 @@ fn product_sources(root: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Blank delimiters inside literals so they cannot split a call or a label list.
+/// Protect calls and label lists from literal delimiters while keeping format braces distinct.
 fn without_comments(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let blank = |c: char| {
-        if matches!(c, '{' | '}' | '(' | ')' | '[' | ']' | ',') {
-            ' '
-        } else {
-            c
-        }
+    let mask = |c: char| match c {
+        '{' => FORMAT_OPEN,
+        '}' => FORMAT_CLOSE,
+        '(' | ')' | '[' | ']' | ',' => ' ',
+        _ => c,
     };
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -623,7 +706,7 @@ fn without_comments(text: &str) -> String {
                 out.extend(
                     chars[body_start..body_start + body_len]
                         .iter()
-                        .map(|c| blank(*c)),
+                        .map(|c| mask(*c)),
                 );
                 out.push_str(&end);
                 i = body_start + body_len + end.chars().count();
@@ -637,7 +720,7 @@ fn without_comments(text: &str) -> String {
                         i += 1;
                     }
                     if let Some(c) = chars.get(i) {
-                        out.push(blank(*c));
+                        out.push(mask(*c));
                     }
                     i += 1;
                 }
@@ -653,7 +736,7 @@ fn without_comments(text: &str) -> String {
                 out.extend(
                     chars[i..=close.min(chars.len() - 1)]
                         .iter()
-                        .map(|c| blank(*c)),
+                        .map(|c| mask(*c)),
                 );
                 i = close + 1;
             }
