@@ -892,7 +892,7 @@ impl<'a> PairLists<'a> {
                 }
             };
             let decode_places = stated.map_or(cx.places, |sides| sides[1].places);
-            let view = decode_live.decode_kv_for_rows(engine, decodes, decode_places, cx.excluded);
+            let view = decode_live.decode_kv_for_rows(engine, decodes, decode_places, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts

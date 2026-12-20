@@ -538,7 +538,7 @@ impl EncodeLists<'_> {
                 spec.engine(),
                 decodes,
                 decode_cx.places,
-                decode_cx.excluded,
+                facts.model,
             );
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),

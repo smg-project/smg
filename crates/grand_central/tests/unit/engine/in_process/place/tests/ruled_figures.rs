@@ -560,11 +560,13 @@ async fn decode_kv_sent_to(encode: bool, ruled: bool) -> usize {
         }],
         ..Default::default()
     };
-    let reports = HashMap::from([
+    let mut reports = HashMap::from([
         (decodes[0].url().to_owned(), decode_report(4, 0.60)),
         (decodes[1].url().to_owned(), decode_report(0, 0.0)),
-        (decodes[2].url().to_owned(), decode_report(100, 0.10)),
     ]);
+    if ruled {
+        reports.insert(decodes[2].url().to_owned(), decode_report(100, 0.10));
+    }
 
     let mut document = if encode {
         PolicySpec::epd_presets("random", "random", "least_load").expect("epd presets")
@@ -575,7 +577,8 @@ async fn decode_kv_sent_to(encode: bool, ruled: bool) -> usize {
     let engine = hosted(engine_of(&document));
     let mut channel = None;
     let feed = TestFeed::attached_to(|loads| channel = loads);
-    feed.publish_with_workers(&decodes, &reports);
+    let published = if ruled { &decodes[..] } else { &decodes[..2] };
+    feed.publish_with_workers(published, &reports);
     engine.set_loads(channel.expect("the feed's channel"));
     #[expect(
         clippy::disallowed_methods,
@@ -649,4 +652,90 @@ async fn a_refused_decoder_does_not_skew_active_kv_mean_in_pair_or_encode_placem
             "encode={encode}: rejected decoder must match absent decoder"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_exclusions_do_not_drop_active_kv_mean_when_soft_filter_restores_candidates() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    };
+
+    let make = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(vec![ModelCard::new(MODEL)])
+                .worker_type(worker_type)
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker
+    };
+    let prefills: Arc<[Arc<dyn Worker>]> =
+        Arc::from([make("http://rp0:8000", WorkerType::Prefill)]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([
+        make("http://rd0:8000", WorkerType::Decode),
+        make("http://rd1:8000", WorkerType::Decode),
+    ]);
+    for _ in 0..4 {
+        decodes[0].increment_load();
+    }
+    for _ in 0..5 {
+        decodes[1].increment_load();
+    }
+    let decode_report = |running: i32, active: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: false,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            max_total_num_tokens: 1_000_000,
+            token_usage: active,
+            active_token_usage: Some(active),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let reports = HashMap::from([
+        (decodes[0].url().to_owned(), decode_report(4, 0.60)),
+        (decodes[1].url().to_owned(), decode_report(0, 0.0)),
+    ]);
+
+    let mut document = PolicySpec::pair_presets("random", "least_load").expect("pair presets");
+    document.generation = 1;
+    let engine = hosted(engine_of(&document));
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish_with_workers(&decodes, &reports);
+    engine.set_loads(channel.expect("the feed's channel"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    sleep(Duration::from_millis(1)).await;
+
+    let id = |at: usize| worker_id(decodes[at].as_ref());
+    let prefill_list = PublishedList::new(prefills);
+    let decode_list = PublishedList::new(Arc::clone(&decodes));
+    let classes = PartnerClasses::number(2, [&[0, 1][..]]);
+    let pair = PairLists::of(prefill_list.lent(), decode_list.lent(), &classes, &Open);
+    let tried = [id(0), id(1)];
+    let request = PlaceRequest {
+        tried: &tried,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let placed = engine
+        .place(&request)
+        .expect("a placement")
+        .decode_id()
+        .expect("a decode id");
+    task.abort();
+    assert_eq!(
+        placed,
+        id(0),
+        "soft not-tried fallback keeps active KV mean so 600k/4 beats 5 unaccounted requests"
+    );
 }

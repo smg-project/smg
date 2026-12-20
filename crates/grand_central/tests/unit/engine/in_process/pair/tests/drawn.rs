@@ -1035,6 +1035,89 @@ fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
 }
 
 #[test]
+fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccounted_load() {
+    let host = drawing(8, 8);
+    let off_list = worker("grpc://off-list-decode:9000".to_owned(), WorkerType::Decode);
+    for (i, w) in host.decodes.iter().enumerate() {
+        let n = if i % 2 == 0 { 2 } else { 3 };
+        for _ in 0..n {
+            w.increment_load();
+        }
+    }
+    for _ in 0..8 {
+        off_list.increment_load();
+    }
+    let make_load = |running: i32, active: f64| {
+        let mut load = one_rank_load(0, active, 0.0);
+        load.loads[0].num_running_reqs = running;
+        load.loads[0].max_total_num_tokens = 1_000_000;
+        load.loads[0].active_token_usage = Some(active);
+        load
+    };
+    let mut entries: Vec<_> = host
+        .decodes
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let load = if i % 2 == 0 {
+                make_load(2, 0.40)
+            } else {
+                make_load(0, 0.0)
+            };
+            (w.url().to_owned(), load)
+        })
+        .collect();
+    entries.push((off_list.url().to_owned(), make_load(8, 0.10)));
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+        if url == off_list.url() {
+            Some(Arc::clone(&off_list))
+        } else {
+            host.decodes.iter().find(|w| w.url() == url).cloned()
+        }
+    });
+    let classes = every(8, 8);
+    let every_prefill: Vec<u32> = (0..8).collect();
+    let every_decode: Vec<u32> = (0..8).collect();
+    let now = Instant::now();
+    let run = |seed: u64, places: [Option<&[u32]>; 2]| {
+        let [prefill, decode] = &host.lists;
+        let lists = PairLists {
+            prefill: prefill.lent(),
+            decode: decode.lent(),
+            classes: &classes,
+            admission: &OPEN,
+            prefill_places: places[0],
+            decode_places: places[1],
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts { seed, ..facts() },
+            constraints: Constraints::default(),
+        };
+        lists.decide(&host.engine, Some(&loads), now, &mut request, None)
+    };
+    for seed in 0..64 {
+        let drawn = run(seed, [None, None]);
+        let whole_none = run(seed, [Some(&every_prefill), None]);
+        let whole_all = run(seed, [None, Some(&every_decode)]);
+        assert_eq!(
+            format!("{drawn:?}"),
+            format!("{whole_none:?}"),
+            "seed {seed}: drawn and whole (decode_places=None) must agree"
+        );
+        assert_eq!(
+            format!("{drawn:?}"),
+            format!("{whole_all:?}"),
+            "seed {seed}: drawn and whole (decode_places=all) must agree"
+        );
+    }
+}
+
+#[test]
 fn pinned_dp_decode_ranks_price_active_kv_in_grand_central() {
     let prefills: Arc<[Arc<dyn Worker>]> = [worker(
         "grpc://prefill-0:9000".to_owned(),

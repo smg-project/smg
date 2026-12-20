@@ -202,8 +202,11 @@ impl<'a> Live<'a> {
         engine: &Engine,
         decodes: &[Candidate],
         places: Option<&[u32]>,
-        excluded: &[WorkerId],
+        model: &str,
     ) -> Option<DecodeKv<'a>> {
+        let Some(places) = places.filter(|places| places.len() < decodes.len()) else {
+            return self.decode_kv(engine, decodes.len(), model);
+        };
         if !engine.needs_for_phase(Phase::Decode).loads {
             return None;
         }
@@ -213,21 +216,13 @@ impl<'a> Live<'a> {
         if pages.is_empty() {
             return None;
         }
-        let mean_active_tokens = match places {
-            Some(places) => loads.decode_active_kv_mean_for_slots(
-                places
-                    .iter()
-                    .filter_map(|&at| decodes.get(at as usize))
-                    .filter(|row| excluded.is_empty() || !excluded.contains(&row.id))
-                    .filter_map(|row| row.decode_slot),
-            ),
-            None => loads.decode_active_kv_mean_for_slots(
-                decodes
-                    .iter()
-                    .filter(|row| excluded.is_empty() || !excluded.contains(&row.id))
-                    .filter_map(|row| row.decode_slot),
-            ),
-        };
+        // Per-request rules already walked the list to build `places`; no worker-owned bucket can
+        // precompute an arbitrary request-scoped rule.
+        let mean_active_tokens = loads.decode_active_kv_mean_for_slots(
+            places
+                .iter()
+                .filter_map(|&at| decodes.get(at as usize)?.decode_slot),
+        );
         Some(DecodeKv {
             pages,
             covered: loads.all_decodes_measured(),
