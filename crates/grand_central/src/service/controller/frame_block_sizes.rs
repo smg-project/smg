@@ -13,8 +13,7 @@ pub(super) const MAX_STATED_PER_MODEL: usize = 16;
 enum Handed {
     None,
     Pair(u64),
-    ModelCapped(u64),
-    ModelsCapped,
+    SuppressModel(u64),
 }
 
 #[derive(Default)]
@@ -26,33 +25,29 @@ struct Said {
 
 impl Said {
     fn seen(&self, model: &str, stated: u32, rev: u64) -> bool {
-        self.map.get(model).map_or(self.capped, |(k, s, c)| {
-            *k == rev && (*c || s.contains(&stated))
-        })
+        self.map
+            .get(model)
+            .is_some_and(|(k, s, c)| *k == rev && (*c || s.contains(&stated)))
     }
 
     fn mark(&mut self, key: Arc<str>, stated: u32, handed: Handed) {
-        let (rev, cap_model) = match handed {
+        let (rev, suppress_model) = match handed {
             Handed::None => return,
-            Handed::ModelsCapped => {
-                self.capped = true;
-                return;
-            }
             Handed::Pair(rev) => (rev, false),
-            Handed::ModelCapped(rev) => (rev, true),
+            Handed::SuppressModel(rev) => (rev, true),
         };
         if let Some((k, s, c)) = self.map.get_mut(&*key) {
             if *k != rev {
                 (*k, *c) = (rev, false);
                 s.clear();
             }
-            *c |= cap_model;
+            *c |= suppress_model;
             if !*c && !s.contains(&stated) && s.len() < MAX_STATED_PER_MODEL {
                 s.push(stated);
             }
         } else if self.map.len() < MAX_MODELS {
-            let seen = if cap_model { Vec::new() } else { vec![stated] };
-            self.map.insert(key, (rev, seen, cap_model));
+            let seen = if suppress_model { vec![] } else { vec![stated] };
+            self.map.insert(key, (rev, seen, suppress_model));
         }
     }
 }
@@ -64,6 +59,17 @@ impl SharedSaid {
     #[cfg(test)]
     pub(super) fn lock_for_test(&self) -> impl Drop + '_ {
         self.0.lock()
+    }
+
+    #[cfg(test)]
+    pub(super) fn warn_mismatch_for_test(
+        &self,
+        model: &str,
+        stated: u32,
+        tables: &KvTables,
+        before_prune: impl FnOnce(),
+    ) {
+        let _ = self.warn_mismatch_with(model, stated, tables, before_prune);
     }
 
     fn prune(said: &mut Said, tables: &KvTables) {
@@ -81,11 +87,29 @@ impl SharedSaid {
 
     #[cold]
     fn warn_mismatch(&self, model: &str, stated: u32, tables: &KvTables) -> Handed {
+        self.warn_mismatch_with(model, stated, tables, || {})
+    }
+
+    fn warn_mismatch_with(
+        &self,
+        model: &str,
+        stated: u32,
+        tables: &KvTables,
+        before_prune: impl FnOnce(),
+    ) -> Handed {
         let mut said = self.0.lock();
-        // Read live shard entries under the lock so stale pre-lock generations cannot overwrite
-        // newer suppression state.
-        let Some((key, rec, rev)) = tables.block_size_entry(model) else {
+        if !said.map.contains_key(model)
+            && said.map.len() >= MAX_MODELS
+            && said.pruned != tables.block_sizes_epoch()
+        {
+            before_prune();
             Self::prune(&mut said, tables);
+        }
+        // Read live shard entries under the lock and after any prune so a concurrent removal
+        // before the prune cannot insert a stale revision into a freed slot.
+        let Some((key, rec, rev)) = tables.block_size_entry(model) else {
+            said.map.remove(model);
+            said.capped &= said.map.len() >= MAX_MODELS;
             return Handed::None;
         };
         if rec == 0 || stated == rec {
@@ -97,36 +121,31 @@ impl SharedSaid {
                 seen.clear();
             }
             if *capped {
-                return Handed::ModelCapped(rev);
+                return Handed::SuppressModel(rev);
             }
             if seen.contains(&stated) {
                 return Handed::Pair(rev);
             }
             *capped = seen.len() >= MAX_STATED_PER_MODEL;
             if *capped {
-                (Handed::ModelCapped(rev), Some(MAX_STATED_PER_MODEL))
+                (Handed::SuppressModel(rev), Some(MAX_STATED_PER_MODEL))
             } else {
                 seen.push(stated);
                 (Handed::Pair(rev), None)
             }
+        } else if said.map.len() < MAX_MODELS {
+            said.map.insert(key, (rev, vec![stated], false));
+            (Handed::Pair(rev), None)
+        } else if !mem::replace(&mut said.capped, true) {
+            (Handed::SuppressModel(rev), Some(MAX_MODELS))
         } else {
-            if said.map.len() >= MAX_MODELS && said.pruned != tables.block_sizes_epoch() {
-                Self::prune(&mut said, tables);
-            }
-            if said.map.len() < MAX_MODELS {
-                said.map.insert(key, (rev, vec![stated], false));
-                (Handed::Pair(rev), None)
-            } else if !mem::replace(&mut said.capped, true) {
-                (Handed::ModelsCapped, Some(MAX_MODELS))
-            } else {
-                return Handed::ModelsCapped;
-            }
+            return Handed::SuppressModel(rev);
         };
         drop(said);
         if let Some(cap) = cap {
             warn!(%model, recorded_block_size = rec, cap, "mismatched frame block sizes reached the controller's tracking bound: further mismatches are suppressed until a model's block size of record leaves or moves");
         } else {
-            warn!(%model, frame_block_size = stated, recorded_block_size = rec, "a Decide frame's `block_size` is not this model's block size of record: its blocks match no block that a worker stores by another size (transient if a frame states the previous size before HashingPush arrives)");
+            warn!(%model, frame_block_size = stated, recorded_block_size = rec, "a Decide frame's `block_size` is not this model's block size of record: its blocks match no block that a worker stores by another size (a gateway of this build hashes by the spec's `view.block_size`, or by 16 tokens)");
         }
         handed
     }

@@ -1083,9 +1083,16 @@ impl Deciding {
                 order(world)
             }
         })?;
-        let model = self.frames.index_model(request.model());
-        self.block_sizes
-            .check(model, request.token_block_size(), &self.shared.block_sizes);
+        let stated = request.token_block_size();
+        if stated != 0 {
+            let (first, second) = self.frames.index_models(request.model());
+            self.block_sizes
+                .check(first, stated, &self.shared.block_sizes);
+            if let Some(second) = second {
+                self.block_sizes
+                    .check(second, stated, &self.shared.block_sizes);
+            }
+        }
         Ok(answered)
     }
 }

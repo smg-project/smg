@@ -2,7 +2,7 @@ use smg_worker::registry::WorkerRegistry;
 
 use super::*;
 use crate::{
-    service::controller::frame_block_sizes::{MAX_MODELS, MAX_STATED_PER_MODEL},
+    service::controller::frame_block_sizes::{SharedSaid, MAX_MODELS, MAX_STATED_PER_MODEL},
     tests::logs::CapturedLogs,
     worker_host::tests::block_size_of_record,
 };
@@ -528,4 +528,163 @@ fn a_repeated_mismatch_takes_no_shared_lock() {
         Ok(()),
         "repeated mismatch must not take SharedSaid lock"
     );
+}
+
+#[test]
+fn a_paired_decision_checks_both_prefill_and_decode_primary_models() {
+    let doc = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" },
+            "ca": { "filter": ["healthy"], "score": ["prefix-affinity"], "pick": "best" }
+        },
+        "bindings": [
+            { "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "ca" } }
+        ]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(doc).expect("valid pd policy");
+    let digest = document.digest().expect("digest");
+    let spec = AppliedSpec::validate_digested(&document, digest, &StageRegistry::builtin(), &[])
+        .expect("validates");
+    let bed = bed(Some(spec), true, (1, 8), []);
+    serving(
+        &bed.store,
+        &bed.reads.objects,
+        "prefill-ab",
+        &["model-a", "model-b"],
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    serving(
+        &bed.store,
+        &bed.reads.objects,
+        "decode-b",
+        &["model-b"],
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, "model-b", Some(256));
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    let mut req = phased(
+        sized_frame("model-b", 1, proto::HashKind::Token, 16),
+        proto::Phase::Prefill,
+    );
+    answer(&mut decider, &bed, req.clone(), GATEWAY);
+    req.request_id = vec![2];
+    answer(&mut decider, &bed, req, GATEWAY);
+
+    let text = logs.text();
+    assert_eq!(text.matches(MISMATCH_LINE).count(), 1, "{text}");
+    assert!(
+        text.contains("model=model-b")
+            && text.contains("frame_block_size=16")
+            && text.contains("recorded_block_size=256"),
+        "{text}"
+    );
+}
+
+#[test]
+fn models_cap_overflow_does_not_suppress_new_sizes_for_tracked_models() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    for index in 0..MAX_MODELS {
+        block_size_of_record(&tables, &format!("m-{index}"), Some(256));
+    }
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    for index in 0..MAX_MODELS {
+        let id = u8::try_from(index % 200 + 1).expect("fits in u8");
+        answer(
+            &mut decider,
+            &bed,
+            sized_frame(&format!("m-{index}"), id, proto::HashKind::Token, 16),
+            GATEWAY,
+        );
+    }
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), MAX_MODELS);
+
+    let overflow = format!("m-{MAX_MODELS}");
+    block_size_of_record(&tables, &overflow, Some(256));
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(&overflow, 210, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(CAP_LINE).count(), 1);
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame("m-0", 211, proto::HashKind::Token, 64),
+        GATEWAY,
+    );
+    let text = logs.text();
+    assert_eq!(
+        text.matches("model=m-0 frame_block_size=64 recorded_block_size=256")
+            .count(),
+        1,
+        "{text}"
+    );
+
+    let shared = Arc::clone(&decider.shared);
+    let taken = bed.script.taken;
+    let held = shared.block_sizes.lock_for_test();
+    let (tx, rx) = std_mpsc::channel();
+    let completed = thread::scope(|scope| {
+        scope.spawn(|| {
+            let handed = decider.answer(
+                checked(sized_frame(&overflow, 212, proto::HashKind::Token, 16)),
+                GATEWAY,
+                taken,
+            );
+            assert!(matches!(handed, wire::Decided::Decision { .. }));
+            let _ = tx.send(());
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        completed
+    });
+    assert_eq!(
+        completed,
+        Ok(()),
+        "repeated rejected overflow model must not take SharedSaid lock"
+    );
+}
+
+#[test]
+fn a_candidate_removed_before_prune_cannot_occupy_the_freed_slot() {
+    let tables = KvTables::default();
+    for index in 0..MAX_MODELS {
+        block_size_of_record(&tables, &format!("m-{index}"), Some(256));
+    }
+    block_size_of_record(&tables, "m-cand", Some(256));
+    block_size_of_record(&tables, "m-next", Some(256));
+    let shared = SharedSaid::default();
+    let logs = CapturedLogs::start();
+
+    for index in 0..MAX_MODELS {
+        shared.warn_mismatch_for_test(&format!("m-{index}"), 16, &tables, || {});
+    }
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), MAX_MODELS);
+
+    block_size_of_record(&tables, "m-0", None);
+    shared.warn_mismatch_for_test("m-cand", 16, &tables, || {
+        block_size_of_record(&tables, "m-cand", None);
+    });
+    shared.warn_mismatch_for_test("m-next", 16, &tables, || {});
+
+    let text = logs.text();
+    assert_eq!(
+        text.matches("model=m-next frame_block_size=16 recorded_block_size=256")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(text.matches(CAP_LINE).count(), 0, "{text}");
 }
