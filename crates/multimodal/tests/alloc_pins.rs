@@ -4027,14 +4027,13 @@ fn u8_into_bytes_as_uint8_moves_below_pool_floor_without_copy_or_retention() {
         "u8->Uint8 must move without allocating: {count:?}"
     );
     assert_eq!(wire.len(), 256 * 256 * 3);
-    assert!(wire.capacity() >= wire.len());
+    assert_eq!(wire.capacity(), 256 * 256 * 3);
     assert_eq!(wire, expected);
     buffer_pool::recycle(wire);
-    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
     assert_eq!(
-        buffer_pool::trim_if_quiet(),
+        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
         0,
-        "pool retained bytes after trim"
+        "pool retained bytes below floor"
     );
 }
 

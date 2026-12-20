@@ -2200,10 +2200,14 @@ mod tests {
                 .into_bytes_as(EncoderDtype::Uint8)
                 .unwrap()
         };
-        let reused = |pool: &'static BufferPool, run: &dyn Fn() -> Vec<u8>| {
+        let reused = |label: &str, pool: &'static BufferPool, run: &dyn Fn() -> Vec<u8>| {
             buffer_pool::with_pool(pool, || {
                 let first = run();
-                assert_eq!(pool.held(), 0, "the moved patch buffer is owned by caller");
+                assert_eq!(
+                    pool.held(),
+                    0,
+                    "{label}: the moved patch buffer is owned by caller"
+                );
                 let address = first.as_ptr();
                 let reference = first.clone();
                 buffer_pool::recycle(first);
@@ -2211,21 +2215,30 @@ mod tests {
                 assert_eq!(
                     pool.held(),
                     expected,
-                    "the patch buffer went back to its class"
+                    "{label}: the patch buffer went back to its class"
                 );
                 let second = run();
                 assert_eq!(
                     second.as_ptr(),
                     address,
-                    "the second run took the first run's buffer"
+                    "{label}: the second run took the first run's buffer"
                 );
-                assert!(second == reference, "the bytes differ on the reused buffer");
+                assert!(
+                    second == reference,
+                    "{label}: the bytes differ on the reused buffer"
+                );
                 buffer_pool::recycle(second);
-                assert_eq!(pool.held(), expected);
+                assert_eq!(
+                    pool.held(),
+                    expected,
+                    "{label}: second patch buffer returned to its class"
+                );
             });
         };
-        reused(&BATCH, &|| bytes(image.preprocess(&[&frame])));
-        reused(&CLIP, &|| bytes(video.preprocess_video(&frames, &clip)));
+        reused("batch", &BATCH, &|| bytes(image.preprocess(&[&frame])));
+        reused("clip", &CLIP, &|| {
+            bytes(video.preprocess_video(&frames, &clip))
+        });
     }
 
     #[test]

@@ -336,26 +336,19 @@ impl EncoderInput {
             {
                 let len = patches.len();
                 let (bytes, offset) = patches.into_raw_vec_and_offset();
-                match offset {
-                    Some(0) if bytes.len() == len => {
-                        #[cfg(test)]
-                        U8_MOVE_CALLS.with(|c| c.set(c.get() + 1));
-                        Ok(bytes)
-                    }
-                    Some(start) => {
-                        #[cfg(test)]
-                        U8_COPY_CALLS.with(|c| c.set(c.get() + 1));
-                        let mut out = buffer_pool::take(len);
-                        out.copy_from_slice(&bytes[start..start + len]);
-                        buffer_pool::recycle(bytes);
-                        Ok(out)
-                    }
-                    None => {
-                        #[cfg(test)]
-                        U8_COPY_CALLS.with(|c| c.set(c.get() + 1));
-                        buffer_pool::recycle(bytes);
-                        Ok(Vec::new())
-                    }
+                // Prefix slices (`bytes.len() > len`) copy so oversized backing buffers recycle now.
+                if offset == Some(0) && bytes.len() == len {
+                    #[cfg(test)]
+                    U8_MOVE_CALLS.with(|c| c.set(c.get() + 1));
+                    Ok(bytes)
+                } else {
+                    #[cfg(test)]
+                    U8_COPY_CALLS.with(|c| c.set(c.get() + 1));
+                    let start = offset.unwrap_or(0);
+                    let mut out = buffer_pool::take(len);
+                    out.copy_from_slice(&bytes[start..start + len]);
+                    buffer_pool::recycle(bytes);
+                    Ok(out)
                 }
             }
             other => {
@@ -379,8 +372,9 @@ impl EncoderInput {
         }
     }
 
-    /// The input as wire bytes of `dtype`, consuming it; an `f32` tensor or shared wire already in
-    /// `dtype` moves out without a copy.
+    /// The input as wire bytes of `dtype`, consuming it; `Wire`, `SharedWire`, little-endian
+    /// standard-layout `F32`, and offset-0 exact-length standard-layout `U8` inputs already in
+    /// `dtype` move out without a copy.
     pub fn into_wire_bytes_as(self, dtype: EncoderDtype) -> Result<WireBytes, String> {
         match self {
             Self::F32(array)
@@ -2439,7 +2433,6 @@ mod tests {
         assert_eq!(out.as_ptr(), src_ptr, "standard layout must reuse buffer");
         assert_eq!(out, expected);
 
-        // Pooled take_kept_plain below SMALLEST yields capacity > len.
         static LAYOUT_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         buffer_pool::with_pool(&LAYOUT_POOL, || {
             let mut pooled = buffer_pool::take_kept_plain(196_608);
@@ -2460,22 +2453,55 @@ mod tests {
             assert_eq!(out, expected);
             buffer_pool::recycle(out);
             let _ = LAYOUT_POOL.trim_if_quiet() + LAYOUT_POOL.trim_if_quiet();
+
+            let mut pooled_slice = buffer_pool::take_kept_plain(4 * 4 * 3);
+            pooled_slice.copy_from_slice(&make(4 * 4 * 3, 3));
+            let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), pooled_slice).unwrap();
+            let nonzero = base.slice_move(ndarray::s![1.., .., ..]).into_dyn();
+            assert!(nonzero.is_standard_layout());
+            let src_ptr = nonzero.as_ptr();
+            let input = EncoderInput::U8 {
+                patches: nonzero,
+                norm,
+            };
+            let expected = input.write_as(EncoderDtype::Uint8);
+            take_u8_road_counts();
+            let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+            assert_eq!(take_u8_road_counts(), (0, 1), "non-zero offset must copy");
+            assert_ne!(out.as_ptr(), src_ptr);
+            assert_eq!(out, expected);
+            assert_eq!(
+                LAYOUT_POOL.held(),
+                buffer_pool::SMALLEST,
+                "sliced U8 copy arm must recycle pooled backing"
+            );
+            let _ = LAYOUT_POOL.trim_if_quiet() + LAYOUT_POOL.trim_if_quiet();
         });
 
-        let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 3)).unwrap();
-        let nonzero = base.slice_move(ndarray::s![1.., .., ..]).into_dyn();
-        assert!(nonzero.is_standard_layout());
-        let src_ptr = nonzero.as_ptr();
+        let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 5)).unwrap();
+        let interior = base.slice_move(ndarray::s![1..3, .., ..]).into_dyn();
+        assert!(interior.is_standard_layout());
         let input = EncoderInput::U8 {
-            patches: nonzero,
+            patches: interior,
             norm,
         };
         let expected = input.write_as(EncoderDtype::Uint8);
         take_u8_road_counts();
         let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
-        assert_eq!(take_u8_road_counts(), (0, 1), "non-zero offset must copy");
-        assert_ne!(out.as_ptr(), src_ptr);
+        assert_eq!(take_u8_road_counts(), (0, 1), "interior slice must copy");
         assert_eq!(out, expected);
+
+        let scalar = ArrayD::from_shape_vec(IxDyn(&[]), vec![7_u8]).unwrap();
+        let src_ptr = scalar.as_ptr();
+        let input = EncoderInput::U8 {
+            patches: scalar,
+            norm,
+        };
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(take_u8_road_counts(), (1, 0), "0-d array must move");
+        assert_eq!(out.as_ptr(), src_ptr);
+        assert_eq!(out, [7_u8]);
 
         let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 7)).unwrap();
         let shorter = base.slice_move(ndarray::s![..2, .., ..]).into_dyn();
@@ -2490,6 +2516,23 @@ mod tests {
         assert_eq!(take_u8_road_counts(), (0, 1), "raw len > len must copy");
         assert_eq!(out.len(), 2 * 4 * 3);
         assert_eq!(out, expected);
+
+        let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 9)).unwrap();
+        let zero_slice = base.slice_move(ndarray::s![..0, .., ..]).into_dyn();
+        assert!(zero_slice.is_standard_layout());
+        let input = EncoderInput::U8 {
+            patches: zero_slice,
+            norm,
+        };
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(
+            take_u8_road_counts(),
+            (0, 1),
+            "zero-length slice of non-empty buffer must not move"
+        );
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), 0);
 
         let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 11)).unwrap();
         let strided = base.slice_move(ndarray::s![..;2, .., ..]).into_dyn();
@@ -2530,7 +2573,6 @@ mod tests {
         assert_eq!(take_u8_road_counts(), (0, 1), "reversed axis must copy");
         assert_eq!(out, expected);
 
-        // Backing an empty array with a pooled buffer verifies the pool receives it back.
         static EMPTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         buffer_pool::with_pool(&EMPTY_POOL, || {
             let empty_buf = buffer_pool::take_kept_plain(0);
@@ -2571,7 +2613,7 @@ mod tests {
             take_u8_road_counts();
             let out = input.into_bytes_as(dtype).unwrap();
             assert_eq!(take_u8_road_counts(), (0, 0), "U8->{dtype} must use base");
-            assert_eq!(out, expected);
+            assert_eq!(out, expected, "U8->{dtype} bytes");
         }
         let f32_input = EncoderInput::from(float_tensor((2, 3, 2, 3)));
         let expected = f32_input.write_as(EncoderDtype::Float32);
@@ -2587,6 +2629,17 @@ mod tests {
         take_u8_road_counts();
         assert_eq!(wire_input.into_bytes_as(EncoderDtype::Uint8).unwrap(), raw);
         assert_eq!(take_u8_road_counts(), (0, 0));
+
+        let mut shared_input =
+            EncoderInput::wire(raw.clone(), EncoderDtype::Uint8, vec![3, 4, 3], norm).unwrap();
+        assert!(shared_input.share_wire(usize::MAX));
+        take_u8_road_counts();
+        assert_eq!(
+            shared_input.into_bytes_as(EncoderDtype::Uint8).unwrap(),
+            raw,
+            "SharedWire->Uint8 bytes"
+        );
+        assert_eq!(take_u8_road_counts(), (0, 0), "SharedWire must use base");
     }
 
     #[test]
@@ -2600,11 +2653,11 @@ mod tests {
         };
         buffer_pool::with_pool(&ISOLATED_POOL, || {
             let _ = ISOLATED_POOL.trim_if_quiet() + ISOLATED_POOL.trim_if_quiet();
-            let poison = vec![0xA5_u8; buffer_pool::SMALLEST];
-            buffer_pool::recycle(poison);
-            assert_eq!(ISOLATED_POOL.held(), buffer_pool::SMALLEST);
+            buffer_pool::recycle(vec![0xA5_u8; buffer_pool::SMALLEST]);
+            buffer_pool::recycle(vec![0xA5_u8; buffer_pool::SMALLEST]);
+            assert_eq!(ISOLATED_POOL.held(), 2 * buffer_pool::SMALLEST);
             let mut buf = buffer_pool::take_kept_plain(196_608);
-            assert_eq!(ISOLATED_POOL.held(), 0);
+            assert_eq!(ISOLATED_POOL.held(), buffer_pool::SMALLEST);
             for (i, slot) in buf.iter_mut().enumerate() {
                 *slot = ((i * 41 + 9) % 251) as u8;
             }
@@ -2620,10 +2673,35 @@ mod tests {
             assert_eq!(take_u8_road_counts(), (1, 0));
             assert_eq!(payload.as_ptr(), ptr);
             assert_eq!(payload.as_ref(), expected.as_slice());
+            assert_eq!(
+                ISOLATED_POOL.held(),
+                buffer_pool::SMALLEST,
+                "payload must still own the moved buffer before drop"
+            );
             drop(payload);
+            assert_eq!(ISOLATED_POOL.held(), 2 * buffer_pool::SMALLEST);
+
+            let slice_rows = buffer_pool::SMALLEST / 16;
+            let mut raw = vec![0_u8; (slice_rows + 1) * 16];
+            for (i, slot) in raw.iter_mut().enumerate() {
+                *slot = ((i * 17 + 3) % 251) as u8;
+            }
+            let expected = raw[16..].to_vec();
+            let base = ArrayD::from_shape_vec(IxDyn(&[slice_rows + 1, 16]), raw).unwrap();
+            let sliced = base.slice_move(ndarray::s![1.., ..]).into_dyn();
+            let input = EncoderInput::U8 {
+                patches: sliced,
+                norm,
+            };
+            take_u8_road_counts();
+            let copied = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+            assert_eq!(take_u8_road_counts(), (0, 1));
+            assert_eq!(copied, expected, "sliced copy into 0xA5 pool buffer");
             assert_eq!(ISOLATED_POOL.held(), buffer_pool::SMALLEST);
+            buffer_pool::recycle(copied);
+            assert_eq!(ISOLATED_POOL.held(), 2 * buffer_pool::SMALLEST);
             assert_eq!(ISOLATED_POOL.trim_if_quiet(), 0);
-            assert_eq!(ISOLATED_POOL.trim_if_quiet(), buffer_pool::SMALLEST);
+            assert_eq!(ISOLATED_POOL.trim_if_quiet(), 2 * buffer_pool::SMALLEST);
             assert_eq!(ISOLATED_POOL.trim_if_quiet(), 0);
         });
     }
