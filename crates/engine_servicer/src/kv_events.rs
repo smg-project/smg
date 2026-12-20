@@ -526,14 +526,15 @@ pub(crate) trait RankLoads: Send + Sync {
     fn rank_count(&self) -> usize;
 }
 
-/// Sets `waiting_uncached_tokens` from `queued`, the queued token-work each wire puts on its
-/// entry's `num_waiting_uncached_tokens`.
-pub(crate) fn record_with_queue<L>(load: &L, queued: i32) -> common::EngineLoad
+/// Sets `waiting_uncached_tokens` from `queued` and `age_ms` from `age` (rounded up so a sample
+/// never reads younger than it is).
+pub(crate) fn record_with_queue<L>(load: &L, queued: i32, age: Duration) -> common::EngineLoad
 where
     common::EngineLoad: for<'a> From<&'a L>,
 {
     let mut record = common::EngineLoad::from(load);
     record.waiting_uncached_tokens = Some(u32::try_from(queued).unwrap_or(0));
+    record.age_ms = u32::try_from(age.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX);
     record
 }
 

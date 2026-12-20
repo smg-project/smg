@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use engine_zmq_client::ConnectedEngine;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 
@@ -177,25 +179,33 @@ pub(crate) fn rank_entries_verified<L>(
     (loads, aggregate, verified)
 }
 
-/// `Some((entry, true))` when the rank's snapshot came from the engine, `Some((entry, false))` for
-/// a zero-filled connected rank below `ranks`, `None` for a rank past them.
+/// `Some((entry, true, age))` when the rank's snapshot came from the engine,
+/// `Some((entry, false, age))` for a zero-filled connected rank below `ranks`, `None` for a rank
+/// past them.
 pub(crate) fn rank_entry_with_status<L>(
-    load: impl FnOnce(u32) -> Option<SchedulerLoadSnapshot>,
+    load: impl FnOnce(u32) -> Option<Result<(SchedulerLoadSnapshot, Duration), Duration>>,
     mut kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: usize,
     dp_rank: Option<i32>,
     reported: impl FnOnce(&SchedulerLoadSnapshot, &RankFigures) -> L,
     unreported: impl FnOnce(i32, i32) -> L,
-) -> Option<(L, bool)> {
+) -> Option<(L, bool, Duration)> {
     let rank = dp_rank.unwrap_or(0);
     let index = u32::try_from(rank).ok()?;
     let kv_capacity = kv_capacity_tokens(rank);
     match load(index) {
-        Some(load) => Some((reported(&load, &RankFigures::of(&load, kv_capacity)), true)),
-        None if usize::try_from(index).is_ok_and(|index| index < ranks) => {
-            Some((unreported(rank, kv_capacity), false))
+        Some(Ok((load, age))) => Some((
+            reported(&load, &RankFigures::of(&load, kv_capacity)),
+            true,
+            age,
+        )),
+        Some(Err(age)) if usize::try_from(index).is_ok_and(|index| index < ranks) => {
+            Some((unreported(rank, kv_capacity), false, age))
         }
-        None => None,
+        None if usize::try_from(index).is_ok_and(|index| index < ranks) => {
+            Some((unreported(rank, kv_capacity), false, Duration::ZERO))
+        }
+        Some(Err(_)) | None => None,
     }
 }
 

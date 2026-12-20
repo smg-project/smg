@@ -247,11 +247,11 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(vllm::SchedulerLoad, bool)> {
+) -> Option<(vllm::SchedulerLoad, bool, Duration)> {
     let client = state.shared.engine().ok()?;
     let max_running_requests = state.shared.running_window(state.model.max_num_seqs);
     rank_entry_with_status(
-        |index| client.rank_load(index),
+        |index| client.rank_load_sample_by_rank(index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         state.shared.rank_count(state.model.data_parallel_size),
         dp_rank,

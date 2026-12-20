@@ -4139,12 +4139,20 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
         "the tail reached the report: {busy:?}"
     );
     let state = &h.server.state;
-    assert_eq!(
-        state.rank_load(Some(0)),
-        Some(record_of(&busy.loads[0])),
-        "after the load tail"
+    let busy_record = state.rank_load(Some(0)).expect("busy relay rank");
+    assert!(
+        busy_record.age_ms > 0,
+        "busy TokenSpeed rank record must report sample age: {busy_record:?}"
     );
-    assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
+    let mut expected_busy = record_of(&busy.loads[0]);
+    expected_busy.age_ms = busy_record.age_ms;
+    assert_eq!(busy_record, expected_busy, "after the load tail");
+    let mut unpinned = state.rank_load(None).expect("default rank");
+    let mut pinned = state.rank_load(Some(0)).expect("rank 0");
+    assert!(unpinned.age_ms <= pinned.age_ms);
+    unpinned.age_ms = 0;
+    pinned.age_ms = 0;
+    assert_eq!(unpinned, pinned);
     assert!(state.rank_load(Some(1)).is_none());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
@@ -4242,5 +4250,56 @@ async fn engine_token_work_reaches_direct_loads_and_grpc_reports() {
     let idle = adapter.get_loads();
     assert_eq!(idle.loads[0].num_resident_tokens, Some(0));
     assert_eq!(idle.loads[0].num_waiting_uncached_tokens, 0);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_time_since_last_engine_batch() {
+    let mut h = harness(model_info(), None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let mut stream = h
+        .client
+        .generate(generate_request("ts-age", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+
+    send(
+        &mut h.engine_out,
+        &batch("ts-age", vec![10], 1, None, Some((1, 0, 10, 100))),
+    )
+    .await;
+    stream.message().bounded().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stale_busy = kv_events::LoadSource::load(&source, Some(0)).expect("stale busy");
+    assert_eq!(stale_busy.running_requests, 1);
+    assert!(
+        stale_busy.age_ms >= 100,
+        "TokenSpeed pushed load must age between engine batches: {stale_busy:?}"
+    );
+
+    let before_finish = Instant::now();
+    send(
+        &mut h.engine_out,
+        &batch("ts-age", vec![11], 2, Some("stop"), Some((0, 0, 10, 100))),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    let fresh_idle = kv_events::LoadSource::load(&source, Some(0)).expect("fresh idle");
+    let ceiling = u32::try_from(before_finish.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        fresh_idle.age_ms <= ceiling,
+        "fresh finish batch must reset age: got {} > {ceiling}",
+        fresh_idle.age_ms
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stale_idle = kv_events::LoadSource::load(&source, Some(0)).expect("stale idle");
+    assert!(
+        stale_idle.age_ms >= 100,
+        "TokenSpeed has idle heartbeats so idle snapshot ages from last receipt: {stale_idle:?}"
+    );
+
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

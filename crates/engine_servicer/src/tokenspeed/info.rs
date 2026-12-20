@@ -226,7 +226,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(ts::SchedulerLoad, bool)> {
+) -> Option<(ts::SchedulerLoad, bool, Duration)> {
     let client = state.shared.engine().ok()?;
     if state.encode_role.is_some() {
         return None;
@@ -235,7 +235,7 @@ pub(super) fn rank_load_with_status(
         .shared
         .running_window(state.model.max_running_requests);
     rank_entry_with_status(
-        |rank| client.rank_load_by_rank(rank),
+        |rank| client.rank_load_sample_by_rank(rank),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         state.shared.rank_count(state.model.data_parallel_size),
         dp_rank,

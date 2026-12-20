@@ -185,9 +185,9 @@ impl RankLoads for State {
         &self,
         dp_rank: Option<i32>,
     ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
-        let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
+        let (load, reported, age) = info::rank_load_with_status(self, dp_rank)?;
         Some((
-            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            record_with_queue(&load, load.num_waiting_uncached_tokens, age),
             reported,
         ))
     }

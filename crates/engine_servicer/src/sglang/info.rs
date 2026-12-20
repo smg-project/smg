@@ -246,10 +246,10 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(sg::SchedulerLoad, bool)> {
+) -> Option<(sg::SchedulerLoad, bool, Duration)> {
     let client = state.shared.engine().ok()?;
     rank_entry_with_status(
-        |index| client.rank_load(index),
+        |index| client.rank_load_sample_by_rank(index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         state.shared.rank_count(state.model.data_parallel_size),
         dp_rank,

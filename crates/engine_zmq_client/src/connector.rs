@@ -515,6 +515,7 @@ struct RankAccounting {
     kv_pinned_by_transfer: bool,
     idle: Idle,
     last_idle_report: Option<(Instant, bool)>,
+    idle_until: Option<std::time::Instant>,
 }
 
 impl RankAccounting {
@@ -523,7 +524,14 @@ impl RankAccounting {
         self.seq
     }
 
-    fn reserve(&mut self, request_id: &str, retention: KvRetention) -> u64 {
+    fn reserve(&mut self, request_id: &str, retention: KvRetention, has_load: bool) -> u64 {
+        if (self.idle == Idle::Confirmed || !has_load)
+            && self.inflight.is_empty()
+            && self.is_pending_aborts_empty()
+            && !self.kv_pinned_by_transfer
+        {
+            self.idle_until.get_or_insert_with(std::time::Instant::now);
+        }
         let seq = self.next_seq();
         self.inflight.insert(
             request_id.to_string(),
@@ -769,6 +777,7 @@ impl RankAccounting {
         }
         if self.inflight.is_empty() {
             self.idle = Idle::Confirmed;
+            self.idle_until = None;
             true
         } else {
             self.idle = Idle::AwaitingReservation;
@@ -986,11 +995,12 @@ impl<P: EngineProtocol> ClientInner<P> {
                         num_engines: self.engines.len() as u32,
                     })?;
                 let mut routing = self.routing.lock();
+                let has_load = routing.load.contains_key(&rank);
                 let seq = routing
                     .ranks
                     .entry(rank)
                     .or_default()
-                    .reserve(request_id, retention);
+                    .reserve(request_id, retention, has_load);
                 Ok((position, seq))
             }
             None => {
@@ -1027,10 +1037,11 @@ impl<P: EngineProtocol> ClientInner<P> {
                 let (_, position) = best.unwrap_or((0.0, 0));
                 let engine = &self.engines[position];
                 let seq = engine.engine_id.engine_index().map_or(0, |index| {
+                    let has_load = load.contains_key(&index);
                     ranks
                         .entry(index)
                         .or_default()
-                        .reserve(request_id, retention)
+                        .reserve(request_id, retention, has_load)
                 });
                 Ok((position, seq))
             }
@@ -1203,6 +1214,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             return AbortRecorded::None;
         };
         let mut routing = self.routing.lock();
+        let has_load = routing.load.contains_key(&index);
         let Some(rank) = routing.ranks.get_mut(&index) else {
             return AbortRecorded::None;
         };
@@ -1213,8 +1225,14 @@ impl<P: EngineProtocol> ClientInner<P> {
             }
         }
         if rank.inflight.is_empty() {
-            if progress.is_none() && rank.idle == Idle::AwaitingReservation {
-                rank.confirm_idle();
+            if progress.is_none() {
+                if rank.idle == Idle::AwaitingReservation {
+                    rank.confirm_idle();
+                } else if rank.idle == Idle::Confirmed
+                    || (!has_load && rank.is_pending_aborts_empty() && !rank.kv_pinned_by_transfer)
+                {
+                    rank.idle_until = None;
+                }
             }
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
@@ -2020,6 +2038,46 @@ impl<P: EngineProtocol> Client<P> {
         Some((load, received_at))
     }
 
+    /// Latest load, receipt time, and sample age as of now (`Err(age)` before the rank's first
+    /// load batch). With `idle_is_current`, a confirmed-idle rank with nothing in flight reads zero
+    /// age and a rank awaiting its first output after idle ages from when idle ended.
+    pub fn engine_load_sample(
+        &self,
+        engine_index: u32,
+        idle_is_current: bool,
+    ) -> std::result::Result<(EngineLoad, std::time::Instant, Duration), Duration> {
+        let routing = self.inner.routing.lock();
+        let now = std::time::Instant::now();
+        let rank = routing.ranks.get(&engine_index);
+        let confirmed_idle =
+            rank.is_some_and(|rank| rank.idle == Idle::Confirmed && rank.inflight.is_empty());
+        let Some(ReceivedLoad {
+            mut load,
+            received_at,
+        }) = routing.load.get(&engine_index).copied()
+        else {
+            let age = rank
+                .and_then(|rank| rank.idle_until)
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+            return Err(age);
+        };
+        if rank.is_some_and(|rank| rank.idle == Idle::Confirmed) {
+            load.active_kv_usage = Some(0.0);
+        }
+        let age = if idle_is_current && confirmed_idle {
+            Duration::ZERO
+        } else if let Some(since) = idle_is_current
+            .then(|| rank.and_then(|rank| rank.idle_until))
+            .flatten()
+        {
+            now.saturating_duration_since(since.max(received_at))
+        } else {
+            now.saturating_duration_since(received_at)
+                .saturating_add(P::load_stats_cache_window())
+        };
+        Ok((load, received_at, age))
+    }
+
     /// The KV-transfer samples each rank reported since the last call, sorted by engine index, with
     /// no entry for a rank that reported none.
     pub fn take_kv_transfer(&self) -> Vec<(u32, KvTransferStats)> {
@@ -2587,6 +2645,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 let mut routing = inner.routing.lock();
                 if let Some(load) = batch.load {
                     if let Some(rank) = routing.ranks.get_mut(&batch.engine_index) {
+                        rank.idle_until = None;
                         if load.num_running > 0 || load.num_waiting > 0 {
                             rank.idle = Idle::Unknown;
                             rank.last_idle_report = None;

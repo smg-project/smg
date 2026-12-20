@@ -164,6 +164,7 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
                     .iter()
                     .find(|load| u32::try_from(load.dp_rank) == Ok(index))
                     .cloned()
+                    .map(|row| Ok((row, Duration::from_millis(25))))
             },
             capacity,
             3,
@@ -174,14 +175,25 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
         let (entries, _) =
             rank_entries(snapshot.clone(), capacity, 3, dp_rank, reported, unreported);
         assert_eq!(
-            alone.map(|(entry, _)| entry),
+            alone.map(|(entry, _, _)| entry),
             entries.first().copied(),
             "rank {dp_rank:?}"
         );
         assert_eq!(
-            alone.map(|(_, is_reported)| is_reported),
+            alone.map(|(_, is_reported, _)| is_reported),
             entries.first().map(|(_, _, figures)| figures.is_some()),
             "reported status for rank {dp_rank:?}"
+        );
+        assert_eq!(
+            alone.map(|(_, _, age)| age),
+            entries.first().map(|(_, _, figures)| {
+                if figures.is_some() {
+                    Duration::from_millis(25)
+                } else {
+                    Duration::ZERO
+                }
+            }),
+            "sample age for rank {dp_rank:?}"
         );
     }
 }
@@ -216,14 +228,16 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
             .iter()
             .find(|row| u32::try_from(row.dp_rank) == Ok(index))
             .cloned()
+            .map(|row| Ok((row, Duration::from_millis(12))))
+            .or_else(|| (index == 0).then_some(Err(Duration::from_millis(34))))
     };
     assert_eq!(
         rank_entry_with_status(lookup, |_| 1_000, 2, Some(1), |_, f| f.dp_rank, |r, _| r),
-        Some((1, true))
+        Some((1, true, Duration::from_millis(12)))
     );
     assert_eq!(
         rank_entry_with_status(lookup, |_| 1_000, 2, Some(0), |_, f| f.dp_rank, |r, _| r),
-        Some((0, false))
+        Some((0, false, Duration::from_millis(34)))
     );
     assert_eq!(
         rank_entry_with_status(lookup, |_| 1_000, 2, Some(2), |_, f| f.dp_rank, |r, _| r),

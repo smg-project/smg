@@ -883,7 +883,7 @@ const STARTED: Option<RequestProgress> = Some(RequestProgress {
 fn cancel_through(rank: &mut RankAccounting, retention: KvRetention, last: usize) {
     for i in 0..=last {
         let id = format!("overflow-{i}");
-        rank.reserve(&id, retention);
+        rank.reserve(&id, retention, true);
         let entry = rank.inflight.remove(&id).unwrap();
         let now = Instant::now();
         let rec = rank.record_abort(&id, entry, RequestProgress::default(), now);
@@ -6179,4 +6179,69 @@ async fn retained_input_releases_on_timeout_and_peer_disconnect() {
         assert!(!client.is_alive());
         drop((credit, engine));
     }
+}
+
+#[tokio::test]
+async fn engine_load_sample_tracks_cold_idle_rollback_and_pending_abort() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let engine_id = engines_id(&client, 0);
+
+    assert_eq!(client.engine_load_sample(0, true), Err(Duration::ZERO));
+
+    let (_, seq) = client.inner.select_engine(Some(0), "cold", PLAIN).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cold_age = client.engine_load_sample(0, true).unwrap_err();
+    assert!(cold_age >= Duration::from_millis(50), "{cold_age:?}");
+
+    // Rollback before ZMQ write restores fresh cold idle.
+    let _ = seq;
+    client.inner.release_one(&engine_id, "cold", None);
+    assert_eq!(client.engine_load_sample(0, true), Err(Duration::ZERO));
+
+    let mut first = client.submit(request_for("first", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    send_finish_with_kv(&mut engines[0], "first", 7, 1, 0.4).await;
+    while first.next().await.is_some() {}
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (_, _, idle_current_age) = client.engine_load_sample(0, true).unwrap();
+    assert_eq!(idle_current_age, Duration::ZERO);
+    let (_, _, heartbeat_age) = client.engine_load_sample(0, false).unwrap();
+    assert!(
+        heartbeat_age >= Duration::from_millis(100),
+        "{heartbeat_age:?}"
+    );
+
+    // A request breaking a long idle ages from idle_until, not from the old received_at.
+    let before_break = std::time::Instant::now();
+    let (_, second_seq) = client
+        .inner
+        .select_engine(Some(0), "second", PLAIN)
+        .unwrap();
+    client
+        .inner
+        .mark_admitted(&engine_id, "second", second_seq, 0);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let (_, _, after_break_age) = client.engine_load_sample(0, true).unwrap();
+    let bound = before_break.elapsed() + Duration::from_millis(5);
+    assert!(
+        after_break_age >= Duration::from_millis(30) && after_break_age <= bound,
+        "expected age near 40ms from idle_until (bound {bound:?}), got {after_break_age:?}"
+    );
+
+    // An in-flight abort keeps aging until the engine reconciles it.
+    client.inner.release_one(
+        &engine_id,
+        "second",
+        Some(RequestProgress {
+            started: true,
+            generated: false,
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let (_, _, abort_age) = client.engine_load_sample(0, true).unwrap();
+    assert!(
+        abort_age >= after_break_age + Duration::from_millis(30),
+        "pending abort must keep aging: before={after_break_age:?} after={abort_age:?}"
+    );
 }

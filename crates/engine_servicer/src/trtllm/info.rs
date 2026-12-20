@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::trtllm_proto as trt;
 use tonic::Status;
@@ -145,13 +147,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(trt::SchedulerLoad, bool)> {
+) -> Option<(trt::SchedulerLoad, bool, Duration)> {
     let client = state.shared.engine().ok()?;
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
     rank_entry_with_status(
-        |index| client.rank_load(index),
+        |index| client.rank_load_sample_by_rank(index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         state.shared.rank_count(state.model.data_parallel_size),
         dp_rank,
