@@ -684,12 +684,9 @@ impl Assembler {
 
     /// The call ends inside the element of a key written again: its bytes leave as its own, and the
     /// end closes the object around it as it would without it. An element in it held for its close
-    /// or with no child yet reads as the end reads it without the repeat: refused at the stop, or
-    /// at a marker with the start of a tag in its text, where tags read as its text may hold
-    /// members, so the call is no whole call; at a marker with plain text, and a streamed string
-    /// anywhere, it drops quietly. A tag the end cut short between elements in it is refused too.
-    /// After a nesting past [`DEEPEST`] its bytes are refused with every byte from that tag on
-    /// instead.
+    /// or with no child yet is refused at the stop, and at a marker only with a `<` in its text, so
+    /// the call is no whole call; else it drops quietly. After a nesting past [`DEEPEST`] its bytes
+    /// are refused from that tag on.
     fn end_skip(&mut self, at_stop: bool, out: &mut Events) {
         let Some(at) = self.skipped.take() else {
             return;
