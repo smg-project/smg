@@ -18,8 +18,8 @@ use tracing::debug;
 
 use super::{
     common::{
-        credit_size_row, ensure_root_rows, intern_tenant, MatchResult, SizeKey, SizeMap,
-        TenantBitset, TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        ensure_root_rows, intern_tenant, MatchResult, SizeKey, SizeMap, TenantBitset,
+        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -61,6 +61,12 @@ enum Naming {
     None,
     Newest(u64),
     UnlessNamed(u64),
+}
+
+enum AncestorLookup {
+    Found(NodeRef),
+    Root,
+    Detached,
 }
 
 #[inline]
@@ -1411,7 +1417,8 @@ impl TokenTree {
         // Ownership removal and length read share one `tokens` read guard, so a concurrent split
         // cannot leave the tenant's prefix counted with no node behind it.
         let tokens = node.tokens.read();
-        // Eviction can promote `self.root` as a tenant-leaf; clear the bit under its shard lock.
+        // No eviction path reaches `self.root` (collectors skip it, promotion stops below it);
+        // the branch keeps the bit cleared under the shard lock if a caller ever passes it.
         let removed = if Arc::ptr_eq(node, &self.root) {
             node.tenant_last_access_time
                 .remove_if(tenant_id, |key, _| {
@@ -1499,8 +1506,31 @@ impl TokenTree {
         if tokens == 0 {
             return;
         }
-        credit_size_row(&self.tenant_token_count, &tenant_id, tokens);
+        let mut size = match self.tenant_token_count.get_mut(&tenant_id) {
+            Some(size) => size,
+            None => self
+                .tenant_token_count
+                .entry(SizeKey::from(TenantKey::clone(&tenant_id)))
+                .or_insert(0),
+        };
+        let was_zero = *size == 0;
+        *size += tokens;
+        if was_zero && !self.root_tenants.contains(tenant_id.slot()) {
+            self.restore_root_row(&tenant_id);
+        }
+        drop(size);
         self.total_token_count.fetch_add(tokens, Ordering::Relaxed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_root_row(&self, tenant_id: &TenantKey) {
+        let _root_guard = self
+            .root
+            .tenant_last_access_time
+            .entry(TenantKey::clone(tenant_id))
+            .or_insert(0);
+        self.root_tenants.insert(tenant_id.slot());
     }
 
     fn sub_tenant_tokens_inner<Q: Hash + Eq + ?Sized>(
@@ -1663,6 +1693,10 @@ impl TokenTree {
 
     /// Evict cache entries until the tree-wide token total is at or under `max_size`.
     pub fn evict_tenant_by_size(&self, max_size: usize) {
+        self.evict_tenant_by_size_inner(max_size, || {});
+    }
+
+    fn evict_tenant_by_size_inner(&self, max_size: usize, mut after_pass: impl FnMut()) {
         use std::{cmp::Reverse, collections::BinaryHeap};
 
         let initial_total = self.total_token_size();
@@ -1706,8 +1740,11 @@ impl TokenTree {
                 })
                 .collect();
 
+            let mut counts_valid = true;
+            let mut exhausted = false;
             while self.total_token_size() > max_size {
                 let Some(Reverse((_, idx))) = heap.pop() else {
+                    exhausted = true;
                     break;
                 };
                 let Some((node, tenant)) = leaf_data[idx].take() else {
@@ -1717,26 +1754,46 @@ impl TokenTree {
                     continue;
                 }
                 let node_tokens = self.remove_tenant_tokens(&node, &tenant);
-                if node_tokens == 0 {
-                    continue;
-                }
-                let kept_with_child =
-                    !node.is_empty() && Self::has_child_with_tenant(&node, &tenant);
-                let candidate = self.detach_empty_ancestors(&node);
-                self.sub_tenant_tokens_inner(&tenant, node_tokens, true);
-
-                let Some(parent) = candidate.filter(|_| !kept_with_child) else {
+                let Some(parent) = (if node_tokens == 0 {
+                    if counts_valid {
+                        counts_valid = false;
+                        child_tenant_counts.retain(|_, rem| *rem == 0);
+                    }
+                    match self.nearest_tenant_ancestor(&node, &tenant) {
+                        AncestorLookup::Found(parent) => Some(parent),
+                        AncestorLookup::Root => None,
+                        AncestorLookup::Detached => {
+                            exhausted = true;
+                            break;
+                        }
+                    }
+                } else {
+                    let kept_with_child =
+                        !node.is_empty() && Self::has_child_with_tenant(&node, &tenant);
+                    let candidate = self.detach_empty_ancestors(&node);
+                    self.sub_tenant_tokens_inner(&tenant, node_tokens, true);
+                    candidate.filter(|_| !kept_with_child)
+                }) else {
                     continue;
                 };
                 let key = (Arc::as_ptr(&parent) as usize, TenantKey::clone(&tenant));
-                let maybe_leaf = child_tenant_counts.get_mut(&key).is_none_or(|rem| {
-                    *rem = rem.saturating_sub(1);
-                    *rem == 0
-                });
+                let maybe_leaf = match child_tenant_counts.get_mut(&key) {
+                    Some(rem) if *rem == 0 => false,
+                    Some(rem) if *rem > 1 => {
+                        *rem -= 1;
+                        parent.children.is_empty()
+                    }
+                    Some(_) => {
+                        child_tenant_counts.remove(&key);
+                        true
+                    }
+                    None => true,
+                };
                 if maybe_leaf && !Self::has_child_with_tenant(&parent, &tenant) {
                     if let Some(parent_ts) =
                         parent.tenant_last_access_time.get(&tenant).map(|ts| *ts)
                     {
+                        child_tenant_counts.insert(key, 0);
                         let priority = self.compute_eviction_priority(&parent, parent_ts);
                         let new_idx = leaf_data.len();
                         leaf_data.push(Some((parent, tenant)));
@@ -1747,6 +1804,7 @@ impl TokenTree {
 
             drop(heap);
             leaf_data.clear();
+            after_pass();
 
             let pass_end = self.total_token_size();
             non_shrinking_passes = if pass_end < pass_start {
@@ -1754,7 +1812,10 @@ impl TokenTree {
             } else {
                 non_shrinking_passes + 1
             };
-            if pass_end <= max_size || non_shrinking_passes >= Self::MAX_NON_SHRINKING_PASSES {
+            if !exhausted
+                || pass_end <= max_size
+                || non_shrinking_passes >= Self::MAX_NON_SHRINKING_PASSES
+            {
                 break;
             }
         }
@@ -1771,6 +1832,22 @@ impl TokenTree {
             policy = ?self.eviction_policy,
             "Evicted tokens to tree-wide budget (leaf-first)"
         );
+    }
+
+    fn nearest_tenant_ancestor(&self, node: &NodeRef, tenant: &TenantKey) -> AncestorLookup {
+        let mut current = Arc::clone(node);
+        loop {
+            let Some(parent) = current.parent.read().upgrade() else {
+                return AncestorLookup::Detached;
+            };
+            if Arc::ptr_eq(&parent, &self.root) {
+                return AncestorLookup::Root;
+            }
+            if parent.tenant_last_access_time.contains_key(tenant) {
+                return AncestorLookup::Found(parent);
+            }
+            current = parent;
+        }
     }
 
     #[cfg(test)]

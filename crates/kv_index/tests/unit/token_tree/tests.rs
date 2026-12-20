@@ -3460,13 +3460,11 @@ fn evict_by_size_converges_across_multiple_concurrent_insert_waves() {
 #[test]
 fn evict_by_size_terminates_and_keeps_consistent_counts_under_concurrent_inserts() {
     let tree = TokenTree::new();
-    let writers_done = AtomicUsize::new(0);
     let max_size = 32 * PAGE_SIZE;
 
     thread::scope(|scope| {
         let mut writers = Vec::new();
         let tree_ref = &tree;
-        let done_ref = &writers_done;
         for writer_id in 0..4u32 {
             writers.push(scope.spawn(move || {
                 for seq in 0..500u32 {
@@ -3478,11 +3476,10 @@ fn evict_by_size_terminates_and_keeps_consistent_counts_under_concurrent_inserts
                         thread::yield_now();
                     }
                 }
-                done_ref.fetch_add(1, Ordering::Release);
             }));
         }
         let mut sweeps = 0usize;
-        while writers_done.load(Ordering::Acquire) < 4 {
+        while writers.iter().any(|handle| !handle.is_finished()) {
             if tree.total_token_size() > max_size {
                 tree.evict_tenant_by_size(if sweeps == 2 { 0 } else { max_size });
                 sweeps += 1;
@@ -3502,4 +3499,197 @@ fn evict_by_size_terminates_and_keeps_consistent_counts_under_concurrent_inserts
     assert!(tree.total_token_size() <= max_size);
     let sum_after: usize = tree.get_tenant_token_counts().values().sum();
     assert_eq!(tree.total_token_size(), sum_after);
+}
+
+#[test]
+fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
+    let tree = TokenTree::new();
+    let leaf1 = make_tokens(1_000, 1);
+    let leaf2 = make_tokens(2_000, 1);
+    tree.insert_tokens(&leaf1, "t0");
+
+    let t0 = intern_tenant("t0");
+    ensure_root_rows(
+        &tree.root_tenants,
+        &tree.root.tenant_last_access_time,
+        &tree.tenant_token_count,
+        &t0,
+    );
+    let (added, _) = TokenTree::insert_from(
+        Arc::clone(&tree.root),
+        &leaf2,
+        t0.clone(),
+        next_timestamp(),
+        false,
+        PAGE_SIZE,
+    );
+    assert_eq!(added, PAGE_SIZE);
+
+    tree.evict_tenant_by_size(0);
+    assert!(!tree.root.tenant_last_access_time.contains_key(&t0));
+    assert!(!tree.root_tenants.contains(t0.slot()));
+
+    tree.add_tenant_tokens(t0.clone(), added);
+    assert_eq!(tree.tenant_token_size(&tenant("t0")), PAGE_SIZE);
+    assert_eq!(
+        tree.match_prefix_with_counts(&leaf2).matched_token_count,
+        PAGE_SIZE
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&[1, 2, 3]).tenant.as_ref(),
+        "t0",
+        "sub-page match must see tenant after zero-to-positive credit"
+    );
+    assert!(tree.root.tenant_last_access_time.contains_key(&t0));
+    assert!(tree.root_tenants.contains(t0.slot()));
+
+    tree.evict_tenant_by_size(0);
+    tree.drop_count_at_zero(&tenant("t0"));
+    assert!(!tree.tenant_token_count.contains_key(&t0));
+    let (added, _) = TokenTree::insert_from(
+        Arc::clone(&tree.root),
+        &leaf2,
+        t0.clone(),
+        next_timestamp(),
+        false,
+        PAGE_SIZE,
+    );
+    tree.add_tenant_tokens(t0.clone(), added);
+    assert_eq!(
+        tree.match_prefix_with_counts(&[1, 2, 3]).tenant.as_ref(),
+        "t0",
+        "sub-page match must see tenant after vacant-to-positive credit"
+    );
+    assert!(tree.root_tenants.contains(t0.slot()));
+}
+
+#[test]
+fn evict_by_size_overlapping_removal_promotes_lru_parent_over_newer_leaf() {
+    for shared_y in [false, true] {
+        let tree = TokenTree::new();
+        let p = make_tokens(1, 1);
+        let mut px = p.clone();
+        px.extend(make_tokens(100, 1));
+        let mut py = p.clone();
+        py.extend(make_tokens(200, 1));
+        let q = make_tokens(300, 1);
+
+        tree.insert_tokens(&px, "t1");
+        tree.insert_tokens(&py, "t1");
+        tree.insert_tokens(&q, "t1");
+        if shared_y {
+            tree.insert_tokens(&py, "t2");
+        }
+
+        let (_, p_node) = root_child_for(&tree, &p);
+        let x_key = page_key_of(&px[PAGE_SIZE..], PAGE_SIZE);
+        let y_key = page_key_of(&py[PAGE_SIZE..], PAGE_SIZE);
+        let y_node = Arc::clone(p_node.children.get(&y_key).expect("child Y").value());
+        let budget = if shared_y { 3 * PAGE_SIZE } else { PAGE_SIZE };
+        let done = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            let guard = y_node.tokens.write();
+            let evictor = scope.spawn(|| {
+                tree.evict_tenant_by_size(budget);
+                done.store(true, Ordering::Release);
+            });
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+                if !p_node.children.contains_key(&x_key) {
+                    break;
+                }
+                thread::yield_now();
+            }
+            assert!(
+                !p_node.children.contains_key(&x_key),
+                "evictor never evicted X"
+            );
+
+            y_node.tenant_last_access_time.remove("t1");
+            if !shared_y {
+                tree.detach_empty_ancestors(&y_node);
+            }
+            tree.sub_tenant_tokens(&tenant("t1"), PAGE_SIZE);
+            drop(guard);
+            evictor.join().unwrap();
+        });
+
+        assert_eq!(tree.total_token_size(), budget);
+        assert_eq!(
+            tree.match_prefix_with_counts(&q).matched_token_count,
+            PAGE_SIZE,
+            "shared_y={shared_y}: newer leaf Q must survive when older parent P became a leaf"
+        );
+        assert_eq!(
+            tree.tenant_token_size(&tenant("t1")),
+            PAGE_SIZE,
+            "shared_y={shared_y}: older parent P must be evicted for t1"
+        );
+        if shared_y {
+            assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+        } else {
+            assert_eq!(tree.match_prefix_with_counts(&p).matched_token_count, 0);
+        }
+    }
+}
+
+#[test]
+fn evict_by_size_does_not_rescan_after_reaching_budget() {
+    let tree = TokenTree::new();
+    let initial: Vec<Vec<TokenId>> = (0..4u32).map(|i| make_tokens(4_000 + i * 100, 1)).collect();
+    for tokens in &initial {
+        tree.insert_tokens(tokens, "t0");
+    }
+    let late = make_tokens(9_000, 1);
+    let mut passes = 0usize;
+
+    tree.evict_tenant_by_size_inner(2 * PAGE_SIZE, || {
+        passes += 1;
+        if passes == 1 {
+            tree.insert_tokens(&late, "t1");
+        }
+    });
+
+    assert_eq!(
+        passes, 1,
+        "a pass that already reached max_size must not re-scan for post-loop inserts"
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&initial[2])
+            .matched_token_count,
+        PAGE_SIZE
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&late).matched_token_count,
+        PAGE_SIZE
+    );
+}
+
+#[test]
+fn evict_tenant_promotes_shared_parent_when_sibling_tenant_remains() {
+    let tree = TokenTree::new();
+    let p = make_tokens(1, 1);
+    let mut px = p.clone();
+    px.extend(make_tokens(100, 1));
+    let mut py = p.clone();
+    py.extend(make_tokens(200, 1));
+
+    tree.insert_tokens(&py, "t1");
+    tree.insert_tokens(&px, "t1");
+    tree.insert_tokens(&px, "t2");
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 3 * PAGE_SIZE);
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+
+    tree.evict_tenant(&tenant("t1"), 0);
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "evict_tenant must promote t1's shared parent after removing t1 from shared child X"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
+    assert_eq!(
+        tree.match_prefix_with_counts(&px).matched_token_count,
+        2 * PAGE_SIZE
+    );
 }
