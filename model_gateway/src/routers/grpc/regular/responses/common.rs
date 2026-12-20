@@ -3,8 +3,8 @@ use openai_protocol::{
     chat::{ChatCompletionRequest, ChatCompletionResponse},
     common::{Tool, ToolChoice, ToolChoiceValue, ToolReference, Usage},
     responses::{
-        self, ResponseInput, ResponseInputOutputItem, ResponseOutputItem, ResponseReasoningContent,
-        ResponseUsage, ResponsesRequest,
+        self, ReasoningEffort, ResponseInput, ResponseInputOutputItem, ResponseOutputItem,
+        ResponseReasoningContent, ResponseUsage, ResponsesRequest,
     },
 };
 use serde_json::{json, Value};
@@ -52,6 +52,7 @@ pub(super) struct ResponsesCallContext {
     pub model_id: String,
     pub response_id: Option<String>,
     pub tenant_request_meta: TenantRequestMeta,
+    pub prompt_effort: Option<ReasoningEffort>,
 }
 
 impl ToolLoopState {

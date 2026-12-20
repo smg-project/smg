@@ -6,10 +6,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
-- A GLM-5.3 `/v1/responses` request with `reasoning.effort: "none"` is refused with HTTP 400
-  (`reasoning_effort_not_allowed`, `param: "reasoning.effort"`), matching Chat Completions, because
-  the series cannot switch thinking off; valid GLM-5.3 efforts (`minimal`, `medium`, `xhigh`) map to
-  `low`, `high`, `max` when rendered or forwarded.
+- A GLM-5.3 `/v1/responses` request with `reasoning.effort: "none"` is refused across gateway and
+  external routes with HTTP 400 (`reasoning_effort_not_allowed`, `param: "reasoning.effort"`),
+  matching Chat Completions, because the series cannot switch thinking off; valid GLM-5.3 efforts
+  (`minimal`, `medium`, `xhigh`) map to `low`, `high`, `max` when rendered or forwarded.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted

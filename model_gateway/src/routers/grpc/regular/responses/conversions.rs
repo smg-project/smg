@@ -1,5 +1,6 @@
 use std::{borrow::Cow, cell::Cell, collections::HashSet, ops::Range, sync::Arc};
 
+use axum::response::Response;
 use llm_tokenizer::{
     traits::{AppendedStep, DecoderChain},
     CachedTokenizer, HuggingFaceTokenizer, TokenizerTrait,
@@ -16,8 +17,8 @@ use openai_protocol::{
     },
     profile::ProviderProfile,
     responses::{
-        CustomToolCallOutputContent, CustomToolInputContentPart, IncludeField, ResponseContentPart,
-        ResponseInput, ResponseInputOutputItem, ResponseOutputItem,
+        CustomToolCallOutputContent, CustomToolInputContentPart, IncludeField, ReasoningEffort,
+        ResponseContentPart, ResponseInput, ResponseInputOutputItem, ResponseOutputItem,
         ResponseReasoningContent::ReasoningText, ResponseTool, ResponseUsage, ResponsesRequest,
         ResponsesResponse, ResponsesUsage, StringOrContentParts, TextConfig, TextFormat,
     },
@@ -28,6 +29,7 @@ use tracing::{debug, warn};
 
 use crate::routers::{
     common::responses_compat::{format_agent_message_text, lower_call_id_less_tool_output_parts},
+    error,
     grpc::{
         common::responses::{
             history::hosted_call_result,
@@ -76,6 +78,12 @@ impl ConversionError {
             Self::ReasoningEffortNotAllowed(_) => "reasoning_effort_not_allowed",
         }
     }
+
+    pub(crate) fn to_bad_request(&self) -> Response {
+        let param = matches!(self, Self::ReasoningEffortNotAllowed(_))
+            .then(|| "reasoning.effort".to_string());
+        error::bad_request_with_param(self.code(), self.to_string(), param)
+    }
 }
 
 /// Convert a ResponsesRequest to ChatCompletionRequest for processing through the chat pipeline
@@ -95,15 +103,16 @@ impl ConversionError {
 pub(crate) fn responses_to_chat_mapped(
     req: &ResponsesRequest,
     input_item_indices: &[Option<usize>],
+    prompt_effort: Option<ReasoningEffort>,
 ) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
-    responses_to_chat_with_tools_mapped(req, None, input_item_indices)
+    responses_to_chat_with_tools_mapped(req, None, input_item_indices, prompt_effort)
 }
 
 #[cfg(test)]
 pub(crate) fn responses_to_chat(
     req: &ResponsesRequest,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_mapped(req, &[]).map(|(request, _)| request)
+    responses_to_chat_mapped(req, &[], None).map(|(request, _)| request)
 }
 
 /// Incremental parity requires each carry to start at a flush boundary (`!keeps_pending_results`)
@@ -146,9 +155,15 @@ pub(super) fn responses_to_chat_in_tool_loop_mapped(
     mcp_chat_tools: &[Tool],
     folded: &mut FoldedInput,
     input_item_indices: &[Option<usize>],
+    prompt_effort: Option<ReasoningEffort>,
 ) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
     let ResponseInput::Items(items) = &req.input else {
-        return responses_to_chat_with_tools_mapped(req, Some(mcp_chat_tools), input_item_indices);
+        return responses_to_chat_with_tools_mapped(
+            req,
+            Some(mcp_chat_tools),
+            input_item_indices,
+            prompt_effort,
+        );
     };
     if !folded.started || items.len() < folded.items {
         folded.messages.clear();
@@ -174,11 +189,16 @@ pub(super) fn responses_to_chat_in_tool_loop_mapped(
         folded.started = false;
         let messages = std::mem::take(&mut folded.messages);
         let input_indices = std::mem::take(&mut folded.input_indices);
-        return chat_request_over(req, messages, Some(mcp_chat_tools))
+        return chat_request_over(req, messages, Some(mcp_chat_tools), prompt_effort)
             .map(|request| (request, input_indices));
     }
-    chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools))
-        .map(|request| (request, folded.input_indices.clone()))
+    chat_request_over(
+        req,
+        folded.messages.clone(),
+        Some(mcp_chat_tools),
+        prompt_effort,
+    )
+    .map(|request| (request, folded.input_indices.clone()))
 }
 
 /// Only an image part of a user message counts; other media or roles lend their messages as a loop
@@ -205,6 +225,7 @@ fn responses_to_chat_with_tools_mapped(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
     input_item_indices: &[Option<usize>],
+    prompt_effort: Option<ReasoningEffort>,
 ) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
     let mut messages = Vec::new();
     let mut input_indices = Vec::new();
@@ -232,13 +253,15 @@ fn responses_to_chat_with_tools_mapped(
         }
     }
 
-    chat_request_over(req, messages, mcp_chat_tools).map(|request| (request, input_indices))
+    chat_request_over(req, messages, mcp_chat_tools, prompt_effort)
+        .map(|request| (request, input_indices))
 }
 
 fn chat_request_over(
     req: &ResponsesRequest,
     messages: Vec<ChatMessage>,
     mcp_chat_tools: Option<&[Tool]>,
+    prompt_effort: Option<ReasoningEffort>,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     // Ensure we have at least one message
     if messages.is_empty() {
@@ -266,7 +289,9 @@ fn chat_request_over(
     }
 
     let mut chat = chat_request(req, model, messages, tools, tool_choice);
-    if let Some(effort) = req.reasoning.as_ref().and_then(|r| r.effort) {
+    if let Some(resolved) = prompt_effort {
+        chat.reasoning_effort = Some(resolved.as_str().to_string());
+    } else if let Some(effort) = req.reasoning.as_ref().and_then(|r| r.effort) {
         let resolved = ProviderProfile::resolve_responses_effort(&chat.model, None, effort)
             .map_err(|e| {
                 ConversionError::ReasoningEffortNotAllowed(

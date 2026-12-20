@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{http, response::Response};
-use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
+use openai_protocol::responses::{ReasoningEffort, ResponsesRequest, ResponsesResponse};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -10,7 +10,6 @@ use crate::{
     middleware::TenantRequestMeta,
     routers::{
         common::json_response,
-        error,
         grpc::common::responses::{
             ensure_mcp_connection, load_history_mapped, streaming::with_issued_session,
             BackgroundStream, ResponsesContext,
@@ -25,6 +24,7 @@ pub(crate) async fn route_responses(
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
+    prompt_effort: Option<ReasoningEffort>,
 ) -> Response {
     let is_streaming = request.stream.unwrap_or(false);
     if is_streaming {
@@ -33,6 +33,7 @@ pub(crate) async fn route_responses(
             model_id,
             response_id: None,
             tenant_request_meta,
+            prompt_effort,
         };
         route_responses_streaming(ctx, request, params, None).await
     } else {
@@ -41,6 +42,7 @@ pub(crate) async fn route_responses(
             model_id,
             response_id: Some(format!("resp_{}", Uuid::now_v7())),
             tenant_request_meta,
+            prompt_effort,
         };
         route_responses_sync(ctx, request, params).await
     }
@@ -55,12 +57,14 @@ pub(crate) async fn route_responses_background(
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
     response_id: String,
+    prompt_effort: Option<ReasoningEffort>,
 ) -> Result<ResponsesResponse, Response> {
     let params = ResponsesCallContext {
         headers,
         model_id,
         response_id: Some(response_id),
         tenant_request_meta,
+        prompt_effort,
     };
     non_streaming::route_responses_internal(ctx, request, params)
         .await
@@ -75,12 +79,14 @@ pub(crate) async fn route_responses_background_stream(
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
     background: BackgroundStream,
+    prompt_effort: Option<ReasoningEffort>,
 ) -> Response {
     let params = ResponsesCallContext {
         headers,
         model_id,
         response_id: Some(background.id().to_string()),
         tenant_request_meta,
+        prompt_effort,
     };
     route_responses_streaming(ctx, request, params, Some(background)).await
 }
@@ -136,13 +142,14 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let converted =
-        conversions::responses_to_chat_mapped(&loaded.request, &loaded.input_item_indices);
+    let converted = conversions::responses_to_chat_mapped(
+        &loaded.request,
+        &loaded.input_item_indices,
+        params.prompt_effort,
+    );
     let (chat_request, input_indices) = match converted {
         Ok((req, indices)) => (Arc::new(req), Arc::new(indices)),
-        Err(e) => {
-            return error::bad_request(e.code(), e.to_string());
-        }
+        Err(e) => return e.to_bad_request(),
     };
 
     streaming::convert_chat_stream_to_responses_stream(

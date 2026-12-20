@@ -680,6 +680,7 @@ async fn glm53_responses_reasoning_effort_matches_chat_completions() {
         None,
         anonymous(),
         MODEL.to_string(),
+        None,
     )
     .await;
     assert_eq!(
@@ -696,6 +697,7 @@ async fn glm53_responses_reasoning_effort_matches_chat_completions() {
         body["error"]["code"], "reasoning_effort_not_allowed",
         "{body}"
     );
+    assert_eq!(body["error"]["param"], "reasoning.effort", "{body}");
     assert!(seen_ids.lock().unwrap().is_empty());
 
     for (effort, expected_id) in [
@@ -729,6 +731,7 @@ async fn glm53_responses_reasoning_effort_matches_chat_completions() {
             None,
             anonymous(),
             MODEL.to_string(),
+            None,
         )
         .await;
         assert_eq!(resp.status(), http::StatusCode::OK, "effort={effort:?}");
@@ -743,6 +746,7 @@ async fn glm53_responses_reasoning_effort_matches_chat_completions() {
         let chat_resp = pipeline
             .execute_chat(
                 Arc::new(chat_req),
+                None,
                 None,
                 MODEL.into(),
                 Arc::clone(&components),

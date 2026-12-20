@@ -24,7 +24,7 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 use super::{
     common::{
         placement::{CountAtSend, Placed},
-        responses_compat::prepare_responses_effort,
+        responses_compat::active_canonical_model,
         worker_selection::WorkerSelector,
     },
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
@@ -197,6 +197,10 @@ impl WorkerSource for GatewayWorkers {
 
     fn retry_config(&self, model_id: &str) -> Option<RetryConfig> {
         self.registry.get_retry_config(model_id)
+    }
+
+    fn canonical_model_id(&self, model_id: &str) -> Option<String> {
+        active_canonical_model(&self.registry, model_id)
     }
 
     fn stats(&self) -> WorkerStats {
@@ -395,14 +399,9 @@ impl RouterTrait for ExternalRouterAdapter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        mut body: ResponsesRequest,
+        body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
-        if let Err(resp) =
-            prepare_responses_effort(&self.worker_registry, model_id, &mut body, true)
-        {
-            return resp;
-        }
         self.route_reserved(tenant_meta, body, "/v1/responses", model_id, |body| {
             self.inner
                 .route_responses(headers, tenant_meta, body, model_id)

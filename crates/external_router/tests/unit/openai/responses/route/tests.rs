@@ -364,6 +364,7 @@ async fn glm53_responses_refuses_none_and_normalizes_valid_efforts() {
         body["error"]["code"], "reasoning_effort_not_allowed",
         "{body}"
     );
+    assert_eq!(body["error"]["param"], "reasoning.effort", "{body}");
     assert!(captured.lock().unwrap().is_empty());
 
     let medium_req: ResponsesRequest = serde_json::from_value(json!({

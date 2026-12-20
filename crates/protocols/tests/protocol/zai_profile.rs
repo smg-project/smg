@@ -1,5 +1,7 @@
 use openai_protocol::{
-    chat::ChatCompletionRequest, profile::ProviderProfile, responses::ResponsesRequest,
+    chat::ChatCompletionRequest,
+    profile::ProviderProfile,
+    responses::{ReasoningEffort, ResponsesRequest},
     validated::Normalizable,
 };
 use serde_json::json;
@@ -87,20 +89,46 @@ fn a_glm53_responses_request_refuses_none_and_matches_chat_completions() {
         "zai-org/GLM-5.3-responses-public",
     ] {
         let req = responses_request(model, Some(json!({"effort": "none"})));
-        let err = req
-            .validate()
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(
-            err.contains("invalid reasoning.effort"),
-            "{model} with effort=none: {err}"
+        assert!(req.validate().is_ok(), "{model} defers live alias check");
+        let err = ProviderProfile::resolve_responses_effort(
+            &req.model,
+            None,
+            req.reasoning.and_then(|r| r.effort).expect("effort"),
+        )
+        .expect_err("GLM-5.3 must refuse reasoning.effort none");
+        assert_eq!(err.code, "reasoning_effort_not_allowed", "{model}: {err}");
+        assert_eq!(
+            err.params.get("field").and_then(serde_json::Value::as_str),
+            Some("reasoning.effort"),
+            "{model}: {err}"
         );
-        for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
-            let req = responses_request(model, Some(json!({"effort": effort})));
-            assert!(req.validate().is_ok(), "{model} {effort}");
+        for (wire, expected) in [
+            ("minimal", ReasoningEffort::Low),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::High),
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::Max),
+            ("max", ReasoningEffort::Max),
+        ] {
+            let req = responses_request(model, Some(json!({"effort": wire})));
+            assert!(req.validate().is_ok(), "{model} {wire}");
+            let effort = req.reasoning.and_then(|r| r.effort).expect("effort");
+            assert_eq!(
+                ProviderProfile::resolve_responses_effort(&req.model, None, effort),
+                Ok(expected),
+                "{model} {wire}"
+            );
         }
-        assert!(responses_request(model, Some(json!({}))).validate().is_ok());
+        let default_req = responses_request(model, Some(json!({})));
+        let default_effort = default_req
+            .reasoning
+            .and_then(|r| r.effort)
+            .expect("default");
+        assert_eq!(
+            ProviderProfile::resolve_responses_effort(&default_req.model, None, default_effort),
+            Ok(ReasoningEffort::High),
+            "{model} default"
+        );
         assert!(responses_request(model, None).validate().is_ok());
     }
 
@@ -119,67 +147,54 @@ fn a_glm53_responses_request_refuses_none_and_matches_chat_completions() {
     ] {
         let req = responses_request(model, Some(json!({"effort": "none"})));
         assert!(req.validate().is_ok(), "{model} must allow effort=none");
+        assert_eq!(
+            ProviderProfile::resolve_responses_effort(&req.model, None, ReasoningEffort::None),
+            Ok(ReasoningEffort::None),
+            "{model} must allow effort=none"
+        );
     }
+
+    assert_eq!(
+        ProviderProfile::resolve_responses_effort(
+            "zai-org/GLM-5.3",
+            Some("deepseek-v4-pro"),
+            ReasoningEffort::None,
+        ),
+        Ok(ReasoningEffort::None)
+    );
 }
 
 #[cfg(feature = "axum")]
 #[tokio::test]
-async fn glm53_responses_validated_json_refuses_none_with_bad_request() {
-    use axum::{
-        body::Body,
-        extract::FromRequest,
-        http::{Request, StatusCode},
-    };
+async fn glm53_responses_validated_json_defers_effort_check_to_live_alias_resolution() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
     use openai_protocol::validated::ValidatedJson;
 
-    async fn extract(
-        body: serde_json::Value,
-    ) -> Result<ResponsesRequest, (StatusCode, serde_json::Value)> {
-        let req = Request::builder()
-            .method("POST")
-            .uri("/v1/responses")
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .expect("http request");
-        match ValidatedJson::<ResponsesRequest>::from_request(req, &()).await {
-            Ok(ValidatedJson(parsed)) => Ok(parsed),
-            Err(response) => {
-                let status = response.status();
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .expect("body");
-                Err((status, serde_json::from_slice(&bytes).expect("json error")))
-            }
-        }
-    }
-
-    let (status, error) = extract(json!({
-        "model": "zai-org/GLM-5.3",
-        "input": "hi",
-        "reasoning": {"effort": "none"}
-    }))
-    .await
-    .expect_err("GLM-5.3 Responses must refuse reasoning.effort none");
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-    assert_eq!(error["error"]["type"], "invalid_request_error", "{error}");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "zai-org/GLM-5.3",
+                "input": "hi",
+                "reasoning": {"effort": "none"}
+            })
+            .to_string(),
+        ))
+        .expect("http request");
+    let ValidatedJson(parsed) = ValidatedJson::<ResponsesRequest>::from_request(req, &())
+        .await
+        .expect("ValidatedJson must not reject before worker-card alias resolution");
+    let err = ProviderProfile::resolve_responses_effort(
+        &parsed.model,
+        None,
+        parsed.reasoning.and_then(|r| r.effort).expect("effort"),
+    )
+    .expect_err("unaliased GLM-5.3 refuses none");
+    assert_eq!(err.code, "reasoning_effort_not_allowed");
     assert_eq!(
-        error["error"]["code"], "reasoning_effort_not_allowed",
-        "{error}"
+        err.params.get("field").and_then(serde_json::Value::as_str),
+        Some("reasoning.effort")
     );
-    assert_eq!(error["error"]["param"], "reasoning.effort", "{error}");
-
-    assert!(extract(json!({
-        "model": "zai-org/GLM-5.3",
-        "input": "hi",
-        "reasoning": {"effort": "medium"}
-    }))
-    .await
-    .is_ok());
-    assert!(extract(json!({
-        "model": "zai-org/GLM-5.2",
-        "input": "hi",
-        "reasoning": {"effort": "none"}
-    }))
-    .await
-    .is_ok());
 }

@@ -10,7 +10,7 @@ use openai_protocol::{
     profile::ProviderProfile,
     responses::{
         generate_id, validate_response_tools_at, AgentMessageContentPart, NamespaceTool,
-        ResponseContentPart, ResponseInput, ResponseInputOutputItem, ResponseTool,
+        ReasoningEffort, ResponseContentPart, ResponseInput, ResponseInputOutputItem, ResponseTool,
         ResponsesRequest, ResponsesToolChoice, StringOrContentParts,
     },
 };
@@ -100,23 +100,41 @@ pub(crate) fn format_agent_message_text(
     Ok(out)
 }
 
+pub(crate) fn active_canonical_model(workers: &WorkerRegistry, model_id: &str) -> Option<String> {
+    workers
+        .resolve_model_alias(model_id)
+        .map(|id| id.to_string())
+        .or_else(|| {
+            workers
+                .contains_canonical_model(model_id)
+                .then(|| model_id.to_string())
+        })
+}
+
 pub(crate) fn prepare_responses_effort(
     workers: &WorkerRegistry,
     model_id: &str,
     req: &mut ResponsesRequest,
     rewrite: bool,
-) -> Result<(), Response> {
+) -> Result<Option<ReasoningEffort>, Response> {
     let Some(effort) = req.reasoning.as_mut().and_then(|r| r.effort.as_mut()) else {
-        return Ok(());
+        return Ok(None);
     };
-    let canonical = workers.resolve_model_alias(model_id);
+    let canonical = active_canonical_model(workers, model_id);
     let resolved =
         ProviderProfile::resolve_responses_effort(model_id, canonical.as_deref(), *effort)
-            .map_err(|e| error::bad_request(e.code, e.message.unwrap_or_default()))?;
+            .map_err(|e| {
+                let param = e
+                    .params
+                    .get("field")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                error::bad_request_with_param(e.code, e.message.unwrap_or_default(), param)
+            })?;
     if rewrite {
         *effort = resolved;
     }
-    Ok(())
+    Ok(Some(resolved))
 }
 
 pub(crate) fn lower_responses_request_for_local_backend(

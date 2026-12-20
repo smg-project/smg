@@ -3726,7 +3726,7 @@ impl RouterTrait for PDRouter {
     ) -> Response {
         if let Err(resp) =
             prepare_responses_effort(&self.worker_registry, model_id, &mut body, true)
-                .and_then(|()| lower_responses_request_for_local_backend(&mut body))
+                .and_then(|_| lower_responses_request_for_local_backend(&mut body))
         {
             return resp;
         }
@@ -12364,6 +12364,10 @@ mod tests {
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
                 body["error"]["code"], "reasoning_effort_not_allowed",
+                "{model}: {body}"
+            );
+            assert_eq!(
+                body["error"]["param"], "reasoning.effort",
                 "{model}: {body}"
             );
         }

@@ -27,7 +27,7 @@ use std::{
 
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
-    common::{invalid, invalid_at, Tool, ToolChoice},
+    common::{invalid, Tool, ToolChoice},
     ext::retain_if,
     responses::ReasoningEffort,
 };
@@ -652,7 +652,10 @@ impl ProviderProfile {
         }
     }
 
-    /// Validate and resolve a Responses `reasoning.effort` for `requested` and `canonical`.
+    /// Validate and map a Responses `reasoning.effort` under the active model's contract.
+    /// `canonical` is the worker registry's served id when an active worker resolves the
+    /// request (direct or aliased), or `None` when no live worker resolves it. Currently
+    /// enforces the GLM-5.3 contract (`none` refused; `minimal`/`medium`/`xhigh` mapped).
     pub fn resolve_responses_effort(
         requested: &str,
         canonical: Option<&str>,
@@ -660,32 +663,32 @@ impl ProviderProfile {
     ) -> Result<ReasoningEffort, validator::ValidationError> {
         let glm53 = match canonical {
             None => Self::for_model(requested) == Self::Zai && zai::is_glm53(requested),
-            Some(s) if Self::for_model(s) == Self::Zai && zai::is_glm53(s) => true,
-            Some(s)
-                if Self::from_model_segments(requested) == Self::Zai
-                    && zai::is_glm53_name(requested) =>
-            {
+            Some(s) => {
                 let map = registry().read().unwrap_or_else(|e| e.into_inner());
-                let own = match map.get(s) {
-                    Some(Registered::Contract { profile, .. }) => *profile,
-                    _ => Self::from_model_segments(s),
+                let (own, served_glm53) = match map.get(s) {
+                    Some(Registered::Contract {
+                        profile,
+                        vendor_names,
+                    }) => (
+                        *profile,
+                        *profile == Self::Zai && vendor_names.iter().all(|n| zai::is_glm53_name(n)),
+                    ),
+                    _ => {
+                        let own = Self::from_model_segments(s);
+                        (own, own == Self::Zai && zai::is_glm53_name(s))
+                    }
                 };
-                own == Self::Zai || !own.is_vendor_contract()
+                served_glm53
+                    || (Self::from_model_segments(requested) == Self::Zai
+                        && zai::is_glm53_name(requested)
+                        && (own == Self::Zai || !own.is_vendor_contract()))
             }
-            Some(_) => false,
         };
-        if !glm53 {
-            return Ok(effort);
+        if glm53 {
+            zai::glm53_responses_effort(effort)
+        } else {
+            Ok(effort)
         }
-        zai::glm53_level(effort.as_str())
-            .and_then(ReasoningEffort::parse)
-            .ok_or_else(|| {
-                invalid_at(
-                    "reasoning.effort",
-                    "reasoning_effort_not_allowed",
-                    "invalid reasoning.effort: only low, high or max, or minimal, medium or xhigh is allowed for this model",
-                )
-            })
     }
 }
 
