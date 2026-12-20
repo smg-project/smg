@@ -216,7 +216,10 @@ For Consul the digest includes the resolved service URL, datacenter and check in
 
 The controller skips peers that send no digest, including older peers and clients without a running engine.
 A host that never names its breaker settings (`Link::state_breaker_settings`) sends none either; a keeper names them from its `Objects`.
-Each mismatch logs one warning naming the peer and counts until the stream ends, or until a spec-only difference clears on spec convergence.
+Each mismatch logs one warning naming the peer and counts until the stream ends.
+
+A mismatch in the spec alone clears once a gateway accepts the standing generation or a standby acknowledges it.
+Only peers running no spec or one of the last 64 specs this controller ran or keeps on file clear this way.
 While the gauge is positive, `/readiness` includes the same count as `settings_mismatches`.
 The stream stays open and the readiness status stays the same.
 

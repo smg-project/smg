@@ -993,6 +993,89 @@ async fn a_gateway_spec_mismatch_waits_for_a_later_standing_generation_to_be_acc
 }
 
 #[tokio::test]
+async fn a_gateway_mismatch_on_an_initially_unknown_spec_clears_once_the_controller_enters_it() {
+    let breaker = CircuitBreakerConfig::default();
+    let other_breaker = CircuitBreakerConfig {
+        failure_threshold: breaker.failure_threshold + 1,
+        ..breaker
+    };
+    let read = Format::Yaml.read(LEAST_LOAD.as_bytes()).expect("valid");
+    let unknown_digest = AppliedSpec::validate(&read).expect("valid").digest();
+
+    for (peer_breaker, expected_after) in [(breaker, 0), (other_breaker, 1)] {
+        let mut bed = bed(PATIENT).await;
+        bed.leads(1);
+        let metrics = bed.shared.metrics();
+        applied(&bed, &spec(false));
+        let (gen1, _) = bed.shared.generations.standing();
+
+        let unknown = settings_digest(SpecState::Running(unknown_digest), &peer_breaker, &[]);
+        let mut stream = Driven::over(&bed.shared);
+        stream.hand(&hello_with(0, unknown));
+        assert_welcomed_and_pushed(&mut stream, gen1);
+        assert_eq!(metrics.settings_mismatches(), 1);
+
+        stream.hand(&spec_ack(gen1, false, "refused"));
+        assert!(stream.poll().is_pending());
+        assert_eq!(metrics.settings_mismatches(), 1);
+
+        applied(&bed, LEAST_LOAD);
+        let (gen2, _) = bed.shared.generations.standing();
+        assert_eq!(gen2, 2);
+
+        let mut pushed = Vec::new();
+        while let Poll::Ready(Some(Ok(frame))) = stream.poll() {
+            if let Some(controller_frame::Frame::Spec(push)) = frame.frame {
+                pushed.push(push.generation);
+            }
+        }
+        assert_eq!(pushed, [gen2]);
+
+        stream.hand(&spec_ack(gen2, true, ""));
+        assert!(stream.poll().is_pending());
+        assert_eq!(metrics.settings_mismatches(), expected_after);
+
+        drop(stream);
+        assert_eq!(metrics.settings_mismatches(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_spec_mismatch_logs_classification_and_clear() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let logs = CapturedLogs::start();
+    let metrics = bed.shared.metrics();
+    let breaker = CircuitBreakerConfig::default();
+    applied(&bed, &spec(false));
+    let (gen1, first_digest) = bed.shared.generations.standing();
+    applied(&bed, &spec(true));
+    let (gen2, _) = bed.shared.generations.standing();
+
+    let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[]);
+    let mut stream = Driven::over(&bed.shared);
+    stream.hand(&hello_with(gen1, stale));
+    assert_welcomed_and_pushed(&mut stream, gen2);
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.hand(&spec_ack(gen2, true, ""));
+    assert!(stream.poll().is_pending());
+    assert_eq!(metrics.settings_mismatches(), 0);
+
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("settings differ") && line.contains("spec_only=true")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("mismatch cleared") && line.contains(GATEWAY)),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn a_standby_that_applied_nothing_is_compared_without_the_spec() {
     let bed = bed(PATIENT).await;
     applied(&bed, &spec(false));

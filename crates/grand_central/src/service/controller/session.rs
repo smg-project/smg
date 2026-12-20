@@ -57,6 +57,7 @@ use super::{
     hello_pages::{holds_nothing, KeysRead, Pages},
     principal::Principal,
     service::{LeaseHand, Shared},
+    settings::Mismatch,
     wire::{millis, spec_push},
     PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
@@ -633,7 +634,7 @@ async fn session(
                         && ack.generation == pushed
                         && shared.generations.generation() == pushed
                     {
-                        mismatch.take_if(|m| m.is_spec_only());
+                        Mismatch::clear_on_convergence(&mut mismatch);
                     }
                 }
             }

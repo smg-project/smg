@@ -14,16 +14,20 @@ use tonic::{
 use tonic_prost::ProstCodec;
 
 use super::*;
-use crate::service::{
-    controller::{
-        policy::generations::tests::{switched, RANDOM},
-        principal::ReplicaIdentity,
-        replication::{standby::synced_within, Batches},
+use crate::{
+    document::AppliedSpec,
+    service::{
+        controller::{
+            policy::generations::tests::{switched, RANDOM},
+            principal::ReplicaIdentity,
+            replication::{standby::synced_within, Batches},
+        },
+        proto::{
+            replica_frame::Frame, replication_event::Event as Sent, ReplicationAck,
+            ReplicationBatch,
+        },
+        protocol::{settings_digest, SpecState},
     },
-    proto::{
-        replica_frame::Frame, replication_event::Event as Sent, ReplicationAck, ReplicationBatch,
-    },
-    protocol::{settings_digest, SpecState},
 };
 
 const STANDBY: &str = "standby-0";
@@ -299,5 +303,78 @@ async fn a_replica_non_spec_mismatch_stays_after_replication_converges() {
     assert_eq!(metrics.settings_mismatches(), 1);
 
     drop(stream);
+    assert_eq!(metrics.settings_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn a_replica_spec_mismatch_waits_for_a_later_standing_generation_to_be_acknowledged() {
+    let leader = leader(vec![7]);
+    let metrics = leader.shared.metrics();
+    let breaker = CircuitBreakerConfig::default();
+
+    apply(&leader.shared, RANDOM);
+    let first_digest = leader.shared.generations.standing().1;
+    let at_gen1 = leader.shared.log.head();
+    apply(&leader.shared, LEAST_LOAD);
+    let gen2_seq = leader.shared.log.head().seq;
+
+    let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[7]);
+    let mut stream = ReplicaStream::open(&leader.shared, hello(at_gen1, stale, false)).await;
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    let first = stream.next_batch();
+    assert_eq!(first.first_seq, gen2_seq);
+    assert!(matches!(
+        first.events.as_slice(),
+        [proto::ReplicationEvent {
+            event: Some(Sent::Generation(told)),
+            ..
+        }] if told.document.as_ref().is_some_and(|doc| doc.generation == 2)
+    ));
+
+    apply(&leader.shared, &switched(Some(false), Some(false)));
+    let gen3_seq = leader.shared.log.head().seq;
+
+    stream.ack(gen2_seq);
+    let second = stream.next_batch();
+    assert_eq!(second.first_seq, gen3_seq);
+    assert!(matches!(
+        second.events.as_slice(),
+        [proto::ReplicationEvent {
+            event: Some(Sent::Generation(told)),
+            ..
+        }] if told.document.as_ref().is_some_and(|doc| doc.generation == 3)
+    ));
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.ack(gen3_seq);
+    assert!(stream.poll().is_pending());
+    assert_eq!(metrics.settings_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn a_replica_mismatch_on_an_initially_unknown_spec_clears_once_the_leader_enters_it() {
+    let leader = leader(vec![7]);
+    let metrics = leader.shared.metrics();
+    let breaker = CircuitBreakerConfig::default();
+
+    apply(&leader.shared, RANDOM);
+    let at_gen1 = leader.shared.log.head();
+    let read = Format::Yaml.read(LEAST_LOAD.as_bytes()).expect("valid");
+    let unknown_digest = AppliedSpec::validate(&read).expect("valid").digest();
+
+    let unknown = settings_digest(SpecState::Running(unknown_digest), &breaker, &[7]);
+    let mut stream = ReplicaStream::open(&leader.shared, hello(at_gen1, unknown, false)).await;
+    assert_eq!(metrics.settings_mismatches(), 1);
+    assert!(stream.poll().is_pending());
+
+    apply(&leader.shared, LEAST_LOAD);
+    let gen2_seq = leader.shared.log.head().seq;
+    let batch = stream.next_batch();
+    assert_eq!(batch.first_seq, gen2_seq);
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.ack(gen2_seq);
+    assert!(stream.poll().is_pending());
     assert_eq!(metrics.settings_mismatches(), 0);
 }

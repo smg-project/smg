@@ -1058,7 +1058,7 @@ impl Feed {
         self.said.fetch_max(landed, Ordering::Relaxed);
     }
 
-    fn spec_converged(&self, ack_seq: u64) -> bool {
+    fn take_spec_converged(&mut self, ack_seq: u64) -> bool {
         if !self.vouched {
             return false;
         }
@@ -1066,13 +1066,17 @@ impl Feed {
         let Some((sent_seq, sent_generation)) = self.spec_sent else {
             return false;
         };
-        seq >= sent_seq
+        let converged = seq >= sent_seq
             && sent_generation != 0
             && self
                 .source
                 .documents
                 .as_ref()
-                .is_some_and(|documents| documents.generation() == sent_generation)
+                .is_some_and(|documents| documents.generation() == sent_generation);
+        if converged {
+            self.spec_sent = None;
+        }
+        converged
     }
 
     fn resync(&mut self, why: Why, now: Instant) -> Step {
@@ -1486,10 +1490,8 @@ impl Stream for Batches {
                 Poll::Ready(Some(Ok(frame))) => match frame.frame {
                     Some(Frame::Ack(ack)) => {
                         this.feed.ack(ack.seq);
-                        if this.mismatch.as_ref().is_some_and(Mismatch::is_spec_only)
-                            && this.feed.spec_converged(ack.seq)
-                        {
-                            this.mismatch = None;
+                        if this.mismatch.is_some() && this.feed.take_spec_converged(ack.seq) {
+                            Mismatch::clear_on_convergence(&mut this.mismatch);
                         }
                     }
                     Some(Frame::Hello(_)) => {

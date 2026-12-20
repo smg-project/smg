@@ -10,7 +10,7 @@ use std::{
 };
 
 use prost::Message as _;
-use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, load::state::LoadReceiver};
+use smg_worker::load::state::LoadReceiver;
 use tokio::sync::watch;
 use tonic::{
     codegen::http,
@@ -284,21 +284,25 @@ impl Shared {
         Metrics::observing(self.mismatches.clone(), self.restores.clone())
     }
 
-    fn spec_only_mismatch(
+    fn spec_only_checker(
         &self,
         received: &[u8],
-        breaker: &CircuitBreakerConfig,
-        replica_flags: &[u8],
-    ) -> bool {
-        let matches = |state| settings_digest(state, breaker, replica_flags) == received;
-        if matches(SpecState::Unapplied) || matches(SpecState::Running(None)) {
-            return true;
+        replica_flags: Vec<u8>,
+    ) -> impl Fn() -> bool + Send + 'static {
+        let received = received.to_vec();
+        let generations = Arc::clone(&self.generations);
+        let breaker = self.objects.breaker_settings();
+        move || {
+            let matches = |state| settings_digest(state, &breaker, &replica_flags) == received;
+            if matches(SpecState::Unapplied) || matches(SpecState::Running(None)) {
+                return true;
+            }
+            generations
+                .known_digests()
+                .into_iter()
+                .rev()
+                .any(|digest| matches(SpecState::Running(Some(digest))))
         }
-        self.generations
-            .known_digests()
-            .into_iter()
-            .rev()
-            .any(|digest| matches(SpecState::Running(Some(digest))))
     }
 
     pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {
@@ -317,7 +321,7 @@ impl Shared {
             &hello.gateway_id,
             &hello.settings_digest,
             &digest,
-            || self.spec_only_mismatch(&hello.settings_digest, &breaker, &[]),
+            || self.spec_only_checker(&hello.settings_digest, Vec::new()),
         );
         (generation, mismatch)
     }
@@ -331,21 +335,12 @@ impl Shared {
     }
 
     pub(super) fn compare_replica(&self, hello: &proto::ReplicaHello) -> Option<Mismatch> {
-        let breaker = self.objects.breaker_settings();
-        let local = settings_digest(
-            spec_once_applied(
-                hello.last_applied_seq,
-                self.generations.applied_or_file_digest(),
-            ),
-            &breaker,
-            &self.replica_flags,
-        );
         self.mismatches.compare(
             "replica",
             &hello.replica_id,
             &hello.settings_digest,
-            &local,
-            || self.spec_only_mismatch(&hello.settings_digest, &breaker, &self.replica_flags),
+            &self.replica_digest(hello.last_applied_seq),
+            || self.spec_only_checker(&hello.settings_digest, self.replica_flags.clone()),
         )
     }
 
