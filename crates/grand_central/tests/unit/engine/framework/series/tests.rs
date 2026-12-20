@@ -1,6 +1,3 @@
-//! Classic policies have no admission series, so the design defines the scrape names and labels.
-//! These fixtures isolate formatting. The `admitted` tests cover counting and disabled admissions.
-
 use super::*;
 
 mod limits;
@@ -20,7 +17,6 @@ fn count(
     }
 }
 
-/// Admission, model, role and limit index identify the usage, capacity and worker count.
 type LoadLimit<'a> = ((&'a str, &'a str, &'a str, usize), (f64, f64), u32);
 
 /// `None` groups bands outside the four named by the contract.
@@ -64,7 +60,6 @@ fn nothing_told_writes_nothing() {
     assert_eq!(page(&[], &[], &[]), "");
 }
 
-/// Count-only issues no tickets, so the ticket ends and wait buckets here are all zero.
 #[test]
 fn a_page_holds_each_family_once_with_its_rows() {
     let counts = [
@@ -127,7 +122,6 @@ smg_policy_admission_load_limit_workers_without_window{admission=\"low\",model=\
     assert_eq!(page(&counts, &tickets, &load_limits), expected);
 }
 
-/// Held counts follow ticket input order even when request counts interleave.
 #[test]
 fn each_admission_has_its_own_rows_once() {
     let counts = [
@@ -154,16 +148,13 @@ fn each_admission_has_its_own_rows_once() {
             "smg_policy_admission_held{admission=\"bulk\"} 0",
         ]
     );
-    // Thirteen buckets, a sum and a count each.
     assert_eq!(of("smg_policy_admission_wait_seconds").len(), 30);
     assert_eq!(of("smg_policy_admission_requests_total").len(), 6);
-    // Three bands were told, each under the five ends of a ticket.
     assert_eq!(of("smg_policy_admission_tickets_total").len(), 15);
     assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
     assert!(!told.contains("smg_policy_admission_load_limit_"), "{told}");
 }
 
-/// Inclusive buckets accumulate one wait per ended ticket. The wait sum is in seconds.
 #[test]
 fn an_admission_that_holds_has_its_answers_and_its_tickets_as_counted() {
     let counts = [
@@ -292,7 +283,6 @@ fn a_load_limit_with_no_worker_reads_one() {
     );
 }
 
-/// Escape both arbitrary model IDs and spec admission names to keep each row on one line.
 #[test]
 fn a_label_value_is_escaped() {
     let odd = "a\"b\\c\nd";

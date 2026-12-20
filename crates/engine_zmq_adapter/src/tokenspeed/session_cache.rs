@@ -1,5 +1,3 @@
-//! Direct-child cache eviction hints for a single TokenSpeed connection.
-
 use std::{
     collections::{BTreeSet, HashMap},
     num::NonZeroUsize,
@@ -19,8 +17,6 @@ pub(crate) struct SessionCache {
 #[derive(Debug)]
 struct State {
     active: HashMap<Arc<str>, usize>,
-    // Index successful completions in both directions needed by the router:
-    // by parent for arrivals, and by recency for bounded retention.
     children: HashMap<Arc<str>, BTreeSet<Arc<str>>>,
     recent: LruCache<(Arc<str>, Arc<str>), ()>,
 }
@@ -74,7 +70,6 @@ impl State {
     }
 }
 
-/// One physical request, including a root with no parent.
 #[derive(Debug)]
 pub(crate) struct SessionUse {
     state: Arc<Mutex<State>>,
@@ -84,9 +79,8 @@ pub(crate) struct SessionUse {
 }
 
 impl SessionCache {
-    /// Register activity and enqueue hints for this session's idle children.
-    /// The callback enqueues synchronously under the admission lock so a new
-    /// child request cannot overtake a hint for that child.
+    /// The callback enqueues synchronously under the admission lock so a new child request cannot
+    /// overtake a hint for that child.
     pub(crate) fn begin(
         &self,
         id: &str,
@@ -138,7 +132,6 @@ impl Drop for SessionUse {
 mod tests {
     use super::*;
 
-    // An empty batch must never reach the control queue.
     fn no_hints(ids: Vec<String>) {
         panic!("unexpected demotion {ids:?}");
     }
@@ -201,7 +194,6 @@ mod tests {
                 .begin("child", Some(&format!("parent-{i}")), no_hints)
                 .complete();
         }
-        // Refresh the oldest association before exceeding the bound.
         cache.begin("child", Some("parent-0"), no_hints).complete();
         cache.begin("new", Some("new-parent"), no_hints).complete();
         cache.begin("parent-1", None, no_hints).complete();

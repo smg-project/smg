@@ -1,8 +1,3 @@
-//! HTTP and gRPC share `error.code` and the message prefix for each failed side and phase.
-//! These codes apply while the router can still send a whole response. Once the response
-//! starts, its status is fixed. On worker failure both routers end the stream with a
-//! typed `stream_error` event (see their `stream_failure` modules).
-
 use std::fmt::Display;
 
 use axum::{http::StatusCode, response::Response};
@@ -17,16 +12,13 @@ pub(crate) enum PdSide {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SidePhase {
-    /// The call failed below HTTP or the worker returned a status before the side's first byte.
+    /// The call failed below HTTP or the worker answered a status before the side's first byte.
     Start,
-    /// The side produced nothing within its liveness bound.
     Silent,
-    /// The side's stream ended with an error after it began.
     Stream,
 }
 
 impl PdSide {
-    /// The side's `worker_type` label, as its metrics and log lines name it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Prefill => metrics_labels::WORKER_PREFILL,

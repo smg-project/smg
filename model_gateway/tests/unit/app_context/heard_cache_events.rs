@@ -1,7 +1,3 @@
-//! The controller opens its own stream of worker cache events and indexes stored blocks.
-//! In the binding test it uses that index to estimate uncached tokens for gRPC generations.
-//! A holder table can stay current for up to a second, so a lookup may miss a new entry.
-
 use smg_grand_central::{engine::WorkerId, store::Signals, worker_host::KvTables};
 use smg_worker::identity::basic::RuntimeType;
 
@@ -12,13 +8,9 @@ mod left_to_prefill;
 
 /// Tokens per block. The mock must match the gateway's frame when the spec omits the size.
 const BLOCK: usize = 16;
-/// Tokens in the cached prefix.
 const HELD: usize = 4 * BLOCK;
-/// Minimum uncached tokens for the first binding.
 const BOUND: usize = 2 * BLOCK;
 
-/// The realistic mock stores computed prompt blocks and streams cache events over gRPC.
-/// It produces one output token by default.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -50,7 +42,6 @@ async fn caching_engine() -> String {
     format!("grpc://127.0.0.1:{port}")
 }
 
-/// Mark the row ready as registration would. This test disables probes.
 fn tell_heard(store: &MemoryStore, holder: &Objects<worker_host::Members>, url: &str) -> WorkerId {
     let stated = WorkerFacts {
         key: url.to_owned(),
@@ -79,18 +70,14 @@ fn tell_heard(store: &MemoryStore, holder: &Objects<worker_host::Members>, url: 
     id
 }
 
-/// The controller's view of one worker and the gateway's regular gRPC router.
 struct Heard {
-    /// Controller metrics.
     admin: SocketAddr,
-    /// The test reads leases by name as the operator on this listener.
     control: SocketAddr,
     tables: Arc<KvTables>,
     row: WorkerId,
     router: GrpcRouter,
 }
 
-/// In `decided_so`, the first counter must rise and the second must stay unchanged.
 type Counted<'a> = (&'a [&'a str], &'a [&'a str]);
 
 impl Heard {
@@ -109,7 +96,6 @@ impl Heard {
         self.generated_writing(prompt, None).await;
     }
 
-    /// The engine writes one token per pass, so a long answer keeps the request in flight.
     async fn generated_writing(&self, prompt: &[u32], tokens: Option<u32>) {
         let mut written = serde_json::json!({ "model": MODEL, "input_ids": prompt });
         if let Some(tokens) = tokens {
@@ -151,7 +137,6 @@ impl Heard {
         rows.map(count).sum()
     }
 
-    /// The prompt must add its whole blocks to the controller's existing index.
     async fn stored(&self, prompt: &[u32]) {
         let held = self.indexed().await;
         let blocks = prompt.len() / BLOCK;
@@ -257,15 +242,12 @@ where
     read
 }
 
-/// Each id must be a token in the mock tokenizer.
 fn held_with(tail: u32, more: usize) -> Vec<u32> {
     let mut prompt = vec![1; HELD];
     prompt.resize(HELD + more, tail);
     prompt
 }
 
-/// Pass labels for estimates at or above `BOUND` first, then for those below it.
-/// The one-block and two-block tails must share no block beyond the cached prefix.
 async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counted: Counted<'_>) {
     let (over, under) = counted;
     let unheld = |try_: u32| vec![2 + try_; HELD];
@@ -286,7 +268,6 @@ async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counte
     heard.decided_so(family, (over, under), two_more).await;
 }
 
-/// The count-only limits reveal which binding matched without refusing requests.
 fn told_apart_by_the_estimate() -> PolicySpec {
     let counting = r#"{"rate_limits":
         [{"by":"admission","requests_per_minute":100000,"mode":"count-only"}]}"#;

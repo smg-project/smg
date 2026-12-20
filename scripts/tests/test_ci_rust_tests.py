@@ -421,10 +421,10 @@ class ShardTableTests(unittest.TestCase):
             # The crate's reference client, which asks the started binary its
             # decisions: a feature the tests alone turn on, in the example's
             # manifest and in the copy's.
-            client = {"git": "file:///a/checkout", "features": ["client"]}
-            self.assertEqual(dev["smg-grand-central"], client)
+            follower = {"git": "file:///a/checkout", "features": ["follower"]}
+            self.assertEqual(dev["smg-grand-central"], follower)
             ours = own_manifest["dev-dependencies"]["smg-grand-central"]
-            self.assertEqual(ours["features"], ["client"])
+            self.assertEqual(ours["features"], ["follower"])
             # The release profile the stock controller is built with, without
             # its per-package entries: a copy with none builds on cargo's
             # default profile, not the stock build's full LTO in one unit.

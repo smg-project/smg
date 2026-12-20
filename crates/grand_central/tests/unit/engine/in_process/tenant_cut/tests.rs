@@ -1,7 +1,3 @@
-//! Tenant caps can only lower priority. Binding and admission use the resulting band.
-//! Count a reduction on the first decision, even if held. Retries and requests returning a
-//! local ticket still take the cap without another count.
-
 use std::{sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
@@ -26,7 +22,6 @@ use crate::{
 
 const FAMILY: &str = "smg_policy_tenant_priority_cut_total";
 
-/// `*` also covers tenants without an explicit cap and requests without a tenant.
 fn bounds() -> Value {
     json!({
         "acme": { "max_priority": -100 },
@@ -36,8 +31,6 @@ fn bounds() -> Value {
     })
 }
 
-/// Only the fallback allows overrides. `batch` sets a limit of one send per worker for negative
-/// bands under the selected mode. The spec samples every decision.
 fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     let turns = json!({ "filter": ["healthy"], "pick": "round-robin" });
     let batch = json!({
@@ -74,7 +67,6 @@ fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     applied.expect("the document validates")
 }
 
-/// Leak the engine to match the host's process lifetime.
 fn hosted(mode: &str) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied(1, mode, bounds()))))
 }
@@ -99,7 +91,6 @@ fn cut(engine: &InProcess) -> u64 {
     count.parse().expect("a count")
 }
 
-/// With these tenant entries, an unstated priority uses the table default before the cut.
 #[test]
 fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
     let engine = hosted("count-only");
@@ -142,8 +133,6 @@ fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
     assert_eq!(cut(engine), 5, "and counts nothing");
 }
 
-/// With no custom table, the four built-in `x-smg-priority` values override the host's number
-/// before the cut. An unknown value supplies no priority.
 #[test]
 fn a_placed_requests_header_is_read_through_the_table_and_cut() {
     let engine = hosted("count-only");
@@ -252,7 +241,6 @@ impl RequestMaker for Hands<'_> {
         self.0
     }
 
-    // The request's own word: a first attempt that states no constraint.
     fn plain(&self) -> Option<Plain> {
         self.0.plain()
     }
@@ -264,7 +252,6 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// The host supplies the original band. The recorded binding reflects the cut.
 #[test]
 fn a_request_its_host_makes_is_cut_where_it_is_made() {
     let engine = hosted("count-only");
@@ -288,7 +275,6 @@ fn a_request_its_host_makes_is_cut_where_it_is_made() {
     assert_eq!(cut(engine), 1, "and counts nothing");
 }
 
-/// With a tenant cap, the engine must make the host's plain request to check its priority.
 #[test]
 fn a_hosts_plain_request_is_made_under_the_section() {
     let turning = |tenants: Value| {
@@ -354,8 +340,6 @@ fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
     assert_eq!(cut(engine), 1, "and counts nothing");
 }
 
-/// Without tenant entries, priority matches still cap at the table default. A spec that neither
-/// sets nor reads priority skips cuts and hides the counter without resetting it.
 #[test]
 fn the_count_goes_on_across_documents_and_shows_where_a_priority_is_read() {
     let engine = hosted("count-only");

@@ -1,5 +1,3 @@
-//! The facts a worker object states of its row.
-
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -41,10 +39,8 @@ pub(super) fn engine_of(worker: &dyn Worker) -> &str {
     spec.dp_base_url.as_deref().unwrap_or(&spec.url)
 }
 
-/// `any_model` preserves `Worker::models` order on the worker crate's object and default
-/// implementation without requiring a copy of each card's chat template here.
-/// One row covers all models. Use the widest window to avoid rejecting a request its model
-/// would accept. No cards or any missing or zero window leaves the worker unbounded by cards.
+/// Use the widest window so no request its model accepts is rejected; no cards or any missing or
+/// zero window leaves the worker unbounded.
 fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
     let mut ids = Vec::new();
     let mut widest = Some(0_u32);
@@ -57,16 +53,11 @@ fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
     (ids, widest.filter(|&window| window > 0))
 }
 
-/// Match gateway selection for [`facts`] and new registrations with no explicit vision flag.
-/// Only a literal `false` in `supports_vision` excludes images. Missing means supported.
+/// Only a literal `false` in `supports_vision` excludes images; a missing label means supported.
 pub(crate) fn takes_images<'a>(label: impl FnOnce(&str) -> Option<&'a String>) -> bool {
     label(SUPPORTS_VISION_LABEL).is_none_or(|says| says != "false")
 }
 
-/// The engine trusts the list's vision flag. Match gateway selection using the object's type
-/// and runtime. A decode exempt under [`RuntimeType::decode_held_to_vision`] can receive a
-/// forwarded image regardless of the label. Lend it as capable without changing the row.
-/// Keep the row's flag for unspecified runtimes, including names only the registering host knows.
 #[cfg(feature = "in-process")]
 pub(super) fn lends_images(kind: WorkerType, runtime: RuntimeType, own: bool) -> bool {
     let held_to_no_word =
@@ -76,11 +67,7 @@ pub(super) fn lends_images(kind: WorkerType, runtime: RuntimeType, own: bool) ->
 
 const EC_CONNECTOR_LABEL: &str = "ec_connector";
 
-/// Match gateway selection using the worker crate's handoff, role and contract rules.
-/// Accept the worker's parts separately so new registrations with no explicit offer can use
-/// the same rules as [`facts`]. `references` means the worker processes media by reference.
-/// Only push and prepared input can use references. Rendezvous takes only host-processed items.
-/// Match store normalization (trim connectors and drop blanks) so rereading the row is stable.
+/// Match store normalization (trim connectors, drop blanks) so rereading the row is stable.
 pub(crate) fn encode_offer(
     runtime: RuntimeType,
     kind: WorkerType,
@@ -109,10 +96,8 @@ pub(crate) fn encode_offer(
     offer.normalized()
 }
 
-/// For a new registration without an explicit offer, derive [`encode_offer`] from the runtime
-/// name, role, labels and the demand facts' media reference flag. Only recognized runtimes
-/// on encoders and prefills qualify. Registration carries no prepared-input capability, so
-/// that form alone offers no usable handoff. Its contract needs an explicit offer.
+/// Registration carries no prepared-input capability, so that form offers no usable handoff without
+/// an explicit offer.
 #[cfg(feature = "controller")]
 pub(crate) fn unstated_end(
     engine_kind: &str,
@@ -131,23 +116,12 @@ pub(crate) fn unstated_end(
     }
 }
 
-/// Read the worker's current models and facts over `standing` or store defaults.
-/// Vision, media references and host processing override the row as in gateway selection.
-/// Media handling follows the worker crate's rules for runtime, wire and `mm_processor`.
-/// Only encoders and prefills override the encode offer. Keep the row's runtime number,
-/// constraint rule, pairing descriptor and HTTP version. The object's version is host-specific.
-/// The controller log omits the descriptor. See [`pairing_descriptor`] for the worker's own.
-/// Rows without one use pairing labels. Labels also carry any decoding policy and KV engine id.
-///
-/// Keep omitted overload thresholds. At the default drain window keep only an explicit match.
-/// As in the gateway, use the widest card window only for gRPC with at least one card and all
-/// windows positive. Otherwise keep the row's window. Replacement by id subsequently clears
-/// omitted thresholds, a default drain window and the row's window if the worker supplies none.
+/// The worker's current models and facts, read over `standing` or, where it is `None`, over the
+/// store's defaults.
 pub fn facts(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> WorkerFacts {
     reading(worker, standing).0
 }
 
-/// Return the worker's own context window separately for replacement by id.
 fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts, Option<u32>) {
     let defaults = WorkerFacts::default();
     let standing = standing.unwrap_or(&defaults);
@@ -187,9 +161,8 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         kv_block_size: spec
             .kv_block_size
             .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
-        // Keep `WorkerFacts.bootstrap_port` strictly operator-configured so
-        // `RowRemainder::row` does not promote a label-derived port into
-        // `spec.bootstrap_port` and shadow later label patches.
+        // Keep `bootstrap_port` operator-configured so `RowRemainder::row` does not promote a
+        // label-derived port into `spec.bootstrap_port` and shadow later label patches.
         bootstrap_port: spec.bootstrap_port,
         priority: standing.priority,
         reachable_from: standing.reachable_from,
@@ -223,10 +196,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
     (facts, context_window)
 }
 
-/// Preserve pairing and grammar selection. The spec's protocol, nonempty KV connector and
-/// constrained decoding policy override labels. A blank protocol removes the label. Rebuilt
-/// workers read protocol and policy from labels and take the connector back into its field.
-/// The KV engine id from the last health refresh or the spec wins only when nonempty.
+/// A blank protocol removes the label.
 fn labels(spec: &WorkerSpec, engine_id: Option<String>) -> BTreeMap<String, String> {
     let mut labels: BTreeMap<String, String> = spec
         .labels
@@ -255,15 +225,12 @@ fn labels(spec: &WorkerSpec, engine_id: Option<String>) -> BTreeMap<String, Stri
     labels
 }
 
-/// A nonempty KV transfer engine id changed since build needs a row write.
-/// `Objects::tell_engine_id` checks again on the next passing probe.
 pub(super) fn untold_engine_id(worker: &dyn Worker) -> Option<String> {
     let in_force = worker.kv_engine_id().filter(|id| !id.is_empty())?;
     let built_with = &worker.metadata().spec.kv_engine_id;
     (built_with.as_ref() != Some(&in_force)).then_some(in_force)
 }
 
-/// Reconstruct the original labels with the build-time id while [`untold_engine_id`] is pending.
 pub(super) fn as_built(row: &WorkerRow, worker: &dyn Worker) -> WorkerRow {
     let spec = &worker.metadata().spec;
     let mut row = row.clone();
@@ -281,19 +248,13 @@ fn thresholds(spec: &WorkerSpec) -> Overload {
     }
 }
 
-/// An omitted drain window builds with the default. Preserve an explicit default only when
-/// `standing` states that same number. Saturate larger windows at the row's limit in seconds.
+/// Preserve an explicit default drain window only when `standing` states that same number.
 fn window(checks: &HealthCheckConfig, standing: Option<u32>) -> Option<u32> {
     let own = u32::try_from(checks.drain_settle_secs).unwrap_or(u32::MAX);
     let default = HealthCheckConfig::default().drain_settle_secs;
     (checks.drain_settle_secs != default || standing == Some(own)).then_some(own)
 }
 
-/// Upserts, in-place updates and retried adds over a standing rank inherit as in [`facts`].
-/// A new rank has no row to inherit from. [`Over::Replaced`] takes thresholds and both windows
-/// from `built` alone.
-/// Only registrations that dialed the worker report the HTTP version it answered.
-/// An in-place update makes no probe and keeps the standing version.
 #[cfg_attr(
     not(any(test, feature = "discovery")),
     expect(dead_code, reason = "the replica's own door reads a worker so")
@@ -326,8 +287,7 @@ pub(crate) fn stated(
     }
 }
 
-/// Registration probes clear-text HTTP for prior-knowledge HTTP/2, falling back to HTTP/1.1.
-/// Other transports report no version here. HTTPS negotiates on each dial.
+/// HTTPS negotiates its HTTP version on each dial, so it reports none here.
 fn answered(built: &dyn Worker) -> HttpVersion {
     let metadata = built.metadata();
     let spec = &metadata.spec;
@@ -340,13 +300,7 @@ fn answered(built: &dyn Worker) -> HttpVersion {
     }
 }
 
-/// Map the same build-time descriptor as the gateway pair index, without rereading labels.
-/// Keep only layout facts with store slots, in store order. Return `None` for an empty mapping.
-/// When reporting a worker without a stored row, supply this descriptor alongside [`facts`].
-///
-/// Prepared input is excluded even when offered. Holders read the contract from the worker
-/// object. Hosts deriving their own pair classes read `PdPairing::prepared` into the descriptor
-/// they pass to the rule.
+/// Prepared input is excluded even when offered; holders read the contract from the worker object.
 pub fn pairing_descriptor(worker: &dyn Worker) -> Option<Arc<PairingDescriptor>> {
     let offered = worker.pd_pairing();
     let mut descriptor = PairingDescriptor {
@@ -365,12 +319,8 @@ pub fn pairing_descriptor(worker: &dyn Worker) -> Option<Arc<PairingDescriptor>>
     (descriptor != PairingDescriptor::default()).then(|| Arc::new(descriptor))
 }
 
-/// Use `stated` or, if absent, [`pairing_descriptor`]. In either case the object's prepared
-/// contract wins, even when absent. The worker reader trims it and drops blanks, matching
-/// row normalization.
-/// Return `None` to reuse a stated descriptor without copying if its contract matches the
-/// worker's (including both absent). With no stated descriptor, return `None` only when
-/// the worker offers neither a mapped descriptor nor a contract.
+/// `None` means reuse the stated descriptor; with none stated, the worker offers neither a mapped
+/// descriptor nor a contract.
 #[cfg(feature = "in-process")]
 pub(super) fn left_to_object(
     stated: Option<&PairingDescriptor>,
@@ -378,7 +328,6 @@ pub(super) fn left_to_object(
 ) -> Option<Arc<PairingDescriptor>> {
     let prepared = worker.pd_pairing().prepared();
     let Some(stated) = stated else {
-        // The mapped descriptor is uniquely owned here.
         let mut offered = pairing_descriptor(worker);
         if let Some(prepared) = prepared {
             let offered = offered.get_or_insert_with(Arc::default);
@@ -395,7 +344,6 @@ pub(super) fn left_to_object(
     }))
 }
 
-/// Convert worker seconds to policy milliseconds, saturating at the row's limit.
 fn milliseconds(seconds: u64) -> u32 {
     u32::try_from(seconds.saturating_mul(1_000)).unwrap_or(u32::MAX)
 }

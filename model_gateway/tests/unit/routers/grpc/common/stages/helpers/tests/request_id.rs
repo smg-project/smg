@@ -1,6 +1,3 @@
-//! The request ids a plan stamps on its attempts: the caller's rid, the middleware's id or a minted
-//! one, stable or suffixed per attempt as the mode asks.
-
 use std::sync::Arc;
 
 use openai_protocol::chat::ChatCompletionRequest;
@@ -112,9 +109,6 @@ fn middleware_id_is_base_with_per_execution_suffix() {
     assert_ne!(first, second);
 }
 
-/// A suffixed stamp keeps the base's length, not its text: each attempt
-/// reads the base from the id the attempt before it left on the plan,
-/// whatever bytes the base holds.
 #[test]
 fn a_suffixed_stamp_reads_its_base_from_each_attempts_id() {
     let request_type = chat_request_type(Some("rid-é"));
@@ -132,9 +126,6 @@ fn a_suffixed_stamp_reads_its_base_from_each_attempts_id() {
     }
 }
 
-/// A suffixed stamp over a plan whose id is not its base and one uuid is a
-/// build-stage wiring bug: an error that leaves the plan's id alone, not an
-/// id minted from other text.
 #[test]
 fn a_suffixed_stamp_over_another_id_is_an_error() {
     let request_type = chat_request_type(None);
@@ -146,9 +137,7 @@ fn a_suffixed_stamp_over_another_id_is_an_error() {
 
     let prefixed = format!("x{id}");
     let other_separator = format!("chatcmpl-mw+{uuid}");
-    // The base's length falls inside this id's two-byte letter.
     let split_letter = format!("chatcmpl-mé{uuid}");
-    // A tail of a uuid's length that is not a uuid.
     let not_a_uuid = format!("chatcmpl-mw-{}", "x".repeat(uuid.len()));
     for other in [
         "",
@@ -170,9 +159,6 @@ fn a_suffixed_stamp_over_another_id_is_an_error() {
     }
 }
 
-/// An engine id is written once, into a buffer of its exact size: the text
-/// reads `{base}-{uuid}` or `{prefix}{uuid}` as before, with no growth on
-/// the way.
 #[test]
 fn an_engine_id_is_written_once_at_its_exact_size() {
     let uuid = uuid::Uuid::now_v7();
@@ -188,9 +174,6 @@ fn an_engine_id_is_written_once_at_its_exact_size() {
     assert_eq!(minted.capacity(), minted.len());
 }
 
-/// The suffix a request's engine id gets is stamped at the request's own
-/// time (its charge id's: the one wall-clock read the edge made for it), not
-/// at a read of its own; a request without meta reads the clock.
 #[test]
 fn the_engine_id_suffix_is_stamped_at_the_requests_time() {
     let request_type = chat_request_type(None);

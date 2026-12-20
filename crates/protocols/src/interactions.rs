@@ -17,77 +17,54 @@ use super::{
     validated::Normalizable,
 };
 
-// ============================================================================
-// Request Type
-// ============================================================================
-
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[validate(schema(function = "validate_interactions_request"))]
 pub struct InteractionsRequest {
-    /// Model identifier (e.g., "gemini-2.5-flash")
-    /// Required if agent is not provided
     pub model: Option<String>,
 
-    /// Agent name (e.g., "deep-research-pro-preview-12-2025")
-    /// Required if model is not provided
     pub agent: Option<String>,
 
-    /// Input content - can be string or array of Content objects
     #[validate(custom(function = "validate_input"))]
     pub input: InteractionsInput,
 
-    /// System instruction for the model
     #[serde(alias = "systemInstruction")]
     pub system_instruction: Option<String>,
 
-    /// Available tools
     #[validate(custom(function = "validate_tools"))]
     pub tools: Option<Vec<InteractionsTool>>,
 
-    /// Response format for structured outputs
     #[serde(alias = "responseFormat")]
     pub response_format: Option<Value>,
 
-    /// MIME type for the response (required if response_format is set)
     #[serde(alias = "responseMimeType")]
     pub response_mime_type: Option<String>,
 
-    /// Whether to stream the response
     #[serde(default, deserialize_with = "deserialize_null_as_false")]
     pub stream: bool,
 
-    /// Whether to store the interaction (default: true)
     #[serde(default = "default_true")]
     pub store: bool,
 
-    /// Run request in background (agents only)
     #[serde(default)]
     pub background: bool,
 
-    /// Generation configuration
     #[serde(alias = "generationConfig")]
     #[validate(nested)]
     pub generation_config: Option<GenerationConfig>,
 
-    /// Agent configuration (only applicable when agent is specified)
     #[serde(alias = "agentConfig")]
     pub agent_config: Option<AgentConfig>,
 
-    /// Response modalities (text, image, audio)
     #[serde(alias = "responseModalities")]
     pub response_modalities: Option<Vec<ResponseModality>>,
 
-    /// Link to prior interaction for stateful conversations
     #[serde(alias = "previousInteractionId")]
     pub previous_interaction_id: Option<String>,
 
-    /// The request's other fields (`continuation_token`, `safety_settings`,
-    /// `service_tier`, `webhook_config`, `environment`, `labels`,
-    /// `cached_content`, and any the API adds), forwarded to the upstream as
-    /// written, as the Messages request's `other` is. A modeled field takes its
-    /// camelCase spelling as an alias, so that spelling fills the typed field,
-    /// where the gateway's checks read it, and never rides here.
+    /// Other request fields, forwarded upstream as written. A modeled field takes its camelCase
+    /// spelling as an alias, so that spelling fills the typed field, where the gateway's checks
+    /// read it.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -174,26 +151,17 @@ impl GenerationRequest for InteractionsRequest {
     }
 }
 
-// ============================================================================
-// Response Type
-// ============================================================================
-
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Interaction {
-    /// Object type, always "interaction"
     pub object: Option<String>,
 
-    /// Model used
     pub model: Option<String>,
 
-    /// Agent used
     pub agent: Option<String>,
 
-    /// Interaction ID
     pub id: String,
 
-    /// Interaction status
     pub status: InteractionsStatus,
 
     /// Creation timestamp (ISO 8601)
@@ -202,210 +170,155 @@ pub struct Interaction {
     /// Last update timestamp (ISO 8601)
     pub updated: Option<String>,
 
-    /// Role of the interaction
     pub role: Option<String>,
 
-    /// Output content
     pub outputs: Option<Vec<Content>>,
 
-    /// Usage information
     pub usage: Option<InteractionsUsage>,
 
-    /// Previous interaction ID for conversation threading
     pub previous_interaction_id: Option<String>,
 }
 
 impl Interaction {
-    /// Check if the interaction is complete
     pub fn is_complete(&self) -> bool {
         matches!(self.status, InteractionsStatus::Completed)
     }
 
-    /// Check if the interaction is in progress
     pub fn is_in_progress(&self) -> bool {
         matches!(self.status, InteractionsStatus::InProgress)
     }
 
-    /// Check if the interaction failed
     pub fn is_failed(&self) -> bool {
         matches!(self.status, InteractionsStatus::Failed)
     }
 
-    /// Check if the interaction requires action (tool execution)
     pub fn requires_action(&self) -> bool {
         matches!(self.status, InteractionsStatus::RequiresAction)
     }
 }
 
-// ============================================================================
-// Streaming Event Types (SSE)
-// ============================================================================
-
-/// Server-Sent Event for Interactions API streaming
-/// See: <https://ai.google.dev/api/interactions-api#streaming>
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "event_type")]
 pub enum InteractionStreamEvent {
-    /// Emitted when an interaction begins processing
     #[serde(rename = "interaction.start")]
     InteractionStart {
-        /// The interaction object
         interaction: Option<Interaction>,
-        /// Event ID for resuming streams
         event_id: Option<String>,
     },
 
-    /// Emitted when an interaction completes
     #[serde(rename = "interaction.complete")]
     InteractionComplete {
-        /// The interaction object
         interaction: Option<Interaction>,
-        /// Event ID for resuming streams
         event_id: Option<String>,
     },
 
-    /// Emitted when interaction status changes
     #[serde(rename = "interaction.status_update")]
     InteractionStatusUpdate {
-        /// The interaction ID
         interaction_id: Option<String>,
-        /// The new status
         status: Option<InteractionsStatus>,
-        /// Event ID for resuming streams
         event_id: Option<String>,
     },
 
-    /// Signals the beginning of a new content block
     #[serde(rename = "content.start")]
     ContentStart {
-        /// Content block index in outputs array
         index: Option<u32>,
-        /// The content object
         content: Option<Content>,
-        /// Event ID for resuming streams
         event_id: Option<String>,
     },
 
-    /// Streams incremental content updates
     #[serde(rename = "content.delta")]
     ContentDelta {
-        /// Content block index in outputs array
         index: Option<u32>,
-        /// Event ID for resuming streams
         event_id: Option<String>,
-        /// The delta content
         delta: Option<Delta>,
     },
 
-    /// Marks the end of a content block
     #[serde(rename = "content.stop")]
     ContentStop {
-        /// Content block index in outputs array
         index: Option<u32>,
-        /// Event ID for resuming streams
         event_id: Option<String>,
     },
 
-    /// Error event
     #[serde(rename = "error")]
     Error {
-        /// Error information
         error: Option<InteractionsError>,
-        /// Event ID for resuming streams
         event_id: Option<String>,
     },
 }
 
-/// Delta content for streaming updates
-/// See: <https://ai.google.dev/api/interactions-api#ContentDelta>
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delta {
-    /// Text delta
     Text {
         text: Option<String>,
         annotations: Option<Vec<Annotation>>,
     },
-    /// Image delta
     Image {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<ImageMimeType>,
         resolution: Option<MediaResolution>,
     },
-    /// Audio delta
     Audio {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<AudioMimeType>,
-        /// The audio's channel count and sample rate, as the public API takes them
         channels: Option<u32>,
         sample_rate: Option<u32>,
     },
-    /// Document delta
     Document {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<DocumentMimeType>,
     },
-    /// Video delta
     Video {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<VideoMimeType>,
         resolution: Option<MediaResolution>,
     },
-    /// Thought summary delta
     ThoughtSummary {
         content: Option<ThoughtSummaryContent>,
     },
     /// Thought signature delta
     ThoughtSignature { signature: Option<String> },
-    /// Function call delta
     FunctionCall {
         name: Option<String>,
         arguments: Option<String>,
         id: Option<String>,
     },
-    /// Function result delta
     FunctionResult {
         name: Option<String>,
         is_error: Option<bool>,
         result: Option<Value>,
         call_id: Option<String>,
     },
-    /// Code execution call delta
     CodeExecutionCall {
         arguments: Option<CodeExecutionArguments>,
         id: Option<String>,
     },
-    /// Code execution result delta
     CodeExecutionResult {
         result: Option<String>,
         is_error: Option<bool>,
         signature: Option<String>,
         call_id: Option<String>,
     },
-    /// URL context call delta
     UrlContextCall {
         arguments: Option<UrlContextArguments>,
         id: Option<String>,
     },
-    /// URL context result delta
     UrlContextResult {
         signature: Option<String>,
         result: Option<Vec<UrlContextResultData>>,
         is_error: Option<bool>,
         call_id: Option<String>,
     },
-    /// Google search call delta
     GoogleSearchCall {
         arguments: Option<GoogleSearchArguments>,
         id: Option<String>,
     },
-    /// Google search result delta
     GoogleSearchResult {
         signature: Option<String>,
         result: Option<Vec<GoogleSearchResultData>>,
@@ -414,18 +327,15 @@ pub enum Delta {
     },
     /// File search call delta
     FileSearchCall { id: Option<String> },
-    /// File search result delta
     FileSearchResult {
         result: Option<Vec<FileSearchResultData>>,
     },
-    /// MCP server tool call delta
     McpServerToolCall {
         name: Option<String>,
         server_name: Option<String>,
         arguments: Option<Value>,
         id: Option<String>,
     },
-    /// MCP server tool result delta
     McpServerToolResult {
         name: Option<String>,
         server_name: Option<String>,
@@ -434,102 +344,65 @@ pub enum Delta {
     },
 }
 
-/// Error information in streaming events
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct InteractionsError {
-    /// Error code
     pub code: Option<String>,
-    /// Error message
     pub message: Option<String>,
 }
 
-// ============================================================================
-// Query Parameters
-// ============================================================================
-
-/// Query parameters for GET /interactions/{id}
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct InteractionsGetParams {
-    /// Whether to stream the response
     pub stream: Option<bool>,
-    /// Last event ID for resuming a stream
     pub last_event_id: Option<String>,
-    /// API version
     pub api_version: Option<String>,
 }
 
-/// Query parameters for DELETE /interactions/{id}
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct InteractionsDeleteParams {
-    /// API version
     pub api_version: Option<String>,
 }
 
-/// Query parameters for POST /interactions/{id}/cancel
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct InteractionsCancelParams {
-    /// API version
     pub api_version: Option<String>,
 }
 
-// ============================================================================
-// Interaction Tools
-// ============================================================================
-
-/// Interaction tool types
-/// See: <https://ai.google.dev/api/interactions-api#Resource:Tool>
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InteractionsTool {
-    /// Function tool with function declaration
     Function(Function),
-    /// Google Search built-in tool
     GoogleSearch {
-        /// The kinds of search to run (`web_search`, `image_search`, ...)
         search_types: Option<Vec<String>>,
     },
-    /// Code Execution built-in tool
     CodeExecution {},
-    /// URL Context built-in tool
     UrlContext {},
-    /// MCP Server tool
     McpServer {
         name: Option<String>,
         url: Option<String>,
         headers: Option<HashMap<String, String>>,
-        /// The server's tools the model may call, a list of configurations
         allowed_tools: Option<Vec<AllowedTools>>,
     },
-    /// File Search built-in tool
     FileSearch {
-        /// Names of file search stores to search
         file_search_store_names: Option<Vec<String>>,
-        /// Maximum number of results to return
         top_k: Option<u32>,
-        /// Metadata filter for search
         metadata_filter: Option<String>,
     },
-    /// Computer Use built-in tool. The open sets of values (the
-    /// environment, the safety policies) are kept as strings.
     ComputerUse {
         environment: Option<String>,
         excluded_predefined_functions: Option<Vec<String>>,
         disabled_safety_policies: Option<Vec<String>>,
         enable_prompt_injection_detection: Option<bool>,
     },
-    /// Google Maps built-in tool
     GoogleMaps {
         enable_widget: Option<bool>,
         latitude: Option<f64>,
         longitude: Option<f64>,
     },
-    /// Retrieval built-in tool. Each source's configuration is kept as
-    /// written, as the gateway reads none of them.
     Retrieval {
         retrieval_types: Option<Vec<String>>,
         vertex_ai_search_config: Option<Value>,
@@ -539,13 +412,10 @@ pub enum InteractionsTool {
     },
 }
 
-/// Allowed tools configuration for MCP server
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct AllowedTools {
-    /// Tool choice mode: auto, any, none, or validated
     pub mode: Option<ToolChoiceType>,
-    /// List of allowed tool names
     pub tools: Option<Vec<String>>,
 }
 
@@ -559,18 +429,12 @@ pub enum ToolChoiceType {
     Any,
     None,
     Validated,
-    /// A mode this build does not name, kept as the client wrote it
     #[serde(untagged)]
     Other(String),
 }
 
-// ============================================================================
-// Generation Config (Gemini-specific)
-// ============================================================================
-
-/// A field with an underscore also reads its camelCase spelling, which the
-/// public API accepts too, as the request's top-level fields do. So that key
-/// fills the typed field, is checked there and goes upstream in snake_case.
+/// A field with an underscore also reads its camelCase spelling, which the public API accepts too,
+/// so that key fills the typed field and goes upstream in snake_case.
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 pub struct GenerationConfig {
@@ -623,7 +487,6 @@ pub enum ThinkingSummaries {
     None,
 }
 
-/// Tool choice can be a simple mode or a detailed config
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ToolChoice {
@@ -689,53 +552,34 @@ pub enum ImageSize {
     FourK,
 }
 
-/// Agent configuration
-/// See: <https://ai.google.dev/api/interactions-api#CreateInteraction-deep_research>
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentConfig {
-    /// Dynamic agent configuration
     Dynamic {},
-    /// Deep Research agent configuration
     #[serde(rename = "deep-research")]
     DeepResearch {
-        /// Whether to include thought summaries ("auto" or "none")
         #[serde(alias = "thinkingSummaries", skip_serializing_if = "Option::is_none")]
         thinking_summaries: Option<ThinkingSummaries>,
     },
 }
 
-// ============================================================================
-// Input/Output Types
-// ============================================================================
-
-/// Input can be Content, array of Content, array of Turn, or string
-/// See: <https://ai.google.dev/api/interactions-api#request-body>
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum InteractionsInput {
-    /// Simple text input
     Text(String),
-    /// Single content block
     Content(Content),
-    /// Array of content blocks
     Contents(Vec<Content>),
-    /// Array of turns (conversation history)
     Turns(Vec<Turn>),
 }
 
-/// A turn in a conversation with role and content
-/// See: <https://ai.google.dev/api/interactions-api#Resource:Turn>
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Turn {
     /// Role: "user" or "model"
     pub role: Option<String>,
-    /// Content can be array of Content or string
     pub content: Option<TurnContent>,
 }
 
-/// Turn content can be array of Content or a simple string
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum TurnContent {
@@ -743,19 +587,15 @@ pub enum TurnContent {
     Text(String),
 }
 
-/// Content is a polymorphic type representing different content types
-/// See: <https://ai.google.dev/api/interactions-api#Resource:Content>
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Content {
-    /// Text content
     Text {
         text: Option<String>,
         annotations: Option<Vec<Annotation>>,
     },
 
-    /// Image content
     Image {
         data: Option<String>,
         uri: Option<String>,
@@ -763,48 +603,40 @@ pub enum Content {
         resolution: Option<MediaResolution>,
     },
 
-    /// Audio content
     Audio {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<AudioMimeType>,
-        /// The audio's channel count and sample rate, as the public API takes them
         channels: Option<u32>,
         sample_rate: Option<u32>,
     },
 
-    /// Document content (PDF)
     Document {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<DocumentMimeType>,
     },
 
-    /// Video content
     Video {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<VideoMimeType>,
         resolution: Option<MediaResolution>,
-        /// How the video is sampled, kept as written
         processing: Option<Value>,
         name: Option<String>,
     },
 
-    /// Thought content
     Thought {
         signature: Option<String>,
         summary: Option<Vec<ThoughtSummaryContent>>,
     },
 
-    /// Function call content
     FunctionCall {
         name: String,
         arguments: Value,
         id: String,
     },
 
-    /// Function result content
     FunctionResult {
         name: Option<String>,
         is_error: Option<bool>,
@@ -812,13 +644,11 @@ pub enum Content {
         call_id: String,
     },
 
-    /// Code execution call content
     CodeExecutionCall {
         arguments: Option<CodeExecutionArguments>,
         id: Option<String>,
     },
 
-    /// Code execution result content
     CodeExecutionResult {
         result: Option<String>,
         is_error: Option<bool>,
@@ -826,13 +656,11 @@ pub enum Content {
         call_id: Option<String>,
     },
 
-    /// URL context call content
     UrlContextCall {
         arguments: Option<UrlContextArguments>,
         id: Option<String>,
     },
 
-    /// URL context result content
     UrlContextResult {
         signature: Option<String>,
         result: Option<Vec<UrlContextResultData>>,
@@ -840,13 +668,11 @@ pub enum Content {
         call_id: Option<String>,
     },
 
-    /// Google search call content
     GoogleSearchCall {
         arguments: Option<GoogleSearchArguments>,
         id: Option<String>,
     },
 
-    /// Google search result content
     GoogleSearchResult {
         signature: Option<String>,
         result: Option<Vec<GoogleSearchResultData>>,
@@ -857,12 +683,10 @@ pub enum Content {
     /// File search call content
     FileSearchCall { id: Option<String> },
 
-    /// File search result content
     FileSearchResult {
         result: Option<Vec<FileSearchResultData>>,
     },
 
-    /// MCP server tool call content
     McpServerToolCall {
         name: String,
         server_name: String,
@@ -870,7 +694,6 @@ pub enum Content {
         id: String,
     },
 
-    /// MCP server tool result content
     McpServerToolResult {
         name: Option<String>,
         server_name: Option<String>,
@@ -879,17 +702,14 @@ pub enum Content {
     },
 }
 
-/// Content types allowed in thought summary (text or image only)
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThoughtSummaryContent {
-    /// Text content in thought summary
     Text {
         text: Option<String>,
         annotations: Option<Vec<Annotation>>,
     },
-    /// Image content in thought summary
     Image {
         data: Option<String>,
         uri: Option<String>,
@@ -898,7 +718,6 @@ pub enum ThoughtSummaryContent {
     },
 }
 
-/// Annotation for text content (citations)
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Annotation {
@@ -906,34 +725,24 @@ pub struct Annotation {
     pub start_index: Option<u32>,
     /// End of the attributed segment, exclusive
     pub end_index: Option<u32>,
-    /// Source attributed for a portion of the text (URL, title, or other identifier)
     pub source: Option<String>,
-    /// The annotation's other keys, kept as written: its `type`
-    /// (`url_citation`, `file_citation`, `place_citation`, `speech_metadata`,
-    /// `word_info`) and that kind's fields.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
 
-/// Arguments for URL context call
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UrlContextArguments {
-    /// The URLs to fetch
     pub urls: Option<Vec<String>>,
 }
 
-/// Result data for URL context result
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UrlContextResultData {
-    /// The URL that was fetched
     pub url: Option<String>,
-    /// The status of the URL retrieval
     pub status: Option<UrlContextStatus>,
 }
 
-/// Status of URL context retrieval
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum UrlContextStatus {
@@ -943,56 +752,41 @@ pub enum UrlContextStatus {
     Unsafe,
 }
 
-/// Arguments for Google search call
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GoogleSearchArguments {
-    /// Web search queries
     pub queries: Option<Vec<String>>,
 }
 
-/// Result data for Google search result
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GoogleSearchResultData {
-    /// URI reference of the search result
     pub url: Option<String>,
-    /// Title of the search result
     pub title: Option<String>,
-    /// Web content snippet
     pub rendered_content: Option<String>,
 }
 
-/// Result data for file search result
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FileSearchResultData {
-    /// Search result title
     pub title: Option<String>,
-    /// Search result text
     pub text: Option<String>,
-    /// Name of the file search store
     pub file_search_store: Option<String>,
 }
 
-/// Arguments for code execution call
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CodeExecutionArguments {
-    /// Programming language (currently only Python is supported)
     pub language: Option<CodeExecutionLanguage>,
-    /// The code to be executed
     pub code: Option<String>,
 }
 
-/// Supported languages for code execution
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeExecutionLanguage {
     Python,
 }
 
-/// Image/video resolution options
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaResolution {
@@ -1002,7 +796,6 @@ pub enum MediaResolution {
     UltraHigh,
 }
 
-/// Supported image MIME types
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub enum ImageMimeType {
     #[serde(rename = "image/png")]
@@ -1029,7 +822,6 @@ impl ImageMimeType {
     }
 }
 
-/// Supported audio MIME types
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub enum AudioMimeType {
     #[serde(rename = "audio/wav")]
@@ -1059,7 +851,6 @@ impl AudioMimeType {
     }
 }
 
-/// Supported document MIME types
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub enum DocumentMimeType {
     #[serde(rename = "application/pdf")]
@@ -1074,7 +865,6 @@ impl DocumentMimeType {
     }
 }
 
-/// Supported video MIME types
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub enum VideoMimeType {
     #[serde(rename = "video/mp4")]
@@ -1113,10 +903,6 @@ impl VideoMimeType {
     }
 }
 
-// ============================================================================
-// Status Types
-// ============================================================================
-
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InteractionsStatus {
@@ -1128,11 +914,6 @@ pub enum InteractionsStatus {
     Cancelled,
 }
 
-// ============================================================================
-// Usage Types
-// ============================================================================
-
-/// Token count by modality
 #[skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModalityTokens {
@@ -1168,7 +949,6 @@ fn is_option_blank(v: Option<&String>) -> bool {
 }
 
 fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), ValidationError> {
-    // Exactly one of model or agent must be provided
     if is_option_blank(req.model.as_ref()) && is_option_blank(req.agent.as_ref()) {
         return Err(ValidationError::new("model_or_agent_required"));
     }
@@ -1179,12 +959,10 @@ fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), Valida
         ));
     }
 
-    // response_mime_type is required when response_format is set
     if req.response_format.is_some() && is_option_blank(req.response_mime_type.as_ref()) {
         return Err(ValidationError::new("response_mime_type_required"));
     }
 
-    // background mode is required for agent interactions, and only for agents
     if !is_option_blank(req.agent.as_ref()) && !req.background {
         return Err(invalid(
             "agent_requires_background",
@@ -1198,7 +976,6 @@ fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), Valida
         ));
     }
 
-    // background and stream are mutually exclusive
     if req.background && req.stream {
         return Err(invalid(
             "background_conflicts_with_stream",
@@ -1209,14 +986,12 @@ fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), Valida
 }
 
 fn validate_tools(tools: &[InteractionsTool]) -> Result<(), ValidationError> {
-    // FileSearch tool is not supported yet
     if tools
         .iter()
         .any(|t| matches!(t, InteractionsTool::FileSearch { .. }))
     {
         return Err(ValidationError::new("file_search_tool_not_supported"));
     }
-    // A function has a name
     for (index, tool) in tools.iter().enumerate() {
         if matches!(tool, InteractionsTool::Function(function) if function.name.is_empty()) {
             return Err(empty_tool_name(&format!("tools[{index}].name")));
@@ -1226,7 +1001,6 @@ fn validate_tools(tools: &[InteractionsTool]) -> Result<(), ValidationError> {
 }
 
 fn validate_input(input: &InteractionsInput) -> Result<(), ValidationError> {
-    // Reject empty input
     let empty_msg = match input {
         InteractionsInput::Text(s) if s.trim().is_empty() => Some("Input text cannot be empty"),
         InteractionsInput::Content(content) if is_content_empty(content) => {
@@ -1250,7 +1024,6 @@ fn validate_input(input: &InteractionsInput) -> Result<(), ValidationError> {
         return Err(invalid("input_cannot_be_empty", msg.to_string()));
     }
 
-    // Reject unsupported file search content
     fn has_file_search_content(content: &Content) -> bool {
         matches!(
             content,
@@ -1332,9 +1105,6 @@ fn validate_stop_sequences(seqs: &[String]) -> Result<(), ValidationError> {
 mod tests {
     use super::*;
 
-    /// Audio content keeps its channel count and sample rate, video its
-    /// processing and name, and a text annotation its kind and that kind's
-    /// fields, as the public API writes them. An audio delta keeps its rate.
     #[test]
     fn content_keeps_the_audio_video_and_annotation_fields_the_public_api_added() {
         let contents = serde_json::json!([
@@ -1382,10 +1152,6 @@ mod tests {
         );
     }
 
-    /// The tools the public API declares beside the ones the gateway knew
-    /// read, validate and are written back as sent: computer use, Google
-    /// Maps, retrieval, an MCP server's list of allowed tools, and Google
-    /// Search's search types.
     #[test]
     fn a_request_declaring_each_public_tool_writes_it_back_as_sent() {
         let tools = serde_json::json!([
@@ -1441,10 +1207,6 @@ mod tests {
         );
     }
 
-    /// A modeled field's camelCase spelling fills the typed field, where the
-    /// gateway's checks read it, and leaves `other` empty; it is written back
-    /// for the upstream in snake_case. A body with both spellings of one field
-    /// is refused.
     #[test]
     fn a_modeled_fields_camel_case_spelling_fills_the_typed_field() {
         let request: InteractionsRequest = serde_json::from_value(serde_json::json!({
@@ -1486,9 +1248,6 @@ mod tests {
         assert!(error.contains("duplicate field"), "{error}");
     }
 
-    /// A generation or agent config key's camelCase spelling fills its typed
-    /// field, as a top-level key's does, so it is checked there and written
-    /// back for the upstream in snake_case rather than dropped.
     #[test]
     fn a_config_keys_camel_case_spelling_fills_the_typed_field() {
         let request: InteractionsRequest = serde_json::from_value(serde_json::json!({
@@ -1543,10 +1302,6 @@ mod tests {
         assert!(error.contains("max_output_tokens"), "{error}");
     }
 
-    /// The request's fields the gateway does not model are written back for
-    /// the upstream as the client sent them: the continuation token of a
-    /// `store: false` client's next hop, the safety settings, the service
-    /// tier and the rest.
     #[test]
     fn a_request_keeps_the_fields_the_gateway_does_not_model() {
         let fields = serde_json::json!({
@@ -1577,10 +1332,6 @@ mod tests {
         )
     }
 
-    /// A function declared with an empty name is refused with its place in
-    /// `tools`: no client can dispatch a call that names nothing. The place
-    /// counts every tool, the built-in one ahead of the functions too. A
-    /// named function and a built-in tool, which has no name, pass.
     #[test]
     fn a_function_tool_has_a_name() {
         let tools = |names: &[&str]| -> Vec<InteractionsTool> {
@@ -1605,7 +1356,6 @@ mod tests {
         assert!(validate_tools(&tools(&["f", "g"])).is_ok());
     }
 
-    /// Each cross-field refusal keeps its code and its message.
     #[test]
     fn the_cross_field_refusals_keep_their_codes_and_messages() {
         let agent = || InteractionsRequest {
@@ -1698,9 +1448,8 @@ mod tests {
         assert!(message.contains("at most 1024 bytes"), "{message}");
     }
 
-    /// The routing text joins every text piece with one space, empty pieces
-    /// and content-less turns included, and drops non-text content: the
-    /// shape `join(" ")` gave, which a request's prefix-cache hash depends on.
+    /// The routing text keeps empty pieces and their spaces, the shape `join(" ")` gave, which a
+    /// request's prefix-cache hash depends on.
     #[test]
     fn the_routing_text_joins_each_text_with_one_space() {
         let cases = [

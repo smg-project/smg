@@ -1,8 +1,5 @@
-//! Which paths and choices of the policy spec's schema the cells use, held
-//! against the known gaps file. A path is written as the schema nests it:
-//! `[]` for a list's items, `{}` for a map's values, `{prefill}` for a map
-//! key the schema names. A choice is a `const`, an enum value or an example,
-//! written after its path: `sessions.{}.recovery = latest`. See `docs/coverage.md`.
+//! Paths nest as the schema does: `[]` for list items, `{}` for map values, `{prefill}` for a named
+//! map key; a choice follows its path, as in `sessions.{}.recovery = latest`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,8 +19,6 @@ const SCHEMA: &str = concat!(
 const KNOWN_GAPS: &str = "coverage-gaps.txt";
 const CELLS_NAMED: usize = 3;
 
-/// The cells that use each path and choice of the spec's schema and each
-/// kind of the cell file, beside the lines of the known gaps file.
 #[derive(Debug)]
 pub struct Coverage {
     cells_by_path: BTreeMap<String, Vec<String>>,
@@ -32,7 +27,6 @@ pub struct Coverage {
 }
 
 impl Coverage {
-    /// What `cells` use, held against the crate's schema and known gaps file.
     pub fn read(cells: &[Loaded]) -> Result<Self> {
         let schema = fs::read(SCHEMA).with_context(|| format!("reading {SCHEMA}"))?;
         let schema =
@@ -83,8 +77,6 @@ impl Coverage {
         })
     }
 
-    /// Each path and choice, then each cell file kind, with how many cells
-    /// use it and the first of them.
     pub fn tables(&self) -> String {
         let paths = self
             .cells_by_path
@@ -101,8 +93,6 @@ impl Coverage {
         )
     }
 
-    /// Where the known gaps file is not exactly the paths and choices that
-    /// no cell uses, one line each.
     pub fn findings(&self) -> Vec<String> {
         let mut findings = Vec::new();
         let gaps: BTreeSet<&str> = self.known_gaps.iter().map(String::as_str).collect();
@@ -283,8 +273,6 @@ fn inlined(schema: &Value, definitions: &Map<String, Value>, within: &[&str]) ->
     }
 }
 
-/// A walk of the schema: over every path it states, or over the paths that
-/// one value of a spec writes.
 #[derive(Debug, Clone, Copy)]
 enum Walk<'a> {
     Every,
@@ -338,8 +326,6 @@ impl Walk<'_> {
     }
 }
 
-/// The paths and choices that `walk` reaches in `schema`, a schema whose
-/// `$ref`s are inlined.
 fn paths(schema: &Value, walk: Walk<'_>) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     visit(schema, walk, "", &mut found);
@@ -428,8 +414,7 @@ fn retired(property: &Value) -> bool {
     property.get("type").and_then(Value::as_str) == Some("null")
 }
 
-/// Whether `value` has the shape of `schema`. A pattern is not read: no two
-/// branches of the spec's schema differ by a pattern alone.
+/// A pattern is not read: no two branches of the spec's schema differ by a pattern alone.
 fn fits(schema: &Value, value: &Value) -> bool {
     let typed = schema
         .get("type")

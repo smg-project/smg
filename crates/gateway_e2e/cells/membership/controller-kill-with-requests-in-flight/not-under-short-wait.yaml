@@ -1,0 +1,24 @@
+# As spec.yaml, but the queue keeps a ticket three seconds at the most.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -1
+          size: 4
+          timeout_ms: 3000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
