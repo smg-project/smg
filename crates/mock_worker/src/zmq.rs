@@ -401,6 +401,7 @@ pub async fn serve_until(
     let mut ready = default_ready_response();
     ready.data_parallel_rank = engine_index;
     ready.instance_id = format!("mock-zmq-{engine_index}");
+    ready.max_model_len = u64::from(cfg.context_length);
     ready.max_num_seqs = u64::try_from(params.max_running).unwrap_or(u64::MAX);
     ready.block_size = u64::from(params.block_size);
     ready.max_num_batched_tokens = i64::from(params.max_batched_tokens);
@@ -2035,7 +2036,7 @@ mod tests {
                 (256, 16, 8192, 32_768, Some(524_288)),
                 "realistic={realistic}"
             );
-            assert_eq!(ready.max_model_len, defaults.max_model_len);
+            assert_eq!(ready.max_model_len, 32_768, "realistic={realistic}");
             assert_eq!(ready.vllm_version, defaults.vllm_version);
             assert_eq!(ready.dtype, defaults.dtype);
             assert_eq!(
@@ -2050,6 +2051,7 @@ mod tests {
         for (index, realistic) in [(4_222, false), (4_223, true)] {
             let cfg = Config {
                 realistic,
+                context_length: 8_192,
                 engine: EngineParams {
                     max_running: 160,
                     block_size: 64,
@@ -2065,6 +2067,7 @@ mod tests {
                 (160, 64, 4096, 1_000, Some(64_001)),
                 "realistic={realistic}"
             );
+            assert_eq!(ready.max_model_len, 8_192, "realistic={realistic}");
         }
     }
 
@@ -2149,6 +2152,7 @@ mod tests {
         .expect("vllm servicer starts");
 
         let cfg = Arc::new(Config {
+            context_length: 8_192,
             engine: EngineParams {
                 max_running: 160,
                 block_size: 64,
@@ -2177,6 +2181,12 @@ mod tests {
             .await
             .expect("grpc connect");
         let mut client = VllmEngineClient::new(channel);
+        let model = client
+            .get_model_info(vllm::GetModelInfoRequest::default())
+            .await
+            .expect("get_model_info")
+            .into_inner();
+        assert_eq!(model.max_context_length, 8_192);
         let info = client
             .get_server_info(vllm::GetServerInfoRequest::default())
             .await
