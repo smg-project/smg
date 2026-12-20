@@ -1726,6 +1726,13 @@ impl llm_tokenizer::traits::Tokenizer for TurnOneToolCallTokenizer {
     }
 }
 
+fn loaded_history(request: ResponsesRequest) -> LoadedHistory {
+    LoadedHistory {
+        request,
+        input_item_indices: Vec::new(),
+    }
+}
+
 async fn run_two_turn_streaming_mcp_loop(
     model: &str,
     break_turn_two: impl FnOnce(
@@ -2206,7 +2213,7 @@ async fn first_turn_background_refusal_records_one_terminal_error_without_server
 
         let answer = execute_tool_loop_streaming(
             &ctx,
-            request,
+            loaded_history(request),
             &original,
             params,
             bindings,
@@ -2296,7 +2303,7 @@ async fn dropped_caller_before_first_turn_refusal_closes_background_record_with_
 
     let mut call = Box::pin(execute_tool_loop_streaming(
         &ctx,
-        request,
+        loaded_history(request),
         &original,
         params,
         bindings,
@@ -2500,7 +2507,7 @@ async fn run_two_turn_streaming_mcp_loop_stored(
 
     let response = execute_tool_loop_streaming(
         &ctx,
-        request,
+        loaded_history(request),
         &original,
         params,
         bindings,
@@ -2708,7 +2715,7 @@ async fn caller_dropped_after_startup_rejection_is_queued_still_closes_backgroun
 
     let answer = execute_tool_loop_streaming(
         &ctx,
-        request,
+        loaded_history(request),
         &original,
         params,
         bindings,
@@ -2790,7 +2797,14 @@ async fn many_mcp_bindings_do_not_deadlock_stream_startup() {
 
     let response = tokio::time::timeout(
         Duration::from_secs(5),
-        execute_tool_loop_streaming(&ctx, request, &original, params, bindings, None),
+        execute_tool_loop_streaming(
+            &ctx,
+            loaded_history(request),
+            &original,
+            params,
+            bindings,
+            None,
+        ),
     )
     .await
     .expect("stream startup deadlocked with 10 MCP bindings");
@@ -2860,7 +2874,7 @@ async fn competing_first_turn_background_terminal_writes_commit_once_with_real_e
         std::time::Duration::from_secs(5),
         execute_tool_loop_streaming(
             &ctx,
-            request,
+            loaded_history(request),
             &original,
             params,
             bindings,
@@ -2935,8 +2949,15 @@ async fn foreground_oversized_startup_refusal_preserves_full_error_body() {
         tenant_request_meta: tenant,
     };
 
-    let response =
-        execute_tool_loop_streaming(&ctx, request, &original, params, bindings, None).await;
+    let response = execute_tool_loop_streaming(
+        &ctx,
+        loaded_history(request),
+        &original,
+        params,
+        bindings,
+        None,
+    )
+    .await;
     assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -3078,7 +3099,12 @@ async fn dropped_foreground_caller_before_spawn_skips_first_turn_dispatch() {
     let waker = futures::task::noop_waker_ref();
     let mut poll_cx = std::task::Context::from_waker(waker);
     let mut call = Box::pin(execute_tool_loop_streaming(
-        &ctx, request, &original, params, bindings, None,
+        &ctx,
+        loaded_history(request),
+        &original,
+        params,
+        bindings,
+        None,
     ));
     assert!(call.as_mut().poll(&mut poll_cx).is_pending());
     drop(call);

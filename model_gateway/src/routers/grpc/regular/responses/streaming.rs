@@ -70,7 +70,8 @@ use crate::{
                         attach_mcp_server_label, with_issued_session, ChatChunkParts,
                         ResponseStreamEventEmitter, ToolCallParts,
                     },
-                    writes_record, BackgroundStream, ResponsesContext, StreamStartupSender,
+                    writes_record, BackgroundStream, LoadedHistory, ResponsesContext,
+                    StreamStartupSender,
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
@@ -83,6 +84,7 @@ use crate::{
 pub(super) async fn convert_chat_stream_to_responses_stream(
     ctx: &ResponsesContext,
     chat_request: Arc<ChatCompletionRequest>,
+    message_index_map: Arc<Vec<Option<usize>>>,
     effective_tools: Option<Vec<ResponseTool>>,
     params: ResponsesCallContext,
     original_request: &Arc<ResponsesRequest>,
@@ -97,6 +99,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         .pipeline
         .execute_chat(
             chat_request,
+            Some(message_index_map),
             params.headers,
             params.model_id,
             ctx.components.clone(),
@@ -577,7 +580,7 @@ async fn process_and_transform_sse_stream(
 /// restrictions. Stream each turn while collecting calls for the loop.
 pub(super) async fn execute_tool_loop_streaming(
     ctx: &ResponsesContext,
-    current_request: ResponsesRequest,
+    loaded: LoadedHistory,
     original_request: &Arc<ResponsesRequest>,
     params: ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
@@ -602,7 +605,7 @@ pub(super) async fn execute_tool_loop_streaming(
     let tool_loop = async move {
         match execute_tool_loop_streaming_internal(
             &ctx_clone,
-            current_request,
+            loaded,
             &original_request_clone,
             params,
             mcp_servers,
@@ -862,7 +865,7 @@ impl Turns {
 )]
 async fn execute_tool_loop_streaming_internal(
     ctx: &ResponsesContext,
-    mut current_request: ResponsesRequest,
+    loaded: LoadedHistory,
     original_request: &Arc<ResponsesRequest>,
     params: ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
@@ -871,6 +874,10 @@ async fn execute_tool_loop_streaming_internal(
     is_background: bool,
     entered: Option<RequestStarted>,
 ) -> Result<(), LoopError> {
+    let LoadedHistory {
+        request: mut current_request,
+        input_item_indices,
+    } = loaded;
     let mut state = ToolLoopState::default();
     let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
 
@@ -918,12 +925,14 @@ async fn execute_tool_loop_streaming_internal(
             break 'turns Turns::ClientLeft { between: true };
         }
 
-        let mut chat_request = match conversions::responses_to_chat_in_tool_loop(
+        let converted = conversions::responses_to_chat_in_tool_loop_mapped(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
-        ) {
-            Ok(request) => request,
+            &input_item_indices,
+        );
+        let (mut chat_request, input_indices) = match converted {
+            Ok(converted) => converted,
             Err(e) => {
                 let message = e.to_string();
                 if let Some(startup) = startup.take() {
@@ -945,8 +954,10 @@ async fn execute_tool_loop_streaming_internal(
 
         let reservation = Arc::new(RateLimitCell::new());
         let chat_request = Arc::new(chat_request);
+        let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat(
             Arc::clone(&chat_request),
+            Some(Arc::clone(&input_indices)),
             params.headers.clone(),
             params.model_id.clone(),
             ctx.components.clone(),
@@ -1010,7 +1021,7 @@ async fn execute_tool_loop_streaming_internal(
                 }
                 Err(error) => break Turns::Failed(error),
             };
-        folded.take_back(chat_request);
+        folded.take_back(chat_request, input_indices);
         state.record_usage(accumulated_response.usage.as_ref());
         if accumulated_response
             .choices

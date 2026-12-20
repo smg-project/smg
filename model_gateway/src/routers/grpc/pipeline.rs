@@ -931,6 +931,7 @@ impl RequestPipeline {
     pub async fn execute_chat(
         &self,
         request: Arc<ChatCompletionRequest>,
+        message_index_map: Option<Arc<Vec<Option<usize>>>>,
         headers: Option<http::HeaderMap>,
         model_id: String,
         components: Arc<SharedComponents>,
@@ -945,6 +946,7 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
+            ctx.input.message_index_map = message_index_map;
             self.run(ctx, Some(ENDPOINT), retry_config)
         };
         match run.await {
@@ -1320,6 +1322,7 @@ impl RequestPipeline {
     pub async fn execute_chat_for_responses(
         &self,
         request: Arc<ChatCompletionRequest>,
+        message_index_map: Option<Arc<Vec<Option<usize>>>>,
         headers: Option<http::HeaderMap>,
         model_id: String,
         components: Arc<SharedComponents>,
@@ -1332,6 +1335,7 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
+            ctx.input.message_index_map = message_index_map;
             self.run(ctx, None, None)
         };
         let run = processor::SCORE_LAYOUT.scope(Default::default(), run);

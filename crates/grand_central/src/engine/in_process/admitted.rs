@@ -26,8 +26,8 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts, DECODES,
-                ENCODERS, FIRST,
+                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts,
+                DECODES, ENCODERS, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
@@ -111,9 +111,29 @@ impl PoolMembers {
         loads: Option<&LoadSnapshot>,
         now: Instant,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
+        let (named, word) = match self.load_limits.get(pool)?.get() {
+            Some(found) => found,
+            None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
+        };
+        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
+        Some((load_limits, *every))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_limits_first(
+        &self,
+        own: Loaded<'_, '_>,
+        (model, phase): (&str, Phase),
+        pool: usize,
+        loads: Option<&LoadSnapshot>,
+        now: Instant,
+    ) -> Option<&(Box<str>, LoadLimitsWord)> {
+        let mut drops = admission::DeferredDrops::default();
         let mut reopened = false;
         let mut find = || {
-            let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
+            let (found, woke) =
+                self.load_limits_found(own, (model, phase), pool, loads, now, &mut drops);
             reopened = woke;
             // An empty list may return before the lookup, so its answer is not kept.
             if !self.workers.is_empty() {
@@ -121,15 +141,15 @@ impl PoolMembers {
             }
             found
         };
-        let (named, word) = self
+        let entry = self
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
         if reopened {
             own.object.tickets.reported(own.document, now);
         }
-        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
-        Some((load_limits, *every))
+        drop(drops);
+        Some(entry)
     }
 
     fn load_limits_found(
@@ -139,6 +159,7 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        drops: &mut admission::DeferredDrops,
     ) -> (LoadLimitsWord, bool) {
         let spec = &own.document.spec;
         let engine = spec.engine();
@@ -158,8 +179,8 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
-        (Some((load_limits, every)), reopened)
+        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        (Some((load_limits, every)), woke)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -915,12 +936,13 @@ impl InProcess {
         }
     }
 
-    pub(super) fn admitted_swept(&self, now: Instant) {
+    pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.swept(&self.clock, now);
+            return admitted.swept(&self.clock, now);
         }
+        admission::DeferredDrops::default()
     }
 
     /// Call once ahead of the first request and at each change of the count. The engine states the
