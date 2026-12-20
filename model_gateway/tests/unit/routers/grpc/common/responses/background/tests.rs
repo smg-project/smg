@@ -1983,3 +1983,70 @@ async fn finish_unstored_schedules_remaining_expiry_after_commit_then_timeout() 
         "external close must not reschedule store expiry"
     );
 }
+
+#[tokio::test]
+async fn error_object_and_close_before_stream_preserve_gateway_error_code_without_json_body() {
+    let mut response = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .body(Body::from("worker pool unavailable"))
+        .unwrap();
+    error::attach_gateway_error_code(&mut response, "no_available_workers");
+    let obj = error_object(response).await;
+    assert_eq!(obj["code"], "no_available_workers", "{obj}");
+    assert_eq!(
+        obj["message"], "The response failed with HTTP 503 Service Unavailable",
+        "{obj}"
+    );
+
+    let storage = storage();
+    store_queued(&storage, "resp_ext_code").await;
+    let mut response = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .body(Body::from("worker pool unavailable"))
+        .unwrap();
+    error::attach_gateway_error_code(&mut response, "no_available_workers");
+    let answer = close_before_stream(&storage, None, "resp_ext_code", response).await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        "no_available_workers"
+    );
+    let raw = stored_raw(&storage, "resp_ext_code").await;
+    assert_eq!(raw["status"], "failed", "{raw}");
+    assert_eq!(raw["error"]["code"], "no_available_workers", "{raw}");
+}
+
+#[tokio::test]
+async fn rejected_before_start_leaves_record_open_for_close_before_stream() {
+    let counting = Arc::new(CountingStorage::new());
+    let storage: Arc<dyn ResponseStorage> = counting.clone();
+    store_queued(&storage, "resp_rejected").await;
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_rejected").unwrap();
+
+    BackgroundStream::new(slot)
+        .run_outcome(storage.clone(), None, async {
+            WorkOutcome::RejectedBeforeStart
+        })
+        .await;
+
+    assert_eq!(registry.in_flight(), 0);
+    assert_eq!(
+        stored_status(&storage, "resp_rejected").await,
+        "in_progress",
+        "rejected startup must not write a generic server_error fallback"
+    );
+    let writes_before_close = counting.stores();
+    let answer = close_before_stream(
+        &storage,
+        None,
+        "resp_rejected",
+        error::service_unavailable("no_available_workers", "No workers ready"),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let raw = stored_raw(&storage, "resp_rejected").await;
+    assert_eq!(raw["status"], "failed", "{raw}");
+    assert_eq!(raw["error"]["code"], "no_available_workers", "{raw}");
+    assert_eq!(counting.stores(), writes_before_close + 1);
+}

@@ -599,6 +599,7 @@ pub(super) async fn execute_tool_loop_streaming(
         None => tx,
     };
 
+    let mut startup = Some(startup_tx);
     let tool_loop = async move {
         match execute_tool_loop_streaming_internal(
             &ctx_clone,
@@ -607,16 +608,20 @@ pub(super) async fn execute_tool_loop_streaming(
             params,
             mcp_servers,
             tx.clone(),
-            Some(startup_tx),
+            &mut startup,
             entered,
         )
         .await
         {
-            Ok(()) => Ok(()),
+            Ok(outcome) => outcome,
             Err(e) => {
                 warn!("Streaming tool loop error: {}", e);
+                if let Some(startup) = startup.take() {
+                    let response = error::internal_error("tool_loop_error", e);
+                    return reject_before_start(startup, response).await;
+                }
                 utils::send_error_sse(&tx, &e, "tool_loop_error").await;
-                Err(json!({ "code": "tool_loop_error", "message": e }))
+                background::WorkOutcome::Failed(json!({ "code": "tool_loop_error", "message": e }))
             }
         }
     };
@@ -628,7 +633,7 @@ pub(super) async fn execute_tool_loop_streaming(
         Some(run) => {
             let storage = ctx.response_storage.clone();
             let request_context = ctx.request_context.clone();
-            tokio::spawn(run.run(storage, request_context, tool_loop));
+            tokio::spawn(run.run_outcome(storage, request_context, tool_loop));
         }
         None => {
             tokio::spawn(tool_loop);
@@ -636,6 +641,18 @@ pub(super) async fn execute_tool_loop_streaming(
     }
 
     await_stream_startup(startup_rx, rx).await
+}
+
+async fn reject_before_start(
+    startup: StreamStartupSender,
+    response: Response,
+) -> background::WorkOutcome {
+    match startup.send(Err(response)) {
+        Ok(()) | Err(Ok(_)) => background::WorkOutcome::RejectedBeforeStart,
+        Err(Err(response)) => {
+            background::WorkOutcome::Failed(background::error_object(response).await)
+        }
+    }
 }
 
 struct CallSite<'a> {
@@ -814,9 +831,9 @@ async fn execute_tool_loop_streaming_internal(
     params: ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
     tx: SseSender,
-    mut startup: Option<StreamStartupSender>,
+    startup: &mut Option<StreamStartupSender>,
     entered: Option<RequestStarted>,
-) -> Result<(), String> {
+) -> Result<background::WorkOutcome, String> {
     let mut state = ToolLoopState::default();
     let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
 
@@ -876,6 +893,9 @@ async fn execute_tool_loop_streaming_internal(
                     )
                     .await
                 {
+                    if startup.is_some() {
+                        return Err(message);
+                    }
                     break 'turns Turns::left_or(&tx, message)?;
                 }
             }
@@ -890,12 +910,12 @@ async fn execute_tool_loop_streaming_internal(
             Ok(request) => request,
             Err(e) => {
                 let message = e.to_string();
-                if startup.is_some() {
-                    let response = error::bad_request(e.code(), message.clone());
-                    let _ = signal_stream_startup(&mut startup, Err(response));
-                    return Ok(());
+                if let Some(startup) = startup.take() {
+                    let response = error::bad_request(e.code(), message);
+                    return Ok(reject_before_start(startup, response).await);
                 }
-                return Err(message);
+                warn!("Streaming tool loop conversion error: {}", message);
+                break Turns::Failed(json!({ "code": e.code(), "message": message }));
             }
         };
 
@@ -905,7 +925,6 @@ async fn execute_tool_loop_streaming_internal(
         state.iteration += 1;
         Metrics::record_mcp_tool_iteration(&current_request.model);
 
-        let startup_pending = startup.is_some();
         let reservation = Arc::new(RateLimitCell::new());
         let chat_request = Arc::new(chat_request);
         let generation = ctx.pipeline.execute_chat(
@@ -917,7 +936,7 @@ async fn execute_tool_loop_streaming_internal(
             Some(reservation.clone()),
             // Tool-loop iterations are not retried.
             None,
-            startup.take(),
+            None,
         );
         let response = match turn_entered {
             Some(entered) => entered.scope(generation).await,
@@ -926,8 +945,8 @@ async fn execute_tool_loop_streaming_internal(
 
         if !response.status().is_success() {
             reservation.close_unsettled().await;
-            if startup_pending {
-                return Ok(());
+            if let Some(startup) = startup.take() {
+                return Ok(reject_before_start(startup, response).await);
             }
             if response.extensions().get::<ReportedRefusal>().is_some() {
                 debug!(
@@ -941,6 +960,11 @@ async fn execute_tool_loop_streaming_internal(
                 );
             }
             break Turns::Failed(background::error_object(response).await);
+        }
+
+        if startup.is_some() {
+            let issued = response.extensions().get::<IssuedHeader>().cloned();
+            let _ = signal_stream_startup(startup, Ok(issued));
         }
 
         // Until this generation reports a finish, never reuse the previous turn's finish reason.
@@ -1047,7 +1071,8 @@ async fn execute_tool_loop_streaming_internal(
                 ctx.request_context.clone(),
                 &tx,
             )
-            .await;
+            .await
+            .map(|()| background::WorkOutcome::Finished);
         }
     };
     let terminal_usage = state.usage.as_ref().map(|usage| json!(usage));
@@ -1090,7 +1115,7 @@ async fn execute_tool_loop_streaming_internal(
             debug!(response_id = %emitter.response_id, error = %e.message, "Response not stored");
         }
     }
-    Ok(())
+    Ok(background::WorkOutcome::Finished)
 }
 
 async fn convert_and_accumulate_stream(
