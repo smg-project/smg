@@ -16,6 +16,9 @@
 //! serving every prefill, that filter takes every worker. So no state of that selection stands
 //! behind a row whose rule refuses a worker: such a row is held for a host's own rule. What the
 //! cases of a worker the pass leaves out say of that selection was read from those lines, not run.
+//! The cases below also name `PdPairIndex::build` in
+//! `model_gateway/src/routers/common/pair_index.rs`, and `pair_pass`, `admitted_pool`,
+//! `failure_from` and `relaxed_pair` in `model_gateway/src/routers/common/placement.rs`.
 //!
 //! [`again`]: super::super::super::pair::again
 //! [`ROWS`]: super::super::pair::rows::ROWS
@@ -49,8 +52,7 @@ fn shedding() -> &'static InProcess {
 /// What a case states of an encode request beside a row's two lists.
 #[derive(Clone, Copy)]
 struct Beside<'a> {
-    /// The encode class each prefill hands to: the one encoder is of class
-    /// `1`.
+    /// The encode class each prefill hands to: the one encoder is of class `1`.
     encode_classes: &'a [u32],
     /// Where the request's decode must take images, the workers that do,
     /// by their list and their place in it. `None`: no such demand.
@@ -115,8 +117,7 @@ fn answered_among(
     answered_with(engine, (prefills, decodes), ruled, beside, encoders, &KEYS)
 }
 
-/// [`answered_among`] for a request that carries the items of `keys`: the
-/// one item, or none.
+/// [`answered_among`] for a request that carries the items of `keys`: the one item, or none.
 fn answered_with(
     engine: &'static InProcess,
     lists: (&str, &str),
@@ -134,8 +135,7 @@ fn answered_with(
     answered_stating(engine, lists, ruled, beside, encoders, stating)
 }
 
-/// [`answered_with`] for a request that states `items` beside the media
-/// it holds.
+/// [`answered_with`] for a request that states `items` beside the media it holds.
 fn answered_stating(
     engine: &'static InProcess,
     (prefills, decodes): (&str, &str),
@@ -181,8 +181,7 @@ fn answered_stating(
     (answer, asked.get())
 }
 
-/// Every prefill of `prefills` hands to the one encoder, and the request's
-/// decode takes whatever worker.
+/// Every prefill of `prefills` hands to the one encoder, and the request's decode takes any worker.
 fn served(prefills: &str) -> Vec<u32> {
     vec![1; stated(prefills).len()]
 }
@@ -210,8 +209,7 @@ fn asked_in(
     ))
 }
 
-/// Holds every row of `kind` for an encode request that carries no item (its pair's alone); one
-/// engine answers them all.
+/// Holds every row of `kind` for an encode request with no item (its pair's alone), on one engine.
 fn held(kind: Kind) {
     let engine = shedding();
     let failed = failing(kind, |row, ruled| asked_in(engine, row, ruled, &[]));
@@ -238,10 +236,10 @@ fn an_encode_request_with_an_item_answers_each_row_as_its_pair_does() {
 fn a_rule_whose_prefills_pair_with_nobody_takes_no_prefill_of_an_encode_request() {
     // The same holds with no item, with an item, with a decode held to the ones that take images,
     // and with references beside an image. The gateway's own selection holds no prefill that pairs
-    // with no decode (`PdPairIndex::build` in `routers/common/pair_index.rs`). Under a filter
-    // taking the same workers it would judge its prefill list whole, the first prefill alone, and
-    // answer its overload shed (`admitted_pool` and `pair_pass` in `routers/common/placement.rs`):
-    // the answer here is of that kind, read from those lines and not run.
+    // with no decode (`PdPairIndex::build`); under a filter taking the same workers it would judge
+    // its prefill list whole, the first prefill alone, and answer its overload shed
+    // (`admitted_pool`, `pair_pass`): the answer here is of that kind, read from those lines and
+    // not run.
     let engine = shedding();
     let lists = ("v- u+x", "o+");
     let asked = |keys: &[Identity<'static>], sees: Option<fn(usize, usize) -> bool>| {
@@ -311,7 +309,7 @@ fn an_encode_requests_saturated_shed_stands_where_the_rule_takes_no_worker_of_a_
     // no decode while its prefills let the shed stand. The gateway's own selection answers its
     // overload shed in each row, as for a pair: it judges the prefill list whole where the rule
     // takes none of it, the rule's prefills where none of them can take the request, and else the
-    // decode list (`admitted_pool` and `failure_from` in `routers/common/placement.rs`).
+    // decode list (`admitted_pool`, `failure_from`).
     held(Kind::Stands);
 }
 
@@ -394,8 +392,7 @@ fn an_encode_requests_rule_asked_behind_a_shed_with_no_endpoint_pairs_across_a_d
     assert_eq!(unruled, (HEALTHY, 0));
 }
 
-/// An encode request with no item that states no rule keeps its first
-/// decision's shed.
+/// An encode request with no item that states no rule keeps its first decision's shed.
 #[test]
 fn an_encode_request_with_no_rule_keeps_the_shed_of_its_first_decision() {
     held(Kind::Unruled);
@@ -405,14 +402,13 @@ fn an_encode_request_with_no_rule_keeps_the_shed_of_its_first_decision() {
 /// second prefill, so the decision sheds over the first alone and says the prefill list.
 #[test]
 fn a_shed_is_made_over_the_prefills_an_encoder_serves() {
-    // That shed is the answer under no rule and stands under a rule that takes no prefill, as a
+    // The shed is the answer under no rule and stands under a rule that takes no prefill, as a
     // pair's does; so it does with both prefills served and over their thresholds. The gateway's
-    // own selection, under its one filter (`placed_encode_prefill_decode_workers`, which refuses a
-    // prefill no available encoder pairs with), judges the first prefill and answers its overload
-    // shed, as the decision here does under no rule. Under a filter that takes neither prefill, as
-    // with this rule, it judges the prefill list whole (`pair_pass` and `admitted_pool` in
-    // `placement.rs`): the second prefill is under its thresholds, so the answer is that there is
-    // no worker. The call here keeps the shed made over the first prefill.
+    // own selection (its filter refuses a prefill no available encoder pairs with) judges the first
+    // prefill and answers its overload shed, as the decision here does under no rule. Under a
+    // filter that takes neither prefill, as with this rule, it judges the prefill list whole
+    // (`pair_pass`, `admitted_pool`): the second prefill is under its thresholds, so the answer is
+    // that there is no worker. The call here keeps the shed made over the first prefill.
     let engine = shedding();
     let beside = |encode_classes| Beside {
         encode_classes,
@@ -429,14 +425,13 @@ fn a_shed_is_made_over_the_prefills_an_encoder_serves() {
 /// (it takes none), so the decision sheds over the first alone and says the decode list.
 #[test]
 fn a_shed_is_made_over_the_decodes_that_take_the_images() {
-    // That shed is the answer under no rule; it stands under a rule that takes the prefill and no
+    // The shed is the answer under no rule; it stands under a rule that takes the prefill and no
     // decode, as a pair's does, and with both decodes taking images and over their thresholds. The
-    // gateway's own selection, under its one filter taking a decode that takes images where the
-    // decode must (`placed_encode_prefill_decode_workers`), judges the first decode and answers
-    // its overload shed (`pair_pass` and `admitted_pool` in `placement.rs`). Under a filter that
-    // takes no decode it judges the decode list whole: the second decode is under its thresholds,
-    // so the answer is that there is no worker. The call here keeps the shed made over the first
-    // decode.
+    // gateway's own selection (its filter takes a decode that takes images where the decode must)
+    // judges the first decode and answers its overload shed (`pair_pass`, `admitted_pool`). Under a
+    // filter that takes no decode it judges the decode list whole: the second decode is under its
+    // thresholds, so the answer is that there is no worker. The call here keeps the shed made over
+    // the first decode.
     let engine = shedding();
     let beside = |sees: fn(usize, usize) -> bool| Beside {
         encode_classes: &[1],
@@ -458,9 +453,9 @@ fn a_shed_over_the_decodes_stands_beside_a_prefill_no_encoder_serves() {
     // rule's name, as a pair's is behind a shed made over the decodes. With both prefills served it
     // stands the same way. The gateway's own selection would hold the request to the first prefill
     // by its filter; under a filter that takes no prefill it judges the prefill list whole
-    // (`pair_pass` and `admitted_pool` in `placement.rs`): both prefills are under their
-    // thresholds, so the answer is that there is no worker. Under the rule that takes the second
-    // prefill the call keeps the shed made over the decodes.
+    // (`pair_pass`, `admitted_pool`): both prefills are under their thresholds, so the answer is
+    // that there is no worker. Under the rule that takes the second prefill the call keeps the
+    // shed made over the decodes.
     let engine = shedding();
     let beside = |encode_classes| Beside {
         encode_classes,
@@ -473,9 +468,8 @@ fn a_shed_over_the_decodes_stands_beside_a_prefill_no_encoder_serves() {
     assert_eq!(asked_of(engine, "o- o+", "v-", true, whole), (SATURATED, 3));
 }
 
-/// Places of the encoders alone ([`EncodeLists::encoders_places`]) hold an encode request's pair to
-/// the prefills those encoders serve: a prefill that hands only to encoders outside the places is
-/// left out.
+/// Places of the encoders alone ([`EncodeLists::encoders_places`]) hold an encode request's pair
+/// to the prefills those encoders serve: one that hands only to encoders outside them is left out.
 #[test]
 fn places_of_the_encoders_hold_the_pair_to_the_prefills_they_serve() {
     // The decision sheds over the prefills left in and the shed stands; with no places stated both
@@ -534,7 +528,6 @@ fn an_encode_decision_inside_another_keeps_its_word_of_a_shed() {
     for (lent, answered) in asked_inside(|| asked_of(engine, "v- v-", "o+", true, beside)) {
         assert_eq!(answered, (SATURATED, 2), "inside a decision: {lent}");
     }
-    // The decodes' word is kept the same way.
     let one = Beside {
         encode_classes: &[1],
         sees: None,
@@ -554,10 +547,10 @@ fn a_prefill_whose_partner_takes_no_images_sheds_an_encode_request_for_the_decod
     // question judges the decodes at the request's places, where the one decode is under its
     // thresholds, and it is no partner of the prefill that stands, so the pass over that prefill's
     // partners keeps nobody. The gateway's own selection pairs by its pool's index
-    // (`PdPairIndex::build` in `pair_index.rs`) and takes the decodes that take the images in its
-    // filter (`placed_encode_prefill_decode_workers`). The first prefill is eligible there with no
-    // decode open for it, and that selection answers that it has no worker, for the decode's role:
-    // by a run of it over this state, which this crate holds no case of.
+    // (`PdPairIndex::build`) and takes the decodes that take the images in its filter. The first
+    // prefill is eligible there with no decode open for it, and that selection answers that it has
+    // no worker, for the decode's role: by a run of it over this state, which this crate holds no
+    // case of.
     let engine = shedding();
     // The second decode alone takes images.
     let mut three = Three::of([2, 2, 1], |list, place| (list, place) == (1, 1));
@@ -599,8 +592,7 @@ fn an_image_need_is_not_placed_across_a_doubt_beside_a_prefill_that_stands() {
     // `partnered`, for the decode side. A default handed the decodes that take images alone would
     // not judge the first prefill: it would lift the liveness veto and pair the second prefill
     // with its decode. The gateway's own selection answers that no decode is available there, by a
-    // run of it over this state, which this crate holds no case of (`pair_pass` and `relaxed_pair`
-    // in `placement.rs`).
+    // run of it over this state, which this crate holds no case of (`pair_pass`, `relaxed_pair`).
     let engine = shedding();
     // The second decode alone takes images.
     let mut three = Three::of([2, 2, 1], |list, place| (list, place) == (1, 1));
@@ -637,7 +629,6 @@ fn an_encode_request_that_states_a_hard_demand_is_answered_as_before_the_questio
     let shed = |decodes: &str, demands: Demands, keys: &[Identity<'static>]| -> Answer {
         let (prefills, decodes) = (stated("o+"), stated(decodes));
         let mut three = Three::of([prefills.len(), decodes.len(), 1], |_, _| false);
-        // Every worker of the three lists states the demand's runtime.
         three.published = [0, 1, 2].map(|list| {
             PublishedList::with_facts(Arc::clone(&three.workers[list]), |_| {
                 let mut facts = FixedFacts::default();
@@ -697,13 +688,11 @@ fn an_items_shed_is_judged_by_the_question_beside_a_decode_that_pairs_with_nobod
     // The prefill's one partner is over its thresholds, and beside that idle decode the request has
     // no endpoint. The other way round, the one partner is not ready beside a decode over its
     // thresholds that pairs with no prefill: every ready decode is over its thresholds, and the
-    // request is shed as saturated.
-    // The gateway's own selection answers an item's request so where the decode apart is of the
-    // encoder's runtime: its filter takes that decode (`placed_encode_prefill_decode_workers`) and
-    // it judges the decodes its filter takes (`admitted_pool` in `placement.rs`). Where that decode
-    // is of a runtime no available encoder is of, the filter leaves it out and that selection
-    // judges the one partner; the lists the engine is handed say one state for the two. Read from
-    // those lines and not run.
+    // request is shed as saturated. The gateway's own selection answers an item's request so where
+    // the decode apart is of the encoder's runtime: its filter takes that decode and it judges the
+    // decodes its filter takes (`admitted_pool`). Where that decode is of a runtime no available
+    // encoder is of, the filter leaves it out and that selection judges the one partner; the lists
+    // the engine is handed say one state for the two. Read from those lines and not run.
     let engine = shedding();
     let beside = Beside {
         encode_classes: &[1],
@@ -725,12 +714,11 @@ fn an_item_has_no_endpoint_where_the_prefill_its_encoder_serves_pairs_with_nobod
     // encoder that is registered and cannot be sent to, so the pass leaves it out. No prefill at
     // the places pairs with a decode, so the question judges a list that holds nobody: no endpoint
     // under `partnered`, for the prefill side. The gateway's own selection answers its overload
-    // shed there, for the prefill's role: its filter takes no prefill of its pool (the first pairs
-    // with no decode, `PdPairIndex::build`; no available encoder is fit for the second,
-    // `placed_encode_prefill_decode_workers`), so it judges its prefill list whole (`admitted_pool`
-    // in `placement.rs`): the second prefill, over its thresholds. Read from those lines, not run.
-    // The shed here names that selection's role and not its reason: the question judges the
-    // prefills at the request's places, not the list whole where none of them pairs.
+    // shed, for the prefill's role: its filter takes no prefill of its pool (the first pairs with
+    // no decode, `PdPairIndex::build`; no available encoder is fit for the second), so it judges
+    // its prefill list whole (`admitted_pool`). The shed here names that selection's role and not
+    // its reason: the question judges the prefills at the request's places, not the list whole
+    // where none of them pairs. Read from those lines, not run.
     let engine = shedding();
     // Whether the second encoder can be sent to.
     let shed = |second_open: bool| {
@@ -763,10 +751,9 @@ fn an_encode_requests_rule_is_asked_behind_a_shed_with_no_endpoint_beside_a_deco
     // partner is under a liveness doubt beside an idle decode that pairs with no prefill. Under no
     // rule: no endpoint, health stage, decode side. The rule takes the prefill and the partner, and
     // the call's next decision, among the two, crosses the doubt. The gateway's own selection asks
-    // no route's rule here; its filter (`placed_encode_prefill_decode_workers`) takes the idle
-    // decode, so the decodes it judges are not all under a veto and its default crosses no doubt
-    // (`relaxed_pair` in `placement.rs`). It answers that it has no worker, for the decode's role.
-    // Read from those lines, not run.
+    // no route's rule; its filter takes the idle decode, so its decodes are not all under a veto
+    // and its default crosses no doubt (`relaxed_pair`). It answers that it has no worker, for the
+    // decode's role. Read from those lines, not run.
     let engine = shedding();
     let beside = Beside {
         encode_classes: &[1],
@@ -779,7 +766,6 @@ fn an_encode_requests_rule_is_asked_behind_a_shed_with_no_endpoint_beside_a_deco
         let unruled = (sided(&shed), asked);
         let no_endpoint = ((HEALTHY, Some(PairSide::Decode)), 0);
         assert_eq!(unruled, no_endpoint, "{items} item(s)");
-        // The one encoder takes the item.
         let encoders = vec![0; items];
         let placed = answered_with(engine, lists, true, beside, one, keys);
         assert_eq!(placed, (Ok((0, 0, encoders)), 6), "{items} item(s)");

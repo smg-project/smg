@@ -17,7 +17,9 @@ use super::*;
 use crate::bed::{
     controller::Controller,
     gateway::Gateway,
-    tests::{bed_of, gateway_of, idle_admin, serving, with_admin, writing},
+    tests::{
+        bed_of, gateway_of, idle_admin, serving, timed_out_behind_an_answer, with_admin, writing,
+    },
     topology::WorkerPlace,
     HOST,
 };
@@ -550,36 +552,21 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
 
     let mut bed = bed_of(&[]);
     let client = http::client().unwrap();
+    let (unanswered, expired) = ("it last listed: no answer", "timed out waiting for b");
 
-    let err = format!(
-        "{:#}",
-        bed.until_listed(
-            &client,
-            &unhealthy_gw,
-            url,
-            Instant::now() + Duration::from_millis(200),
-            "timed out waiting for b",
-            |_| false,
-        )
-        .await
-        .unwrap_err()
-    );
+    let err = timed_out_behind_an_answer(unanswered, async |deadline| {
+        bed.until_listed(&client, &unhealthy_gw, url, deadline, expired, |_| false)
+            .await
+    })
+    .await;
     assert!(err.contains("\"is_healthy\":false"), "{err}");
     assert!(err.contains("\"status\":\"pending\""), "{err}");
 
-    let err = format!(
-        "{:#}",
-        bed.until_listed(
-            &client,
-            &failing_gw,
-            url,
-            Instant::now() + Duration::from_millis(200),
-            "timed out waiting for b",
-            |_| false,
-        )
-        .await
-        .unwrap_err()
-    );
+    let err = timed_out_behind_an_answer(unanswered, async |deadline| {
+        bed.until_listed(&client, &failing_gw, url, deadline, expired, |_| false)
+            .await
+    })
+    .await;
     assert!(err.contains("HTTP 503"), "{err}");
 
     assert_eq!(last_row(r#"{"workers":[]}"#, url), "absent");

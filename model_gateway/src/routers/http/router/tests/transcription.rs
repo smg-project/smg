@@ -1,27 +1,20 @@
-//! The multipart transcription route over a pool that holds workers of
-//! data-parallel ranks.
+//! The multipart transcription route over a pool that holds workers of data-parallel ranks.
 //!
-//! A form names no rank to its worker, so the route hands the placement the
-//! model's HTTP pool whole: a worker that registered a rank takes a
-//! transcription like a plain one, and the form goes to its engine's own
-//! address with no rank.
+//! A form names no rank, so the route hands the placement the model's HTTP pool whole: a worker
+//! that registered a rank takes a transcription like a plain one, and the form goes to its
+//! engine's own address with no rank.
 //!
-//! A pool is a list of regular HTTP workers, each with its engine, its state
-//! and the rank and group size it registered with, if any. The route's
-//! selection is asked `ROUNDS` times the pool's size: a rotation walks every
-//! worker it may take, and a pool over on every such worker, steered by a
-//! draw among the fewest in flight, reaches each of them. An answer is the
-//! set of pool places a request may land on, or the route's refusal.
+//! A pool is a list of regular HTTP workers, each with its engine, state and the rank and group
+//! size it registered with, if any. The selection is asked `ROUNDS` times the pool's size: a
+//! rotation walks every worker it may take, and a pool over on every such worker, steered by a
+//! draw among the fewest in flight, reaches each of them. An answer is the set of pool places a
+//! request may land on, or the route's refusal.
 //!
-//! Each pool is asked under the classic `round_robin` policy and again with
-//! Grand Central started over the document the same settings mean: the
-//! route holds one rule and does not ask who places.
-//!
-//! The route hands on the list of the snapshot it read. A classic
-//! `round_robin` is told that list by its name and turns the list's own
-//! rotation; Grand Central keeps a list's turn with the list. So a
-//! transcription takes its turn in its model's one rotation, with the
-//! model's other requests (the last case).
+//! Each pool is asked under the classic `round_robin` policy and again with Grand Central started
+//! over the document the same settings mean: the route holds one rule and does not ask who
+//! places. A classic `round_robin` is told the snapshot's list by its name and turns that list's
+//! rotation; Grand Central keeps a list's turn with the list. So a transcription takes its turn
+//! in its model's one rotation, with the model's other requests (the last case).
 
 use std::{collections::BTreeSet, sync::Mutex};
 
@@ -48,7 +41,6 @@ const ROUNDS: usize = 16;
 /// The stand-in engine's answer to a transcription.
 const ANSWER: &str = "{\"text\":\"a transcription\"}";
 
-/// What the router holds of a worker.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     /// Ready and under its overload thresholds.
@@ -59,8 +51,8 @@ enum State {
     Down,
 }
 
-/// One worker of a pool, as it registers: its engine, by number, its state,
-/// and the rank and the group size of its registration, if it names a rank.
+/// One worker of a pool, as it registers: its engine by number, its state, and the rank and
+/// group size of its registration, if it names a rank.
 #[derive(Clone, Copy)]
 struct Member {
     engine: usize,
@@ -92,7 +84,6 @@ impl Member {
     }
 }
 
-/// Who places a request: the classic policy, or Grand Central.
 #[derive(Clone, Copy, Debug)]
 enum Placer {
     Classic,
@@ -101,13 +92,11 @@ enum Placer {
 
 const PLACERS: [Placer; 2] = [Placer::Classic, Placer::Engine];
 
-/// What the route's selection answers a pool.
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
     /// The places of the workers a request was placed on over the rounds.
     Placed(Vec<usize>),
-    /// The refusal: its status, its code, and whether it says when to come
-    /// back.
+    /// The refusal: its status, its code, and whether it says when to come back.
     Refused(u16, String, bool),
 }
 
@@ -119,15 +108,14 @@ fn refused(status: u16, code: &str, retry_after: bool) -> Answer {
     Answer::Refused(status, code.to_string(), retry_after)
 }
 
-/// A fresh pool in its members' state, under a fresh policy.
 struct Bed {
     router: Router,
     workers: Vec<Arc<dyn Worker>>,
 }
 
 impl Bed {
-    /// The pool of `members`, each engine at an address of its own that nothing
-    /// listens on, with or without `--worker-overload-shed`.
+    /// The pool of `members`, each engine at an address nothing listens on, with or without
+    /// `--worker-overload-shed`.
     async fn of(members: &[Member], shed: bool, placer: Placer) -> Self {
         let address = |engine: usize| format!("http://127.0.0.1:{}", 9500 + engine);
         Self::at(address, members, shed, placer).await
@@ -140,15 +128,15 @@ impl Bed {
         shed: bool,
         placer: Placer,
     ) -> Self {
-        // The settings of a gateway under `round_robin`, and what its start makes
-        // of them: the registry's shedding and the document Grand Central starts over.
+        // A gateway's settings under `round_robin`, and what its start makes of them: the
+        // registry's shedding and the document Grand Central starts over.
         let config = RouterConfig {
             policy: PolicyConfig::RoundRobin,
             worker_overload_shed: shed,
             ..RouterConfig::default()
         };
-        // The pool states overload by each worker's flag and reports no load, so the
-        // engine reads the flags under no load limit.
+        // The pool states overload by each worker's flag and reports no load: the engine reads
+        // the flags under no load limit.
         let document = config
             .unreported()
             .policy_document()
@@ -178,8 +166,7 @@ impl Bed {
             worker_registry.set_worker_overloaded(&worker, member.state == State::Over);
             workers.push(worker);
         }
-        // Built by the router's own constructor over a context, so a field the
-        // router gains is filled there and this file names none of them.
+        // Built by the router's own constructor, so a field the router gains is filled there.
         let context = app_context_for_tests(config, worker_registry);
         let router = Router::new(&context)
             .await
@@ -191,9 +178,8 @@ impl Bed {
         Self { router, workers }
     }
 
-    /// The route's selection for a transcription of the pool's model by the
-    /// gateway's own placer, behind attempts that were sent to `tried`. The
-    /// request's routing derives nothing.
+    /// The route's selection for a transcription of the pool's model by the gateway's own
+    /// placer, behind attempts sent to `tried`. The request's routing derives nothing.
     fn select(&self, tried: &[String]) -> Result<placement::Placed, Response> {
         let own = super::own_placer(&self.router);
         let inputs = PlacementInputs {
@@ -204,8 +190,7 @@ impl Bed {
             .select_transcription_worker(own, None, MODEL, inputs, None)
     }
 
-    /// The workers the selection placed a transcription of the pool's model on
-    /// over the rounds, or its refusal.
+    /// The workers the selection placed a transcription on over the rounds, or its refusal.
     fn answer(&self) -> Answer {
         let mut places = BTreeSet::new();
         for _ in 0..ROUNDS * self.workers.len().max(1) {
@@ -232,8 +217,7 @@ impl Bed {
     }
 }
 
-/// Asks the pool of `members` under each placer in turn, and holds each
-/// answer to `expected`.
+/// Holds the answer under each placer to `expected`.
 async fn expect(members: &[Member], shed: bool, expected: &Answer) {
     for placer in PLACERS {
         let answer = Bed::of(members, shed, placer).await.answer();
@@ -241,8 +225,8 @@ async fn expect(members: &[Member], shed: bool, expected: &Answer) {
     }
 }
 
-/// A model whose HTTP workers are the ranks of one engine, or whose one worker
-/// is a group of one, is served: each rank's worker takes its turn.
+/// A model whose workers are the ranks of one engine, or whose one worker is a group of one, is
+/// served.
 #[tokio::test]
 async fn a_pool_of_rank_workers_alone_takes_a_transcription() {
     let two = [ranked(0, 0, 2), ranked(0, 1, 2)];
@@ -251,16 +235,12 @@ async fn a_pool_of_rank_workers_alone_takes_a_transcription() {
     expect(&one, false, &placed(&[0])).await;
 }
 
-/// Where plain and rank workers share a model, every one of them takes
-/// transcriptions.
 #[tokio::test]
 async fn a_rank_worker_beside_plain_ones_takes_its_share() {
     let mixed = [plain(0), ranked(1, 0, 2), ranked(1, 1, 2), plain(2)];
     expect(&mixed, false, &placed(&[0, 1, 2, 3])).await;
 }
 
-/// A plain worker that is not ready beside free rank workers leaves the request
-/// to the rank workers.
 #[tokio::test]
 async fn a_plain_worker_that_is_down_leaves_the_request_to_the_rank_workers() {
     let pool = [
@@ -271,8 +251,8 @@ async fn a_plain_worker_that_is_down_leaves_the_request_to_the_rank_workers() {
     expect(&pool, false, &placed(&[1, 2])).await;
 }
 
-/// A plain worker over its thresholds yields to a free rank's worker, shedding
-/// or not: this pool is not over on every worker.
+/// A plain worker over its thresholds yields to a free rank's worker, shedding or not: this pool
+/// is not over on every worker.
 #[tokio::test]
 async fn a_plain_worker_over_its_thresholds_yields_to_a_free_rank_worker() {
     let pool = [plain(0).state(State::Over), ranked(1, 0, 1)];
@@ -281,9 +261,9 @@ async fn a_plain_worker_over_its_thresholds_yields_to_a_free_rank_worker() {
     }
 }
 
-/// Over rank workers alone: no worker ready is 503 `no_available_workers`, and all over
-/// with shedding on is 503 `worker_overload_protection_shed`, both with a retry hint; a
-/// model no worker serves is 404 `model_not_found`, with none.
+/// Over rank workers alone: none ready is 503 `no_available_workers`, all over with shedding on
+/// is 503 `worker_overload_protection_shed`, both with a retry hint; a model no worker serves is
+/// 404 `model_not_found`, with none.
 #[tokio::test]
 async fn the_refusals_that_stay_hold_over_rank_workers_alone() {
     let down = [
@@ -312,8 +292,8 @@ async fn the_refusals_that_stay_hold_over_rank_workers_alone() {
 async fn a_transcription_is_answered_by_the_engines_word() {
     // Judged from the pool, each would read as the 503 `no_available_workers` of a pool that
     // is down; a spec filter that keeps nobody still reads so. A model no worker serves keeps
-    // its 404 under each. The gateway's own selection has no like case for the 501 and the 500:
-    // it reads no spec and has no engine to refuse.
+    // its 404 under each. The gateway's own selection has no case like the 501 and the 500: it
+    // reads no spec and has no engine to refuse.
     const ONE: &[Member] = &[plain(0)];
     const TWO: &[Member] = &[plain(0), plain(1)];
     let answer = |refusing: Refusing, members: &'static [Member]| async move {
@@ -338,8 +318,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
         assert_eq!(answer(refusing, &[]).await, unserved, "{refusing:?}");
     }
 
-    // The refusal's line names the filter that kept nobody; the client reads the
-    // route's own words.
+    // The refusal's line names the filter that kept nobody; the client reads the route's words.
     let bed = Bed::of(ONE, false, Placer::Classic).await;
     Refusing::Nobody.single_on(&bed.router.policy_registry);
     let refusal = bed.select(&[]).expect_err("no worker passes the filter");
@@ -382,8 +361,8 @@ async fn a_transcription_is_answered_by_the_engines_word() {
 /// What the stand-in engine was sent: each request's path and body.
 type Sent = Arc<Mutex<Vec<(String, Bytes)>>>;
 
-/// A stand-in engine that answers a transcription with [`ANSWER`] and keeps
-/// what it was sent. Returns its address.
+/// A stand-in engine that answers a transcription with [`ANSWER`] and keeps what it was sent.
+/// Returns its address.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -413,8 +392,8 @@ async fn spawn_engine() -> (String, Sent) {
     (format!("http://{addr}"), sent)
 }
 
-/// A transcription placed on a rank's worker is sent to its engine's own address
-/// as a form that names no rank; the answer is relayed.
+/// A transcription placed on a rank's worker goes to its engine's own address as a form that
+/// names no rank; the answer is relayed.
 #[tokio::test]
 async fn a_transcription_on_a_rank_worker_reaches_its_engine_with_no_rank() {
     const REQUESTS: usize = 4;
@@ -468,9 +447,9 @@ async fn a_transcription_on_a_rank_worker_reaches_its_engine_with_no_rank() {
     }
 }
 
-/// How many workers chat requests and transcriptions each land on, in turn over four
-/// free workers under `round_robin`, four of each. In one rotation a kind takes every
-/// other turn and lands on two workers; in a rotation of its own it would walk all four.
+/// How many workers chat requests and transcriptions each land on, over four free workers
+/// under `round_robin`, four of each. In one rotation a kind takes every other turn and lands
+/// on two workers; in a rotation of its own it would walk all four.
 fn kinds_spread(bed: &Bed) -> (usize, usize) {
     let at = |url: &str| {
         bed.workers
@@ -488,8 +467,6 @@ fn kinds_spread(bed: &Bed) -> (usize, usize) {
     (chats.len(), forms.len())
 }
 
-/// A transcription takes its turn in its model's one rotation, with the
-/// model's other requests, whoever places.
 #[tokio::test]
 async fn a_transcription_takes_its_turn_in_its_models_rotation() {
     let pool = [plain(0), plain(1), plain(2), plain(3)];

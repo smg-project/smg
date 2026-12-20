@@ -35,9 +35,9 @@ pub trait HeaderRead {
     /// Return the value if present. The caller supplies a lowercase name.
     fn header(&self, name: &str) -> Option<&[u8]>;
 
-    /// The engine parses HTTP header names once at spec application. Override this
-    /// to avoid parsing again per request. The default calls [`Self::header`] with
-    /// lowercase text. Non-HTTP names go directly to that method as written.
+    /// The engine parses HTTP header names once at spec application. Override to skip
+    /// re-parsing the name per request. The default calls [`Self::header`]
+    /// with lowercase text; non-HTTP names go to that method as written.
     fn header_by(&self, name: &http::HeaderName) -> Option<&[u8]> {
         self.header(name.as_str())
     }
@@ -140,10 +140,9 @@ impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
     }
 }
 
-/// Index headers by position in the view (at most 256). Use `own` first,
-/// falling back to the request header only if its value is UTF-8; non-UTF-8
-/// presence is tracked in the bitset so [`ShownRead`] distinguishes invalid
-/// UTF-8 from absence.
+/// Index headers by position in the view (at most 256). Use `own` first, then the request
+/// header only if its value is UTF-8; the bitset marks non-UTF-8 headers so [`ShownRead`]
+/// tells invalid UTF-8 from absence.
 #[inline]
 pub(super) fn shown<'a>(
     spec: &AppliedSpec,
@@ -307,11 +306,11 @@ pub struct PlaceRequest<'a> {
     /// A routing source when the spec names it. First choice for sample lookup
     /// (see [`InProcess::explained`](super::InProcess::explained)).
     pub request_id: Option<&'a str>,
-    /// Host id read only for sampling when the request id is absent or empty.
-    /// It supplies no routing value and no lease holds it.
+    /// Host id for sampling only, used when the request id is absent or empty. It supplies
+    /// no routing value and no lease holds it.
     pub explain_id: Option<&'a str>,
-    /// Lowercase header name for sampling. Read only when sampling is enabled,
-    /// the request id is empty or absent and [`Self::explain_id`] is unset.
+    /// Lowercase header name for sampling, read only when sampling is enabled, the request
+    /// id is empty or absent and [`Self::explain_id`] is unset.
     pub explain_id_header: Option<&'a str>,
     /// With `issue_session_id`, try this last when no other source supplied a key.
     /// Without it a keyless request stays keyless. See [`IssuedSession`].
@@ -349,8 +348,8 @@ pub struct PlaceRequest<'a> {
     /// - If the pending decision is restricted to a rule's prefills because it took
     ///   no decode, keep the rule's shed instead.
     pub budget_micros: u32,
-    /// Set for another ask on the same attempt without a ticket, e.g. after waiting
-    /// for prefill room. Skip limit charges, admission checks and counts, and holds.
+    /// Another ask on the same attempt without a ticket, e.g. after waiting for prefill room.
+    /// Skips limit charges, admission checks, counts and holds.
     pub asked_again: bool,
     /// Why the controller did not place this request. Count a local placement at send.
     #[cfg(feature = "follower")]
@@ -362,9 +361,9 @@ pub struct PlaceRequest<'a> {
     /// - Book a named decode with prefill, whether one or both sides name workers.
     ///   A later decision would use the pair's routing value.
     /// - Book both if the decode must take images (`decode_images` or references with
-    ///   images or video). A later decode decision lacks image facts.
-    /// - Also book both when items leave vision or reference processing to encoders.
-    ///   A later decision would impose that demand on the decode.
+    ///   images or video), since a later decode decision lacks image facts, or when items
+    ///   leave vision or reference processing to encoders, since a later decision would impose
+    ///   that demand on the decode.
     pub decode_again: bool,
     /// Set when your guard counts this request in flight on the first decode during
     /// a later decode decision. Otherwise the counts stand. The first decision ignores it.
@@ -372,8 +371,8 @@ pub struct PlaceRequest<'a> {
     /// - Subtract one in flight only from that id in the current list. Leave its
     ///   session key count unchanged. See [`crate::engine::Constraints::counted_on_decode`].
     /// - Subtract one from that decode's count for the key only if the key matches the
-    ///   guard's, assumed to be the first decision's key.
-    /// - If your guard uses another key, pass it to `Placed::decode_again` for that key.
+    ///   guard's, assumed to be the first decision's key; for another key, pass it to
+    ///   `Placed::decode_again`.
     /// - When `Placement::decode_again_keyed` returns a new key, raise its count before
     ///   lowering the old one, even if the decode stays put.
     pub counted_on_decode: bool,
@@ -388,39 +387,34 @@ pub struct PlaceRequest<'a> {
     pub ring: Option<&'a dyn LentRing>,
     /// See [`InProcess::place`](super::InProcess::place) for [`WorkerRule`] checks on
     /// picks, prompt writes and retries. For encode requests check the pair, never encoders.
-    ///
-    /// For unnamed singles under a turn-taking picker or a scorer ordering by its rows,
-    /// check the whole list before deciding, except for the draw below. Include workers
-    /// off the request's wire. Use the matched profile when binding depends on facts.
-    /// If the rule rejects every worker on a nonempty list, shed under `admits` unless
-    /// no worker meets the demands. In that case the decision supplies the refusal.
-    /// Narrowing a list restricts turns and scores to the accepted places. Recheck the pick.
-    /// See `place::single::ruled` for when round-robin can still use one pick.
-    ///
-    /// A plain first attempt without a budget may skip that list check if every single
-    /// place draws two, the list has at least 16 workers and none has multiple ranks.
-    /// Check drawn workers even if unready. Skip refusals and use a successful pick
-    /// without rechecking. A draw that runs out falls back to the list. Earlier misses
-    /// or selective rules on that list can lead to probes or skipped draws even for
-    /// other rules. See `PoolMembers::ruled_draw_behind` and `ruled_draw_out` for the
-    /// probe and backoff rules. These thresholds can change.
-    ///
-    /// After a refused single pick, built-in `passthrough` can continue in order through
-    /// the first admitted eligible worker, checking each subsequent worker once, ready
-    /// or not. Sampling, lease notifications, held places or binding labels preclude
-    /// this shortcut (`place::asks_on`).
-    ///
-    /// For unnamed pairs, check stated prefills before decodes if any possible side
-    /// profile (including a canary) takes turns or orders that side's rows under a
-    /// picker that doesn't draw two. Respect hard demands and [`RuleCell`]. When the
-    /// rule takes workers on both lists and a prefill can pair, a first shed or wait
-    /// stands. If no first pick can be sent, recheck the accepted places.
-    ///
-    /// If the rule leaves no prefill with a partner or rejects every decode,
-    /// decide on the original lists before rechecking both. This first decision
-    /// takes no list turn, as when the rule alone leaves no prefill to count or
-    /// open a named pair. Built-in round-robin uses a separate rotation here.
-    /// A later placement among accepted workers takes a normal turn.
+    /// # Invariants
+    /// - Unnamed singles under a turn-taking picker or a scorer ordering by its rows: check
+    ///   the whole list before deciding, except for the draw below, including workers off the
+    ///   request's wire. Use the matched profile when binding depends on facts. If the rule
+    ///   rejects every worker on a nonempty list, shed under `admits` unless no worker meets
+    ///   the demands; then the decision supplies the refusal. Narrowing a list restricts
+    ///   turns and scores to the accepted places. Recheck the pick. See
+    ///   `place::single::ruled` for when round-robin can still use one pick.
+    /// - A plain first attempt without a budget may skip that list check if every single
+    ///   place draws two, the list has at least 16 workers and none has multiple ranks. Check
+    ///   drawn workers even if unready; skip refusals and use a successful pick without
+    ///   rechecking. A draw that runs out falls back to the list. Earlier misses or selective
+    ///   rules on that list can lead to probes or skipped draws even for other rules (see
+    ///   `PoolMembers::ruled_draw_behind` and `ruled_draw_out`). These thresholds can change.
+    /// - After a refused single pick, built-in `passthrough` can continue in order through
+    ///   the first admitted eligible worker, checking each subsequent worker once, ready or
+    ///   not. Sampling, lease notifications, held places or binding labels preclude this
+    ///   shortcut (`place::asks_on`).
+    /// - Unnamed pairs: check stated prefills before decodes if any possible side profile
+    ///   (including a canary) takes turns or orders that side's rows under a picker that
+    ///   doesn't draw two. Respect hard demands and [`RuleCell`]. When the rule takes workers
+    ///   on both lists and a prefill can pair, a first shed or wait stands. If no first pick
+    ///   can be sent, recheck the accepted places.
+    /// - If the rule leaves no prefill with a partner or rejects every decode, decide on the
+    ///   original lists before rechecking both. This first decision takes no list turn, as
+    ///   when the rule alone leaves no prefill to count or open a named pair. Built-in
+    ///   round-robin uses a separate rotation here. A later placement among accepted workers
+    ///   takes a normal turn.
     pub admits: Option<WorkerRule<'a>>,
     /// Optional [`RuleCell`] for list checks before a decision. Without one each
     /// applicable request checks the lists afresh.
@@ -454,8 +448,8 @@ pub struct PlaceRequest<'a> {
 }
 
 impl<'a> PlaceRequest<'a> {
-    /// A first attempt with only the resolved model and lists. All optional facts,
-    /// flags, counters and output cells start absent, false or zero.
+    /// A first attempt with only the resolved model and lists: everything else starts absent,
+    /// false or zero.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -661,15 +655,13 @@ impl PlaceRequest<'_> {
     }
 }
 
-/// A lookup using these facts must agree with the made request. Measure prompt
-/// size in token ids, otherwise bytes. Neither character counts nor block hashes
-/// are needed for that size.
-///
-/// [`super::made::Made::matched`] adds view headers and, for uncached-token estimates,
-/// inputs from the hashed prompt. Early draws and picks require a spec without estimate
-/// matches; models whose bindings read view headers attach them on demand.
-/// When priorities apply and no call made a band, substitute [`PlaceRequest::stated_band`].
-/// Binding lookup applies the tenant cap.
+/// A lookup using these facts must agree with the made request. Prompt size is in token
+/// ids, otherwise bytes; that size needs neither character counts nor block hashes.
+/// [`super::made::Made::matched`] adds view headers and, for
+/// uncached-token estimates, inputs from the hashed prompt. Early draws and picks require
+/// a spec without estimate matches; models whose bindings read view headers attach them on
+/// demand. With priorities and no made band, substitute
+/// [`PlaceRequest::stated_band`]; binding lookup applies the tenant cap.
 #[inline]
 pub(super) fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     let prompt = request.prompt;

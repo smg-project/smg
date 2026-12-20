@@ -669,7 +669,6 @@ fn a_served_decode_call_on_another_decode_takes_the_keys_pin_with_it() {
         let other = pairs_of(&again)[0].1;
         assert_ne!(other, first, "pair {n}: the call names the other decode");
         let (side, _) = issued.expect("a pick's issue");
-        // On refusal the call loses its new claim even if the decode was released first.
         let (verdict, called) = match older {
             Some(_) => (SessionVerdict::Pinned, held),
             None => (SessionVerdict::Claimed(other), Some([first, other])),
@@ -687,6 +686,8 @@ fn a_served_decode_call_on_another_decode_takes_the_keys_pin_with_it() {
         );
         let left = match ends {
             Ends::Refused | Ends::DecodeReleasedFirst => {
+                // Either path withdraws the call's claim and leaves the first. A decode-side
+                // release withdraws it at that release.
                 if ends == Ends::DecodeReleasedFirst {
                     refused(&prefill, proto::Side::Decode);
                     assert_eq!(

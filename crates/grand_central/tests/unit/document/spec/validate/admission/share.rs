@@ -87,6 +87,7 @@ fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
         assert_eq!(kept(document, StageRegistry::builtin()), (false, true));
         let stating = StageRegistry::builtin().stating_hosts();
         assert_eq!(kept(document, stating), (true, false));
+        // Reading no share, a host builds it at the whole too, but does not hold that it is alone.
         let unread = StageRegistry::builtin().reading_no_share();
         assert_eq!(kept(document, unread), (false, false));
         let unread = StageRegistry::builtin().reading_no_share().stating_hosts();

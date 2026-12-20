@@ -5,7 +5,7 @@ use serde_json::json;
 use super::*;
 use crate::bed::{
     controller::Controller,
-    tests::{bed_of, writing},
+    tests::{bed_of, timed_out_behind_an_answer, writing},
     topology::WorkerPlace,
 };
 
@@ -229,21 +229,24 @@ expect: [{ answers: { of: read, status: 200 } }]
 async fn a_gateway_of_grpc_workers_is_not_up_before_it_answers_ready() {
     let urls = ["grpc://127.0.0.1:7001".to_string()];
     let list = json!({ "workers": [{ "url": urls[0], "is_healthy": true }] }).to_string();
-    let gateway = writing(move |number| match number {
-        0 => format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
-            list.len()
-        ),
-        _ => "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-            .to_string(),
-    });
+    let listed = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
+        list.len()
+    );
+    let busy = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     let mut bed = bed_of(&[]);
     let client = http::client().unwrap();
-    let deadline = Instant::now() + Duration::from_millis(300);
-    let waited = bed
-        .until_serves(&client, &gateway, &urls, true, None, deadline)
-        .await;
-    let refused = format!("{:#}", waited.unwrap_err());
+    // A gateway for each wait: only the first answer of one is the list.
+    let refused = timed_out_behind_an_answer("/workers not ready", async |deadline| {
+        let listed = listed.clone();
+        let gateway = writing(move |number| match number {
+            0 => listed.clone(),
+            _ => busy.to_string(),
+        });
+        bed.until_serves(&client, &gateway, &urls, true, None, deadline)
+            .await
+    })
+    .await;
     assert!(refused.contains("/readiness not ready"), "{refused}");
 }
 

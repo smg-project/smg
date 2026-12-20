@@ -1,6 +1,6 @@
-//! `X-SMG-Target-Worker` is a zero-based index into the supplied workers. Placement
-//! counts workers available on arrival, except that its all-vetoed fallback serves the
-//! pool without reading the header.
+//! `X-SMG-Target-Worker` is a zero-based index into the supplied workers. Placement's index
+//! counts only the workers available on arrival, so an index past them misses.
+//! Placement's all-vetoed fallback serves the pool without reading the header.
 //!
 //! `X-SMG-Routing-Key` provides session affinity. Implicit keys must identify a client
 //! or session. `authorization` can identify a whole tenant or service account, so hashing

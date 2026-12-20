@@ -349,7 +349,7 @@ fn presets_with_no_cell<'p>(table: &Table, shipped: &[&'p str]) -> Vec<&'p str> 
 /// A gate holds the cells that exist: a preset with no cell gets slower unseen.
 #[test]
 fn every_shipped_preset_runs_as_its_own_document_by_a_placing_call() {
-    let presets = include_str!("../../../../grand_central/src/document/spec/presets.rs");
+    let presets = include_str!("../../../../grand_central/src/names.rs");
     let (_, list) = presets
         .split_once("pub const PRESETS")
         .expect("the presets' list");
@@ -438,6 +438,27 @@ fn a_cell_states_the_sizes_outside_which_its_bench_refuses_a_pool() {
             numbered.then_some(1_024)
         };
         assert_eq!(cell.largest_size.map(u64::from), largest, "{}", cell.name);
+    }
+}
+
+/// A count follows no layout only while the bench compares short strings by its own routine.
+/// `tests/test_layout.py` reads a built bench, and this the source every build takes.
+#[test]
+fn the_in_process_bench_defines_its_own_compare_of_short_strings() {
+    let loaded = concat!(
+        "#[cfg(all(\n",
+        "    target_os = \"linux\",\n",
+        "    target_env = \"gnu\",\n",
+        "    not(target_feature = \"crt-static\")\n",
+        "))]\n",
+        "#[path = \"common/short_compare.rs\"]\n",
+        "mod short_compare;",
+    );
+    assert!(BENCH.contains(loaded));
+    let routine = include_str!("../../../../grand_central/benches/common/short_compare.rs");
+    for name in ["memcmp", "bcmp"] {
+        let defined = format!("#[no_mangle]\nunsafe extern \"C\" fn {name}(");
+        assert!(routine.contains(&defined), "{name}");
     }
 }
 

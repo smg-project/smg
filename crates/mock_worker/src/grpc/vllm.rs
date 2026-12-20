@@ -58,19 +58,16 @@ pub(super) fn recorded_model() -> Option<super::RecordedModel> {
     })
 }
 
-/// What a `Generate` request asks beyond its prompt, under the names every
-/// wire's recorded lines use (`recorded.asked`): the recorder writes it and a
-/// replay keys on it ([`script::ask_fold`]). A media item reads as its
-/// content hash, a batch that states no hash as the one item with no hash
-/// it counts for, at its place, and a media reference as the fold of its
-/// modality and URL whatever its length, with its per-item hints when it
-/// carries some ([`media_id`]): a reference can carry a credential, and a
-/// record file keeps what this returns. A reference without hints folds as
-/// it did before hints existed. A constraint started at the first token
-/// (where the request has a constraint, as the engine reads it) and the chat
-/// template's kwargs (the value they parse to, so their spelling moves no
-/// key; text that does not parse keys as itself) are part of it only where the
-/// request sets them, so a request that sets neither keeps its key.
+/// What a `Generate` request asks beyond its prompt, under the names every wire's recorded lines
+/// use (`recorded.asked`): the recorder writes it and a replay keys on it ([`script::ask_fold`]). A
+/// media item reads as its content hash, a batch that states no hash as the one item with no hash
+/// it counts for, at its place, and a media reference as the fold of its modality and URL whatever
+/// its length, with its per-item hints when it carries some ([`media_id`]): a reference can carry a
+/// credential, and a record file keeps what this returns. A reference without hints keeps the fold
+/// it had without them. A constraint started at the first token (where the request has a
+/// constraint, as the engine reads it) and the chat template's kwargs (the value they parse to, so
+/// their spelling moves no key; text that does not parse keys as itself) are part of it only where
+/// the request sets them, so a request that sets neither keeps its key.
 pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
     use vllm::sampling_params::Constraint;
     let batches = || request.mm_inputs.iter().chain(&request.extra_mm_inputs);
@@ -191,12 +188,10 @@ impl VllmEngine for MockScheduler {
         let traceparent = super::trace_context(request.metadata());
         let mut req = request.into_inner();
         let asked = script::recorded().then(|| asked(&req));
-        // An encode worker answers the encoder's completion alone: nothing
-        // reaches the core and no script is read, but the realistic engine's
-        // fault and admission hooks apply as to the prefill role, and the
-        // request counts in flight until its completion is out. The
-        // completion's own checks come first, as the prefill role checks its
-        // input before the hooks: a request sent to the wrong pool is refused
+        // An encode worker answers the encoder's completion alone: nothing reaches the core and no
+        // script is read, but the realistic engine's fault and admission hooks apply as to the
+        // prefill role, and the request counts in flight until its completion is out. The
+        // completion's own checks come first, so a request sent to the wrong pool is refused
         // without spending an armed fault.
         if self.cfg.role == Some(Role::Encode) {
             let in_flight = InFlight::enter_on(&self.in_flight);
@@ -464,13 +459,10 @@ impl VllmEngine for MockScheduler {
             pairing_protocol: self.cfg.pairing_protocol.clone().unwrap_or_default(),
             ..Default::default()
         };
-        // A disaggregated worker advertises its role as this wire's servicer
-        // does: the connector of the KV handoff and its side of it (the
-        // prefill side produces, the decode side consumes), and the connector
-        // of the encoder-cache handoff and its side of it (an encode worker
-        // produces, a prefill worker consumes; a decode worker takes no
-        // part). The rendezvous port is the operator's to tell the gateway,
-        // as for the engine.
+        // A disaggregated worker advertises its role as this wire's servicer does: the KV handoff's
+        // connector and side (prefill produces, decode consumes) and the encoder-cache handoff's
+        // connector and side (encode produces, prefill consumes; a decode worker takes no part).
+        // The rendezvous port is the operator's to tell the gateway, as for the engine.
         if let Some(role) = self.cfg.role {
             let kv_role = match role {
                 Role::Prefill => Some("kv_producer"),
@@ -645,17 +637,14 @@ fn media_taken(req: &vllm::GenerateRequest) -> [(Media, usize); 3] {
     taken
 }
 
-/// An encode worker's answer to a `Generate`: the encoder's token-less
-/// completion the gateway consumes (`finish_reason` stop, no output), with
-/// the media identity (the prompt ids as sent, one hash per media item under
-/// its placeholder) and one encoder-cache transfer handle per hash in the
-/// pull connector's shape (`peer_host`, `peer_port`, `size_bytes`). The
-/// hashes are the request's own for router-preprocessed batches, whose
-/// tensors the identity drops, and a digest of each reference's URL for
-/// media references, so a repeated image repeats its hash and its handle.
-/// A request without transfer parameters, or without a media item, is
-/// refused: the gateway sends such a request to a worker it did not select
-/// as an encoder.
+/// An encode worker's answer to a `Generate`: the encoder's token-less completion the gateway
+/// consumes (`finish_reason` stop, no output), with the media identity (the prompt ids as sent, one
+/// hash per media item under its placeholder) and one encoder-cache transfer handle per hash in the
+/// pull connector's shape (`peer_host`, `peer_port`, `size_bytes`). Hashes are the request's own
+/// for router-preprocessed batches, whose tensors the identity drops, and a digest of each
+/// reference's URL for media references, so a repeated image repeats its hash and handle. A request
+/// without transfer parameters, or without a media item, is refused: the gateway sends it to a
+/// worker it did not select as an encoder.
 fn encoder_completion(
     cfg: &Config,
     port: u16,
@@ -946,10 +935,8 @@ mod tests {
         frames
     }
 
-    /// A scripted answer streams as this wire's chunks (one per token, the
-    /// running count on each) and ends with its completion; the logprobs
-    /// ride along with the alternatives the sampling params ask for, and
-    /// the matched stop text comes back in the proto's `oneof`.
+    /// A scripted answer streams as chunks (one per token, running count on each) and ends with its
+    /// completion; logprobs carry the asked alternatives, the matched stop text the `oneof`.
     #[tokio::test]
     async fn a_scripted_answer_takes_this_wires_shape() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_201);
@@ -1045,11 +1032,8 @@ mod tests {
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
     }
 
-    /// A call on this wire that takes a scripted answer leaves what it asked
-    /// under its worker ([`script::asked`]): the choices as the request names
-    /// them (`n`), its token limit (`max_tokens`), the stream flag and the
-    /// top logprobs as it names them (`logprobs`: -1 here, every
-    /// alternative); this proto has no ids to score.
+    /// A scripted call leaves its ask under its worker ([`script::asked`]): `n`, `max_tokens`, the
+    /// stream flag and `logprobs` (-1: every alternative); this proto has no ids to score.
     #[tokio::test]
     async fn a_scripted_call_leaves_what_it_asked() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_474);
@@ -1108,9 +1092,8 @@ mod tests {
         assert_eq!(asked[0]["traceparent"], traceparent, "vLLM");
     }
 
-    /// A call is kept as it takes its answer, beside the hit: one whose
-    /// scripted text cannot go on the wire (no tokenizer is loaded here) is
-    /// refused, and what it asked stands under its worker all the same.
+    /// A call is kept as it takes its answer: one whose scripted text cannot go on the wire (no
+    /// tokenizer is loaded) is refused, and its ask stands under its worker.
     #[tokio::test]
     async fn a_scripted_call_refused_at_the_encoding_is_kept() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_476);
@@ -1162,9 +1145,8 @@ mod tests {
         assert_eq!(refused.code(), Code::InvalidArgument);
     }
 
-    /// A pinned request runs on its rank's engine, a pin past the ranks is
-    /// refused as the servicers refuse it, and the width is this wire's
-    /// `data_parallel_size`.
+    /// A pinned request runs on its rank's engine, a pin past the ranks is refused as the servicers
+    /// refuse it, and the width is `data_parallel_size`.
     #[tokio::test]
     async fn a_pinned_request_runs_on_its_rank_and_the_info_carries_the_width() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -1234,12 +1216,8 @@ mod tests {
         assert_eq!((one.dp_rank_count, one.loads[0].dp_rank), (1, 1));
     }
 
-    /// A decode worker on this wire refuses a request without the connector
-    /// parameters the gateway sets for the pair, as the HTTP wire refuses a
-    /// request without its `bootstrap_room`. A prefill worker takes one: the
-    /// gateway names the pair to the decode side, and relays the parameters
-    /// to the prefill under some connectors alone. With either form of them
-    /// (the JSON, the typed host and port) both sides answer.
+    /// A decode worker refuses a request without the pair's connector parameters, as HTTP without
+    /// `bootstrap_room`; a prefill worker takes one; both answer with either form.
     #[tokio::test]
     async fn a_decode_worker_refuses_a_request_without_its_kv_transfer_params() {
         for (role, port) in [(Role::Prefill, 65_215), (Role::Decode, 65_216)] {
@@ -1289,11 +1267,8 @@ mod tests {
         }
     }
 
-    /// A typed pair that names no host or no port is refused as that pair,
-    /// not as a missing `kv_transfer_params_json`: the legacy connector path
-    /// sends the typed pair, so an unresolved bootstrap host there reads under
-    /// its own field, with the port as the wire carried it. The prefill side
-    /// takes it, as it takes a request without the parameters.
+    /// A typed pair naming no host or no port is refused as that pair, not as a missing
+    /// `kv_transfer_params_json` (the legacy connector path sends it); the prefill side takes it.
     #[tokio::test]
     async fn an_emptied_typed_pair_is_refused_under_its_own_field() {
         let (decode, _stop) = MockScheduler::for_tests(
@@ -1370,12 +1345,8 @@ mod tests {
         );
     }
 
-    /// A prefill worker answers the prompt side's completion alone and
-    /// advertises its roles as this wire's servicer does: the KV connector
-    /// and the producer side of that handoff, the encoder-cache connector and
-    /// the consumer side of that one; a decode worker the KV consumer side
-    /// alone; an encode worker the encoder-cache producer side alone; a
-    /// regular worker none of them.
+    /// A worker advertises its roles as the servicer does: prefill the KV producer and
+    /// encoder-cache consumer, decode the KV consumer, encode the encoder-cache producer.
     #[tokio::test]
     async fn the_roles_are_advertised_as_kv_role_behind_the_connector() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -1490,14 +1461,8 @@ mod tests {
         assert!(!info.supports_ec_transfer && info.ec_role.is_empty());
     }
 
-    /// An encode worker answers the encoder's completion alone, in the shape
-    /// the gateway's encode stage consumes: no output, `stop`, the prompt
-    /// ids as sent, one hash per media item under its placeholder, and one
-    /// pull-connector handle per hash naming this worker's address. A
-    /// reference's hash is a digest of the reference, so a repeated image
-    /// repeats it; a router-preprocessed batch keeps its own hashes and
-    /// loses its tensors. A request without transfer parameters or without
-    /// a media item is refused.
+    /// An encode worker answers the encoder's completion alone, as the encode stage consumes it (a
+    /// hash and a handle per item); no transfer parameters or media is refused.
     #[tokio::test]
     async fn an_encode_worker_answers_the_encoder_completion_with_a_handle_per_item() {
         let (encode, _stop) = MockScheduler::for_tests(
@@ -1689,9 +1654,8 @@ mod tests {
         );
     }
 
-    /// The admin fan-out's three RPCs on this wire call the core's answers:
-    /// the flush succeeds, a profiling run starts and stops with one trace
-    /// file in the requested directory, and a second stop is refused.
+    /// The admin fan-out's three RPCs call the core's answers: the flush succeeds, profiling starts
+    /// and stops with one trace file in the requested directory, a second stop is refused.
     #[tokio::test]
     async fn the_admin_fan_out_rpcs_answer_on_this_wire() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_208);
@@ -1740,9 +1704,8 @@ mod tests {
         assert!(!again.success, "a stop with no run in progress is refused");
     }
 
-    /// The served worker answers this wire's health check and names its
-    /// service on the standard health service; the other wires' checks are
-    /// unimplemented there, which is how the gateway tells the runtime.
+    /// The served worker answers this wire's health check, naming its service on the health
+    /// service; other wires' checks are unimplemented, which tells the gateway the runtime.
     #[tokio::test]
     async fn the_served_worker_answers_this_wires_health_check_alone() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1796,10 +1759,8 @@ mod tests {
         assert_eq!(unknown.code(), Code::NotFound);
     }
 
-    /// A regular worker started with `--supports-vision true` reports it, and
-    /// the realistic engine keys a media item's tokens by the item's hash:
-    /// the same item is served from the cache, another item under the same
-    /// placeholder id parts the prompt at the item's first token.
+    /// With `--supports-vision true` a regular worker reports it, and its engine keys an item's
+    /// tokens by hash: same item cached, another under one id parts the prompt at its first token.
     #[tokio::test]
     async fn a_media_items_tokens_are_cached_by_the_item() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -2011,10 +1972,8 @@ mod tests {
         assert!(!image.to_string().contains("http://"), "{image}");
     }
 
-    /// An encode worker's hash of a reference folds its hints in when it
-    /// carries some, so two differently capped copies of one URL get two
-    /// handles; a reference without hints hashes as it did before hints
-    /// existed.
+    /// An encode worker's hash of a reference folds in its hints, so two differently capped copies
+    /// of one URL get two handles; a reference without hints keeps its unhinted hash.
     #[test]
     fn a_hinted_reference_hashes_apart_and_a_plain_one_as_before() {
         let reference = |hints: smg_grpc_client::MediaItemHints| {
@@ -2061,9 +2020,8 @@ mod tests {
         assert_eq!(reference_hash(&plain), format!("mock-{legacy:016x}"));
     }
 
-    /// A reference's per-item hints are part of what it asks: a hinted copy
-    /// of a URL keys apart from the plain one and from another hint, and the
-    /// plain one keys as it did before hints existed.
+    /// A reference's per-item hints are part of what it asks: a hinted copy of a URL keys apart
+    /// from the plain one and from another hint; the plain one keeps its unhinted key.
     #[test]
     fn a_hinted_reference_keys_apart_from_the_plain_copy() {
         let asked_with = |hints: smg_grpc_client::MediaItemHints| {
@@ -2115,11 +2073,8 @@ mod tests {
         );
     }
 
-    /// A constraint started at the first token and the chat template's
-    /// kwargs are part of what a request asks: each keys apart from the
-    /// request that sets neither, the start only where the request has a
-    /// constraint and the kwargs whatever their spelling; that request states
-    /// neither, as a line recorded before they were read does.
+    /// A first-token constraint start (only with a constraint) and chat-template kwargs each key
+    /// apart from a request setting neither, which states neither, as an older recorded line.
     #[test]
     fn a_first_token_grammar_and_template_kwargs_key_apart() {
         let first_token = |mut req: vllm::GenerateRequest| {
@@ -2161,12 +2116,8 @@ mod tests {
         }
     }
 
-    /// An encode worker's completion counts each media reference under its
-    /// own modality in the admin answer, and each hash of a preprocessed
-    /// batch under the batch's; under `encode_ms_per_item` the completion
-    /// waits for them: still pending at its first poll, the media counted,
-    /// its wait the cost of each times the media counted, then out. At the
-    /// default 0 it is out at its first poll.
+    /// An encode worker counts each reference and preprocessed hash by modality; under
+    /// `encode_ms_per_item` it waits the cost of each; at the default 0, at its first poll.
     #[tokio::test]
     async fn an_encode_worker_takes_its_media_at_the_cost_per_item() {
         use std::time::Duration;

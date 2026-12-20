@@ -269,9 +269,8 @@ impl Boundary {
     }
 }
 
-/// Debug names the worker's address masked: the boundary table is written whole at info, when
-/// the prefill workers are listed and around every adjustment, and an address may carry a
-/// credential.
+/// Debug names the worker's address masked: the boundary table is written whole at info, and an
+/// address may carry a credential.
 impl fmt::Debug for Boundary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Boundary")
@@ -281,9 +280,9 @@ impl fmt::Debug for Boundary {
     }
 }
 
-/// The loads of the offered workers the bucket counts, at a selection: the
-/// highest, the lowest and the least loaded worker; `None` with both loads at
-/// zero when the bucket counts none of them.
+/// The loads of the offered workers the bucket counts, at a selection: the highest, the lowest
+/// and the least loaded worker; `None` with both loads at zero when the bucket counts none of
+/// them.
 struct OfferedLoads<'a> {
     max: usize,
     min: usize,
@@ -317,13 +316,13 @@ impl Bucket {
         }
     }
 
-    /// List the prefill workers the bucket partitions the sizes over; the registration step
-    /// hands it every prefill worker again whenever a worker joins. The same set again, in any
-    /// order, is a no-op: the partition and the load counters stay. A changed set keeps the
-    /// counters of the workers that stay, starts the newcomers at zero and splits the span
-    /// [`L_MAX`] evenly among all of them, the last range open-ended, exactly as the first split
-    /// does. The even split is provisional: the next adjustment rebuilds it from the sizes seen
-    /// without waiting for the per-worker load to double ([`Self::adjust_boundary`]).
+    /// List the prefill workers the bucket partitions the sizes over; registration hands it every
+    /// prefill worker again whenever a worker joins. The same set again, in any order, is a
+    /// no-op: the partition and the load counters stay. A changed set keeps the counters of the
+    /// workers that stay, starts the newcomers at zero and splits the span [`L_MAX`] evenly among
+    /// all, the last range open-ended, as the first split does. The split is provisional: the
+    /// next adjustment rebuilds it from the sizes seen without waiting for the per-worker load
+    /// to double ([`Self::adjust_boundary`]).
     pub fn init_prefill_worker_urls(&mut self, prefill_worker_urls: Vec<String>) {
         {
             let mut urls = self.prefill_worker_urls.lock();
@@ -414,10 +413,9 @@ impl Bucket {
 
     /// Forget `url`: its place among the workers, its load counter and its range, which the
     /// previous neighbour takes over (the next one when it was first). The partition stays
-    /// contiguous until the next adjustment rebuilds it from the request sizes seen. The
-    /// reference load of the last rebuild is cleared, so that adjustment re-partitions among
-    /// the workers left instead of waiting for a per-worker load move of a factor of two.
-    /// Returns whether the bucket held it.
+    /// contiguous until the next adjustment. The reference load of the last rebuild is cleared, so
+    /// that adjustment re-partitions among the workers left without waiting for the per-worker
+    /// load to move by a factor of two. Returns whether the bucket held it.
     pub fn remove_prefill_worker_url(&mut self, url: &str) -> bool {
         let listed = {
             let mut urls = self.prefill_worker_urls.lock();
@@ -493,8 +491,8 @@ impl Bucket {
             .map(|b| b.url.clone())
     }
 
-    /// The loads of the workers of `offered` the bucket counts, read in one
-    /// pass: the highest, the lowest and the first least loaded one met.
+    /// The loads of the workers of `offered` the bucket counts, read in one pass: the highest,
+    /// the lowest and the first least loaded one met.
     fn offered_loads<'a>(&self, offered: impl Iterator<Item = &'a str>) -> OfferedLoads<'a> {
         let counted = self.chars_per_url.lock();
         let mut loads = OfferedLoads {
@@ -542,13 +540,12 @@ impl Bucket {
     /// per-worker share of the load moved by a factor of two since the last rebuild (or the
     /// membership changed). It walks the size histogram in ascending order: each worker but the
     /// last takes whole size classes until its share is reached and its range ends at the last
-    /// class it took; the last worker takes the open end, as after the first split. Every bound
-    /// is a size seen, the size after one, or the open end. A class is never split between two
-    /// workers, so with few distinct sizes the shares stay coarse. A worker stops short of its
-    /// share when the classes left are no more than the workers after it, so each owns a seen
-    /// size while classes remain, and only with fewer classes than workers does a worker own no
-    /// range until the next adjustment; the load spill of [`BucketPolicy::select_worker`] evens
-    /// the load out meanwhile.
+    /// class it took; the last takes the open end. Every bound is a size seen, the size after
+    /// one, or the open end. A class is never split between two workers, so with few distinct
+    /// sizes the shares stay coarse. A worker stops short of its share when the classes left are
+    /// no more than the workers after it, so each owns a seen size while classes remain; only
+    /// with fewer classes than workers does a worker own no range until the next adjustment, and
+    /// the load spill of [`BucketPolicy::select_worker`] evens the load out meanwhile.
     pub fn adjust_boundary(&mut self) {
         if self.request_list.is_empty() {
             return;
@@ -699,9 +696,8 @@ mod tests {
         };
         let policy = BucketPolicy::with_config(config);
 
-        // Clones alive here: the policy's own, the adjustment thread's, and this
-        // one. If the thread leaks on drop, its clone outlives the policy and the
-        // count stays above 1.
+        // Clones alive here: the policy's own, the adjustment thread's, and this one. If the
+        // thread leaks on drop, its clone outlives the policy and the count stays above 1.
         let buckets = Arc::clone(&policy.buckets);
         assert_eq!(Arc::strong_count(&buckets), 3);
 
@@ -727,21 +723,18 @@ mod tests {
 
         policy.init_prefill_worker_urls(&workers);
 
-        // === Phase S1: Construct bucket boundaries ===
-        // Requests len =33 -> Bucket 1(expected range: 0-33)
+        // Sizes 33, 34, 34 give the boundaries checked below.
         select(&policy, &workers, 33).unwrap();
-        // Two requests len =34 ->load balancing
         select(&policy, &workers, 34).unwrap();
         select(&policy, &workers, 34).unwrap();
 
         tokio::time::sleep(Duration::from_secs(11)).await;
         {
             let boundaries = boundaries(&policy, &workers);
-            // Expected Boundary: [0, 33] [34, 34] [35, MAX]
+            // [0, 33] [34, 34] [35, MAX]
             assert_eq!((boundaries[0].1[1], boundaries[1].1[1]), (33, 34));
         }
-        // === Phase S2: Validate load balancing ===
-        // Three consecutive len=33 requests (Should route to different buckets)
+        // Three consecutive len=33 requests: the first stays, the others spill apart.
         let idx_1 = select(&policy, &workers, 33).unwrap();
         let idx_2 = select(&policy, &workers, 33).unwrap();
         let idx_3 = select(&policy, &workers, 33).unwrap();
@@ -856,8 +849,8 @@ mod tests {
         select(&policy, &workers, 55).unwrap();
 
         tokio::time::sleep(Duration::from_secs(4)).await;
-        // The second set moves the per-worker share from 33 to 64, within the
-        // factor of two: the partition stays.
+        // The second set moves the share from 33 to 64, within the factor of two: the partition
+        // stays.
         {
             let boundaries = boundaries(&policy, &workers);
             assert_eq!((boundaries[0].1[1], boundaries[1].1[1]), (20, 24));
@@ -870,11 +863,10 @@ mod tests {
             .collect()
     }
 
-    /// The first phase both boundary tests start from: six requests of sizes 5, 10, 15, 20, 24
-    /// and 26 (a total of 100), the adjustment interval waited out, and the boundaries at
-    /// [0, 20], [21, 24], [25, MAX]: a share of 33. The second worker stops at 24 because the
-    /// one class left, 26, is the third worker's (an open end no seen size reaches is never
-    /// written while a class remains).
+    /// The first phase both boundary tests start from: requests of sizes 5, 10, 15, 20, 24 and
+    /// 26 (a total of 100), the interval waited out, boundaries [0, 20], [21, 24], [25, MAX]: a
+    /// share of 33. The second worker stops at 24 because the one class left, 26, is the third
+    /// worker's.
     async fn first_phase(policy: &BucketPolicy, workers: &[Arc<dyn Worker>]) {
         select(policy, workers, 5).unwrap();
         select(policy, workers, 10).unwrap();
@@ -888,10 +880,9 @@ mod tests {
         assert_eq!((boundaries[0].1[1], boundaries[1].1[1]), (20, 24));
     }
 
-    /// A policy whose boundaries adjust every three seconds while the load
-    /// balancing stays out of the way (an absolute threshold of 300
-    /// characters), over three prefill workers; asserts the initial partition
-    /// the boundary tests start from.
+    /// A policy over three prefill workers whose boundaries adjust every three seconds, with the
+    /// load balancing out of the way (an absolute threshold of 300 characters); asserts the
+    /// initial partition the boundary tests start from.
     fn adjusting_policy_over_three_prefill_workers() -> (BucketPolicy, Vec<Arc<dyn Worker>>) {
         let policy = BucketPolicy::with_config(BucketConfig {
             balance_abs_threshold: 300,

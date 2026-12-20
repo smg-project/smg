@@ -1,28 +1,22 @@
-//! A request's hard demands ([`Demands`]): what it must have of the worker
-//! that takes it, against what the worker states ([`DemandFacts`]).
+//! A request's hard demands ([`Demands`]): what it must have of the worker that takes it,
+//! against what the worker states ([`DemandFacts`]).
 //!
-//! The door keeps the demands before any stage runs, in the pass that keeps
-//! its gateway's wires. A row that fails one is no candidate: no stage, rule
-//! or plugin is shown it, and as no spec writes a filter for a demand, none
-//! can leave one out. A route's own rule is its caller's and stands outside
-//! the door: the call that places a request in a host's own process may ask
-//! it of a worker that fails a demand (`PlaceRequest::admits`).
+//! The door keeps the demands before any stage runs, in the pass that keeps its gateway's wires.
+//! A row that fails one is no candidate: no stage, rule or plugin is shown it, and as no spec
+//! writes a filter for a demand, none can leave one out. A route's own rule is its caller's and
+//! stands outside the door: the call that places a request in a host's own process may ask it of
+//! a worker that fails a demand (`PlaceRequest::admits`).
 //!
-//! A worker's facts are stated by its registration: whether it takes images
-//! is a bit on its row, as its host states it
-//! ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)), and the rest
-//! ([`WorkerFacts::demand_facts`](crate::store::WorkerFacts::demand_facts))
-//! stand in a column beside its pool's rows. The engine compares the two
-//! sides and derives nothing: it names no label and no runtime. A request
-//! that demands nothing reads no column and pays one test.
+//! A worker's facts are stated by its registration: whether it takes images is a bit on its row,
+//! as its host states it ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)), and the
+//! rest ([`WorkerFacts::demand_facts`](crate::store::WorkerFacts::demand_facts)) stand in a
+//! column beside its pool's rows. The engine compares the two sides and derives nothing: it
+//! names no label and no runtime.
 //!
-//! A pool the demands leave nobody is shed with no endpoint. Each row is
-//! judged by the first demand it fails, in [`UnmetDemand`]'s order, and the
-//! pool is shed under the stage ([`UnmetDemand::stage`]) of the last of
-//! those: where a host cuts a pool one demand after another, the demand that
-//! took its last worker.
-//!
-//! [`Demands::held_by`] lives in `engine/view.rs`, [`UnmetDemand::stage`] in `engine/decision.rs`.
+//! A pool the demands leave nobody is shed with no endpoint. Each row is judged by the first
+//! demand it fails, in [`UnmetDemand`]'s order, and the pool is shed under the stage
+//! ([`UnmetDemand::stage`]) of the last of those: where a host cuts a pool one demand after
+//! another, the demand that took its last worker.
 
 /// Where a request's media by reference may be processed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,25 +25,22 @@ pub enum References {
     /// The request carries no media by reference.
     #[default]
     None,
-    /// By a worker that processes media by reference, whichever pipeline
-    /// it runs.
+    /// By a worker that processes media by reference, whichever pipeline it runs.
     Any,
-    /// By a worker that processes it by the pipeline of the caller that
-    /// registered it, and by no other.
-    Caller,
-    /// By a worker that processes it by a pipeline of its own, and by no
+    /// By a worker that processes it by the pipeline of the caller that registered it, and by no
     /// other.
+    Caller,
+    /// By a worker that processes it by a pipeline of its own, and by no other.
     Worker,
 }
 
-/// What a request demands of the worker that takes it; the default demands
-/// nothing, and a host assigns the demands it states onto `Demands::default()`.
-/// A host under a controller states its own [`Self::runtime`] number: its ask
-/// goes out under the one number the controller reads those workers' rows by,
-/// in every list it reads for the request, a pair's two lists among them
-/// ([`WorkerFacts::wire_number`](crate::store::WorkerFacts::wire_number)). A
-/// controller built before [`Self::realtime`] does not read that demand: a
-/// host that asks it checks the worker it is answered.
+/// What a request demands of the worker that takes it; the default demands nothing, and a host
+/// assigns the demands it states onto `Demands::default()`. A host under a controller states its
+/// own [`Self::runtime`] number: its ask goes out under the one number the controller reads those
+/// workers' rows by, in every list it reads for the request, a pair's two lists among them
+/// ([`WorkerFacts::wire_number`](crate::store::WorkerFacts::wire_number)). A controller built
+/// before [`Self::realtime`] does not read that demand: a host that asks it checks the worker it
+/// is answered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Demands {
@@ -92,8 +83,7 @@ impl Demands {
     /// Whether the request demands nothing: its door reads no fact then.
     #[must_use]
     pub const fn is_none(self) -> bool {
-        // Every field by its name and no rest: a demand added later does
-        // not build until this test reads it.
+        // Every field by name, no rest: a demand added later does not build until read here.
         let Self {
             runtime,
             vision,
@@ -116,10 +106,9 @@ impl Demands {
             && matches!(references_unless_stripped, References::None)
     }
 
-    /// The demand a worker fails first, in the order of [`UnmetDemand`]:
-    /// `vision` is whether it takes images, the bit its row carries, and
-    /// `facts` what it states beside its row. `None` where it meets every
-    /// demand.
+    /// The demand a worker fails first, in the order of [`UnmetDemand`]: `vision` is the bit its
+    /// row carries, whether it takes images, and `facts` what it states beside its row. `None`
+    /// where it meets every demand.
     #[must_use]
     pub const fn unmet_by(self, vision: bool, facts: DemandFacts) -> Option<UnmetDemand> {
         if !self.on_runtime(facts) {
@@ -151,16 +140,16 @@ impl Demands {
         None
     }
 
-    /// Whether a worker is on the runtime the request stays on, the first
-    /// test of [`Self::unmet_by`] alone. An encode pass reads it beside the
-    /// wires its request states: a runtime is the rest of a request's wire.
+    /// Whether a worker is on the runtime the request stays on, the first test of
+    /// [`Self::unmet_by`] alone. An encode pass reads it beside the wires its request states: a
+    /// runtime is the rest of a request's wire.
     #[must_use]
     pub(crate) const fn on_runtime(self, facts: DemandFacts) -> bool {
         self.runtime == 0 || self.runtime == facts.runtime
     }
 
-    /// A worker processing references must support the requested pipeline
-    /// and options. A stripped decode receives no references.
+    /// A worker processing references must support the requested pipeline and options. A
+    /// stripped decode receives no references.
     #[must_use]
     pub(crate) const fn references_unmet_by(self, facts: DemandFacts) -> Option<UnmetDemand> {
         let references = match self.references {
@@ -188,10 +177,9 @@ impl Demands {
         None
     }
 
-    /// An encoder beside a pair takes the media. The pair holds the
-    /// windows, cache fields and constraint ([`Self::beside_encoders`]).
-    /// A standalone encoder keeps its role's demands ([`Self::held_by`]).
-    /// An encoder is no stripped decode, so it is held to the references
+    /// An encoder beside a pair takes the media. The pair holds the windows, cache fields and
+    /// constraint ([`Self::beside_encoders`]). A standalone encoder keeps its role's demands
+    /// ([`Self::held_by`]). An encoder is no stripped decode, so it is held to the references
     /// either field states.
     #[must_use]
     pub const fn beside_pair(self) -> Self {
@@ -211,11 +199,10 @@ impl Demands {
         }
     }
 
-    /// What a side of a pair is held to where an encoder takes the
-    /// request's media: these demands less the media's. Whether the request
-    /// needs vision and where its references may be processed are the
-    /// encoders' to meet ([`Self::beside_pair`]): the pair's two workers
-    /// take what the encoders hand on.
+    /// What a side of a pair is held to where an encoder takes the request's media: these demands
+    /// less the media's. Whether the request needs vision and where its references may be
+    /// processed are the encoders' to meet ([`Self::beside_pair`]): the pair takes what they hand
+    /// on.
     #[must_use]
     pub const fn beside_encoders(self) -> Self {
         Self {
@@ -236,8 +223,8 @@ impl Demands {
     }
 }
 
-/// What a worker offers. The default accepts any window and states no runtime.
-/// A controller supplies its own runtime number where the row states none.
+/// What a worker offers. The default accepts any window and states no runtime. A controller
+/// supplies its own runtime number where the row states none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DemandFacts<Support = RouteSupport> {
@@ -287,14 +274,11 @@ impl RouteSupport {
     }
 }
 
-/// What every worker of a list states at the least for a request's hard
-/// demands: whether each of them takes images, and the facts each of them
-/// states beside its row. A demand this entry meets is met by every worker
-/// of the list ([`Demands::met_by`]), so the list is judged once by it,
-/// with no walk of its rows. The reverse does not hold: where two workers
-/// state different things the entry keeps the lesser, and a demand it
-/// fails may still be met by each of them. A list's records keep it, so
-/// it stands where the engine over worker lists is built.
+/// What every worker of a list states at the least for a request's hard demands: whether each
+/// takes images, and the facts each states beside its row. A demand this entry meets is met by
+/// every worker of the list ([`Demands::met_by`]), so the list is judged once by it, with no walk
+/// of its rows. The reverse does not hold: where two workers state different things the entry
+/// keeps the lesser, and a demand it fails may still be met by each of them.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LeastStated {
@@ -306,8 +290,8 @@ pub(crate) struct LeastStated {
 
 #[cfg(feature = "in-process")]
 impl LeastStated {
-    /// The entry of a list whose workers state `stated`, each its vision
-    /// bit and its facts. A list of no worker states nothing.
+    /// The entry of a list whose workers state `stated`, each its vision bit and its facts. A
+    /// list of no worker states nothing.
     pub(crate) fn of(stated: impl IntoIterator<Item = (bool, DemandFacts)>) -> Self {
         let mut stated = stated.into_iter();
         let Some((vision, facts)) = stated.next() else {
@@ -316,14 +300,12 @@ impl LeastStated {
         stated.fold(Self { vision, facts }, Self::with)
     }
 
-    /// This entry with one more worker. A runtime or decoding number two workers
-    /// state differently becomes none, which meets no demand for one. Media by
-    /// reference is kept only where both process it by one pipeline, as an entry
-    /// states one. The window is the narrower of two stated; a worker that
-    /// states none takes any size, and leaves the other's.
+    /// This entry with one more worker. A runtime or decoding number two workers state
+    /// differently becomes none, which meets no demand for one. Media by reference is kept only
+    /// where both process it by one pipeline, as an entry states one. The window is the narrower
+    /// of two stated; a worker that states none takes any size, and leaves the other's.
     fn with(self, (vision, facts): (bool, DemandFacts)) -> Self {
-        // Every field by its name and no rest: a fact added later does not
-        // build until this entry keeps it.
+        // Every field by name, no rest: a fact added later does not build until kept here.
         let DemandFacts {
             runtime,
             references,
@@ -356,10 +338,9 @@ impl LeastStated {
     }
 }
 
-/// The demand a worker fails first. The order of the cases is the order a
-/// host answers for them: a pool is cut to one demand after another, to
-/// its request's runtime first. Further demands add their cases: a host's
-/// match keeps an arm for the rest.
+/// The demand a worker fails first. The order of the cases is the order a host answers for
+/// them: a pool is cut to one demand after another, to its request's runtime first. Further
+/// demands add their cases: a host's match keeps an arm for the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum UnmetDemand {
@@ -373,11 +354,9 @@ pub enum UnmetDemand {
     Pipeline,
     /// The worker drops a required cache partition field.
     CachePartition,
-    /// The worker's context window holds less than the request's input or
-    /// its completion needs.
+    /// The worker's context window holds less than the request's input or completion needs.
     Window,
-    /// The worker decides a constraint another way than the request's was
-    /// decided, or states no way.
+    /// The worker decides a constraint another way than the request's was, or states no way.
     Decoding,
     /// The worker takes no realtime session.
     Realtime,
