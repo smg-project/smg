@@ -19,6 +19,8 @@ use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 use tracing::info;
 
+pub(super) use self::charged_here::{clear_taken_cached, pop_taken, push_taken};
+pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
 use self::{
     best_fit::BestFit,
     charged_here::{ChargedHere, Paid},
@@ -1894,7 +1896,7 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
-    ) -> (Admitted, Option<(Arc<str>, bool)>) {
+    ) -> (Admitted, Option<TakenTicket>) {
         #[cfg(test)]
         tests::run_at_the_file();
         let mut locked = self.file.lock();
@@ -1952,8 +1954,10 @@ impl Tickets {
                     if let Some(aged) = booked.filter(|_| own) {
                         ticket.taken_up(room, now, asked.seed);
                         let booked = Some((ticket.part, ticket.pools));
-                        file.spare_waiters.keep(ticket.waiter);
-                        return (Admitted::Passed { booked }, Some((ticket.model, aged)));
+                        let model = Arc::clone(&ticket.model);
+                        let extra = Paid::from_turned(ticket, &mut file.spare_waiters)
+                            .map(|p| (Some((model, aged)), id, p));
+                        return (Admitted::Passed { booked }, extra);
                     }
                     let end = if own {
                         TicketEnd::Turn
@@ -1961,12 +1965,14 @@ impl Tickets {
                         TicketEnd::Client
                     };
                     let deferred = file.left(&ticket, emptied, (end, now), rooms, now);
-                    file.spare_waiters.keep(ticket.waiter);
                     if own {
+                        let extra = Paid::from_turned(ticket, &mut file.spare_waiters)
+                            .map(|p| (None, id, p));
                         drop(locked);
                         self.seek_deferred(deferred, now);
-                        return (Admitted::Passed { booked: None }, None);
+                        return (Admitted::Passed { booked: None }, extra);
                     }
+                    file.spare_waiters.keep(ticket.waiter);
                     deferred_left = deferred;
                 }
             }
@@ -2158,6 +2164,7 @@ impl Tickets {
         };
         // Decided at once, a returned request ends its dropped ticket: as a turn where it passes,
         // and where it is refused as the close or a ticket handed back ends one on file.
+        let mut taken_paid = None;
         if let Some(mut paid) = paid {
             let end = match answer {
                 Admitted::Passed { .. } | Admitted::Arrived { .. } | Admitted::Held { .. } => {
@@ -2167,12 +2174,15 @@ impl Tickets {
                 Admitted::Closed { .. } => TicketEnd::Closed,
             };
             paid.ended(rooms, end, now);
+            if matches!(answer, Admitted::Arrived { .. }) {
+                taken_paid = asked.ticket.map(|id| (None, id, paid));
+            }
         }
         let deferred_left =
             deferred_left.filter(|DeferredSeek(id, _, _)| locked.still_waiting(*id));
         drop(locked);
         self.seek_deferred(deferred_left, now);
-        (answer, None)
+        (answer, taken_paid)
     }
 
     /// The rest of a filing under entries that may evict (`can_preempt`), after
@@ -2583,7 +2593,9 @@ impl Tickets {
 
     pub(crate) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
         let file = self.file.lock();
-        let ticket = file.tickets.get(&id)?;
+        let Some(ticket) = file.tickets.get(&id) else {
+            return file.charged_here.turned_charged(id, model, pools);
+        };
         let own = matches!(ticket.stands, Stands::Turned(..))
             && *ticket.model == *model
             && ticket.pools == pools;
@@ -2599,8 +2611,10 @@ impl Tickets {
 
     pub(crate) fn take_charged_cached(&self, id: u64) -> Option<u32> {
         let mut file = self.file.lock();
-        let ticket = file.tickets.get_mut(&id)?;
-        Some(std::mem::replace(&mut ticket.charged_cached, 0))
+        if let Some(ticket) = file.tickets.get_mut(&id) {
+            return Some(std::mem::replace(&mut ticket.charged_cached, 0));
+        }
+        file.charged_here.take_cached(id)
     }
 
     pub(crate) fn own_for(
@@ -2662,11 +2676,15 @@ impl Tickets {
             if rooms.number() < file.under {
                 return false;
             }
-            file.leave(id).and_then(|(ticket, emptied)| {
+            if let Some((ticket, emptied)) = file.leave(id) {
                 let deferred = file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
                 file.spare_waiters.keep(ticket.waiter);
                 deferred
-            })
+            } else {
+                file.charged_here
+                    .release(id, GatewayId::LOCAL, TicketEnd::Client, rooms, now);
+                None
+            }
         };
         self.seek_deferred(deferred, now);
         true

@@ -1,13 +1,14 @@
-use std::{mem, sync::Arc, time::Instant};
+use std::{cell::RefCell, mem, sync::Arc, thread, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::{Asked, Counts, GatewayId, Room, Rooms, TicketEnd, DISPATCH_TTL};
-#[cfg(any(test, feature = "controller"))]
-use super::{Stands, Ticket};
+use super::{
+    Asked, Counts, GatewayId, Room, Rooms, SpareWaiters, Stands, Ticket, TicketEnd, Tickets,
+    DISPATCH_TTL,
+};
 
 #[derive(Debug)]
-pub(super) struct Paid {
+pub(crate) struct Paid {
     pub(super) under: u64,
     pub(super) filed_under: u64,
     pub(super) cached: u32,
@@ -27,6 +28,30 @@ pub(super) struct Paid {
 }
 
 impl Paid {
+    pub(super) fn from_turned(ticket: Ticket, spares: &mut SpareWaiters) -> Option<Self> {
+        let deadline = ticket.waiter.deadline;
+        spares.keep(ticket.waiter);
+        let Stands::Turned(turned, _) = ticket.stands else {
+            return None;
+        };
+        Some(Self {
+            under: ticket.under,
+            filed_under: ticket.filed_under,
+            cached: ticket.charged_cached,
+            held_tokens: ticket.held_tokens,
+            issued: ticket.issued,
+            gateway: ticket.gateway,
+            admission: ticket.admission,
+            band: ticket.stated,
+            model: ticket.model,
+            pools: ticket.pools,
+            turned: Some(turned),
+            deadline,
+            counts: Counts::Nothing,
+            starved: ticket.starved,
+        })
+    }
+
     fn is_of(&self, gateway: GatewayId, admission: &str, model: &str, pools: u8) -> bool {
         let named = self.turned.is_some() || *self.admission == *admission;
         self.gateway == gateway && *self.model == *model && self.pools == pools && named
@@ -125,7 +150,6 @@ impl ChargedHere {
     }
 
     /// The gateway gave request `id` up, counted as `end`: its charge is no one's to claim.
-    #[cfg(feature = "controller")]
     pub(super) fn release(
         &mut self,
         id: u64,
@@ -196,5 +220,37 @@ impl ChargedHere {
         }
         paid.ended(rooms, TicketEnd::Client, now);
         None
+    }
+
+    pub(super) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
+        let p = self.0.get(&id)?;
+        (p.turned.is_some() && p.is_of(GatewayId::LOCAL, "", model, pools))
+            .then_some((p.under, p.cached))
+    }
+
+    pub(super) fn take_cached(&mut self, id: u64) -> Option<u32> {
+        self.0.get_mut(&id).map(|p| mem::replace(&mut p.cached, 0))
+    }
+}
+
+thread_local! {
+    static TAKEN: RefCell<Vec<(Arc<Tickets>, u64, Paid)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(in crate::engine::in_process) fn push_taken(tickets: Arc<Tickets>, id: u64, paid: Paid) {
+    TAKEN.with_borrow_mut(|s| s.push((tickets, id, paid)));
+}
+
+pub(in crate::engine::in_process) fn clear_taken_cached() {
+    TAKEN.with_borrow_mut(|s| _ = s.last_mut().map(|(_, _, p)| p.cached = 0));
+}
+
+pub(in crate::engine::in_process) fn pop_taken(restore: bool) {
+    let popped = TAKEN.with_borrow_mut(Vec::pop);
+    if let Some((t, id, p)) = popped.filter(|_| restore && thread::panicking()) {
+        let mut file = t.file.lock();
+        if !file.tickets.contains_key(&id) {
+            file.charged_here.0.entry(id).or_insert(p);
+        }
     }
 }
