@@ -1174,7 +1174,7 @@ mod tests {
             );
             assert!(
                 y_def < 150.0,
-                "default sweep hit 1-token delay at x={x_def}: {y_def:.1}ms"
+                "default sweep TTFT too high at x={x_def}: {y_def:.1}ms (1-token delay hit, or a later token timed)"
             );
             assert!(
                 y_one - y_def >= 150.0,
