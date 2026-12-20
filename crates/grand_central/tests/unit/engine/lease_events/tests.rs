@@ -273,6 +273,7 @@ fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() 
                 let pick = guard.decision().pick().expect("a pick");
                 pick.targets.first().expect("a target").id
             };
+            // The kinds alternate, so the four-step cycle both completes and releases each kind.
             if matches!(nth % 4, 0 | 3) {
                 let outcome = Outcome {
                     served,

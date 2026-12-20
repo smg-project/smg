@@ -706,19 +706,9 @@ impl<'d> Loaded<'_, 'd> {
 }
 
 impl InProcess {
-    /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
-    /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, one for a pair's binding behind a `single` one, one for a binding
-    /// an earlier one hides, one for the values
-    /// of its priority table no request can claim, and one where a queue permits eviction with
-    /// `preemptible` but no higher queue sets `can_preempt: true`.
-    /// It then logs an admission's `share` of `auto` at info level if no host count is stated.
-    /// Each is said once for the document. Documents held for its named profiles say nothing.
-    ///
-    /// An engine says them itself where it starts and where it puts a document in force, so a host
-    /// that runs an engine does not call this. It is for a host that checks a document and starts
-    /// no engine, called behind that host's own check: a document it refuses says its refusal
-    /// alone.
+    /// Logs what an engine logs of `spec` where it takes a document. An engine logs it itself, so a
+    /// host that runs one does not call this; a host that checks a document and starts no engine
+    /// calls it behind its own check, so a document it refuses logs its refusal alone.
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
@@ -825,9 +815,8 @@ impl InProcess {
         tests::run_behind_the_store();
         #[cfg(feature = "follower")]
         drop(digest);
-        // The document is stored first and its number second, so an entry that reads the new number
-        // finds the new document; the other order would keep the standing document under the new
-        // number.
+        // Unless stored first above, the number follows the document, so an entry that reads the
+        // new number finds the new document.
         if !number_first {
             self.applied.store(number, Ordering::Release);
         }

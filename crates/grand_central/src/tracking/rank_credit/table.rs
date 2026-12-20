@@ -14,8 +14,8 @@ pub(crate) struct RankTable {
     held: usize,
 }
 
-/// A read through the table reloads its words at every row, since the loop calls a release the
-/// compiler assumes may write memory.
+/// Taken once ahead of a decision's row loop: a read through the table reloads its words at every
+/// row, since the loop calls a release the compiler assumes may write memory.
 #[derive(Clone, Copy)]
 pub(crate) struct RankRows<'a> {
     slots: &'a [RankSlot],

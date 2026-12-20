@@ -1000,6 +1000,7 @@ fn the_engines_call_is_shown_the_prefill_lists_pool_facts() {
     filters.push("shown-pool".into());
     let digest = document.digest().expect("a digest");
     let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
+    // One prefill and two decodes: the lists' sizes differ, so a read of the decodes' shows.
     let host = Host::under(spec.expect("a valid document"), 1, 2, 1);
     let said = (&[of(1)][..], &[1][..]);
     let keys = [Identity::plain("item")];

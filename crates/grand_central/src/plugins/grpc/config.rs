@@ -5,6 +5,7 @@ pub(crate) use crate::plugins::shared::config::{
     BreakerSpec, EventSet, Exposure, Failure, FrameBudget,
 };
 
+/// Client credentials and server verification for mutual TLS.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tls {
@@ -15,6 +16,8 @@ pub struct Tls {
 }
 
 impl Tls {
+    /// Mutual TLS from the server name to verify, the CA bundle, and the client's certificate and
+    /// key, each PEM file given whole.
     #[must_use]
     pub fn of(server_name: String, ca_pem: Vec<u8>, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Self {
         Self {
@@ -60,6 +63,7 @@ pub struct GrpcPluginSpec {
     pub budget_micros: u32,
     pub connect_micros: u32,
     pub view: Exposure,
+    /// The host states the plugin's inputs here; none is learned from the server.
     pub needs: Needs,
     /// One name per counter ID the plugin may increment.
     pub metrics: Vec<String>,
@@ -70,10 +74,14 @@ pub struct GrpcPluginSpec {
 }
 
 impl GrpcPluginSpec {
+    /// The default for `max_candidates`, the most rows one frame carries to the plugin.
     pub const DEFAULT_MAX_CANDIDATES: u32 = 128;
 
+    /// The default time allowed to connect, in microseconds, the same as the WebAssembly host's
+    /// `init` frame.
     pub const DEFAULT_CONNECT_MICROS: u32 = 100_000;
 
+    /// A plugin of `name` behind `transport` with every default.
     pub fn new(name: impl Into<String>, transport: Transport) -> Self {
         Self {
             name: name.into(),
@@ -91,6 +99,8 @@ impl GrpcPluginSpec {
         }
     }
 
+    /// The plugin's frame budget from `budget_micros`; the budget caps each deadline at what
+    /// remains of the decision.
     pub fn frame(&self) -> FrameBudget {
         FrameBudget {
             micros: self.budget_micros,

@@ -24,6 +24,8 @@ impl EncodeColumns {
         }
     }
 
+    /// What the encode side reads of each encoder beside its record: its encode class, the form its
+    /// registration states and whether it takes an item's references.
     #[must_use]
     pub fn facts(&self) -> &[EncoderFacts] {
         &self.facts
@@ -35,6 +37,8 @@ impl EncodeColumns {
         &self.prefill_classes
     }
 
+    /// Whether any encoder of the list states [`EncodeHandoff::PreparedInput`]
+    /// ([`EncodeLists::prepared_input`](crate::engine::EncodeLists::prepared_input)).
     #[must_use]
     pub fn prepared_input(&self) -> bool {
         self.prepared_input

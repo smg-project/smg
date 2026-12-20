@@ -31,6 +31,8 @@ pub(crate) fn told(
     listed: impl Fn(WorkerId, u16) -> bool,
 ) -> bool {
     let _acting = by.map(DecisionSlot::enter);
+    // Read the generation off a world, never the engine's cell: the store's writer keeps a
+    // replaced world a reader holds, so no telling frees a replaced generation's stages here.
     let word = || {
         if world.front().still_in_force() {
             tell(world, found, said, &listed);

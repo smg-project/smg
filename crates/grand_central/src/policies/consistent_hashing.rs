@@ -62,6 +62,7 @@ pub(crate) fn target_source() -> KeySourceSpec {
     }
 }
 
+/// Positions per member: an even share of the key space for the fleets a gateway holds.
 pub const VIRTUAL_NODES: u32 = 150;
 
 fn position(key: u32, vnode: u32) -> u64 {
@@ -72,6 +73,7 @@ fn key_position(key: u64) -> u64 {
     Draw::new(key).next_u64()
 }
 
+/// What a walk's visitor answers for the member it is shown.
 #[non_exhaustive]
 pub enum WalkStep<T> {
     Take(T),
@@ -137,10 +139,12 @@ impl Ring {
         self.members.get(index as usize).copied()
     }
 
+    /// Add one member at its key's positions; `false` when it already is one.
     pub fn add(&mut self, id: WorkerId, key: u32) -> bool {
         self.add_many([(id, key)]) == 1
     }
 
+    /// Add every member not yet in the ring at its key's positions and return how many joined.
     pub fn add_many(&mut self, members: impl IntoIterator<Item = (WorkerId, u32)>) -> usize {
         let mut joiners: Vec<(WorkerId, u32)> = members
             .into_iter()
@@ -224,6 +228,8 @@ impl Ring {
         self.add_many(fresh)
     }
 
+    /// [`Ring::learn`] the rows of pool `pool` and, unless `epoch` is older than the last shown,
+    /// note whether a walk may find them: they came in id order (`ordered`) and each is a member.
     pub fn show(
         &mut self,
         epoch: u64,
@@ -278,6 +284,8 @@ impl Ring {
         (&self.shown_by, self.shown_many)
     }
 
+    /// Whether a walk may find the rows of pool `pool` under `epoch`, as [`Ring::show`] noted it;
+    /// `None` when it noted nothing of that pool.
     pub fn shown(&self, epoch: u64, pool: u32) -> Option<bool> {
         match epoch.cmp(&self.shown_epoch) {
             Ordering::Less => Some(false),
@@ -291,15 +299,20 @@ impl Ring {
         }
     }
 
+    /// Whether `id` was pruned within [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) of
+    /// `now` and is fenced against relearning.
     pub fn is_retired(&self, id: WorkerId, now: Instant) -> bool {
         self.fence.is_retired(id, now)
     }
 
+    /// Lift the fence on `id`: the feed named it as a member again.
     pub fn admit(&mut self, id: WorkerId) {
         self.fence.admit(id);
         self.forget_shown();
     }
 
+    /// Fence `id` for [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) from `now` and
+    /// remove it from the ring; `false` when it was not a member.
     pub fn remove(&mut self, id: WorkerId, now: Instant) -> bool {
         self.fence.retire(id, now);
         self.forget_shown();
@@ -322,6 +335,8 @@ impl Ring {
         true
     }
 
+    /// Keep only the named members: the others leave and are fenced, and a named id that was fenced
+    /// is admitted again (one the ring does not hold joins from the next view).
     pub fn retain_only(&mut self, ids: &[WorkerId], now: Instant) {
         self.forget_shown();
         // A fence a named id holds stood before the pruning, which fences the unnamed ids.
@@ -395,6 +410,8 @@ impl Ring {
         from.iter().chain(before).map(|&(_, member)| member)
     }
 
+    /// Walk clockwise from the key's position once around, showing `visit` each entry's member
+    /// until it takes one or stops.
     pub fn walk<T>(&self, key: u64, visit: impl FnMut(u32) -> WalkStep<T>) -> Option<T> {
         walk(self.around(key), visit)
     }
@@ -483,6 +500,8 @@ impl ConsistentHash {
         self.ring.write().show(epoch, pool, ordered, rows, now);
     }
 
+    /// Key a request with no routing key by its block hashes through the deepest of `boundaries` it
+    /// reaches, else within `tokens`; a request with no whole block gets no key.
     #[must_use]
     pub fn keyed_by_prefix(mut self, tokens: u32, gates: Gates, boundaries: &[u32]) -> Self {
         self.prefix = Some(Prefix {

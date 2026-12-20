@@ -282,6 +282,7 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         let engine = hosted(engine_of(&doc));
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
+        // One unrelated pin: with no session pinned, the pin path is skipped.
         let _ = pin_session(engine, &members, "other-sess");
 
         let refused = worker_id(list[0].as_ref());
@@ -955,6 +956,7 @@ fn keyless_and_non_session_ruled_requests_skip_extra_making() {
         let engine = hosted(engine_of(&doc));
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
+        // One unrelated pin: with no session pinned, the pin path is skipped.
         let _ = pin_session(engine, &members, "other-sess");
 
         let headers = CountingHeaders {

@@ -242,6 +242,7 @@ async fn one_request_goes_where_one_worker_has_room() {
     let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
     let tickets = [(); 4].map(|()| waits(place(None)));
 
+    // The total stays at 32: only the third worker has room.
     feed.publish(&stating_queued(&[8, 8, 7, 9]));
     settle().await;
     assert_eq!(

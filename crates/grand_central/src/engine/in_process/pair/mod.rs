@@ -62,6 +62,7 @@ pub fn prefills_full(decision: &Decision) -> bool {
 
 /// Ask at most once per place per decision and never reuse an answer in another decision.
 pub trait PairAdmission: fmt::Debug {
+    /// Whether this prefill can take one more request under the host's limit.
     fn has_capacity(&self, prefill: usize) -> bool;
 
     /// Whether this decode has room unclaimed by waiters at its gate,
@@ -74,6 +75,7 @@ pub trait PairAdmission: fmt::Debug {
         (false, false)
     }
 
+    /// Borrowed prefill and decode hints from the worker snapshot, in list order.
     fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
         (None, None)
     }
@@ -159,6 +161,7 @@ pub struct PairLists<'a> {
 }
 
 impl<'a> PairLists<'a> {
+    /// The pair's lists with all positions allowed (`None`) and no vetoes or holds.
     #[inline]
     #[must_use]
     pub const fn of(
@@ -437,6 +440,8 @@ impl<'a> PairLists<'a> {
         }
     }
 
+    /// One decision for a pair's prefill `request` at `now` on the engine's sample clock; pass
+    /// `held` only for a later decode.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -765,7 +770,7 @@ impl<'a> PairLists<'a> {
                     written
                 }
             };
-            // Its worker may have moved within the list.
+            // The counted decode's worker may have moved within the list.
             if let Some(first) = counted {
                 let is_first = |row: &Candidate| row.id == first.decode_id;
                 let place = Some(first.decode_position as usize)

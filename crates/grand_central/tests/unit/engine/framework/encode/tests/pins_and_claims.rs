@@ -242,8 +242,6 @@ fn an_item_turned_away_leaves_a_later_decisions_claims_on_both_sides() {
             .push(Box::new(ClaimsLater(Arc::clone(&staged))));
     }
     refold(&mut engine);
-    // The earlier withdrawal cases state the instant 0, as every other request of this bed does, so
-    // they hold no instant.
     let mut bed = Bed::new();
     bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 5)];
     bed.prefill_classes = vec![1, 1];

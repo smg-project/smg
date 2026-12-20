@@ -45,6 +45,7 @@ impl GatewayId {
     pub const LOCAL: Self = Self(0);
 }
 
+/// The refusal of a generation that is not above the store's standing generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("generation {offered} is not above the standing generation {standing}")]
 #[expect(clippy::exhaustive_structs, reason = "its two numbers are the record")]
