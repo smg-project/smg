@@ -3019,13 +3019,14 @@ impl Tickets {
     }
 
     /// Wakes each room's order against its published capacity after `revalidate` runs under the
-    /// file lock. Unlike [`Self::wake_one`], it avoids `Admitted::kept` and full-fleet refreshes.
+    /// file lock and appends newly reopened rooms. Unlike [`Self::wake_one`], it avoids
+    /// `Admitted::kept` and full-fleet refreshes.
     pub(crate) fn wake_rooms(
         &self,
-        rooms: impl IntoIterator<Item = Arc<LoadLimits>>,
+        mut rooms: Vec<Arc<LoadLimits>>,
         lent: u64,
         now: Instant,
-        mut revalidate: impl FnMut(),
+        revalidate: impl FnOnce(&mut Vec<Arc<LoadLimits>>),
     ) {
         #[cfg(test)]
         tests::run_at_the_wake_one();
@@ -3034,7 +3035,7 @@ impl Tickets {
             if file.tickets.is_empty() || lent != file.under {
                 return;
             }
-            revalidate();
+            revalidate(&mut rooms);
             let mut deferred = Vec::new();
             for room in rooms {
                 let ages = room.entries().ages();

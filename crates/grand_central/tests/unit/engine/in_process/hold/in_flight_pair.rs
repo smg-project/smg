@@ -669,52 +669,189 @@ async fn a_replicated_prefill_batch_guard_leaves_global_owes_clear_and_does_not_
         }
     }
 
-    let engine = reopen_engine();
-    let other_published = [
-        side("other-prefill", WorkerType::Prefill, 1),
-        side("other-decode", WorkerType::Decode, 1),
-    ];
-    let other_prefill = Arc::clone(&other_published[0][0]);
-    let other_sides = Sides {
-        published: other_published.map(PublishedList::new),
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
-    };
-    let other_req = PlaceRequest {
-        model: "other-model",
-        ..other_sides.request(false)
-    };
-    drop(engine.place(&other_req).expect("staffs observable model"));
-    let other_guard = WorkerLoadGuard::with_key(other_prefill, None);
+    let rt_handle = tokio::runtime::Handle::current();
+    let (done_tx, done_rx) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        let _enter = rt_handle.enter();
+        let engine = reopen_engine();
+        let other_published = [
+            side("other-prefill", WorkerType::Prefill, 1),
+            side("other-decode", WorkerType::Decode, 1),
+        ];
+        let other_prefill = Arc::clone(&other_published[0][0]);
+        let other_sides = Sides {
+            published: other_published.map(PublishedList::new),
+            classes: PartnerClasses::number(1, [&[0_u32][..]]),
+        };
+        let other_req = PlaceRequest {
+            model: "other-model",
+            ..other_sides.request(false)
+        };
+        drop(engine.place(&other_req).expect("staffs observable model"));
+        let other_guard = WorkerLoadGuard::with_key(other_prefill, None);
 
-    let setup = reopen_setup_on(engine);
-    let document = setup.engine.in_force();
-    let admitted = document.spec.engine().admitted().expect("admission on");
-    let _ = admitted.takes_owed();
+        let setup = reopen_setup_on(engine);
+        let document = setup.engine.in_force();
+        let admitted = document.spec.engine().admitted().expect("admission on");
+        let _ = admitted.takes_owed();
 
-    let drop_waker = Arc::new(DropGuardWaker {
-        woke: AtomicBool::new(false),
-        guard: Mutex::new(Some(other_guard)),
+        let drop_waker = Arc::new(DropGuardWaker {
+            woke: AtomicBool::new(false),
+            guard: Mutex::new(Some(other_guard)),
+        });
+        let waker = Waker::from(Arc::clone(&drop_waker));
+        let mut turn = pin!(setup.engine.turn(setup.ticket));
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        let replica = RequestEnd::kept_by_replica_of(&setup.primary);
+        assert!(drop_waker.woke.load(Ordering::SeqCst));
+        assert!(drop_waker.guard.lock().is_none());
+        assert!(!admitted.takes_owed());
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        drop((replica, setup.primary, setup.decode));
+        let _ = done_tx.send(());
     });
-    let waker = Waker::from(Arc::clone(&drop_waker));
-    let mut turn = pin!(setup.engine.turn(setup.ticket));
-    let mut cx = Context::from_waker(&waker);
-    assert!(turn.as_mut().poll(&mut cx).is_pending());
-
-    let primary_for_thread = Arc::clone(&setup.primary);
-    let (tx, rx) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let replica = RequestEnd::kept_by_replica_of(&primary_for_thread);
-        let _ = tx.send(replica);
-    });
-    let replica = rx
+    done_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("synchronous waker dropping an observable guard must not deadlock wake_rooms");
-    handle.join().expect("replica thread finishes");
-    assert!(drop_waker.woke.load(Ordering::SeqCst));
-    assert!(drop_waker.guard.lock().is_none());
+    runner.join().expect("runner thread finishes");
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_wakes_second_room_reopened_during_locked_revalidation() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "high_cap": {
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 4,
+                        "reopen_at_percent": 100,
+                        "metrics": [{ "name": "sent.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
+                }
+            },
+            "low_cap": {
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 3,
+                        "reopen_at_percent": 100,
+                        "metrics": [{ "name": "sent.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "model-a" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "rr", "decode": "rr" },
+                "admission": "high_cap"
+            },
+            {
+                "match": { "model": "model-b" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "rr", "decode": "rr" },
+                "admission": "low_cap"
+            }
+        ]
+    }))
+    .expect("two-admission spec");
+    let engine = counting_hosted(&spec);
+    let observed = side("prefill", WorkerType::Prefill, 1);
+    let prefill = without_runtime_state(Arc::clone(&observed[0]));
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    let make_sides = || Sides {
+        published: [
+            PublishedList::new(Arc::clone(&prefills)),
+            PublishedList::new(Arc::clone(&decodes)),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let sides_a = make_sides();
+    let sides_b = make_sides();
+    let req_a = || PlaceRequest {
+        model: "model-a",
+        ..sides_a.request(false)
+    };
+    let req_b = || PlaceRequest {
+        model: "model-b",
+        ..sides_b.request(false)
+    };
+
+    drop(engine.place(&req_b()).expect("staffs low_cap"));
+    let placement = engine.place(&req_a()).expect("staffs high_cap");
+    let placed = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+    let (worker, unsent, _) = placed.prefill.unsent();
+    let mut unsent = unsent.expect("owed");
+    let ahead = unsent.ahead(worker, None);
+    let primary = unsent.sent(ahead);
+    let classic1 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
+    let classic2 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
+    let classic3 = Arc::new(Mutex::new(Some(WorkerLoadGuard::with_key(
+        Arc::clone(&prefill),
+        None,
+    ))));
+    assert_eq!(prefill.load(), 4);
+
+    let Err(Unplaced::Held(ticket_a)) = engine.place(&req_a()) else {
+        panic!("model-a must hold at 4/4");
+    };
+    let Err(Unplaced::Held(ticket_b)) = engine.place(&req_b()) else {
+        panic!("model-b must hold at 4/3");
+    };
+    let mut turn_a = pin!(engine.turn(ticket_a));
+    let mut turn_b = pin!(engine.turn(ticket_b));
+    let (woke_a, waker_a) = recording_waker();
+    let (woke_b, waker_b) = recording_waker();
+    let mut cx_a = Context::from_waker(&waker_a);
+    let mut cx_b = Context::from_waker(&waker_b);
+    assert!(turn_a.as_mut().poll(&mut cx_a).is_pending());
+    assert!(turn_b.as_mut().poll(&mut cx_b).is_pending());
+
+    drop((classic1, classic2));
+    assert_eq!(prefill.load(), 2);
+
+    let classic3_hook = Arc::clone(&classic3);
+    at_the_wake_one(move || {
+        let _ = classic3_hook.lock().take();
+    });
+    let replica = RequestEnd::kept_by_replica_of(&primary);
+    assert!(
+        classic3.lock().is_none(),
+        "hook dropped classic3 at wake_rooms"
+    );
+    assert_eq!(prefill.load(), 2);
+    assert!(
+        woke_a.0.load(Ordering::SeqCst)
+            && turn_a.as_mut().poll(&mut cx_a) == Poll::Ready(Turn::Now),
+        "high_cap (limit 4) must wake"
+    );
+    assert!(
+        woke_b.0.load(Ordering::SeqCst)
+            && turn_b.as_mut().poll(&mut cx_b) == Poll::Ready(Turn::Now),
+        "low_cap (limit 3) reopened during locked revalidation must also wake"
+    );
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission on");
     assert!(!admitted.takes_owed());
-    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
-    drop((replica, setup.primary, setup.decode));
+    drop((replica, primary, placed.decode));
 }
 
 #[tokio::test]

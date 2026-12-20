@@ -1417,6 +1417,25 @@ impl Admitted {
         worker: (WorkerId, u16),
         reopened: &mut Vec<Arc<LoadLimits>>,
     ) {
+        self.judge_in_flight_members(worker, false, reopened);
+    }
+
+    /// Revalidates indexed unobservable memberships for `worker` without taking `Admitted::kept`
+    /// or touching global `Admitted::owes`, appending any newly reopened room to `reopened`.
+    pub(crate) fn revalidate_unobservable_at(
+        &self,
+        worker: (WorkerId, u16),
+        reopened: &mut Vec<Arc<LoadLimits>>,
+    ) {
+        self.judge_in_flight_members(worker, true, reopened);
+    }
+
+    fn judge_in_flight_members(
+        &self,
+        worker: (WorkerId, u16),
+        unobservable_only: bool,
+        reopened: &mut Vec<Arc<LoadLimits>>,
+    ) {
         struct Record<'a> {
             woke: &'a Cell<bool>,
             room: &'a Arc<LoadLimits>,
@@ -1424,33 +1443,20 @@ impl Admitted {
         }
         impl Drop for Record<'_> {
             fn drop(&mut self) {
-                if self.woke.get() {
+                if self.woke.get() && !self.reopened.iter().any(|r| Arc::ptr_eq(r, self.room)) {
                     self.reopened.push(Arc::clone(self.room));
                 }
             }
         }
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
-                if since.load.live_worker.is_some() {
+                if since.load.live_worker.is_some() && (!unobservable_only || since.unobservable) {
                     let woke = Cell::new(false);
                     let _record = Record {
                         woke: &woke,
                         room: &since.load_limits,
                         reopened,
                     };
-                    let _ = since.judge_added(&woke);
-                }
-            }
-        }
-    }
-
-    /// Revalidates indexed unobservable memberships for `worker` without taking `Admitted::kept`
-    /// or touching global `Admitted::owes`.
-    pub(crate) fn revalidate_unobservable_at(&self, worker: (WorkerId, u16)) {
-        if let Some(members) = self.senders.load().get(&worker) {
-            let woke = Cell::new(false);
-            for since in &**members {
-                if since.load.live_worker.is_some() && since.unobservable {
                     let _ = since.judge_added(&woke);
                 }
             }

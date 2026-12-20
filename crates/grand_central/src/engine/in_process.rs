@@ -923,8 +923,10 @@ impl InProcess {
                     door.word_caught(|| {
                         let now = tokio::time::Instant::now().into_std();
                         door.tickets
-                            .wake_rooms(wake, document.thread_keeps_under, now, || {
-                                admitted.revalidate_unobservable_at((worker, rank));
+                            .wake_rooms(wake, document.thread_keeps_under, now, |rooms| {
+                                door.word_caught(|| {
+                                    admitted.revalidate_unobservable_at((worker, rank), rooms);
+                                });
                             });
                     });
                 }
