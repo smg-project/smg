@@ -2578,13 +2578,8 @@ pub struct ListModelsResponse {
 
 impl ListModelsResponse {
     /// The page `query` asks of the inventory, deduplicated by model id (the
-    /// first card of an id wins) in the order given: the first `limit`
-    /// entries, the ones after the `after_id` entry or the ones just before
-    /// the `before_id` entry, with the page markers the public list carries;
-    /// `has_more` says whether the inventory goes on past the page in the
-    /// direction read. Every served model is `active`, so another
-    /// `lifecycle` keeps nothing. A cursor that names no entry is the
-    /// refusal's message.
+    /// first card of an id wins) in the order given: [`Self::page_of`] over
+    /// the entries of `cards`.
     pub fn from_model_cards(
         cards: impl IntoIterator<Item = ModelCard>,
         query: &ListModelsQuery,
@@ -2593,14 +2588,25 @@ impl ListModelsResponse {
         let entries: Vec<ModelInfo> = cards
             .into_iter()
             .filter(|card| seen.insert(card.id.clone()))
-            .filter(|_| {
-                query
-                    .lifecycle
-                    .as_deref()
-                    .is_none_or(|stage| stage == "active")
-            })
             .map(|card| ModelInfo::from_model_card(&card))
             .collect();
+        Self::page_of(&entries, query)
+    }
+
+    /// The page `query` asks of `entries`, the entries of served models, one
+    /// of an id, in the order given: the first `limit` entries, the ones
+    /// after the `after_id` entry or the ones just before the `before_id`
+    /// entry, with the page markers the public list carries; `has_more` says
+    /// whether the inventory goes on past the page in the direction read.
+    /// Every served model is `active`, so another `lifecycle` keeps nothing.
+    /// A cursor that names no entry is the refusal's message. Only the
+    /// page's entries are copied.
+    pub fn page_of(entries: &[ModelInfo], query: &ListModelsQuery) -> Result<Self, String> {
+        let active = query
+            .lifecycle
+            .as_deref()
+            .is_none_or(|stage| stage == "active");
+        let entries = if active { entries } else { &[] };
         let position = |field: &str, id: &str| {
             entries
                 .iter()
@@ -2624,7 +2630,7 @@ impl ListModelsResponse {
                 (0, end, end < entries.len())
             }
         };
-        let data: Vec<ModelInfo> = entries.into_iter().skip(start).take(end - start).collect();
+        let data = entries[start..end].to_vec();
         Ok(Self {
             first_id: data.first().map(|m| m.id.clone()),
             last_id: data.last().map(|m| m.id.clone()),

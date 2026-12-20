@@ -5,8 +5,14 @@
 //! The registry list includes self-hosted models and their routable aliases. Adding external
 //! registration cards with `include_external=true` requires a recognized gateway key. This
 //! option makes no upstream request, adds no external aliases and affects only the list.
+//!
+//! Both endpoints answer the registry's models from the entries published with the fleet
+//! (`ServedModels`): such a request reads no worker.
 
-use std::collections::HashSet;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -15,19 +21,32 @@ use axum::{
 };
 use futures::future::select_all;
 use openai_protocol::{
-    messages, model_card::ModelCard, models::ListModelsResponse, worker::ProviderType,
+    messages,
+    model_card::ModelCard,
+    models::{ListModelsResponse, ModelObject},
+    worker::ProviderType,
 };
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde_json::Value;
 use smg_external_router::{known, ExternalRouterSpec};
-use smg_worker::identity::{basic::RuntimeType, endpoint::Endpoint};
+use smg_worker::{
+    identity::{
+        basic::{RuntimeType, Worker},
+        endpoint::Endpoint,
+    },
+    registry::PublishedModelAlias,
+};
 use tracing::{debug, warn};
 
 use crate::{
     app_context::AppContext,
     middleware::{into_messages_envelope, AuthConfig},
     routers::{
-        common::{header_utils::apply_provider_headers, snapshot::WorkerRegistry},
+        common::{
+            header_utils::apply_provider_headers,
+            snapshot::{WorkerRegistry, WorkerRegistryExt},
+        },
         error, provider_support,
     },
 };
@@ -80,10 +99,32 @@ impl ModelShape {
         }
     }
 
-    fn single(self, card: ModelCard) -> Response {
+    /// As [`Self::list`], of a list published with the fleet: no card is read or copied.
+    async fn published(
+        self,
+        list: &ModelList,
+        page: &messages::ListModelsQuery,
+        request_id: String,
+    ) -> Response {
         match self {
-            Self::OpenAi => Json(card.into_model_object()).into_response(),
-            Self::Anthropic => Json(messages::ModelInfo::from_model_card(&card)).into_response(),
+            Self::OpenAi => Json(&list.openai).into_response(),
+            Self::Anthropic => match messages::ListModelsResponse::page_of(&list.anthropic, page) {
+                Ok(list) => Json(list).into_response(),
+                Err(why) => {
+                    self.error(
+                        error::bad_request("invalid_query_parameter", why),
+                        request_id,
+                    )
+                    .await
+                }
+            },
+        }
+    }
+
+    fn single(self, (openai, anthropic): (&ModelObject, &messages::ModelInfo)) -> Response {
+        match self {
+            Self::OpenAi => Json(openai).into_response(),
+            Self::Anthropic => Json(anthropic).into_response(),
         }
     }
 
@@ -181,12 +222,10 @@ pub(crate) async fn list_models_with(
                 )
                 .await;
         }
-        if registry.is_empty() {
-            return shape.no_models(request_id).await;
-        }
-        return shape
-            .list(registered_inventory_cards(registry), &page, request_id)
-            .await;
+        return match &registry.served_models().with_external {
+            Some(list) => shape.published(list, &page, request_id).await,
+            None => shape.no_models(request_id).await,
+        };
     }
 
     // Keep gateway keys, including tenant keys, out of upstream requests.
@@ -232,12 +271,9 @@ pub(crate) async fn retrieve_model_with(
     model_id: &str,
     request_id: String,
 ) -> Response {
-    let canonical = registry.resolve_self_hosted_model_alias(model_id);
-    let wanted = canonical.as_deref().unwrap_or(model_id);
-    let card = self_hosted_card(registry, wanted);
     let shape = ModelShape::from_headers(headers);
-    match card {
-        Some(card) => shape.single(card),
+    match registry.served_models().model(model_id) {
+        Some(model) => shape.single(model),
         None => shape.not_found(model_id, request_id).await,
     }
 }
@@ -261,30 +297,6 @@ fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
     Ok(include.unwrap_or(false))
 }
 
-/// Use `spec.models` because lazy discovery can replace `worker.models()` with one caller's
-/// catalogue. Local cards and aliases win id collisions. Fill only missing providers on copies.
-/// As in admission, `provider_of` uses the worker spec's provider, then its URL. External
-/// endpoint registration omits the spec provider even if declared, leaving only the URL.
-/// If neither card nor worker identifies a provider, OpenAI reports `self_hosted`.
-fn registered_inventory_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    let mut cards = listed_cards(registry);
-    for worker in registry.get_all() {
-        if worker.metadata().spec.runtime_type == RuntimeType::External {
-            let spec = &worker.metadata().spec;
-            let provider = provider_support::provider_of(spec);
-            cards.extend(spec.models.iter().cloned().map(|mut card| {
-                if card.provider.is_none() {
-                    card.provider.clone_from(&provider);
-                }
-                card
-            }));
-        }
-    }
-    cards.sort_by(|a, b| a.id.cmp(&b.id));
-    cards.dedup_by(|a, b| a.id == b.id);
-    cards
-}
-
 /// Accept `Bearer` case-insensitively per RFC 7235, falling back to Anthropic's `x-api-key`.
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
@@ -304,63 +316,130 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// Copy only the first matching self-hosted card to avoid cloning whole card lists.
-fn self_hosted_card(registry: &WorkerRegistry, wanted: &str) -> Option<ModelCard> {
-    let mut card = None;
-    for worker in &registry.get_all() {
-        if matches!(worker.metadata().spec.runtime_type, RuntimeType::External) {
-            continue;
-        }
-        let found = worker.any_model(&mut |candidate| {
-            let hit = candidate.id == wanted;
-            if hit {
-                card = Some(candidate.clone());
-            }
-            hit
-        });
-        if found {
-            break;
+/// One list in each API family's entries: the same names in the same order.
+#[derive(Debug)]
+struct ModelList {
+    openai: ListModelsResponse,
+    anthropic: Vec<messages::ModelInfo>,
+}
+
+impl ModelList {
+    /// The entries of `cards`, one of an id, in the order given.
+    fn of(cards: Vec<ModelCard>) -> Self {
+        let anthropic = cards
+            .iter()
+            .map(messages::ModelInfo::from_model_card)
+            .collect();
+        Self {
+            anthropic,
+            openai: ListModelsResponse::from_model_cards(cards),
         }
     }
-    card
 }
 
-fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    registry
-        .get_all()
-        .iter()
-        .filter(|w| !matches!(w.metadata().spec.runtime_type, RuntimeType::External))
-        .flat_map(|w| w.models())
-        .collect()
+/// What the two endpoints answer for one fleet: built as the fleet is published, and read
+/// through [`WorkerRegistryExt::served_models`].
+#[derive(Debug)]
+pub(crate) struct ServedModels {
+    /// The self-hosted models, then their aliases.
+    listed: ModelList,
+    /// The list under `include_external=true`. `None` for a fleet of no worker.
+    with_external: Option<ModelList>,
+    /// A self-hosted model's row in `listed`, under its id and under each alias of it.
+    by_name: FxHashMap<String, usize>,
 }
 
-/// List cards first, then their self-hosted aliases so clients can discover each name they can use.
-/// Sort each group by id because registry order varies and cursors must work across replicas.
-/// List an alias only under the model `resolve_self_hosted_model_alias` gives for it. This excludes
-/// registered ids, losing claims to a contested alias, the reserved wildcard, aliases only external
-/// workers claim, and a self-hosted promotion an open membership batch still holds back.
-fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    let mut cards = self_hosted_cards(registry);
-    cards.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut aliased: Vec<ModelCard> = cards
-        .iter()
-        .flat_map(|card| {
-            card.aliases
-                .iter()
-                .filter(|alias| {
-                    registry.resolve_self_hosted_model_alias(alias).as_deref()
-                        == Some(card.id.as_str())
-                })
-                .map(|alias| ModelCard {
-                    id: alias.clone(),
-                    aliases: Vec::new(),
-                    ..card.clone()
-                })
-        })
-        .collect();
-    aliased.sort_by(|a, b| a.id.cmp(&b.id));
-    cards.extend(aliased);
-    cards
+impl ServedModels {
+    /// Reads every member's cards once, and copies a card for a listed name, not for a member.
+    ///
+    /// Cards come first, then their self-hosted aliases, so clients can discover each name
+    /// they can use. Each group is in id order: registry order varies, and a cursor must work
+    /// across replicas. `aliases` are the registry's active ones, so no registered id, losing
+    /// claim, reserved wildcard or promotion an open batch holds back is listed. Where
+    /// members' cards of one id differ, the first member's answers.
+    ///
+    /// An external worker lists `spec.models`: lazy discovery can replace `worker.models()`
+    /// with one caller's catalogue. A card that names no provider takes `provider_of`'s, as
+    /// admission reads a worker. With none, OpenAI reports `self_hosted`.
+    pub(crate) fn of(members: &[Arc<dyn Worker>], aliases: &[PublishedModelAlias]) -> Self {
+        let self_hosted = || aliases.iter().filter(|alias| alias.self_hosted);
+        let model_of: FxHashMap<&str, &str> = self_hosted()
+            .map(|alias| (alias.alias.as_str(), &*alias.canonical_id))
+            .collect();
+        let (mut models, mut names, mut external) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        for worker in members {
+            let spec = &worker.metadata().spec;
+            if spec.runtime_type == RuntimeType::External {
+                for card in spec.models.iter() {
+                    keep_first(&mut external, &card.id, || {
+                        let mut card = card.clone();
+                        if card.provider.is_none() {
+                            card.provider = provider_support::provider_of(spec);
+                        }
+                        card
+                    });
+                }
+                continue;
+            }
+            worker.any_model(&mut |card| {
+                keep_first(&mut models, &card.id, || card.clone());
+                for alias in &card.aliases {
+                    if model_of.get(alias.as_str()) == Some(&card.id.as_str()) {
+                        keep_first(&mut names, alias, || ModelCard {
+                            id: alias.clone(),
+                            aliases: Vec::new(),
+                            ..card.clone()
+                        });
+                    }
+                }
+                false
+            });
+        }
+        names.retain(|name, _| !models.contains_key(name));
+        external.retain(|id, _| !models.contains_key(id) && !names.contains_key(id));
+        let own_ids = models.len();
+        let listed = ModelList::of(models.into_values().chain(names.into_values()).collect());
+        let with_external = (!members.is_empty()).then(|| {
+            let mut all = ModelList::of(external.into_values().collect());
+            all.openai.data.extend_from_slice(&listed.openai.data);
+            all.anthropic.extend_from_slice(&listed.anthropic);
+            all.openai.data.sort_by(|a, b| a.id.cmp(&b.id));
+            all.anthropic.sort_by(|a, b| a.id.cmp(&b.id));
+            all
+        });
+        let own = listed.openai.data.iter().take(own_ids).enumerate();
+        let mut by_name: FxHashMap<String, usize> =
+            own.map(|(row, model)| (model.id.clone(), row)).collect();
+        // An alias answers its model's row, and none where no card of that model stands.
+        let aliased: Vec<_> = self_hosted()
+            .map(|alias| (&alias.alias, by_name.get(&*alias.canonical_id).copied()))
+            .collect();
+        for (alias, row) in aliased {
+            match row {
+                Some(row) => by_name.insert(alias.clone(), row),
+                None => by_name.remove(alias),
+            };
+        }
+        Self {
+            listed,
+            with_external,
+            by_name,
+        }
+    }
+
+    fn model(&self, name: &str) -> Option<(&ModelObject, &messages::ModelInfo)> {
+        let row = *self.by_name.get(name)?;
+        let (openai, anthropic) = (&self.listed.openai.data, &self.listed.anthropic);
+        openai.get(row).zip(anthropic.get(row))
+    }
+}
+
+/// The first card under `id` stays. A lookup allocates no key, as `entry` would.
+fn keep_first(cards: &mut BTreeMap<String, ModelCard>, id: &str, card: impl FnOnce() -> ModelCard) {
+    if !cards.contains_key(id) {
+        cards.insert(id.to_owned(), card());
+    }
 }
 
 /// Relay Anthropic pages with their lifecycle, token limits and page markers intact.
@@ -377,11 +456,11 @@ async fn registry_models_response(
     page: &messages::ListModelsQuery,
     request_id: String,
 ) -> Response {
-    let cards = listed_cards(registry);
-    if cards.is_empty() {
+    let served = registry.served_models();
+    if served.listed.anthropic.is_empty() {
         shape.no_models(request_id).await
     } else {
-        shape.list(cards, page, request_id).await
+        shape.published(&served.listed, page, request_id).await
     }
 }
 

@@ -17,11 +17,12 @@ use smg_worker::{
     identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
-    registry::{self, Generation, RoutingSnapshot},
+    registry::{self, Generation, PublishedModelAlias, RoutingSnapshot},
 };
 use symphony::grammar::GrammarStart;
 
 use crate::{
+    endpoints::models::ServedModels,
     policies::hash_ring::HashRing,
     routers::{
         common::{
@@ -154,6 +155,9 @@ pub struct ModelWorkerSnapshot {
     /// What the regular HTTP workers of this generation say together to
     /// the decision of a request's body path (see [`Self::body_facts`]).
     body_facts: OnceLock<Option<BodyFacts>>,
+    /// What the model endpoints answer for a fleet, built as the fleet is
+    /// published. A model's own generation holds none.
+    served_models: Option<Arc<ServedModels>>,
 }
 
 impl ModelWorkerSnapshot {
@@ -173,6 +177,7 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            served_models: None,
         }
     }
 
@@ -457,8 +462,25 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self> {
+        let mut fleet = Self::new(Arc::clone(members));
+        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases())));
+        Some(fleet)
+    }
+
     fn again(&self) -> Self {
         Self::from_routing(Arc::clone(&self.routing))
+    }
+
+    /// The members, their cards and the aliases stand, and with them what the
+    /// model endpoints answer: no worker is read again.
+    fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
+        let mut fleet = self.again();
+        fleet.served_models.clone_from(&self.served_models);
+        Some(fleet)
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
@@ -503,6 +525,11 @@ pub(crate) trait WorkerRegistryExt {
     /// The fleet list for dynamic filtering and readiness, already published
     /// even on the first read after a membership change.
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]>;
+
+    /// What `GET /v1/models` and `GET /v1/models/{id}` answer for the
+    /// published fleet: one handle, with no worker and no registry map read.
+    /// It keeps no worker and no generation alive.
+    fn served_models(&self) -> Arc<ServedModels>;
 }
 
 /// No worker, for a model the registry does not hold.
@@ -537,6 +564,12 @@ impl WorkerRegistryExt for WorkerRegistry {
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]> {
         Arc::clone(self.global_generation().members())
+    }
+
+    fn served_models(&self) -> Arc<ServedModels> {
+        // A registry that never published a fleet holds a generation of no worker.
+        let fleet = self.global_generation().served_models.clone();
+        fleet.unwrap_or_else(|| Arc::new(ServedModels::of(&[], &[])))
     }
 }
 
