@@ -7,6 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::codec::{dtype::ModelDtype, OpaqueValue};
 
+/// Decoded engine startup-handshake payload sent on the handshake socket (`{"status":
+/// "HELLO"|"READY", ...}`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadyMessage {
     #[serde(default)]
@@ -21,6 +23,7 @@ pub struct ReadyMessage {
     pub engine_count: Option<usize>,
 }
 
+/// KV-event publisher configuration reported by EngineCore.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KvEventsConfig {
     pub enable_kv_cache_events: bool,
@@ -128,6 +131,7 @@ pub struct EngineCoreReadyResponse {
     pub vision_downsample_ratio: Option<u64>,
 }
 
+/// Role and layout advertised by the opt-in SMG scheduler plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedSglangHandshake {
     pub version: u32,
@@ -135,7 +139,9 @@ pub struct ManagedSglangHandshake {
     pub layout: String,
 }
 
+/// The request type an engine lists for the generate path (`add`).
 pub const REQUEST_KIND_ADD: &str = "add";
+/// The request type a disaggregated encode worker lists (`encode`).
 pub const REQUEST_KIND_ENCODE: &str = "encode";
 
 impl EngineCoreReadyResponse {
@@ -145,16 +151,22 @@ impl EngineCoreReadyResponse {
         self.request_types.iter().any(|listed| listed == kind)
     }
 
+    /// Whether the engine takes generate requests: every engine that declared nothing, else one
+    /// that lists `add`.
     pub fn takes_generate(&self) -> bool {
         self.request_types.is_empty() || self.lists_request_kind(REQUEST_KIND_ADD)
     }
 
+    /// The disaggregation role the engine declared, `None` for an engine that serves whole requests
+    /// or declares nothing.
     pub fn disaggregation_role(&self) -> Option<&str> {
         self.disaggregation_mode
             .as_deref()
             .filter(|mode| !mode.is_empty() && *mode != "null")
     }
 
+    /// The bootstrap rendezvous `(host, port)` the engine declared; `None` unless it declared a
+    /// non-empty host and a port.
     pub fn bootstrap_address(&self) -> Option<(&str, u16)> {
         Some((
             self.bootstrap_host
@@ -171,6 +183,7 @@ fn nil_as_empty_map<'de, D: Deserializer<'de>>(
     Ok(Option::<BTreeMap<String, Vec<String>>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Frontend-owned ZMQ addresses sent to the engine during handshake init.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandshakeAddresses {
     pub inputs: Vec<String>,
@@ -180,6 +193,8 @@ pub struct HandshakeAddresses {
     pub frontend_stats_publish_address: Option<String>,
 }
 
+/// Startup handshake payload sent from the frontend to initialize an engine after receiving
+/// `HELLO`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandshakeInitMessage {
     pub addresses: HandshakeAddresses,

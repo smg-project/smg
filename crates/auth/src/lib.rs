@@ -17,5 +17,6 @@ pub use middleware::{
     Principal, PrincipalExt,
 };
 
+/// Request ID for correlation in audit logs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RequestId(pub String);

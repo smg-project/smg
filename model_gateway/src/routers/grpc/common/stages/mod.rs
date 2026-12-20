@@ -9,13 +9,16 @@ use crate::routers::grpc::{
     spec::ResponseSpec,
 };
 
+/// Ingress-phase stage: full access to the parsed request.
 #[async_trait]
 pub trait PipelineStage: Send + Sync {
     async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response>;
 
+    /// Stage name for logging.
     fn name(&self) -> &'static str;
 }
 
+/// Final ingress stage: the last reader of the parsed request.
 #[async_trait]
 pub trait BuildStage: Send + Sync {
     async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response>;

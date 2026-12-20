@@ -36,9 +36,12 @@ use super::{
     reconciler::{self, DesiredState},
 };
 
+/// The application protocol that puts a pool on gRPC (HTTP/2 over cleartext).
 pub const H2C_APP_PROTOCOL: &str = "kubernetes.io/h2c";
+/// The application protocol of an HTTP pool, the default.
 pub const HTTP_APP_PROTOCOL: &str = "http";
 
+/// Why an `InferencePool` spec cannot be projected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferencePoolTargetError {
     Selector(LabelSelectorError),
@@ -65,6 +68,8 @@ impl fmt::Display for InferencePoolTargetError {
 
 impl std::error::Error for InferencePoolTargetError {}
 
+/// Transport policy governing how workers projected from an [`InferencePoolTarget`] are probed and
+/// registered.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PoolTransport {
     #[default]
@@ -81,6 +86,7 @@ pub enum PoolTransport {
     Invalid,
 }
 
+/// One `InferencePool` spec, checked and ready to select Pods.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferencePoolTarget {
     key: InferencePoolKey,
@@ -103,6 +109,7 @@ impl InferencePoolTarget {
         Self::from_matcher(key, selector, target_ports, app_protocol)
     }
 
+    /// Same as [`Self::new`], taking an already-compiled [`LabelSelectorMatcher`].
     pub fn from_matcher(
         key: InferencePoolKey,
         selector: LabelSelectorMatcher,
@@ -172,6 +179,7 @@ impl InferencePoolTarget {
     }
 }
 
+/// One port of one ready Pod a pool selects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferencePoolEndpoint {
     pub pool: InferencePoolKey,
@@ -184,6 +192,7 @@ pub struct InferencePoolEndpoint {
 }
 
 impl InferencePoolEndpoint {
+    /// `http://ip:port`, `https://ip:port`, or `grpc://ip:port`, an IPv6 address in brackets.
     pub fn url(&self) -> String {
         let scheme = match (self.connection_mode, &self.transport) {
             (ConnectionMode::Grpc, _) => "grpc",
@@ -193,6 +202,7 @@ impl InferencePoolEndpoint {
         format!("{scheme}://{}", SocketAddr::new(self.ip, self.port))
     }
 
+    /// The worker instance's identity: the pool, the Pod's UID and the port.
     pub fn discovery_id(&self) -> String {
         format!("{}:{}:{}", self.pool, self.pod_uid, self.port)
     }
@@ -249,6 +259,8 @@ pub fn project_inference_pool_endpoints(
     endpoints
 }
 
+/// An endpoint whose address and port the pool `kept_by` already publishes, so the reconciler drops
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowedInferencePoolEndpoint {
     pub endpoint: InferencePoolEndpoint,
@@ -352,6 +364,7 @@ pub(crate) fn inference_pool_workers(
         .collect()
 }
 
+/// Configuration for [`run_inference_pool_discovery`].
 #[derive(Debug, Clone)]
 pub struct InferencePoolDiscoveryConfig {
     pub namespace: Option<String>,

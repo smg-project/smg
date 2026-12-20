@@ -246,7 +246,8 @@ fn leads_no_longer() -> axum::response::Response {
 }
 
 /// Group accepts at one paused instant into one dial, timed by the first accept, because a channel
-/// reconnects for its pending call if the connection ends.
+/// reconnects for its pending call if the connection ends; no keeper here dials one address twice
+/// at one instant.
 struct Replica {
     address: SocketAddr,
     dials: mpsc::UnboundedReceiver<Instant>,

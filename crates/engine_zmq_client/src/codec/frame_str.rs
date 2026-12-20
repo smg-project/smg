@@ -18,6 +18,7 @@ impl FrameStr {
         text.unwrap_or_default()
     }
 
+    /// The string's length in bytes.
     pub fn len(&self) -> usize {
         self.0.len()
     }

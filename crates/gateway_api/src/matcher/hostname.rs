@@ -1,4 +1,5 @@
-//! Hostnames compare case-insensitively; `*.example.com` matches `foo.bar.example.com` but not
+//! Hostnames compare case-insensitively; `matches`, `specificity` and `intersect` compare bytes,
+//! so callers lowercase both sides first. `*.example.com` matches `foo.bar.example.com` but not
 //! `example.com`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,7 +21,6 @@ pub(crate) fn matches(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// No pattern matches every host.
 pub(crate) fn specificity(pattern: Option<&str>, host: &str) -> Option<Specificity> {
     match pattern {
         None => Some(Specificity::Any),
@@ -44,8 +44,8 @@ pub(crate) fn intersect(listener: &str, route: &str) -> Option<String> {
     narrower.map(str::to_owned)
 }
 
-/// Hostnames are kept as written, not narrowed to the listener's, so a more specific route hostname
-/// wins precedence. `Some(empty)` serves every host the listener admits; `None` does not attach.
+/// Route hostnames are lowercased, not narrowed to the listener's, so a more specific one wins
+/// precedence. `Some(empty)` serves every host the listener admits; `None` does not attach.
 pub fn effective_hostnames(listener: Option<&str>, route: &[String]) -> Option<Vec<String>> {
     let route: Vec<String> = route.iter().map(|h| h.to_ascii_lowercase()).collect();
     let Some(listener) = listener.map(str::to_ascii_lowercase) else {

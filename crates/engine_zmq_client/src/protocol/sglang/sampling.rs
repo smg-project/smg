@@ -14,6 +14,7 @@ use crate::{
     protocol::positional::{drain_trailing, next_field},
 };
 
+/// The API convention for "no top-k cutoff"; the scheduler resolves it.
 pub const TOP_K_ALL: i32 = -1;
 
 /// The Python class's name: the key its layout is declared under at the handshake.
@@ -50,6 +51,8 @@ pub const WIRE_FIELDS: [&str; 26] = [
     "custom_params",
 ];
 
+/// Engine-facing sampling parameters for SGLang text generation: the 26-element prefix of the
+/// Python struct's positional array ([`WIRE_FIELDS`]), in declaration order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SamplingParams {
     pub max_new_tokens: Option<u32>,

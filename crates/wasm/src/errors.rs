@@ -4,6 +4,7 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, WasmError>;
 
+/// A SHA-256 hash that displays as lowercase hex.
 #[derive(Debug, Clone, Copy)]
 pub struct Sha256Hash(pub [u8; 32]);
 

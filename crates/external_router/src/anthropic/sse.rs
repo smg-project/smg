@@ -378,7 +378,7 @@ impl BlockAccumulator {
             ),
             Self::Passthrough { content_block } => {
                 // Any object deserializes (an unknown kind becomes `ContentBlock::Other`); a
-                // non-object, an event without its `content_block`, falls back to empty text.
+                // non-object (null where the event lacks `content_block`) falls back to empty text.
                 match serde_json::from_value::<ContentBlock>(content_block.clone()) {
                     Ok(block) => (block, None),
                     Err(e) => {

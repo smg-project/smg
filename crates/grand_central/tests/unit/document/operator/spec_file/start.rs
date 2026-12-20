@@ -79,6 +79,8 @@ fn a_start_takes_a_sessions_rule_under_three_sides_as_a_controller_checks_it() {
     let store = Arc::new(MemoryStore::new());
     let validate = AppliedSpec::validate_digested;
     bed.generations = Arc::new(Generations::validating(store, catalog, validate, None));
+    // The spec the routing settings write in
+    // `the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides`.
     let manual = PolicySpec::preset("manual").expect("a preset of this build");
     let mut spec = PolicySpec::epd_presets("consistent_hashing", "manual", "manual")
         .expect("the mode's presets");

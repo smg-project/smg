@@ -471,6 +471,8 @@ fn a_realtime_refusal_block_with_a_404_counts_as_a_limit_on_each_transport() {
 pub(super) async fn holding_on(router: &Router, wait_ms: u32) {
     let engine = holding_engine(&router.worker_registry, wait_ms, false);
     router.policy_registry.set_engine(engine);
+    // Yield so the engine reads the registry before dispatch; a worker's join clears sends
+    // counted before it.
     tokio::task::yield_now().await;
 }
 

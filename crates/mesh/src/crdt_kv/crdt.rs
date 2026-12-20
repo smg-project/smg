@@ -14,6 +14,7 @@ pub const DEFAULT_TOMBSTONE_GRACE: Duration = Duration::from_secs(300);
 
 type EngineTable = Arc<[(String, EngineHandle)]>;
 
+/// A replicated key-value map that hands each key to the engine of its longest matching prefix.
 #[derive(Clone)]
 pub struct CrdtOrMap {
     /// Keep longer prefixes first so the first match wins for both local and remote operations.
@@ -109,6 +110,7 @@ impl CrdtOrMap {
         self.engine_for_key(key).contains_key(key)
     }
 
+    /// Monotone counter for detecting state changes across all engines.
     pub fn generation(&self) -> u64 {
         self.all_engines().iter().map(|e| e.generation()).sum()
     }
@@ -145,6 +147,7 @@ impl CrdtOrMap {
         self.replica_id
     }
 
+    /// Removes metadata entries past `DEFAULT_TOMBSTONE_GRACE` in every engine; returns how many.
     pub fn gc_tombstones(&self) -> usize {
         self.gc_tombstones_with_grace(DEFAULT_TOMBSTONE_GRACE)
     }
@@ -156,6 +159,7 @@ impl CrdtOrMap {
             .sum()
     }
 
+    /// Combines all engines' retained operations into one gossip log.
     pub fn get_operation_log(&self) -> OperationLog {
         let mut ops = Vec::new();
         for engine in self.all_engines() {
@@ -183,6 +187,8 @@ impl CrdtOrMap {
         fresh
     }
 
+    /// Merges a peer's log into every engine and returns all resulting changes, so callers notify
+    /// subscribers once for the whole merge.
     pub fn merge(&self, log: &OperationLog) -> Vec<CrdtChange> {
         debug!(
             "Merging {} operations into replica {}",

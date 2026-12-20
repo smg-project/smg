@@ -10,6 +10,7 @@ use crate::{
     store::StaleGeneration,
 };
 
+/// Result of `DocumentManager::apply`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ApplyOutcome {
@@ -77,6 +78,7 @@ pub enum SpecRejected {
     AuditTooLarge(u64),
 }
 
+/// Why a generation has no document to read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct NotHeld {
@@ -87,6 +89,7 @@ pub struct NotHeld {
     pub on_file: Option<OnFile>,
 }
 
+/// The generations on file under a spec store, as a refusal names them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct OnFile {
@@ -145,6 +148,7 @@ fn located<'a>(path: &'a str, message: &'a str) -> impl fmt::Display + 'a {
 }
 
 impl SpecRejected {
+    /// The `SpecIssue` path ([`SpecError::field_path`]), empty for a document-wide refusal.
     pub fn field_path(&self) -> String {
         match self {
             Self::Unreadable(_)
@@ -163,6 +167,7 @@ impl SpecRejected {
         }
     }
 
+    /// The `SpecIssue` plugin ([`SpecError::plugin`]), empty if none is involved.
     pub fn plugin(&self) -> &str {
         match self {
             Self::Invalid(invalid) => invalid.plugin().unwrap_or_default(),
@@ -172,6 +177,7 @@ impl SpecRejected {
 }
 
 impl Format {
+    /// Reads `document` in this format, refusing one over the size bound; every source reads so.
     pub fn read(self, document: &[u8]) -> Result<PolicySpec, SpecRejected> {
         if let Some(len) = over_bound(document) {
             return Err(SpecRejected::TooLarge(len));
@@ -185,6 +191,7 @@ impl Format {
     }
 }
 
+/// The standing generation as an operator reads it.
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Status {
@@ -208,6 +215,7 @@ pub(crate) enum Stored {
     },
 }
 
+/// A generation's document as its source wrote it.
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Document {
@@ -219,6 +227,7 @@ pub struct Document {
     pub audit: bool,
 }
 
+/// What a host must feed for a model and phase under one generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct NeedsRow {
@@ -235,6 +244,7 @@ pub struct DryRun {
     pub needs: Option<(Vec<NeedsRow>, Vec<NeedsRow>)>,
 }
 
+/// Result of `DocumentManager::enforce`, `audit` or `roll_back`.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct EnforceOutcome {
@@ -244,6 +254,7 @@ pub struct EnforceOutcome {
     pub needs: Option<(Vec<NeedsRow>, Vec<NeedsRow>)>,
 }
 
+/// Why a dry run or write gave no verdict.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EnforceRefused {

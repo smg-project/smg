@@ -179,6 +179,7 @@ pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     /// The table can read a different term under its lock.
     placed: Option<u64>,
     presence: Option<Presence>,
+    /// Only the drain sends on this, once: a stream ends at any change, not only at `true`.
     stop: watch::Receiver<bool>,
     gone: Wake,
     closing: Wake,
@@ -366,7 +367,7 @@ impl<S> Answers<S> {
 
 impl<S> Drop for Answers<S> {
     /// Close the queue first so deciders release leases on failed sends; call [`LeaseHand::back`]
-    /// last so it applies all pending releases.
+    /// last: it applies pending releases at idle files and leaves the rest to the thread at work.
     fn drop(&mut self) {
         self.decided.close();
         let abandoned = ReleaseReason::Abandoned;

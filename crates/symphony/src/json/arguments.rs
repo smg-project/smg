@@ -7,6 +7,8 @@ use crate::{
     json::{fragments::Arrived, prefix::json_space, Prefix},
 };
 
+/// What the reader does with a top-level member whose value is a string: sends its bytes as they
+/// arrive, or holds them until the string closes and writes what [`typed`](Self::typed) gives.
 pub trait Strings {
     /// Whether the string value of the member `key` is held until it closes.
     fn holds(&self, key: &str) -> bool;
@@ -15,6 +17,7 @@ pub trait Strings {
     fn typed(&self, key: &str, raw: &str) -> Option<String>;
 }
 
+/// Every string sent as the model wrote it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AsWritten;
 
@@ -28,6 +31,7 @@ impl Strings for AsWritten {
     }
 }
 
+/// The argument events of one call, from the bytes of its arguments value.
 #[derive(Clone, Debug)]
 pub struct Arguments {
     index: u32,
@@ -149,6 +153,7 @@ fn decoded(key: &str) -> String {
 }
 
 impl Arguments {
+    /// A reader for the arguments of the call at `index`.
     pub fn new(index: u32) -> Self {
         Self {
             index,
@@ -164,6 +169,7 @@ impl Arguments {
         }
     }
 
+    /// The value ends where its bytes stop being a JSON prefix (see [`Self::refused_tail`]).
     pub fn ending_where_refused(mut self) -> Self {
         self.ends_where_refused = true;
         self
@@ -174,10 +180,13 @@ impl Arguments {
         self.invalid_from.is_some()
     }
 
+    /// Whether the value ended where its bytes stopped being a JSON prefix: it ends there
+    /// ([`Self::ending_where_refused`]), and they did.
     pub fn ended_where_refused(&self) -> bool {
         self.ends_where_refused && self.invalid_from.is_some()
     }
 
+    /// Whether the value takes no more bytes: it is whole, or it ended where refused.
     pub fn over(&self) -> bool {
         self.whole.is_some() || self.ended_where_refused()
     }
@@ -200,6 +209,8 @@ impl Arguments {
         self.whole.is_some()
     }
 
+    /// Whether the value is whole if its bytes end here: whole already, or a number or a literal
+    /// the bytes end on.
     pub fn whole_at_the_end(&self) -> bool {
         self.whole.is_some() || (self.started && self.invalid_from.is_none() && self.prefix.whole())
     }
@@ -211,7 +222,7 @@ impl Arguments {
     }
 
     /// Returns how many of the bytes the value took: all before its end, up to its end in the piece
-    /// that carries it, and none once it is whole.
+    /// that carries it, and none once it is [`Self::over`].
     pub fn feed<'d>(
         &mut self,
         bytes: &'d str,
@@ -266,8 +277,8 @@ impl Arguments {
         }
         let mut upto = end;
         if self.invalid_from.is_none() && self.whole.is_none() {
-            // A word being spelled and an escape being read (from its backslash) are held; a string
-            // streams on.
+            // A word being spelled, an escape being read (from its backslash) and a string that
+            // `strings` holds are held; any other string streams on.
             let held = [self.prefix.held_from(), self.members.open];
             upto = held.into_iter().flatten().fold(end, usize::min);
         }
@@ -296,8 +307,6 @@ impl Arguments {
         }
         let end = self.value.len();
         self.emit(end, end, false, &AsWritten, None, out);
-        // A value that broke said so at the break; one that never broke and is no whole value is
-        // said to be none here.
         if self.whole.is_none() && self.invalid_from.is_none() {
             out.push(Event::Malformed {
                 text: Text::default(),

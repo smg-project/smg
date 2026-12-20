@@ -80,7 +80,8 @@ pub(crate) async fn connect_engine(
         EosTokenIds::from_ids(eos_token_ids)
     };
     // A `tcp://<host>:<port>` base is the handshake address itself; `Handshake::Derived` lets
-    // `zmq_socket_addresses` derive both without rejecting a separate handshake override.
+    // `zmq_socket_addresses` derive it and the data-plane addresses without rejecting a separate
+    // handshake override.
     let handshake = if ipc_base_url.starts_with("tcp://") {
         Handshake::Derived
     } else {

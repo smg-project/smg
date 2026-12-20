@@ -60,7 +60,8 @@ pub(crate) enum Rows {
     Told(Vec<WorkerRow>, usize),
 }
 
-/// The first row within the row limit passes at any size; the flag indicates truncation.
+/// `map` gives each redacted row as the host returns it and that row's size in bytes. The first
+/// row within the row limit passes at any size; the flag indicates truncation.
 pub(crate) fn worker_rows_page_with<T>(
     asked: &WorkerRowsQuery,
     read: Rows,

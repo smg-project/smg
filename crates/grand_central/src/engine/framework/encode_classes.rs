@@ -13,6 +13,7 @@ use crate::{
 #[path = "../../../tests/unit/engine/framework/encode_classes/tests.rs"]
 mod tests;
 
+/// One encoder or prefill as the derivation reads it.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct EncodeMember<'a> {
@@ -22,6 +23,7 @@ pub struct EncodeMember<'a> {
 }
 
 impl<'a> EncodeMember<'a> {
+    /// A member of `runtime` (empty when unknown) and `offer`; checks nothing.
     #[must_use]
     pub const fn of(runtime: &'a str, offer: &'a EncodeOffer) -> Self {
         Self { runtime, offer }
@@ -59,6 +61,7 @@ fn end<'a>(member: &EncodeMember<'a>, part: Part) -> Option<End<'a>> {
     }
 }
 
+/// Whether `encoder` hands an encoded item to `prefill`: each states an end and the ends are one.
 pub fn hands_to(encoder: &EncodeMember<'_>, prefill: &EncodeMember<'_>) -> bool {
     match (end(encoder, Part::Encoder), end(prefill, Part::Prefill)) {
         (Some(ours), Some(theirs)) => ours == theirs,
@@ -78,7 +81,8 @@ pub struct EncodeClasses {
 
 impl EncodeClasses {
     /// Encoder classes are numbered from 1 in the order their first encoder is given; class `0`
-    /// means no end, and with no class the prefills are not read.
+    /// means no end, or for a prefill no encoder of its end. With no class the prefills are not
+    /// read.
     pub fn derive<'a>(
         encoders: impl IntoIterator<Item = EncodeMember<'a>>,
         prefills: impl IntoIterator<Item = EncodeMember<'a>>,
@@ -137,14 +141,18 @@ impl EncodeClasses {
         }
     }
 
+    /// Each encoder's class, in the order given: `0` if it states no end.
     pub fn encoders(&self) -> &[u32] {
         &self.encoders
     }
 
+    /// The class each prefill names, in the order given: `0` if no encoder hands to it.
     pub fn prefills(&self) -> &[u32] {
         &self.prefills
     }
 
+    /// The class the prefill at `place` names: `0` where no encoder hands to it, where there is no
+    /// class, and past the prefills.
     pub fn prefill_class(&self, place: usize) -> u32 {
         self.prefills.get(place).copied().unwrap_or(0)
     }
@@ -166,10 +174,13 @@ impl EncodeClasses {
         stated.collect()
     }
 
+    /// How many classes there are: the distinct ends the encoders state.
     pub fn classes(&self) -> u32 {
         self.ends.len() as u32
     }
 
+    /// The encoders of `class`, as places in the order given, ascending; empty for class `0` and
+    /// for a class past the last.
     pub fn list(&self, class: u32) -> &[u32] {
         let Some(at) = (class as usize).checked_sub(1) else {
             return &[];
@@ -181,6 +192,7 @@ impl EncodeClasses {
         &self.listed[start as usize..end as usize]
     }
 
+    /// The form of `class`: [`EncodeHandoff::None`] for class `0` and a class past the last.
     pub fn form(&self, class: u32) -> EncodeHandoff {
         let form = (class as usize)
             .checked_sub(1)
@@ -188,6 +200,7 @@ impl EncodeClasses {
         form.copied().unwrap_or_default()
     }
 
+    /// The bytes the classes hold.
     pub fn bytes(&self) -> usize {
         size_of_val(&*self.encoders)
             + size_of_val(&*self.prefills)
@@ -197,6 +210,7 @@ impl EncodeClasses {
     }
 }
 
+/// What the encode side reads of one encoder beside its candidate row, as its host states it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EncoderFacts {
@@ -228,8 +242,8 @@ pub(super) struct EncoderClasses {
 }
 
 impl EncoderClasses {
-    /// Membership is read over every encoder, since it says what the model takes and a place what
-    /// this request may reach.
+    /// Membership is read over every encoder even under `places`: it says what the model takes,
+    /// and a place only what this request may reach.
     #[inline(always)]
     pub(super) fn read(
         &mut self,

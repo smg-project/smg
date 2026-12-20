@@ -476,8 +476,8 @@ pub(crate) fn connector_mode_for_worker(worker: &dyn Worker) -> KvConnectorMode 
     )
 }
 
-/// A `dp_size` label that is not a positive integer means the topology is unknown, so nothing is
-/// minted and the label is returned for the caller to report.
+/// A `dp_size` label that is not a positive integer, with no discovered size, means the topology
+/// is unknown, so nothing is minted and the label is returned for the caller to report.
 fn worker_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, Option<&String>> {
     let dp_label = worker.metadata().spec.labels.get("dp_size");
     let label_dp = dp_label.and_then(|s| s.parse::<usize>().ok().filter(|v| *v > 0));

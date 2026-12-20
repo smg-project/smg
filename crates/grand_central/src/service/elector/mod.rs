@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tracking::LeaseId;
 
+/// The timing of one election: lease duration, renew period and renew deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ElectionSettings {
@@ -40,6 +41,8 @@ impl Default for ElectionSettings {
 }
 
 impl ElectionSettings {
+    /// Requires `0 < renew_period < renew_deadline < duration` and a duration that fits the record
+    /// after rounding up to milliseconds.
     pub fn validate(&self) -> Result<(), ElectError> {
         if self.renew_period.is_zero() {
             return Err(ElectError::Settings("the renew period is zero"));
@@ -59,6 +62,7 @@ impl ElectionSettings {
     }
 }
 
+/// The lease as stored: one JSON line in a file, or a Kubernetes `Lease`'s spec and annotations.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LeaseRecord {
@@ -142,6 +146,7 @@ impl LeaseRecord {
         }
     }
 
+    /// No holder is named: released, or never held.
     pub fn is_released(&self) -> bool {
         self.holder.is_empty()
     }
@@ -161,6 +166,7 @@ pub enum ConditionalWriteOutcome {
 /// `read` must return the last write unchanged, except a Kubernetes release wait rounded up to
 /// whole seconds; the backend must retain any other write condition, such as the resource version.
 pub trait LeaseBackend: Send {
+    /// The record as stored now; `None` when no lease exists yet.
     fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError>;
 
     /// Store `record` only if the lease still matches `expected` (`None` means absent).
@@ -171,6 +177,7 @@ pub trait LeaseBackend: Send {
         record: &LeaseRecord,
     ) -> Result<ConditionalWriteOutcome, ElectError>;
 
+    /// Log location, such as a file path or an object's namespace and name.
     fn place(&self) -> String;
 }
 
@@ -215,6 +222,7 @@ pub enum TickOutcome {
     Raced,
 }
 
+/// Lock-free snapshot of the term and leadership window, replaced as a unit.
 #[derive(Debug)]
 pub struct Fence {
     lead: ArcSwap<Lead>,
@@ -256,10 +264,13 @@ impl Fence {
         self.lead.load().term_at(now)
     }
 
+    /// The last term held, even when not leading; zero before the first lease.
     pub fn term(&self) -> u64 {
         self.lead.load().term
     }
 
+    /// When the role next changes: the window's opening or its end; `None` with no window or an
+    /// expired one.
     pub fn turns_at(&self, now: Instant) -> Option<Instant> {
         self.lead.load().turns_at(now)
     }
@@ -321,6 +332,7 @@ impl Backend {
     }
 }
 
+/// One candidate and its shared [`Fence`] in one election.
 pub struct Elector {
     backend: Backend,
     identity: String,
@@ -469,6 +481,8 @@ impl Elector {
         Self::candidate(Backend::Files { lease, issued }, identity, settings)
     }
 
+    /// An elector for a lone replica with a private in-memory lease, which leads as soon as it
+    /// acquires the lease.
     pub fn alone(
         identity: impl Into<String>,
         settings: ElectionSettings,
@@ -482,6 +496,8 @@ impl Elector {
         Arc::clone(&self.fence)
     }
 
+    /// Runs on the tick's thread at each started take, never at a renewal; `step` must check the
+    /// fence before it acts: the window may have ended or not opened yet.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn at_take(&mut self, step: impl Fn() + Send + 'static) {
         self.at_take = Some(Box::new(step));
@@ -570,6 +586,9 @@ impl Elector {
         names
     }
 
+    /// Binds only to the last take seen held, under `term`, if its term was new at first sight. The
+    /// first matching release must be read within one renew deadline of that take's last sighting
+    /// (`named_leave`); another nomination replaces the binding.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn named_under(&mut self, term: u64, take: &Take) {
         let bound = self.last_held.is_some_and(|(held, _)| held == term)
@@ -601,6 +620,7 @@ impl Elector {
                 || seen.saturating_duration_since(*held) <= self.settings.renew_deadline)
     }
 
+    /// Whether a possible previous leader still delays opening the window.
     pub fn waits_to_lead(&self) -> bool {
         !self.owed().is_zero()
     }
@@ -638,6 +658,7 @@ impl Elector {
         self.held.is_some()
     }
 
+    /// The last lease record this elector observed; `None` before any.
     pub fn observed(&self) -> Option<&LeaseRecord> {
         self.observed.as_ref().map(|o| &o.record)
     }
@@ -680,6 +701,7 @@ impl Elector {
             .filter(|_| !self.alone && matches!(self.backend, Backend::Single(_)))
     }
 
+    /// The highest stored or reported term this run counted.
     pub fn highest_term(&self) -> u64 {
         self.highest_stored_term.max(self.floor)
     }
@@ -725,6 +747,7 @@ impl Elector {
         let Some(mine) = self.held.clone() else {
             return Ok(false);
         };
+        // Close the fence before the write: a landed release can let another replica take.
         self.fence.set(mine.term, mine.take(), None);
         let released = LeaseRecord {
             holder: String::new(),
@@ -1321,6 +1344,8 @@ impl Elector {
     }
 }
 
+/// Refuses a reported term `above` whose next term would reach [`TERM_CEILING`]; call it before
+/// counting or writing the report.
 pub fn term_said(above: Option<u64>) -> Result<(), ElectError> {
     match above.map(|term| term.saturating_add(1)) {
         Some(next) if next >= TERM_CEILING => Err(ElectError::Term(next)),

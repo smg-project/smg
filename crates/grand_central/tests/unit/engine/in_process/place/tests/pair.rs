@@ -1216,6 +1216,7 @@ async fn two_prefills_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_
         let slow = send(&said);
         assert_ne!(slow, quick, "a decay of {decay}");
         lists.prefills[quick].set_status(WorkerStatus::Ready);
+        // The slow holder's queue is shorter: a decay ranks it first, expected wait does not.
         let reports: HashMap<_, _> = (0..3)
             .map(|at| {
                 let (queued, rate) = if at == quick {
@@ -1242,6 +1243,7 @@ async fn two_prefills_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_
             reason = "the case holds the task's handle and ends the task"
         )]
         let task = tokio::spawn(engine.run());
+        // The task's first step takes the channel and keeps its snapshot.
         sleep(Duration::from_millis(1)).await;
         for turn in 0..8 {
             assert_eq!(send(&said), quick, "a decay of {decay}, turn {turn}");

@@ -21,6 +21,7 @@ pub enum StructuredOutputsBackendConfig {
 }
 
 impl StructuredOutputsBackendConfig {
+    /// Return the pinned backend or the default.
     pub fn backend(self) -> StructuredOutputBackend {
         match self {
             Self::Pinned(backend) => backend,
@@ -47,6 +48,7 @@ impl StructuredOutputsBackendConfig {
     }
 }
 
+/// Kinds the backend can compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstraintKinds {
     pub json_schema: bool,
@@ -58,6 +60,7 @@ pub struct ConstraintKinds {
 }
 
 impl ConstraintKinds {
+    /// Every constraint kind; also the set used when the adapter leaves the kinds to the engine.
     pub const ALL: Self = Self {
         json_schema: true,
         json_object: true,
@@ -107,6 +110,8 @@ impl ConstraintKinds {
     }
 }
 
+/// The structured-outputs backend of an engine and the constraint kinds it compiles, set by the
+/// launching servicer with `ZmqEngineClient::set_structured_outputs_support`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StructuredOutputsSupport {
     pub backend: StructuredOutputsBackendConfig,
@@ -142,6 +147,7 @@ impl From<StructuredOutputsBackendConfig> for StructuredOutputsSupport {
     }
 }
 
+/// A borrowed view of the wire's constraint or guided decoding parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintRef<'a> {
     JsonSchema(&'a str),
@@ -172,8 +178,9 @@ impl ConstraintRef<'_> {
     }
 }
 
-/// The schema loses any tag-specific whitespace bound but keeps key order because grammars emit
-/// object properties in that order.
+/// Call before [`refuse_unenforceable_constraint`], which would refuse a tag this replaces. The
+/// schema loses any tag-specific whitespace bound but keeps key order because grammars emit object
+/// properties in that order.
 pub(crate) fn answer_schema_in_place_of_tag(
     constraint: Option<ConstraintRef<'_>>,
     support: StructuredOutputsSupport,

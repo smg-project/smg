@@ -105,6 +105,7 @@ pub struct Executed {
 }
 
 fn kept(value: f64) -> f64 {
+    // `+ 0.0` turns a negative zero into zero.
     (value * 1e6).round() / 1e6 + 0.0
 }
 

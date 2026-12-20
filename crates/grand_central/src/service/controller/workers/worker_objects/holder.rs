@@ -35,7 +35,7 @@ pub(crate) fn http_clients(
     })
 }
 
-/// It has no debug text: it holds the key.
+/// It has no debug text: `credential` is a worker key.
 #[derive(Default)]
 pub(crate) struct FoundDial {
     pub(crate) credential: Option<String>,

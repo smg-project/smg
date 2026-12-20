@@ -1,5 +1,5 @@
-//! Caps request bodies only: a declared `Content-Length` over the limit is refused up front, and
-//! other bodies are capped by `http_body_util::Limited` and answered 413.
+//! Caps request bodies only: a declared `Content-Length` over the limit is refused with 413 up
+//! front, and other bodies are cut at the limit by `http_body_util::Limited`.
 
 use std::task::{Context, Poll};
 
@@ -10,6 +10,7 @@ use tower::{Layer, Service};
 
 use super::body_timeout::request_body_too_large_response;
 
+/// Caps every request body at the byte limit given to `new`.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestBodyLimitLayer {
     limit: usize,
@@ -32,6 +33,7 @@ impl<S> Layer<S> for RequestBodyLimitLayer {
     }
 }
 
+/// The service [`RequestBodyLimitLayer`] wraps `S` in.
 #[derive(Clone, Debug)]
 pub struct RequestBodyLimit<S> {
     inner: S,

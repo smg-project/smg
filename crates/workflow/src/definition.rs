@@ -98,6 +98,8 @@ impl<D: WorkflowData> StepDefinition<D> {
         self
     }
 
+    /// Makes the step also wait until at least one of `deps` succeeds or is skipped; an empty slice
+    /// removes this condition.
     pub fn depends_on_any(mut self, deps: &[&str]) -> Self {
         self.depends_on_any = deps.iter().map(|s| StepId::new(*s)).collect();
         self
@@ -116,8 +118,7 @@ impl<D: WorkflowData> StepDefinition<D> {
         self
     }
 
-    /// The closure cannot be serialized, so workflows using `run_if` cannot be persisted and
-    /// resumed from external storage.
+    /// A false condition marks the step `Skipped` (see [`StepDefinition`]).
     pub fn run_if<F>(mut self, condition: F) -> Self
     where
         F: Fn(&WorkflowContext<D>) -> bool + Send + Sync + 'static,
@@ -181,16 +182,20 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
         self
     }
 
+    /// Get the retry policy for a step (step-specific or default)
     pub fn get_retry_policy<'a>(&'a self, step: &'a StepDefinition<D>) -> &'a RetryPolicy {
         step.retry_policy
             .as_ref()
             .unwrap_or(&self.default_retry_policy)
     }
 
+    /// Get the timeout for a step (step-specific or default)
     pub fn get_timeout(&self, step: &StepDefinition<D>) -> Duration {
         step.timeout.unwrap_or(self.default_timeout)
     }
 
+    /// Rejects a dependency on a step that does not exist and a cycle through `depends_on` or
+    /// `depends_on_any`.
     #[must_use = "validation result should be checked"]
     pub fn validate(&mut self) -> Result<(), ValidationError> {
         let steps_map: HashMap<&StepId, &StepDefinition<D>> =

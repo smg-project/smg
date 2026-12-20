@@ -2,6 +2,7 @@ use std::fmt::Debug;
 
 use super::inputs::{CandidateInputs, RequestInputs};
 
+/// Drops candidates before scoring.
 pub trait WorkerFilter: Send + Sync + Debug {
     fn keep(&self, request: &RequestInputs<'_>, candidate: &CandidateInputs<'_>) -> bool;
 }
@@ -16,6 +17,7 @@ pub trait WorkerScorer: Send + Sync + Debug {
     );
 }
 
+/// Pick from scored candidates.
 pub trait WorkerPicker: Send + Sync + Debug {
     fn pick(
         &self,
@@ -27,10 +29,14 @@ pub trait WorkerPicker: Send + Sync + Debug {
     /// A pick may never become a dispatch. Reserve here after the host's gate and credit.
     fn on_dispatch(&self, _request: &RequestInputs<'_>, _candidate: &CandidateInputs<'_>) {}
 
+    /// A request on `url` finished, successfully or not.
     fn on_request_complete(&self, _url: &str) {}
 
+    /// If tracking dispatches, release reservations beyond the router's `in_flight` count on `url`
+    /// (see `LoadBalancingPolicy::reconcile_in_flight`).
     fn reconcile_in_flight(&self, _url: &str, _in_flight: usize) {}
 
+    /// `url` left the fleet.
     fn on_worker_removed(&self, _url: &str) {}
 }
 
@@ -42,6 +48,7 @@ pub enum Pick {
     Group(Vec<usize>),
 }
 
+/// Inputs the host must gather before selection.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Needs {
     pub prefix_hashes: bool,

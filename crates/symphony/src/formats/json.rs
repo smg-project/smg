@@ -5,6 +5,8 @@ use serde_json::{json, Map, Value};
 
 use crate::format::{CallSyntax, Emits, Format};
 
+/// The token Llama 3.1's template reserves for a tool call, which its models write before the
+/// call's object; the `json` table drops it where the output opens with it.
 pub const PYTHON_TAG: &str = "<|python_tag|>";
 
 pub fn json() -> Format {

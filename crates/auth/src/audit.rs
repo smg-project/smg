@@ -179,6 +179,7 @@ impl AuditLogger {
         self.enabled
     }
 
+    /// Emit the admission or refusal event when auditing is enabled.
     pub fn log(&self, event: &AuditEvent) {
         self.emit(event, "control_plane_audit");
     }
@@ -250,6 +251,7 @@ impl AuditLogger {
         ));
     }
 
+    /// Log an authentication failure (before principal is known).
     pub fn log_auth_failure(
         &self,
         method: &str,

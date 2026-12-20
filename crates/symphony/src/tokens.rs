@@ -8,6 +8,7 @@ use crate::{
     input::TokenSpan,
 };
 
+/// The tokens of one output, counted into the events that carry their first byte.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
     starts: VecDeque<usize>,
@@ -17,10 +18,12 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// A ledger for a new output.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Whether the texts this ledger hands out carry counts.
     pub fn counting(&self) -> bool {
         !self.uncounted
     }
@@ -58,6 +61,8 @@ impl Ledger {
         });
     }
 
+    /// The next run of the output's bytes as text, with the count of the tokens that start in it,
+    /// or `None` when the ledger is not counting.
     pub fn text<'d>(&mut self, bytes: impl Into<Cow<'d, str>>) -> Text<'d> {
         let mut text = Text::uncounted(bytes);
         self.count(&mut text);
@@ -80,6 +85,8 @@ impl Ledger {
         text.tokens = Some(count);
     }
 
+    /// Returns `event` with each text it carries counted by this ledger, for events another
+    /// component built uncounted.
     pub fn relabel<'d>(&mut self, event: Event<'d>) -> Event<'d> {
         match event {
             Event::Content(t) => Event::Content(self.text(t.text)),

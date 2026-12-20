@@ -1,5 +1,6 @@
-//! An unchanged condition keeps its `lastTransitionTime`; parent entries owned by other
-//! controllers, or by other SMG instances scoped to other Gateways, are kept as they are.
+//! An unchanged condition keeps its `lastTransitionTime`. Parent entries owned by other
+//! controllers are kept as they are, and so, while this instance is scoped to one Gateway (or,
+//! for policy ancestors, a watched namespace), are those for Gateways outside that scope.
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 
@@ -16,6 +17,8 @@ use crate::{
 /// Gateway API CRD `maxItems: 32`.
 const MAX_POOL_STATUS_PARENTS: usize = 32;
 
+/// The desired conditions, each keeping the transition time of the existing condition of its type
+/// when its status did not change.
 pub fn merge_conditions(existing: &[Condition], desired: &[Condition]) -> Vec<Condition> {
     desired
         .iter()
@@ -127,8 +130,8 @@ fn pool_parent_gateway(
     )
 }
 
-/// Unowned entries keep their position, preventing multi-controller status patch ping-pong; `None`
-/// when the result equals `old`.
+/// Unowned entries keep their position; the list is `None` when it equals `old`, so writers
+/// sharing the status do not ping-pong patches.
 fn merge_parent_statuses<T, K>(
     old: &[T],
     desired: &[T],
@@ -191,6 +194,8 @@ where
     (updated, overflowed)
 }
 
+/// The HTTPRoute status with owned `desired` parent entries merged in and others kept in place, or
+/// `None` when it would not change.
 pub fn http_route_status(
     current: Option<&HTTPRouteStatus>,
     controller: &str,
@@ -220,6 +225,8 @@ pub fn http_route_status(
     .map(|parents| HTTPRouteStatus { parents })
 }
 
+/// The InferencePool status with owned `desired` parent entries merged in and others kept in place,
+/// or `None` when it would not change.
 pub fn inference_pool_status(
     current: Option<&InferencePoolStatus>,
     controller: &str,
@@ -253,6 +260,7 @@ pub fn inference_pool_status(
     })
 }
 
+/// Result of merging `BackendTLSPolicy` ancestor statuses.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolicyStatusMerge {
     /// Updated `PolicyStatus` to patch, or `None` when nothing changed.
@@ -262,6 +270,7 @@ pub struct PolicyStatusMerge {
     pub overflowed_ancestors: Vec<ParentReference>,
 }
 
+/// Merge desired `BackendTLSPolicy` ancestor statuses with existing entries.
 pub fn backend_tls_policy_status(
     current: Option<&PolicyStatus>,
     controller: &str,

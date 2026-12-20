@@ -10,6 +10,7 @@ use std::net::IpAddr;
 
 use super::endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme};
 
+/// Why a worker address is refused: the address in a form safe to show, and the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlRefusal {
     pub named: String,
@@ -109,6 +110,7 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
             ));
         }
     };
+    // The ZMQ adapter's own reading, so registration refuses no tcp:// address this door passes.
     if url
         .strip_prefix("tcp://")
         .is_some_and(|authority| authority.contains('@'))
@@ -139,6 +141,8 @@ fn refusal_reason(url: &str) -> Option<String> {
     worker_url_refusal(url).map(|refusal| refusal.reason)
 }
 
+/// Why a worker address a discovery manifest lists is refused, `None` when it is accepted: the
+/// reason alone, which names no part of the address behind its scheme.
 pub fn listed_worker_url_refusal(url: &str) -> Option<String> {
     match Scheme::split_from(url) {
         Some((scheme, rest)) => refusal_reason(&format!("{}{rest}", scheme.as_prefix())),
