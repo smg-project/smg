@@ -414,6 +414,157 @@ pub(crate) fn on_field(
     error
 }
 
+#[inline]
+pub(crate) fn out_of_range<T: PartialOrd + Copy>(value: T, min: Option<T>, max: Option<T>) -> bool {
+    min.is_some_and(|m| value < m) || max.is_some_and(|m| value > m)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn push_range_error<T: Serialize + Copy>(
+    errors: &mut Option<validator::ValidationErrors>,
+    field: &'static str,
+    value: T,
+    min: Option<T>,
+    max: Option<T>,
+) {
+    let mut err = validator::ValidationError::new("range");
+    if let Some(min) = min {
+        err.add_param(Cow::Borrowed("min"), &min);
+    }
+    if let Some(max) = max {
+        err.add_param(Cow::Borrowed("max"), &max);
+    }
+    err.add_param(Cow::Borrowed("value"), &value);
+    errors
+        .get_or_insert_with(validator::ValidationErrors::new)
+        .add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn push_min_length_error<T: Serialize + ?Sized>(
+    errors: &mut Option<validator::ValidationErrors>,
+    field: &'static str,
+    value: &T,
+    min: u64,
+    message: &'static str,
+) {
+    let mut err = validator::ValidationError::new("length");
+    err.message = Some(Cow::Borrowed(message));
+    err.add_param(Cow::Borrowed("min"), &min);
+    err.add_param(Cow::Borrowed("value"), &value);
+    errors
+        .get_or_insert_with(validator::ValidationErrors::new)
+        .add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn push_custom_error<T: Serialize + ?Sized>(
+    errors: &mut Option<validator::ValidationErrors>,
+    field: &'static str,
+    value: &T,
+    mut err: validator::ValidationError,
+) {
+    err.add_param(Cow::Borrowed("value"), &value);
+    errors
+        .get_or_insert_with(validator::ValidationErrors::new)
+        .add(field, err);
+}
+
+/// Wraps a schema-level `ValidationError` under `"__all__"` on the cold path.
+#[cold]
+#[inline(never)]
+pub(crate) fn schema_validation_error(
+    err: validator::ValidationError,
+) -> validator::ValidationErrors {
+    let mut errors = validator::ValidationErrors::new();
+    errors.add("__all__", err);
+    errors
+}
+
+/// Generates `Validate` and `ValidateArgs<Args = ()>` using a single-pass
+/// `Option<ValidationErrors>` so valid requests skip `ValidationErrors`
+/// initialization and drop while each custom validator keeps one call site.
+macro_rules! impl_lazy_validate {
+    (@step $req:ident, $errs:ident, (custom $field:ident, $key:literal, $func:path)) => {
+        if let Err(err) = $func(&$req.$field) {
+            crate::common::push_custom_error(&mut $errs, $key, &$req.$field, err);
+        }
+    };
+    (@step $req:ident, $errs:ident, (custom_copy $field:ident, $key:literal, $func:path)) => {
+        if let Err(err) = $func($req.$field) {
+            crate::common::push_custom_error(&mut $errs, $key, &$req.$field, err);
+        }
+    };
+    (@step $req:ident, $errs:ident, (opt_custom $field:ident, $key:literal, $func:path)) => {
+        if let Some(ref v) = $req.$field {
+            if let Err(err) = $func(v) {
+                crate::common::push_custom_error(&mut $errs, $key, v, err);
+            }
+        }
+    };
+    (@step $req:ident, $errs:ident, (opt_custom_copy $field:ident, $key:literal, $func:path)) => {
+        if let Some(v) = $req.$field {
+            if let Err(err) = $func(v) {
+                crate::common::push_custom_error(&mut $errs, $key, &v, err);
+            }
+        }
+    };
+    (@step $req:ident, $errs:ident, (range $field:ident, $key:literal, $min:expr, $max:expr)) => {
+        if crate::common::out_of_range($req.$field, $min, $max) {
+            crate::common::push_range_error(&mut $errs, $key, $req.$field, $min, $max);
+        }
+    };
+    (@step $req:ident, $errs:ident, (opt_range $field:ident, $key:literal, $min:expr, $max:expr)) => {
+        if let Some(v) = $req.$field {
+            if crate::common::out_of_range(v, $min, $max) {
+                crate::common::push_range_error(&mut $errs, $key, v, $min, $max);
+            }
+        }
+    };
+    (@step $req:ident, $errs:ident, (non_empty $field:ident, $key:literal, $msg:literal)) => {
+        if $req.$field.is_empty() {
+            crate::common::push_min_length_error(&mut $errs, $key, &$req.$field, 1, $msg);
+        }
+    };
+
+    (
+        $( #[$attr:meta] )*
+        $ty:ty,
+        schema = $schema:path,
+        fields = [ $( $rule:tt ),* $(,)? ]
+    ) => {
+        impl validator::Validate for $ty {
+            $( #[$attr] )*
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                let req = self;
+                let mut errors: Option<validator::ValidationErrors> = None;
+                $( crate::common::impl_lazy_validate!(@step req, errors, $rule); )*
+                if let Some(errors) = errors {
+                    return Err(errors);
+                }
+                match $schema(req) {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(crate::common::schema_validation_error(err)),
+                }
+            }
+        }
+
+        impl<'v_a> validator::ValidateArgs<'v_a> for $ty {
+            type Args = ();
+
+            #[inline]
+            fn validate_with_args(&self, (): Self::Args) -> Result<(), validator::ValidationErrors> {
+                <Self as validator::Validate>::validate(self)
+            }
+        }
+    };
+}
+
+pub(crate) use impl_lazy_validate;
+
 /// The refusal of a tool the model calls by name (a function, a custom tool,
 /// a namespace or one of its members) declared with an empty name at `field`,
 /// in the public API's words: the model can be made to call such a tool, and

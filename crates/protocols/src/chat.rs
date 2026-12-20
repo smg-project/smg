@@ -2,7 +2,6 @@ use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
-use validator::Validate;
 
 use super::{
     common::{
@@ -389,11 +388,9 @@ impl MessageContent {
 /// and the sampling, tool, response-format and streaming parameters, validated
 /// together before dispatch.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Default, Validate, schemars::JsonSchema)]
-#[validate(schema(function = "validate_chat_cross_parameters"))]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, schemars::JsonSchema)]
 pub struct ChatCompletionRequest {
     /// A list of messages comprising the conversation so far
-    #[validate(custom(function = "validate_messages"))]
     #[serde(deserialize_with = "crate::kind_read::list")]
     pub messages: Vec<ChatMessage>,
 
@@ -401,7 +398,7 @@ pub struct ChatCompletionRequest {
     pub model: String,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on their existing frequency in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub frequency_penalty: Option<f32>,
 
     /// Deprecated: Replaced by tool_choice
@@ -414,7 +411,6 @@ pub struct ChatCompletionRequest {
 
     /// Modify the likelihood of specified tokens appearing in the completion:
     /// token id to a bias in -100..=100, applied by the engine's sampler
-    #[validate(custom(function = "validate_logit_bias"))]
     #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub logit_bias: Option<HashMap<String, f32>>,
 
@@ -424,11 +420,11 @@ pub struct ChatCompletionRequest {
 
     /// Deprecated: Replaced by max_completion_tokens
     #[deprecated(note = "Use max_completion_tokens instead")]
-    #[validate(range(min = 1))]
+    #[schemars(range(min = 1))]
     pub max_tokens: Option<u32>,
 
     /// An upper bound for the number of tokens that can be generated for a completion
-    #[validate(range(min = 1))]
+    #[schemars(range(min = 1))]
     pub max_completion_tokens: Option<u32>,
 
     /// Developer-defined tags and values used for filtering completions in the dashboard
@@ -442,14 +438,14 @@ pub struct ChatCompletionRequest {
     pub return_audio: Option<bool>,
 
     /// How many chat completion choices to generate for each input message (1 to 128)
-    #[validate(range(min = 1, max = 128))]
+    #[schemars(range(min = 1, max = 128))]
     pub n: Option<u32>,
 
     /// Whether to enable parallel function calling during tool use
     pub parallel_tool_calls: Option<bool>,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on whether they appear in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub presence_penalty: Option<f32>,
 
     /// Cache key for prompts (beta feature)
@@ -481,7 +477,6 @@ pub struct ChatCompletionRequest {
     pub service_tier: Option<String>,
 
     /// Up to 4 sequences where the API will stop generating further tokens
-    #[validate(custom(function = "validate_stop"))]
     pub stop: Option<StringOrArray>,
 
     /// If set, partial message deltas will be sent
@@ -492,7 +487,7 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<StreamOptions>,
 
     /// What sampling temperature to use, between 0 and 2
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
 
     /// Controls which (if any) tool is called by the model
@@ -505,15 +500,13 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Arc<[Tool]>>,
 
     /// An integer between 0 and 20 specifying the number of most likely tokens to return
-    #[validate(range(min = 0, max = 20))]
+    #[schemars(range(min = 0, max = 20))]
     pub top_logprobs: Option<u32>,
 
     /// An alternative to sampling with temperature
-    #[validate(custom(function = "validate_top_p_value"))]
     pub top_p: Option<f32>,
 
     /// How verbose the answer should be: `low`, `medium` or `high`
-    #[validate(custom(function = "validate_verbosity"))]
     pub verbosity: Option<String>,
 
     // =============================================================================
@@ -523,19 +516,18 @@ pub struct ChatCompletionRequest {
     // control model generation behavior in engine-specific ways.
     // =============================================================================
     /// Top-k sampling parameter (-1 to disable)
-    #[validate(custom(function = "validate_top_k_value"))]
     pub top_k: Option<i32>,
 
     /// Min-p nucleus sampling parameter
-    #[validate(range(min = 0.0, max = 1.0))]
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub min_p: Option<f32>,
 
     /// Minimum number of tokens to generate
-    #[validate(range(min = 0))]
+    #[schemars(range(min = 0))]
     pub min_tokens: Option<u32>,
 
     /// Repetition penalty for reducing repetitive text
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: Option<f32>,
 
     /// Regex constraint for output generation
@@ -652,6 +644,30 @@ pub struct ChatCompletionRequest {
     /// Additional fields not explicitly defined above (e.g. engine-specific parameters)
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+crate::common::impl_lazy_validate! {
+    #[expect(deprecated, reason = "validating deprecated max_tokens wire field")]
+    ChatCompletionRequest,
+    schema = validate_chat_cross_parameters,
+    fields = [
+        (custom messages, "messages", validate_messages),
+        (opt_range frequency_penalty, "frequency_penalty", Some(-2.0_f32), Some(2.0_f32)),
+        (opt_custom logit_bias, "logit_bias", validate_logit_bias),
+        (opt_range max_tokens, "max_tokens", Some(1_u32), None),
+        (opt_range max_completion_tokens, "max_completion_tokens", Some(1_u32), None),
+        (opt_range n, "n", Some(1_u32), Some(128_u32)),
+        (opt_range presence_penalty, "presence_penalty", Some(-2.0_f32), Some(2.0_f32)),
+        (opt_custom stop, "stop", validate_stop),
+        (opt_range temperature, "temperature", Some(0.0_f32), Some(2.0_f32)),
+        (opt_range top_logprobs, "top_logprobs", Some(0_u32), Some(20_u32)),
+        (opt_custom_copy top_p, "top_p", validate_top_p_value),
+        (opt_custom verbosity, "verbosity", validate_verbosity),
+        (opt_custom_copy top_k, "top_k", validate_top_k_value),
+        (opt_range min_p, "min_p", Some(0.0_f32), Some(1.0_f32)),
+        (opt_range min_tokens, "min_tokens", Some(0_u32), None),
+        (opt_range repetition_penalty, "repetition_penalty", Some(0.0_f32), Some(2.0_f32)),
+    ]
 }
 
 /// `thinking.type`: the request's thinking toggle.
@@ -843,12 +859,19 @@ where
 // Validation Functions
 // ============================================================================
 
+#[cold]
+#[inline(never)]
+fn empty_messages_error() -> validator::ValidationError {
+    invalid(
+        "empty_array",
+        "Invalid 'messages': empty array. Expected an array with minimum length 1, but got an empty array instead.".to_string(),
+    )
+}
+
+#[inline]
 fn validate_messages(messages: &[ChatMessage]) -> Result<(), validator::ValidationError> {
     if messages.is_empty() {
-        return Err(invalid(
-            "empty_array",
-            "Invalid 'messages': empty array. Expected an array with minimum length 1, but got an empty array instead.".to_string(),
-        ));
+        return Err(empty_messages_error());
     }
 
     Ok(())
