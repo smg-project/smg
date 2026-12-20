@@ -94,16 +94,47 @@ def byte_model_dir(tmp_path):
     return _byte_level_bpe(tmp_path, vocab, whole_words=False)
 
 
+def _byte_fallback_model(path, extra_decoders=()):
+    vocab = {"<unk>": 0, **{f"<0x{byte:02X}>": byte + 1 for byte in range(256)}}
+    model = _bpe(vocab, unk_token="<unk>", byte_fallback=True)
+    decoder = {
+        "type": "Sequence",
+        "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}, *extra_decoders],
+    }
+    return _model_dir(path, model, None, decoder)
+
+
 @pytest.fixture
 def fallback_model_dir(tmp_path):
     """A model directory whose ``tokenizer.json`` spells every character as
     ByteFallback byte tokens (``<0xC3>``), as Llama 2's spells one it lacks:
     an incomplete run decodes as a whole to U+FFFD, the complete characters
     before it included."""
-    vocab = {"<unk>": 0, **{f"<0x{byte:02X}>": byte + 1 for byte in range(256)}}
-    model = _bpe(vocab, unk_token="<unk>", byte_fallback=True)
-    decoder = {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
-    return _model_dir(tmp_path, model, None, decoder)
+    return _byte_fallback_model(tmp_path)
+
+
+@pytest.fixture
+def tainted_fallback_model_dir(tmp_path):
+    """A ByteFallback directory whose decoder turns ``^b`` into U+FFFD: after
+    ``a|b`` the retained prefix ``\ufffd`` triggers ``tainted_run``, so the
+    third byte token streams as U+FFFD instead of ``c``."""
+    return _byte_fallback_model(
+        tmp_path, [{"type": "Replace", "pattern": {"Regex": "^b"}, "content": "\ufffd"}]
+    )
+
+
+@pytest.fixture
+def empty_prefix_fallback_model_dir(tmp_path):
+    """A ByteFallback directory where ``^b`` decodes to ``""`` and ``^c$`` to
+    ``X``: the empty retained byte prefix is truncated before id 3, which then
+    streams as ``X`` instead of ``c``."""
+    return _byte_fallback_model(
+        tmp_path,
+        [
+            {"type": "Replace", "pattern": {"Regex": "^c$"}, "content": "X"},
+            {"type": "Replace", "pattern": {"Regex": "^b"}, "content": ""},
+        ],
+    )
 
 
 @pytest.fixture
@@ -429,6 +460,19 @@ def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
             "anchored_tail_replace_model_dir",
             "abcd",
             "streaming window decode at id 4 emits 'X', not full-prefix piece 'd'",
+        ),
+        # ByteFallback with ^b -> U+FFFD: retained prefix U+FFFD triggers lost_byte on id 3.
+        (
+            "tainted_fallback_model_dir",
+            "abc",
+            "streaming window decode at id 3 treats prefix '\ufffd' as a lost byte run "
+            "and emits '\ufffd', not full-prefix piece 'c'",
+        ),
+        # ByteFallback with ^b -> "" and ^c$ -> X: empty byte prefix is truncated before id 3.
+        (
+            "empty_prefix_fallback_model_dir",
+            "abc",
+            "streaming window decode at id 3 emits 'X', not full-prefix piece 'c'",
         ),
     ],
 )

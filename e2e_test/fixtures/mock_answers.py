@@ -60,8 +60,37 @@ def clear_class_workers() -> None:
 
 
 # The tokenizers that encoded an answer, by model directory, each ready to
-# encode and decode (``_tokenizer``).
+# encode and decode (``_tokenizer``), and whether each decoder uses ByteFallback.
 _TOKENIZERS: dict[str, Any] = {}
+_HAS_BYTE_FALLBACK: dict[str, bool] = {}
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _decoder_has_byte_fallback(decoder: Any) -> bool:
+    if not isinstance(decoder, dict):
+        return False
+    if decoder.get("type") == "ByteFallback":
+        return True
+    if decoder.get("type") == "Sequence":
+        return any(_decoder_has_byte_fallback(child) for child in decoder.get("decoders") or ())
+    return False
+
+
+def _is_byte_token(tokenizer: Any, token_id: int) -> bool:
+    """Whether ``token_id`` is a ``<0xHH>`` byte token as ``ByteFallback`` reads it."""
+    id_to_token = getattr(tokenizer, "id_to_token", None)
+    if id_to_token is None:
+        return False
+    token = id_to_token(token_id)
+    if (
+        not isinstance(token, str)
+        or len(token) != 6
+        or not (token.startswith("<0x") and token.endswith(">"))
+    ):
+        return False
+    high, low = token[3], token[4]
+    return low in _HEX_DIGITS and (high in _HEX_DIGITS or high == "+")
 
 
 def _tokenizer(model_dir: str) -> Any:
@@ -80,7 +109,10 @@ def _tokenizer(model_dir: str) -> Any:
         compile_tokenizer = getattr(tokenizer, "compile", None)
         if compile_tokenizer is not None:
             tokenizer = compile_tokenizer()
+        with open(path, encoding="utf-8") as handle:
+            has_byte_fallback = _decoder_has_byte_fallback(json.load(handle).get("decoder"))
         _TOKENIZERS[model_dir] = tokenizer
+        _HAS_BYTE_FALLBACK[model_dir] = has_byte_fallback
     return tokenizer
 
 
@@ -90,13 +122,39 @@ def _validate_rolling_window(
     pieces: list[str],
     text: str,
     advice: str,
+    *,
+    has_byte_fallback: bool = False,
 ) -> None:
     """Verify each piece matches the rolling-window streaming decode delta
-    (``DecodeStream`` and the gateway's ``step_decode_lenient_into``)."""
+    (``DecodeStream`` and the gateway's ``stepped`` / ``step_decode_lenient_into``)."""
     window: list[int] = []
     prefix = ""
     prefix_index = 0
     for step, (token_id, piece) in enumerate(zip(ids, pieces), start=1):
+        if has_byte_fallback and not prefix and 0 < prefix_index == len(window):
+            stable_seed_end = next(
+                (
+                    i + 1
+                    for i in range(prefix_index - 1, -1, -1)
+                    if not _is_byte_token(tokenizer, window[i])
+                ),
+                0,
+            )
+            if stable_seed_end < prefix_index:
+                window = window[:stable_seed_end]
+                prefix_index = stable_seed_end
+                prefix = tokenizer.decode(window, skip_special_tokens=False) if window else ""
+        if (
+            has_byte_fallback
+            and 0 < prefix_index == len(window)
+            and prefix == "\ufffd" * prefix_index
+            and _is_byte_token(tokenizer, window[prefix_index - 1])
+            and _is_byte_token(tokenizer, token_id)
+        ):
+            raise ValueError(
+                f"{text!r}: streaming window decode at id {step} treats prefix {prefix!r} as a "
+                f"lost byte run and emits '\ufffd', not full-prefix piece {piece!r}; {advice}"
+            )
         if not prefix and window:
             prefix = tokenizer.decode(window, skip_special_tokens=False)
             if prefix.endswith("\ufffd"):
@@ -186,7 +244,14 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
         pieces.append(so_far[emitted:])
         emitted = len(so_far)
     pieces.append(decoded[emitted:])
-    _validate_rolling_window(tokenizer, ids, pieces, text, advice)
+    _validate_rolling_window(
+        tokenizer,
+        ids,
+        pieces,
+        text,
+        advice,
+        has_byte_fallback=_HAS_BYTE_FALLBACK.get(model_dir, False),
+    )
     return ids, pieces
 
 
