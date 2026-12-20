@@ -51,9 +51,8 @@ pub(crate) fn request_body_too_large_response() -> Response {
     )
 }
 
-/// The refusal of a body whose client made no progress for the stall timeout, under
-/// [`REQUEST_BODY_STALLED`]: one code and message for every framing (the buffered read here, the
-/// streamed read in the HTTP router).
+/// The [`REQUEST_BODY_STALLED`] refusal: one code and message for every framing (the buffered
+/// read here, the streamed read in the HTTP router).
 pub(crate) fn request_body_stalled_response(timeout_secs: u64) -> Response {
     create_error(
         StatusCode::REQUEST_TIMEOUT,
@@ -105,7 +104,6 @@ impl RequestBodyTimeouts {
     }
 }
 
-/// `request` with its body under the two clocks, and the flag the read's end is written to.
 fn timed(request: Request<Body>, timeouts: RequestBodyTimeouts) -> (Request<Body>, Arc<AtomicU8>) {
     let outcome = Arc::new(AtomicU8::new(READING));
     // The request timeout counts from here, inside the admission layers: a wait for a permit
@@ -115,8 +113,7 @@ fn timed(request: Request<Body>, timeouts: RequestBodyTimeouts) -> (Request<Body
     (request, outcome)
 }
 
-/// The response a request leaves with: the inner service's own, or the 408 / 413 the body
-/// read's end calls for.
+/// The inner service's response, or the 408 / 413 the body read's end calls for.
 fn settled(timeouts: RequestBodyTimeouts, outcome: &AtomicU8, response: Response) -> Response {
     match outcome.load(Ordering::Acquire) {
         STALLED => {
@@ -154,7 +151,6 @@ impl RequestBodyTimeouts {
     }
 }
 
-/// [`RequestBodyTimeouts::layer`].
 #[derive(Clone, Copy, Debug)]
 pub struct RequestBodyTimeoutLayer {
     timeouts: RequestBodyTimeouts,
@@ -171,7 +167,6 @@ impl<S> Layer<S> for RequestBodyTimeoutLayer {
     }
 }
 
-/// The service [`RequestBodyTimeoutLayer`] wraps a route in.
 #[derive(Clone, Debug)]
 pub struct RequestBodyTimeoutService<S> {
     inner: S,
@@ -201,7 +196,6 @@ where
 }
 
 pin_project! {
-    /// The inner service's future, its response settled by the body read's end.
     pub struct SettledFuture<F> {
         #[pin]
         inner: F,
@@ -270,9 +264,9 @@ fn deadline_after(now: tokio::time::Instant, total: Duration) -> tokio::time::In
         .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
 }
 
-/// How long one read of a request body waited for the client: from its first poll that found
-/// the body pending to where the reader drops the body. The drop adds it to the request's
-/// stamp (`RequestStarted::upload_waited`), so the dispatch wait is counted without the upload.
+/// How long one read of a request body waited for the client: from its first pending poll to
+/// the reader's drop of the body. The drop adds it to the request's stamp
+/// (`RequestStarted::upload_waited`), so the dispatch wait is counted without the upload.
 /// A body that never waited reads no clock and writes nothing.
 #[derive(Default)]
 struct UploadWait(Option<tokio::time::Instant>);
@@ -397,8 +391,8 @@ impl http_body::Body for TimedBody {
                 "request body still incomplete at the request timeout",
             );
         }
-        // The body waits for the client. Its first wait starts the upload wait, on the same
-        // clock read the stall timer is built on.
+        // The first wait starts the upload wait, on the same clock read the stall timer is built
+        // on.
         let first_wait = this.upload_wait.pending();
         if let Some(stall) = this.stall {
             let rearm = !this.stall_armed;

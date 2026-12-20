@@ -164,6 +164,12 @@ impl WorkerTlsReloader {
         self
     }
 
+    /// The setting names of the worker TLS files this reloader watches.
+    pub fn watched_names(&self) -> Vec<&'static str> {
+        self.files.names()
+    }
+
+    #[deprecated(note = "use `WorkerTlsReloader::watched_names`")]
     pub fn files(&self) -> &WorkerTlsFiles {
         &self.files
     }
@@ -199,6 +205,72 @@ impl WorkerTlsReloader {
         };
         Ok(primary_changed || followed_changed)
     }
+
+    /// Run one worker TLS reload off the async worker threads and log its outcome.
+    pub async fn reload_logged(
+        self: Arc<Self>,
+        trigger: &'static str,
+    ) -> Option<Result<bool, String>> {
+        let span = tracing::Span::current();
+        let reloaded = task::spawn_blocking(move || {
+            span.in_scope(|| {
+                let outcome = self.reload();
+                match &outcome {
+                    Ok(changed) => info!(
+                        trigger,
+                        changed,
+                        generation = self.cache.tls_generation(),
+                        files = self.files.count(),
+                        "worker TLS files were reloaded"
+                    ),
+                    Err(error) => {
+                        warn!(
+                            trigger,
+                            %error,
+                            "worker TLS files were not reloaded; the previous TLS config stands"
+                        );
+                    }
+                }
+                outcome
+            })
+        })
+        .await;
+        match reloaded {
+            Ok(outcome) => Some(outcome),
+            Err(error) => {
+                error!(trigger, %error, "worker TLS reload task did not complete");
+                None
+            }
+        }
+    }
+
+    /// Reload on watched file changes, including staged renames and Kubernetes Secret or ConfigMap
+    /// `..data` swaps. Watch configured and resolved target directories through the same loop as
+    /// [`crate::secrets::SecretReloader::start_watching`].
+    pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
+        let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
+        spawn_file_watch_loop(paths, "worker TLS files", move || {
+            let reloader = Arc::clone(&self);
+            async move {
+                let _ = reloader.reload_logged("watch").await;
+            }
+        })
+    }
+}
+
+#[deprecated(note = "use `WorkerTlsReloader::reload_logged`")]
+pub async fn reload_worker_tls_logged(
+    reloader: Arc<WorkerTlsReloader>,
+    trigger: &'static str,
+) -> Option<Result<bool, String>> {
+    reloader.reload_logged(trigger).await
+}
+
+#[deprecated(note = "use `WorkerTlsReloader::start_watching`")]
+pub fn start_worker_tls_auto_reload(
+    reloader: Arc<WorkerTlsReloader>,
+) -> notify::Result<task::JoinHandle<()>> {
+    reloader.start_watching()
 }
 
 /// Match each recorded source once by the load-time BLAKE3 digest of its PEM, without rereading.
@@ -366,59 +438,6 @@ fn read_tls_file(path: &Path, description: &str) -> Result<Vec<u8>, String> {
             "Failed to read {description} from '{}': {e}",
             path.display()
         )
-    })
-}
-
-/// Run one worker TLS reload off the async worker threads and log its outcome.
-pub async fn reload_worker_tls_logged(
-    reloader: Arc<WorkerTlsReloader>,
-    trigger: &'static str,
-) -> Option<Result<bool, String>> {
-    let span = tracing::Span::current();
-    let reloaded = task::spawn_blocking(move || {
-        span.in_scope(|| {
-            let outcome = reloader.reload();
-            match &outcome {
-                Ok(changed) => info!(
-                    trigger,
-                    changed,
-                    generation = reloader.cache.tls_generation(),
-                    files = reloader.files.count(),
-                    "worker TLS files were reloaded"
-                ),
-                Err(error) => {
-                    warn!(
-                        trigger,
-                        %error,
-                        "worker TLS files were not reloaded; the previous TLS config stands"
-                    );
-                }
-            }
-            outcome
-        })
-    })
-    .await;
-    match reloaded {
-        Ok(outcome) => Some(outcome),
-        Err(error) => {
-            error!(trigger, %error, "worker TLS reload task did not complete");
-            None
-        }
-    }
-}
-
-/// Reload on watched file changes, including staged renames and Kubernetes Secret or ConfigMap
-/// `..data` swaps. Watch configured and resolved target directories through the same loop as
-/// [`crate::secrets::start_auto_reload`].
-pub fn start_worker_tls_auto_reload(
-    reloader: Arc<WorkerTlsReloader>,
-) -> notify::Result<task::JoinHandle<()>> {
-    let paths: Vec<PathBuf> = reloader.files.paths().cloned().collect();
-    spawn_file_watch_loop(paths, "worker TLS files", move || {
-        let reloader = Arc::clone(&reloader);
-        async move {
-            let _ = reload_worker_tls_logged(reloader, "watch").await;
-        }
     })
 }
 

@@ -1,3 +1,5 @@
+//! On one core, the concurrency tests may miss the overlap between reads, claims and rises.
+
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -347,7 +349,6 @@ fn two_files_that_claim_at_once_take_each_block_once() {
 }
 
 /// Every published id stays on file across rises. A cleared byte would send it to file 0.
-/// On one core, these concurrency tests may miss the overlap between reads, claims and rises.
 #[test]
 fn a_read_beside_a_rise_is_of_one_standing() {
     /// Stop the reader even if the rising thread unwinds.

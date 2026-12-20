@@ -1361,6 +1361,31 @@ fn a_twins_name_for_a_released_position_releases_nothing_more() {
     assert_eq!(index.entry_count(), 8);
     assert_eq!(scores(&index, &chain), vec![(v, 8), (w, 1)]);
 }
+
+/// Removing every block of a shared run in one call coalesces the contiguous offsets into one
+/// range and clears the worker's coverage bit without allocating a partial-holder table.
+#[test]
+fn removing_every_block_of_a_shared_run_allocates_no_partial_table() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("id");
+    let w = index.intern_worker("w").expect("id");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(33, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    let before = index.stats();
+    assert_eq!(before.arena_free_bytes, 0);
+    let hashes: Vec<SequenceHash> = blocks.iter().map(|block| block.seq_hash).collect();
+    index.apply_removed(w, &hashes, &mut mw);
+    let after = index.stats();
+    assert_eq!(after.arena_bytes, before.arena_bytes);
+    assert_eq!(after.arena_free_bytes, 0);
+    assert_eq!(after.splits_by_hole, 0);
+    assert_eq!(index.worker_block_count(w), 0);
+    assert_eq!(scores(&index, &chain), vec![(v, 4)]);
+}
+
 /// `is_empty` follows the blocks: false from the first store, true again once every block
 /// is removed, cleared or taken with its worker.
 #[test]
