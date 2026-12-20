@@ -20,7 +20,7 @@ smg_policy_sheds_total{reason="flow-limit",name="admission"} 1
     assert_eq!(trace.without_controller["no-session"], 1);
     assert_eq!(trace.local_sheds["flow-limit/admission"], 1);
 
-    let findings = check_controller(&trace, false);
+    let findings = check_controller(&trace);
     assert_eq!(findings.len(), 2, "{findings:?}");
     assert!(
         findings[0].contains("placed 2 request(s) without its controller")
@@ -33,9 +33,6 @@ smg_policy_sheds_total{reason="flow-limit",name="admission"} 1
             && findings[1].contains("flow-limit/admission=1"),
         "{findings:?}"
     );
-
-    // Explicitly allowing local placement suppresses the default findings.
-    assert!(check_controller(&trace, true).is_empty());
 }
 
 #[test]
@@ -49,16 +46,16 @@ smg_worker_selection_total{policy="controller",connection_mode="grpc"} 10
     assert_eq!(trace.by_controller, 10);
     assert_eq!(trace.placed_locally(), 0);
     assert_eq!(trace.shed_locally(), 0);
-    assert!(check_controller(&trace, false).is_empty());
+    assert!(check_controller(&trace).is_empty());
 }
 
 #[test]
 fn explain_local_decision_fails_controller_check() {
     let mut trace = Trace::default();
-    assert!(check_controller(&trace, false).is_empty());
+    assert!(check_controller(&trace).is_empty());
 
     trace.explained_locally.insert("e2e-2-burst".to_string());
-    let findings = check_controller(&trace, false);
+    let findings = check_controller(&trace);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].contains("1 local decision(s)") && findings[0].contains("`e2e-2-burst`"),
@@ -67,7 +64,7 @@ fn explain_local_decision_fails_controller_check() {
 
     let mut ambiguous = Trace::default();
     ambiguous.explained_ambiguous.insert("shared".to_string());
-    let findings = check_controller(&ambiguous, false);
+    let findings = check_controller(&ambiguous);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].contains("shared lookup key(s)") && findings[0].contains("`shared`"),
@@ -75,46 +72,81 @@ fn explain_local_decision_fails_controller_check() {
     );
 }
 
-#[test]
-fn spec_explain_sample_and_local_fallback_expectation_detection() {
+fn explain_ok() -> String {
+    writing(|_| {
+        let body = r#"{"outcome":"pick"}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    })
+}
+
+async fn explain_findings(
+    script: &str,
+    rule: &str,
+    marks: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
+) -> Vec<String> {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{bed_of, gateway_of};
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = explain_ok();
+    let text = format!(
+        "shows: Explain rule check.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script: {script}\n\
+         expect:\n  - answers: {{ of: one, status: 200 }}\n  \
+         - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {rule} }}\n"
+    );
+    let loaded = Loaded {
+        name: "controller/explain-rule".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let mut receipts = Receipts::default();
+    receipts.issue("one", 0, None, false, None, None);
+    let client = http::client().unwrap();
+    check(
+        &loaded,
+        &receipts,
+        &bed,
+        &client,
+        &[("gateway", &[])],
+        marks,
+    )
+    .await
+    .1
+}
+
+#[tokio::test]
+async fn spec_explain_sample_and_local_fallback_expectation_detection() {
     assert_eq!(spec_explain_sample(b"apiVersion: smg.policy/v1\n"), None);
     assert_eq!(spec_explain_sample(b"explain: { sample: 0 }\n"), None);
     assert_eq!(spec_explain_sample(b"explain: { sample: 1 }\n"), Some(1));
     assert_eq!(spec_explain_sample(b"explain: { sample: 4 }\n"), Some(4));
 
-    let expect_none = cell::parse(
-        "
-shows: A cell.
-workers: [{ name: a }]
-script: [{ send: { as: one } }]
-expect:
-  - answers: { of: one, status: 200 }
-  - metric: { name: smg_policy_placed_without_controller_total, is: 0 }
-",
-    )
-    .unwrap();
-    assert!(!expects_local_placement_for(
-        &expect_none.expect,
-        "gateway",
-        true
-    ));
-
-    let expect_local = cell::parse(
-        "
-shows: A cell.
-workers: [{ name: a }]
-script: [{ send: { as: one } }]
-expect:
-  - answers: { of: one, status: 200 }
-  - metric: { name: smg_policy_placed_without_controller_total, min: 1 }
-",
-    )
-    .unwrap();
-    assert!(expects_local_placement_for(
-        &expect_local.expect,
-        "gateway",
-        true
-    ));
+    let empty = BTreeMap::new();
+    let script = "[{ send: { as: one } }]";
+    assert!(
+        explain_findings(script, "is: 0", &empty)
+            .await
+            .iter()
+            .any(|f| f.contains("1 local decision(s)")),
+        "is: 0 must not exempt explain hits"
+    );
+    assert!(
+        explain_findings(script, "max: 2", &empty)
+            .await
+            .iter()
+            .any(|f| f.contains("1 local decision(s)")),
+        "max-only must not exempt explain hits"
+    );
+    assert!(explain_findings(script, "min: 1", &empty).await.is_empty());
+    assert!(explain_findings(script, "is: 1", &empty).await.is_empty());
 }
 
 #[tokio::test]
@@ -140,7 +172,6 @@ async fn explain_requests_records_gateway_hits_and_leaves_misses_unclassified() 
     let mut receipts = Receipts::default();
     let local_id = receipts.issue("burst", 0, None, false, Some("req/with/slash"), None);
     let remote_id = receipts.issue("burst", 1, None, false, None, None);
-    // Direct sends to a worker are skipped.
     receipts.issue("direct", 0, Some("a"), false, None, None);
 
     let client = http::client().unwrap();
@@ -156,7 +187,6 @@ async fn explain_requests_records_gateway_hits_and_leaves_misses_unclassified() 
 #[tokio::test]
 async fn explain_requests_checks_rid_when_gateway_ring_keys_body_rid() {
     let gateway = writing(|number| match number {
-        // First lookup by `x-request-id` misses; second lookup by `rid` hits.
         0 => {
             let body = r#"{"error":"No decision of that request id is in the ring","code":"DECISION_NOT_KEPT"}"#;
             format!(
@@ -380,6 +410,7 @@ expect:
         &bed,
         &client,
         &[("gateway", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+        &BTreeMap::new(),
     )
     .await;
     assert_eq!(trace.unwrap().placed_locally(), 2);
@@ -395,48 +426,50 @@ expect:
         !findings.iter().any(|finding| finding.contains("`gateway`")),
         "{findings:?}"
     );
-    // An `of: each` expectation exempts both gateways.
-    let each = cell::parse(
-        "
-shows: Each gateway is exempted by of each.
-controller: { replicas: [c1] }
-gateways: [gateway, g2]
-workers: [{ name: a }]
-script:
-  - send: { as: one, via: gateway }
-  - send: { as: two, via: g2 }
-expect:
-  - answers: { of: one, status: 200 }
-  - answers: { of: two, status: 200 }
-  - metric: { name: smg_policy_placed_without_controller_total, of: each, min: 1 }
-",
-    )
-    .unwrap();
-    assert!(expects_local_placement_for(&each.expect, "gateway", true));
-    assert!(expects_local_placement_for(&each.expect, "g2", false));
-    // Omitting `of` exempts only the first gateway.
-    let omitted = cell::parse(
-        "
-shows: Omitted of exempts only the first gateway.
-controller: { replicas: [c1] }
-gateways: [gateway, g2]
-workers: [{ name: a }]
-script:
-  - send: { as: one, via: gateway }
-  - send: { as: two, via: g2 }
-expect:
-  - answers: { of: one, status: 200 }
-  - answers: { of: two, status: 200 }
-  - metric: { name: smg_policy_placed_without_controller_total, min: 1 }
-",
-    )
-    .unwrap();
-    assert!(expects_local_placement_for(
-        &omitted.expect,
-        "gateway",
-        true
-    ));
-    assert!(!expects_local_placement_for(&omitted.expect, "g2", false));
+    let run_two = |metric_line: &'static str| async move {
+        use crate::bed::tests::gateway_of;
+
+        let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+        *gateway_of(&mut bed) = explain_ok();
+        add_gateway(&mut bed, "g2", &explain_ok(), "http://127.0.0.1:1/metrics");
+        let text = format!(
+            "shows: Multi-gateway explain exemption.\ncontroller: {{ replicas: [c1] }}\n\
+             gateways: [gateway, g2]\nworkers: [{{ name: a }}]\n\
+             script:\n  - send: {{ as: one, via: gateway }}\n  - send: {{ as: two, via: g2 }}\n\
+             expect:\n  - answers: {{ of: one, status: 200 }}\n  - answers: {{ of: two, status: 200 }}\n  \
+             - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {metric_line} }}\n"
+        );
+        let loaded = Loaded {
+            name: "controller/two-gateway-explain".to_string(),
+            dir: PathBuf::new(),
+            cell: cell::parse(&text).unwrap(),
+            spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+            specs: BTreeMap::new(),
+        };
+        let mut receipts = Receipts::default();
+        receipts.issue("one", 0, None, false, None, None);
+        receipts.set_via("one", 0, Some("gateway"));
+        receipts.issue("two", 0, None, false, None, None);
+        receipts.set_via("two", 0, Some("g2"));
+        let client = http::client().unwrap();
+        check(
+            &loaded,
+            &receipts,
+            &bed,
+            &client,
+            &[("gateway", &[]), ("g2", &[])],
+            &BTreeMap::new(),
+        )
+        .await
+        .1
+    };
+    assert!(run_two("of: each, min: 1").await.is_empty());
+    let omitted_findings = run_two("min: 1").await;
+    assert_eq!(omitted_findings.len(), 1, "{omitted_findings:?}");
+    assert!(
+        omitted_findings[0].contains("`g2`") && !omitted_findings[0].contains("`gateway`"),
+        "{omitted_findings:?}"
+    );
 }
 
 #[tokio::test]
@@ -522,6 +555,7 @@ expect:
         &bed,
         &client,
         &[("gateway", &[]), ("g2", &[])],
+        &BTreeMap::new(),
     )
     .await;
     let trace = trace.unwrap();
@@ -589,6 +623,7 @@ expect:
         &bed,
         &client,
         &[("gateway", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+        &BTreeMap::new(),
     )
     .await;
     let trace = trace.unwrap();
@@ -610,13 +645,13 @@ expect:
         "expected g2 fallback finding even after gateway explain failure: {findings:?}"
     );
 
-    // A missing gateway URL on the first entry must still check and merge `g2`.
     let (missing_trace, missing_findings) = check(
         &loaded,
         &receipts,
         &bed,
         &client,
         &[("gone", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+        &BTreeMap::new(),
     )
     .await;
     assert_eq!(missing_trace.unwrap().placed_locally(), 1);
@@ -705,6 +740,7 @@ expect:
                 &bed,
                 client,
                 &[("gateway", &[]), ("g2", &[])],
+                &BTreeMap::new(),
             )
             .await
             .0
@@ -731,4 +767,407 @@ expect:
         BTreeSet::from(["gateway:dup".to_string(), "g2:dup".to_string()]),
         "{both:?}"
     );
+}
+
+async fn origin_findings(entries: &str, page: &str) -> Vec<String> {
+    use crate::bed::tests::bed_of;
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let text = format!(
+        "shows: A cell.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script: [{{ send: {{ as: one }} }}]\nexpect:\n  - answers: {{ of: one, status: 200 }}\n\
+         {entries}"
+    );
+    let loaded = Loaded {
+        name: "controller/stated".to_string(),
+        dir: Default::default(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let page = metrics::parse(page);
+    let client = http::client().unwrap();
+    let pages = [("gateway", page.as_slice())];
+    check(
+        &loaded,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &pages,
+        &BTreeMap::new(),
+    )
+    .await
+    .1
+}
+
+#[tokio::test]
+async fn a_count_the_cell_states_is_its_own_and_every_other_row_is_a_finding() {
+    let page = "smg_policy_placed_without_controller_total{reason=\"no-session\"} 4\n\
+                smg_policy_placed_without_controller_total{reason=\"late\"} 1\n\
+                smg_policy_sheds_total{reason=\"flow-limit\",name=\"admission-limit\"} 3\n";
+    let no_session = "  - metric: { name: smg_policy_placed_without_controller_total, \
+                      labels: { reason: no-session }, is: 4 }\n";
+    let sheds = "  - metric: { name: smg_policy_sheds_total, \
+                 labels: { reason: flow-limit, name: admission-limit }, is: 3 }\n";
+
+    let findings = origin_findings(no_session, page).await;
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("placed 1 request(s) without its controller")
+            && findings[0].contains("late=1")
+            && !findings[0].contains("no-session"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].contains("refused 3 request(s) without its controller"),
+        "{findings:?}"
+    );
+
+    let every = "  - metric: { name: smg_policy_placed_without_controller_total, is: 5 }\n";
+    let findings = origin_findings(&format!("{every}{sheds}"), page).await;
+    assert!(findings.is_empty(), "{findings:?}");
+
+    let other = "  - metric: { name: smg_policy_placed_without_controller_total, \
+                 labels: { reason: busy }, min: 1 }\n\
+                 \x20 - metric: { of: c1, name: smg_policy_sheds_total, is: 3 }\n";
+    let findings = origin_findings(other, page).await;
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("placed 5 request(s) without its controller"),
+        "{findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn positive_rose_exempts_local_explain_and_zero_rose_does_not() {
+    let script = "[{ mark: start }, { send: { as: one } }]";
+    let marks = BTreeMap::from([(
+        "start".to_string(),
+        BTreeMap::from([("gateway".to_string(), Vec::new())]),
+    )]);
+    assert!(explain_findings(script, "since: start, rose: 1", &marks)
+        .await
+        .is_empty());
+    assert!(
+        explain_findings(script, "since: start, rose: { min: 1 }", &marks)
+            .await
+            .is_empty()
+    );
+    assert!(explain_findings(script, "since: start, rose: 0", &marks)
+        .await
+        .iter()
+        .any(|f| f.contains("1 local decision(s)")));
+    assert!(
+        explain_findings(script, "since: start, rose: { min: 0, max: 2 }", &marks)
+            .await
+            .iter()
+            .any(|f| f.contains("1 local decision(s)"))
+    );
+}
+
+#[tokio::test]
+async fn windowed_metric_expectation_does_not_exempt_fallbacks_outside_its_interval() {
+    use crate::bed::tests::bed_of;
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let text = format!(
+        "shows: Windowed fallback check.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script:\n  - mark: m1\n  - send: {{ as: one }}\n  - mark: m2\n  - send: {{ as: two }}\n\
+         expect:\n  - answers: {{ of: one, status: 200 }}\n  - answers: {{ of: two, status: 200 }}\n\
+         \x20 - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, labels: {{ reason: late }}, since: m1, until: m2, rose: 0 }}\n"
+    );
+    let loaded = Loaded {
+        name: "controller/windowed-fallback".to_string(),
+        dir: Default::default(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 1\n"
+    ));
+    let client = http::client().unwrap();
+    let (_, findings) = check(
+        &loaded,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", page.as_slice())],
+        &BTreeMap::new(),
+    )
+    .await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("placed 1 request(s) without its controller")
+            && findings[0].contains("late=1"),
+        "{findings:?}"
+    );
+
+    // With mark scrapes: m1=0, m2=0, final=1 -> still catches fallback after m2.
+    let marks_zero = BTreeMap::from([
+        (
+            "m1".to_string(),
+            BTreeMap::from([("gateway".to_string(), Vec::new())]),
+        ),
+        (
+            "m2".to_string(),
+            BTreeMap::from([("gateway".to_string(), Vec::new())]),
+        ),
+    ]);
+    let (_, after_m2) = check(
+        &loaded,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", page.as_slice())],
+        &marks_zero,
+    )
+    .await;
+    assert_eq!(after_m2.len(), 1, "{after_m2:?}");
+    assert!(
+        after_m2[0].contains("placed 1 request(s) without its controller"),
+        "{after_m2:?}"
+    );
+
+    // Interval covers [m1, m2] where count rose from 0 to 2, and final is 2 -> no finding.
+    let cover_text = format!(
+        "shows: Covered rise passes.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script:\n  - mark: m1\n  - send: {{ as: one }}\n  - mark: m2\n  - send: {{ as: two }}\n\
+         expect:\n  - answers: {{ of: one, status: 200 }}\n  - answers: {{ of: two, status: 200 }}\n\
+         \x20 - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, labels: {{ reason: late }}, since: m1, until: m2, rose: 2 }}\n\
+         \x20 - metric: {{ name: {SHEDS}, labels: {{ reason: flow-limit, name: gate }}, since: m1, until: m2, rose: 0 }}\n"
+    );
+    let covered_cell = Loaded {
+        name: "controller/windowed-covered".to_string(),
+        dir: Default::default(),
+        cell: cell::parse(&cover_text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let m1_page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 0\n"
+    ));
+    let m2_page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 2\n"
+    ));
+    let marks_covered = BTreeMap::from([
+        (
+            "m1".to_string(),
+            BTreeMap::from([("gateway".to_string(), m1_page)]),
+        ),
+        (
+            "m2".to_string(),
+            BTreeMap::from([("gateway".to_string(), m2_page.clone())]),
+        ),
+    ]);
+    let (_, none) = check(
+        &covered_cell,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", m2_page.as_slice())],
+        &marks_covered,
+    )
+    .await;
+    assert!(none.is_empty(), "{none:?}");
+
+    // Fallback before m1 (+1) and after m2 (+1) plus a shed after m2 (+1) are all caught.
+    let m1_pre = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 1\n"
+    ));
+    let m2_mid = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 3\n"
+    ));
+    let end_extra = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 4\n\
+         {SHEDS}{{reason=\"flow-limit\",name=\"gate\"}} 1\n"
+    ));
+    let marks_extra = BTreeMap::from([
+        (
+            "m1".to_string(),
+            BTreeMap::from([("gateway".to_string(), m1_pre)]),
+        ),
+        (
+            "m2".to_string(),
+            BTreeMap::from([("gateway".to_string(), m2_mid)]),
+        ),
+    ]);
+    let (_, extra) = check(
+        &covered_cell,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", end_extra.as_slice())],
+        &marks_extra,
+    )
+    .await;
+    assert_eq!(extra.len(), 2, "{extra:?}");
+    assert!(
+        extra[0].contains("placed 2 request(s) without its controller")
+            && extra[0].contains("late=2"),
+        "{extra:?}"
+    );
+    assert!(
+        extra[1].contains("refused 1 request(s) without its controller")
+            && extra[1].contains("flow-limit/gate=1"),
+        "{extra:?}"
+    );
+}
+
+#[tokio::test]
+async fn positive_rose_keeps_ambiguous_explain_hits_and_outside_window_local_decisions() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{bed_of, gateway_of};
+
+    let text = format!(
+        "shows: Windowed positive rose keeps ambiguous and outside-window explain hits.\n\
+         controller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script:\n  - send: {{ as: before }}\n  - mark: m1\n  - send: {{ as: inside }}\n  \
+         - mark: m2\n  - send: {{ as: after }}\n\
+         expect:\n  - answers: {{ of: before, status: 200 }}\n  - answers: {{ of: inside, status: 200 }}\n  \
+         - answers: {{ of: after, status: 200 }}\n  \
+         - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, labels: {{ reason: late }}, since: m1, until: m2, rose: 1 }}\n"
+    );
+    let loaded = Loaded {
+        name: "controller/windowed-explain".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let m1_page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 0\n"
+    ));
+    let m2_page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 1\n"
+    ));
+    let marks = BTreeMap::from([
+        (
+            "m1".to_string(),
+            BTreeMap::from([("gateway".to_string(), m1_page)]),
+        ),
+        (
+            "m2".to_string(),
+            BTreeMap::from([("gateway".to_string(), m2_page.clone())]),
+        ),
+    ]);
+    let client = http::client().unwrap();
+
+    // Shared ID across `inside` and `after` stays ambiguous and must fail even with positive rose.
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = explain_ok();
+    let mut shared = Receipts::default();
+    shared.issue("inside", 0, None, false, None, None);
+    shared.rebind("inside", 0, "shared");
+    shared.issue("after", 0, None, false, None, None);
+    shared.rebind("after", 0, "shared");
+    let (_, amb_findings) = check(
+        &loaded,
+        &shared,
+        &bed,
+        &client,
+        &[("gateway", m2_page.as_slice())],
+        &marks,
+    )
+    .await;
+    assert!(
+        amb_findings
+            .iter()
+            .any(|f| f.contains("shared lookup key(s)") && f.contains("`shared`")),
+        "{amb_findings:?}"
+    );
+
+    // Test each outside send alone beside `inside` so the sole reported ID pins both bounds.
+    for outside in ["before", "after"] {
+        let mut bed_out = bed_of(&[("a", "http://127.0.0.1:7001")]);
+        *gateway_of(&mut bed_out) = explain_ok();
+        let mut distinct = Receipts::default();
+        let outside_id = distinct.issue(outside, 0, None, false, None, None);
+        let inside_id = distinct.issue("inside", 0, None, false, None, None);
+        let (out_trace, out_findings) = check(
+            &loaded,
+            &distinct,
+            &bed_out,
+            &client,
+            &[("gateway", m2_page.as_slice())],
+            &marks,
+        )
+        .await;
+        let locally = out_trace.unwrap().explained_locally;
+        assert!(
+            locally.contains(&outside_id) && locally.contains(&inside_id),
+            "{outside}: {locally:?}"
+        );
+        assert_eq!(out_findings.len(), 1, "{outside}: {out_findings:?}");
+        assert!(
+            out_findings[0].contains("1 local decision(s)")
+                && out_findings[0].contains(&outside_id)
+                && !out_findings[0].contains(&inside_id),
+            "{outside}: {out_findings:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reused_request_id_across_gateways_uses_that_gateways_send_for_window_exemption() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{add_gateway, bed_of, gateway_of};
+
+    let explain_404 = writing(|_| {
+        let body = r#"{"error":"not kept","code":"DECISION_NOT_KEPT"}"#;
+        format!(
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let text = format!(
+        "shows: Reused explicit request id across gateways resolves each gateway's own send.\n\
+         controller: {{ replicas: [c1] }}\ngateways: [gateway, g2]\nworkers: [{{ name: a }}]\n\
+         script:\n  - send: {{ as: on_g1, via: gateway, headers: {{ x-request-id: dup }} }}\n  \
+         - mark: m1\n  - send: {{ as: on_g2, via: g2, headers: {{ x-request-id: dup }} }}\n\
+         expect:\n  - answers: {{ of: on_g1, status: 200 }}\n  - answers: {{ of: on_g2, status: 200 }}\n  \
+         - metric: {{ of: g2, name: {PLACED_WITHOUT_CONTROLLER}, labels: {{ reason: late }}, since: m1, rose: 1 }}\n"
+    );
+    let loaded = Loaded {
+        name: "controller/reused-id-window".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = explain_404;
+    add_gateway(&mut bed, "g2", &explain_ok(), "http://127.0.0.1:1/metrics");
+
+    let mut receipts = Receipts::default();
+    receipts.issue("on_g1", 0, None, false, Some("dup"), None);
+    receipts.set_via("on_g1", 0, Some("gateway"));
+    receipts.issue("on_g2", 0, None, false, Some("dup"), None);
+    receipts.set_via("on_g2", 0, Some("g2"));
+
+    let g2_end = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 1\n"
+    ));
+    let marks = BTreeMap::from([(
+        "m1".to_string(),
+        BTreeMap::from([("g2".to_string(), Vec::new())]),
+    )]);
+    let client = http::client().unwrap();
+    let (trace, findings) = check(
+        &loaded,
+        &receipts,
+        &bed,
+        &client,
+        &[("gateway", &[]), ("g2", g2_end.as_slice())],
+        &marks,
+    )
+    .await;
+    assert!(
+        trace.unwrap().explained_locally.contains("g2:dup"),
+        "expected g2 local explain hit to be recorded"
+    );
+    assert!(findings.is_empty(), "{findings:?}");
 }

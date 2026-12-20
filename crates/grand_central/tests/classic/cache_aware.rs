@@ -1,11 +1,3 @@
-//! Replay classic cache-aware single placements. Prompts and their shared prefixes span
-//! whole blocks in these rows. The direct replay reconstructs affinity from placement
-//! history for trees and from stored and removed blocks for the event index. See
-//! `Row::hosted` for rows requiring worker objects instead.
-//!
-//! Workers are as young as the row and each index holds fewer than a thousand blocks,
-//! so these rows exercise neither the warm-up slice nor diversion.
-
 use std::time::Instant;
 
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
@@ -35,12 +27,9 @@ const CHARS_PER_ID: u32 = 4;
 enum Matcher {
     Text,
     Tokens,
-    /// The index of the blocks the workers report.
     Events,
 }
 
-/// Rows use gateway field names and omit unset temperature, decay, accounting time and
-/// uncached credit.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Config {
     cache_threshold: f32,
@@ -62,11 +51,8 @@ struct Config {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
-    /// Ready and under its overload thresholds.
     Free,
-    /// Ready and over its overload thresholds.
     Over,
-    /// Not ready.
     Down,
 }
 
@@ -79,8 +65,7 @@ impl State {
     }
 }
 
-/// Resident tokens count request contexts where reported. Waiting tokens measure queued
-/// work. Throughput is tokens per second, with zero meaning unknown.
+/// Throughput is tokens per second, with zero meaning unknown.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Report {
     dp_rank_count: Option<i32>,
@@ -117,7 +102,6 @@ enum Step {
     Reports(Vec<Option<Report>>),
     /// A worker reports that it stored the blocks of a prompt.
     Stored { worker: usize, prompt: Prompt },
-    /// Remove this prompt's blocks after the first `kept_blocks`.
     Removed {
         worker: usize,
         prompt: Prompt,
@@ -137,7 +121,6 @@ pub struct Row {
     outcome: Outcome,
 }
 
-/// Gateway command-line defaults, implicit in the named preset.
 const NAMED: Config = Config {
     cache_threshold: 0.3,
     balance_abs_threshold: 64,
@@ -156,9 +139,6 @@ fn same(one: f32, other: f32) -> bool {
 }
 
 impl Row {
-    /// Keep the preset's filters, stage order, weights and picker under test. Override
-    /// settings that differ from `NAMED`. At defaults only tree rows need a change because
-    /// trees predict placements.
     fn spec(&self) -> Result<PolicySpec, String> {
         let config = &self.config;
         let preset = PolicySpec::preset(POLICY).map_err(|err| err.to_string())?;
@@ -194,23 +174,19 @@ impl Row {
                         "rel": config.balance_rel_threshold
                     });
                 }
-                // Temperature controls the draw among holders.
                 if !same(config.selection_temperature, NAMED.selection_temperature) {
                     affinity["temperature"] = config.selection_temperature.into();
                 }
-                // Backlog decays a holder's overlap.
                 if !same(config.overlap_decay, NAMED.overlap_decay) {
                     affinity["decay"] = config.overlap_decay.into();
                 }
                 if config.selection_accounting_ttl_ms != NAMED.selection_accounting_ttl_ms {
                     affinity["accounting_ttl_ms"] = config.selection_accounting_ttl_ms.into();
                 }
-                // Keep any spill thresholds when enabling credit for the remaining prefill work.
                 if config.balance_uncached_credit != NAMED.balance_uncached_credit {
                     affinity["spill"]["uncached_credit"] = config.balance_uncached_credit.into();
                 }
             }
-            // A stage at its defaults is stated by its bare name.
             if stage.as_str() == Some("kv-pressure") || stage.get("kv-pressure").is_some() {
                 pressed = true;
                 if gates {
@@ -227,8 +203,7 @@ impl Row {
         serde_json::from_value(document).map_err(|err| err.to_string())
     }
 
-    /// The classic policy books dispatches for the accounting window only with the
-    /// event index. Tree rows ignore the TTL even when it is nonzero.
+    /// Tree rows ignore the TTL even when it is nonzero.
     fn accounted(&self) -> bool {
         self.matcher == Matcher::Events && self.config.selection_accounting_ttl_ms != 0
     }
@@ -273,7 +248,6 @@ fn wire(report: Report) -> WorkerLoadResponse {
     }
 }
 
-/// Replay a polled report outside a pair, read at its sample instant.
 fn load_row(report: Report) -> LoadRow {
     let now = Instant::now();
     smg_grand_central::load::load_row(&wire(report), Role::Single, now, now, SignalSource::Poll)
@@ -292,8 +266,6 @@ struct Bed {
     matcher: Matcher,
     block_size: u32,
     ids_per_block: usize,
-    /// Token ids of placed prompts for trees, or of each stored, unremoved whole-block
-    /// prefix for the event index.
     held: Vec<Vec<Vec<u32>>>,
     picked: Vec<Option<(Lease, Target, usize)>>,
     parted: Option<String>,
@@ -333,7 +305,6 @@ impl Bed {
         })
     }
 
-    /// Reconstruct each worker's index depth by counting consecutive leading blocks it holds.
     fn column(&self, prompt: &[u32]) -> Vec<AffinityFacts> {
         let per = self.ids_per_block;
         let depth = |held: &Vec<Vec<u32>>| {
@@ -349,9 +320,8 @@ impl Bed {
         self.held.iter().map(depth).collect()
     }
 
-    /// Only holders of the deepest positive match in the pool qualify. Measure both match
-    /// and prompt in the tree's units. Token trees walk whole blocks and text trees compare
-    /// characters. Holder rows always count whole blocks.
+    /// Token trees walk whole blocks and text trees compare characters; holder rows always count
+    /// whole blocks.
     fn tree_rows(&self, prompt: &[u32]) -> (Vec<AffinityHolder>, TreeMatch) {
         let text = self.matcher == Matcher::Text;
         let asked = spelled(prompt);
@@ -527,7 +497,6 @@ fn shared_blocks(a: &[u32], b: &[u32], ids_per_block: usize) -> u32 {
     (shared / ids_per_block) as u32
 }
 
-/// Each draw gets a fresh engine and separate seeds. Sequence rows use draw zero.
 fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
     if row.hosted() {
         return accounted::run(row, spec, draw);
@@ -545,10 +514,6 @@ fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
     }
 }
 
-/// The host lends its event index instead of a reconstructed affinity column.
-/// Dispatch through the guard lets the engine record sent prefixes for the accounting
-/// window. Decide and send one millisecond after the preceding step. A wait advances
-/// the clock by the recorded milliseconds in place of sleeping.
 mod accounted {
     use std::{
         collections::HashMap,
@@ -582,7 +547,6 @@ mod accounted {
         format!("http://worker-{place}:8000")
     }
 
-    /// The row's block size stands in for the size a host learns from worker events.
     struct Lends {
         index: Arc<ChainIndex>,
         block_size: u32,
@@ -626,12 +590,10 @@ mod accounted {
 
     struct Host<'e> {
         engine: &'e InProcess,
-        /// The row's document, for the hashes of a prompt's blocks.
         document: &'e AppliedSpec,
         list: Arc<[Arc<dyn Worker>]>,
         cell: ListCell,
         index: Arc<ChainIndex>,
-        /// The index's number of each worker and the map of its blocks.
         stored: Vec<(u32, ChainBlockMap)>,
         loads: Arc<LoadSnapshot>,
         feed: Option<TestFeed>,
@@ -695,8 +657,6 @@ mod accounted {
             PromptHashes::under_document(self.document, block, Some(ids), None, HashSeeds::PLAIN)
         }
 
-        /// Use the same hashes for simulated worker events and requests. Each whole block
-        /// is keyed by the hash of the prefix ending there.
         fn blocks(&self, ids: &[u32]) -> Vec<StoredBlock> {
             let prompt = self.hashed(ids);
             let mut facts = RequestFacts::default();
@@ -740,7 +700,6 @@ mod accounted {
             }
         }
 
-        /// Sample all reports at the host clock's current instant.
         fn publish(&mut self, reports: &[Option<Report>]) {
             assert_eq!(reports.len(), self.list.len(), "a report of every worker");
             let at = self.now();
@@ -756,7 +715,6 @@ mod accounted {
             }
         }
 
-        /// Use the same placement codes as `Bed::pick`.
         fn pick(&mut self, prompt: &[[u32; 2]], tried: &[usize], seed: u64) -> usize {
             self.clock += 1_000;
             let now = self.now();
@@ -945,17 +903,12 @@ impl Recorded for Row {
     }
 }
 
-/// An exception must match `here` and still differ from the recording.
-/// With uncached credit the gateway charges the remainder only for picks among the
-/// deepest holders kept by its count gate. All other picks cost the full prompt.
 struct Apart {
     row: &'static str,
     here: &'static [usize],
     rule: &'static str,
 }
 
-/// With uncached credit the engine charges only what the decision says remains to
-/// prefill, even after a spill to a shallower match.
 const APART: &[Apart] = &[Apart {
     row: "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
     here: &[1, 1],
@@ -984,7 +937,6 @@ fn held(row: &Row, here: Replayed) -> Replayed {
     }
 }
 
-/// Recorded examples for both trees and the event index.
 pub const INLINE: &str = r#"{
   "recorded_from": "c980fab8e689d8286ee55d6932b0669c2b4c46b1",
   "policy": "cache_aware",
@@ -1314,7 +1266,6 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
         throughput: 0,
         kv_usage_permille: 100,
     };
-    // One queued request cannot trip the count gate. Its uncached work can.
     let short_queue = Report { queued: 1, ..idle };
     let long_queue = Report {
         waiting_tokens: 8 * 1024,
@@ -1391,8 +1342,6 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
         };
         let spec = row.spec().expect("valid cache-aware policy");
         if case == "external queue" {
-            // Under the exact same report, each worker remains selectable when
-            // the other was tried. The preference is not a hard exclusion.
             for eligible in 0..2 {
                 row.steps[1] = pick(vec![1 - eligible]);
                 assert_eq!(
@@ -1412,8 +1361,6 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
     }
 }
 
-/// Compare the same two reports and held prefix with the actual preset and
-/// with the prefix stage paired only with a local counts stage.
 fn check_backlog_load_contract(row: &Row) {
     let pick = |document: &PolicySpec, watched| {
         accounted::run_report_source(row, document, 0, watched).expect("one placement")

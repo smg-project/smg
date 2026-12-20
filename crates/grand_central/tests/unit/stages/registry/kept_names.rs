@@ -1,15 +1,9 @@
-//! A host may register an unused name reserved for engine refusals. If a spec names that stage,
-//! validation rejects the name before checking its parameters or calling its factory.
-//! A reserved name absent from the requested kind is unknown, even if another kind has it.
-//! Validation and `refuses_under` match the whole name, including case.
-
 use std::{cell::Cell, sync::atomic::AtomicBool};
 
 use super::*;
 use crate::engine::refuses_under;
 
 thread_local! {
-    /// The calls of an [`Under`]'s `name` on this thread, of every kind.
     static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -70,7 +64,6 @@ impl Picker for Under {
     }
 }
 
-/// Ways 0 through 5 pair each plain factory (even) with its `_with` counterpart (odd).
 fn by_way(
     way: usize,
     catalog: &mut StageRegistry,
@@ -145,7 +138,6 @@ fn kept_name(path: String, kind: StageKind, name: &str) -> SpecError {
     }
 }
 
-/// Use the plain ways (0, 2, 4). Each build answers `later` while the switch is set.
 fn turning(
     way: usize,
     catalog: &mut StageRegistry,
@@ -177,7 +169,6 @@ fn misnamed(path: String, kind: StageKind, name: &str, answers: &str) -> SpecErr
     }
 }
 
-/// For a free name, registration builds a plain stage once to check its name.
 #[test]
 fn each_way_to_register_takes_a_name_the_engine_keeps() {
     for name in KEPT {
@@ -277,7 +268,6 @@ fn a_name_that_only_resembles_one_the_engine_keeps_is_named_as_any_other() {
     }
 }
 
-/// The engine declines under `binding` when the spec binds no plan for the request.
 #[test]
 fn a_document_that_names_a_hosts_picker_under_binding_is_refused() {
     let mut catalog = StageRegistry::builtin();
@@ -296,7 +286,6 @@ fn a_document_that_names_a_hosts_picker_under_binding_is_refused() {
     );
 }
 
-/// Callers rely on `BINDING` and `TARGET_WORKER` identifying engine refusals unambiguously.
 #[test]
 fn the_engines_names_are_distinct_and_no_stock_stage_holds_one() {
     let mut sorted = KEPT;
@@ -381,7 +370,6 @@ fn a_kept_picker_that_reads_a_map_is_refused_for_its_name_under_null() {
     assert_eq!(built.load(Ordering::Relaxed), 0, "no factory runs");
 }
 
-/// Every stage built by a plain or map factory must report the registered name.
 #[test]
 fn a_plain_factory_whose_later_build_answers_another_name_is_refused() {
     for way in [0, 2, 4] {
@@ -465,7 +453,6 @@ fn checking_for_the_cache_aware_sequence_builds_a_custom_scorer_once() {
     assert_eq!(built.load(Ordering::Relaxed) - before, 1);
 }
 
-/// Even a plain build discarded for a name mismatch gets one `name` call per lookup.
 #[test]
 fn the_lookup_asks_a_plain_factorys_build_its_name_once() {
     for way in [0, 2, 4] {

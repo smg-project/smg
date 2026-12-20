@@ -1,11 +1,5 @@
-//! A standing veto names a place in one host list, even when only part of that list is eligible.
-//! The pair's default lifts a liveness veto covering a whole side but never lifts a hold.
-//! The encode side lifts neither. Masking every encoder of a class has the same effect on
-//! prefill eligibility as making them all unready.
-
 use super::*;
 
-/// `reports` gives the same place the shortest queue on each list so a misplaced veto is visible.
 #[test]
 fn an_encode_requests_pair_reads_each_sides_vetoes() {
     let mut host = Host::of(2, 2, 2);
@@ -177,8 +171,6 @@ fn a_prefill_whose_encoders_are_all_vetoed_steps_aside() {
     }
 }
 
-/// The open check sees list positions, even out-of-range ones that mask nothing. For a key,
-/// the mask and held subset follow the offered rows. Veto bits stay outside the rows.
 #[test]
 fn a_stage_of_the_encode_profile_reads_the_encoders_mask_and_hold() {
     let (handed, written) = (Handed::default(), Arc::new(Mutex::new(false)));
@@ -211,7 +203,6 @@ fn a_stage_of_the_encode_profile_reads_the_encoders_mask_and_hold() {
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(encoders.len(), 1);
     assert_eq!(read(), [none()]);
-    // Stock filters leave only encoder 1 open, so the key sees an empty mask.
     let mut host = filtering("reads-vetoes", false, &catalog, 3);
     host.encoder_vetoes = [vec![2], vec![2]];
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
@@ -220,8 +211,6 @@ fn a_stage_of_the_encode_profile_reads_the_encoders_mask_and_hold() {
     assert!(!*written.lock());
 }
 
-/// For requests with items, `encode-scope` declines encode profiles that expose rows, with
-/// or without an encoder veto. No scope opens, so the mask can stay outside the records.
 #[test]
 fn an_encode_profile_that_shows_its_rows_is_declined_under_a_veto_as_under_none() {
     let opened = Arc::new(Mutex::new(0));
@@ -250,15 +239,12 @@ fn an_encode_profile_that_shows_its_rows_is_declined_under_a_veto_as_under_none(
     }
 }
 
-/// A mask belongs to one list. Both the first decision and a later pair decode decline a
-/// request-wide mask, subject to earlier checks such as a zero subset hint.
 #[test]
 fn an_encode_request_that_states_a_mask_of_its_own_is_declined_under_the_places_name() {
     let mut host = Host::of(2, 2, 2);
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
     let keys = [Identity::plain("item")];
     let mut placed = EncodePlaced::new();
-    // A key is placed first, so a decline that left it would show.
     let (_, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
     assert!(prefill.is_some() && encoders.len() == 1);
     for own in [[vec![1], vec![]], [vec![1], vec![1]], [vec![], vec![1]]] {
@@ -277,8 +263,6 @@ fn an_encode_request_that_states_a_mask_of_its_own_is_declined_under_the_places_
     }
 }
 
-/// On retries the classic pair policy prefers untried workers where alternatives remain.
-/// It lists no tried encoders. Here the host can also exclude an encoder if another is available.
 #[test]
 fn a_worker_the_requests_host_excludes_steps_aside_in_each_of_the_three_lists() {
     let mut host = Host::of(2, 2, 2);

@@ -1,25 +1,5 @@
-//! SGLang multimodal wire structs: the scheduler's own `MultimodalProcessorOutput` and
-//! `MultimodalDataItem` (`managers/schedule_batch.py`), untagged `msgspec.Struct(array_like=True)`
-//! positional arrays nested in the request's `mm_inputs` slot, with tensors as SGLang's own
-//! msgpack extension (`utils/msgpack_utils.py`, extension type 2). The SMG plugin inside the
-//! scheduler decodes the slot with SGLang's own hooks, so this encoder writes what SGLang's
-//! encoder writes for the same object: every slot, the defaults included, in declaration order.
-//! **Field order is the wire contract**; the plugin declares both structs' field order at the
-//! handshake and `SglangProtocol::check_layouts` compares these lists against it.
-//!
-//! An opt-in sender may carry the engine-compatible CPU feature hash. Pad values, the padded
-//! prompt and the M-RoPE positions are the scheduler's (`MultimodalInputs.from_processor_output`,
-//! the model's pad pattern, `_maybe_compute_mrope_positions`), as they are behind the Python
-//! servicer, which hands the scheduler the same object.
-//!
-//! A tensor's bytes ride inline in the extension or, on a scheduler whose plugin declared it
-//! resolves them, as an auxiliary frame of the message when the tensor is
-//! [`crate::codec::tensor::TENSOR_AUX_MIN_BYTES`] or more (`SglangProtocol::encode_add`, through
-//! the typed-tensor wires' routine). The slot then carries [`EXT_TENSOR_FRAME`] instead, and the
-//! plugin's extension hook builds the tensor over the frame without a copy. It is an extension,
-//! not a plain value, because the scheduler's decoder calls its extension hook for every
-//! extension whatever the slot's declared type, while a plain value in an untyped slot reaches
-//! no hook at all.
+//! SGLang multimodal wire structs as untagged `msgspec.Struct(array_like=True)` positional arrays;
+//! field order is the wire contract, compared at the handshake by `SglangProtocol::check_layouts`.
 
 use std::collections::BTreeMap;
 
@@ -39,18 +19,18 @@ use crate::{
     protocol::positional::{drain_trailing, next_field},
 };
 
-/// The struct names the plugin declares the field order of.
+/// The name the plugin declares the field order of the scheduler's multimodal payload under.
 pub const MULTIMODAL_PROCESSOR_OUTPUT_NAME: &str = "MultimodalProcessorOutput";
+/// The name the plugin declares the field order of one item of that payload under.
 pub const MULTIMODAL_DATA_ITEM_NAME: &str = "MultimodalDataItem";
 
-/// The prefix of the scheduler's `MultimodalProcessorOutput` fields this side sends, through
-/// `im_token_id`: the scheduler fills the slots after it with its defaults (an `array_like`
-/// struct takes a shorter array), so a field a later release adds past the prefix costs nothing
-/// here. The recorded release's whole list: `recorded::PROCESSOR_OUTPUT_FIELDS_0_5_22`.
+/// The scheduler fills the slots after `im_token_id` with its defaults (an `array_like` struct
+/// takes a shorter array).
 pub const PROCESSOR_OUTPUT_WIRE_FIELDS: [&str; 4] =
     ["mm_items", "input_ids", "padded_input_ids", "im_token_id"];
 
-/// Videos also need their token id so the scheduler replaces their placeholders.
+/// The leading `MultimodalProcessorOutput` fields sent for videos: through `video_token_id`, so the
+/// scheduler replaces the video placeholders.
 pub const VIDEO_PROCESSOR_OUTPUT_WIRE_FIELDS: [&str; 9] = [
     "mm_items",
     "input_ids",
@@ -63,7 +43,7 @@ pub const VIDEO_PROCESSOR_OUTPUT_WIRE_FIELDS: [&str; 9] = [
     "video_token_id",
 ];
 
-/// The same for `MultimodalDataItem`.
+/// The scheduler's field order of `MultimodalDataItem`, as this encoder fills it.
 pub const DATA_ITEM_WIRE_FIELDS: [&str; 9] = [
     "modality",
     "hash",
@@ -76,20 +56,14 @@ pub const DATA_ITEM_WIRE_FIELDS: [&str; 9] = [
     "model_specific_data",
 ];
 
-/// SGLang's msgpack extension type of a torch tensor
-/// (`msgpack_utils._MSGPACK_EXT_TORCH_TENSOR`).
+/// Must match SGLang's `msgpack_utils._MSGPACK_EXT_TORCH_TENSOR`.
 const EXT_TORCH_TENSOR: i8 = 2;
-/// This wire's own extension type of a tensor whose bytes ride as an auxiliary frame: the
-/// payload is the msgpack list `[shape, dtype, index]`, the index one-based behind the payload.
-/// Well above the engine's own series (1 through 5 at the recorded release), which the plugin's
-/// hook hands to the engine's; the plugin declares at the handshake that it resolves this one
-/// (`tensor_aux_frames`).
+/// Payload is the msgpack list `[shape, dtype, index]`, the index one-based; kept above the
+/// engine's own extension types (1 through 5), which the plugin hands to the engine's hook. An
+/// extension, not a plain list: the scheduler's decoder hooks every extension but no plain value.
 pub const EXT_TENSOR_FRAME: i8 = 100;
-/// `MultimodalInputFormat.NORMAL`: the processor's raw features, not
-/// precomputed embeddings.
+/// `MultimodalInputFormat.NORMAL`: the processor's raw features, not precomputed embeddings.
 const FORMAT_NORMAL: u8 = 1;
-/// The device SGLang's encoder names for a host tensor; its decoder restores
-/// the tensor there.
 const DEVICE_CPU: &str = "cpu";
 
 /// The dtype names this wire carries, as torch spells them, with their element
@@ -137,27 +111,18 @@ impl Serialize for SglangWireModality {
     }
 }
 
-/// A tensor as SGLang's own encoder writes one: msgpack extension 2 whose payload is the length
-/// of the metadata (a big-endian u32), the metadata (`[shape, dtype, device]` as msgpack), then
-/// the raw little-endian bytes; the scheduler's decoder rebuilds the tensor from exactly that. A
-/// tensor whose bytes left the payload as an auxiliary frame ([`WireArrayData::AuxIndex`]) is
-/// [`EXT_TENSOR_FRAME`] instead, with the frame's index in the data's place.
+/// SGLang's extension 2: the metadata length as a big-endian u32, the metadata `[shape, dtype,
+/// device]` as msgpack, then the raw little-endian bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SglangWireTensor {
-    /// The torch dtype name, one of those in `DTYPES`.
     pub dtype: String,
     pub shape: Vec<u64>,
-    /// The raw little-endian bytes (the shape's element count at the dtype's width), inline or the
-    /// index of the auxiliary frame that carries them.
     pub data: WireArrayData,
 }
 
 impl SglangWireTensor {
-    /// A tensor from its wire parts, checked as the Python servicer's reader
-    /// checks them: a dtype name this wire carries, and a byte length that is
-    /// the shape's element count at that width (a sender and a receiver that
-    /// disagree about the width would otherwise produce a plausible tensor of
-    /// wrong numbers).
+    /// Checks dtype and byte length as the Python servicer's reader does; a width disagreement
+    /// would otherwise produce a plausible tensor of wrong numbers.
     pub fn new(dtype: impl Into<String>, shape: Vec<u64>, data: Bytes) -> Result<Self, String> {
         let dtype = dtype.into();
         let Some(width) = dtype_element_size(&dtype) else {
@@ -185,8 +150,6 @@ impl SglangWireTensor {
         })
     }
 
-    /// The extension's payload: the metadata's length, the metadata, the
-    /// bytes.
     fn ext_payload(&self, data: &[u8]) -> Result<Vec<u8>, String> {
         let metadata = encode_msgpack(&(&self.shape, &self.dtype, DEVICE_CPU))
             .map_err(|error| error.to_string())?;
@@ -250,8 +213,6 @@ impl<'de> Deserialize<'de> for SglangWireTensor {
 }
 
 impl SglangWireTensor {
-    /// A tensor from its frame reference, the extension's payload
-    /// `[shape, dtype, index]`.
     fn from_frame_reference(payload: &[u8]) -> Result<Self, String> {
         let Value::Array(list) = decode_value(payload).map_err(|error| error.to_string())? else {
             return Err("a tensor's frame reference is the list [shape, dtype, index]".to_string());
@@ -299,27 +260,19 @@ impl TensorFields for SglangWireTensor {
     }
 }
 
-/// One multimodal item, the scheduler's `MultimodalDataItem`: a 9-slot positional array
-/// `[modality, hash, pad_value, offsets, format, feature, precomputed_embeddings,
-/// keep_device_embedding, model_specific_data]`. The sender may compute the hash with the
-/// engine's CPU identity algorithm; the pad value remains the scheduler's responsibility.
+/// One multimodal item, sent as the scheduler's `MultimodalDataItem` positional array in
+/// [`DATA_ITEM_WIRE_FIELDS`] order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SglangWireMmItem {
     pub modality: SglangWireModality,
     /// Engine-compatible CPU feature identity, or None for scheduler hashing.
     pub hash: Option<u64>,
-    /// Inclusive `[start, end]` token ranges of the item's placeholder tokens in the prompt; `None`
-    /// when the sender found none (the Python servicer's rule: warn, leave the slot unset).
+    /// Inclusive `[start, end]` token ranges; `None` when the sender found none.
     pub offsets: Option<Vec<(u64, u64)>>,
-    /// The processor's feature tensor (`pixel_values`).
     pub feature: Option<SglangWireTensor>,
-    /// The model-specific tensors beside it (`image_grid_thw` and the like),
-    /// in key order.
     pub model_specific_data: BTreeMap<String, SglangWireTensor>,
 }
 
-/// The item's tensors in wire order: the feature, then the model-specific
-/// tensors in key order.
 impl TensorFields for SglangWireMmItem {
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
         self.feature.for_each_tensor(visit);
@@ -388,11 +341,8 @@ impl<'de> Deserialize<'de> for SglangWireMmItem {
     }
 }
 
-/// The request's multimodal payload, the scheduler's `MultimodalProcessorOutput`: a positional
-/// array of which this side sends the prefix through `im_token_id` for images, extended through
-/// `video_token_id` for videos. Both ids tell the scheduler which modality's placeholders to
-/// pad. The prompt-side slots and position tensors retain their defaults; the scheduler
-/// computes positions itself.
+/// The request's multimodal payload, sent as the leading fields of the scheduler's
+/// `MultimodalProcessorOutput`: through `im_token_id`, or through `video_token_id` for videos.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SglangWireMmInputs {
     pub mm_items: Vec<SglangWireMmItem>,
@@ -466,12 +416,8 @@ impl<'de> Deserialize<'de> for SglangWireMmInputs {
     }
 }
 
-/// The field order of the scheduler's structs in the release the wire was recorded against
-/// (`__struct_fields__`, read from the wheel; 0.5.21 declares the same): the oracle for the wire
-/// lists, here and in the handshake test. The processor output is a prefix, the data item whole.
 #[cfg(test)]
 pub(crate) mod recorded {
-    /// `MultimodalProcessorOutput.__struct_fields__`, SGLang 0.5.22.
     pub(crate) const PROCESSOR_OUTPUT_FIELDS_0_5_22: [&str; 18] = [
         "mm_items",
         "input_ids",
@@ -492,7 +438,6 @@ pub(crate) mod recorded {
         "visible_frame_counts",
         "token_type_ids",
     ];
-    /// `MultimodalDataItem.__struct_fields__`, SGLang 0.5.22.
     pub(crate) const DATA_ITEM_FIELDS_0_5_22: [&str; 9] = [
         "modality",
         "hash",
@@ -514,22 +459,13 @@ mod tests {
         tensor::{encode_with_aux_frames, TENSOR_AUX_MIN_BYTES},
     };
 
-    /// `msgspec.msgpack.Encoder(enc_hook=sglang.srt.utils.msgpack_utils.enc_hook)`
-    /// of `torch.arange(8, dtype=torch.float32).reshape(2, 4) * 0.5`.
     const PYTHON_PIXELS: &str = "c734020000001093920204a7666c6f61743332a3637075000000000000003f0000803f0000c03f00000040000020400000404000006040";
-    /// The same for `torch.tensor([[1, 2, 2]], dtype=torch.int64)`.
     const PYTHON_GRID: &str =
         "c72a020000000e93920103a5696e743634a3637075010000000000000002000000000000000200000000000000";
-    /// The same encoder's `MultimodalProcessorOutput(mm_items=[MultimodalDataItem(
-    /// modality=Modality.IMAGE, feature=<pixels>, model_specific_data={"image_grid_thw": <grid>},
-    /// offsets=[(1, 3)])], im_token_id=7)`, SGLang 0.5.22, cut to its first four elements (the
-    /// prefix this side sends; the engine writes all 18, the fourteen past the prefix nil).
     const PYTHON_OUTPUT: &str = "94919901c0c09192010301c734020000001093920204a7666c6f61743332a3637075000000000000003f0000803f0000c03f00000040000020400000404000006040c0c281ae696d6167655f677269645f746877c72a020000000e93920103a5696e743634a3637075010000000000000002000000000000000200000000000000c0c007";
-    /// The same with `offsets` left unset and no model-specific tensors.
     const PYTHON_OUTPUT_NO_OFFSETS: &str = "94919901c0c0c001c734020000001093920204a7666c6f61743332a3637075000000000000003f0000803f0000c03f00000040000020400000404000006040c0c280c0c0c0";
 
     #[test]
-    /// Round-trip the entire unsigned hash while leaving pad values engine-owned.
     fn optional_cpu_hash_preserves_full_u64_and_leaves_padding_to_engine() {
         let mut mm = inputs();
         mm.mm_items[0].hash = Some(u64::MAX);
@@ -554,7 +490,6 @@ mod tests {
         SglangWireTensor::new("int64", vec![1, 3], Bytes::from(data)).unwrap()
     }
 
-    /// Construct one media item for hash serialization regression coverage.
     fn inputs() -> SglangWireMmInputs {
         SglangWireMmInputs {
             mm_items: vec![SglangWireMmItem {
@@ -569,8 +504,6 @@ mod tests {
         }
     }
 
-    /// A tensor is SGLang's extension 2: the metadata length, the metadata `[shape, dtype, "cpu"]`,
-    /// the raw bytes; byte for byte what SGLang's own encoder writes.
     #[test]
     fn tensors_encode_as_sglangs_own_extension() {
         assert_eq!(encode_msgpack(&pixels()).unwrap(), hex(PYTHON_PIXELS));
@@ -586,8 +519,6 @@ mod tests {
         }
     }
 
-    /// The wire's dtype names and the byte length are checked as the Python
-    /// servicer's reader checks them.
     #[test]
     fn tensors_are_checked_by_dtype_and_length() {
         let error = SglangWireTensor::new("float64", vec![1], Bytes::from(vec![0; 8])).unwrap_err();
@@ -610,8 +541,6 @@ mod tests {
         assert_eq!(dtype_element_size("bool"), None);
     }
 
-    /// The whole slot is what SGLang's own encoder writes for the object the Python servicer
-    /// builds: every default in place, modality and format as enum values, offsets as pairs.
     #[test]
     fn the_processor_output_matches_sglangs_own_encoding() {
         assert_eq!(encode_msgpack(&inputs()).unwrap(), hex(PYTHON_OUTPUT));
@@ -650,8 +579,7 @@ mod tests {
         assert_eq!(item[4], Value::from(1u8), "MultimodalInputFormat.NORMAL");
         assert_eq!(item[7], Value::Boolean(false), "keep_device_embedding");
         assert_eq!(slots[3], Value::from(7u8), "im_token_id");
-        // The engine's own encoding of the same output writes all 18 slots, the
-        // fourteen past the prefix nil: it decodes to the same value.
+        // The engine's own encoding writes all 18 slots, the fourteen past the prefix nil.
         let all_slots = format!("dc0012{}{}", &PYTHON_OUTPUT[2..], "c0".repeat(14));
         let back: SglangWireMmInputs = decode_msgpack(&hex(&all_slots)).unwrap();
         assert_eq!(back, inputs());
@@ -667,8 +595,6 @@ mod tests {
         assert_eq!(back, None);
     }
 
-    /// A framed tensor is this wire's own extension (type 100), payload `[shape, dtype, index]`;
-    /// it decodes back to the reference, and a malformed reference is refused by name.
     #[test]
     fn a_framed_tensor_is_the_frame_reference_extension() {
         let framed = SglangWireTensor {
@@ -676,7 +602,6 @@ mod tests {
             shape: vec![2, 4],
             data: WireArrayData::AuxIndex(1),
         };
-        // ext 8, 13 bytes, type 100: `[[2, 4], "float32", 1]`
         const FRAMED: &str = "c70d6493920204a7666c6f6174333201";
         assert_eq!(encode_msgpack(&framed).unwrap(), hex(FRAMED));
         let back: SglangWireTensor = decode_msgpack(&hex(FRAMED)).unwrap();
@@ -708,8 +633,6 @@ mod tests {
         }
     }
 
-    /// Tensors are visited in wire order: per item the feature, then the model-specific tensors in
-    /// key order; the items in order. The typed-tensor routine numbers the frames by this order.
     #[test]
     fn tensors_are_visited_in_wire_order() {
         let tensor = |n: usize| {
@@ -753,8 +676,6 @@ mod tests {
             inputs.mm_items[1].model_specific_data["grid"].data,
             WireArrayData::AuxIndex(4)
         );
-        // A tensor over the frame bar leaves the payload; the small ones
-        // stay inline (the shared rule, applied to this wire's shape).
         let large = SglangWireTensor::new(
             "uint8",
             vec![TENSOR_AUX_MIN_BYTES as u64],
@@ -773,8 +694,6 @@ mod tests {
         assert_eq!(decoded[1], tensor(16));
     }
 
-    /// The wire lists against the recorded release's declarations: the processor output's prefix
-    /// through `im_token_id` (the first field past it is the scheduler's), the data item whole.
     #[test]
     fn the_wire_field_lists_match_the_recorded_release() {
         assert!(recorded::PROCESSOR_OUTPUT_FIELDS_0_5_22.starts_with(&PROCESSOR_OUTPUT_WIRE_FIELDS));

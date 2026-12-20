@@ -4,8 +4,6 @@ use serde_json::{json, Value};
 use super::*;
 use crate::routers::grpc::testing::tool;
 
-/// A system message declaring `tools`, as the profiles that read such
-/// declarations take it.
 fn declaring(tools: &[Value]) -> Value {
     json!({"role": "system", "content": "", "tools": tools})
 }
@@ -14,8 +12,7 @@ fn user() -> Value {
     json!({"role": "user", "content": "weather?"})
 }
 
-/// A request as the HTTP layer hands it on: normalized, so an empty `tools`
-/// list has become `tool_choice: none`.
+/// Normalizing turns an empty `tools` list into `tool_choice: none`.
 fn request(value: Value) -> ChatCompletionRequest {
     let mut request: ChatCompletionRequest =
         serde_json::from_value(value).expect("request deserializes");
@@ -23,7 +20,6 @@ fn request(value: Value) -> ChatCompletionRequest {
     request
 }
 
-/// [`skips_special_tokens`] under the request's own provider profile.
 fn skips(request: &ChatCompletionRequest, json_schema_constraint: bool, kept: bool) -> bool {
     skips_special_tokens(
         request,
@@ -58,7 +54,6 @@ fn tools_keep_the_special_tokens_wherever_they_are_declared() {
     }));
     assert!(!skips(&both, false, false));
 
-    // No tools anywhere: the request's own setting, whichever way it goes.
     let none = request(json!({"model": "kimi-k3", "messages": [user()]}));
     assert!(skips(&none, false, false));
     let kept = request(json!({
@@ -71,9 +66,6 @@ fn tools_keep_the_special_tokens_wherever_they_are_declared() {
 
 #[test]
 fn conflicting_declarations_resolve_as_the_other_gates_resolve_them() {
-    // An empty request-level list beside a message's declaration: the
-    // normalizer's `tool_choice: none` switches the calls off, as it does
-    // without the message, so the parser is off too and nothing is kept.
     let empty_list = request(json!({
         "model": "kimi-k3",
         "messages": [declaring(&[tool("get_weather")]), user()],
@@ -85,7 +77,6 @@ fn conflicting_declarations_resolve_as_the_other_gates_resolve_them() {
     ));
     assert!(skips(&empty_list, false, false));
 
-    // `tool_choice: none` written by the client, over a message's declaration.
     let switched_off = request(json!({
         "model": "kimi-k3",
         "messages": [declaring(&[tool("get_weather")]), user()],
@@ -93,7 +84,6 @@ fn conflicting_declarations_resolve_as_the_other_gates_resolve_them() {
     }));
     assert!(skips(&switched_off, false, false));
 
-    // A message's declaration under a profile that reads none widens nothing.
     let unread = request(json!({
         "model": "self-hosted-model",
         "messages": [declaring(&[tool("get_weather")]), user()]
@@ -103,17 +93,13 @@ fn conflicting_declarations_resolve_as_the_other_gates_resolve_them() {
 
 #[test]
 fn the_constraint_and_the_reasoning_markers_decide_before_the_tools() {
-    // A JSON-schema constraint forces the call's JSON: nothing to keep, the
-    // request's setting stands even with a message-declared tool.
     assert!(skips(&message_level_only(), true, false));
 
-    // Reasoning markers the decoder would drop are kept whatever the request says.
     let none = request(json!({"model": "kimi-k3", "messages": [user()]}));
     assert!(!skips(&none, false, true));
     assert!(!skips(&none, true, true));
 }
 
-/// Explicit text leaves string stops eligible for local matching.
 #[test]
 fn a_text_response_format_constrains_the_output_no_more_than_none() {
     let constrains = |mut body: Value| {
@@ -137,11 +123,6 @@ fn a_text_response_format_constrains_the_output_no_more_than_none() {
     }
 }
 
-/// Media of a model without a media spec is judged by the template the
-/// request renders through, the one for requests with tools when the
-/// request declares tools and the default one otherwise: refused where
-/// that template takes one string per message, served where it takes
-/// content parts.
 #[tokio::test]
 async fn media_without_a_spec_is_judged_by_the_template_the_request_renders_through() {
     use std::sync::Arc;
@@ -205,12 +186,6 @@ async fn media_without_a_spec_is_judged_by_the_template_the_request_renders_thro
     }
 }
 
-/// The stage reads how the road of a request lists its media. On the regular
-/// road a system image is taken: the plan follows the rendered prompt. Where
-/// the list was built ahead of the stage, in request order (the
-/// prepared-input road), the stage refuses it at its door, and a tool image
-/// is taken on both roads. An assistant image is refused on both: no plan
-/// lists it.
 #[tokio::test]
 async fn a_system_image_is_refused_where_the_media_were_listed_in_request_order() {
     use std::sync::Arc;
@@ -240,9 +215,6 @@ async fn a_system_image_is_refused_where_the_media_were_listed_in_request_order(
         if role == "tool" {
             message["tool_call_id"] = json!("call_1");
         }
-        // No plan lists an assistant image, so a request is listed ahead of
-        // the stage only where another message holds media: the user message
-        // of that row carries an image of its own.
         let question = if role == "assistant" && listed_ahead {
             json!([
                 {"type": "text", "text": "Describe it."},
@@ -262,7 +234,6 @@ async fn a_system_image_is_refused_where_the_media_were_listed_in_request_order(
             components.clone(),
         );
         if listed_ahead {
-            // As the pipeline does ahead of the stage for a request with media.
             let prepared = encode::plan_prepared_input(&ctx)
                 .ok()
                 .flatten()
@@ -292,16 +263,8 @@ async fn a_system_image_is_refused_where_the_media_were_listed_in_request_order(
     }
 }
 
-/// A template that takes a parts list and has no branch for a developer
-/// message: the renderer hands such a message on as a system message and
-/// merges the system messages at the front, keeping their texts alone.
 const PARTS_TEMPLATE: &str = "{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'image' %}<IMG>{% elif part['type'] == 'text' %}{{ part['text'] }}{% endif %}{% endfor %}{% endif %}<|end|>{% endfor %}";
 
-/// A media part in a message the rendered prompt leaves out is refused at
-/// the stage, before the registries are read: the template takes that
-/// message as text alone, so no prompt would hold its media. The road whose
-/// workers process the media of a model without a media spec and the road
-/// of a model with one answer alike.
 #[tokio::test]
 async fn a_media_part_the_rendered_prompt_leaves_out_is_refused_on_every_road() {
     use std::sync::Arc;
@@ -318,8 +281,6 @@ async fn a_media_part_the_rendered_prompt_leaves_out_is_refused_on_every_road() 
             .unwrap();
         let (dir, components) = components_forwarding_media_of("m", Arc::new(tokenizer)).await;
         if media_spec {
-            // The config of a family with a media spec, which the first
-            // request with media reads: its anchors are then counted.
             std::fs::write(
                 dir.path().join("config.json"),
                 r#"{"model_type":"phi3_v","image_token_index":32044}"#,
@@ -367,19 +328,8 @@ async fn a_media_part_the_rendered_prompt_leaves_out_is_refused_on_every_road() 
     assert_eq!(answers, [(false, refused()), (true, refused())]);
 }
 
-/// A parts-list template of the one checkpoint whose tokenizer hands its
-/// template the request's tools as one more system message (the template
-/// has a `thinking` switch, off by default, and writes nothing for tools):
-/// that message merges a leading developer message, and the merge keeps the
-/// text of the developer message alone.
 const TOOLS_MESSAGE_TEMPLATE: &str = "{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<IMG>{% endif %}{% endfor %}{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
 
-/// A declared tools list that holds no tool renders no tools message, so
-/// nothing merges the leading developer message and the prompt holds its
-/// image: the stage takes the request as it takes the one without tools,
-/// and the plan it keeps lists both images in request order.
-/// The same request with a tool is refused: its tools message merges the
-/// developer message, and no prompt holds that image.
 #[tokio::test]
 async fn an_empty_tools_list_is_planned_as_the_request_without_a_tools_message() {
     use std::sync::Arc;
@@ -448,8 +398,6 @@ async fn an_empty_tools_list_is_planned_as_the_request_without_a_tools_message()
                     .unwrap_or_default()
                     .to_owned()
             });
-        // The plan the stage keeps for a request it takes: the images it
-        // lists, in the order it lists them.
         let planned: Vec<String> = ctx
             .state
             .multimodal_refs
@@ -473,9 +421,6 @@ async fn an_empty_tools_list_is_planned_as_the_request_without_a_tools_message()
     );
 }
 
-/// What the template's prepared set keeps for its forced calls reaches the
-/// constraint only where the constraint reads the very list the template
-/// rendered: a choice that narrows the tools asks a tag of another list.
 #[test]
 fn a_sets_kept_calls_reach_a_constraint_over_the_rendered_list_alone() {
     use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
@@ -510,13 +455,6 @@ fn a_sets_kept_calls_reach_a_constraint_over_the_rendered_list_alone() {
     );
 }
 
-/// The stage hands the constraint what the prepared set of the tools the
-/// template rendered keeps for forced calls: of two requests that force a
-/// call over one list the first builds the constraint and keeps it, and the
-/// second keeps nothing more: both are given the same constraint and the set
-/// keeps one behind each. A named function is forced over one tool of that
-/// list, not over the list: behind them, two requests that name one function
-/// each are given a constraint of their own, and the set keeps nothing more.
 #[test]
 fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendered() {
     use std::sync::Arc;
@@ -561,8 +499,6 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendere
     };
     let named = |name: &str| asking(json!({"type": "function", "function": {"name": name}}));
     let required = asking(json!("required"));
-    // Two requests that force a call over every tool, then one for each
-    // named function: the template renders the same list for all four.
     let rounds = [
         Arc::clone(&required),
         Arc::clone(&required),
@@ -634,9 +570,6 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendere
     );
 }
 
-/// The chat template of a model the gpt-oss table reads knows three effort
-/// tiers alone, `low`, `medium` and `high`: the outer tiers reach it clamped
-/// inward, and a value outside the tiers as the `medium` default.
 #[tokio::test]
 async fn a_gpt_oss_model_hands_its_template_the_effort_in_three_tiers() {
     use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
@@ -656,8 +589,6 @@ async fn a_gpt_oss_model_hands_its_template_the_effort_in_three_tiers() {
     }
 }
 
-/// An effort set under `thinking.effort` alone reaches the chat template of a
-/// model the gpt-oss table reads in the same three tiers.
 #[tokio::test]
 async fn a_gpt_oss_model_hands_its_template_a_thinking_effort_in_three_tiers() {
     use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
@@ -670,8 +601,6 @@ async fn a_gpt_oss_model_hands_its_template_a_thinking_effort_in_three_tiers() {
     }
 }
 
-/// Every other model hands its chat template the effort as sent, and a
-/// request with no effort hands it none.
 #[tokio::test]
 async fn every_other_model_hands_its_template_the_effort_as_sent() {
     use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
@@ -686,4 +615,69 @@ async fn every_other_model_hands_its_template_the_effort_as_sent() {
         let chat = request(json!({"model": "m", "messages": [user()]}));
         assert_eq!(effort_prompt_of(chat, model_type).await, "", "{model_type}");
     }
+}
+
+#[tokio::test]
+async fn resolved_chat_preparation_rejects_repointed_alias_even_with_cached_tokenizer() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use llm_tokenizer::{chat_template::ChatTemplateContentFormat, mock::MockTokenizer};
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, RuntimeType},
+    };
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        labels::SUPPORTS_VISION_LABEL,
+    };
+
+    use crate::routers::{
+        error,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            regular::stages::testing::components_forwarding_media_of,
+        },
+    };
+
+    const PROD: &str = "prod-vision";
+    const BACKUP: &str = "backup-text";
+
+    let tokenizer = MockTokenizer::new()
+        .with_deferred_chat_ids(vec![1, 2, 3])
+        .with_content_format(ChatTemplateContentFormat::OpenAI);
+    let (_dir, components) = components_forwarding_media_of(PROD, Arc::new(tokenizer)).await;
+    let backup = BasicWorkerBuilder::new("grpc://127.0.0.1:41000")
+        .model(ModelCard::new(BACKUP).with_alias(PROD))
+        .worker_type(WorkerType::Regular)
+        .runtime_type(RuntimeType::Vllm)
+        .connection_mode(ConnectionMode::Grpc)
+        .label(SUPPORTS_VISION_LABEL, "false")
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    components
+        .worker_registry
+        .register(Arc::new(backup))
+        .expect("register backup");
+
+    let body = request(json!({
+        "model": PROD,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": "https://a/1.png"}}
+        ]}]
+    }));
+    let mut ctx = RequestContext::for_resolved_chat(Arc::new(body), None, PROD.into(), components);
+    let err = ChatPreparationStage::new(&[])
+        .prepare(&mut ctx)
+        .await
+        .expect_err("repointed canonical model must fail in preparation");
+    assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        error::extract_error_code_from_response(&err),
+        "model_not_found"
+    );
 }

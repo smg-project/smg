@@ -1,5 +1,3 @@
-//! Opt-in CPU identity precomputation before entering SGLang's scheduler.
-
 use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
 use engine_zmq_client::protocol::sglang::multimodal::SglangWireMmInputs;
@@ -7,26 +5,22 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tonic::Status;
 
-/// Bounded hashing on Tokio's blocking workers, never its RPC/IO threads.
-///
-/// This implements SGLang's CPU tensor identity: SHA256 of contiguous raw
-/// feature bytes, truncated to the first eight bytes as a big-endian integer.
-/// The caller must retain scheduler hashing for engines/configurations using
-/// another algorithm (in particular GPU hash buffers and skip-hash mode).
-/// Padding remains engine-defined; feature bytes and dtype are never changed.
+/// SGLang's CPU tensor identity: SHA256 of raw feature bytes, first eight bytes big-endian; the
+/// caller must keep scheduler hashing for GPU hash buffers and skip-hash mode.
 pub struct SglangCpuMmHasher {
     slots: Arc<Semaphore>,
 }
 
 impl SglangCpuMmHasher {
-    /// Bound simultaneous CPU hash work independently of the asynchronous RPC runtime.
+    /// A hasher that runs at most `concurrency` CPU hashes at once, off the asynchronous runtime.
     pub fn new(concurrency: NonZeroUsize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(concurrency.get())),
         }
     }
 
-    /// Precompute a proto feature identity on the same bounded blocking pool.
+    /// Hash `mm`'s pixel values on the bounded blocking pool into `mm.feature_hash`, unless it is
+    /// already set or there are no pixel values.
     pub async fn precompute_proto(
         &self,
         mm: &mut smg_grpc_client::sglang_proto::MultimodalInputs,
@@ -56,8 +50,7 @@ impl SglangCpuMmHasher {
         Ok(())
     }
 
-    /// Reuse hashes across identical fan-out copies of one request's media.
-    /// The caller must keep this cache local to that request and preserve item order.
+    /// The caller must keep `shared_hashes` local to one request and preserve item order.
     pub(crate) async fn precompute_shared(
         &self,
         mm: &mut SglangWireMmInputs,
@@ -75,7 +68,6 @@ impl SglangCpuMmHasher {
         Ok(())
     }
 
-    /// Fill missing large-feature hashes without copying storage or overriding existing hashes.
     pub(crate) async fn precompute(
         &self,
         mm: &mut SglangWireMmInputs,
@@ -127,7 +119,6 @@ impl SglangCpuMmHasher {
     }
 }
 
-/// Match the engine CPU hash: the first eight SHA256 bytes interpreted big-endian.
 fn cpu_feature_hash(bytes: &[u8]) -> u64 {
     let digest = Sha256::digest(bytes);
     u64::from_be_bytes([
@@ -139,7 +130,6 @@ fn cpu_feature_hash(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
-    /// Proto identities hash even small tensors without changing pixels or position metadata.
     #[tokio::test]
     async fn proto_hash_preserves_pixels_and_metadata() {
         use smg_grpc_client::sglang_proto::{MultimodalInputs, TensorData};
@@ -166,7 +156,6 @@ mod tests {
     }
 
     #[test]
-    /// Check the exact digest truncation and byte order against a known SHA256 value.
     fn sha256_cpu_identity_uses_big_endian_prefix() {
         // Python: int.from_bytes(hashlib.sha256(b"abc").digest()[:8], "big")
         assert_eq!(cpu_feature_hash(b"abc"), 0xba78_16bf_8f01_cfea);
@@ -186,7 +175,6 @@ mod transport_tests {
     use super::SglangCpuMmHasher;
 
     #[tokio::test]
-    /// Verify hashing preserves tensor storage and leaves existing identities untouched.
     async fn bounded_prehash_preserves_feature_storage_and_existing_identity() {
         let bytes = Bytes::from(vec![0_u8; 65536]);
         let tensor = SglangWireTensor::new("bfloat16", vec![32768], bytes.clone()).unwrap();
@@ -223,7 +211,6 @@ mod transport_tests {
         assert_eq!(actual.data.as_raw_view().unwrap().as_ptr(), bytes.as_ptr());
         assert_eq!(actual.data.as_raw_view().unwrap(), &bytes);
 
-        // A later choice must not acquire a hashing slot or replace its existing hash.
         let mut shared_hashes = None;
         hasher
             .precompute_shared(&mut mm, "first-choice", &mut shared_hashes)

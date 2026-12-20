@@ -1,7 +1,5 @@
 use super::*;
 
-/// A different cap or no live named rows can require separate shadow rows if the pool's
-/// warm-up rule and record allow it. A shadow reading no column drops live named rows.
 #[test]
 fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
     use crate::document::spec::{
@@ -33,7 +31,6 @@ fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
         };
         profile.score[0] = ScoreStage::WarmupSlice(slice).into();
     };
-    // The prefix stage reads the record of sent prefixes alone.
     let record = |profile: &mut ProfileSpec| {
         let prefix = PrefixAffinityParams {
             weight: 4.0,
@@ -42,7 +39,6 @@ fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
         };
         profile.score[1] = ScoreStage::PrefixAffinity(prefix).into();
     };
-    // The prefix stage reads the index of cache events alone.
     let index = |profile: &mut ProfileSpec| {
         let prefix = PrefixAffinityParams {
             weight: 4.0,
@@ -73,8 +69,6 @@ fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
     }
 }
 
-/// Conflicting warm-up windows force full columns. Sent-prefix readers need the same
-/// source as the live reader. Index counts are present in every fill.
 #[test]
 fn a_shadow_that_reads_the_record_in_a_column_is_asked_under_its_live_profiles_source() {
     use AffinitySource::{Index, Merged, Predictor};
@@ -131,15 +125,12 @@ fn a_shadow_that_reads_the_record_in_a_column_is_asked_under_its_live_profiles_s
     }
 }
 
-/// A sample can fill the cap. If filters reject the entire sample, different row tests
-/// can change which rows are named. Without sampling these profiles share rows.
 #[test]
 fn a_shadow_of_other_filters_is_named_rows_of_its_own_under_a_sample() {
     use crate::{
         document::spec::{BestParams, PickStage, ProfileSpec, ShadowSpec},
         stages::registry::StageRegistry,
     };
-    /// The default requires the whole view, so no filters run before rows are named.
     #[derive(Debug)]
     struct Whole;
     impl Filter for Whole {
@@ -171,7 +162,6 @@ fn a_shadow_of_other_filters_is_named_rows_of_its_own_under_a_sample() {
         let engine = document.validate_in(&catalog, &[]);
         engine.expect("a binding with a shadow")
     };
-    // Hosts applying row tests under any cap need `shadow_held_alike` even without sampling.
     let rows = |sample: u32, both: Turn<'_>, shadow: Turn<'_>| {
         let engine = built(sample, both, shadow);
         let due = engine.shadow_for("m", Phase::Single);
@@ -179,15 +169,12 @@ fn a_shadow_of_other_filters_is_named_rows_of_its_own_under_a_sample() {
     };
     let as_it_is = |_: &mut ProfileSpec| {};
     let whole = |profile: &mut ProfileSpec| profile.filter.push("whole".into());
-    // The preset's first filter refuses the rows that are not ready.
     let first_gone = |profile: &mut ProfileSpec| {
         profile.filter.remove(0);
     };
-    // The preset's last filter refuses the rows a request tried.
     let fewer = |profile: &mut ProfileSpec| {
         profile.filter.pop();
     };
-    // The engine cannot assume separately called filters agree, even for the same rule.
     let ruled = |profile: &mut ProfileSpec| {
         let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity_per_worker":8}}"#;
         profile
@@ -201,17 +188,13 @@ fn a_shadow_of_other_filters_is_named_rows_of_its_own_under_a_sample() {
         (16, &ruled, &as_it_is, ShadowRows::Own, false),
         (0, &ruled, &as_it_is, ShadowRows::Same, false),
         (0, &as_it_is, &fewer, ShadowRows::Same, false),
-        // With no early filtering on either side, the filters can differ.
         (16, &whole, &first_gone, ShadowRows::Same, true),
-        // Dropping `Whole` enables early filtering on the shadow alone.
         (16, &whole, &fewer, ShadowRows::Own, false),
     ];
     for (at, (sample, both, shadow, wanted, alike)) in cases.into_iter().enumerate() {
         let wanted = Some((wanted, alike));
         assert_eq!(rows(sample, both, shadow), wanted, "pairing {at}");
     }
-    // Match the validator's mark for the plain ring. Even identical filters need
-    // matching key marks for the tests to agree.
     let mut marked = built(16, &as_it_is, &as_it_is);
     marked.places_by_key(0);
     assert!(!marked.shadow_held_alike(0), "the live profile alone");
@@ -219,8 +202,6 @@ fn a_shadow_of_other_filters_is_named_rows_of_its_own_under_a_sample() {
     assert!(marked.shadow_held_alike(0), "both under the mark");
 }
 
-/// Even with sent-prefix scorers alone, a filter or picker can require tree holders.
-/// The comparison cannot see the index kind and may separate identical rows on a hash index.
 #[test]
 fn a_shadow_of_another_reading_of_its_holders_is_named_rows_of_its_own() {
     use crate::{
@@ -257,7 +238,6 @@ fn a_shadow_of_another_reading_of_its_holders_is_named_rows_of_its_own() {
         let mut document = PolicySpec::preset("cache_aware").expect("a preset");
         let live = document.profiles.values_mut().next();
         let live = live.expect("the preset's profile");
-        // Disable sampling to isolate the holder requirement from the filter comparison.
         let prefix = PrefixAffinityParams {
             weight: 4.0,
             source: Some(AffinitySource::Predictor),
@@ -278,8 +258,6 @@ fn a_shadow_of_another_reading_of_its_holders_is_named_rows_of_its_own() {
     let reads = |profile: &mut ProfileSpec| profile.filter.push("reads-holders".into());
     assert_eq!(rows(&as_it_is, &as_it_is), Some(ShadowRows::Same));
     assert_eq!(rows(&reads, &as_it_is), Some(ShadowRows::Same));
-    // When only one profile needs index holders, no caller builds the shadow's separate
-    // rows, so the shadow counts as skipped.
     assert_eq!(rows(&as_it_is, &reads), Some(ShadowRows::Own));
     let drops = |profile: &mut ProfileSpec| {
         profile.filter.pop();
@@ -287,8 +265,6 @@ fn a_shadow_of_another_reading_of_its_holders_is_named_rows_of_its_own() {
     assert_eq!(rows(&reads, &drops), Some(ShadowRows::Own));
 }
 
-/// The pool uses the shadow's warm-up rule if the live profile has none and the shadow
-/// needs its own rows.
 #[test]
 fn a_pool_is_ruled_for_its_shadow_where_the_live_profile_rules_by_none() {
     let aware = PolicySpec::preset("cache_aware").expect("a preset");
@@ -309,8 +285,6 @@ fn a_pool_is_ruled_for_its_shadow_where_the_live_profile_rules_by_none() {
     assert_eq!(engine.pool_rule_for("m", Phase::Single), rule);
 }
 
-/// Here the pool keeps the shadow's sent-prefix record only if the live profile has
-/// no named rows and reads no record, and the shadow needs its own rows.
 #[test]
 fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row() {
     use crate::document::spec::{
@@ -320,7 +294,6 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
     let second = aware.profiles.values().next();
     let second = second.expect("the preset's profile").clone();
     let aware = aware.validate().expect("the preset validates");
-    // The preset gives index holders priority over sent prefixes.
     assert_eq!(aware.pool_record_for("m", Phase::Single), Some(false));
 
     let mut document = PolicySpec::preset("least_load").expect("a preset");
@@ -332,7 +305,6 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
     assert!(!engine.reads_sent_for("m", Phase::Single));
     assert_eq!(engine.pool_record_for("m", Phase::Single), Some(false));
 
-    // With `Predictor`, sent prefixes take priority.
     let mut by_record = second;
     let prefix = PrefixAffinityParams {
         weight: 4.0,
@@ -344,8 +316,6 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
     let engine = document.validate().expect("a binding with a shadow");
     assert_eq!(engine.pool_record_for("m", Phase::Single), Some(true));
 
-    // Even with no named rows, a live reader sets the record source. A shadow needing
-    // a different source is skipped.
     let aware = PolicySpec::preset("cache_aware").expect("a preset");
     let live = aware.profiles.into_values().next();
     let mut live = live.expect("the preset's profile");
@@ -363,7 +333,6 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
     let rows = engine.shadow_for("m", Phase::Single);
     assert_eq!(rows.map(|(_, rows)| rows), Some(ShadowRows::Apart));
 
-    // As a shadow, the same profile needs a record that this live column lacks.
     document.profiles.insert("second".into(), live);
     document.bindings[0].profile = unread;
     let engine = document.validate().expect("a shadow named no row");
@@ -372,7 +341,6 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
     assert_eq!(rows.map(|(_, rows)| rows), Some(ShadowRows::Apart));
 }
 
-/// Use [`Binding::matches`] as the reference for overlap between these patterns.
 #[test]
 fn two_bindings_share_a_model_where_one_id_matches_both() {
     let binding = |model: &str| Binding {
@@ -457,8 +425,6 @@ impl Picker for LastKept {
     }
 }
 
-/// The prefill shadow sees prefills with partners. The decode shadow is restricted to
-/// partners of the live prefill, even if the prefill shadow chose differently.
 #[test]
 fn a_pairs_side_is_decided_once_more_over_the_rows_its_live_side_saw() {
     let profile = |name: &str, picker: Box<dyn Picker>| Profile {
@@ -480,8 +446,6 @@ fn a_pairs_side_is_decided_once_more_over_the_rows_its_live_side_saw() {
         ];
         Engine::new(profiles, vec![binding], 1, Needs::default())
     };
-    // The first prefill pairs with the first two decodes, the second
-    // with the third alone, and the last with none.
     let of_class = |position, pair_class| Candidate {
         pair_class,
         ..candidate(position, 0)
@@ -529,7 +493,6 @@ fn a_pairs_side_is_decided_once_more_over_the_rows_its_live_side_saw() {
     assert_eq!(side(&decode_alone, PairSide::Decode), Some(Some(1)));
     assert!(decode_alone.shadows_side(0, PairSide::Decode));
     assert!(!decode_alone.shadows_side(0, PairSide::Prefill));
-    // A later decode shadow uses the held prefill's partners.
     let call = RequestFacts {
         phase: Phase::Decode,
         ..facts
@@ -566,7 +529,6 @@ fn a_pairs_side_is_decided_once_more_over_the_rows_its_live_side_saw() {
         None,
         "not named"
     );
-    // A duplicate prefill ID at row 0 must not hide the held prefill at row 1.
     let mut dup_prefills = prefills;
     dup_prefills[0].id = dup_prefills[1].id;
     let dup_pools = PairPools {
@@ -588,8 +550,6 @@ fn a_pairs_side_is_decided_once_more_over_the_rows_its_live_side_saw() {
     assert_eq!(engine(None, None).shadow_for("m", Phase::Prefill), None);
 }
 
-/// The live scope closes before the shadow runs. Rechecking this decode filter would
-/// reject every partner, so the prefill shadow must reuse the classes saved in scratch.
 #[test]
 fn a_pair_sides_shadow_asks_no_stage_of_a_live_profile_again() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -666,7 +626,6 @@ fn a_pair_sides_shadow_asks_no_stage_of_a_live_profile_again() {
     assert_eq!(side(PairSide::Decode), Some(Some(1)));
 }
 
-/// Reads the index column without a warm-up rule or a sent-prefix record.
 fn by_index() -> spec::ProfileSpec {
     use crate::document::spec::{AffinitySource, PrefixAffinityParams, ScoreStage};
     let aware = PolicySpec::preset("cache_aware").expect("a preset");
@@ -699,7 +658,6 @@ fn decode_shadowed(decode: &str, shadow: spec::ProfileSpec) -> Engine {
     document.validate().expect("a pair with a decode shadow")
 }
 
-/// The shadow's needs affect only its side so that pool can fill the required column.
 #[test]
 fn a_pair_sides_shadow_joins_its_needs_to_the_sides() {
     let alone = PolicySpec::pair_presets("least_load", "least_load");
@@ -716,8 +674,6 @@ fn a_pair_sides_shadow_joins_its_needs_to_the_sides() {
     assert!(!engine.reads_for("m", Phase::Prefill).0.affinity);
 }
 
-/// Pair sides get columns without named rows. A shadow needing a different warm-up rule
-/// or record stays configured but is skipped. A shadow reading no column can still run.
 #[test]
 fn a_pair_sides_shadow_of_another_column_is_not_asked() {
     let preset = |name: &str| {

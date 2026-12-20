@@ -10,11 +10,6 @@ use crate::{
     memory::{MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage},
 };
 
-// ── Capturing conversation storage ───────────────────────────────────
-
-/// A memory conversation store that records the task-local `ExtraColumns`
-/// in force while a conversation is created: what a hooked wrapper handed
-/// its backend.
 struct CapturingConversationStorage {
     inner: MemoryConversationStorage,
     captured: parking_lot::Mutex<Option<ExtraColumns>>,
@@ -59,9 +54,6 @@ impl ConversationStorage for CapturingConversationStorage {
     }
 }
 
-// ── Mock hook ────────────────────────────────────────────────────────
-
-/// A test hook that counts invocations and can be configured to reject.
 struct MockHook {
     before_count: AtomicUsize,
     after_count: AtomicUsize,
@@ -79,7 +71,6 @@ impl MockHook {
         }
     }
 
-    /// The `result` of every after-hook call, in order.
     fn after_results(&self) -> Vec<serde_json::Value> {
         self.after_results.lock().clone()
     }
@@ -126,8 +117,6 @@ impl StorageHook for MockHook {
     }
 }
 
-// ── Conversation tests ───────────────────────────────────────────────
-
 #[tokio::test]
 async fn hooked_conversation_create_calls_before_and_after() {
     let inner = Arc::new(MemoryConversationStorage::new());
@@ -157,8 +146,6 @@ async fn hooked_conversation_reject_prevents_create() {
         .unwrap_err();
 
     assert!(err.to_string().contains("not allowed"));
-    // A refusal on purpose: the store is fine, so it is not the 503 of a
-    // store that is not available.
     assert!(
         matches!(err, ConversationStorageError::Rejected(_)),
         "{err:?}"
@@ -201,8 +188,6 @@ async fn hooked_conversation_delete_calls_hooks() {
     assert_eq!(hook.before_calls(), 1);
     assert_eq!(hook.after_calls(), 1);
 }
-
-// ── Response tests ───────────────────────────────────────────────────
 
 #[tokio::test]
 async fn hooked_response_store_calls_hooks() {
@@ -254,7 +239,6 @@ async fn hooked_response_get_calls_hooks() {
 
 #[tokio::test]
 async fn hooked_response_chain_for_a_caller_is_one_chain_operation_on_the_cut_chain() {
-    // What each hook call was handed: the payload before, the result after.
     struct RecordingHook(parking_lot::Mutex<Vec<(StorageOperation, serde_json::Value)>>);
 
     #[async_trait]
@@ -302,8 +286,6 @@ async fn hooked_response_chain_for_a_caller_is_one_chain_operation_on_the_cut_ch
         .await
         .unwrap();
 
-    // the head alone for a caller that may read it and not its parent,
-    // nothing for a caller that may not read the head
     assert_eq!(
         own.responses.iter().map(|r| &r.id).collect::<Vec<_>>(),
         [&head_id]
@@ -347,7 +329,6 @@ async fn hooked_response_output_item_lookup_runs_the_response_read_hooks() {
     assert_eq!(hook.before_calls(), 1);
     assert_eq!(hook.after_calls(), 1);
 
-    // an unknown item reads no response: the hooks do not run
     let missing = hooked
         .find_response_by_output_item("msg_unknown")
         .await
@@ -369,15 +350,11 @@ async fn hooked_response_reject_prevents_output_item_lookup() {
     hook.set_reject("denied");
     let hooked = HookedResponseStorage::new(inner, hook.clone());
 
-    // A read the hook rejects is a miss, not an error: the caller cannot
-    // tell a response it may not read from one that does not exist.
     let denied = hooked.find_response_by_output_item("msg_1").await.unwrap();
     assert!(denied.is_none());
     assert_eq!(hook.before_calls(), 1);
     assert_eq!(hook.after_calls(), 0);
 }
-
-// ── Item tests ───────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn hooked_item_create_calls_hooks() {
@@ -403,11 +380,8 @@ async fn hooked_item_create_calls_hooks() {
     assert!(!item.id.0.is_empty());
 }
 
-// ── Request context integration ──────────────────────────────────────
-
 #[tokio::test]
 async fn hooked_storage_receives_request_context() {
-    /// Hook that captures the request context value.
     struct ContextCapturingHook {
         captured: parking_lot::Mutex<Option<String>>,
     }
@@ -460,11 +434,8 @@ async fn hooked_storage_receives_request_context() {
     assert_eq!(hook.captured.lock().as_deref(), Some("tenant_abc"),);
 }
 
-// ── ExtraColumns flow through task-local ───────────────────────────
-
 #[tokio::test]
 async fn extra_columns_available_to_backend_during_write() {
-    /// Hook that returns extra columns from `before`.
     struct ExtraColumnsHook;
 
     #[async_trait]
@@ -513,17 +484,8 @@ async fn extra_columns_available_to_backend_during_write() {
     );
 }
 
-// ── Hooks + extra columns: end-to-end ──
-
-/// Configures `extra_columns` on the schema with a hook that provides a
-/// TENANT_ID value, and verifies:
-/// 1. Hook `before()` is called with `StoreResponse`
-/// 2. ExtraColumns from the hook are available via task-local during write
-/// 3. Hook `after()` is called with the result
-/// 4. The response round-trips correctly (store → get)
 #[tokio::test]
 async fn hook_with_extra_columns_replaces_forked_backend() {
-    /// Hook that returns a TENANT_ID extra column value.
     struct TenantHook;
 
     #[async_trait]
@@ -554,7 +516,6 @@ async fn hook_with_extra_columns_replaces_forked_backend() {
         }
     }
 
-    /// Storage wrapper that captures task-local ExtraColumns during writes.
     struct CapturingResponseStorage {
         inner: MemoryResponseStorage,
         captured: parking_lot::Mutex<Option<ExtraColumns>>,
@@ -612,12 +573,10 @@ async fn hook_with_extra_columns_replaces_forked_backend() {
         Arc::new(TenantHook),
     );
 
-    // Store a response — hook provides TENANT_ID extra column
     let mut resp = StoredResponse::new(None);
     resp.input = json!("hello");
     let id = hooked.store_response(resp).await.unwrap();
 
-    // Verify extra columns were available to the backend during write
     let captured = capturing
         .captured
         .lock()
@@ -628,17 +587,13 @@ async fn hook_with_extra_columns_replaces_forked_backend() {
         Some("acme-corp"),
     );
 
-    // Response round-trips correctly
     let stored = hooked.get_response(&id).await.unwrap();
     assert!(stored.is_some());
     assert_eq!(stored.unwrap().input, json!("hello"));
 }
 
-/// Proves that RequestContext flows through hooks and can be used to
-/// drive extra column values — the full pipeline from request to storage.
 #[tokio::test]
 async fn request_context_drives_hook_extra_columns() {
-    /// Hook that reads tenant_id from RequestContext and produces ExtraColumns.
     struct ContextDrivenHook;
 
     #[async_trait]
@@ -679,7 +634,6 @@ async fn request_context_drives_hook_extra_columns() {
         Arc::new(ContextDrivenHook),
     );
 
-    // Set up RequestContext with tenant_id (simulating middleware)
     let mut ctx = RequestContext::new();
     ctx.set("tenant_id", "acme-corp");
 
@@ -691,7 +645,6 @@ async fn request_context_drives_hook_extra_columns() {
     })
     .await;
 
-    // Hook read tenant_id from context → produced ExtraColumns → backend received them
     let captured = capturing
         .captured
         .lock()
@@ -702,8 +655,6 @@ async fn request_context_drives_hook_extra_columns() {
         Some("acme-corp"),
     );
 }
-
-// ── Hook error is non-fatal ──────────────────────────────────────────
 
 #[tokio::test]
 async fn before_hook_error_does_not_block_operation() {
@@ -735,15 +686,12 @@ async fn before_hook_error_does_not_block_operation() {
     let inner = Arc::new(MemoryConversationStorage::new());
     let hooked = HookedConversationStorage::new(inner, Arc::new(FailingHook));
 
-    // Should succeed despite the hook error
     let conv = hooked
         .create_conversation(NewConversation::default())
         .await
         .unwrap();
     assert!(!conv.id.0.is_empty());
 }
-
-// ── Integration tests: full decorator-chain round-trips ──────────
 
 #[tokio::test]
 async fn hooked_response_store_and_get_round_trips() {
@@ -767,7 +715,6 @@ async fn hooked_response_store_and_get_round_trips() {
     assert_eq!(fetched.raw_response["output"], json!(["round-trip-output"]));
     assert_eq!(fetched.safety_identifier.as_deref(), Some("user-rt"));
 
-    // get_response also triggers before/after hooks
     assert_eq!(hook.before_calls(), 2);
     assert_eq!(hook.after_calls(), 2);
 }
@@ -778,7 +725,6 @@ async fn hooked_response_list_identifier_responses_with_hook() {
     let hook = Arc::new(MockHook::new());
     let hooked = HookedResponseStorage::new(inner, hook.clone());
 
-    // Store two responses with the same safety_identifier
     let mut r1 = StoredResponse::new(None);
     r1.input = json!("first");
     r1.safety_identifier = Some("user-1".to_string());
@@ -789,7 +735,6 @@ async fn hooked_response_list_identifier_responses_with_hook() {
     r2.safety_identifier = Some("user-1".to_string());
     hooked.store_response(r2).await.unwrap();
 
-    // 2 stores = 2 before + 2 after
     assert_eq!(hook.before_calls(), 2);
     assert_eq!(hook.after_calls(), 2);
 
@@ -799,7 +744,6 @@ async fn hooked_response_list_identifier_responses_with_hook() {
         .unwrap();
     assert_eq!(listed.len(), 2, "should list both responses for user-1");
 
-    // list_identifier_responses triggers its own before/after hook
     assert_eq!(hook.before_calls(), 3);
     assert_eq!(hook.after_calls(), 3);
 }
@@ -900,9 +844,6 @@ async fn hooked_transition_runs_the_store_hooks_and_moves_the_object_alone() {
     );
 }
 
-/// A hook's refusal of a conditional store is the refusal it is on a
-/// plain store: `Rejected` with the hook's message, nothing written, no
-/// after-hook; not the `StorageError` of a failed backend.
 #[tokio::test]
 async fn hooked_conditional_store_refused_by_the_hook_is_rejected() {
     let inner = Arc::new(MemoryResponseStorage::new());
@@ -930,8 +871,6 @@ async fn hooked_conditional_store_refused_by_the_hook_is_rejected() {
         .is_none());
 }
 
-/// The same for a status transition: the refusal is `Rejected`, and the
-/// object does not move.
 #[tokio::test]
 async fn hooked_transition_refused_by_the_hook_is_rejected() {
     let inner = Arc::new(MemoryResponseStorage::new());
@@ -972,7 +911,6 @@ async fn hooked_response_delete_identifier_responses_with_hook() {
     let hook = Arc::new(MockHook::new());
     let hooked = HookedResponseStorage::new(inner, hook.clone());
 
-    // Store two responses with the same safety_identifier
     let mut r1 = StoredResponse::new(None);
     r1.safety_identifier = Some("user-1".to_string());
     hooked.store_response(r1).await.unwrap();
@@ -984,7 +922,6 @@ async fn hooked_response_delete_identifier_responses_with_hook() {
     assert_eq!(hook.before_calls(), 2);
     assert_eq!(hook.after_calls(), 2);
 
-    // Delete all responses for user-1
     let deleted = hooked
         .delete_identifier_responses("user-1", None)
         .await
@@ -993,7 +930,6 @@ async fn hooked_response_delete_identifier_responses_with_hook() {
     assert_eq!(hook.before_calls(), 3);
     assert_eq!(hook.after_calls(), 3);
 
-    // Verify list is now empty
     let listed = hooked
         .list_identifier_responses("user-1", None, None)
         .await
@@ -1009,7 +945,6 @@ async fn hooked_conversation_update_calls_hooks() {
     let hook = Arc::new(MockHook::new());
     let hooked = HookedConversationStorage::new(inner, hook.clone());
 
-    // Create a conversation
     let conv = hooked
         .create_conversation(NewConversation::default())
         .await
@@ -1017,7 +952,6 @@ async fn hooked_conversation_update_calls_hooks() {
     assert_eq!(hook.before_calls(), 1);
     assert_eq!(hook.after_calls(), 1);
 
-    // Update its metadata
     let mut metadata = ConversationMetadata::new();
     metadata.insert("key".to_string(), json!("value"));
 
@@ -1028,11 +962,9 @@ async fn hooked_conversation_update_calls_hooks() {
     assert_eq!(hook.before_calls(), 2);
     assert_eq!(hook.after_calls(), 2);
 
-    // Verify the metadata was persisted correctly
     let updated = updated.expect("update should return the conversation");
     assert_eq!(updated.metadata, Some(metadata));
 
-    // Read it back via get to confirm persistence
     let fetched = hooked
         .get_conversation(&conv.id)
         .await
@@ -1058,7 +990,6 @@ async fn hooked_item_link_and_list_calls_hooks() {
     let hook = Arc::new(MockHook::new());
     let hooked = HookedConversationItemStorage::new(inner, hook.clone());
 
-    // Create an item
     let item = hooked
         .create_item(NewConversationItem {
             id: None,
@@ -1074,7 +1005,6 @@ async fn hooked_item_link_and_list_calls_hooks() {
     assert_eq!(hook.before_calls(), 1);
     assert_eq!(hook.after_calls(), 1);
 
-    // Link item to conversation
     hooked
         .link_item(&conv.id, &item.id, Utc::now())
         .await
@@ -1082,7 +1012,6 @@ async fn hooked_item_link_and_list_calls_hooks() {
     assert_eq!(hook.before_calls(), 2);
     assert_eq!(hook.after_calls(), 2);
 
-    // List items for the conversation
     let items = hooked
         .list_items(
             &conv.id,
@@ -1097,7 +1026,6 @@ async fn hooked_item_link_and_list_calls_hooks() {
     assert_eq!(hook.before_calls(), 3);
     assert_eq!(hook.after_calls(), 3);
 
-    // Verify the listed item matches what was created
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id, item.id);
     assert_eq!(items[0].item_type, "message");
@@ -1117,7 +1045,6 @@ async fn multiple_operations_accumulate_hook_calls() {
     let hooked_resp = HookedResponseStorage::new(resp_inner, hook.clone());
     let hooked_item = HookedConversationItemStorage::new(item_inner, hook.clone());
 
-    // 1. create_conversation
     let conv = hooked_conv
         .create_conversation(NewConversation::default())
         .await
@@ -1125,14 +1052,12 @@ async fn multiple_operations_accumulate_hook_calls() {
     assert_eq!(hook.before_calls(), 1);
     assert_eq!(hook.after_calls(), 1);
 
-    // 2. store_response
     let mut resp = StoredResponse::new(None);
     resp.input = json!("multi-op");
     hooked_resp.store_response(resp).await.unwrap();
     assert_eq!(hook.before_calls(), 2);
     assert_eq!(hook.after_calls(), 2);
 
-    // 3. create_item
     let item = hooked_item
         .create_item(NewConversationItem {
             id: None,
@@ -1148,7 +1073,6 @@ async fn multiple_operations_accumulate_hook_calls() {
     assert_eq!(hook.before_calls(), 3);
     assert_eq!(hook.after_calls(), 3);
 
-    // 4. link_item
     hooked_item
         .link_item(&conv.id, &item.id, Utc::now())
         .await
@@ -1157,11 +1081,8 @@ async fn multiple_operations_accumulate_hook_calls() {
     assert_eq!(hook.after_calls(), 4);
 }
 
-/// A page read runs the hooks of the list read once, with the caller's count and the
-/// rows of the page, and answers the inner store's own word about the end of the list.
 #[tokio::test]
 async fn hooked_item_page_read_runs_the_list_hooks_over_the_inner_page_read() {
-    /// What each hook call saw: the operation, the payload and, behind the read, the result.
     #[derive(Default)]
     struct Sees(parking_lot::Mutex<Vec<(StorageOperation, serde_json::Value, serde_json::Value)>>);
 

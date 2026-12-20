@@ -1,10 +1,3 @@
-//! The engine port over each family's client, against a scripted engine of
-//! every family behind one address: each call of the port answers what the
-//! engine said, in the worker's own words; a call a family's wire lacks
-//! answers `Unimplemented` and reaches no engine; a runtime with no gRPC
-//! family is refused by name; and the gRPC connector connects, dials and
-//! refuses the host-local wire.
-
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -26,18 +19,10 @@ use tokio_stream::{
 };
 use tonic::{transport::Server, Code, Request, Response, Status};
 
-/// The health word of an engine that can serve: the message beside a healthy
-/// verdict, and the whole answer of a family that reports a status alone.
 const READY: &str = "OK";
-/// What a subscription answers on the wire of the one family with no stream:
-/// the gateway's own words there.
 const NO_STREAM: &str = "SubscribeKvEvents RPC not supported for MLX backend";
-/// The model every scripted engine serves.
 const MODEL: &str = "scripted-model";
 
-/// The five families: the runtime, the name its scripted engine notes a call
-/// under, and what its wire carries beside the calls every family has (the
-/// load read, the admin calls, the two streams).
 const FAMILIES: [(RuntimeType, &str, bool, bool, bool); 5] = [
     (RuntimeType::Sglang, "sglang", true, true, true),
     (RuntimeType::Vllm, "vllm", true, true, true),
@@ -46,8 +31,6 @@ const FAMILIES: [(RuntimeType, &str, bool, bool, bool); 5] = [
     (RuntimeType::TokenSpeed, "tokenspeed", true, true, true),
 ];
 
-/// The named value a scripted engine states on its rank's load, on each
-/// wire whose answer has the list.
 fn stated_value() -> common::NamedValue {
     common::NamedValue {
         name: "queue_age".to_string(),
@@ -59,16 +42,11 @@ fn stated_value() -> common::NamedValue {
 
 type EventStream = ReceiverStream<Result<common::KvEventBatch, Status>>;
 
-/// What the scripted engines were asked.
 #[derive(Default)]
 struct Seen {
-    /// Each scripted call an engine served, as `<family> <call>`, in order.
     calls: Mutex<Vec<&'static str>>,
-    /// The sections of the last load read.
     load_sections: Mutex<Vec<String>>,
-    /// The wait of the last flush.
     flush: Mutex<Option<f32>>,
-    /// The last profile request.
     profile: Mutex<Option<common::StartProfileRequest>>,
     /// Every subscription request, in order.
     subscribes: Mutex<Vec<common::SubscribeKvEventsRequest>>,
@@ -78,7 +56,6 @@ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A scripted engine of every family: one value serves the five services.
 #[derive(Clone)]
 struct Engine {
     health: &'static str,
@@ -119,7 +96,6 @@ impl Engine {
         })
     }
 
-    /// One batch numbered as the request asked, then the stream's end.
     async fn subscribed(
         &self,
         request: Request<common::SubscribeKvEventsRequest>,
@@ -138,8 +114,6 @@ impl Engine {
     }
 }
 
-/// The five scripted engines behind one address, each reporting `health`,
-/// with what they were asked.
 #[expect(
     clippy::expect_used,
     reason = "a host that gives the engines no port stops the case"
@@ -187,8 +161,6 @@ async fn connect(url: &str, runtime: RuntimeType) -> Arc<dyn EngineConnection> {
         .unwrap_or_else(|reason| panic!("no connection for {runtime}: {reason}"))
 }
 
-/// The answer of a call a family's wire lacks: `Unimplemented` in `words`,
-/// with no engine asked (`seen` is what the engines served before it).
 fn assert_refused<T>(answer: Result<T, Status>, words: &str, seen: &Seen, served: usize) {
     let status = answer.err();
     assert_eq!(status.as_ref().map(Status::code), Some(Code::Unimplemented));
@@ -196,7 +168,6 @@ fn assert_refused<T>(answer: Result<T, Status>, words: &str, seen: &Seen, served
     assert_eq!(lock(&seen.calls).len(), served, "an engine was asked");
 }
 
-/// [`assert_refused`] in the words that name the call.
 fn assert_lacks<T>(answer: Result<T, Status>, call: &str, seen: &Seen, served: usize) {
     let words = format!("{call} RPC not supported for this backend");
     assert_refused(answer, &words, seen, served);
@@ -267,8 +238,6 @@ async fn a_load_read_asks_every_section_and_answers_the_ranks() {
                 .map(|rank| rank.num_running_reqs)
                 .collect();
             assert_eq!(running, [3], "{runtime}");
-            // A rank's named values arrive as the engine stated them, on
-            // each wire whose answer has the list.
             let values: Vec<_> = answer
                 .loads
                 .iter()
@@ -349,7 +318,6 @@ async fn the_admin_calls_answer_the_engine_or_unimplemented() {
 #[tokio::test]
 async fn the_label_reads_answer_what_the_engine_reports() {
     let (url, _seen) = engines(READY).await;
-    // The model's name and one fact of the server, under each family's keys.
     for (runtime, model_key, server_key, server_value) in [
         (RuntimeType::Sglang, "served_model_name", "version", "1.0"),
         (
@@ -387,7 +355,6 @@ async fn the_label_reads_answer_what_the_engine_reports() {
             Some(server_value),
             "{runtime}"
         );
-        // The derived read of the transfer engine id stands on the server's labels.
         let engine_id = port.kv_engine_id().await.expect("the engine id's read");
         assert_eq!(
             engine_id.as_deref(),
@@ -449,7 +416,6 @@ async fn the_grpc_connector_connects_dials_and_refuses_the_host_local_wire() {
     assert!(port.health_check().await.expect("a verdict"));
     assert_eq!(lock(&seen.calls).last().copied(), Some("vllm HealthCheck"));
 
-    // A dial asks the server nothing, and fails where nothing listens.
     let served = lock(&seen.calls).len();
     let bound = Duration::from_secs(5);
     connector.dial_grpc(&url, bound).await.expect("the dial");
