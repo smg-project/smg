@@ -51,6 +51,7 @@ impl AuthMethod {
     }
 }
 
+/// Extension trait for extracting Principal from request extensions.
 pub trait PrincipalExt {
     fn principal(&self) -> Option<&Principal>;
 }
@@ -93,6 +94,7 @@ impl ControlPlaneAuthState {
         }
     }
 
+    /// Set the paths where even GET and HEAD require `Admin` when attaching the layer.
     #[must_use]
     pub fn with_admin_only_reads(mut self, paths: &'static [&'static str]) -> Self {
         self.admin_only_reads = paths;
@@ -354,8 +356,8 @@ impl OutcomeFacts {
     }
 }
 
-/// If the runtime drops the record in flight without a panic, only admission is logged, and
-/// blocking work may still complete.
+/// If the runtime drops the record in flight without a panic, only admission is logged: no 500
+/// went to the client and blocking work may still complete.
 struct OutcomeRecord {
     facts: OutcomeFacts,
     written: bool,

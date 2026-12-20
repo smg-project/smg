@@ -37,8 +37,8 @@ fn dp_rank(url: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Keyed on `(is_dp_aware, url)`: a non-DP worker's `url` and a DP group's `base_url` can be
-/// identical yet are distinct entries that must not be merged.
+/// Keyed on `(is_dp_aware, base_url or url)`: a non-DP worker's `url` and a DP group's
+/// `base_url` can be identical yet are distinct entries that must not be merged.
 pub fn collapse(workers: Vec<RlWorkerInfo>) -> Vec<(RlWorkerInfo, usize)> {
     let mut groups: HashMap<(bool, String), (RlWorkerInfo, usize)> = HashMap::new();
     for w in workers {
@@ -87,6 +87,7 @@ pub fn merged_labels(info: &RlWorkerInfo) -> HashMap<String, String> {
     m
 }
 
+/// One row of `GET /workers` for `info`, with `dp_ranks` collapsed into it.
 pub fn entry(info: &RlWorkerInfo, dp_ranks: usize) -> RlWorkerEntry {
     RlWorkerEntry {
         id: info.id.clone(),

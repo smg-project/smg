@@ -147,6 +147,7 @@ fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     let rule = document.rule_mut(0);
     rule.expect("the stock rule").assignment = Assignment::MinLoad;
     let engine = hosted(engine_of(&document));
+    // Four idle workers, a decision's `MAX_TARGETS`, ahead of the busy one.
     let list = pool(5);
     list[4].increment_load();
     let members = PublishedList::new(Arc::clone(&list));

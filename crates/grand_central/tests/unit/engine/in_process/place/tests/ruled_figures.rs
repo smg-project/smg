@@ -158,6 +158,7 @@ async fn silent_sent_to(
         reason = "the case holds the task's handle and ends the task"
     )]
     let task = tokio::spawn(engine.run());
+    // The task's first step takes the channel and keeps its snapshot.
     sleep(Duration::from_millis(1)).await;
     for _ in 0..held {
         list[1].increment_load();

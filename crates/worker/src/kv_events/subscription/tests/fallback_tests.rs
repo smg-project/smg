@@ -66,6 +66,7 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
             &mut leaving,
             Some(weak_loads),
             &mut backoff,
+            || {},
         )
         .await;
     });
@@ -176,6 +177,7 @@ async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster()
             &mut leaving,
             Some(weak_loads),
             &mut backoff,
+            || {},
         )
         .await;
     });
@@ -239,6 +241,7 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
                 &mut leaving,
                 Some(weak_loads),
                 &mut backoff,
+                || {},
             )
             .await;
         });
@@ -304,6 +307,7 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
             &mut leaving,
             None,
             &mut backoff,
+            || {},
         );
         tokio::pin!(loop_fut);
 
@@ -355,6 +359,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
             &mut leaving,
             None,
             &mut backoff,
+            || {},
         );
         tokio::pin!(loop_fut);
 
@@ -419,6 +424,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             &mut leaving,
             None,
             &mut backoff,
+            || {},
         )
         .await
     );
@@ -432,6 +438,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             &mut leaving,
             None,
             &mut backoff,
+            || {},
         )
         .await
     );
@@ -459,5 +466,201 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
                 "the changed reason after reopen must be one DEBUG line, got {second:?}"
             )),
         }
+    });
+}
+
+#[traced_test]
+#[tokio::test]
+async fn loads_only_unimplemented_logs_servicer_reason_and_stops() {
+    let cases = [
+        (
+            "grpc://user:secret@loads-refusal.invalid:9000",
+            "grpc://***@loads-refusal.invalid:9000",
+            "model-vllm",
+            Script::Refuse(Status::unimplemented(
+                "Load records unavailable: vLLM scheduler statistics are disabled or incompatible",
+            )),
+            "Load records unavailable: vLLM scheduler statistics are disabled or incompatible",
+        ),
+        (
+            "grpc://loads-midstream.invalid:9000",
+            "grpc://loads-midstream.invalid:9000",
+            "model-tokenspeed",
+            Script::Stream(vec![Err(Status::unimplemented(
+                "Load records are unavailable on TokenSpeed encode workers",
+            ))]),
+            "Load records are unavailable on TokenSpeed encode workers",
+        ),
+        (
+            "grpc://loads-empty.invalid:9000",
+            "grpc://loads-empty.invalid:9000",
+            "model-legacy",
+            Script::Refuse(Status::unimplemented("")),
+            "",
+        ),
+    ];
+
+    for (raw_url, redacted_url, model_id, script, reason) in cases {
+        let engine = Arc::new(ScriptedEngine::new(script));
+        let worker = engine.worker(raw_url);
+        let (_leave, mut leaving) = oneshot::channel();
+        let mut backoff = Backoff::new();
+
+        let reopen = tokio::time::timeout(
+            Duration::from_secs(5),
+            Rounds::subscription_loop(
+                Arc::clone(&worker),
+                worker.url().to_string(),
+                EngineRoster::single_cell(&worker),
+                None::<KvEventFeed<Said>>,
+                model_id.to_string(),
+                &mut leaving,
+                None,
+                &mut backoff,
+                || {},
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{model_id}: UNIMPLEMENTED must stop the loads loop without retrying")
+        });
+        assert!(!reopen, "{model_id}: UNIMPLEMENTED stops the loads loop");
+        let asked: Vec<bool> = engine
+            .calls()
+            .into_iter()
+            .map(|(request, _)| request.loads_only)
+            .collect();
+        assert_eq!(asked, [true], "{model_id}: stops after one loads_only call");
+
+        logs_assert(|lines: &[&str]| {
+            let matching: Vec<&&str> = lines
+                .iter()
+                .filter(|line| {
+                    line.contains(redacted_url) && line.contains("disabling the load stream")
+                })
+                .collect();
+            let [line] = matching.as_slice() else {
+                return Err(format!(
+                    "{model_id}: expected one load-stream disable line for {redacted_url}, got {matching:?}"
+                ));
+            };
+            if !line.contains("INFO") {
+                return Err(format!("{model_id}: expected INFO level: {line}"));
+            }
+            if line.contains("secret") {
+                return Err(format!("{model_id}: raw credentials leaked: {line}"));
+            }
+            let expected_url = format!("worker_url={redacted_url}");
+            if !line.contains(&expected_url) {
+                return Err(format!(
+                    "{model_id}: expected {expected_url} on line: {line}"
+                ));
+            }
+            let expected_reason = format!("reason=\"{reason}\"");
+            if !line.contains(&expected_reason) {
+                return Err(format!(
+                    "{model_id}: expected {expected_reason} on line: {line}"
+                ));
+            }
+            let expected_model = format!("model_id=\"{model_id}\"");
+            if !line.contains(&expected_model) {
+                return Err(format!(
+                    "{model_id}: expected {expected_model} on line: {line}"
+                ));
+            }
+            if line.contains("does not implement SubscribeKvEvents") {
+                return Err(format!(
+                    "{model_id}: stale unimplemented-RPC wording on line: {line}"
+                ));
+            }
+            if line.contains("stays polled") {
+                return Err(format!("{model_id}: stale polling wording on line: {line}"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[traced_test]
+#[tokio::test]
+async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
+    let events_reason = "KV cache events not enabled";
+    let loads_reason = "Load records unavailable: no load_snapshot_reader on request manager";
+    let url = "grpc://loads-fallback.invalid:9000";
+    let model_id = "model-sglang";
+    let engine = Arc::new(ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::Refuse(Status::unimplemented(events_reason))),
+        loads: Box::new(Script::Refuse(Status::unimplemented(loads_reason))),
+    }));
+    let worker = engine.worker(url);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let load_sink = Arc::new(HeardLoads(tx));
+    let weak_loads: Weak<dyn PushedLoadSink> =
+        Arc::downgrade(&load_sink) as Weak<dyn PushedLoadSink>;
+    let (_leave, mut leaving) = oneshot::channel();
+    let mut backoff = Backoff::new();
+
+    let reopen = tokio::time::timeout(
+        Duration::from_secs(5),
+        Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            EngineRoster::single_cell(&worker),
+            Some((Arc::new(Said::default()), 7)),
+            model_id.to_string(),
+            &mut leaving,
+            Some(weak_loads),
+            &mut backoff,
+            || {},
+        ),
+    )
+    .await
+    .expect("UNIMPLEMENTED on both streams must stop the loop without retrying");
+    assert!(!reopen, "UNIMPLEMENTED on both streams stops the loop");
+    let asked: Vec<bool> = engine
+        .calls()
+        .into_iter()
+        .map(|(request, _)| request.loads_only)
+        .collect();
+    assert_eq!(asked, [false, true], "events once, then loads-only once");
+
+    logs_assert(|lines: &[&str]| {
+        let index_lines: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains(url) && line.contains("disabling KV event subscription"))
+            .collect();
+        let [index_line] = index_lines.as_slice() else {
+            return Err(format!(
+                "expected one events refusal line, got {index_lines:?}"
+            ));
+        };
+        if !index_line.contains("WARN")
+            || !index_line.contains(&format!("model_id=\"{model_id}\""))
+            || !index_line.contains(&format!("reason=\"{events_reason}\""))
+        {
+            return Err(format!("unexpected events refusal line: {index_line}"));
+        }
+
+        let loads_lines: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains(url) && line.contains("disabling the load stream"))
+            .collect();
+        let [loads_line] = loads_lines.as_slice() else {
+            return Err(format!(
+                "expected one loads refusal line, got {loads_lines:?}"
+            ));
+        };
+        if !loads_line.contains("INFO")
+            || !loads_line.contains(&format!("model_id=\"{model_id}\""))
+            || !loads_line.contains(&format!("reason=\"{loads_reason}\""))
+        {
+            return Err(format!("unexpected loads refusal line: {loads_line}"));
+        }
+        if loads_line.contains("does not implement SubscribeKvEvents")
+            || loads_line.contains("stays polled")
+        {
+            return Err(format!("stale wording on loads refusal line: {loads_line}"));
+        }
+        Ok(())
     });
 }

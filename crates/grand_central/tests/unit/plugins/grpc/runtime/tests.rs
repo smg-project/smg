@@ -276,6 +276,7 @@ fn an_arriving_answer_stamps_the_witness_and_keeps_the_gap_before_it() {
         std::thread::sleep(Duration::from_micros(PROMISE_MICROS + 2_000));
         let before = Instant::now();
         lane.deliver(answer(first));
+        // The first frame is still in flight, so this send cannot stamp the witness itself.
         let after = lane
             .send(lane.next_id(), proto::PluginDecide::default())
             .expect("sent");
@@ -785,6 +786,7 @@ async fn a_stream_settles_behind_a_left_word(
         raise
             .try_send(word(&relabelled))
             .expect("the queue takes it");
+        // Settle mid-frame, so a wakeup on the settle is told apart from the frame's timeout.
         tokio::time::sleep(lane.peer.connect * 3 / 2).await;
         let settle = spoken.settle(next).expect("the next settle");
         let _next = stands.then_some(settle);

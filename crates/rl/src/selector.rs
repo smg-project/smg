@@ -204,10 +204,13 @@ impl Selector {
         })
     }
 
+    /// The original expression text.
     pub fn source(&self) -> &str {
         &self.source
     }
 
+    /// Whether the labels in `view`, as `merged_labels` builds them, satisfy every term, comparing
+    /// values exactly.
     pub fn matches(&self, view: &HashMap<String, String>) -> bool {
         self.terms.iter().all(|t| {
             let actual = view.get(&t.key);

@@ -1,5 +1,5 @@
-//! Tool calls written as tagged parameters, whose arguments the parser builds as JSON, deciding
-//! each value's type from its text.
+//! Tool calls written as tagged parameters, whose arguments the parser builds as JSON, since the
+//! model writes none.
 
 pub(crate) mod assembler;
 pub(crate) mod attributed;
@@ -72,20 +72,8 @@ pub(super) trait TaggedAssembler {
     }
 }
 
-/// The one event of a value the model left open, which the assembler closes for it. Mostly a
-/// string value that one of a call's two own ends closed: the stream's stop
-/// (`why` = [`MalformedReason::OpenAtTheStop`], [`open_at_the_stop`]) or the call's closing
-/// marker (`why` = [`MalformedReason::OpenAtTheMarker`]: the model ended the call, its own
-/// closing marker, the next call's opener or the block's close came, with the string's closing
-/// tag never written). Either way the model wrote nothing more of the value, so the assembler
-/// closes the string; the event carries no bytes and stands before the closing quote. The four
-/// assemblers of this module push it from their `close_open_string`; a value held whole for its
-/// close keeps the ending's own path, reported or refused, nothing made up for it. The XML
-/// assembler pushes it twice more: for an element declared a list or an object that the closing
-/// tag of the element around it cut short (`why` = [`MalformedReason::TagCutShort`]), before the
-/// fragment that writes the element empty; and for a declared string that the tag of a
-/// parameter declared beside it ended (`why` = [`MalformedReason::OpenAtASiblingsTag`]), before
-/// the fragment that ends the string.
+/// A `Malformed` event of no bytes, mostly for a value the model left open: it stands before the
+/// fragment that closes the value for it.
 pub(crate) fn left_open(why: MalformedReason, out: &mut Events) {
     out.push(Event::Malformed {
         text: Text::uncounted(String::new()),
@@ -130,8 +118,8 @@ pub(crate) fn drop_refused(text: String, out: &mut Events) {
     });
 }
 
-/// A position past the carried bytes reads as no text, never as a panic, since a reader never
-/// panics on bytes.
+/// In a release build a position past the carried bytes reads as no text, not a panic, since a
+/// reader never panics on bytes.
 pub(super) fn held_text(carried: &str, start: usize, end: Option<usize>) -> &str {
     let end = end.unwrap_or(carried.len()).min(carried.len());
     debug_assert!(start <= end, "a value held past the carried bytes");

@@ -14,6 +14,7 @@ use crate::{
     worker::WorkerStatus,
 };
 
+/// What a removal's pins make of the worker at a URL in the live registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pin {
     Absent,
@@ -52,8 +53,11 @@ pub fn pin<G: Generation>(
     }
 }
 
+/// Moves the job's `Ready` workers to `Draining` and waits out their drain settle window before
+/// later steps remove them.
 pub struct DrainWorkersStep;
 
+/// Waits out the longest drain settle window among the workers the job marked drained.
 pub struct SettleDrainedWorkersStep;
 
 async fn settle_drained_workers(workers: &[Arc<dyn Worker>]) {
@@ -146,8 +150,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                     }
                     kept.push(Arc::clone(snapshot));
                 }
-                // A pin that no longer holds means a replacement, which the job leaves alone; a
-                // worker gone altogether stays the job's.
+                // A revision the request pinned that no longer holds means a replacement, which the
+                // job leaves alone; otherwise the worker stays the job's.
                 None => match (
                     pins.and_then(|pins| pins.get(worker_id.as_str()).copied().flatten()),
                     registry.get(&worker_id),

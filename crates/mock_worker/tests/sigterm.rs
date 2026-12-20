@@ -523,6 +523,7 @@ async fn sigterm_puts_the_last_batch_of_a_drained_zmq_request_on_the_socket() {
     .expect("the rank reports one request running and one waiting within 8 s");
 
     let sent = mock.signal("TERM").expect("the signal is sent");
+    // A refused port shows the drain's count was logged, before the abort below reaches the rank.
     assert_refuses_connections(mock.grpc_port);
     drop(abandoned);
 

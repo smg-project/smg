@@ -39,6 +39,7 @@ use crate::{
     routers::common::snapshot::WorkerRegistry,
 };
 
+/// A gateway worker as an external router sees it.
 pub struct GatewayWorker(Arc<dyn Worker>);
 
 impl GatewayWorker {
@@ -161,11 +162,13 @@ impl ExternalWorker for PlacedWorker {
     }
 }
 
+/// The worker registry as the external routers' worker source.
 pub struct GatewayWorkers {
     registry: Arc<WorkerRegistry>,
 }
 
 impl GatewayWorkers {
+    /// The registry as a shared worker source.
     pub fn source(registry: Arc<WorkerRegistry>) -> Arc<dyn WorkerSource> {
         Arc::new(Self { registry })
     }
@@ -215,6 +218,7 @@ impl WorkerSource for GatewayWorkers {
     }
 }
 
+/// Everything an external router may use, drawn from the app context.
 pub fn external_context(ctx: &AppContext) -> ExternalContext {
     ExternalContext {
         request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
@@ -231,6 +235,7 @@ pub fn external_context(ctx: &AppContext) -> ExternalContext {
     }
 }
 
+/// An external router mounted as a gateway router.
 pub struct ExternalRouterAdapter {
     spec: ExternalRouterSpec,
     inner: Arc<dyn ExternalRouter>,
@@ -239,6 +244,7 @@ pub struct ExternalRouterAdapter {
 }
 
 impl ExternalRouterAdapter {
+    /// Builds the router `spec` describes against this gateway, or gives the build's error.
     pub async fn mount(
         spec: ExternalRouterSpec,
         ctx: &AppContext,
@@ -256,8 +262,6 @@ impl ExternalRouterAdapter {
         &self.spec
     }
 
-    /// The reservation is keyed by the canonical name of `model_id` (an alias resolved through the
-    /// registry); the count carries the requested name.
     async fn route_reserved<T, F, Fut>(
         &self,
         tenant_meta: &TenantRequestMeta,

@@ -1,12 +1,5 @@
-//! Inkling audio preprocessing.
-//!
-//! Implements the Inkling feature-extraction pipeline for the model-facing part:
-//! audio bytes are decoded to mono f32, resampled to the configured sample
-//! rate, non-zero quiet signals are raised to the configured RMS floor,
-//! transformed to Slaney-normalized log-mel magnitudes, then quantized to dMel
-//! bin ids. The returned encoder input stores those integer bin ids as f32,
-//! matching the checkpoint feature-extractor contract and allowing the transport
-//! to apply the same configurable floating-point wire dtype as other modalities.
+//! Inkling audio preprocessing: decode, resample, raise quiet signals to the RMS floor, log-mel,
+//! then quantize to dMel bin ids stored as f32.
 
 use std::{
     borrow::Cow,
@@ -98,7 +91,6 @@ impl InklingAudioEncoderParams {
     }
 }
 
-/// Frames run through one FFT batch and mel dot product at a time.
 const FRAMES_PER_CHUNK: usize = 16;
 
 /// Sixteen frame lanes for one FFT bin, aligned to a cache line for AVX2.
@@ -106,7 +98,6 @@ const FRAMES_PER_CHUNK: usize = 16;
 #[repr(align(64))]
 struct ChunkFrames([f32; FRAMES_PER_CHUNK]);
 
-/// Loop-invariant quantization bounds for `dmel_bins_into`.
 #[derive(Clone, Copy)]
 struct DmelQuant {
     active: bool,
@@ -132,8 +123,6 @@ impl DmelQuant {
 #[derive(Debug, Clone)]
 pub struct InklingAudioProcessor {
     params: InklingAudioEncoderParams,
-    /// The tables and the FFT plan of `params`, built on the first clip and
-    /// shared by every clone of the processor.
     frontend: OnceLock<Arc<DmelFrontend>>,
 }
 
@@ -159,9 +148,7 @@ impl InklingAudioProcessor {
         Self::with_params(InklingAudioEncoderParams::from_model_config(config))
     }
 
-    /// The dMel bin ids of a batch of decoded clips, `[tokens, n_mels]` over
-    /// the clips in order. Clips at the frontend rate are windowed directly
-    /// from their borrowed samples; other rates are resampled first.
+    /// The dMel bin ids of a batch of decoded clips, `[tokens, n_mels]` over the clips in order.
     pub fn preprocess_decoded_clips(
         &self,
         clips: &[&DecodedAudio],
@@ -217,7 +204,6 @@ impl InklingAudioProcessor {
         )
     }
 
-    /// The dMel bin ids of one clip, `[frames, n_mels]`.
     #[cfg(test)]
     fn preprocess_decoded(&self, decoded: &DecodedAudio) -> Result<Array2<f32>, TransformError> {
         let frontend = self.frontend()?;
@@ -234,8 +220,6 @@ impl InklingAudioProcessor {
         })
     }
 
-    /// The clip's samples at the frontend's rate: borrowed when the clip is
-    /// at it already, resampled otherwise.
     fn at_frontend_rate<'a>(
         &self,
         decoded: &'a DecodedAudio,
@@ -261,8 +245,6 @@ impl InklingAudioProcessor {
         }
     }
 
-    /// The frontend of this processor's parameters, built once; the
-    /// parameters are checked on every call until a build succeeds.
     fn frontend(&self) -> Result<&Arc<DmelFrontend>, TransformError> {
         if let Some(frontend) = self.frontend.get() {
             return Ok(frontend);
@@ -306,7 +288,6 @@ fn validate_rms_floor(floor: f64) -> Result<(), TransformError> {
     Ok(())
 }
 
-/// Returns the RMS floor multiplier when `samples` is non-zero and below `floor`.
 fn rms_norm_scale(samples: &[f32], floor: f64) -> Result<Option<f64>, TransformError> {
     validate_rms_floor(floor)?;
     if floor == 0.0 {
@@ -328,16 +309,12 @@ fn rms_norm_scale(samples: &[f32], floor: f64) -> Result<Option<f64>, TransformE
     }
 }
 
-/// What the dMel frontend needs beside the samples, built once per
-/// configuration: the frame geometry, the window, the filter bank with the
-/// bin band each filter's weight lies in, and the FFT plan.
 struct DmelFrontend {
     hop_length: usize,
     window_size: usize,
     n_fft: usize,
     fft_bins: usize,
     window: Vec<f32>,
-    /// `n_mels` rows of `fft_bins` weights.
     filters: Vec<f32>,
     /// Per filter, the half-open bin range outside which its weight is zero.
     bands: Vec<(usize, usize)>,
@@ -355,8 +332,6 @@ impl fmt::Debug for DmelFrontend {
     }
 }
 
-/// Fixed-size chunk buffers reused across clips: complex FFT frames, FFT
-/// scratch, one magnitude row, and column-major bin magnitudes.
 struct DmelScratch {
     frames: Vec<Complex32>,
     fft_scratch: Vec<Complex32>,
@@ -410,25 +385,19 @@ impl DmelFrontend {
         })
     }
 
-    /// The left padding of a clip of `samples` and its padded length: a
-    /// frame's worth less a hop before the clip, and the clip rounded up to
-    /// whole hops after it.
     fn padding(&self, samples: usize) -> (usize, usize) {
         let right_pad = samples.div_ceil(self.hop_length) * self.hop_length - samples;
         let left_pad = self.n_fft.saturating_sub(self.hop_length);
         (left_pad, left_pad + samples + right_pad)
     }
 
-    /// The frames (one per token) a clip of `samples` yields.
     fn frame_count(&self, samples: usize) -> usize {
         let (_, padded_len) = self.padding(samples);
         (padded_len - self.n_fft) / self.hop_length + 1
     }
 
-    /// The dMel bin ids of one clip into `out` (`frames` rows of `n_mels`),
-    /// as the frame-by-frame computation produced them: the same window, the
-    /// same FFT of every frame, the same magnitude term, the same product in
-    /// the same bin order, the same quantization, so the bits do not move.
+    /// Must match the frame-by-frame computation bit for bit: the same window, FFT, magnitude term,
+    /// product in the same bin order and quantization.
     fn dmel_bins_into(
         &self,
         samples: &[f32],
@@ -486,8 +455,6 @@ impl DmelFrontend {
     }
 }
 
-/// Windows `frames_out.len() / n_fft` frames directly from `samples` with zero
-/// padding outside `[left_pad, left_pad + samples.len())`.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2+fma"))
@@ -555,8 +522,6 @@ fn window_chunk(
     }
 }
 
-/// Computes exact `mul_add` magnitudes, band-trimmed mel products, log10, and
-/// dMel quantization for up to `FRAMES_PER_CHUNK` FFT frames.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2+fma"))
@@ -778,8 +743,6 @@ mod tests {
         assert!(error.to_string().contains("audio_rms_norm_floor"));
     }
 
-    /// The computation this file replaced, kept here as the bit-identity
-    /// reference: one clip, a frame at a time, the tables built per call.
     fn frame_by_frame_reference(
         processor: &InklingAudioProcessor,
         decoded: &DecodedAudio,
@@ -874,8 +837,6 @@ mod tests {
         })
     }
 
-    /// Clips covering a hop, a frame, multiples of `FRAMES_PER_CHUNK` (either
-    /// side of an edge), and 30 s; quiet, ordinary, and loud.
     fn waveform_corpus() -> Vec<(String, DecodedAudio)> {
         test_support::waveform_corpus(&[
             1, 799, 800, 801, 1600, 16_000, 24_800, 25_600, 25_601, 26_400, 480_000,
@@ -968,8 +929,6 @@ mod tests {
         a.mul_add(b, c)
     }
 
-    /// Pins direct `window_chunk` against explicit zero-padded and RMS-scaled
-    /// frames across padding geometries, chunk boundaries, and `-0.0` samples.
     #[test]
     fn window_chunk_matches_padded_reference_across_boundaries_and_rms_scale() {
         for (window_size, n_fft, hop_length) in [
@@ -1038,8 +997,6 @@ mod tests {
         }
     }
 
-    /// Pins hardware FMA parity on edge floats, chunk-tail mel products,
-    /// `0 * inf` full-row fallback, and `quantize_dmel` tie rounding.
     #[test]
     fn mag_and_dmel_chunk_matches_scalar_reference_on_fma_ceil_and_nonfinite_edges() {
         let edges: &[f32] = &[
@@ -1115,7 +1072,6 @@ mod tests {
             }
         }
 
-        // Exercise chunk counts 1, 7, 8, 9, 15, 16 with finite + overflowing frames & tie edges.
         let params = InklingAudioEncoderParams::default();
         let frontend = DmelFrontend::build(&params).unwrap();
         let quant = DmelQuant::from_params(&params);
@@ -1150,7 +1106,6 @@ mod tests {
                 quant,
                 &mut got,
             );
-            // Reference scalar frame-by-frame computation on the same FFT output.
             let mut want = vec![0.0_f32; count * n_mels];
             for k in 0..count {
                 let spec = &frames[k * n_fft..k * n_fft + fft_bins];
@@ -1191,7 +1146,6 @@ mod tests {
             }
         }
 
-        // Pin exact half-bin ties and -0.0 normalization through `mag_and_dmel_chunk`.
         let tie_n_fft = 16usize;
         let tie_bins = tie_n_fft / 2 + 1;
         let mut tie_filters = vec![0.0_f32; tie_bins];
@@ -1255,7 +1209,6 @@ mod tests {
             }
         }
 
-        // End-to-end non-finite bounds match `frame_by_frame_reference` (`0.0`).
         let inf_proc = InklingAudioProcessor::with_params(InklingAudioEncoderParams {
             dmel_min_value: f64::NEG_INFINITY,
             dmel_max_value: f64::INFINITY,
@@ -1276,8 +1229,6 @@ mod tests {
         assert_same_bits("nonfinite_bounds_fallback", &inf_got, &inf_want);
     }
 
-    /// Pins chunk/tail lengths around `FRAMES_PER_CHUNK`, custom `n_fft`, and
-    /// inactive quantization (`num_dmel_bins <= 1` or `span <= 0`) against reference.
     #[test]
     fn chunk_boundaries_custom_nfft_and_inactive_quant_match_reference() {
         let proc_custom = InklingAudioProcessor::with_params(InklingAudioEncoderParams {
@@ -1313,8 +1264,6 @@ mod tests {
         }
     }
 
-    /// Pins partial-chunk mel sum order across every remainder `1..=15` using a
-    /// fixture whose forward and reversed sums quantize to different bins.
     #[test]
     fn partial_chunk_mel_sum_keeps_scalar_order_across_every_remainder() {
         let n_fft = 512usize;
@@ -1374,8 +1323,6 @@ mod tests {
         }
     }
 
-    /// Pins NaN magnitude clamping in `mag_and_dmel_chunk` (`NaN.max(1e-10)`)
-    /// and public batch `preprocess_decoded_clips` NaN handling with a finite successor.
     #[test]
     fn nan_magnitude_clamps_to_floor_and_matches_scalar_bits() {
         let processor = InklingAudioProcessor::new();

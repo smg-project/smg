@@ -329,8 +329,9 @@ where
             inside(&not_under_rel(&cell.name, file), &settings.out).with_context(of)?;
         }
     }
-    // Run folders are made ahead of every cell, shallower first, because two names are one where
-    // the file system knows them as one folder, and only folders that stand say so.
+    // Run folders are made ahead of every cell: two names are one where the file system knows them
+    // as one folder, and only folders that stand say so. Shallower first, so a folder holding
+    // another's is empty when it is made.
     let mut made = Vec::with_capacity(cells.len());
     let mut by_depth: Vec<&Loaded> = cells.iter().collect();
     by_depth.sort_by_key(|cell| Path::new(&cell.name).components().count());
@@ -659,8 +660,9 @@ pub(crate) async fn check_invariants_and_trace(
             .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
             .collect(),
     };
-    let (r, s) = (&seen.receipts, &seen.stopped_gateways);
-    let (trace, trace_findings) = trace::check_with_stopped(cell, r, s, bed, client, &pages).await;
+    let (r, s, m) = (&seen.receipts, &seen.stopped_gateways, &seen.mark_metrics);
+    let (trace, trace_findings) =
+        trace::check_with_stopped(cell, r, s, bed, client, &pages, m).await;
     findings.extend(trace_findings);
     if trace.is_some() {
         seen.trace = trace;

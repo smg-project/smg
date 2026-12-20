@@ -4,6 +4,8 @@ use rustc_hash::FxHashMap;
 
 use super::{selector, ViewSpec};
 
+/// The lists a generation declares, as a worker's [`Candidate`](crate::engine::view::Candidate) row
+/// reads them: engine family and zone by position from 1, and one bit per label selector it meets.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ViewLists {
     /// The label selectors in key order, each with its bit: a worker's labels are in key order
@@ -20,6 +22,7 @@ struct LabelSelector {
     bit: u8,
 }
 
+/// What one worker's registration reads as under a generation's lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ViewListPositions {
@@ -54,6 +57,8 @@ impl ViewLists {
         }
     }
 
+    /// Whether the generation declares no list, so every worker's [`ViewListPositions`] read 0
+    /// and a store looks nothing up.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.labels.is_empty() && self.zones.is_empty() && self.engines.is_empty()
@@ -86,6 +91,8 @@ impl ViewLists {
         !self.engines.is_empty()
     }
 
+    /// A worker's [`ViewListPositions`] under these lists, from the engine family, zone and
+    /// labels of its registration.
     #[must_use]
     pub fn positions(
         &self,

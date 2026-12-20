@@ -1,5 +1,7 @@
 pub(crate) use crate::tracking::lease::EventSet;
 
+/// How a tenant or a session key reaches the plugin: withheld, as its fingerprint (the default), or
+/// in the clear.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reveal {
@@ -9,6 +11,7 @@ pub enum Reveal {
     Plain,
 }
 
+/// The headers a plugin sees, one bit per position in the spec's allow-list of up to 256 names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeaderSet([u64; 4]);
 
@@ -30,6 +33,8 @@ impl HeaderSet {
     }
 }
 
+/// What of a request a plugin sees; by default the tenant and session key fingerprints and no
+/// headers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Exposure {
@@ -85,6 +90,7 @@ impl FrameBudget {
         self.fuel_of(self.frame_micros(request_budget_micros))
     }
 
+    /// The fuel `micros` of wall time buy at `fuel_per_micro`, saturating.
     pub fn fuel_of(self, micros: u32) -> u64 {
         u64::from(micros).saturating_mul(self.fuel_per_micro)
     }

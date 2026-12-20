@@ -7,7 +7,7 @@ pub fn inkling2() -> Format {
     super::inkling::rows(Format::new("inkling2"))
         .unopened_turn_starts_in("ended", "<|end_message|>")
         // An opener said again inside a body is framing; without these rows it would be the
-        // answer's text, since Inkling's rows read `message` out of `ended` alone.
+        // body's text, since Inkling's rows read `message` out of `ended` alone.
         .transition("content", "message", "content")
         .transition("reasoning", "message", "reasoning")
 }

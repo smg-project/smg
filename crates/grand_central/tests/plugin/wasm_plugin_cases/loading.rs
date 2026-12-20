@@ -14,8 +14,8 @@ use crate::{
     the_close_rebuilt, tried, INIT_FRAME, TRIES,
 };
 
-/// A load whose `init` hit the wall-clock deadline while its thread was off the CPU for half the
-/// init frame is made again, at most TRIES loads.
+/// A load whose `init` was interrupted while its thread was off the CPU for half the init frame or
+/// more is made again, at most `TRIES` loads.
 fn load_unheld(runtime: &Arc<Runtime>, spec: PluginSpec) -> Result<Arc<Plugin>, LoadError> {
     let mut loads = 0;
     loop {

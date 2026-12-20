@@ -158,10 +158,14 @@ impl JwtValidator {
         }
     }
 
+    /// Build a validator without replay checks that takes keys from `jwks_uri` when set and finds
+    /// them by OIDC discovery otherwise.
     pub async fn from_config(config: JwtConfig) -> Result<Self, JwtValidatorError> {
         Self::from_config_with_options(config, false).await
     }
 
+    /// Build a validator from `config`; `enable_jti_check` turns on replay protection for tokens
+    /// carrying a `jti`.
     pub async fn from_config_with_options(
         config: JwtConfig,
         enable_jti_check: bool,

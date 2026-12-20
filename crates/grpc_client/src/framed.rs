@@ -1,5 +1,7 @@
 //! The joined frames must be prost's encoding byte for byte: prost writes fields in field-number
-//! order, and the tags below hand-mirror the protos' field numbers.
+//! order, and the tags below hand-mirror the protos' field numbers. Every message on a path is
+//! destructured by an exhaustive pattern, so a new proto field stops this module from compiling
+//! until the layout places it.
 
 use std::future::poll_fn;
 

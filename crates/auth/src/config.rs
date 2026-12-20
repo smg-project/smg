@@ -42,6 +42,7 @@ impl std::str::FromStr for Role {
     }
 }
 
+/// JWT/OIDC configuration for external identity provider integration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtConfig {
     /// Use the provider's exact issuer URL, including any trailing slash. Discovery documents
@@ -112,6 +113,7 @@ fn hash_api_key(key: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// A service account API key with its id, name and role; it keeps only the SHA-256 hash of the key.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiKeyEntry {
     pub id: String,
@@ -152,6 +154,7 @@ impl ApiKeyEntry {
         }
     }
 
+    /// Whether `key` is this entry's key, comparing hashes in constant time.
     pub fn verify(&self, key: &str) -> bool {
         let provided_hash = hash_api_key(key);
         self.key_hash.ct_eq(&provided_hash).into()
@@ -188,6 +191,7 @@ impl ControlPlaneAuthConfig {
         !self.api_keys.is_empty()
     }
 
+    /// The entry whose key is `key`, or `None`; every entry is checked whatever matches.
     pub fn find_api_key(&self, key: &str) -> Option<&ApiKeyEntry> {
         matching_index(&self.api_keys, key).and_then(|index| self.api_keys.get(index))
     }
@@ -217,6 +221,7 @@ impl ApiKeySet {
         }
     }
 
+    /// A snapshot of the entries in force; a later reload does not change it.
     pub fn load(&self) -> Arc<Vec<ApiKeyEntry>> {
         self.entries.load_full()
     }
@@ -229,6 +234,7 @@ impl ApiKeySet {
         self.entries.load().is_empty()
     }
 
+    /// The entry whose key is `key` in the current snapshot, or `None`; a match keeps the snapshot.
     pub fn find(&self, key: &str) -> Option<ApiKeyMatch> {
         let entries = self.entries.load_full();
         let index = matching_index(&entries, key)?;
@@ -247,6 +253,7 @@ impl std::fmt::Debug for ApiKeySet {
     }
 }
 
+/// A matched [`ApiKeyEntry`], readable through `Deref` across reloads without copying it.
 pub struct ApiKeyMatch {
     entries: Arc<Vec<ApiKeyEntry>>,
     index: usize,

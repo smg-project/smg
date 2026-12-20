@@ -2103,10 +2103,10 @@ struct IntegrationArgs {
     #[arg(long, default_value_t = 39527)]
     mesh_port: u16,
 
-    /// Where to join, as `ip:port` of other members' mesh listeners,
-    /// space- or comma-separated: while the membership table holds nobody
-    /// else, the entries are dialed in turn under the retry backoff until
-    /// one answers, and the rest of the mesh is learned from that member. On
+    /// Where to join, as `ip:port` of other members' mesh listeners, space- or
+    /// comma-separated. In its first rounds the node dials each entry once, unless
+    /// it holds a live member there already. After that, while it holds no live
+    /// member, the entries are dialed in turn under the retry backoff. On
     /// Kubernetes `--router-selector` finds the members instead.
     #[arg(long, num_args = 0.., value_delimiter = ',')]
     mesh_peer_urls: Vec<String>,
@@ -2140,12 +2140,11 @@ struct IntegrationArgs {
     #[arg(long, help_heading = "WebRTC")]
     webrtc_stun_server: Option<String>,
 
-    /// Explicit async runtime worker-thread count, from 1 to 4096 on every
-    /// host (a refusal names the ceiling); a count above 4 x the CPUs
-    /// available to the process starts with a warning, since a worker thread
-    /// beyond the CPUs only waits for one. Leave unset to use tokio's default
-    /// (`available_parallelism()`), which already honors the cgroup CPU quota
-    /// on Rust 1.95+ and is therefore container-aware.
+    /// Explicit async runtime worker-thread count, from 1 to 4096 on every host; a count above
+    /// 4 x the CPUs available to the process starts with a warning. Leave unset to use tokio's
+    /// default (`available_parallelism()`), which honors the cgroup CPU quota on Rust 1.95+ and
+    /// is container-aware. The rayon pool starts with that count, at most the CPUs, unless
+    /// `RAYON_NUM_THREADS` sets one.
     #[arg(long, help_heading = "Runtime")]
     runtime_worker_threads: Option<usize>,
 }

@@ -67,8 +67,8 @@ fn a_destructor_the_host_held_past_its_bound_is_not_ended() {
     let plugin = loaded(&runtime, held);
     let engine = plugin_engine(&plugin);
     let candidates = pool(4);
-    // The destructor's bound is private to the host, so it is copied here; the host reads the
-    // thread's clock in whole microseconds.
+    // A copy of the host's private `DESTRUCTOR_BOUND_MILLIS`; the host reads the thread's clock in
+    // whole microseconds.
     let bound = std::time::Duration::from_millis(2);
     let grain = std::time::Duration::from_micros(1);
     let decide_and_read = |seed: u64, when: &str| {

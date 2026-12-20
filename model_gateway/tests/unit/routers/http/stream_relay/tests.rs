@@ -469,6 +469,7 @@ async fn a_streams_end_on_a_breaker_that_tripped_meanwhile_is_no_trial_success()
     let (worker_side, response) = a_running_stream(&worker);
     worker.record_outcome(503);
     worker.record_outcome(503);
+    // This read starts the trial, so a success at the stream's end would close it.
     assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
     drop(worker_side);
     let _frames = frames_of(response.into_body()).await;

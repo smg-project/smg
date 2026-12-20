@@ -10,6 +10,7 @@ pub use plugin::{Binder, LoadError, Plugin, PluginBinding, Runtime, Stats, World
 
 use crate::plugins::shared;
 
+/// The plugin's `filter` stage: the shared adapter over [`PluginBinding`].
 pub type WasmFilter = shared::PluginFilter<PluginBinding>;
 pub type WasmScorer = shared::PluginScorer<PluginBinding>;
 pub type WasmPicker = shared::PluginPicker<PluginBinding>;

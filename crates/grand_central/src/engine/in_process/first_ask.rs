@@ -18,8 +18,6 @@ pub(super) struct FirstAsk {
 }
 
 impl FirstAsk {
-    /// Neither charged-pick flag covers a place with a token limit: settlement at lease end needs a
-    /// record that an early charge cannot keep.
     pub(super) fn of(
         spec: &AppliedSpec,
         hears_beside_table: EventSet,
@@ -75,7 +73,6 @@ impl FirstAsk {
         } else {
             SingleFirst::Decision
         };
-        // A draw by request facts cannot charge.
         debug_assert!(
             !(drawn_by_request && engine.draws_charged()),
             "a document that draws by the request names no charged draw"

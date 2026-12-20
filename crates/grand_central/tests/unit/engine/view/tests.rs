@@ -84,7 +84,8 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
 
 #[test]
 fn a_requests_facts_take_the_pinned_bytes() {
-    assert_eq!(size_of::<RequestFacts<'_>>(), 336);
+    // Decisions copy the facts, so the pin is exact; run `benches/decision.rs` when it moves.
+    assert_eq!(size_of::<RequestFacts<'_>>(), 344);
 }
 
 #[test]

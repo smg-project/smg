@@ -30,6 +30,7 @@ pub mod protocol;
 pub mod startup;
 pub mod transport;
 
+/// Engine-side ZMQ driver for a mock vLLM EngineCore.
 #[cfg(any(test, feature = "mock-engine"))]
 pub mod mock_engine;
 

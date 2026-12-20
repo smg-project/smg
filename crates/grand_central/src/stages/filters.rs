@@ -88,6 +88,7 @@ fn retain_masked(candidates: &[Candidate], cx: &Constraints<'_>, kept: &mut Vec<
     });
 }
 
+/// Not over the overload thresholds, unless the host lifted the veto.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct NotOverloaded;
@@ -110,6 +111,8 @@ impl Filter for NotOverloaded {
     }
 }
 
+/// The worker has room under its role limits and a slot in the host window, and passes
+/// [`NotOverloaded`].
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct HasCapacity;
@@ -132,6 +135,8 @@ impl Filter for HasCapacity {
     }
 }
 
+/// The decode's running window has a room for the request: a free one, or the room the request
+/// holds there already (a host-supplied bit).
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct HasRoom;
@@ -613,6 +618,7 @@ impl Filter for HasRoomSignals {
     }
 }
 
+/// Not tried by an earlier attempt and not excluded by the host.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct NotTried;
@@ -705,8 +711,8 @@ impl RowTests {
         Self(self.0 & !Self::SOFT)
     }
 
-    /// At an encode place no pass narrows by the workers a retry tried: a retry's list never names
-    /// an encoder.
+    /// The tried test is left to the pass at an encode place too, though none narrows by it there:
+    /// a retry's list never names an encoder, so that test passes every row there.
     pub(crate) const fn held_by_a_pass(phase: Phase) -> Self {
         let side = match phase {
             Phase::Prefill => Self::HAS_CAPACITY,
@@ -801,7 +807,7 @@ impl RowTests {
     }
 }
 
-/// The byte between them that none of the four reads is read with them: the eight are one load.
+/// A byte a bit, in the row's own field order, so the eight bytes are one load.
 #[inline(always)]
 fn row_word(c: &Candidate) -> u64 {
     u64::from(c.health.healthy)

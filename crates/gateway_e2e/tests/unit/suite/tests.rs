@@ -386,8 +386,8 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
     }
 }
 
-/// Each is taken as the harness's own from the shallower down, whatever order the cells come in:
-/// the shallower folder, taken first, is empty yet.
+/// Nested run folders are taken as the harness's own from the shallower down, whatever order the
+/// cells come in: the shallower folder, taken first, is empty yet.
 #[tokio::test]
 async fn a_cells_run_folder_inside_another_cells_is_taken_after_that_one() {
     let root = tempfile::tempdir().unwrap();
@@ -1456,6 +1456,7 @@ async fn a_restarted_gateway_preserves_prior_local_decision_evidence() {
         &bed,
         &client,
         &[("gateway", &clean_page)],
+        &seen.mark_metrics,
     )
     .await;
     seen.trace = None;
@@ -1568,6 +1569,7 @@ async fn a_restarted_gateway_preserves_prior_explain_records() {
         &bed,
         &client,
         &[("gateway", &[])],
+        &seen.mark_metrics,
     )
     .await;
     assert!(
@@ -1629,6 +1631,7 @@ async fn final_process_metric_expectation_does_not_hide_pre_restart_local_decisi
         &bed,
         &client,
         &[("gateway", &final_page)],
+        &Default::default(),
     )
     .await;
     assert!(

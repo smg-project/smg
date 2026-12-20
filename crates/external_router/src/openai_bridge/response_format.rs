@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use smg_mcp::{BuiltinToolType, ResponseFormatConfig};
 
+/// Format for transforming MCP responses to OpenAI-shaped output items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseFormat {
@@ -13,6 +14,7 @@ pub enum ResponseFormat {
 }
 
 impl ResponseFormat {
+    /// Inverse of [`smg_mcp::BuiltinToolType::response_format`]; `None` for `Passthrough`.
     pub const fn to_builtin_tool_type(self) -> Option<BuiltinToolType> {
         match self {
             ResponseFormat::Passthrough => None,

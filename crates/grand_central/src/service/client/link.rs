@@ -85,11 +85,13 @@ const KEYS_LEFT: usize = 4_096;
 const SESSION_ENDED: &str = "the session ended";
 const DECIDE_ENDED: &str = "the decide stream ended";
 
+/// A host's session and decide stream, shared by its requests through clones.
 #[derive(Clone, Debug)]
 pub struct Link {
     shared: Arc<Shared>,
 }
 
+/// Why an ask has no usable decision; the host can decide the request itself.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DecisionUnavailable {
@@ -102,12 +104,14 @@ pub enum DecisionUnavailable {
     Unsent(Error),
 }
 
+/// The specs a controller pushes over a link, for its holder ([`Link::spec_pushes`]).
 #[derive(Debug)]
 pub struct SpecPushes {
     last: watch::Receiver<Option<Arc<SpecPush>>>,
 }
 
 impl SpecPushes {
+    /// Waits for an unread push and returns the latest; `None` once no push can come.
     pub async fn next(&mut self) -> Option<Arc<SpecPush>> {
         loop {
             self.last.changed().await.ok()?;
@@ -132,6 +136,8 @@ impl Link {
         }
     }
 
+    /// Names the circuit-breaker settings this host's workers run under, for the settings digest
+    /// each later hello states.
     pub fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
         self.shared.state_breaker_settings(settings);
     }
@@ -140,6 +146,8 @@ impl Link {
         self.shared.read_spec_from(running);
     }
 
+    /// Opens the next session at `endpoint`, sending first the reports that waited, in order; an
+    /// open one is let go ([`Error::Redialed`]) once the dial and `Leader` ask have answered.
     pub async fn redial(&self, endpoint: Endpoint, gateway_id: &str) -> Result<(), Error> {
         let shared = &self.shared;
         // One open at a time: a later dial's hello leaves after an earlier one's welcome, so
@@ -168,6 +176,7 @@ impl Link {
         }
     }
 
+    /// The welcome of the open or last session; every field zero on a link never welcomed.
     pub fn welcome(&self) -> Arc<Welcome> {
         self.shared.welcome()
     }
@@ -178,14 +187,19 @@ impl Link {
         later && self.shared.reads_demands()
     }
 
+    /// Whether a session and its decide stream are open.
     pub fn stands(&self) -> bool {
         self.shared.stands()
     }
 
+    /// Why the last session ended: the first cause, with its whole status (a clean end is an `OK`
+    /// status naming the stream).
     pub fn ended(&self) -> Option<Arc<Error>> {
         self.shared.ended()
     }
 
+    /// Waits for the end of the open session, or of one not yet welcomed; returns at once where
+    /// there is neither.
     pub async fn closed(&self) {
         self.shared.closed().await;
     }
@@ -194,10 +208,12 @@ impl Link {
         self.shared.stopped()
     }
 
+    /// The number of reports the link dropped at its queue's bound ([`Self::queue_frame`]).
     pub fn frames_dropped(&self) -> usize {
         self.shared.frames_dropped()
     }
 
+    /// A reader of the specs the controller pushes, starting from the last push already read.
     pub fn spec_pushes(&self) -> SpecPushes {
         let mut last = self.shared.spec_pushes();
         if last.borrow().is_some() {
@@ -216,19 +232,25 @@ impl Link {
         self.shared.spec_ack(generation, taken);
     }
 
+    /// Opens a watch of the controller's workers in a stream of its own on the link's channel,
+    /// within [`ANSWER_WAIT`].
     pub async fn watch_workers(&self, request: WatchWorkersRequest) -> Result<Watch, Error> {
         let mut stub = self.shared.watch_stub()?;
         Watch::open(&mut stub, request, ANSWER_WAIT).await
     }
 
+    /// The highest term an answer carried.
     pub fn term_floor(&self) -> u64 {
         self.shared.term_floor()
     }
 
+    /// The number of block hashes cut from the tails of queued asks to fit each in a frame.
     pub fn hashes_cut(&self) -> usize {
         self.shared.hashes_cut()
     }
 
+    /// A taken answer's lease stands until its end is reported: a host that does not dispatch
+    /// reports a release.
     pub async fn ask(
         &self,
         request: DecideRequest,
@@ -315,6 +337,7 @@ impl Link {
         self.shared.veto(worker, kind, duration, None)
     }
 
+    /// Turns breaker vetoes on, for every clone and for good.
     pub fn say_breaker_vetoes(&self) {
         self.shared.say_breaker();
     }
@@ -363,6 +386,16 @@ impl Link {
 
     pub(crate) fn lets_go(&self, id: u64) {
         self.shared.lets_go(id);
+    }
+
+    /// [`Self::lets_go`] and queues `frame` under one lock, ahead of any late answer for `id`.
+    pub(crate) fn lets_go_with(&self, id: u64, frame: gateway_frame::Frame) {
+        self.shared.lets_go_with(id, Some(frame));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_after_lets_go(hook: impl FnOnce(u64) + 'static) -> session::test_hook::Clear {
+        session::test_hook::on_after_lets_go(hook)
     }
 
     pub(crate) fn forgets(&self, id: u64) {
@@ -754,7 +787,8 @@ impl Waiting {
     }
 }
 
-/// Dropped first, the id stays taken until the answer, which is released as late.
+/// Dropped before its answer, it keeps the id taken until the answer comes, whose leases are
+/// then released as late.
 #[derive(Debug)]
 pub(crate) struct Kept(Pending<Arc<Shared>>);
 

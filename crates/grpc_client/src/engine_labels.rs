@@ -14,6 +14,7 @@ use crate::{
     trtllm_proto, vllm_proto,
 };
 
+/// One engine family's model info answer.
 pub enum ModelInfo {
     Sglang(Box<sglang_proto::GetModelInfoResponse>),
     Vllm(vllm_proto::GetModelInfoResponse),
@@ -22,6 +23,7 @@ pub enum ModelInfo {
     TokenSpeed(Box<tokenspeed_proto::GetModelInfoResponse>),
 }
 
+/// One engine family's server info answer.
 pub enum ServerInfo {
     Sglang(Box<sglang_proto::GetServerInfoResponse>),
     Vllm(Box<vllm_proto::GetServerInfoResponse>),

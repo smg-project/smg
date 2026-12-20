@@ -1,5 +1,6 @@
-//! The probes and `/metrics` keep the gateway's paths and bodies, so one probe set and one scrape
-//! configuration serve both processes.
+//! The probes keep the gateway's paths and bodies (a ready controller adds its role) and the
+//! scrape keeps its path (`/metrics`), so one probe set and one scrape configuration serve both
+//! processes.
 
 use std::{sync::Arc, time::Instant};
 
@@ -21,6 +22,7 @@ use super::{
 };
 use crate::store::MemoryStore;
 
+/// What `/version` answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct Version {

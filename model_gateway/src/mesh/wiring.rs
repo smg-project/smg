@@ -36,6 +36,7 @@ const REPAIR_REQ_BUFFER_BYTES: usize = 256 * 1024;
 /// draining pages doesn't drop earlier ones.
 const REPAIR_PAGE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
+/// Owns the started mesh sync adapters.
 #[derive(Debug)]
 pub struct MeshAdapters {
     worker: Arc<WorkerSyncAdapter>,
@@ -104,6 +105,7 @@ impl MeshAdapters {
         &self.worker
     }
 
+    /// Returns the adapter that shares cache-aware tenant tree deltas with peers and repairs them.
     pub fn tree(&self) -> &Arc<TreeSyncAdapter> {
         &self.tree
     }

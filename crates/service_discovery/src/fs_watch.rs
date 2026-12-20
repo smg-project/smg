@@ -17,6 +17,7 @@ use tokio::{sync::mpsc, time};
 
 pub(crate) const SETTLE: Duration = Duration::from_millis(200);
 
+/// The directory a file is watched in: its parent, or `.` for a bare name.
 pub fn directory_of(path: &Path) -> &Path {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -24,6 +25,7 @@ pub fn directory_of(path: &Path) -> &Path {
     }
 }
 
+/// A watch on a directory for the named files in it.
 pub struct DirectoryWatch {
     _watcher: RecommendedWatcher,
     /// Once set, the watch reports nothing more, even for a directory recreated at the same path.
@@ -37,6 +39,8 @@ impl DirectoryWatch {
         Self::start(directory_of(path), names, wake)
     }
 
+    /// Watch `dir` and send on `wake` whenever one of the `names` in it may have changed, or the
+    /// watch stopped working.
     pub fn start(dir: &Path, names: Vec<OsString>, wake: mpsc::Sender<()>) -> notify::Result<Self> {
         let dir = std::path::absolute(dir).map_err(notify::Error::io)?;
         // Checked first: on Linux building the watcher starts an inotify instance and a thread
@@ -72,6 +76,7 @@ impl DirectoryWatch {
         })
     }
 
+    /// Whether the watched directory was removed or moved away.
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
     }
@@ -101,6 +106,7 @@ fn concerns(event: &Event, names: &[OsString]) -> bool {
     })
 }
 
+/// Let a burst of events settle, then take every wake it sent as one.
 pub async fn settle(wake: &mut mpsc::Receiver<()>) {
     time::sleep(SETTLE).await;
     while wake.try_recv().is_ok() {}

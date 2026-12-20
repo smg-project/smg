@@ -37,6 +37,7 @@ use crate::{
     },
 };
 
+/// The URL of the rank `rank` of the engine at `base`.
 pub fn rank_url(base: &str, rank: usize) -> String {
     format!("{base}@{rank}")
 }
@@ -70,13 +71,18 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
+    /// The operator's raw card from registration; carried by `carrying`,
+    /// cleared by `from_spec`.
+    pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
+    /// Create a new builder with only the URL (uses default WorkerSpec)
     pub fn new(url: impl Into<String>) -> Self {
         Self::from_spec(WorkerSpec::new(url))
     }
 
+    /// Create a builder from an existing WorkerSpec, every other setting at its default.
     pub fn from_spec(spec: WorkerSpec) -> Self {
         Self {
             spec,
@@ -100,9 +106,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            operator_card: None,
         }
     }
 
+    /// Check whether `key` may be the API key of a rebuild of `worker`, against its URLs and the
+    /// discovery address it was found at; the error says why the key is refused.
     pub fn check_replacement_key(worker: &dyn Worker, key: &str) -> Result<(), &'static str> {
         let default = WorkerKeyCheck::default();
         let previous = worker.as_any().downcast_ref::<BasicWorker>();
@@ -110,6 +119,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         policy.check(&worker.metadata().spec, *worker.connection_mode(), key)
     }
 
+    /// A builder holding a live worker's spec, resolved settings, HTTP client and current status,
+    /// so a rebuild keeps what registration resolved.
     pub fn carrying(worker: &Arc<dyn Worker>) -> Self {
         let metadata = worker.metadata();
         let mut builder = Self::from_spec((*metadata.spec).clone())
@@ -128,6 +139,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
+            builder.operator_card.clone_from(&previous.operator_card);
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
@@ -149,6 +161,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         builder
     }
 
+    /// Set the bootstrap port (for prefill workers in PD disaggregation)
     pub fn bootstrap_port(mut self, port: Option<u16>) -> Self {
         self.spec.bootstrap_port = port;
         self
@@ -165,11 +178,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self.api_key(key)
     }
 
+    /// Set the worker type (Regular, Prefill, or Decode)
     pub fn worker_type(mut self, worker_type: WorkerType) -> Self {
         self.spec.worker_type = worker_type;
         self
     }
 
+    /// Set the connection mode (HTTP, gRPC or ZMQ)
     pub fn connection_mode(mut self, mode: ConnectionMode) -> Self {
         self.spec.connection_mode = mode;
         self
@@ -187,41 +202,52 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Set labels for worker identification.
     pub fn labels(mut self, labels: HashMap<String, String>) -> Self {
         self.spec.labels = labels;
         self
     }
 
+    /// Record the labels discovery read from the engine for this worker (before the operator's
+    /// labels were merged over them).
     pub fn discovered_labels(mut self, labels: HashMap<String, String>) -> Self {
         self.discovered_labels = labels;
         self
     }
 
+    /// Add a single label.
     pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.spec.labels.insert(key.into(), value.into());
         self
     }
 
+    /// Set the resolved health check configuration.
     pub fn health_config(mut self, config: HealthCheckConfig) -> Self {
         self.health_config = Some(config);
         self
     }
 
+    /// Override the initial lifecycle status.
     pub fn status(mut self, status: WorkerStatus) -> Self {
         self.initial_status = Some(status);
         self
     }
 
+    /// Set health check endpoint path (internal-only, from router config).
     pub fn health_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.health_endpoint = endpoint.into();
         self
     }
 
+    /// Set the longest any one stage of a ZMQ engine's startup handshake may stay silent; it alone
+    /// covers the engine's init between its HELLO and its READY.
     pub fn zmq_startup_timeout(mut self, timeout: Duration) -> Self {
         self.zmq_startup_timeout = Some(timeout);
         self
     }
 
+    /// Set the bound on a request over the worker's ZMQ link, from dispatch to last message: a
+    /// stream the engine leaves silent ends at it and the engine request is aborted.
     pub fn zmq_request_timeout(mut self, timeout: Duration) -> Self {
         self.zmq_request_timeout = Some(timeout);
         self
@@ -232,6 +258,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Hand the worker an engine connection that is already made (gRPC or ZMQ), so its first use
+    /// needs no connect.
     pub fn engine_connection(mut self, connection: impl EngineConnection) -> Self {
         self.engine_connection = Some(Arc::new(connection));
         self
@@ -255,6 +283,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Set the sender on which the worker tells the manager's loop that its connection completed or
+    /// its liveness veto moved.
     pub fn connect_signal_tx(mut self, tx: mpsc::UnboundedSender<WorkerSignal>) -> Self {
         self.connect_signal_tx = Some(tx);
         self
@@ -266,81 +296,103 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Set a worker-directed HTTP client slot directly (for example a cache-backed hot-reloadable
+    /// slot from [`crate::connection::http_client::WorkerHttpClientCache::slot`]).
     pub fn http_client_slot(mut self, slot: Arc<LazyHttpClient>) -> Self {
         self.http_client = Some(slot);
         self
     }
 
+    /// Attach a live [`PoolTlsPolicyGuard`] so the worker's HTTP calls fail closed as soon as the
+    /// pool's `BackendTLSPolicy` rotates or is removed.
     pub fn http_client_policy_guard(mut self, guard: PoolTlsPolicyGuard) -> Self {
         self.http_client_policy_guard = Some(guard);
         self
     }
 
+    /// Set the base URL the worker's health, admin, metrics and label-refresh HTTP calls go to,
+    /// leaving [`Worker::base_url`] unchanged.
     pub fn http_request_base_url(mut self, url: impl Into<String>) -> Self {
         self.http_request_base_url = Some(url.into());
         self
     }
 
+    /// Set whether the worker's HTTP client speaks HTTP/2 with prior knowledge.
     pub fn http2(mut self, http2: bool) -> Self {
         self.http2 = http2;
         self
     }
 
+    /// Set the resolved resilience config.
     pub fn resilience(mut self, resilience: ResolvedResilience) -> Self {
         self.resilience = Some(resilience);
         self
     }
 
+    /// Set per-worker overload threshold overrides (carried on the spec so they survive replacement
+    /// and show up in `GET /workers`).
     pub fn overload(mut self, overrides: OverloadUpdate) -> Self {
         self.spec.overload = overrides;
         self
     }
 
+    /// Set the gateway-level overload thresholds the spec overrides resolve against (per signal:
+    /// worker override, else this default).
     pub fn overload_defaults(mut self, defaults: OverloadThresholds) -> Self {
         self.overload_defaults = defaults;
         self
     }
 
+    /// Set KV connector type (e.g., "MooncakeConnector", "NixlConnector")
     pub fn kv_connector(mut self, connector: impl Into<String>) -> Self {
         self.spec.kv_connector = Some(connector.into());
         self
     }
 
+    /// Set KV role (e.g., "kv_producer", "kv_consumer", "kv_both")
     pub fn kv_role(mut self, role: impl Into<String>) -> Self {
         self.spec.kv_role = Some(role.into());
         self
     }
 
+    /// Set KV transfer engine id (the engine's `kv_transfer_config.engine_id`)
     pub fn kv_engine_id(mut self, engine_id: impl Into<String>) -> Self {
         self.spec.kv_engine_id = Some(engine_id.into());
         self
     }
 
+    /// Set when the gateway hands this worker's engine a grammar: on every turn, or only when the
+    /// request asks ([`ConstrainedDecoding`]).
     pub fn constrained_decoding(mut self, policy: ConstrainedDecoding) -> Self {
         self.spec.constrained_decoding = Some(policy);
         self
     }
 
+    /// Set worker priority (higher value = higher priority)
     pub fn priority(mut self, priority: u32) -> Self {
         self.spec.priority = priority;
         self
     }
 
+    /// Set worker cost factor (baseline = 1.0)
     pub fn cost(mut self, cost: f32) -> Self {
         self.spec.cost = cost;
         self
     }
 
+    /// Set models this worker can serve.
     pub fn models(mut self, models: impl Into<WorkerModels>) -> Self {
         self.spec.models = models.into();
         self
     }
 
+    /// Set a single model this worker can serve.
     pub fn model(mut self, model: ModelCard) -> Self {
         self.spec.models = WorkerModels::Single(Box::new(model));
         self
     }
 
+    /// Make the worker data-parallel rank `rank` of `size`, its URL becoming that rank's URL.
     pub fn dp_config(mut self, rank: usize, size: usize) -> Self {
         let base_url = self.spec.url.clone();
         self.spec.url = rank_url(&base_url, rank);
@@ -350,6 +402,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Configure a grouped ZMQ DP worker: one worker and one socket set that `size` engines dial
+    /// into.
     pub fn zmq_engine_group(mut self, size: usize) -> Self {
         self.spec.dp_size = Some(size);
         self
@@ -466,6 +520,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
+            operator_card: self.operator_card,
         }
     }
 }

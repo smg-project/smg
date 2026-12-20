@@ -27,6 +27,7 @@ const ZERO_AT_REST: [&str; 6] = [
 ];
 /// Priority-scheduler gauges refreshed on a 5 s sampler tick rather than live.
 const SAMPLED_ZERO_AT_REST: [&str; 2] = ["smg_scheduler_inflight", "smg_scheduler_queue_depth"];
+/// Equals `Class::ALL` in `model_gateway/src/middleware/scheduler/class.rs`.
 const SCHEDULER_CLASSES: [&str; 4] = ["bulk", "default", "interactive", "system"];
 const LOAD_LIMIT_USE: &str = "smg_policy_admission_load_limit_use_ratio";
 /// Workers counted by a load limit: zero means stale reports, where use ratio reads 1.
@@ -258,7 +259,10 @@ async fn gateway_pages(bed: &Bed, client: &Client) -> Result<Vec<(String, Vec<Sa
         let page = http::get_text(client, url)
             .await
             .with_context(|| format!("gateway `{name}`'s metrics page"))?;
-        gateways.push((name, metrics::parse(&page)));
+        gateways.push((
+            name,
+            metrics::parse_strict(&page).with_context(|| format!("GET {url}"))?,
+        ));
     }
     Ok(gateways)
 }
@@ -336,7 +340,8 @@ async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
             let page = http::get_text(client, url)
                 .await
                 .with_context(|| format!("controller `{name}`'s metrics page"))?;
-            Some((name.to_string(), metrics::parse(&page)))
+            let parsed = metrics::parse_strict(&page).with_context(|| format!("GET {url}"))?;
+            Some((name.to_string(), parsed))
         }
         None => None,
     };

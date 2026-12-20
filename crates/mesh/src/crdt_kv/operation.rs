@@ -58,6 +58,8 @@ pub struct CrdtChange {
     pub value: Option<Vec<u8>>,
 }
 
+/// The operations an engine keeps for its namespace and gossips to peers; each engine decides how
+/// operations with one ID, or on one key, combine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationLog {
     operations: Vec<Operation>,
@@ -100,10 +102,12 @@ impl OperationLog {
         self.operations.retain(keep);
     }
 
+    /// Serialize to bincode bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Box<bincode::ErrorKind>> {
         bincode::serialize(self)
     }
 
+    /// Deserialize from bincode bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<bincode::ErrorKind>> {
         bincode::deserialize(bytes)
     }

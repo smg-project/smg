@@ -78,14 +78,20 @@ async fn connect_zmq_backend(
         })
 }
 
+/// Default bootstrap port for PD disaggregation (a bootstrap server's, and the Mooncake
+/// connector's)
 pub const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 
+/// The Mooncake KV connector's name.
 pub const MOONCAKE_CONNECTOR: &str = "MooncakeConnector";
 
+/// The NIXL KV connector's name.
 pub const NIXL_CONNECTOR: &str = "NixlConnector";
 
+/// The MoRI-IO KV connector's name.
 pub const MORIIO_CONNECTOR: &str = "MoRIIOConnector";
 
+/// Worker label naming a MoRI-IO engine's transfer mode, `read` or `write`.
 pub const MORIIO_MODE_LABEL: &str = "moriio_mode";
 
 fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
@@ -105,7 +111,7 @@ pub const CONTEXT_WINDOW_LABELS: [&str; 5] = [
 ];
 
 /// A hand-set running or context window drops the engine's figure under every other spelling of
-/// that family, which the reader would otherwise prefer.
+/// that family, which the reader may otherwise prefer.
 pub fn merge_labels(
     current: &HashMap<String, String>,
     by_hand: &HashMap<String, String>,
@@ -160,35 +166,50 @@ pub fn merge_labels(
 /// ```
 #[async_trait]
 pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
+    /// This worker as [`Any`], for a caller that downcasts it to its concrete type.
     fn as_any(&self) -> &dyn Any;
 
+    /// The URL the worker is registered under, its key in the registry.
     fn url(&self) -> &str;
+    /// The URL as response headers and request events show it: the registered URL, redacted when
+    /// it has userinfo, a query or a fragment.
     fn redacted_url(&self) -> &str {
         &self.metadata().redacted_url
     }
     fn api_key(&self) -> Option<&String>;
+    /// The worker's type: Regular, Prefill, Decode or Encode.
     fn worker_type(&self) -> &WorkerType;
 
+    /// The worker's connection mode: HTTP, gRPC or ZMQ.
     fn connection_mode(&self) -> &ConnectionMode;
 
+    /// Get the worker's lifecycle status.
     fn status(&self) -> WorkerStatus;
 
+    /// Get the current monotonic worker revision.
     fn revision(&self) -> u64 {
         0
     }
 
+    /// Raise the revision to at least `floor`; a worker whose revision is always `0` ignores it.
     fn raise_revision_to(&self, _floor: u64) {}
 
+    /// Epochs reported during metadata discovery, as the registration advertises them: current only
+    /// while [`Self::cache_trace_epochs_valid`] holds.
     fn advertised_cache_trace_epochs(&self) -> Vec<String> {
         Vec::new()
     }
 
+    /// Whether the advertised epochs are current: a health failure withdraws them.
     fn cache_trace_epochs_valid(&self) -> bool {
         false
     }
 
+    /// Set the worker's lifecycle status.
     fn set_status(&self, status: WorkerStatus);
 
+    /// Adopt the shared runtime state of `other`, the worker this one replaces; `false` when this
+    /// worker cannot adopt from that kind of worker.
     fn inherit_shared_state_from(&self, _other: &dyn Worker) -> bool {
         false
     }
@@ -199,14 +220,19 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
+    /// Check if the worker is currently healthy (status == Ready).
     fn is_healthy(&self) -> bool {
         self.status() == WorkerStatus::Ready
     }
 
+    /// Perform an async health check on the worker.
     async fn check_health_async(&self) -> WorkerResult<()>;
 
+    /// Get the current load (number of active requests)
     fn load(&self) -> usize;
 
+    /// Enable bounded load-transition recording on this worker for sample-time baseline
+    /// reconciliation.
     fn enable_load_timeline(&self) {}
 
     /// `None` when unknown: timeline inactive, `start` predates retained history, or local load
@@ -231,24 +257,31 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     fn decrement_load(&self);
 
+    /// The request-completion observer installed on this worker, if any (see
+    /// [`RequestCompletionSink`]).
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
         None
     }
 
+    /// Install (or clear) the request-completion observer.
     fn set_completion_sink(&self, _sink: Option<Arc<dyn RequestCompletionSink>>) {}
 
-    /// Any implementation that reports a running window must override these with a real claim, or
-    /// the window is not enforced.
+    /// Any implementation that reports a running window must override this, `release_pd` and
+    /// `pd_admitted` with a real claim, or the window is not enforced.
     fn try_admit_pd(&self, _count: usize, _window: usize) -> bool {
         true
     }
 
+    /// Release `count` rooms claimed by [`Worker::try_admit_pd`].
     fn release_pd(&self, _count: usize) {}
 
+    /// Rooms currently claimed on this worker.
     fn pd_admitted(&self) -> usize {
         0
     }
 
+    /// Rooms the places waiting in this worker's admission queue need ([`Worker::pd_enqueue`]), so
+    /// a selection can tell a free room from one a waiter is already in line for.
     fn pd_waiting_rooms(&self) -> usize {
         0
     }
@@ -283,34 +316,48 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         0
     }
 
+    /// Whether `place` may claim: no older place still waiting needs as few rooms as it does, or
+    /// fewer.
     fn pd_may_claim(&self, _place: u64) -> bool {
         true
     }
 
+    /// Give `place` back, whether its dispatch claimed, was shed, or stopped waiting early; the
+    /// places behind it move up.
     fn pd_dequeue(&self, _place: u64) {}
 
+    /// The notifier of `place`, fired when it is worth trying again: rooms were released, or a
+    /// place ahead of it left.
     fn pd_wake(&self, _place: u64) -> Option<Arc<Notify>> {
         None
     }
 
+    /// Number of distinct routing keys with requests in flight on this worker.
     fn routing_key_load(&self) -> usize;
 
+    /// In-flight requests for one routing key on this worker.
     fn routing_key_inflight(&self, routing_key: &str) -> usize;
 
+    /// Increment the routing-key load tracker for an active key.
     fn increment_routing_key_load(&self, routing_key: &str);
 
+    /// Decrement the routing-key load tracker for a completed key.
     fn decrement_routing_key_load(&self, routing_key: &str);
 
     fn processed_requests(&self) -> usize;
 
+    /// Increment the processed requests counter.
     fn increment_processed(&self);
 
+    /// Get worker-specific metadata.
     fn metadata(&self) -> &WorkerMetadata;
 
+    /// The PD pairing descriptor placement compares across a prefill and a decode.
     fn pd_pairing(&self) -> &PdPairing {
         &self.metadata().pd_pairing
     }
 
+    /// The prepared-input capability the worker carries, parsed once when the worker was built.
     fn prepared_input(&self) -> Option<&PreparedInputCapability> {
         None
     }
@@ -328,12 +375,16 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().running_window
     }
 
+    /// Keep the running window `load` states, for [`Self::max_running_requests`].
     fn record_running_window(&self, _load: &WorkerLoadResponse) {}
 
+    /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
+    /// event says.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
         None
     }
 
+    /// Whether this worker can serve the Realtime API (WS/WebRTC/REST relay).
     fn is_realtime_capable(&self) -> bool {
         self.metadata()
             .spec
@@ -342,12 +393,17 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             .is_some_and(|v| v == "true")
     }
 
+    /// Get the current circuit breaker state for observability/debugging.
     fn circuit_breaker_state(&self) -> CircuitState;
 
+    /// Check whether the current circuit breaker state allows execution.
     fn circuit_breaker_can_execute(&self) -> bool;
 
+    /// Record a request outcome against the circuit breaker.
     fn record_circuit_breaker_outcome(&self, success: bool);
 
+    /// Whether the worker can take a request: healthy, its circuit not open, and vetoed by neither
+    /// the overload guard nor the liveness tracker.
     fn is_available(&self) -> bool {
         self.is_healthy()
             && self.circuit_breaker_can_execute()
@@ -355,22 +411,30 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             && self.stall_reason().is_none()
     }
 
+    /// Whether [`Self::is_healthy`] holds and neither the overload guard nor the liveness tracker
+    /// vetoes the worker.
     fn is_healthy_and_eligible(&self) -> bool {
         self.is_healthy() && !self.is_overloaded() && self.stall_reason().is_none()
     }
 
+    /// Publish the series this worker carries while it is registered: its health, its HTTP/2 flag
+    /// and its circuit breaker's state.
     fn publish_series(&self) {
         Metrics::set_worker_health(self.url(), self.is_healthy());
         Metrics::set_worker_http2(self.url(), self.http2());
         Metrics::set_worker_cb_state(self.url(), self.circuit_breaker_state().as_int());
     }
 
+    /// Publish the worker's routing state and reason again, whether or not they changed, for an
+    /// address whose series were dropped.
     fn republish_state(&self) {}
 
+    /// The handles this worker's request and engine-load records go through.
     fn metric_handles(&self) -> Option<&WorkerHandles> {
         None
     }
 
+    /// Whether the absolute overload guard currently vetoes this worker.
     fn is_overloaded(&self) -> bool {
         false
     }
@@ -382,6 +446,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         false
     }
 
+    /// Why the liveness tracker vetoes this worker, if it does.
     fn stall_reason(&self) -> Option<StallReason> {
         None
     }
@@ -395,44 +460,68 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         false
     }
 
-    /// The age is that of the last response the gateway read, not the engine's last production, so
-    /// a stream whose reader stopped polling still ages.
+    /// Since the worker's last token or completion, while a stream past its first is open; `None`
+    /// when none is, or the worker does not track it. The age is that of the last response the
+    /// gateway read, not the engine's last production, so a stream whose reader stopped polling
+    /// still ages.
     fn output_silence(&self) -> Option<Duration> {
         None
     }
 
+    /// Ask the health manager to promote the worker now, on the strength of a successful contact,
+    /// instead of at its next scheduled probe.
     fn signal_connected(&self) {}
 
+    /// Close the circuit breaker: a liveness veto was cleared by a contact, so the failures that
+    /// opened it belong to the outage.
     fn reset_circuit_breaker(&self) {}
 
+    /// The worker's health returned: put its open circuit breaker on trial (half-open) now, as its
+    /// timeout would, or forget the failure streak a still-closed breaker banked during the outage.
     fn readmit_circuit_breaker(&self) -> bool {
         false
     }
 
+    /// Time since the worker last became routable; `Duration::MAX` for a worker that does not track
+    /// it (never warming).
     fn admitted_age(&self) -> Duration {
         Duration::MAX
     }
 
+    /// Blocks the worker's index has gained since its current admission, for the warm-up slice;
+    /// `indexed` is what the index holds for it now.
     fn warmup_growth(&self, indexed: usize) -> usize {
         indexed
     }
 
+    /// Gateway time (ms) before which this thin worker, while it has requests in flight, takes no
+    /// further diverted hit; zero for a worker that does not track it.
     fn divert_until_ms(&self) -> u64 {
         0
     }
 
+    /// A hit was diverted to this thin worker; the next one waits until `until_ms` while it has
+    /// anything in flight.
     fn note_diverted(&self, _until_ms: u64) {}
 
+    /// How long ago the worker last answered a prompt with its first token (or a non-streaming
+    /// answer); `None` when it has not or does not track it.
     fn prefill_answered_ago(&self) -> Option<Duration> {
         None
     }
 
+    /// A decode side showed a handoff of this prefill worker's: on the parallel dispatch shape, its
+    /// first output, which the decode engine produces from the KV the worker handed off.
     fn note_prefill_handoff(&self) {}
 
+    /// How long ago a decode side last showed a handoff of this worker's
+    /// ([`Self::note_prefill_handoff`]); `None` when none has, or the worker does not track it.
     fn prefill_handed_off_ago(&self) -> Option<Duration> {
         None
     }
 
+    /// The worker's health, breaker, load, processed count and vetoes read together, for a
+    /// selection loop that reads them for many workers.
     fn routing_state(&self) -> RoutingState {
         RoutingState {
             healthy: self.is_healthy(),
@@ -444,12 +533,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// A caller keeps a `true` answer for as long as the process's word
-    /// ([`published_word`](crate::runtime::published_word)) stands.
+    /// An implementation that answers `true` moves the process's word
+    /// ([`published_word`](crate::runtime::published_word)) at every change of this answer: a
+    /// caller keeps a `true` for as long as the word stands.
     fn published_available(&self) -> bool {
         false
     }
 
+    /// With no HTTP response, pass the status the client gets (502 for a send error, 504 for a
+    /// timeout).
     fn record_outcome(&self, status_code: u16) {
         // Capacity pushback records no breaker sample: a failure would turn backpressure into
         // unavailability, and a success would close a half-open breaker on a refused request.
@@ -459,75 +551,98 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.record_circuit_breaker_outcome(!self.is_breaker_failure(status_code));
     }
 
+    /// Whether `status_code` counts as a circuit-breaker failure for this worker: a status in its
+    /// `retryable_status_codes` that is not capacity pushback.
     fn is_breaker_failure(&self, status_code: u16) -> bool {
         let resilience = self.resilience();
         resilience.is_retryable_status(status_code) && !resilience.is_capacity_status(status_code)
     }
 
+    /// Get the resolved resilience config for this worker.
     fn resilience(&self) -> &ResolvedResilience;
 
+    /// Get the per-worker HTTP client.
     fn http_client(&self) -> Arc<reqwest::Client>;
 
     /// Must not force a deferred client into existence.
     fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>>;
 
+    /// Strong handle to the worker's engine connection (gRPC or ZMQ), if its lazy connect landed.
     fn engine_connection_if_initialized(&self) -> Option<Arc<dyn EngineConnection>> {
         None
     }
 
+    /// What makes this worker's engine connection: the connector it was built with, when it holds
+    /// one.
     fn engine_connector(&self) -> Option<Arc<dyn EngineConnector>> {
         None
     }
 
+    /// Get the bootstrap hostname for PD mode.
     fn bootstrap_host(&self) -> &str {
         self.metadata().bootstrap_host()
     }
 
+    /// Get the bootstrap port for PD mode.
     fn bootstrap_port(&self) -> Option<u16> {
         self.metadata().bootstrap_port()
     }
 
+    /// Get the base URL without any DP rank suffix.
     fn base_url(&self) -> &str {
         self.metadata().base_url()
     }
 
+    /// Base URL used for worker-directed HTTP requests (inference dispatch, health probes, admin
+    /// calls, native load and metrics scrapes, and label refresh).
     fn http_base_url(&self) -> &str {
         self.base_url()
     }
 
+    /// Join a route before the query of [`Self::http_base_url`] in one allocation.
     fn endpoint_url(&self, route: &str) -> String {
         let base = self.http_base_url();
         http_route_url(base, route)
     }
 
+    /// Whether the router speaks HTTP/2 prior knowledge to this worker.
     fn http2(&self) -> bool {
         self.metadata().http2()
     }
 
+    /// Check if this worker is DP-aware.
     fn is_dp_aware(&self) -> bool {
         self.metadata().is_dp_aware()
     }
 
+    /// Get DP rank if this is a DP-aware worker.
     fn dp_rank(&self) -> Option<usize> {
         self.metadata().dp_rank()
     }
 
+    /// Get DP size if this worker is part of a DP group.
     fn dp_size(&self) -> Option<usize> {
         self.metadata().dp_size()
     }
 
+    /// The KV transfer engine id the worker's engine currently reports: the spec's, unless a
+    /// recovery re-read it (see [`Self::refresh_kv_engine_id`]).
     fn kv_engine_id(&self) -> Option<String> {
         self.metadata().spec.kv_engine_id.clone()
     }
 
+    /// Replace the engine id after a re-read.
     fn refresh_kv_engine_id(&self, _kv_engine_id: Option<String>) -> bool {
         false
     }
 
+    /// Whether the engine id in force has been confirmed by the engine since the worker last
+    /// recovered.
     fn kv_engine_id_confirmed(&self) -> bool {
         true
     }
 
+    /// Record the outcome of a re-read (see [`Self::kv_engine_id_confirmed`]).
     fn set_kv_engine_id_confirmed(&self, _confirmed: bool) {}
 
     /// Any override that edits the body must also override [`Worker::mutates_request`] to return
@@ -536,6 +651,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().prepare_request(req)
     }
 
+    /// Whether [`Worker::prepare_request`] rewrites the body.
     fn mutates_request(&self) -> bool {
         self.metadata().mutates_request()
     }
@@ -546,18 +662,22 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         false
     }
 
+    /// Get the model ID this worker serves.
     fn model_id(&self) -> &str {
         self.metadata().model_id()
     }
 
+    /// Get the priority of this worker (higher value = higher priority).
     fn priority(&self) -> u32 {
         self.metadata().priority()
     }
 
+    /// Get the cost factor of this worker (baseline = 1.0).
     fn cost(&self) -> f32 {
         self.metadata().cost()
     }
 
+    /// Get the default provider type for this worker.
     fn default_provider(&self) -> Option<&ProviderType> {
         self.metadata().default_provider()
     }
@@ -574,22 +694,28 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             .map(|c| c.provider.clone())
     }
 
+    /// Single provider shared by every registered spec card, if non-empty and uniform.
     fn single_spec_provider(&self) -> Option<&ProviderType> {
         shared_card_provider(self.metadata().spec.models.all())
     }
 
+    /// Check if this worker supports a specific model.
     fn supports_model(&self, model_id: &str) -> bool {
         self.metadata().supports_model(model_id)
     }
 
+    /// Get all models this worker can serve.
     fn models(&self) -> Vec<ModelCard> {
         self.metadata().spec.models.all().to_vec()
     }
 
+    /// Whether any of this worker's model cards satisfies `pred`, read without cloning them.
     fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
         self.metadata().spec.models.all().iter().any(pred)
     }
 
+    /// Context window (in tokens) this worker advertises for `model_id`, from the matching model
+    /// card (falling back to the primary card).
     fn context_length(&self, model_id: &str) -> Option<u32> {
         context_length_from(&self.metadata().spec.models, model_id)
     }
@@ -600,14 +726,20 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         // Default: no-op. BasicWorker overrides this.
     }
 
+    /// This worker's engine connection, made on first call: `None` for an HTTP worker, `Some` for
+    /// a gRPC or ZMQ worker.
     async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>>;
 
+    /// The load source an HTTP worker's connector gives ([`EngineConnector::http_load_source`]),
+    /// asked once and kept; `None` for other workers or one without a connector.
     async fn load_source(&self) -> Option<Arc<dyn LoadSource>> {
         None
     }
 
+    /// Release background work owned by this worker instance.
     fn abort_background_tasks(&self) {}
 
+    /// Flush the KV cache on this worker's backend.
     async fn flush_cache(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -634,6 +766,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
+    /// Start a profiling run on this worker's backend.
     async fn start_profile(&self, options: &ProfileOptions) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -667,6 +800,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
+    /// Stop the in-flight profiling run on this worker's backend and export traces.
     async fn stop_profile(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -701,6 +835,8 @@ fn basic_worker<W: Worker + ?Sized>(worker: &W) -> Option<&BasicWorker> {
         .flatten()
 }
 
+/// A worker's HTTP client for an ask that can answer a failure: the client, or why the host built
+/// none for the worker.
 pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<Arc<reqwest::Client>, &str> {
     match basic_worker(worker) {
         Some(basic) => basic.http_client.try_client(),
@@ -708,10 +844,13 @@ pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<Arc<reqwest::Cl
     }
 }
 
+/// Whether `worker`'s `InferencePool` TLS policy guard still matches the active policy; `true`
+/// when it has none.
 pub fn is_tls_policy_current<W: Worker + ?Sized>(worker: &W) -> bool {
     basic_worker(worker).is_none_or(|basic| basic.http_client.is_policy_current())
 }
 
+/// Return a clone of `worker`'s attached live `InferencePool` TLS policy guard, if any.
 pub fn tls_policy_guard<W: Worker + ?Sized>(worker: &W) -> Option<PoolTlsPolicyGuard> {
     basic_worker(worker).and_then(|basic| basic.http_client.policy_guard().cloned())
 }
@@ -744,6 +883,7 @@ fn admin_http_client<W: Worker + ?Sized>(
     try_http_client(worker).map_err(|cause| failed(worker.url(), operation, cause.to_string()))
 }
 
+/// Gives a `ConnectionMode` its metric label.
 pub trait ConnectionModeExt {
     fn as_metric_label(&self) -> &'static str;
 }
@@ -754,6 +894,7 @@ impl ConnectionModeExt for ConnectionMode {
     }
 }
 
+/// Gives a `WorkerType` its metric label.
 pub trait WorkerTypeExt {
     fn as_metric_label(&self) -> &'static str;
 }
@@ -764,6 +905,7 @@ impl WorkerTypeExt for WorkerType {
     }
 }
 
+/// Observer of request completions on a worker.
 pub trait RequestCompletionSink: Send + Sync + fmt::Debug {
     fn request_completed(&self, worker: &dyn Worker);
 }
@@ -857,6 +999,10 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
+    /// Operator's raw card from registration (before labels completed it);
+    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
+    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
+    pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 
 impl Clone for BasicWorker {
@@ -889,6 +1035,7 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
+            operator_card: self.operator_card.clone(),
         }
     }
 }
@@ -907,11 +1054,14 @@ impl fmt::Debug for BasicWorker {
 }
 
 impl BasicWorker {
+    /// Keep the live KV state across a metadata update.
     pub fn share_kv_engine_state(&mut self, previous: &BasicWorker) {
         self.kv_engine_id = Arc::clone(&previous.kv_engine_id);
         self.kv_engine_id_unconfirmed = Arc::clone(&previous.kv_engine_id_unconfirmed);
     }
 
+    /// The circuit breaker configuration this worker runs with: the gateway defaults plus its own
+    /// overrides, as resolved at registration.
     pub fn circuit_breaker_config(&self) -> CircuitBreakerConfig {
         self.circuit_breaker.load().config().clone()
     }
@@ -1107,6 +1257,8 @@ impl BasicWorker {
 }
 
 impl BasicWorker {
+    /// How many ZMQ ranks the connected engine routes, while this worker awaits rank discovery and
+    /// there is more than one; else `None`.
     #[cfg(feature = "workflow")]
     pub fn discovered_zmq_ranks(&self) -> Option<usize> {
         if matches!(self.zmq_rank_discovery, ZmqRankDiscovery::AwaitingHandshake) {
@@ -1134,6 +1286,8 @@ impl BasicWorker {
         self.publish_state_under(&self.runtime.load(), false);
     }
 
+    /// Record an outcome on `breaker` only while its circuit is closed, and return whether it was
+    /// recorded.
     pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
         let recorded = breaker.record_outcome_while_closed(success);
         if recorded && breaker.peek_state() == CircuitState::Open {
@@ -1187,6 +1341,7 @@ impl BasicWorker {
         }
     }
 
+    /// Liveness check for a ZMQ worker.
     pub fn zmq_health_check(&self) -> bool {
         // Never drive or cancel the handshake from the probe: model load outlasts the health
         // timeout, and cancelling would rebind the sockets on every probe.
@@ -1209,10 +1364,12 @@ impl BasicWorker {
         false
     }
 
+    /// The explicit HTTP request base URL override (e.g. SNI origin), if set.
     pub fn http_request_base_url(&self) -> Option<&str> {
         self.http_request_base_url.as_deref()
     }
 
+    /// Live `InferencePool` TLS policy guard attached to this worker's HTTP client, if any.
     pub fn http_client_policy_guard(&self) -> Option<&PoolTlsPolicyGuard> {
         self.http_client.policy_guard()
     }
@@ -1887,6 +2044,7 @@ impl Worker for BasicWorker {
                         reason: NO_ENGINE_CONNECTOR.to_string(),
                     });
                 }
+                // A worker with its health check disabled has no probe to start the driver.
                 self.spawn_zmq_connect_driver(&cell);
                 Err(WorkerError::ConnectionFailed {
                     url: self.metadata.spec.url.clone(),

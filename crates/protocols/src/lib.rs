@@ -1,5 +1,3 @@
-// Protocol definitions and validation for various LLM APIs.
-
 // These worker-crate types are re-exported to keep the paths they had here.
 #[doc(inline)]
 pub use smg_worker::{model_card, model_type, worker, UNKNOWN_MODEL_ID};

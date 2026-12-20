@@ -5,6 +5,7 @@ fn digest(hex_text: &str) -> Digest32 {
     hex(hex_text).try_into().expect("32 bytes")
 }
 
+// The SGLang router's published vectors (`experimental/sgl-router/src/state/kv_events/hash.rs`).
 #[test]
 fn sglang_reproduces_the_published_vectors() {
     let ints = |tokens: &[u32], page| -> Vec<i64> {
@@ -56,6 +57,7 @@ fn sglang_salted_and_bigram_chains() {
     assert_eq!(sglang_event_int(&bigram), -638950109823820341);
 }
 
+// vLLM's `hash_block_tokens` with `sha256_cbor` at 0c16eee3f1, under cbor2, PYTHONHASHSEED unset.
 #[test]
 fn vllm_reproduces_the_reference_run() {
     assert_eq!(

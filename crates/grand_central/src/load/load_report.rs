@@ -193,8 +193,11 @@ pub(crate) fn report_samples(
     changed
 }
 
-/// A row has a value only where every rank states the name under one unit; a value is sampled at
-/// its entry's instant, less its own age where stated.
+/// `columns` must stand in name order, as [`AppliedSpec::signal_columns`] gives them: a name is
+/// found by binary search. A row has a value only where every rank states the name under one
+/// unit; a value is sampled at its entry's instant, less its own age where stated.
+///
+/// [`AppliedSpec::signal_columns`]: crate::document::AppliedSpec::signal_columns
 pub fn signal_values(
     report: &WorkerLoadResponse,
     columns: &[SignalColumn],
@@ -247,7 +250,6 @@ pub fn signal_values(
     hand(columns, made, ranks.len() as u32, each);
 }
 
-/// `columns` stand in name order.
 fn column_of(columns: &[SignalColumn], name: &str) -> Option<usize> {
     let found = columns.binary_search_by(|column| column.name().cmp(name));
     found.ok()

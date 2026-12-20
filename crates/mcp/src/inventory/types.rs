@@ -5,6 +5,7 @@ use tokio::time::Instant;
 
 use crate::{annotations::ToolAnnotations, core::config::Tool, tenant::TenantId};
 
+/// Category of a tool for filtering and visibility control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ToolCategory {
     #[default]
@@ -18,6 +19,7 @@ pub enum ToolCategory {
 /// Synthetic `server_key` used by alias entries.
 pub const ALIAS_SERVER_KEY: &str = "alias";
 
+/// Unique tool identifier: `server_key:tool_name`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QualifiedToolName {
     server_key: Arc<str>,
@@ -32,6 +34,7 @@ impl QualifiedToolName {
         }
     }
 
+    /// Parses `server:tool` at the first colon, or `None` when there is no colon.
     pub fn parse(s: &str) -> Option<Self> {
         let (server, tool) = s.split_once(':')?;
         Some(Self::new(server, tool))
@@ -65,6 +68,7 @@ impl<'de> Deserialize<'de> for QualifiedToolName {
     }
 }
 
+/// Target of a tool alias (e.g., `web_search` → `brave:brave_web_search`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AliasTarget {
     pub target: QualifiedToolName,
@@ -86,6 +90,7 @@ impl AliasTarget {
     }
 }
 
+/// How a tool alias rewrites a call's arguments: renames, defaults and overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ArgMapping {
     pub renames: Vec<(String, String)>,
@@ -117,6 +122,7 @@ impl ArgMapping {
     }
 }
 
+/// Tool entry with metadata for approval, caching, and multi-tenancy.
 #[derive(Debug, Clone)]
 pub struct ToolEntry {
     pub qualified_name: QualifiedToolName,

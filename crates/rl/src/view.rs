@@ -4,6 +4,7 @@ use openai_protocol::worker::{ConnectionMode, RuntimeType, WorkerStatus, WorkerT
 
 use crate::calls::RlControlCalls;
 
+/// A snapshot of one registered worker, read from the gateway registry.
 #[derive(Clone)]
 pub struct RlWorkerInfo {
     pub id: String,
@@ -55,8 +56,11 @@ impl fmt::Debug for RlWorkerInfo {
     }
 }
 
+/// Read-only access to the worker registry.
 pub trait RlWorkerView: Send + Sync {
+    /// Every registered worker the view can describe.
     fn list(&self) -> Vec<RlWorkerInfo>;
+    /// One worker by registry UUID; `None` when it is not registered or cannot be described.
     fn get(&self, id: &str) -> Option<RlWorkerInfo>;
 }
 

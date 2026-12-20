@@ -1,5 +1,5 @@
-//! A bar is missed only where no repeat of the head is under it; a middle over the bar with a
-//! repeat under it is suspect, not a failure.
+//! A bar is missed only where no repeat of the head is under it or a repeat of its cell gave no
+//! figure; a middle over the bar with a repeat under it is suspect, not a failure.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

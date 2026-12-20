@@ -1,58 +1,10 @@
 //! Parameters named by an attribute: the events of one `<invoke name="NAME">` block whose
 //! arguments are `<parameter name="KEY">VALUE</parameter>` tags, typed by the request's tools or,
-//! in DeepSeek's DSML and Kimi K3's XTML, by an attribute on the tag.
+//! in DeepSeek's DSML and Kimi K3's XTML, by an attribute on the tag; [`Tags`] spells each family.
 //!
-//! MiniMax M2 writes a call as
-//!
-//! ```text
-//! <invoke name="get_weather">
-//! <parameter name="city">Paris</parameter>
-//! <parameter name="days">3</parameter>
-//! </invoke>
-//! ```
-//!
-//! inside a `<minimax:tool_call>` block that holds one invoke or several, each tag on a line of
-//! its own. MiniCPM5 writes the same shape with its own tags and no block,
-//!
-//! ```text
-//! <function name="weather"><param name="city">Paris</param><param name="days">3</param></function>
-//! ```
-//!
-//! one call after another on lines of their own; dots3 writes M2's tags with a block per call and
-//! every value on a line of its own; DeepSeek V4 and V4.1 write M2's shape in DSML's spelling,
-//!
-//! ```text
-//! <｜DSML｜ invoke name="get_weather">
-//! <｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>
-//! <｜DSML｜ parameter name="days" string="false">3</｜DSML｜ parameter>
-//! </｜DSML｜ invoke>
-//! ```
-//!
-//! inside a `<｜DSML｜ calls>` block; Kimi K3 writes it in XTML, every tag an `<|open|>` or
-//! `<|close|>` token, a word and the `<|sep|>` token,
-//!
-//! ```text
-//! <|open|>call tool="get_weather" index="1"<|sep|>
-//! <|open|>argument key="city" type="string"<|sep|>Paris<|close|>argument<|sep|>
-//! <|open|>argument key="days" type="number"<|sep|>3<|close|>argument<|sep|>
-//! <|close|>call<|sep|>
-//! ```
-//!
-//! without the newlines, which stand here for the reader. The engine's table owns the block's and
-//! the invoke's markers ([`formats::minimax_m2`], [`formats::minicpm5`], [`formats::dots3`],
-//! [`formats::deepseek_v4_1`], [`formats::kimi_k3`]): it enters this assembler at `<invoke name="`
-//! (`<function name="`, `<|open|>call tool="`) and leaves it at the invoke's closing tag, so the
-//! assembler starts inside the function's name and never sees that tag; the engine hands it the
-//! tag's bytes as the call's end. Between those two the assembler reads the parameter tags
-//! itself, in the family's spelling ([`Tags`]).
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
-//!
-//! [`formats::minimax_m2`]: crate::formats::minimax_m2()
-//! [`formats::minicpm5`]: crate::formats::minicpm5()
-//! [`formats::dots3`]: crate::formats::dots3()
-//! [`formats::deepseek_v4_1`]: crate::formats::deepseek_v4_1()
-//! [`formats::kimi_k3`]: crate::formats::kimi_k3()
+//! The engine's table owns the block's and the invoke's markers: it enters this assembler at
+//! `<invoke name="` (`<function name="`, `<|open|>call tool="`) and leaves it at the invoke's
+//! closing tag, whose bytes it hands over as the call's end.
 
 use std::borrow::Cow;
 
@@ -80,6 +32,7 @@ const STRING_TRUE: &str = " string=\"true\"";
 const STRING_FALSE: &str = " string=\"false\"";
 const TYPES: [&str; 6] = ["string", "number", "boolean", "null", "array", "object"];
 
+/// Where a value's type comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typing {
     Declared,
@@ -87,6 +40,7 @@ pub enum Typing {
     TypeAttribute,
 }
 
+/// What ends a call tag's or a parameter tag's tail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagEnd {
     Angle,
@@ -102,6 +56,8 @@ impl TagEnd {
     }
 }
 
+/// How a family spells the syntax: its parameter and invoke tags, where a value's type comes from,
+/// and how the template frames the tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tags {
     pub parameter_open: &'static str,
@@ -117,16 +73,17 @@ pub struct Tags {
     pub before_block: &'static str,
     pub tag_end: TagEnd,
     pub indexed_calls: bool,
-    /// A tail held at the model's stop that begins with one of these tokens is a tag the end cut
+    /// A tail held at the call's end that begins with one of these tokens is a tag the end cut
     /// short, never the model's text, and is dropped.
     pub structural_tokens: &'static [&'static str],
     pub(crate) stuttered_marker: Option<&'static str>,
-    /// One serving engine's parser for DSML reads an invoke whose arguments are one JSON object in
-    /// place of the parameter tags.
+    /// Whether the arguments may be one JSON object in place of the parameter tags, as one serving
+    /// engine's parser for DSML reads an invoke.
     pub json_arguments: bool,
 }
 
 impl Tags {
+    /// MiniMax M2's: `<parameter name="…">`, `</parameter>` and `</invoke>`, no CDATA.
     pub const MINIMAX_M2: Self = Self {
         parameter_open: "<parameter name=\"",
         parameter_close: "</parameter>",
@@ -143,6 +100,8 @@ impl Tags {
         stuttered_marker: None,
         json_arguments: false,
     };
+    /// Step 3's: `<steptml:parameter name="…">`, `</steptml:parameter>` and
+    /// `</steptml:invoke><｜tool_call_end｜>`, nothing before the block; otherwise MiniMax M2's.
     pub const STEPTML: Self = Self {
         parameter_open: "<steptml:parameter name=\"",
         parameter_close: "</steptml:parameter>",
@@ -159,6 +118,7 @@ impl Tags {
         stuttered_marker: None,
         json_arguments: false,
     };
+    /// dots3's: MiniMax M2's tags, a block around each call, every value on a line of its own.
     pub const DOTS3: Self = Self {
         parameter_open: "<parameter name=\"",
         parameter_close: "</parameter>",
@@ -175,6 +135,8 @@ impl Tags {
         stuttered_marker: None,
         json_arguments: false,
     };
+    /// MiniCPM5's: `<param name="…">`, `</param>` and `</function>`, a value a CDATA section when
+    /// it holds `<`, `&` or a newline.
     pub const MINICPM5: Self = Self {
         parameter_open: "<param name=\"",
         parameter_close: "</param>",
@@ -191,6 +153,8 @@ impl Tags {
         stuttered_marker: None,
         json_arguments: false,
     };
+    /// DeepSeek's DSML: `<｜DSML｜ parameter name="…" string="…">` tags each on a line of its own,
+    /// the value typed by its `string` attribute, or the arguments as one JSON object.
     pub const DSML: Self = Self {
         parameter_open: "<｜DSML｜ parameter name=\"",
         parameter_close: "</｜DSML｜ parameter>",
@@ -207,6 +171,8 @@ impl Tags {
         stuttered_marker: None,
         json_arguments: true,
     };
+    /// DeepSeek's DSML as V4 spells it, with no space after the sentinel
+    /// (`<｜DSML｜parameter name="…" string="…">`); otherwise [`Self::DSML`].
     pub const DSML_V4: Self = Self {
         parameter_open: "<｜DSML｜parameter name=\"",
         parameter_close: "</｜DSML｜parameter>",
@@ -223,6 +189,8 @@ impl Tags {
         stuttered_marker: None,
         json_arguments: true,
     };
+    /// Kimi K3's XTML: `<|open|>argument key="…" type="…"<|sep|>` tags, the value typed by its
+    /// `type` attribute, the call tag carrying the model's index.
     pub const XTML: Self = Self {
         parameter_open: "<|open|>argument key=\"",
         parameter_close: "<|close|>argument<|sep|>",
@@ -265,6 +233,7 @@ impl Tags {
     }
 }
 
+/// The events of one invoke, from the bytes after `<invoke name="`.
 #[derive(Clone, Debug)]
 pub struct Assembler {
     id: String,
@@ -273,16 +242,14 @@ pub struct Assembler {
     object: Object,
     stage: Stage,
     json: Option<Box<named_arguments::Object>>,
-    /// Held as a boxed `str` so the assembler stays the size it was: the word a `String` keeps for
-    /// its capacity is the reader's above.
     function: Option<Box<str>>,
     released: bool,
     /// A call in which the syntax refused bytes is no whole call, and nothing is made up for its
     /// close; a stuttered marker right before a parameter opener does not refuse it.
     refused: bool,
     marker_held: Option<&'static str>,
-    /// The brace leaves at the call's end, with any refused bytes if something was refused after
-    /// the object, so a call with refused bytes has no whole arguments.
+    /// A whole JSON object's closing brace, held: it leaves at the call's end, or with bytes the
+    /// syntax refuses after the object, so that such a call has no whole arguments.
     close_held: bool,
     done: bool,
     /// The buffer the events of a piece the scanner held fill before they go out owned
@@ -325,7 +292,7 @@ enum Cdata {
 }
 
 impl Assembler {
-    /// An assembler positioned just after the invoke tag's `name="`.
+    /// An assembler positioned just after the quote that opens the call's name in its tag.
     pub fn new(index: u32, id: impl Into<String>, tags: Tags) -> Self {
         Self {
             id: id.into(),
@@ -349,10 +316,14 @@ impl Assembler {
         self.function.is_some()
     }
 
+    /// The invoke's closing tag in the family's spelling: the one terminal a started call's end
+    /// carries.
     pub fn invoke_close(&self) -> &'static str {
         self.tags.invoke_close
     }
 
+    /// The invoke's end: `terminal` is the closing tag the engine read (its bytes go into
+    /// `ToolCallEnd`), or nothing when the block ended another way.
     pub fn close(mut self, terminal: &str, out: &mut Events) {
         if self.done {
             return;
@@ -466,9 +437,9 @@ impl Assembler {
         };
         let section_closed = value.cdata == Cdata::Done;
         let mut text = self.take_held();
-        // A held start of the closing tag is a tag the end cut short, never the value's text; a
-        // held start of the opening tag, or a strict prefix of a special token, is the value's
-        // text.
+        // A held tail after a closed section, one that begins with a structural token, or, where
+        // tags are text, a start of the closing tag is a tag the end cut short; anything else
+        // held is the value's text.
         let tail = self.scanner.set_aside();
         let mut cut_tag = None;
         if !tail.is_empty() {
@@ -523,6 +494,7 @@ impl Assembler {
         cut_tag
     }
 
+    /// The stream's stop inside the invoke: the model's own end of output, not a cut.
     pub fn stop(mut self, as_marker: bool, out: &mut Events) {
         if self.done {
             return;

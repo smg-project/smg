@@ -21,6 +21,7 @@ use super::{
     provider::Roles,
 };
 
+/// The selected worker-discovery provider, resolved for the running host.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum RuntimeDiscoveryConfig {
@@ -175,6 +176,7 @@ fn consul_runtime(
     Err(not_built("Consul", "consul"))
 }
 
+/// Start the selected provider's discovery task.
 pub async fn start_service_discovery(
     config: RuntimeDiscoveryConfig,
     host: Arc<dyn DiscoveryHost>,

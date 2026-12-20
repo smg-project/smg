@@ -204,8 +204,8 @@ fn clock() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
-/// The three tests copy the conditions the worker crate's health loop puts ahead of the engine-id
-/// read and must change with them; a leader's owed read is not replicated.
+/// The three checks copy those the worker crate's health loop puts ahead of the engine-id read
+/// and must change with them; a leader's owed read is not replicated.
 fn owe_engine_ids(registry: &WorkerRegistry<Members>) {
     for worker in registry.get_all() {
         let spec = &worker.metadata().spec;
@@ -217,8 +217,8 @@ fn owe_engine_ids(registry: &WorkerRegistry<Members>) {
     }
 }
 
-/// Due at once if the grid's last point is at or after `served`, else at its next point; `None` for
-/// a zero interval.
+/// Due at once if the last whole interval after `admitted` ended at or after `served`, else at the
+/// next one's end; `None` for a zero interval.
 fn first_due(
     now: Instant,
     served: Instant,

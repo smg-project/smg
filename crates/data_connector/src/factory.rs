@@ -86,6 +86,8 @@ pub fn redacted_url(url: &str) -> String {
     }
 }
 
+/// Create the storage handles of the configured history backend, or an error message when the
+/// configuration is invalid or the backend cannot be set up.
 pub async fn create_storage(config: StorageFactoryConfig<'_>) -> Result<StorageBundle, String> {
     let bundle = match config.backend {
         HistoryBackend::Memory => {

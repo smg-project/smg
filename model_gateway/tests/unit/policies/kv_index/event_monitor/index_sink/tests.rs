@@ -1,7 +1,16 @@
-use smg_grpc_client::common_proto::{KvBlock, KvBlocksStored, KvCacheEvent, KvSnapshotChunk};
-use smg_worker::kv_events::{batch_facts, batch_rank};
+use std::time::Duration;
 
-use super::*;
+use openai_protocol::worker::ConnectionMode;
+use smg_grpc_client::common_proto::{KvBlock, KvBlocksStored, KvCacheEvent, KvSnapshotChunk};
+use smg_worker::{
+    identity::basic::Worker,
+    kv_events::{batch_facts, batch_rank, KvEventCollector, SubscriptionKind},
+};
+
+use super::{super::IndexHost, *};
+use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+mod connection_reset;
 
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     KvEventBatch {
@@ -49,7 +58,6 @@ fn applied(sink: &IndexSink, id: RowId, rank: u16) -> Option<u64> {
     sink.cursor(id, rank).map(|cursor| cursor.applied)
 }
 
-/// Reopening the same worker creates a new row that accepts any first sequence.
 #[test]
 fn a_removed_worker_leaves_no_cursor_and_starts_from_nothing_when_added_again() {
     let (index, sink, _row, id) = opened(None);
@@ -98,7 +106,6 @@ fn a_removed_worker_leaves_no_cursor_and_starts_from_nothing_when_added_again() 
     assert_eq!(applied(&sink, next, 0), Some(3));
 }
 
-/// A subscription resumes from the last applied sequence even while replay is pending.
 #[test]
 fn the_cursor_stands_across_a_reconnect_and_starts_over_at_a_resync() {
     let (index, sink, _row, id) = opened(None);
@@ -134,7 +141,6 @@ fn the_cursor_stands_across_a_reconnect_and_starts_over_at_a_resync() {
     assert_eq!(index.current_size(), 0);
 }
 
-/// A resync naming a different rank leaves a pinned row alone.
 #[test]
 fn a_resync_checks_its_rank_and_an_abandoned_snapshot_keeps_its_blocks() {
     let (index, sink, _row, id) = opened(Some(1));
@@ -166,7 +172,6 @@ fn a_resync_checks_its_rank_and_an_abandoned_snapshot_keeps_its_blocks() {
     assert_eq!(index.current_size(), 0);
 }
 
-/// Abandoning a malformed snapshot resets every cursor even if the sink saw it as complete.
 #[test]
 fn an_abandoned_snapshot_resets_cursors_after_the_sink_closed_its_snapshot() {
     let (index, sink, _row, id) = opened(None);
@@ -193,7 +198,6 @@ fn an_abandoned_snapshot_resets_cursors_after_the_sink_closed_its_snapshot() {
     );
 }
 
-/// The sink clears on the first chunk's batch.
 #[test]
 fn a_snapshots_start_said_ahead_changes_nothing_by_itself() {
     let (index, sink, _row, id) = opened(None);
@@ -208,7 +212,6 @@ fn a_snapshots_start_said_ahead_changes_nothing_by_itself() {
     assert_eq!(index.current_size(), blocks);
 }
 
-/// A task panic can drop the row without removing the worker.
 #[test]
 fn a_row_dropped_without_a_removal_leaves_its_blocks() {
     let (index, sink, row, id) = opened(None);
@@ -222,8 +225,6 @@ fn a_row_dropped_without_a_removal_leaves_its_blocks() {
     assert_ne!(index.current_size(), 0);
 }
 
-/// At dispatch, the removal job must take the collector's hold on the row so it can still
-/// remove the blocks if the task is aborted before the job runs.
 #[test]
 fn a_dispatched_removal_holds_its_row_past_its_task() {
     let (index, sink, row, id) = opened(None);
@@ -239,8 +240,6 @@ fn a_dispatched_removal_holds_its_row_past_its_task() {
     assert_eq!(sink.rows.len(), 0, "the row went with the job's hold");
 }
 
-/// `Applied` means the cursor took the batch. Even an unindexed rank's stored block can
-/// confirm the model's block size.
 #[test]
 fn the_outcome_says_whether_the_cursor_took_the_batch() {
     let (index, sink, _row, id) = opened(Some(1));
@@ -252,7 +251,6 @@ fn the_outcome_says_whether_the_cursor_took_the_batch() {
     assert_eq!(admit(&sink, id, &other), BatchOutcome::Skipped);
 }
 
-/// Registration can seed a size but cannot override one learned from stored blocks.
 #[test]
 fn a_registrations_block_size_is_provisional() {
     let (_index, sink, _row, id) = opened(None);
@@ -268,8 +266,6 @@ fn a_registrations_block_size_is_provisional() {
     assert_eq!(sink.block_size("m"), Some(16));
 }
 
-/// Discarding a degraded row zeroes `smg_kv_event_degraded_ranks` so a reopened feed
-/// receiving healthy sequential batches does not retain the stale count.
 #[test]
 fn removing_a_degraded_row_resets_degraded_ranks_before_reopen() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -295,7 +291,6 @@ fn removing_a_degraded_row_resets_degraded_ranks_before_reopen() {
             admit(&sink, id, &stored(1, 1_000, Some(0))),
             BatchOutcome::Applied
         );
-        // Skipping seq 2 starts gap recovery; failing to replay seq 2 after reconnect degrades rank 0.
         assert_eq!(
             admit(&sink, id, &stored(3, 2_000, Some(0))),
             BatchOutcome::Gap {
@@ -335,8 +330,6 @@ fn removing_a_degraded_row_resets_degraded_ranks_before_reopen() {
     });
 }
 
-/// One engine row indexes all four attached DP ranks with zero `other_rank` drops,
-/// guards resyncs, isolates member removals, and flags late-joining ranks for resync.
 #[test]
 fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -350,7 +343,6 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
         sink.prepare_engine(engine);
-        // Rank 1 enrolled while engine row is pending; ranks 2 & 3 enrolled after open.
         assert!(!sink.enroll_member(engine, &urls[1], Some(1)));
         let _row = sink
             .open(Arc::clone(&index), "m", engine, &urls[0], Some(0), true)
@@ -375,7 +367,6 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             "no other_rank drops across four attached ranks"
         );
 
-        // Resync guards against unattached ranks and resets the whole row for an attached rank.
         sink.resync(id, Some(9), ResyncReason::DataLoss);
         for url in &urls {
             let wid = index.worker_id(url).unwrap();
@@ -387,7 +378,6 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             assert_eq!(index.worker_block_count(wid), 0, "rank {rank} cleared");
         }
 
-        // Re-populate rank 3 so snapshot chunk 0 proves it clears all ranks before chunk 0 & 1 populate 0 and 2.
         assert_eq!(
             admit(&sink, id, &stored(2, 4_000, Some(3))),
             BatchOutcome::Applied
@@ -397,7 +387,6 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             1
         );
 
-        // Snapshot chunk 0 clears all ranks, then chunk 0 & 1 populate ranks 0 and 2.
         let chunk0 = KvEventBatch {
             snapshot: Some(KvSnapshotChunk {
                 index: 0,
@@ -431,8 +420,6 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             0
         );
 
-        // Removing rank 2 evicts only rank 2; a later batch for rank 2 moves its cursor
-        // so re-enrolling rank 2 asks the collector to resync (`true`).
         sink.remove_member(engine, &urls[2]);
         assert!(index.worker_id(&urls[2]).is_none());
         assert_eq!(
@@ -456,11 +443,8 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
     });
 }
 
-/// Unranked batches route to rank 0 on shared rows: rank 0 joining after an unranked
-/// batch requests a resync, while an upper rank joining after one does not.
 #[test]
 fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_rank_does_not() {
-    // Carrier is rank 1; unranked batch moves cursor 0 without entering rank 1's index, so late-joining rank 0 resyncs.
     let engine_a = "grpc://dp-unranked-a:9000";
     let a0 = format!("{engine_a}@0");
     let a1 = format!("{engine_a}@1");
@@ -485,7 +469,6 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
         "rank 0 joining after unranked batches moved cursor 0 must request resync"
     );
 
-    // Carrier is rank 0; unranked batch belongs to rank 0, so late-joining rank 1 does not resync.
     let engine_b = "grpc://dp-unranked-b:9000";
     let b0 = format!("{engine_b}@0");
     let b1 = format!("{engine_b}@1");
@@ -576,8 +559,6 @@ fn series_value(
         .and_then(|value| value.parse().ok())
 }
 
-/// On a shared row, an unranked seq-1 restart routes strictly to rank 0 and must not
-/// erase a sibling rank's fresh post-restart block or reset its cursor.
 #[test]
 fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_blocks() {
     let engine = "grpc://dp-restart:9000";
@@ -601,7 +582,6 @@ fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_b
         admit(&sink, id, &stored(5, 2_000, Some(1))),
         BatchOutcome::Applied
     );
-    // Rank 1 restarts at seq 1 and stores fresh block 3_000.
     assert_eq!(
         admit(&sink, id, &stored(1, 3_000, Some(1))),
         BatchOutcome::Applied
@@ -615,7 +595,6 @@ fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_b
         .collect();
     assert_eq!(rank1_after_restart.len(), 1);
 
-    // Unranked seq 1 triggers rank 0's restart and must leave rank 1 untouched.
     assert_eq!(
         admit(&sink, id, &stored(1, 4_000, None)),
         BatchOutcome::Applied
@@ -639,9 +618,6 @@ fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_b
     );
 }
 
-/// Removing a rank after batches were admitted and immediately re-enrolling it with
-/// no intervening batch must still request a resync, without leaking a detached
-/// rank's pending replay gap onto the carrier on a later stream resync.
 #[test]
 fn a_rank_rejoining_immediately_after_removal_requests_resync() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -698,8 +674,6 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
             "immediate rejoin after a seq-0 batch must request resync"
         );
 
-        // Detach rank 2 again with a pending gap; a subsequent stream resync must not
-        // fold rank 2's dropped replay onto rank 0.
         assert_eq!(
             admit(&sink, id, &stored(6, 4_000, Some(2))),
             BatchOutcome::Gap {
@@ -721,8 +695,6 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
     });
 }
 
-/// On a shared row, an unranked gap and ranked-0 recovery affect only rank 0's
-/// degraded gauge and never leave a sibling's gauge stuck above zero.
 #[test]
 fn an_unranked_gap_and_ranked_zero_recovery_leave_no_stuck_sibling_degraded_gauge() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -790,8 +762,6 @@ fn an_unranked_gap_and_ranked_zero_recovery_leave_no_stuck_sibling_degraded_gaug
     });
 }
 
-/// On a shared row, an unranked restart on rank 0 must not aggregate a sibling's
-/// pending replay gap onto the carrier; each rank charges its own misses and resync.
 #[test]
 fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -831,7 +801,6 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
                 received: 6
             }
         );
-        // Unranked seq 1 restarts only rank 0 (which has 0 pending batches).
         assert_eq!(
             admit(&sink, id, &stored(1, 4_000, None)),
             BatchOutcome::Applied
@@ -862,7 +831,6 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
             })
         );
 
-        // Rank 1's own restart (seq 1 < cursor 2) charges its 3 pending batches and resync to rank 1.
         assert_eq!(
             admit(&sink, id, &stored(1, 5_000, Some(1))),
             BatchOutcome::Applied
@@ -894,9 +862,6 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
     });
 }
 
-/// A shared row opened with a nonzero carrier routes unranked batches strictly to rank 0
-/// from batch 0, so its own ranked blocks survive an upper rank joining without resync;
-/// a standalone row (`shared = false`) is never lazily promoted.
 #[test]
 fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_promote() {
     let engine = "grpc://dp-nonzero-unranked:9000";
@@ -934,7 +899,6 @@ fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_
         "rank 1's block stays intact when rank 2 joins"
     );
 
-    // Standalone rows stay unshared and ignore member enrollment.
     let solo_engine = "grpc://solo-no-promote:9000";
     let solo1 = format!("{solo_engine}@1");
     let solo2 = format!("{solo_engine}@2");
@@ -953,9 +917,6 @@ fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_
         .is_none());
 }
 
-/// A rank whose batch arrived on a shared row still requests a resync when it joins
-/// after a stream resync resets its cursor in place, and enrolling a sibling preserves
-/// attached ranks' pending replays so a refused resume counts their missed batches.
 #[test]
 fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_replays() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -994,7 +955,6 @@ fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_
                 received: 4
             }
         );
-        // Enrolling rank 2 leaves rank 0's pending replay intact for OUT_OF_RANGE accounting.
         assert!(!sink.enroll_member(engine, &rank2, Some(2)));
         sink.resync(id, Some(0), ResyncReason::OutOfRange);
         assert_eq!(
@@ -1018,8 +978,6 @@ fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_
     });
 }
 
-/// Detaching a rank with a pending gap must not cause the retried or later skipped
-/// batches of that rank to request another engine-wide replay or charge the carrier.
 #[test]
 fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -1083,8 +1041,6 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
     });
 }
 
-/// Detaching rank 0 cancels any pending replay without resetting rank 0's live sequence,
-/// so a reconnect before another rank-0 batch still resumes with a nonzero cursor.
 #[test]
 fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay() {
     let engine = "grpc://dp-detach-rank0:9000";
@@ -1135,8 +1091,6 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
     );
 }
 
-/// On a shared row, an unattached rank skips stale duplicates without rewinding its cursor
-/// and detects restarts on reconnect, while still suppressing forward-gap replay requests.
 #[test]
 fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -1187,7 +1141,6 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
             "stale batch must not rewind the stream's rank-0 resume cursor"
         );
 
-        // Forward gap on unattached rank advances without requesting replay.
         assert_eq!(
             admit(&sink, id, &stored(15, 5_000, Some(0))),
             BatchOutcome::Applied
@@ -1208,7 +1161,6 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
             "unattached rank forward gap must not request replay"
         );
 
-        // Restart on reconnect moves rank 0's cursor without clearing attached ranks.
         sink.reconnected(id);
         assert_eq!(
             admit(&sink, id, &stored(2, 6_000, Some(0))),
@@ -1224,4 +1176,54 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
             1
         );
     });
+}
+
+/// A stop or a drop that ends an add's task ahead of its first poll leaves no
+/// pending entry of the worker's engine, though no open is left to take it.
+#[tokio::test]
+async fn an_add_ended_ahead_of_its_open_leaves_no_pending_engine() {
+    let mut pending = Vec::new();
+    for stops in [true, false] {
+        let block_sizes = Arc::new(DashMap::new());
+        let host = Arc::new(IndexHost {
+            indexers: Arc::new(DashMap::new()),
+            sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+            block_sizes,
+        });
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:2")
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        assert_eq!(host.sink.engine_rows.lock().len(), 1, "the add's enroll");
+        if stops {
+            collector.stop().await;
+            pending.push(host.sink.engine_rows.lock().len());
+        } else {
+            drop(collector);
+            let mut released = false;
+            for _ in 0..200 {
+                if Arc::strong_count(&host) == 1 {
+                    released = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                released,
+                "timed out waiting until the aborted task lets go of the host"
+            );
+            pending.push(host.sink.engine_rows.lock().len());
+        }
+        assert_eq!(
+            host.sink.next_row.load(Ordering::Relaxed),
+            0,
+            "the task ended ahead of any open"
+        );
+    }
+    assert_eq!(pending, [0, 0], "behind a stop, and behind a drop");
 }

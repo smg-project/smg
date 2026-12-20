@@ -30,9 +30,11 @@ pub mod proto {
     tonic::include_proto!("trtllm");
 }
 
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, TrtllmServiceClient>;
 
+/// gRPC client for TensorRT-LLM service.
 #[derive(Clone)]
 pub struct TrtllmServiceClient {
     client: proto::trtllm_service_client::TrtllmServiceClient<Channel>,
@@ -79,6 +81,7 @@ impl TrtllmServiceClient {
     }
 
     crate::impl_get_tokenizer!();
+    /// `GetLoads`: the engine's load per data-parallel rank.
     pub async fn get_loads(
         &self,
         include: Vec<String>,
@@ -96,6 +99,7 @@ impl TrtllmServiceClient {
 
     crate::impl_subscribe_kv_events!();
 
+    /// Build a TensorRT-LLM GenerateRequest from OpenAI ChatCompletionRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -119,6 +123,7 @@ impl TrtllmServiceClient {
         )
     }
 
+    /// [`Self::build_generate_request_from_chat`] without a receiver.
     pub fn build_generate_request_from_chat_parts(
         request_id: String,
         body: &ChatCompletionRequest,
@@ -164,6 +169,7 @@ impl TrtllmServiceClient {
         Ok(grpc_request)
     }
 
+    /// Build a basic GenerateRequest from the GenerateRequest spec.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -178,6 +184,7 @@ impl TrtllmServiceClient {
         Self::build_plain_generate_request_parts(request_id, body, original_text, token_ids)
     }
 
+    /// [`Self::build_plain_generate_request`] without a receiver.
     pub fn build_plain_generate_request_parts(
         request_id: String,
         body: &GenerateRequest,
@@ -346,6 +353,7 @@ impl TrtllmServiceClient {
         }
     }
 
+    /// Build a GenerateRequest from CreateMessageRequest (Anthropic Messages API)
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"

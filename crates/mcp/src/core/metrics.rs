@@ -198,6 +198,7 @@ pub struct MetricsSnapshot {
 }
 
 impl MetricsSnapshot {
+    /// Percentage of completed calls that succeeded, or 100 when no call has completed.
     pub fn success_rate(&self) -> f64 {
         let completed = self.successful_calls + self.failed_calls;
         if completed == 0 {
@@ -207,6 +208,7 @@ impl MetricsSnapshot {
         }
     }
 
+    /// Percentage of approval decisions that granted the call, or 100 when there were none.
     pub fn approval_rate(&self) -> f64 {
         let total = self.approvals_granted + self.approvals_denied;
         if total == 0 {

@@ -4,8 +4,6 @@
 #[cfg(feature = "in-process")]
 use std::{collections::BTreeMap, mem::discriminant, sync::Arc};
 
-#[cfg(doc)]
-use super::BesideAPair;
 use super::{
     profile_index, slot, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
 };
@@ -98,7 +96,8 @@ fn ranges_apart<T: PartialOrd>(one: Option<(T, T)>, other: Option<(T, T)>) -> bo
     one.zip(other).is_some_and(apart)
 }
 
-// These destructure every field, so a new field fails the build until each handles it.
+// asks_nothing, holds, apart_from and sizes_and_bands destructure every field, so a new field fails
+// the build there; matches_direct and needs read fields by name.
 impl RequestMatch {
     pub(crate) const fn asks_nothing(&self) -> bool {
         let Self {
