@@ -3989,6 +3989,7 @@ struct FlushedEngine {
     unavailable: bool,
     policy_refused: bool,
     unauthenticated: bool,
+    status: Option<tonic::Status>,
     gate: Option<Arc<FlushGate>>,
 }
 
@@ -4030,6 +4031,9 @@ impl EngineConnection for FlushedEngine {
             gate.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
         let n = self.flushes.fetch_add(1, Ordering::SeqCst);
+        if let Some(status) = &self.status {
+            return Err(status.clone());
+        }
         if self.policy_refused {
             let mut status = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
             status.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
@@ -4896,6 +4900,164 @@ async fn a_grpc_dp_engine_falls_back_past_a_local_policy_refusal() {
         [
             "grpc://policy-refused:9000@0",
             "grpc://policy-refused:9000@1"
+        ]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    let mut unrelated_source = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+    unrelated_source.set_source(Arc::new(std::io::Error::other("keep-alive timed out")));
+    for (case, status) in [
+        (
+            "same text without marker",
+            tonic::Status::unavailable(STALE_POOL_TLS_POLICY),
+        ),
+        ("same text with unrelated source", unrelated_source),
+    ] {
+        let rank0 = FlushedEngine {
+            status: Some(status),
+            ..Default::default()
+        };
+        let rank1 = FlushedEngine::default();
+        let neg_reg = WorkerRegistry::new();
+        for (rank, engine, key) in [(0, &rank0, "key-0"), (1, &rank1, "key-1")] {
+            let worker = BasicWorkerBuilder::new("grpc://policy-spoof:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(rank, 2)
+                .api_key(key)
+                .engine_connection(engine.clone())
+                .build();
+            neg_reg.register(Arc::new(worker)).unwrap();
+        }
+        let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&neg_reg).await;
+        assert_eq!(
+            (rank0.flushes(), rank1.flushes()),
+            (1, 0),
+            "{case}: must stay terminal and never retry sibling"
+        );
+        assert!(result.successful.is_empty() && flushed.is_empty());
+        assert_eq!(result.failed.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector_and_key() {
+    #[derive(Debug)]
+    struct KeyedAuthConnector {
+        stale_connects: AtomicUsize,
+        fresh_connects: AtomicUsize,
+        stale_engine: FlushedEngine,
+        fresh_engine: FlushedEngine,
+    }
+
+    #[async_trait]
+    impl EngineConnector for KeyedAuthConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("connect_grpc_with expected".to_string())
+        }
+
+        async fn connect_grpc_with(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            match dial.api_key() {
+                Some("fresh-key") => {
+                    self.fresh_connects.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(self.fresh_engine.clone()))
+                }
+                _ => {
+                    self.stale_connects.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(self.stale_engine.clone()))
+                }
+            }
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let stale_only = Arc::new(KeyedAuthConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        stale_engine: FlushedEngine {
+            unauthenticated: true,
+            ..Default::default()
+        },
+        fresh_engine: FlushedEngine::default(),
+    });
+    let stale_reg = WorkerRegistry::new();
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new("grpc://stale-dial-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key("stale-key")
+            .engine_connector(Arc::clone(&stale_only) as Arc<dyn EngineConnector>)
+            .build();
+        stale_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&stale_reg).await;
+    assert_eq!(
+        (
+            stale_only.stale_connects.load(Ordering::SeqCst),
+            stale_only.stale_engine.flushes()
+        ),
+        (1, 1),
+        "identical uninitialized connector and key must not dial or resend auth failure per rank"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "grpc://stale-dial-auth:9000@0");
+    assert_eq!(failed[1].0, "grpc://stale-dial-auth:9000@1");
+
+    let mixed_keys = Arc::new(KeyedAuthConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        stale_engine: FlushedEngine {
+            unauthenticated: true,
+            ..Default::default()
+        },
+        fresh_engine: FlushedEngine::default(),
+    });
+    let mixed_reg = WorkerRegistry::new();
+    for (rank, key) in [(0, "stale-key"), (1, "stale-key"), (2, "fresh-key")] {
+        let worker = BasicWorkerBuilder::new("grpc://mixed-dial-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 3)
+            .api_key(key)
+            .engine_connector(Arc::clone(&mixed_keys) as Arc<dyn EngineConnector>)
+            .build();
+        mixed_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&mixed_reg).await;
+    assert_eq!(
+        (
+            mixed_keys.stale_connects.load(Ordering::SeqCst),
+            mixed_keys.stale_engine.flushes(),
+            mixed_keys.fresh_connects.load(Ordering::SeqCst),
+            mixed_keys.fresh_engine.flushes(),
+        ),
+        (1, 1, 1, 1),
+        "rank 1 with same stale key skips dial while rank 2 with fresh key dials and succeeds"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        [
+            "grpc://mixed-dial-auth:9000@0",
+            "grpc://mixed-dial-auth:9000@1",
+            "grpc://mixed-dial-auth:9000@2",
         ]
     );
     assert!(result.failed.is_empty(), "{:?}", result.failed);
