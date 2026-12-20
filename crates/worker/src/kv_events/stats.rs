@@ -1,5 +1,3 @@
-//! Per-worker KV event counters read by hosts that render their own metrics recorder.
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use super::port::ResyncReason;
@@ -82,7 +80,6 @@ const fn kv_stream_error_label(code: tonic::Code) -> &'static str {
     }
 }
 
-/// gRPC status code labels in [`KvEventTotals::stream_errors`] order.
 pub const KV_STREAM_ERRORS: [&str; 17] = {
     let mut labels = [""; 17];
     let mut i = 0;
@@ -179,7 +176,6 @@ const _: () = {
     }
 };
 
-/// Snapshot of a worker's KV event counters and availability state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KvEventTotals {
@@ -192,7 +188,6 @@ pub struct KvEventTotals {
     pub stream_errors: [u64; 17],
 }
 
-/// Lock-free per-worker KV event counters owned by `WorkerRuntime`.
 #[derive(Debug, Default)]
 pub(crate) struct KvEventStats {
     events_subscribed: AtomicBool,

@@ -1,11 +1,7 @@
-//! A patch of a standing row: what it merges, what it replaces, and the
-//! bounds of the row it would make.
-
 use super::*;
 
 #[test]
 fn a_patch_merges_the_labels_and_replaces_the_overload_block() {
-    // A label the patch leaves unsaid stays: the patch is merged.
     let mut standing = full().facts;
     standing.labels.insert("zone".to_owned(), "west".to_owned());
     let request = proto::PatchWorkerRequest {
@@ -44,9 +40,6 @@ fn a_patch_merges_the_labels_and_replaces_the_overload_block() {
 
 #[test]
 fn a_patch_that_changes_nothing_is_none_and_a_label_both_set_and_removed_is_refused() {
-    // The row states both thresholds and so does each block below: a
-    // block is compared with the row field by field, whatever the
-    // store's defaults are.
     let mut standing = full().facts;
     standing.overload.waiting_requests = Some(12);
     let stating = |queue_limit| proto::PatchWorkerRequest {
@@ -61,7 +54,6 @@ fn a_patch_that_changes_nothing_is_none_and_a_label_both_set_and_removed_is_refu
     assert_eq!(patch(&stating(12), &standing), Ok(None));
     let empty = proto::PatchWorkerRequest::default();
     assert_eq!(patch(&empty, &standing), Ok(None));
-    // A block that differs in one threshold is the patch's one change.
     let made = patch(&stating(13), &standing).expect("a patch in order");
     assert_eq!(
         made.map(|patch| (patch.labels, patch.overload)),
@@ -166,8 +158,6 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
         );
         assert!(why.contains(&bound.to_string()), "{why}");
     }
-    // The removals' count is read before the list is: past it a patch
-    // is refused by the count, whatever its list holds.
     let both = proto::PatchWorkerRequest {
         labels: [("0".to_owned(), String::new())].into(),
         remove_labels: (0..=LABELS).map(|n| n.to_string()).collect(),
@@ -180,8 +170,6 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
             "a patch removes at most 128 labels"
         ))
     );
-    // The count is of the row the patch would make: a label it removes
-    // makes room for the one it sets.
     let mut crowded = bare.clone();
     crowded.labels = (0..LABELS)
         .map(|n| (n.to_string(), String::new()))
@@ -229,8 +217,6 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
             "a row is at most 16384 bytes on the wire"
         ))
     );
-    // A row at its bound takes a patch of the overload block alone and
-    // stays within it at its widest: the block was weighed so.
     let brim = facts(&weighing(ROW_BYTES), None).expect("a row at its bound");
     let block = proto::PatchWorkerRequest {
         overload: Some(proto::OverloadThresholds {
@@ -253,13 +239,11 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
     });
     widest.incarnation = u64::MAX;
     assert_eq!(widest.encoded_len(), ROW_BYTES);
-    // And the row registers again as it stands, its block stated.
     let again = proto::WorkerSpec {
         overload: block.overload,
         ..weighing(ROW_BYTES)
     };
     assert!(facts(&again, Some(&stated)).is_ok_and(|made| made == stated));
-    // And a label of the same bytes in other letters still fits it.
     let other = keyed(vec![("a".to_owned(), "b".repeat(VALUE_BYTES))]);
     assert!(patch(&other, &stated).is_ok_and(|made| made.is_some()));
 }

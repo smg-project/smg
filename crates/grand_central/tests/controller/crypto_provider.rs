@@ -1,9 +1,5 @@
-//! The controller's bind installs the process crypto provider. One case, in
-//! a test target of its own: a process starts with no provider installed,
-//! and any other bind, listener or client of the process could install one
-//! first. Where a build links one provider, the TLS library takes it by
-//! itself at the first TLS configuration it builds: the install matters to
-//! a build that links two.
+//! The controller's bind installs the process crypto provider; this case has its own test target so
+//! no earlier bind or client installs one first.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -21,8 +17,6 @@ fn listener(name: &str, scopes: &[Scope]) -> Listener {
     Listener::of(name.to_owned(), loopback(), scopes.to_vec(), None)
 }
 
-/// A bind that names no TLS material installs the provider all the same:
-/// the install stands ahead of every listener's material.
 #[tokio::test]
 async fn a_bind_installs_the_process_crypto_provider() {
     assert!(

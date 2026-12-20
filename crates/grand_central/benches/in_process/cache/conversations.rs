@@ -1,14 +1,3 @@
-//! Conversation cells share a prompt head across callers. Set `--decisions` explicitly.
-//! Each caller prepares prompts before timing at about half a kilobyte per decision, so setup
-//! grows with the run. Count instructions by function in both profiles (the engine entry, guard
-//! calls and their callees), or state one `--prepared` in both runs: their setups then cancel.
-//!
-//! The runner supplies block hashes and token IDs. `place` takes IDs and a prompt entry,
-//! and `place_ruled` adds the route rule. The host can lend its sent-prompt tree like the
-//! gateway (`lends`). `recorded` lends neither tree nor placement map. Its hash index lets
-//! the engine read its sent-prefix record for holders and update it after picking. With a
-//! tree index such a turn would do neither. See `indexed` for the cache-event cells.
-
 use std::{
     borrow::Cow,
     hint::black_box,
@@ -26,7 +15,6 @@ use smg_grand_central::engine::{
 
 use super::{indexed, mix, place, ruled, stretch, Host, Run, CALLER_WARM, MODEL};
 
-/// Token counts for the shared head, first prompt, increment per turn and final prompt.
 const HEAD: usize = 32;
 const BEGINS: usize = 1_024;
 const GROWS: usize = 64;
@@ -37,10 +25,8 @@ const TURNS: u64 = ((FULL - BEGINS) / GROWS + 1) as u64;
 static CARRIED: AtomicU64 = AtomicU64::new(0);
 static RETURNED: AtomicU64 = AtomicU64::new(0);
 
-/// `--prepared`: the decisions prompts are prepared for; zero prepares for the run's own.
 static PREPARED: AtomicU64 = AtomicU64::new(0);
 
-/// The conversations the callers prepared, and those `held` put in the index.
 static SAID: AtomicU64 = AtomicU64::new(0);
 static INDEXED: AtomicU64 = AtomicU64::new(0);
 
@@ -52,13 +38,10 @@ pub(super) fn prepares() -> bool {
     PREPARED.load(Ordering::Relaxed) != 0
 }
 
-/// The turns a caller's prompts cover: its untimed ones, then the run's or the prepared.
 fn prepared_for(decisions: u64) -> u64 {
     CALLER_WARM.saturating_add(decisions.max(PREPARED.load(Ordering::Relaxed)))
 }
 
-/// The switch as stated, then what was built: under one `--prepared`, runs of two lengths
-/// report the same conversations.
 pub(super) fn word() -> String {
     let prepared = match PREPARED.load(Ordering::Relaxed) {
         0 => String::new(),
@@ -71,13 +54,11 @@ pub(super) fn word() -> String {
     }
 }
 
-/// Tokens cover the conversation so far. Hashes cover its full prompt.
 pub(super) struct Turn<'a> {
     pub(super) tokens: &'a [u32],
     pub(super) hashes: &'a PromptHashes,
 }
 
-/// The runner and placement call must use the same token key without a cache partition.
 impl PromptEntry for Turn<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         Some(TokenKey::of(Cow::Borrowed(self.tokens), 0))
@@ -90,15 +71,12 @@ pub(super) struct Said {
 }
 
 impl Said {
-    /// A caller's prompts for a run of `decisions`, counted for the run's words.
     pub(super) fn prepared(engine: &InProcess, caller: u64, decisions: u64) -> Self {
         let said = Self::by(engine, caller, prepared_for(decisions));
         SAID.fetch_add(said.hashes.len() as u64, Ordering::Relaxed);
         said
     }
 
-    /// After the common head, disjoint ID ranges prevent conversations from sharing blocks.
-    /// Check the range with `fits` before starting callers.
     fn by(engine: &InProcess, caller: u64, turns: u64) -> Self {
         let conversations = turns.div_ceil(TURNS);
         let first = HEAD as u64 + caller * ids_of(turns);
@@ -117,7 +95,6 @@ impl Said {
         Self { tokens, hashes }
     }
 
-    /// The flag excludes the first turn of each conversation from the return rate.
     pub(super) fn turn(&self, at: u64) -> (Turn<'_>, bool) {
         let (conversation, step) = ((at / TURNS) as usize, (at % TURNS) as usize);
         let prompt = Turn {
@@ -132,9 +109,8 @@ fn ids_of(turns: u64) -> u64 {
     turns.div_ceil(TURNS).saturating_mul((FULL - HEAD) as u64)
 }
 
-/// Check all callers together. A caller that stops alone strands the others and the runner
-/// at the start barrier. Every count saturates: the bench's profile leaves overflow checks
-/// off, and a count that wrapped would pass.
+/// Check all callers together, since a caller that stops alone strands the others at the start
+/// barrier. Counts saturate because the bench profile has overflow checks off.
 pub(super) fn fits(run: &Run) {
     assert!(
         matches!(run.entry.as_str(), "decide_at" | "place" | ruled::ENTRY),
@@ -152,7 +128,6 @@ pub(super) fn fits(run: &Run) {
     );
 }
 
-/// The sent-prompt tree uses one spec block per page and has no cache-event index.
 struct Lends(Arc<TokenTree>);
 
 impl CacheIndexes for Lends {
@@ -169,7 +144,6 @@ impl CacheIndexes for Lends {
     }
 }
 
-/// Install once at engine startup.
 pub(super) fn lends(engine: &InProcess) {
     let page = engine.spec().block_size().max(1) as usize;
     let tree = TokenTree::with_config(page, Default::default());
@@ -178,9 +152,6 @@ pub(super) fn lends(engine: &InProcess) {
         .set_indexes(Arc::new(Lends(Arc::new(tree))));
 }
 
-/// Before the first request, distribute full conversations round-robin, one worker per
-/// conversation, and give all workers the head. For `--holders N` with N positive, store
-/// only the head on the first N workers, capped at the list length.
 pub(super) fn held(run: &Run, engine: &InProcess) {
     let block = engine.spec().block_size().max(1) as usize;
     assert!(block <= HEAD, "the head the prompts share holds a block");
@@ -209,7 +180,6 @@ pub(super) fn caller(host: &Host, start: &Barrier, decisions: u64, caller: u64) 
     turns::<false>(host, start, decisions, caller)
 }
 
-/// Body size requires the placement call (`place::turn_sized`).
 pub(super) fn caller_sized(
     host: &Host,
     start: &Barrier,
@@ -250,7 +220,6 @@ fn turns<const SIZED: bool>(
     timed
 }
 
-/// `return_rate` is the fraction of timed continuations placed on the previous worker.
 pub(super) fn words() -> String {
     let (carried, returned) = (
         CARRIED.load(Ordering::Relaxed),

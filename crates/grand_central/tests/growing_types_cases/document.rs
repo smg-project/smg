@@ -1,6 +1,5 @@
-//! For ten records with no public constructor, external callers can use YAML.
-//! `ProfileSpec::of` and `RoutingKeySpec::of` must work in constants with const arguments
-//! and match YAML containing just the required field (`pick` and `sources`, respectively).
+//! `ProfileSpec::of` and `RoutingKeySpec::of` must work in constants with const arguments and match
+//! YAML containing just the required field.
 
 #![expect(clippy::expect_used, reason = "cases that stop on a broken setup")]
 
@@ -232,7 +231,6 @@ fn bucket_parameters_start_from_their_default_and_take_a_field_by_assignment() {
     assert!(rel_threshold.is_none());
 }
 
-/// The default margin is zero.
 #[test]
 fn a_cost_margin_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut margin = CostMargin::default();
@@ -255,7 +253,6 @@ fn a_matcher_starts_from_its_default_and_takes_a_field_by_assignment() {
     assert_eq!((model.as_str(), tenant), ("a model", None));
 }
 
-/// Overload checks default to enabled without shedding when all workers are vetoed.
 #[test]
 fn an_overload_block_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut overload = OverloadSpec::default();
@@ -274,7 +271,6 @@ fn an_overload_block_starts_from_its_default_and_takes_a_field_by_assignment() {
     assert!(token_usage.is_none());
 }
 
-/// The default names no routing key source.
 #[test]
 fn a_key_source_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut source = KeySourceSpec::default();
@@ -293,7 +289,6 @@ fn a_key_source_starts_from_its_default_and_takes_a_field_by_assignment() {
     );
 }
 
-/// The default binding matches every model through `Match` and names no profile.
 #[test]
 fn a_binding_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut binding = BindingSpec::default();

@@ -1,18 +1,3 @@
-//! Replays transformers 5.18.0 over the recordings in `tests/fixtures/hf/`
-//! (written by `scripts/generate_hf_fixtures.py`) and compares value for
-//! value: same keys in the same order, int vs float kept, floats bit-exact.
-//!
-//! - Loading: a template transformers accepts loads here unless
-//!   `tests/unsupported.tsv` lists it with the reason this crate reports; one
-//!   transformers rejects is rejected here too. Reading takes every template
-//!   transformers accepts, except a pattern with a construct the reader does
-//!   not read.
-//! - Every session of a loaded template: the whole output in one `feed` (the
-//!   final message and the trace of events), every two-way split (every final
-//!   message, and the traces as one digest), and the recorded chunkings.
-//!
-//! `RESPONSE_TEMPLATE_PARITY_REPORT=<path>` writes per-template tallies.
-
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -37,11 +22,8 @@ use smg_response_template::{
     ResponseParser, ResponseTemplate,
 };
 
-/// The transformers release the crate reproduces; the fixtures record the
-/// release they were taken from.
 const TRANSFORMERS_VERSION: &str = "5.18.0";
 
-/// `tests/unsupported.tsv`: template id to the reason this crate refuses it.
 fn unsupported() -> BTreeMap<String, String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unsupported.tsv");
     std::fs::read_to_string(path)
@@ -59,7 +41,6 @@ fn events_json(events: &[Event]) -> Value {
     tag(&serde_json::to_value(events).unwrap())
 }
 
-/// The class transformers raises, or the name of the explicit error.
 fn class(e: &ParseError) -> String {
     match e {
         ParseError::Content { kind, .. } => kind.to_string(),
@@ -81,7 +62,6 @@ fn ends_trace(e: &ParseError) -> bool {
     )
 }
 
-/// The trace of one session, in the generator's format.
 fn run_trace(template: &ResponseTemplate, prefix: &str, tools: &[Value], feeds: &[&str]) -> Value {
     let mut parser = match ResponseParser::new(template, prefix, tools) {
         Ok(p) => p,
@@ -140,11 +120,8 @@ fn load_all() -> Loaded {
     }
 }
 
-/// The committed fixtures are the ones `meta.json` describes: recorded from
-/// this transformers release by the committed generator, with every row.
 #[test]
 fn fixtures_are_complete_and_from_this_transformers() {
-    // Local fixture directories (RESPONSE_TEMPLATE_HF_FIXTURES) have no meta.json.
     if std::env::var_os("RESPONSE_TEMPLATE_HF_FIXTURES").is_some() {
         return;
     }
@@ -228,7 +205,6 @@ fn templates_load_like_transformers() {
             (Err(e), true) => failures.push(format!("{id}: unexpected error {e}")),
         }
     }
-    // Local fixture directories (RESPONSE_TEMPLATE_HF_FIXTURES) hold other templates.
     if std::env::var_os("RESPONSE_TEMPLATE_HF_FIXTURES").is_none() {
         for id in listed.keys() {
             if !loaded.templates.contains_key(id) {
@@ -244,8 +220,6 @@ fn templates_load_like_transformers() {
     );
 }
 
-/// What the reader does not read (the README lists these): a template that
-/// transformers accepts may be refused when read only for one of them.
 const NOT_READ: [&str; 7] = [
     "regex: a Unicode property \\p{...}",
     "regex: a named character \\N{...}",
@@ -256,9 +230,6 @@ const NOT_READ: [&str; 7] = [
     "regex: groups nested more than 100 deep",
 ];
 
-/// Reading takes every template transformers accepts, except one with a
-/// pattern the reader does not read, and rejects every one transformers
-/// rejects; a template read here loads exactly when this crate runs it.
 #[test]
 fn templates_read_like_transformers() {
     let dir = fixtures_dir();
@@ -299,7 +270,6 @@ fn templates_read_like_transformers() {
     );
 }
 
-/// The outcome of one session.
 #[derive(Default, Clone)]
 struct Outcome {
     unary: bool,
@@ -389,8 +359,6 @@ fn check_case(case: &Value, template: &ResponseTemplate, tools: &[Value]) -> Out
     out
 }
 
-/// Tallies per template: sessions replayed, and those that matched in one
-/// feed, in every two-way split, and in every recorded chunking.
 #[derive(Default)]
 struct Tally {
     sessions: usize,

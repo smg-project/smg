@@ -118,6 +118,26 @@ impl FrameTable {
         self.frames.len()
     }
 
+    /// Each of `picks` (ascending, in range) with the keyframe at or before it and its timestamp.
+    fn keyframes_before<'a>(
+        &'a self,
+        picks: &'a [usize],
+    ) -> impl Iterator<Item = (usize, usize, i64)> + 'a {
+        let mut keyframe = 0usize;
+        let mut cursor = 0usize;
+        picks.iter().map(move |&pick| {
+            // The picks ascend, so the keyframe before each is found by walking on from the
+            // last one looked at.
+            while cursor <= pick {
+                if self.frames[cursor].1 {
+                    keyframe = cursor;
+                }
+                cursor += 1;
+            }
+            (pick, keyframe, self.frames[pick].0)
+        })
+    }
+
     /// The seek position of the frame at `index`: seconds from the container's start, six
     /// decimals, the frame's own timestamp to the nearest microsecond. The decoder tool's input
     /// seek option resolves it back to the frame's own tick.
@@ -200,18 +220,7 @@ impl SeekPlan {
         }
         let mut segments: Vec<SeekSegment> = Vec::new();
         let mut segment_keyframe = None;
-        let mut keyframe = 0usize;
-        let mut cursor = 0usize;
-        for &pick in picks {
-            // The picks ascend, so the keyframe before each is found by walking on from the
-            // last one looked at.
-            while cursor <= pick {
-                if table.frames[cursor].1 {
-                    keyframe = cursor;
-                }
-                cursor += 1;
-            }
-            let pts = table.frames[pick].0;
+        for (pick, keyframe, pts) in table.keyframes_before(picks) {
             match segments.last_mut() {
                 Some(segment) if segment_keyframe == Some(keyframe) => {
                     segment.pts.push(pts);

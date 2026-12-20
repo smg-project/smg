@@ -1,35 +1,21 @@
-//! Step executor trait and implementations
-
 use async_trait::async_trait;
 
 use crate::types::{StepResult, WorkflowContext, WorkflowData, WorkflowError, WorkflowResult};
 
-/// Trait for executing individual workflow steps
 #[async_trait]
 pub trait StepExecutor<D: WorkflowData>: Send + Sync {
-    /// Execute the step with the given context
     async fn execute(&self, context: &mut WorkflowContext<D>) -> WorkflowResult<StepResult>;
 
-    /// Check if an error is retry-able
-    ///
-    /// Override this method to customize which errors should trigger retries.
     /// By default, all errors are considered retry-able.
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         true
     }
 
-    /// Called when the step succeeds
-    ///
-    /// This hook allows steps to perform cleanup or additional actions
-    /// after successful execution.
     async fn on_success(&self, _context: &WorkflowContext<D>) -> WorkflowResult<()> {
         Ok(())
     }
 
-    /// Called when the step fails after all retries
-    ///
-    /// This hook allows steps to perform cleanup or compensation logic
-    /// when the step cannot complete successfully.
+    /// Called when the step fails after all retries.
     async fn on_failure(
         &self,
         _context: &WorkflowContext<D>,
@@ -39,7 +25,6 @@ pub trait StepExecutor<D: WorkflowData>: Send + Sync {
     }
 }
 
-/// Simple function-based step executor
 pub struct FunctionStep<D, F>
 where
     D: WorkflowData,

@@ -1,9 +1,5 @@
-//! A decider may still be working after it answers. Use `settled` when the hand leaves a
-//! release for that decider to apply.
-
 use super::*;
 
-/// For pins, `Untold` skips the issue notification but keeps the release. `Told` is the default.
 #[tokio::test]
 async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
     use crate::{
@@ -17,7 +13,6 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
         catalog
             .picker("told", move || Box::new(Told(Arc::clone(&hears))))
             .expect("a free name");
-        // With this picker, `Delegate` lets the profile place a new key.
         let mut document = PolicySpec::preset("manual").expect("a preset of this build");
         document.generation = 1;
         let profile = document.profiles.get_mut("manual");
@@ -55,7 +50,6 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
     }
 }
 
-/// The gateway's sticky map keeps a new key's pin even if the selected request never went out.
 #[tokio::test]
 async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_commit_alone() {
     use proto::released::Reason as Stated;
@@ -92,7 +86,6 @@ async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_
     }
 }
 
-/// As in `tests/classic/sticky_override/sends.rs`, a pinned lease costs one mean prompt here.
 #[tokio::test]
 async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
     use crate::{
@@ -116,7 +109,6 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
     ];
     for policy in policies {
         let name = policy.name();
-        // The sticky override keeps its own placements from the profile.
         let settings = RoutingSettings {
             policy,
             routing_key_override: RoutingKeyOverrideSettings {
@@ -139,7 +131,6 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
             aside,
             WorkerStatus::NotReady,
         );
-        // These leases count as requests on file without a policy send.
         for (id, target) in [(1, near), (2, far)] {
             let held = LeaseRecord {
                 lease: Lease {
@@ -159,7 +150,6 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
             };
             assert_eq!(MemoryStore::issue(&bed.store, held), Ok(()));
         }
-        // `sampled` controls whether the report reflects sends issued at `at`.
         let reports = |waiting: i32, sampled: Instant| {
             let loads = [("w0", 0), ("w1", waiting)].map(|(worker, waiting)| {
                 let mut report = one_rank_load(waiting, 0.1, 1_000.0);
@@ -228,7 +218,6 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
     }
 }
 
-/// The presence sweep maintains the session table without a separate task or another request.
 #[tokio::test]
 async fn the_sweeps_task_takes_a_session_key_out_once_its_idle_time_ended() {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
@@ -250,7 +239,6 @@ async fn the_sweeps_task_takes_a_session_key_out_once_its_idle_time_ended() {
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
     task.spawn(async move { gateways.run(stopped).await });
-    // The decision is dated at the bed's take.
     let read = bed.script.taken;
     while keys(&bed) > 0 {
         assert!(read.elapsed() < PATIENCE, "the task took no key out");
@@ -300,7 +288,6 @@ fn keyed_in_the_clear(key: &str, seed: u64) -> proto::DecideRequest {
     frame
 }
 
-/// `AppliedSpec::share_sessions` shares one session table for the life of the store's engine.
 #[tokio::test]
 async fn a_keyed_session_keeps_its_worker_across_an_apply() {
     use crate::{
@@ -326,7 +313,6 @@ async fn a_keyed_session_keeps_its_worker_across_an_apply() {
         bed.store
             .deciding(|world| world.spec().engine().sessions().pins(session))
     };
-    // The gateway's Dispatched frame commits the initial claim as a pin.
     let mut first = Vec::new();
     for key in 1..=KEYS {
         let answer = bed.ask(keyed(key, 1_000 + key)).await;
@@ -337,7 +323,6 @@ async fn a_keyed_session_keeps_its_worker_across_an_apply() {
             .expect("the frame reads");
         first.push((key, worker, session(&bed, &answer)));
     }
-    // A single worker for all keys could mask lost pins.
     let stood = bed
         .workers
         .iter()
@@ -377,10 +362,6 @@ async fn the_service_hands_a_key_in_the_clear_on_at_its_rules_cap() {
     handed_on_at_the_cap(|seed| keyed_in_the_clear("talk-1", seed)).await;
 }
 
-/// Reuse one key in `frame`. `keyed` sends a hash. Gateways send nonempty text keys in the clear.
-/// Both forms count by session number on the booked worker. At that key's cap on the worker,
-/// `MinLoad` picks a worker with the fewest running requests. On `Respill` the pin moves before
-/// `Dispatched`, at decision time, so the next request follows it as in the gateway.
 async fn handed_on_at_the_cap(frame: impl Fn(u64) -> proto::DecideRequest) {
     use crate::{
         engine::sticky_sessions::SessionVerdict,
@@ -425,14 +406,12 @@ async fn handed_on_at_the_cap(frame: impl Fn(u64) -> proto::DecideRequest) {
     assert_eq!(verdict(&bed, &fifth), SessionVerdict::Pinned);
 }
 
-/// Each key counts once per worker carrying a request for it.
 fn keys_counted(bed: &Bed) -> usize {
     let objects = bed.reads.objects.registry().get_all();
     let keys = objects.iter().map(|object| object.routing_key_load());
     keys.sum()
 }
 
-/// As in the gateway, keyed singles count on the worker they book. `manual` defaults to no cap.
 #[tokio::test]
 async fn the_service_counts_a_keyed_request_under_any_rule_and_under_none() {
     let capped = {
@@ -460,7 +439,6 @@ async fn the_service_counts_a_keyed_request_under_any_rule_and_under_none() {
     }
 }
 
-/// As in the gateway's classic sticky policy, new keys go to workers with the fewest active keys.
 #[tokio::test]
 async fn the_service_places_a_new_key_by_the_keys_its_leases_count_under_no_cap() {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
@@ -478,7 +456,6 @@ async fn the_service_places_a_new_key_by_the_keys_its_leases_count_under_no_cap(
     for other in others {
         set_status(&bed, other, WorkerStatus::Ready);
     }
-    // Release each lease before the next pick so both alternatives stay at zero keys.
     for key in 4..=27 {
         let answer = bed.ask(keyed(key, 1_000 + key)).await;
         assert_ne!(picked(&answer), busy, "key {key}");
@@ -501,7 +478,6 @@ async fn a_key_under_a_rule_with_no_cap_is_counted_until_its_lease_is_released()
     assert_eq!(keys_counted(&bed), 0);
 }
 
-/// Here the next decision past the dispatch deadline abandons the undispatched lease.
 #[tokio::test]
 async fn a_key_under_a_rule_with_no_cap_is_counted_until_its_dispatch_deadline() {
     let mut bed = bed(Some(preset("manual", 1)), true, (1, 8), []);
@@ -516,7 +492,6 @@ async fn a_key_under_a_rule_with_no_cap_is_counted_until_its_dispatch_deadline()
     assert_eq!(keys_counted(&bed), 0);
 }
 
-/// Keep only the owner ready through the third dispatch to pin the key there under the new cap.
 #[tokio::test]
 async fn a_cap_a_new_document_sets_counts_the_requests_that_stood_before_it() {
     use crate::{

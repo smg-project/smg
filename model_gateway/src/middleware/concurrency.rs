@@ -45,7 +45,6 @@ fn shed_response(status: StatusCode, code: &'static str, message: &'static str) 
     response
 }
 
-/// Holds a bucket slot until cancellation or until the response body finishes or is dropped.
 pub struct TokenPermit {
     token_bucket: Arc<TokenBucket>,
     tokens: f64,
@@ -87,10 +86,8 @@ impl Drop for TokenPermit {
     }
 }
 
-/// Use the default hook so the permit never blocks a frame.
 impl Permit for TokenPermit {}
 
-/// Drop updates queue depth on admission, rejection and cancellation alike.
 struct QueueDepthGuard;
 
 impl QueueDepthGuard {
@@ -106,8 +103,6 @@ impl Drop for QueueDepthGuard {
     }
 }
 
-/// At most `queue_size` requests can wait. The bucket serves waiters in FIFO order.
-/// A full queue rejects new waiters immediately.
 pub struct AdmissionQueue {
     slots: Arc<Semaphore>,
     queue_timeout: Duration,
@@ -122,9 +117,6 @@ impl AdmissionQueue {
     }
 }
 
-/// The bucket bounds requests in flight. Immediate admission uses the route's own future.
-/// Only queued requests clone the route and box the wait. Without a token, a request that
-/// cannot queue is rejected immediately.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Arc<AppState>,
@@ -175,7 +167,6 @@ where
         if let Ok(permit) = TokenPermit::try_acquire(Arc::clone(token_bucket), 1.0) {
             debug!("Acquired token immediately");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
-            // Keep tenant resolution's timestamp when there was no queue wait to exclude.
             return ConcurrencyLimitFuture::Admitted {
                 inner: self.inner.call(request),
                 permit: Some(permit),
@@ -190,7 +181,6 @@ where
                 message: "concurrency limit reached and queuing is disabled",
             };
         };
-        // Reserve first so a full queue costs neither a route clone nor a boxed wait.
         let Ok(slot) = Arc::clone(&queue.slots).try_acquire_owned() else {
             warn!("Request queue is full, returning 429");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
@@ -269,7 +259,6 @@ pin_project! {
         Through { #[pin] inner: F },
         Admitted { #[pin] inner: F, permit: Option<TokenPermit> },
         Queued { #[pin] inner: BoxFuture<'static, Result<Response, Infallible>> },
-        /// Build the rejection only when polled.
         Shed { status: StatusCode, code: &'static str, message: &'static str },
     }
 }
