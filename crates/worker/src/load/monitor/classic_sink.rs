@@ -167,9 +167,12 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
-    pub(super) fn retain_receipts(&self, url: &str, report: &WorkerLoadResponse) {
+    pub(super) fn retain_receipts(&self, url: &str, report: &WorkerLoadResponse, keep: u64) {
         if let Some(times) = self.pushed_at.lock().get_mut(url) {
             times.retain(|rank, _| {
+                if keep & super::rank_bit(*rank) != 0 {
+                    return true;
+                }
                 report
                     .loads
                     .binary_search_by_key(rank, |row| row.dp_rank)
