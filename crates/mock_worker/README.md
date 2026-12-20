@@ -1235,7 +1235,9 @@ distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
 hit-over-oracle, per-worker request and uncached-token counts, balance) and
-`requests.csv` with one row per request.
+`requests.csv` with one row per request (ending with `trace_row`, the 0-based
+index in the trace file including `--skip`, while `row` stays the 0-based index
+inside the replayed window used by `--warmup`).
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \
@@ -1281,8 +1283,10 @@ replay --trace trace.jsonl --words-per-block 64 --max-output 200 --speedup 1 --l
 
 The `fidelity` binary (`cargo run --release -p mock-worker --bin fidelity`)
 compares two `replay` output folders (`--reference <dir>` against
-`--candidate <dir>`) by joining their `requests.csv` files on `row` and
-printing one `RESULT metric=<name> value=<number> unit=<unit> noise=<number|na>`
+`--candidate <dir>`) by joining their `requests.csv` files on `trace_row` when
+both sides carry that column (falling back to `row` when either side lacks it,
+and reporting the join key on stderr) and printing one
+`RESULT metric=<name> value=<number> unit=<unit> noise=<number|na>`
 line per measure on stdout (row counts, dropped rows, comparability warnings
 and gate failures go to stderr):
 
