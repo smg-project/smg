@@ -173,7 +173,7 @@ pub(crate) fn worker_program(name: &str) -> String {
 }
 
 /// The first step a gateway under a controller cannot run, with its word: the
-/// controller, not the gateway, reads the workers' load and holds requests.
+/// controller, not the gateway, reads load, probes health and holds requests.
 fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)> {
     script.iter().enumerate().find_map(|(index, step)| {
         let word = match step {
@@ -181,6 +181,7 @@ fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)
             Step::Until(until) if matches!(until.condition, Condition::ReportRead(_)) => {
                 "`until.report_read`"
             }
+            Step::Health(_) => "`health`",
             Step::Spec(_) => "`spec`",
             _ => return None,
         };

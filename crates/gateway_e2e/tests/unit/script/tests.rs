@@ -163,15 +163,17 @@ fn health_cell(words: &str, serving: bool) -> Cell {
 
 #[tokio::test]
 async fn a_health_step_posts_its_word_to_the_admin_route_of_the_workers_port() {
-    for (words, listener, serving) in [
-        ("", "http:7002", false),
-        (", wire: grpc", "grpc:7002", true),
-    ] {
+    for (words, scheme, serving) in [("", "http", false), (", wire: grpc", "grpc", true)] {
         let cell = health_cell(words, serving);
-        let mut bed = bed();
+        let busy_url = format!("{scheme}://127.0.0.1:7002");
+        let mut bed = bed_of(&[
+            ("idle", &format!("{scheme}://127.0.0.1:7001")),
+            ("busy", &busy_url),
+        ]);
         let (admin, taken) = taking_one();
-        with_admin(&mut bed, "busy", &admin, listener);
-        on_port(&mut bed, "busy", 7002);
+        with_admin(&mut bed, "busy", &admin, &format!("{scheme}:7002"));
+        on_port(&mut bed, "busy", 7002, &cell.workers[1]);
+        assert_eq!(bed.worker("busy").unwrap().url, busy_url);
         run_some(&cell, 0..1, &mut bed).await.unwrap();
         let request = taken.recv().unwrap();
         assert!(
@@ -191,7 +193,7 @@ async fn a_health_step_fails_where_the_workers_admin_api_refuses_its_word() {
         "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into()
     });
     with_admin(&mut bed, "busy", &refusing, "http:7002");
-    on_port(&mut bed, "busy", 7002);
+    on_port(&mut bed, "busy", 7002, &cell.workers[1]);
     let refused = run_some(&cell, 0..1, &mut bed).await.unwrap_err();
     let named = format!("step 1 of the script: POST {refusing}/admin/serving/7002: HTTP 400");
     assert!(format!("{refused:#}").starts_with(&named), "{refused:#}");

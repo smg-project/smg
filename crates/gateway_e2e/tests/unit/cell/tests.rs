@@ -1550,6 +1550,16 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         ),
         (
             edited(REPORT_READ, "")
+                .replacen(
+                    "- wait: { ms: 5 }",
+                    "- health: { worker: idle, serving: false }",
+                    1,
+                )
+                .replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
+            "step 2 of the script: `health` under `controller`",
+        ),
+        (
+            edited(REPORT_READ, "")
                 .replacen("- wait: { ms: 5 }", "- spec: { file: spec-2.yaml }", 1)
                 .replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
             "step 2 of the script: `spec` under `controller`",

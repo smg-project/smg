@@ -127,9 +127,11 @@ pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str)
     worker.listener = listener.to_string();
 }
 
-/// Puts the bed's worker `name` on `port`, as the port its process serves on.
-pub(crate) fn on_port(bed: &mut Bed, name: &str, port: u16) {
-    bed.worker_mut(name).unwrap().place.ports.0 = port;
+/// Puts the bed's worker `name` on `port` with its parsed cell specification.
+pub(crate) fn on_port(bed: &mut Bed, name: &str, port: u16, spec: &cell::Worker) {
+    let worker = bed.worker_mut(name).unwrap();
+    worker.place.ports.0 = port;
+    worker.place.spec = spec.clone();
 }
 
 /// A server on a loopback port that reads each request, writes the text

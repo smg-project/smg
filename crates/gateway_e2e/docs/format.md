@@ -124,8 +124,10 @@ A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is no
 **`health`** makes a worker's health check answer as stated from the step on, over HTTP or gRPC: `health: { worker: b, serving: false }`.
 With `serving: false` the mock worker answers its health check as not serving, and still serves every request it is sent; `serving: true` turns the check back.
 The step ends once the worker's admin API has answered `POST /admin/serving/{port}`, `{port}` the worker's own port, and waits for no gateway.
-An `until` of `smg_worker_health`, the gateway's own reading of the worker's health, waits until the gateway has read it.
+An `until` of `smg_worker_state` (`{ state: excluded, reason: not_ready }` or `{ state: available, reason: none }` at 1) waits until the gateway's routing state has observed the transition, and with `of: each` until every gateway has: each probes on its own clock.
+By its defaults a gateway probes a worker once a minute and reads it unhealthy at the third failed probe, well past an `until`'s ten seconds, so such a cell sets `--health-check-interval-secs` in `gateway.args`.
 A worker that a `restart` or a `replace` starts again answers as serving, and a killed worker takes no `health` step until one of them starts it.
+`health` under `controller` is not supported yet.
 
 **`join`** starts a worker declared `joins: later` and registers it (via `POST /workers` on every gateway, or via the controller's discovery manifest under `controller`), waiting until every gateway lists it as healthy (and ready over gRPC): `join: b`.
 At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
@@ -146,7 +148,7 @@ Its earlier received count and receipts are preserved.
 Replacing a gateway or controller replica is not supported yet.
 
 **`kill`** ends a running worker process abruptly without removing it from the gateways, preserving its earlier received count and receipts: `kill: b`.
-A killed worker cannot take direct sends (`send.to`) or `state_load` until a later `restart` or `replace` starts it again.
+A killed worker cannot take direct sends (`send.to`), `state_load` or `health` until a later `restart` or `replace` starts it again.
 On the controller replica, `kill: lead` ends its process abruptly, frozen or not: its gateways keep the worker list they had.
 Killing a gateway, or `{ process, at }` at a lease point, is not supported yet.
 
