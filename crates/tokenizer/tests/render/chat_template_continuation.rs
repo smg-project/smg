@@ -482,7 +482,7 @@ mod tests {
     const PROBE_RENDER_ERROR: &str = r"
 {%- for m in messages -%}
 {%- if m.role == 'assistant' -%}
-{%- if m.content.startswith('Checking now.a') -%}{{ raise_exception('probe rejected') }}{%- endif -%}
+{%- if m.content.startswith('Checking nowa') -%}{{ raise_exception('probe rejected') }}{%- endif -%}
 {%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
 {%- set _has_cfm = m.tool_calls is defined and m.content.endswith(_cfm_tag) -%}
 {{- '<|im_start|>assistant\n' -}}
@@ -765,5 +765,129 @@ mod tests {
                 .is_err_and(|e| e.to_string().contains("lost the marker")),
             "{lost:?}"
         );
+    }
+
+    #[test]
+    fn rejects_literal_matching_call_name_and_accepts_arguments_only_calls() {
+        let xyz_call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "XYZ", "arguments": {}}
+        });
+        let literal_with_reasoning = chat(json!({
+            "content": "OK",
+            "reasoning_content": "plan",
+            "tool_calls": [xyz_call]
+        }));
+        let refused = render(
+            LITERAL_BEFORE_CALLS,
+            &literal_with_reasoning,
+            false,
+            true,
+            None,
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("reasoning_content")),
+            "{refused:?}"
+        );
+        let literal = chat(json!({"content": "OK", "tool_calls": [xyz_call]}));
+        assert_eq!(
+            continue_final(LITERAL_BEFORE_CALLS, &literal),
+            prompt_then_text(LITERAL_BEFORE_CALLS, &literal, "OK")
+        );
+
+        let args_only = chat(json!({
+            "content": "OK",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "echo", "arguments": {"q": "hi"}}
+            }]
+        }));
+        assert_eq!(
+            continue_final(ANSWER_ONLY_WITH_CALLS, &args_only),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>hi</call>"
+        );
+    }
+
+    #[test]
+    fn keeps_calls_when_trimmed_content_overlaps_separator_whitespace() {
+        let template = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- (m.content[:(m.content | length) - (_cfm_tag | length)] | trim) if _has_cfm else m.content -}}
+{{- '\n<call>' + m.tool_calls[0].function.name + '()</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let dir = TempDir::new().unwrap();
+        let tokenizer_path = dir.path().join("tokenizer.json");
+        let template_path = dir.path().join("chat_template.jinja");
+        fs::write(
+            &tokenizer_path,
+            r#"{"version": "1.0", "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}}"#,
+        )
+        .unwrap();
+        fs::write(&template_path, template).unwrap();
+        let mut tokenizer = HuggingFaceTokenizer::from_file_with_chat_template(
+            tokenizer_path.to_str().unwrap(),
+            template_path.to_str(),
+        )
+        .unwrap();
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": {}}
+        });
+        let messages = chat(json!({"content": "Data\n\n", "tool_calls": [call]}));
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding(
+                &messages,
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(rendered.continued_final_message);
+        assert_eq!(
+            rendered.text,
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nData\n<call>lookup()</call>"
+        );
+
+        tokenizer
+            .set_chat_template(MOVES_TAG_BEHIND_CALLS.to_string())
+            .unwrap();
+        let many_calls: Vec<Value> = (0..500)
+            .map(|i| {
+                json!({
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": {"name": format!("f{i:07}"), "arguments": {}}
+                })
+            })
+            .collect();
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding(
+                &chat(json!({"content": "Checking now.", "tool_calls": many_calls})),
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(rendered.continued_final_message);
+        assert!(rendered.text.ends_with("f0000499()]<|tool_call_end|>"));
     }
 }

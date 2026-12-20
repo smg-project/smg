@@ -4277,32 +4277,103 @@ fn final_text(message: &JsonValue) -> Option<&str> {
     .as_str()
 }
 
+fn final_text_mut(message: &mut JsonValue) -> Option<&mut String> {
+    match match message.get_mut("content")? {
+        JsonValue::Array(parts) => parts.iter_mut().rev().find_map(|p| p.get_mut("text"))?,
+        content => content,
+    } {
+        JsonValue::String(text) => Some(text),
+        _ => None,
+    }
+}
+
 /// Append `marker` to the text the final message is continued from.
 fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
-    let text = match message.get_mut("content") {
-        Some(JsonValue::Array(parts)) => parts.iter_mut().rev().find_map(|p| p.get_mut("text")),
-        content => content,
-    };
-    let Some(JsonValue::String(text)) = text else {
-        return Err(anyhow!("the final message has no text to continue"));
-    };
+    let text = final_text_mut(message)
+        .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
     text.push_str(marker);
     Ok(())
 }
 
-fn flip_final_char(message: &mut JsonValue) -> Option<(char, char)> {
-    let JsonValue::String(text) = (match message.get_mut("content")? {
-        JsonValue::Array(parts) => parts.iter_mut().rev().find_map(|p| p.get_mut("text"))?,
-        content => content,
-    }) else {
-        return None;
-    };
-    let orig = text.pop()?;
+/// Replace the last non-whitespace character of `message`'s continued text
+/// with an ASCII letter, keeping trailing whitespace and character length.
+fn flip_last_non_space(message: &mut JsonValue) -> Option<(char, char)> {
+    let text = final_text_mut(message)?;
+    let end = text.trim_end_matches(python_isspace).len();
+    let (at, orig) = text[..end].char_indices().next_back()?;
     let alt = if orig == 'a' { 'b' } else { 'a' };
-    text.push(alt);
+    let mut buf = [0u8; 4];
+    text.replace_range(at..end, alt.encode_utf8(&mut buf));
     Some((orig, alt))
 }
 
+fn flip_string(s: &mut String) -> bool {
+    let alt = if s.pop() == Some('a') { 'b' } else { 'a' };
+    s.push(alt);
+    true
+}
+
+fn mutate_json_leaf(value: &mut JsonValue) -> bool {
+    match value {
+        JsonValue::String(s) => flip_string(s),
+        JsonValue::Bool(b) => {
+            *b = !*b;
+            true
+        }
+        JsonValue::Number(n) => {
+            let next = if n.as_f64() == Some(1.0) {
+                2
+            } else {
+                n.as_i64().map_or(1, |i| i.wrapping_add(1))
+            };
+            *value = JsonValue::from(next);
+            true
+        }
+        JsonValue::Array(items) => items.iter_mut().any(mutate_json_leaf),
+        JsonValue::Object(map) => map.values_mut().any(mutate_json_leaf),
+        JsonValue::Null => false,
+    }
+}
+
+/// Perturb one tool call's name and argument data in place while keeping its shape.
+fn mutate_call(call: &mut JsonValue) -> bool {
+    let mut changed = false;
+    let target = if call.get("function").is_some_and(JsonValue::is_object) {
+        &mut call["function"]
+    } else {
+        &mut *call
+    };
+    if let Some(JsonValue::String(name)) = target.get_mut("name") {
+        changed |= flip_string(name);
+    }
+    if let Some(args) = target.get_mut("arguments") {
+        changed |= match args {
+            JsonValue::String(raw) if raw.trim_start().starts_with(['{', '[']) => {
+                match serde_json::from_str::<JsonValue>(raw) {
+                    Ok(mut parsed) => mutate_json_leaf(&mut parsed)
+                        .then(|| serde_json::to_string(&parsed).ok())
+                        .flatten()
+                        .is_some_and(|s| {
+                            *raw = s;
+                            true
+                        }),
+                    Err(_) => flip_string(raw),
+                }
+            }
+            JsonValue::String(raw) => flip_string(raw),
+            other => mutate_json_leaf(other),
+        };
+    }
+    if !changed {
+        if let Some(JsonValue::String(id)) = call.get_mut("id") {
+            changed = flip_string(id);
+        }
+    }
+    changed
+}
+
+/// Cut at `marker`, or before the whitespace ahead of it when the template
+/// trimmed the marker's trailing space.
 fn marker_cut(rendered: &str, marker: &str) -> Option<(usize, usize)> {
     let at = rendered.rfind(marker.trim_end())?;
     let cut = if rendered[at..].starts_with(marker) {
@@ -4396,72 +4467,64 @@ pub(crate) fn continue_final_message(
         tagged_messages.push(tagged);
         let rendered = render(&tagged_messages, ChatTemplateParams { ..params })?;
         cut_at_final_message(rendered, text, &marker, |before_cut| {
-            let Some(calls) = calls else {
+            if calls.is_none() {
+                return Ok(false);
+            }
+            let mut probed_text = last.clone();
+            let Some((orig, alt)) = flip_last_non_space(&mut probed_text) else {
                 return Ok(false);
             };
-            let mut probed_last = last.clone();
-            let Some((orig, alt)) = flip_final_char(&mut probed_last) else {
-                return Ok(false);
-            };
-            tag_final_message(&mut probed_last, &marker)?;
+            tag_final_message(&mut probed_text, &marker)?;
             tagged_messages.pop();
-            tagged_messages.push(probed_last);
-            let probed = render(&tagged_messages, ChatTemplateParams { ..params })?;
-            let (_, cut) = marker_cut(&probed, &marker)
+            tagged_messages.push(probed_text);
+            let p1 = render(&tagged_messages, ChatTemplateParams { ..params })?;
+            let (_, cut1) = marker_cut(&p1, &marker)
                 .ok_or_else(|| anyhow!("continuation verification probe lost the marker"))?;
-            let pb = &probed[..cut];
+            let pb1 = &p1[..cut1];
             let mut p = before_cut
                 .bytes()
-                .zip(pb.bytes())
+                .zip(pb1.bytes())
                 .take_while(|(a, b)| a == b)
                 .count();
-            while p > 0 && (!before_cut.is_char_boundary(p) || !pb.is_char_boundary(p)) {
+            while p > 0 && (!before_cut.is_char_boundary(p) || !pb1.is_char_boundary(p)) {
                 p -= 1;
             }
-            let trimmed = text.trim_matches(python_isspace);
-            let calls_in = |tail: &str| {
-                !tail.trim_matches(python_isspace).is_empty()
-                    && calls.iter().all(|c| {
-                        c["function"]["name"]
-                            .as_str()
-                            .or_else(|| c["name"].as_str())
-                            .is_none_or(|n| n.is_empty() || tail.contains(n))
-                    })
-            };
             let (ol, al) = (orig.len_utf8(), alt.len_utf8());
-            if before_cut[p..].starts_with(orig)
-                && pb[p..].starts_with(alt)
-                && before_cut[p + ol..] == pb[p + al..]
+            if !before_cut[p..].starts_with(orig)
+                || !pb1[p..].starts_with(alt)
+                || before_cut[p + ol..] != pb1[p + al..]
             {
-                let end = p + ol;
-                return Ok(before_cut[..end]
-                    .trim_end_matches(python_isspace)
-                    .ends_with(trimmed)
-                    && calls_in(&before_cut[end..]));
-            }
-            if !python_isspace(orig) {
                 return Ok(false);
             }
-            let ws_kept = &text[text.trim_end_matches(python_isspace).len()..text.len() - ol];
-            let suffix = before_cut
-                .bytes()
-                .rev()
-                .zip(pb.bytes().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let min_at = before_cut.len().saturating_sub(suffix);
-            Ok(pb.len() == before_cut.len() + ws_kept.len() + al
-                && min_at <= p
-                && [min_at, p].into_iter().any(|at| {
-                    before_cut.is_char_boundary(at)
-                        && pb.is_char_boundary(at)
-                        && pb[at..].starts_with(ws_kept)
-                        && pb[at + ws_kept.len()..].starts_with(alt)
-                        && before_cut[..at]
-                            .trim_end_matches(python_isspace)
-                            .ends_with(trimmed)
-                        && calls_in(&before_cut[at..])
-                }))
+            let text_end = p + ol;
+            let tail = &before_cut[text_end..];
+            if !before_cut[..text_end].ends_with(text.trim_matches(python_isspace))
+                || tail.trim_matches(python_isspace).is_empty()
+            {
+                return Ok(false);
+            }
+            let mut probed_calls = last.clone();
+            let mutated = probed_calls
+                .get_mut("tool_calls")
+                .and_then(JsonValue::as_array_mut)
+                .is_some_and(|list| {
+                    let first = list.iter_mut().position(mutate_call);
+                    if let Some(i) = first {
+                        let _ = list[i + 1..].iter_mut().rev().any(mutate_call);
+                    }
+                    first.is_some()
+                });
+            if !mutated {
+                return Ok(false);
+            }
+            tag_final_message(&mut probed_calls, &marker)?;
+            tagged_messages.pop();
+            tagged_messages.push(probed_calls);
+            let p2 = render(&tagged_messages, ChatTemplateParams { ..params })?;
+            let (_, cut2) = marker_cut(&p2, &marker)
+                .ok_or_else(|| anyhow!("continuation verification probe lost the marker"))?;
+            let pb2 = &p2[..cut2];
+            Ok(pb2.starts_with(&before_cut[..text_end]) && &pb2[text_end..] != tail)
         })
         .map_err(|err| {
             probe_err = Some(err);
