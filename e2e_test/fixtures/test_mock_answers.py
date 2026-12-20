@@ -41,28 +41,38 @@ def _model_dir(path, model, pre_tokenizer, decoder=None, added_tokens=None):
     return str(path)
 
 
+_BYTE_LEVEL = {
+    "type": "ByteLevel",
+    "add_prefix_space": False,
+    "trim_offsets": True,
+    "use_regex": True,
+}
+
+
+def _bpe(vocab, merges=(), *, unk_token=None, byte_fallback=False, ignore_merges=False):
+    return {
+        "type": "BPE",
+        "dropout": None,
+        "unk_token": unk_token,
+        "continuing_subword_prefix": None,
+        "end_of_word_suffix": None,
+        "fuse_unk": False,
+        "byte_fallback": byte_fallback,
+        "ignore_merges": ignore_merges,
+        "vocab": vocab,
+        "merges": [list(merge) for merge in merges],
+    }
+
+
 def _byte_level_bpe(path, vocab, *, whole_words, added_tokens=None):
     """A byte-level BPE over ``vocab`` with no merges. ``whole_words`` looks a
     pre-tokenized word up whole (Llama 3's ``ignore_merges``); without it each
     byte is its own token."""
-    byte_level = {"add_prefix_space": False, "trim_offsets": True, "use_regex": True}
-    model = {
-        "type": "BPE",
-        "dropout": None,
-        "unk_token": None,
-        "continuing_subword_prefix": None,
-        "end_of_word_suffix": None,
-        "fuse_unk": False,
-        "byte_fallback": False,
-        "ignore_merges": whole_words,
-        "vocab": vocab,
-        "merges": [],
-    }
     return _model_dir(
         path,
-        model,
-        {"type": "ByteLevel", **byte_level},
-        {"type": "ByteLevel", **byte_level},
+        _bpe(vocab, ignore_merges=whole_words),
+        _BYTE_LEVEL,
+        _BYTE_LEVEL,
         added_tokens=added_tokens,
     )
 
@@ -91,18 +101,7 @@ def fallback_model_dir(tmp_path):
     an incomplete run decodes as a whole to U+FFFD, the complete characters
     before it included."""
     vocab = {"<unk>": 0, **{f"<0x{byte:02X}>": byte + 1 for byte in range(256)}}
-    model = {
-        "type": "BPE",
-        "dropout": None,
-        "unk_token": "<unk>",
-        "continuing_subword_prefix": None,
-        "end_of_word_suffix": None,
-        "fuse_unk": False,
-        "byte_fallback": True,
-        "ignore_merges": False,
-        "vocab": vocab,
-        "merges": [],
-    }
+    model = _bpe(vocab, unk_token="<unk>", byte_fallback=True)
     decoder = {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
     return _model_dir(tmp_path, model, None, decoder)
 
@@ -112,22 +111,42 @@ def stripped_byte_model_dir(tmp_path):
     """A model directory whose byte-level ``tokenizer.json`` strips a trailing
     space after the byte-level stage and holds ``ĠÃ`` (a space and the first
     byte of ``é``) as one id."""
-    byte_level = {"add_prefix_space": False, "trim_offsets": True, "use_regex": True}
-    model = {
-        "type": "BPE",
-        "dropout": None,
-        "unk_token": None,
-        "continuing_subword_prefix": None,
-        "end_of_word_suffix": None,
-        "fuse_unk": False,
-        "byte_fallback": False,
-        "ignore_merges": False,
-        "vocab": {"Ġ": 0, "Ã": 1, "©": 2, "ĠÃ": 3},
-        "merges": [["Ġ", "Ã"]],
-    }
+    model = _bpe({"Ġ": 0, "Ã": 1, "©": 2, "ĠÃ": 3}, merges=[("Ġ", "Ã")])
     strip = {"type": "Strip", "content": " ", "start": 0, "stop": 1}
-    decoder = {"type": "Sequence", "decoders": [{"type": "ByteLevel", **byte_level}, strip]}
-    return _model_dir(tmp_path, model, {"type": "ByteLevel", **byte_level}, decoder)
+    decoder = {"type": "Sequence", "decoders": [_BYTE_LEVEL, strip]}
+    return _model_dir(tmp_path, model, _BYTE_LEVEL, decoder)
+
+
+@pytest.fixture
+def anchored_replace_model_dir(tmp_path):
+    """A model directory whose decoder fuses tokens and rewrites ``^abcd$`` to
+    ``abc``: full-prefix decoding sees ``^abcd$`` at id 3 while a rolling
+    streaming window sees ``bcd``."""
+    model = _bpe({"a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "cd": 5}, merges=[("c", "d")])
+    decoder = {
+        "type": "Sequence",
+        "decoders": [
+            {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"Regex": "^abcd$"}, "content": "abc"},
+        ],
+    }
+    return _model_dir(tmp_path, model, None, decoder)
+
+
+@pytest.fixture
+def anchored_tail_replace_model_dir(tmp_path):
+    """A model directory whose decoder fuses tokens and rewrites ``^cd$`` to
+    ``cX``: full-prefix decoding of ``abcd`` never matches, while a rolling
+    streaming window matches on the final window ``[c, d]``."""
+    model = _bpe({"a": 0, "b": 1, "c": 2, "d": 3})
+    decoder = {
+        "type": "Sequence",
+        "decoders": [
+            {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"Regex": "^cd$"}, "content": "cX"},
+        ],
+    }
+    return _model_dir(tmp_path, model, None, decoder)
 
 
 @pytest.fixture
@@ -283,8 +302,8 @@ def test_harmony_special_tokens_stay_as_their_own_pieces(monkeypatch, harmony_mo
     [
         # Byte-level, é as two ids.
         ("byte_model_dir", "caf\u00e9", "first 4 ids decode to 'caf\ufffd'"),
-        # ByteFallback: the incomplete run turns the é before it to U+FFFD too.
-        ("fallback_model_dir", "\u00e9\U0001f600", "first 1 ids decode to '\ufffd'"),
+        # ByteFallback: the incomplete run turns the a before it to U+FFFD too.
+        ("fallback_model_dir", "a\u00e9", "first 2 ids decode to '\ufffd\ufffd'"),
         # A Strip after the byte-level stage: a space and half of é in one id.
         ("stripped_byte_model_dir", " \u00e9", "first 1 ids decode to ' \ufffd'"),
     ],
@@ -369,6 +388,71 @@ def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
 
     with pytest.raises(ValueError, match=re.escape(expected_error)):
         answers.enqueue_with_logprobs(text)
+
+    assert answers.enqueued == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "text", "expected_error"),
+    [
+        # Full-prefix decodes a|b|cd as "abc" (^abcd$ -> abc); rolling window decodes b|cd as "bcd".
+        (
+            "anchored_replace_model_dir",
+            "abcde",
+            "streaming window decode at id 3 emits 'cd', not full-prefix piece 'c'",
+        ),
+        # Full-prefix decodes abcd as a|b|c|d; rolling window hits ^cd$ -> cX on the final id.
+        (
+            "anchored_tail_replace_model_dir",
+            "abcd",
+            "streaming window decode at id 4 emits 'X', not full-prefix piece 'd'",
+        ),
+    ],
+)
+def test_an_answer_whose_rolling_window_decode_diverges_from_prefix_decode_is_refused(
+    monkeypatch, request, model, text, expected_error
+):
+    model_dir = request.getfixturevalue(model)
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
+    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": model_dir})
+    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    answers = MockAnswers(workers=[worker])
+
+    with pytest.raises(ValueError, match=re.escape(expected_error)):
+        answers.enqueue_with_logprobs(text)
+
+    assert answers.enqueued == 0
+
+
+def test_an_answer_whose_rolling_window_rewrites_its_prefix_is_refused(monkeypatch):
+    decodes = {
+        (1,): "a",
+        (1, 2): "ab",
+        (1, 2, 3): "abc",
+        (2,): "X",
+        (2, 3): "bc",
+    }
+
+    class WindowRewriting:
+        """Full prefixes match 'abc', but the rolled window [2, 3] drops prefix 'X'."""
+
+        def encode(self, text, add_special_tokens):
+            return SimpleNamespace(ids=[1, 2, 3])
+
+        def decode(self, ids, skip_special_tokens):
+            return decodes[tuple(ids)]
+
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
+    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": "unused"})
+    monkeypatch.setattr(answers_module, "_tokenizer", lambda model_dir: WindowRewriting())
+    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    answers = MockAnswers(workers=[worker])
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape("streaming window decode at id 3 ('bc') diverges from prefix 'X'"),
+    ):
+        answers.enqueue_with_logprobs("abc")
 
     assert answers.enqueued == 0
 

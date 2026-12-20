@@ -84,6 +84,45 @@ def _tokenizer(model_dir: str) -> Any:
     return tokenizer
 
 
+def _validate_rolling_window(
+    tokenizer: Any,
+    ids: list[int],
+    pieces: list[str],
+    text: str,
+    advice: str,
+) -> None:
+    """Verify each piece matches the rolling-window streaming decode delta
+    (``DecodeStream`` and the gateway's ``step_decode_lenient_into``)."""
+    window: list[int] = []
+    prefix = ""
+    prefix_index = 0
+    for step, (token_id, piece) in enumerate(zip(ids, pieces), start=1):
+        if not prefix and window:
+            prefix = tokenizer.decode(window, skip_special_tokens=False)
+            if prefix.endswith("\ufffd"):
+                prefix = ""
+            else:
+                prefix_index = len(window)
+        window.append(token_id)
+        decoded: str = tokenizer.decode(window, skip_special_tokens=False)
+        if "\ufffd" in decoded or not decoded.startswith(prefix):
+            raise ValueError(
+                f"{text!r}: streaming window decode at id {step} ({decoded!r}) diverges from "
+                f"prefix {prefix!r}; {advice}"
+            )
+        delta = decoded[len(prefix) :]
+        if delta != piece:
+            raise ValueError(
+                f"{text!r}: streaming window decode at id {step} emits {delta!r}, not full-prefix "
+                f"piece {piece!r}; {advice}"
+            )
+        if delta and step < len(ids):
+            new_prefix_index = len(window) - prefix_index
+            window = window[prefix_index:]
+            prefix = tokenizer.decode(window, skip_special_tokens=False)
+            prefix_index = new_prefix_index
+
+
 def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     """``text`` as the ids the model's ``tokenizer.json`` gives it, no special
     tokens (the encode the mock worker does for an answer stated as text), and
@@ -100,7 +139,9 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     the text has no tokens, when its ids do not decode back to it (a
     normalizer that rewrites it, a character the vocabulary drops), when a
     decode so far is not a monotonic prefix of the text (a decoder that
-    rewrites text a later id joins), or when a character is split over
+    rewrites text a later id joins), when a rolling-window streaming decode
+    diverges from those pieces (a decoder sensitive to text that left the
+    window, such as an anchored regex), or when a character is split over
     several ids or the text holds U+FFFD: what a cut inside a character
     shows depends on the decoder (a ByteFallback run decodes as a whole, a
     ``Strip`` after the byte-level stage sees the cut first), which the
@@ -145,6 +186,7 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
         pieces.append(so_far[emitted:])
         emitted = len(so_far)
     pieces.append(decoded[emitted:])
+    _validate_rolling_window(tokenizer, ids, pieces, text, advice)
     return ids, pieces
 
 
