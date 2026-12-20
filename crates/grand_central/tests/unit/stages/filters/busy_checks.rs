@@ -4,7 +4,6 @@ use crate::{
     engine::framework::Engine,
 };
 
-const MAX_REPORT_AGE_MS: u64 = 1_000;
 const NOW_MICROS: u64 = 10_000_000;
 
 const RULE: &str = "{ has-room: { used: { load.queued: 1 }, capacity_per_worker: 8 } }";
@@ -14,7 +13,6 @@ enum Report {
     FreshUnder,
     FreshOver,
     Missing,
-    Stale,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,11 +36,10 @@ impl Report {
             active_kv_permille: 900,
             ..under
         };
-        let (load, age_ms) = match self {
-            Self::FreshUnder => (Some(under), 0),
-            Self::FreshOver => (Some(over), 0),
-            Self::Missing => (None, 0),
-            Self::Stale => (Some(under), 2 * MAX_REPORT_AGE_MS),
+        let load = match self {
+            Self::FreshUnder => Some(under),
+            Self::FreshOver => Some(over),
+            Self::Missing => None,
         };
         Candidate {
             health: Health {
@@ -52,7 +49,7 @@ impl Report {
             has_capacity: true,
             has_room: true,
             load,
-            load_sampled_at_micros: NOW_MICROS - age_ms * 1_000,
+            load_sampled_at_micros: NOW_MICROS,
             ..Candidate::default()
         }
     }
@@ -60,8 +57,7 @@ impl Report {
 
 fn profile_filtering(written: &str) -> Engine {
     let text = format!(
-        "apiVersion: {API_VERSION}\nview:\n  max_report_age_ms: {MAX_REPORT_AGE_MS}\n\
-         profiles:\n  default:\n    filter: [{written}]\n    pick: random\n"
+        "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    filter: [{written}]\n    pick: random\n"
     );
     let document: PolicySpec = serde_yaml::from_str(&text).expect("a well-formed document");
     document.validate().expect("the document builds")
@@ -70,24 +66,20 @@ fn profile_filtering(written: &str) -> Engine {
 #[test]
 fn each_busy_check_answers_each_state_of_a_report_as_its_row_says() {
     use Answer::{Keeps, Refuses};
-    use Report::{FreshOver, FreshUnder, Missing, Stale};
+    use Report::{FreshOver, FreshUnder, Missing};
     let rows = [
         ("not-overloaded", FreshUnder, Keeps),
         ("not-overloaded", FreshOver, Keeps),
         ("not-overloaded", Missing, Keeps),
-        ("not-overloaded", Stale, Keeps),
         ("has-capacity", FreshUnder, Keeps),
         ("has-capacity", FreshOver, Keeps),
         ("has-capacity", Missing, Keeps),
-        ("has-capacity", Stale, Keeps),
         ("has-room", FreshUnder, Keeps),
         ("has-room", FreshOver, Keeps),
         ("has-room", Missing, Keeps),
-        ("has-room", Stale, Keeps),
         (RULE, FreshUnder, Keeps),
         (RULE, FreshOver, Refuses),
         (RULE, Missing, Refuses),
-        (RULE, Stale, Refuses),
     ];
     let facts = RequestFacts {
         now_micros: NOW_MICROS,

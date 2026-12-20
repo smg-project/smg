@@ -7,6 +7,8 @@ use super::{Engine, StagePlace, Tells};
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
+#[cfg(feature = "controller")]
+use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 use crate::{
@@ -386,6 +388,26 @@ impl Engine {
         if let Some(admitted) = &self.admitted {
             admitted.ended_on(went);
         }
+    }
+
+    /// Profile send counts that track ended requests, paired with this generation's report delay
+    /// in microseconds ([`Self::sent_settings`]).
+    #[cfg(feature = "controller")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by controller load teller and lease words")
+    )]
+    pub(crate) fn counting_ended(&self) -> impl Iterator<Item = (&DispatchCredit, u64)> {
+        self.sent_credits
+            .iter()
+            .enumerate()
+            .filter_map(|(at, count)| {
+                let delay = self
+                    .sent_settings(at)
+                    .report_delay_ms
+                    .map_or(0, |ms| u64::from(ms) * 1_000);
+                self.sent_counts_ended_at(at).then_some((&**count, delay))
+            })
     }
 
     #[cfg(feature = "in-process")]
