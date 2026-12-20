@@ -29,7 +29,7 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
-        decision_engine::{DecideOutcome, TextKey, TokenKey},
+        decision_engine::{DecideOutcome, RequestMaker, TextKey, TokenKey},
         framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
@@ -1785,7 +1785,7 @@ impl Table {
 
     fn side_walks<'p>(
         &self,
-        entry: &mut Entry<'p, impl FnOnce(usize) -> Option<TokenKey<'p>>>,
+        entry: &mut Entry<'p, impl SideKeys<'p>>,
     ) -> Option<(&Self, &TokenTree)> {
         let sent = self.side_tree()?;
         entry.names(sent.page_size()).then_some((self, sent))
@@ -2594,15 +2594,45 @@ pub(super) struct SideList<'a> {
     pub(super) ids: &'a [WorkerId],
 }
 
+pub(super) trait SideKeys<'p>: Sized {
+    fn token_key(self, page: usize) -> Option<TokenKey<'p>>;
+
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'p>> {
+        let _ = page;
+        None
+    }
+}
+
+impl<'p, F: FnOnce(usize) -> Option<TokenKey<'p>>> SideKeys<'p> for F {
+    #[inline(always)]
+    fn token_key(self, page: usize) -> Option<TokenKey<'p>> {
+        self(page)
+    }
+}
+
+pub(super) struct MakerKeys<'m, M: RequestMaker + ?Sized>(pub(super) &'m M);
+
+impl<'m, M: RequestMaker + ?Sized> SideKeys<'m> for MakerKeys<'m, M> {
+    #[inline(always)]
+    fn token_key(self, page: usize) -> Option<TokenKey<'m>> {
+        self.0.token_key(page)
+    }
+
+    #[inline(always)]
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'m>> {
+        self.0.prefill_token_key(page)
+    }
+}
+
 struct Entry<'p, T> {
     ask: Option<T>,
     named: Option<(usize, TokenKey<'p>)>,
 }
 
-impl<'p, T: FnOnce(usize) -> Option<TokenKey<'p>>> Entry<'p, T> {
+impl<'p, T: SideKeys<'p>> Entry<'p, T> {
     fn names(&mut self, page: usize) -> bool {
         if let Some(ask) = self.ask.take() {
-            self.named = ask(page).map(|key| (page, key));
+            self.named = ask.token_key(page).map(|key| (page, key));
         }
         self.named.as_ref().is_some_and(|(of, _)| *of == page)
     }
@@ -2664,7 +2694,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
     scratch: &mut S,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
@@ -2683,9 +2713,22 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     };
     let mut hashed = Some(hashed);
     let mut in_tables = |prefill_table: Option<&Table>, decode_table: Option<&Table>| {
-        let prefill_walks = prefill_table.and_then(|table| table.side_walks(&mut entry));
+        let prefill_own = prefill_table.and_then(|table| {
+            let sent = table.side_tree()?;
+            let key = entry.ask.as_ref()?.prefill_token_key(sent.page_size())?;
+            Some(((table, sent), key))
+        });
+        let prefill_shared = if prefill_own.is_none() {
+            prefill_table.and_then(|table| table.side_walks(&mut entry))
+        } else {
+            None
+        };
         let decode_walks = decode_table.and_then(|table| table.side_walks(&mut entry));
         let key = entry.named.as_ref().map(|(_, key)| key);
+        let prefill_walks = match (&prefill_own, prefill_shared.zip(key)) {
+            (Some((side, own)), _) => Some((*side, own)),
+            (None, shared) => shared,
+        };
         let prefill_unwalked = prefill_table.filter(|_| prefill_walks.is_none());
         let decode_unwalked = decode_table.filter(|_| decode_walks.is_none());
         let unlisted = facts.block_hashes.is_empty()
@@ -2727,7 +2770,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         };
         let mut decided = None;
         walk_side(
-            prefill_walks.zip(key),
+            prefill_walks,
             prefill_workers,
             facts,
             prefill_column,

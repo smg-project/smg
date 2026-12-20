@@ -266,6 +266,10 @@ impl RequestMaker for Made<'_, '_> {
         self.request.prompt.entry?.token_key(page)
     }
 
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        self.request.prompt.entry?.prefill_token_key(page)
+    }
+
     fn text_key(&self) -> Option<TextKey<'_>> {
         self.request.prompt.entry?.text_key()
     }

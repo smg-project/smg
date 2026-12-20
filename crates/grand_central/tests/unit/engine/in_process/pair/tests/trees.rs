@@ -52,6 +52,7 @@ impl overlap::CacheIndexes for SideTrees {
 struct Entered<'a> {
     asks: Asks<'a>,
     tokens: &'a [u32],
+    prefill_tokens: Option<Vec<u32>>,
     marker: usize,
     unit: u32,
     named: bool,
@@ -71,6 +72,13 @@ impl RequestMaker for Entered<'_> {
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.asked.lock().push(page);
         let mut key = TokenKey::of(Cow::Borrowed(self.tokens), self.marker);
+        key.page_tokens = self.unit;
+        self.named.then_some(key)
+    }
+
+    fn prefill_token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        let tokens = self.prefill_tokens.as_deref()?;
+        let mut key = TokenKey::of(Cow::Borrowed(tokens), self.marker);
         key.page_tokens = self.unit;
         self.named.then_some(key)
     }
@@ -159,6 +167,7 @@ impl Lent {
         let mut maker = Entered {
             asks,
             tokens,
+            prefill_tokens: None,
             marker: 0,
             unit: 0,
             named: true,
@@ -702,4 +711,38 @@ fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
         assert!(pages.is_empty(), "no entry is asked for: {pages:?}");
     }
     assert_eq!(owner.side_maps(), 0, "no side asked for a tree");
+}
+
+#[test]
+fn a_prefill_token_key_overrides_the_prefill_tree_alone() {
+    let lent = Lent::of([Some(16); 2]);
+    let raw = tokens(1_000, 4);
+    let red = tokens(2_000, 4);
+    let blue = tokens(3_000, 4);
+
+    let (first, pages) = lent.asked(&raw, 1, |m| m.prefill_tokens = Some(red.clone()), alone);
+    assert_eq!(pages, [16], "decode still asks token_key once");
+    let [(prefill_red, _), (decode_url, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&red), [vec![prefill_red.clone()], vec![]]);
+    assert_eq!(lent.holders(&raw), [vec![], vec![decode_url.clone()]]);
+
+    for _ in 0..3 {
+        lent.host.prefills[first.0].increment_load();
+    }
+    for seed in 2..18 {
+        let (again, _) = lent.asked(&raw, seed, |m| m.prefill_tokens = Some(red.clone()), alone);
+        assert_eq!(again, first, "same prefill key hits the warmed pair");
+    }
+
+    let ((blue_p, blue_d), _) =
+        lent.asked(&raw, 1, |m| m.prefill_tokens = Some(blue.clone()), alone);
+    assert_ne!(
+        blue_p, first.0,
+        "distinct prefill key must miss loaded holder of red"
+    );
+    assert_eq!(blue_d, first.1, "decode stays pinned to raw token key");
+    let [(prefill_blue, _), _] = lent.workers((blue_p, blue_d));
+    assert_eq!(lent.holders(&blue), [vec![prefill_blue], vec![]]);
+    assert_eq!(lent.holders(&red), [vec![prefill_red], vec![]]);
+    assert_eq!(lent.holders(&raw), [vec![], vec![decode_url]]);
 }
