@@ -2729,6 +2729,15 @@ impl HandedBack {
     }
 }
 
+fn is_terminal_policy_refusal(answer: &Response) -> bool {
+    matches!(
+        extract_error_code_from_response(answer),
+        placement::POLICY_RATE_LIMIT_CODE
+            | placement::PREEMPTED_CODE
+            | placement::UNKNOWN_PROFILE_CODE
+    )
+}
+
 pub(crate) fn take_handback(
     registry: &WorkerRegistry,
     router: Option<&dyn RouterTrait>,
@@ -2744,6 +2753,11 @@ pub(crate) fn take_handback(
     let same_model = carried.model.as_ref() == canonical.as_deref().unwrap_or(model_id);
     let answer = match (same_model, outcome) {
         (true, Some(HandedBackOutcome::PutOut(answer))) => Some(answer),
+        (true, Some(HandedBackOutcome::Refusal(SelectionRefusal::Ready(answer))))
+            if is_terminal_policy_refusal(&answer) =>
+        {
+            Some(answer)
+        }
         (true, Some(HandedBackOutcome::Placed(_))) => {
             wait.as_ref().filter(|wait| !wait.commit()).map(|wait| {
                 let mut noop = Context::from_waker(std::task::Waker::noop());

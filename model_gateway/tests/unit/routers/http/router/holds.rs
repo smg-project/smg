@@ -1106,20 +1106,181 @@ async fn a_carried_placement_is_consumed_once_and_does_not_repeat_on_retry() {
     .await;
 }
 
-#[tokio::test]
-async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispatch() {
+#[derive(Debug)]
+struct CountingGrpcRouter {
+    hits: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl RouterTrait for CountingGrpcRouter {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn router_type(&self) -> &'static str {
+        "counting_grpc_stub"
+    }
+
+    async fn route_chat(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        _body: Arc<ChatCompletionRequest>,
+        _model_id: &str,
+    ) -> Response {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        (
+            StatusCode::OK,
+            [(CONTENT_TYPE, "application/json")],
+            r#"{"choices":[]}"#,
+        )
+            .into_response()
+    }
+}
+
+struct PreemptingIgwApp {
+    app: axum::Router,
+    ctx: Arc<AppContext>,
+    engine: &'static smg_grand_central::engine::InProcess,
+    registry: Arc<WorkerRegistry>,
+    entered_buffer: Arc<Notify>,
+    grpc_hits: Arc<AtomicUsize>,
+}
+
+fn grpc_worker_of(url: &str, model: &str) -> BasicWorker {
+    BasicWorkerBuilder::new(url)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .models(vec![ModelCard::new(model)])
+        .build()
+}
+
+fn engine_lines(engine: &smg_grand_central::engine::InProcess) -> Vec<(f64, f64)> {
+    let mut lines = Vec::new();
+    engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
+    lines
+}
+
+async fn preempting_igw_app(http_url: &str, with_grpc_stub: bool) -> PreemptingIgwApp {
     use axum::{extract::FromRequest, routing::post};
     use openai_protocol::validated::ValidatedJson;
-    use tokio_stream::wrappers::UnboundedReceiverStream;
-    use tower::ServiceExt;
 
     use crate::{
         app_context::testing::app_context_for_tests,
         config::{RetryConfig, RouterConfig, RoutingMode},
-        middleware::scheduler::HEADER_X_SMG_PREEMPTED,
-        routers::gateway::Gateway,
+        routers::{factory::router_ids, gateway::Gateway},
         server::ServerConfig,
     };
+
+    let mut router_config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .policy(PolicyConfig::RoundRobin)
+        .igw(true)
+        .worker_startup_timeout_secs(1)
+        .build_unchecked();
+    router_config.retry = RetryConfig {
+        max_retries: 1,
+        ..RetryConfig::default()
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::new(worker_of(http_url, "m")))
+        .expect("register m worker");
+    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let document: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
+                        { "size": 4, "timeout_ms": 20_000, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("preemption spec");
+    let engine = engine_under(&registry, &document);
+    ctx.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+
+    let grpc_hits = Arc::new(AtomicUsize::new(0));
+    let gateway = Box::pin(Gateway::from_config(
+        &ServerConfig::minimal(router_config),
+        &ctx,
+    ))
+    .await
+    .expect("igw gateway");
+    if with_grpc_stub {
+        gateway.register_router(
+            router_ids::GRPC_REGULAR,
+            Arc::new(CountingGrpcRouter {
+                hits: Arc::clone(&grpc_hits),
+            }),
+        );
+    }
+
+    let entered_buffer = Arc::new(Notify::new());
+    let fallback = Arc::clone(&gateway);
+    let ctx_inner = Arc::clone(&ctx);
+    let entered = Arc::clone(&entered_buffer);
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |req: Request| {
+                let fallback = Arc::clone(&fallback);
+                let ctx_inner = Arc::clone(&ctx_inner);
+                let entered = Arc::clone(&entered);
+                async move {
+                    entered.notify_one();
+                    let headers = req.headers().clone();
+                    let caller = req
+                        .extensions()
+                        .get::<TenantRequestMeta>()
+                        .cloned()
+                        .expect("caller");
+                    let ValidatedJson(body) =
+                        ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
+                            .await
+                            .expect("valid chat body");
+                    let model = body.model.clone();
+                    let route =
+                        fallback.route_chat(Some(&headers), &caller, Arc::new(body), &model);
+                    placement::watched(&ctx_inner.policy_registry, route).await
+                }
+            }),
+        )
+        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+
+    PreemptingIgwApp {
+        app,
+        ctx,
+        engine,
+        registry,
+        entered_buffer,
+        grpc_hits,
+    }
+}
+
+#[tokio::test]
+async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispatch() {
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tower::ServiceExt;
+
+    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
 
     #[derive(Clone, Copy, Debug)]
     enum Mode {
@@ -1135,84 +1296,14 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
     ] {
         let (url, taken, let_go) = holding_worker().await;
         let (other_url, seen_other) = capturing_worker(StatusCode::OK).await;
-        let mut router_config = RouterConfig::builder()
-            .mode(RoutingMode::Regular {
-                worker_urls: vec![],
-            })
-            .policy(PolicyConfig::RoundRobin)
-            .igw(true)
-            .worker_startup_timeout_secs(1)
-            .build_unchecked();
-        router_config.retry = RetryConfig {
-            max_retries: 1,
-            ..RetryConfig::default()
-        };
-        let registry = Arc::new(WorkerRegistry::new());
-        registry
-            .register(Arc::new(worker_of(&url, "m")))
-            .expect("register m worker");
-        let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
-        let document: PolicySpec = serde_json::from_value(json!({
-            "apiVersion": "smg.policy/v1",
-            "generation": 1,
-            "tenants": { "*": { "max_priority": 100 } },
-            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
-            "admissions": {
-                "gate": {
-                    "load_limits": {
-                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
-                    },
-                    "scheduler": {
-                        "mode": "enforce",
-                        "retry_after_s": { "min": 1, "max": 1 },
-                        "queues": [
-                            { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
-                            { "size": 4, "timeout_ms": 20_000, "can_preempt": true }
-                        ]
-                    }
-                }
-            },
-            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
-        }))
-        .expect("preemption spec");
-        let engine = engine_under(&registry, &document);
-        ctx.policy_registry.set_engine(engine);
-        tokio::task::yield_now().await;
-
-        let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
-            .await
-            .expect("igw gateway");
-        let entered_buffer = Arc::new(Notify::new());
-        let fallback = Arc::clone(&gateway);
-        let ctx_inner = Arc::clone(&ctx);
-        let entered = Arc::clone(&entered_buffer);
-        let app = axum::Router::new()
-            .route(
-                "/v1/chat/completions",
-                post(move |req: Request| {
-                    let fallback = Arc::clone(&fallback);
-                    let ctx_inner = Arc::clone(&ctx_inner);
-                    let entered = Arc::clone(&entered);
-                    async move {
-                        entered.notify_one();
-                        let headers = req.headers().clone();
-                        let caller = req
-                            .extensions()
-                            .get::<TenantRequestMeta>()
-                            .cloned()
-                            .expect("caller");
-                        let ValidatedJson(body) =
-                            ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
-                                .await
-                                .expect("valid chat body");
-                        let model = body.model.clone();
-                        let route =
-                            fallback.route_chat(Some(&headers), &caller, Arc::new(body), &model);
-                        placement::watched(&ctx_inner.policy_registry, route).await
-                    }
-                }),
-            )
-            .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+        let PreemptingIgwApp {
+            app,
+            ctx,
+            engine,
+            registry,
+            entered_buffer,
+            ..
+        } = preempting_igw_app(&url, false).await;
 
         let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
             .select_single(
@@ -1613,138 +1704,20 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
 
 #[tokio::test]
 async fn igw_honors_deferred_preemption_when_model_switches_from_http_to_grpc_during_buffering() {
-    use axum::{extract::FromRequest, routing::post};
-    use openai_protocol::validated::ValidatedJson;
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::{
-        app_context::testing::app_context_for_tests,
-        config::{RetryConfig, RouterConfig, RoutingMode},
-        middleware::scheduler::HEADER_X_SMG_PREEMPTED,
-        routers::{factory::router_ids, gateway::Gateway, RouterTrait},
-        server::ServerConfig,
-    };
-
-    #[derive(Debug)]
-    struct CountingGrpcRouter {
-        hits: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl RouterTrait for CountingGrpcRouter {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-
-        fn router_type(&self) -> &'static str {
-            "counting_grpc_stub"
-        }
-
-        async fn route_chat(
-            &self,
-            _headers: Option<&HeaderMap>,
-            _tenant_meta: &TenantRequestMeta,
-            _body: Arc<ChatCompletionRequest>,
-            _model_id: &str,
-        ) -> Response {
-            self.hits.fetch_add(1, Ordering::SeqCst);
-            (
-                StatusCode::OK,
-                [(CONTENT_TYPE, "application/json")],
-                r#"{"choices":[]}"#,
-            )
-                .into_response()
-        }
-    }
+    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
 
     let (url, taken, let_go) = holding_worker().await;
-    let mut router_config = RouterConfig::builder()
-        .mode(RoutingMode::Regular {
-            worker_urls: vec![],
-        })
-        .policy(PolicyConfig::RoundRobin)
-        .igw(true)
-        .worker_startup_timeout_secs(1)
-        .build_unchecked();
-    router_config.retry = RetryConfig {
-        max_retries: 1,
-        ..RetryConfig::default()
-    };
-    let registry = Arc::new(WorkerRegistry::new());
-    registry
-        .register(Arc::new(worker_of(&url, "m")))
-        .expect("register m http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
-    let document: PolicySpec = serde_json::from_value(json!({
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "tenants": { "*": { "max_priority": 100 } },
-        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
-        "admissions": {
-            "gate": {
-                "load_limits": {
-                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
-                },
-                "scheduler": {
-                    "mode": "enforce",
-                    "retry_after_s": { "min": 1, "max": 1 },
-                    "queues": [
-                        { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
-                        { "size": 4, "timeout_ms": 20_000, "can_preempt": true }
-                    ]
-                }
-            }
-        },
-        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
-    }))
-    .expect("preemption spec");
-    let engine = engine_under(&registry, &document);
-    ctx.policy_registry.set_engine(engine);
-    tokio::task::yield_now().await;
-
-    let grpc_hits = Arc::new(AtomicUsize::new(0));
-    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
-        .await
-        .expect("igw gateway");
-    gateway.register_router(
-        router_ids::GRPC_REGULAR,
-        Arc::new(CountingGrpcRouter {
-            hits: Arc::clone(&grpc_hits),
-        }),
-    );
-
-    let entered_buffer = Arc::new(Notify::new());
-    let fallback = Arc::clone(&gateway);
-    let ctx_inner = Arc::clone(&ctx);
-    let entered = Arc::clone(&entered_buffer);
-    let app = axum::Router::new()
-        .route(
-            "/v1/chat/completions",
-            post(move |req: Request| {
-                let fallback = Arc::clone(&fallback);
-                let ctx_inner = Arc::clone(&ctx_inner);
-                let entered = Arc::clone(&entered);
-                async move {
-                    entered.notify_one();
-                    let headers = req.headers().clone();
-                    let caller = req
-                        .extensions()
-                        .get::<TenantRequestMeta>()
-                        .cloned()
-                        .expect("caller");
-                    let ValidatedJson(body) =
-                        ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
-                            .await
-                            .expect("valid chat body");
-                    let model = body.model.clone();
-                    let route =
-                        fallback.route_chat(Some(&headers), &caller, Arc::new(body), &model);
-                    placement::watched(&ctx_inner.policy_registry, route).await
-                }
-            }),
-        )
-        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+    let PreemptingIgwApp {
+        app,
+        ctx,
+        engine,
+        registry,
+        entered_buffer,
+        grpc_hits,
+    } = preempting_igw_app(&url, true).await;
 
     let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
         .select_single(
@@ -1832,13 +1805,7 @@ async fn igw_honors_deferred_preemption_when_model_switches_from_http_to_grpc_du
 
     // Switch model `m` from HTTP to gRPC-only before the slow upload completes.
     assert!(registry.remove_by_url(&url).is_some());
-    let grpc_m = BasicWorkerBuilder::new("grpc://127.0.0.1:50052")
-        .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Grpc)
-        .health_config(no_health_check())
-        .models(vec![ModelCard::new("m")])
-        .build();
-    registry.register_or_replace(Arc::new(grpc_m));
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50052", "m")));
 
     tx.send(Ok(Bytes::copy_from_slice(&full_body[split..])))
         .expect("low request must still be buffering after the router switch");
@@ -1861,138 +1828,20 @@ async fn igw_honors_deferred_preemption_when_model_switches_from_http_to_grpc_du
 
 #[tokio::test]
 async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
-    use axum::{extract::FromRequest, routing::post};
-    use openai_protocol::validated::ValidatedJson;
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::{
-        app_context::testing::app_context_for_tests,
-        config::{RetryConfig, RouterConfig, RoutingMode},
-        middleware::scheduler::HEADER_X_SMG_PREEMPTED,
-        routers::{factory::router_ids, gateway::Gateway, RouterTrait},
-        server::ServerConfig,
-    };
-
-    #[derive(Debug)]
-    struct CountingGrpcRouter {
-        hits: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl RouterTrait for CountingGrpcRouter {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-
-        fn router_type(&self) -> &'static str {
-            "counting_grpc_stub"
-        }
-
-        async fn route_chat(
-            &self,
-            _headers: Option<&HeaderMap>,
-            _tenant_meta: &TenantRequestMeta,
-            _body: Arc<ChatCompletionRequest>,
-            _model_id: &str,
-        ) -> Response {
-            self.hits.fetch_add(1, Ordering::SeqCst);
-            (
-                StatusCode::OK,
-                [(CONTENT_TYPE, "application/json")],
-                r#"{"choices":[]}"#,
-            )
-                .into_response()
-        }
-    }
+    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
 
     let (url, _taken, let_go) = holding_worker().await;
-    let mut router_config = RouterConfig::builder()
-        .mode(RoutingMode::Regular {
-            worker_urls: vec![],
-        })
-        .policy(PolicyConfig::RoundRobin)
-        .igw(true)
-        .worker_startup_timeout_secs(1)
-        .build_unchecked();
-    router_config.retry = RetryConfig {
-        max_retries: 1,
-        ..RetryConfig::default()
-    };
-    let registry = Arc::new(WorkerRegistry::new());
-    registry
-        .register(Arc::new(worker_of(&url, "m")))
-        .expect("register m http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
-    let document: PolicySpec = serde_json::from_value(json!({
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "tenants": { "*": { "max_priority": 100 } },
-        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
-        "admissions": {
-            "gate": {
-                "load_limits": {
-                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
-                },
-                "scheduler": {
-                    "mode": "enforce",
-                    "retry_after_s": { "min": 1, "max": 1 },
-                    "queues": [
-                        { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
-                        { "size": 4, "timeout_ms": 20_000, "can_preempt": true }
-                    ]
-                }
-            }
-        },
-        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
-    }))
-    .expect("preemption spec");
-    let engine = engine_under(&registry, &document);
-    ctx.policy_registry.set_engine(engine);
-    tokio::task::yield_now().await;
-
-    let grpc_hits = Arc::new(AtomicUsize::new(0));
-    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
-        .await
-        .expect("igw gateway");
-    gateway.register_router(
-        router_ids::GRPC_REGULAR,
-        Arc::new(CountingGrpcRouter {
-            hits: Arc::clone(&grpc_hits),
-        }),
-    );
-
-    let entered_buffer = Arc::new(Notify::new());
-    let fallback = Arc::clone(&gateway);
-    let ctx_inner = Arc::clone(&ctx);
-    let entered = Arc::clone(&entered_buffer);
-    let app = axum::Router::new()
-        .route(
-            "/v1/chat/completions",
-            post(move |req: Request| {
-                let fallback = Arc::clone(&fallback);
-                let ctx_inner = Arc::clone(&ctx_inner);
-                let entered = Arc::clone(&entered);
-                async move {
-                    entered.notify_one();
-                    let headers = req.headers().clone();
-                    let caller = req
-                        .extensions()
-                        .get::<TenantRequestMeta>()
-                        .cloned()
-                        .expect("caller");
-                    let ValidatedJson(body) =
-                        ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
-                            .await
-                            .expect("valid chat body");
-                    let model = body.model.clone();
-                    let route =
-                        fallback.route_chat(Some(&headers), &caller, Arc::new(body), &model);
-                    placement::watched(&ctx_inner.policy_registry, route).await
-                }
-            }),
-        )
-        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+    let PreemptingIgwApp {
+        app,
+        ctx,
+        engine,
+        registry,
+        entered_buffer,
+        grpc_hits,
+    } = preempting_igw_app(&url, true).await;
 
     let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
         .select_single(
@@ -2084,13 +1933,7 @@ async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
     .await;
 
     assert!(registry.remove_by_url(&url).is_some());
-    let grpc_m = BasicWorkerBuilder::new("grpc://127.0.0.1:50052")
-        .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Grpc)
-        .health_config(no_health_check())
-        .models(vec![ModelCard::new("m")])
-        .build();
-    registry.register_or_replace(Arc::new(grpc_m));
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50052", "m")));
 
     tx.send(Ok(Bytes::copy_from_slice(&full_body[split..])))
         .expect("low request must still be buffering");
@@ -2114,47 +1957,104 @@ async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
     high.abort();
 }
 
-async fn assert_igw_discards_stale_http_refusal_on_grpc_switch(mark_unhealthy: bool, wait_ms: u32) {
-    use openai_protocol::worker::WorkerStatus;
+#[tokio::test]
+async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tower::ServiceExt;
 
+    let http_url = "http://127.0.0.1:9";
+    let PreemptingIgwApp {
+        app,
+        ctx,
+        engine,
+        registry,
+        entered_buffer,
+        grpc_hits,
+    } = preempting_igw_app(http_url, true).await;
+
+    let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
+        .select_single(
+            &ctx.worker_registry,
+            &ctx.policy_registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            placement::Stated::nothing,
+        )
+        .expect("ahead slot");
+
+    let full_body = serde_json::to_vec(&asking("hello", false)).expect("chat bytes");
+    let split = full_body.len() / 2;
+    let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+    tx.send(Ok(Bytes::copy_from_slice(&full_body[..split])))
+        .expect("first body chunk");
+    let mut low_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, full_body.len())
+        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+        .expect("slow request");
+    low_req
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:low")));
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent request driven by this test"
+    )]
+    let low = tokio::spawn({
+        let app = app.clone();
+        async move { app.oneshot(low_req).await.expect("low response") }
+    });
+
+    until("low request held in queue", || {
+        let mut held = 0;
+        engine.admission_counts(|c| {
+            if c.result == AdmissionResult::Held {
+                held += c.count;
+            }
+        });
+        held == 1
+    })
+    .await;
+    registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+    drop(ahead);
+
+    tokio::time::timeout(Duration::from_secs(5), entered_buffer.notified())
+        .await
+        .expect("low request must enter buffering handler");
+    assert_eq!(engine_lines(engine), [(1.0, 1.0)]);
+
+    assert!(registry.remove_by_url(http_url).is_some());
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50054", "m")));
+
+    tx.send(Ok(Bytes::copy_from_slice(&full_body[split..])))
+        .expect("low request must still be buffering after the router switch");
+    drop(tx);
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), low)
+        .await
+        .expect("low completes")
+        .expect("low task");
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(grpc_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        engine_lines(engine),
+        [(0.0, 1.0)],
+        "HTTP booking must be released once wait.commit() succeeds on switch to gRPC"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn igw_discards_stale_http_hold_timeout_when_model_switches_to_grpc() {
     use crate::{
         app_context::testing::app_context_for_tests,
         config::{RetryConfig, RouterConfig, RoutingMode},
-        routers::{factory::router_ids, gateway::Gateway, RouterTrait},
+        routers::{factory::router_ids, gateway::Gateway},
         server::ServerConfig,
     };
-
-    #[derive(Debug)]
-    struct CountingGrpcRouter {
-        hits: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl RouterTrait for CountingGrpcRouter {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-
-        fn router_type(&self) -> &'static str {
-            "counting_grpc_stub"
-        }
-
-        async fn route_chat(
-            &self,
-            _headers: Option<&HeaderMap>,
-            _tenant_meta: &TenantRequestMeta,
-            _body: Arc<ChatCompletionRequest>,
-            _model_id: &str,
-        ) -> Response {
-            self.hits.fetch_add(1, Ordering::SeqCst);
-            (
-                StatusCode::OK,
-                [(CONTENT_TYPE, "application/json")],
-                r#"{"choices":[]}"#,
-            )
-                .into_response()
-        }
-    }
 
     let mut router_config = RouterConfig::builder()
         .mode(RoutingMode::Regular {
@@ -2175,7 +2075,7 @@ async fn assert_igw_discards_stale_http_refusal_on_grpc_switch(mark_unhealthy: b
         .expect("register m http worker");
     let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
-    holding_on(&http_router, wait_ms).await;
+    holding_on(&http_router, WAIT_MS).await;
 
     let grpc_hits = Arc::new(AtomicUsize::new(0));
     let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
@@ -2192,26 +2092,17 @@ async fn assert_igw_discards_stale_http_refusal_on_grpc_switch(mark_unhealthy: b
         }),
     );
 
-    let ahead = Some(place_ahead(&http_router));
+    let _ahead = place_ahead(&http_router);
     let mut req = streamed_chat();
     req.extensions_mut()
         .insert(TenantRequestMeta::new(TenantKey::new("auth:caller")));
     let waiting = http_router.route_streaming_request(req, "/v1/chat/completions", false);
-    let mut ahead_slot = ahead;
     let mutate = async {
         until("streamed chat held", || counted(&http_router) == (1, 1)).await;
         registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
-        if mark_unhealthy {
-            registry
-                .get_by_url(http_url)
-                .expect("http worker")
-                .set_status(WorkerStatus::NotReady);
-            drop(ahead_slot.take());
-        }
     };
     let (handed_back, ()) = tokio::join!(waiting, mutate);
-    drop(ahead_slot);
-    let handed_back = handed_back.expect_err("handed back with HTTP wait refusal");
+    let handed_back = handed_back.expect_err("handed back with hold timeout refusal");
     let caller = handed_back
         .extensions()
         .get::<TenantRequestMeta>()
@@ -2226,37 +2117,195 @@ async fn assert_igw_discards_stale_http_refusal_on_grpc_switch(mark_unhealthy: b
     let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("chat");
 
     assert!(registry.remove_by_url(http_url).is_some());
-    let grpc_m = BasicWorkerBuilder::new("grpc://127.0.0.1:50053")
-        .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Grpc)
-        .health_config(no_health_check())
-        .models(vec![ModelCard::new("m")])
-        .build();
-    registry.register_or_replace(Arc::new(grpc_m));
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50053", "m")));
 
     let answer = gateway.route_chat(None, &caller, Arc::new(chat), "m").await;
     assert_eq!(answer.status(), StatusCode::OK);
-    assert_eq!(
-        grpc_hits.load(Ordering::SeqCst),
-        1,
-        "healthy gRPC router must serve instead of returning stale HTTP refusal"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn igw_discards_stale_http_hold_timeout_when_model_switches_to_grpc() {
-    Box::pin(assert_igw_discards_stale_http_refusal_on_grpc_switch(
-        false, WAIT_MS,
-    ))
-    .await;
+    assert_eq!(grpc_hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn igw_discards_stale_http_no_workers_refusal_when_model_switches_to_grpc() {
-    Box::pin(assert_igw_discards_stale_http_refusal_on_grpc_switch(
-        true, 60_000,
-    ))
-    .await;
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::{RetryConfig, RouterConfig, RoutingMode},
+        routers::{factory::router_ids, gateway::Gateway},
+        server::ServerConfig,
+    };
+
+    let mut router_config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .policy(PolicyConfig::RoundRobin)
+        .igw(true)
+        .worker_startup_timeout_secs(1)
+        .build_unchecked();
+    router_config.retry = RetryConfig {
+        max_retries: 1,
+        ..RetryConfig::default()
+    };
+    let http_url = "http://127.0.0.1:9";
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::new(worker_of(http_url, "m")))
+        .expect("register m http worker");
+    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
+
+    let refusal = http_router.selection_refusal("m", "m", None, placement::SingleMiss::UNSAID);
+    assert!(
+        matches!(
+            &refusal,
+            SelectionRefusal::Ready(resp)
+                if resp.status() == StatusCode::SERVICE_UNAVAILABLE
+                    && extract_error_code_from_response(resp) == placement::NO_AVAILABLE_WORKERS_CODE
+        ),
+        "expected Ready(503 no_available_workers)"
+    );
+
+    let mut req = streamed_chat();
+    req.extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:caller")));
+    HandedBack::carry_refusal(&mut req, "m", refusal);
+    let caller = req
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+
+    let grpc_hits = Arc::new(AtomicUsize::new(0));
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
+        .await
+        .expect("igw gateway");
+    gateway.register_router(
+        router_ids::GRPC_REGULAR,
+        Arc::new(CountingGrpcRouter {
+            hits: Arc::clone(&grpc_hits),
+        }),
+    );
+
+    assert!(registry.remove_by_url(http_url).is_some());
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50055", "m")));
+
+    let answer = gateway
+        .route_chat(None, &caller, Arc::new(asking("hello", false)), "m")
+        .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(grpc_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc() {
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::{RetryConfig, RouterConfig, RoutingMode},
+        routers::{factory::router_ids, gateway::Gateway},
+        server::ServerConfig,
+    };
+
+    let mut router_config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .policy(PolicyConfig::RoundRobin)
+        .igw(true)
+        .worker_startup_timeout_secs(1)
+        .build_unchecked();
+    router_config.retry = RetryConfig {
+        max_retries: 1,
+        ..RetryConfig::default()
+    };
+    let http_url = "http://127.0.0.1:9";
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::new(worker_of(http_url, "m")))
+        .expect("register m http worker");
+    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
+    holding_rpm_on(&http_router, 1).await;
+
+    drop(place_ahead_for(&http_router, "auth:limited"));
+    let limited_caller = TenantRequestMeta::new(TenantKey::new("auth:limited"));
+    let stated = http_router
+        .policy_registry
+        .callers()
+        .states(placement::Stated::nothing(), Some(&limited_caller));
+    let miss = placement::OwnPlacer(http_router.policy_registry.engine())
+        .select_single(
+            &http_router.worker_registry,
+            &http_router.policy_registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            || stated,
+        )
+        .expect_err("second ask hits tenant 1 RPM limit");
+    let refusal = http_router.selection_refusal("m", "m", None, miss);
+    assert!(
+        matches!(
+            &refusal,
+            SelectionRefusal::Ready(resp)
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS
+                    && extract_error_code_from_response(resp) == placement::POLICY_RATE_LIMIT_CODE
+        ),
+        "expected Ready(429 policy_rate_limit)"
+    );
+
+    let grpc_hits = Arc::new(AtomicUsize::new(0));
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
+        .await
+        .expect("igw gateway");
+    gateway.register_router(
+        router_ids::GRPC_REGULAR,
+        Arc::new(CountingGrpcRouter {
+            hits: Arc::clone(&grpc_hits),
+        }),
+    );
+
+    assert!(registry.remove_by_url(http_url).is_some());
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50056", "m")));
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50057", "other")));
+
+    let mut req_m = streamed_chat();
+    req_m.extensions_mut().insert(limited_caller.clone());
+    HandedBack::carry_refusal(&mut req_m, "m", refusal);
+    let caller_m = req_m
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+    let answer_m = gateway
+        .route_chat(None, &caller_m, Arc::new(asking("hello", false)), "m")
+        .await;
+    assert_eq!(answer_m.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&answer_m),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
+    assert!(!is_retryable_response(&answer_m));
+    assert_eq!(grpc_hits.load(Ordering::SeqCst), 0);
+
+    let mut req_other = streamed_chat();
+    req_other.extensions_mut().insert(limited_caller);
+    HandedBack::carry_refusal(
+        &mut req_other,
+        "m",
+        SelectionRefusal::Ready(placement::rate_limited(None, None)),
+    );
+    let caller_other = req_other
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+    let mut chat_other = asking("hello", false);
+    chat_other.model = "other".to_owned();
+    let answer_other = gateway
+        .route_chat(None, &caller_other, Arc::new(chat_other), "other")
+        .await;
+    assert_eq!(answer_other.status(), StatusCode::OK);
+    assert_eq!(grpc_hits.load(Ordering::SeqCst), 1);
 }
 
 pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
