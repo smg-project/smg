@@ -276,6 +276,17 @@ fn starter_id(status: &str, exe: &str) -> Result<(String, PathBuf)> {
     Ok((name_of(&text).into(), link))
 }
 
+fn exe_matches(exe: &Path, target: &Path, err: &mut Option<io::Error>) -> bool {
+    match fs::read_link(exe) {
+        Ok(link) => link == target,
+        Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(3) => false,
+        Err(e) => {
+            *err = Some(e);
+            false
+        }
+    }
+}
+
 /// Whether a run's memory can be read here, by a read of `status` (this process's
 /// `/proc/self/status`) as a run's is read.
 pub fn memory_readable(status: &Path) -> Result<()> {
@@ -418,16 +429,21 @@ pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Pat
         .stderr(File::create(&err)?);
     let (mut child, started) =
         spawn_past_busy_file(&mut command).with_context(|| format!("starting {}", words[0]))?;
-    // A child has its starter's memory and name until it becomes another program, then the
-    // pinning tool's. The kernel changes the memory before the name, and a read takes the
-    // memory before the name, so a read counts once an earlier read gave another name or exe.
+    // A child keeps its starter's memory and name until exec, then the pinning tool's. Memory
+    // changes before the name, and a read samples memory before the name, so a read counts once
+    // an earlier read gave another name or the program's own exe (which changes with the memory).
     let status_file = PathBuf::from(format!("/proc/{}/status", child.id()));
     let exe_file = status_file.with_file_name("exe");
     let mut memory = Memory::default();
     let mut is_program = false;
+    let mut exe_error = None;
     let status = loop {
         if let Ok(text) = read_status(&status_file) {
-            let seen = !is_program && target.is_some() && fs::read_link(&exe_file).ok() == target;
+            let seen = !is_program
+                && ahead.contains(&Some(name_of(&text)))
+                && target
+                    .as_deref()
+                    .is_some_and(|t| exe_matches(&exe_file, t, &mut exe_error));
             if memory.sample(&mut is_program, &text, if seen { &[] } else { &ahead }) {
                 continue;
             }
@@ -438,6 +454,9 @@ pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Pat
         thread::sleep(SAMPLE_EVERY);
     };
     let seconds = started.elapsed().as_secs_f64();
+    if let Some(error) = exe_error.filter(|_| !is_program && status.success()) {
+        return Err(error).with_context(|| format!("reading {}", exe_file.display()));
+    }
     Ok(Ran {
         words: ended(&words, status, &out, &err)?,
         memory,

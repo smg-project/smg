@@ -1,7 +1,7 @@
 use std::{
     fs::{OpenOptions, Permissions},
     hint::black_box,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{symlink, PermissionsExt},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -247,17 +247,51 @@ fn starter_identity_fails_with_context_when_status_or_exe_is_unreadable() {
     let scratch = tempfile::tempdir().unwrap();
     let missing = scratch.path().join("missing");
     let missing_text = missing.display().to_string();
-    let error = format!(
-        "{:#}",
-        starter_id(&missing_text, &missing_text).unwrap_err()
-    );
-    assert!(error.contains(&missing_text), "{error}");
-
     let status = scratch.path().join("status");
     fs::write(&status, STATUS).unwrap();
     let status_text = status.display().to_string();
+    let exe = scratch.path().join("exe");
+    symlink(&status, &exe).unwrap();
+    let exe_text = exe.display().to_string();
+
+    let error = format!("{:#}", starter_id(&missing_text, &exe_text).unwrap_err());
+    assert!(error.contains(&missing_text), "{error}");
+
     let error = format!("{:#}", starter_id(&status_text, &missing_text).unwrap_err());
     assert!(error.contains(&missing_text), "{error}");
+
+    assert_eq!(
+        starter_id(&status_text, &exe_text).unwrap(),
+        ("in_process".to_string(), status)
+    );
+}
+
+#[test]
+fn exe_matches_retains_unexpected_errors_and_ignores_exit_races() {
+    let scratch = tempfile::tempdir().unwrap();
+    let target = scratch.path().join("target");
+    fs::write(&target, b"").unwrap();
+    let link = scratch.path().join("exe");
+    symlink(&target, &link).unwrap();
+
+    let mut error = None;
+    assert!(exe_matches(&link, &target, &mut error));
+    assert!(error.is_none());
+
+    let missing = scratch.path().join("gone");
+    assert!(!exe_matches(&missing, &target, &mut error));
+    assert!(error.is_none());
+
+    assert!(!exe_matches(&target, &target, &mut error));
+    assert_eq!(
+        error.as_ref().map(io::Error::kind),
+        Some(ErrorKind::InvalidInput)
+    );
+    assert!(!exe_matches(&missing, &target, &mut error));
+    assert_eq!(
+        error.as_ref().map(io::Error::kind),
+        Some(ErrorKind::InvalidInput)
+    );
 }
 
 #[test]
@@ -310,42 +344,46 @@ fn a_plain_run_reads_a_program_whose_name_collides_with_the_starters() {
         .unwrap();
     assert!(copied.success());
     let line = shell("sleep 0.2; echo cell=shell");
-    let starter = thread::Builder::new().name("grand-central-perf".to_string());
-    let ran = thread::scope(|scope| {
-        starter
-            .spawn_scoped(scope, || {
-                plain(&program, &line, None, &scratch.path().join("unpinned"))
-            })
-            .unwrap()
-            .join()
-            .unwrap()
-    })
-    .unwrap();
+    let run_colliding = |cores: Option<&str>, dir: &str| {
+        let starter = thread::Builder::new().name("grand-central-perf".to_string());
+        thread::scope(|scope| {
+            starter
+                .spawn_scoped(scope, || {
+                    let status = read_status(Path::new("/proc/thread-self/status")).unwrap();
+                    assert_eq!(name_of(&status), &"grand-central-probe"[..15]);
+                    plain(&program, &line, cores, &scratch.path().join(dir))
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    };
+
+    let ran = run_colliding(None, "unpinned").unwrap();
     assert!(
         ran.memory.samples > 0 && ran.memory.rss_kb > 0,
         "{:?}",
         ran.memory
     );
 
-    if !has_taskset() {
+    if has_taskset() {
+        let cpu = first_allowed_cpu();
+        let ran = run_colliding(Some(&cpu), "pinned").unwrap();
+        assert!(
+            ran.memory.samples > 0 && ran.memory.rss_kb > 0,
+            "{:?}",
+            ran.memory
+        );
+    }
+
+    fs::set_permissions(&program, Permissions::from_mode(0o111)).unwrap();
+    if File::open(&program).is_ok() {
         return;
     }
-    let cpu = first_allowed_cpu();
-    let starter = thread::Builder::new().name("grand-central-perf".to_string());
-    let ran = thread::scope(|scope| {
-        starter
-            .spawn_scoped(scope, || {
-                plain(&program, &line, Some(&cpu), &scratch.path().join("pinned"))
-            })
-            .unwrap()
-            .join()
-            .unwrap()
-    })
-    .unwrap();
+    let error = format!("{:#}", run_colliding(None, "exec-only").unwrap_err());
     assert!(
-        ran.memory.samples > 0 && ran.memory.rss_kb > 0,
-        "{:?}",
-        ran.memory
+        error.contains("/proc/") && error.contains("/exe") && error.contains("Permission denied"),
+        "{error}"
     );
 }
 
