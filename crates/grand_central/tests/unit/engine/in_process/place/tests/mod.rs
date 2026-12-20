@@ -27,6 +27,7 @@ mod request_match;
 mod ring_owner;
 mod ruled_figures;
 mod ruled_ring;
+mod ruled_sticky;
 mod target;
 mod unleased;
 
@@ -96,7 +97,6 @@ fn engine_of(document: &PolicySpec) -> InProcess {
     InProcess::new(AppliedSpec::validate(document).expect("the document validates"))
 }
 
-/// An engine as its host holds it: for the life of the process.
 fn hosted(engine: InProcess) -> &'static InProcess {
     Box::leak(Box::new(engine))
 }
@@ -104,10 +104,8 @@ fn hosted(engine: InProcess) -> &'static InProcess {
 /// Events in order. Dispatch records the actual target. Other events record the booked worker.
 type Heard = Arc<Mutex<Vec<(String, WorkerId)>>>;
 
-/// Decision budgets in microseconds, in pick order.
 type Budgets = Arc<Mutex<Vec<u32>>>;
 
-/// Preserve filtered list order so lease target indices identify the picks.
 #[derive(Debug)]
 struct InOrder {
     heard: Heard,
@@ -253,7 +251,6 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
         .collect()
 }
 
-/// Counts by side (prefill first) and worker index.
 #[derive(Debug, Default)]
 struct Shares {
     plain: [[u32; 3]; 2],
@@ -261,7 +258,6 @@ struct Shares {
 }
 
 impl Shares {
-    /// `place` takes whether the request has a rule and returns the prefill and decode indices.
     fn of(rounds: usize, plain: usize, mut place: impl FnMut(bool) -> [usize; 2]) -> Self {
         let mut shares = Self::default();
         for _ in 0..rounds {
@@ -281,8 +277,6 @@ impl Shares {
     }
 }
 
-/// `placed` returns prefill then decode indices for two lists of three. Its rule rejects only
-/// `refused` on `list` (0 for prefill, 1 for decode). Each side rotates among eligible workers.
 fn holds_the_turn_among_the_rules_workers(
     case: &str,
     list: usize,
@@ -313,8 +307,6 @@ fn holds_the_turn_among_the_rules_workers(
     assert_eq!(shares, even, "{case}");
 }
 
-/// `placed(true)` applies the same single refusal as `holds_the_turn_among_the_rules_workers`.
-/// `placed(false)` has no rule. Only the unrestricted side shares a rotation across both.
 fn holds_no_turn_of_the_narrowed_list(
     case: &str,
     list: usize,
@@ -335,7 +327,6 @@ fn holds_no_turn_of_the_narrowed_list(
     assert_eq!(shares.plain[whole], two, "{case}: the other list");
 }
 
-/// Open the breaker while keeping the worker healthy.
 fn trip(worker: &Arc<dyn Worker>) {
     for _ in 0..64 {
         if !worker.circuit_breaker_can_execute() {
@@ -379,7 +370,6 @@ fn keyed() -> InProcess {
     engine_of(&document)
 }
 
-/// A shed's side fits a spare byte. `picked` reports controller queues as `Queued` for any ticket.
 #[test]
 fn a_decision_that_placed_nothing_says_why() {
     assert!(picked(&Decision::Pick(Pick::default())).is_ok());
@@ -422,7 +412,6 @@ fn a_decision_that_placed_nothing_says_why() {
     assert!(picked_own(&Decision::Pick(Pick::default())).is_ok());
 }
 
-/// A single pick uses its own readiness read and derives no routing key here.
 #[test]
 fn a_plain_request_is_placed_on_the_worker_at_its_place() {
     let engine = hosted(preset("round_robin"));
@@ -477,7 +466,6 @@ fn placed(engine: &'static InProcess) -> Placement<'static> {
     engine.place(&request).expect("a placement").kept()
 }
 
-/// Labels are interned by name for the process lifetime. Profile indices are local to each spec.
 #[test]
 fn a_placement_names_the_profile_that_picked_by_its_label() {
     let alone_at = |engine: &InProcess| match engine.spec().place_for(MODEL, Phase::Single) {
@@ -497,7 +485,6 @@ fn a_placement_names_the_profile_that_picked_by_its_label() {
     assert_eq!(placed(draws).profile, "power_of_two");
 }
 
-/// As in the classic cache policy, overlap must describe the chosen worker when reported.
 #[test]
 fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
     use crate::engine::decision::{Overlap, OverlapSource};
@@ -560,14 +547,12 @@ fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
     assert_eq!(asked.get(), 5, "the list, then the pick");
     assert_eq!((among.id(), among.overlap), (behind, held));
 
-    // A place one pick decides reads no row.
     request.admits = None;
     let plain = hosted(preset("round_robin"));
     let placed = plain.place(&request).expect("a placement");
     assert_eq!(placed.overlap, Overlap::NONE);
 }
 
-/// A retained decision can skip best rows if no stage hears its issue and the spec keeps no sample.
 #[test]
 fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
     let list = pool(DRAW_FROM);
@@ -576,8 +561,6 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
         explain_id: Some("host-1"),
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
     };
-    // The pool starts at the draw threshold. Debug output shows any decision a lease retains.
-    // Here only send counts need lease events, so the single placements keep no lease or decision.
     let kept =
         |engine: &'static InProcess| format!("{:?}", engine.place(&request).expect("a placement"));
     let handed = |engine: &'static InProcess| {
@@ -600,7 +583,6 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
     };
     let again = format!("{:?}", draws.place(&again).expect("a placement"));
     assert!(!again.contains("top_len"), "nor of a request the call made");
-    // With a shadow these placements retain a lease. Only the direct decision needs best rows here.
     let shadowed = |name: &str| {
         let mut document = PolicySpec::preset(name).expect("a built-in preset");
         let twin = document.profiles.values().next().cloned();
@@ -656,7 +638,6 @@ fn a_caller_that_states_worker_ids_is_told_in_a_debug_build() {
     let _ = engine.place(&request);
 }
 
-/// With no caller snapshot, read the task's latest per decision, as classic `least_load` does.
 #[tokio::test(start_paused = true)]
 async fn a_decision_reads_the_load_snapshot_the_engines_task_keeps() {
     let engine = hosted(preset("least_load"));
@@ -678,7 +659,6 @@ async fn a_decision_reads_the_load_snapshot_the_engines_task_keeps() {
         reason = "the case holds the task's handle and ends the task"
     )]
     let task = tokio::spawn(engine.run());
-    // The task's first step takes the channel and keeps its snapshot.
     sleep(Duration::from_millis(1)).await;
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     for turn in 0..16 {
@@ -688,7 +668,6 @@ async fn a_decision_reads_the_load_snapshot_the_engines_task_keeps() {
     task.abort();
 }
 
-/// If no target can receive the request, issue and release both name the first target.
 fn given_up(first: WorkerId) -> [(String, WorkerId); 2] {
     [
         ("issued at 0".to_owned(), first),
@@ -696,7 +675,6 @@ fn given_up(first: WorkerId) -> [(String, WorkerId); 2] {
     ]
 }
 
-/// A decision panic faults only this request. Encode items require the three encode lists.
 #[test]
 fn a_request_with_no_worker_is_answered_why() {
     let engine = hosted(preset("round_robin"));
@@ -728,7 +706,6 @@ fn a_request_with_no_worker_is_answered_why() {
         engine.place(&demanding).err(),
         shed(ShedReason::NoEndpoints, "vision")
     );
-    // A request this call declines asks its route's rule of nobody.
     let asked = Cell::new(0);
     let admits = |_: &dyn Worker| {
         asked.set(asked.get() + 1);
@@ -767,7 +744,6 @@ fn a_request_with_no_worker_is_answered_why() {
     assert_eq!(faulty.faults(), 1);
 }
 
-/// [`Unplaced::declined`] excludes typed refusals even when closed admission says `PolicyDeclined`.
 #[test]
 fn a_decline_is_read_by_its_name_in_one_method() {
     let shed = |reason, emptied_by, side| Unplaced::Shed {
@@ -807,7 +783,6 @@ fn a_decline_is_read_by_its_name_in_one_method() {
     assert_eq!(Unplaced::Refused(DecisionRefused::Faulted).declined(), None);
 }
 
-/// Only plain keys appear on the placement. Stages see only this unlisted header's fingerprint.
 #[test]
 fn a_placement_names_the_routing_value_its_document_derived() {
     let engine = hosted(keyed());
@@ -850,7 +825,6 @@ impl LentRing for Unasked {
     }
 }
 
-/// The trait's default `head_position` declines every head. No other ring call is valid here.
 #[derive(Debug)]
 struct Headless;
 
@@ -864,8 +838,6 @@ impl LentRing for Headless {
     }
 }
 
-/// Match the gateway's sticky override by trying the header before the id and stripping turn
-/// and retry suffixes. Listing the header in the view makes its value available in the clear.
 fn prefixed_by_id(boundaries: &[u32], rule: Option<SessionsSpec>) -> InProcess {
     let mut document = PolicySpec::preset("prefix_hash").expect("a built-in preset");
     document.view.boundaries = boundaries.to_vec();
@@ -886,7 +858,6 @@ fn prefixed_by_id(boundaries: &[u32], rule: Option<SessionsSpec>) -> InProcess {
     engine_of(&document)
 }
 
-/// Use token count as the position for token heads. Only length 16 reaches `shallowest`.
 #[derive(Debug)]
 struct ByDepth {
     shallowest: String,
@@ -933,7 +904,6 @@ impl LentRing for Scripted {
     }
 }
 
-/// The engine owns the session table, so a replacement spec sees the pin settled at dispatch.
 #[test]
 fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
     let stated = |pair, generation| {
@@ -961,7 +931,6 @@ fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
     ] {
         let paired = sides.len() == 2;
         let engine = hosted(InProcess::new(stated(paired, 1)));
-        // Reject the claimed worker (decode for a pair) and switch specs before dispatch.
         let refused = Cell::new(None);
         let admits = |worker: &dyn Worker| {
             let id = worker_id(worker);

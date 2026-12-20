@@ -2784,8 +2784,8 @@ impl HuggingFaceTokenizer {
     /// cut out exactly the renderer's control tokens (the ids are then the
     /// same, and the text takes every path and cache a flat encode takes),
     /// else as a deferred encode of the segments.
-    /// Messages the caller handed over go to the Jinja renderer as its own;
-    /// every other renderer reads them borrowed.
+    /// Messages the caller handed over go to the Jinja renderer and the V4.1
+    /// encoder as their own; every other renderer reads them borrowed.
     fn apply_with_encoding(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -2806,7 +2806,7 @@ impl HuggingFaceTokenizer {
             Renderer::Inkling2 => {
                 return self.apply_inkling2_with_encoding(&messages, params, assistant_prefix)
             }
-            _ => return self.apply_marked_with_encoding(&messages, params, assistant_prefix),
+            _ => return self.apply_marked_with_encoding(messages, params, assistant_prefix),
         };
         if let Some(prefix) = assistant_prefix {
             text.push_str(prefix);
@@ -4102,23 +4102,23 @@ impl HuggingFaceTokenizer {
     /// Beside it, what the render reports of how it ended ([`MarkedEnding`]).
     fn render_marked(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(MarkedPrompt, MarkedEnding)> {
         match self.renderer {
             // The template compiled marked: whether it continued the final
             // message comes with the render.
             Renderer::Jinja if self.chat_template.marked() => self
-                .apply_jinja(Cow::Borrowed(messages), params)
+                .apply_jinja(messages, params)
                 .map(|(marked, continued)| {
                     (MarkedPrompt::Owned(marked), MarkedEnding::Jinja(continued))
                 }),
             Renderer::Jinja | Renderer::Glm53(_) | Renderer::Inkling2 => Err(Error::msg(
                 "the Jinja, GLM and Inkling2 renderers render no marked prompt",
             )),
-            Renderer::DeepseekV32 => apply_deepseek_v32(messages, &params)
+            Renderer::DeepseekV32 => apply_deepseek_v32(&messages, &params)
                 .map(|hold| (MarkedPrompt::Scratch(hold), MarkedEnding::DeepseekV32)),
-            Renderer::DeepseekV4 => apply_deepseek_v4(messages, &params)
+            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params)
                 .map(|marked| (MarkedPrompt::Owned(marked), MarkedEnding::DeepseekV4)),
             // The encoder says how it ended the prompt.
             Renderer::DeepseekV41(table) => {
@@ -4136,7 +4136,7 @@ impl HuggingFaceTokenizer {
     /// segments (see `apply_chat_template_with_encoding`).
     fn apply_marked_with_encoding(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
@@ -4156,13 +4156,14 @@ impl HuggingFaceTokenizer {
         // encoder writes the header inside every user, developer and
         // tool-result render, before any trailing system text.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
+        let last_is_assistant = final_message_is_assistant(&messages);
         let (mut marked, ending) = self.render_marked(messages, params)?;
         let (continued_final_message, generation_prompt) = match ending {
             // The template's header is the flag it rendered under.
             MarkedEnding::Jinja(continued) => {
                 (continued, generation_prompt_unless_continued && !continued)
             }
-            MarkedEnding::DeepseekV32 => (false, !final_message_is_assistant(messages)),
+            MarkedEnding::DeepseekV32 => (false, !last_is_assistant),
             MarkedEnding::DeepseekV4 => (false, ends_with_generation_header(&marked)),
             MarkedEnding::DeepseekV41(ending) => (
                 ending == deepseek_v41::Ending::LeftOpen,
@@ -4359,7 +4360,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 .map(inkling2::Segment::text)
                 .collect()),
             _ => self
-                .render_marked(messages, params)
+                .render_marked(Cow::Borrowed(messages), params)
                 .map(|(marked, _)| marks::strip(&marked).into_owned()),
         }
     }
@@ -4428,6 +4429,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 
     fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
         match self.renderer {
+            Renderer::DeepseekV32 => deepseek_v32::rendered_tool_result_order(turns),
             Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => tool_results_in_call_order(turns),
             _ => None,
         }
@@ -4721,13 +4723,20 @@ fn apply_deepseek_v32(
     // does not serve V3.2.
     let owned = inject_tools_and_response_format(messages, params.tools, None);
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
+    let prepended = msgs.len().saturating_sub(messages.len());
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
         add_default_bos_token: true,
         drop_thinking: resolve_drop_thinking(msgs),
     };
-    deepseek_v32::render_messages(msgs, thinking_mode, &encode_params)
-        .map_err(|e| Error::msg(format!("DeepSeek V3.2 encode failed: {e}")))
+    deepseek_v32::render_messages(msgs, thinking_mode, &encode_params).map_err(|mut e| {
+        if prepended > 0 {
+            if let deepseek_v32::DsEncodingError::InvalidToolMessages { index, .. } = &mut e {
+                *index = index.saturating_sub(prepended);
+            }
+        }
+        Error::msg(format!("DeepSeek V3.2 encode failed: {e}"))
+    })
 }
 /// The V3.2 and V4 shims' explicit thinking toggle: `template_kwargs["thinking"]`,
 /// else the engine's `enable_thinking` alias (the gateway reads the two keys
@@ -4959,7 +4968,7 @@ fn continues_final_assistant_message(
 /// the reference does) and leaves the effort unset, so a thinking-mode prompt
 /// carries the default budget.
 fn apply_deepseek_v41(
-    messages: &[serde_json::Value],
+    mut messages: Cow<'_, [serde_json::Value]>,
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
 ) -> Result<(crate::encoders::PromptScratchHold, deepseek_v41::Ending)> {
@@ -4972,7 +4981,6 @@ fn apply_deepseek_v41(
     // tools on that same message, or, without tools, on a system message at
     // the very start, as DeepSeek's API renders it; the output constraint
     // still enforces it.
-    let mut msgs: Vec<serde_json::Value> = messages.to_vec();
     let response_format = deepseek_response_format(params, true);
 
     let effort_kwarg = params
@@ -5026,9 +5034,13 @@ fn apply_deepseek_v41(
     // the request asked, and after any other ending only when
     // `add_generation_prompt` asks for it; a task's token ends a task's prompt
     // instead (see the function's doc).
-    let continues_final_assistant_message = continues_final_assistant_message(&msgs, params);
+    let continues_final_assistant_message = continues_final_assistant_message(&messages, params);
     if continues_final_assistant_message {
-        if let Some(obj) = msgs.last_mut().and_then(serde_json::Value::as_object_mut) {
+        if let Some(obj) = messages
+            .to_mut()
+            .last_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
             obj.insert("wo_eos".into(), serde_json::Value::Bool(true));
         }
     }
@@ -5040,7 +5052,7 @@ fn apply_deepseek_v41(
         effort_table,
     };
     deepseek_v41::render_messages(
-        msgs,
+        messages,
         params.tools,
         response_format,
         thinking_mode,

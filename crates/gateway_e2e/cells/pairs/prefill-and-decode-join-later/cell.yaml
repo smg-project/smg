@@ -1,0 +1,32 @@
+shows: A prefill worker and a decode worker that join a pd-pair bed mid-run are registered under their roles, and each takes its turns beside the worker that started with the bed.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+    joins: later
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+    joins: later
+
+script:
+  - send: { as: before, count: 2 }
+  - join: p2
+  - join: d2
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { d1: 2 }, attempts: 2 }
+  - answers: { of: after, status: 200, worker: { d1: 2, d2: 2 }, in_turn: true, attempts: 2 }
+  - received: { p1: 4, p2: 2, d1: 4, d2: 2 }
+  - metric:
+      name: smg_worker_pool_size
+      labels: { worker_type: prefill }
+      is: 2
+  - metric:
+      name: smg_worker_pool_size
+      labels: { worker_type: decode }
+      is: 2

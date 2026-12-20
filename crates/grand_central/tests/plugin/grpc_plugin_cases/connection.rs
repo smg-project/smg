@@ -1,6 +1,3 @@
-//! What a load needs: the hello, the version a stream settles, the rows the
-//! host refuses before it connects, and both transports.
-
 use std::{os::unix::fs::MetadataExt, time::Duration};
 
 use rcgen::{
@@ -35,8 +32,6 @@ fn the_hello_names_the_plugin_and_the_window_and_the_load_settles_the_stream() {
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
     assert!(plugin.is_warm(), "the load opened this thread's stream");
     assert_eq!(plugin.name(), "greeter");
-    // The I/O thread counts a stream after it opens it, and the load
-    // returns at the open.
     assert!(
         eventually(|| plugin.stats().connects == 1),
         "the settled stream is counted: {:?}",
@@ -69,7 +64,6 @@ fn the_hello_names_the_plugin_and_the_window_and_the_load_settles_the_stream() {
 #[test]
 fn a_plugin_that_cannot_be_reached_or_whose_init_fails_does_not_load() {
     let runtime = runtime();
-    // No server behind the path.
     let dir = tempfile::tempdir().expect("a directory");
     let mut nowhere = GrpcPluginSpec::new(
         "nowhere",
@@ -84,7 +78,6 @@ fn a_plugin_that_cannot_be_reached_or_whose_init_fails_does_not_load() {
         Err(LoadError::Connect(_))
     ));
 
-    // The ack says `init` failed: its reason fails the apply.
     let served = TestPlugin::serve();
     served.script(|s| {
         s.ack_ok = false;
@@ -95,7 +88,6 @@ fn a_plugin_that_cannot_be_reached_or_whose_init_fails_does_not_load() {
         other => panic!("an init failure, not {other:?}"),
     }
 
-    // The ack names a version outside the offered range.
     let served = TestPlugin::serve();
     served.script(|s| s.ack_protocol = 3);
     match Plugin::load(&runtime, spec(&served, "newer")) {
@@ -106,7 +98,6 @@ fn a_plugin_that_cannot_be_reached_or_whose_init_fails_does_not_load() {
         other => panic!("a refused version, not {other:?}"),
     }
 
-    // The ack comes after the connect frame.
     let served = TestPlugin::serve();
     served.script(|s| s.hello_delay = Duration::from_millis(1_500));
     let mut late = spec(&served, "late-hello");
@@ -117,8 +108,6 @@ fn a_plugin_that_cannot_be_reached_or_whose_init_fails_does_not_load() {
     }
 }
 
-/// The ack's reason is the plugin's own words, of any length: the error
-/// that fails the apply carries their start.
 #[test]
 fn an_init_failure_carries_the_start_of_the_plugins_words() {
     let served = TestPlugin::serve();
@@ -136,9 +125,6 @@ fn an_init_failure_carries_the_start_of_the_plugins_words() {
     }
 }
 
-/// The cut of the plugin's words falls at a character's start: three-byte
-/// characters put the bound's last byte inside one, and the words end at
-/// the character before it.
 #[test]
 fn an_init_failures_words_are_cut_at_a_characters_start() {
     let served = TestPlugin::serve();
@@ -162,23 +148,15 @@ fn an_init_failures_words_are_cut_at_a_characters_start() {
     }
 }
 
-/// One plugin speaks one version: the first stream to settle fixes it, a
-/// stream opened while it stands is offered that version alone, and one
-/// whose ack names another is cancelled with an error that names both,
-/// however many deciding threads open theirs at once. The stream that
-/// settled keeps deciding.
 #[test]
 fn an_ack_under_another_version_is_cancelled_on_every_racing_thread_naming_both() {
     const THREADS: usize = 4;
     let served = TestPlugin::serve();
     let runtime = runtime();
     let mut spec = spec(&served, "one-version");
-    // The refused streams count on the breaker: far from its threshold.
     spec.breaker = BreakerSpec::default();
     spec.breaker.failures = 100;
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
-    // Every later ack names another version, late enough that the threads'
-    // hellos are all out before the first of them is answered.
     served.script(|s| {
         s.ack_protocol = 2;
         s.hello_delay = Duration::from_millis(50);
@@ -223,45 +201,31 @@ fn an_ack_under_another_version_is_cancelled_on_every_racing_thread_naming_both(
         (1, THREADS as u64),
         "{stats:?}"
     );
-    // The stream that settled first still decides: row 0 is the plugin's.
     served.behave(Behaviour::KeepFirst);
     let engine = single_engine(profile(&plugin, ALL));
     assert!(plugin.is_warm());
     assert_eq!(lead(&decide(&engine, &pool(4), 1)), Some(100));
 }
 
-/// Two streams offered the host's range settle one after the other: the
-/// first ack fixes the plugin's version, and the stream whose ack then names
-/// another is cancelled with an error that names both. Here the load's
-/// stream has ended, so no stream stands as two threads' hellos go out, and
-/// the plugin answers the second hello first. The events call is opened
-/// again under the version that settle fixed.
 #[test]
 fn an_ack_that_settles_second_under_another_version_is_cancelled_naming_both() {
     let served = TestPlugin::serve();
     served.behave(Behaviour::EndStream);
     let runtime = runtime();
     let mut spec = spec(&served, "second-to-settle");
-    // The ended and the refused stream count on the breaker: far from its
-    // threshold.
     spec.breaker = BreakerSpec::default();
     spec.breaker.failures = 100;
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
     let engine = single_engine(profile(&plugin, ALL));
-    // The plugin ends the load's stream at its first frame.
     decide(&engine, &pool(4), 1);
     assert!(
         eventually(|| plugin.stats().failed_streams == 1),
         "the load's stream ended: no stream stands"
     );
-    // The events call that names the load's version is open before the
-    // version moves: its hello is the first of the two read below.
     assert!(
         eventually(|| served.seen().observe_hellos.len() == 1),
         "the events call opened under the load's version"
     );
-    // The first hello's ack names 1 and waits at a gate. The second's names
-    // 2 at once, and the gate opens once that stream has settled.
     let gate = Gate::default();
     served.script(|s| {
         s.behaviour = Behaviour::Honest;
@@ -303,10 +267,6 @@ fn an_ack_that_settles_second_under_another_version_is_cancelled_naming_both() {
     assert_eq!(named, [(1, 1), (2, 2)], "one events call a version");
 }
 
-/// The first stream to settle fixes the version a plugin speaks: the load's
-/// hello offers the host's range, and once its ack named a version every
-/// later hello names that one alone, a second thread's `Decide` and the
-/// `Observe` call's.
 #[test]
 fn the_first_settled_stream_fixes_the_version_every_later_hello_names() {
     for version in [1, 2] {
@@ -381,7 +341,6 @@ fn a_row_the_host_cannot_connect_to_is_refused_before_any_connect() {
 fn the_peer_of_a_unix_socket_must_run_as_the_expected_user() {
     let served = TestPlugin::serve();
     let runtime = runtime();
-    // The server is this process: the socket's owner is its user.
     let own = std::fs::metadata(&served.socket).expect("the socket").uid();
     let mut other = spec(&served, "other-user");
     other.transport = Transport::Unix {
@@ -400,7 +359,6 @@ fn the_peer_of_a_unix_socket_must_run_as_the_expected_user() {
     Plugin::load(&runtime, named).expect("the named user is the peer");
 }
 
-/// A certificate authority minted for one test.
 struct Authority {
     issuer: Issuer<'static, KeyPair>,
     pem: String,
@@ -420,7 +378,6 @@ impl Authority {
         }
     }
 
-    /// A certificate and its key, PEM, for `names` with one purpose.
     fn issue(&self, names: &[&str], purpose: ExtendedKeyUsagePurpose) -> (String, String) {
         let key = KeyPair::generate().expect("a key");
         let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
@@ -465,7 +422,6 @@ fn mutual_tls_with_the_pinned_server_name() {
     assert_eq!(lead(&decide(&engine, &pool(4), 1)), Some(103));
     assert_eq!(plugin.stats().answered, 1);
 
-    // Another name than the certificate carries: refused at the handshake.
     let mut renamed = GrpcPluginSpec::new("renamed", tls("other.test", &client_cert, &client_key));
     renamed.connect_micros = 2_000_000;
     assert!(matches!(
@@ -473,7 +429,6 @@ fn mutual_tls_with_the_pinned_server_name() {
         Err(LoadError::Connect(_))
     ));
 
-    // A client the plugin's authority did not sign: refused by the plugin.
     let stranger = Authority::mint("another authority");
     let (cert, key) = stranger.issue(&[], ExtendedKeyUsagePurpose::ClientAuth);
     let mut unsigned = GrpcPluginSpec::new("unsigned", tls("plugin.test", &cert, &key));

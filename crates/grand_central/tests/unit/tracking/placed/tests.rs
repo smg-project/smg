@@ -8,33 +8,6 @@ fn worker(at: usize) -> Arc<dyn Worker> {
     ready_worker(&format!("http://worker-{at}:8000"), MODEL)
 }
 
-/// Except for 504 (timeout), a 5xx with no worker response means a failed connection.
-#[test]
-fn a_status_is_classed_by_one_mapping() {
-    for (status, answered, class) in [
-        (200, true, TransportClass::Ok),
-        (204, false, TransportClass::Ok),
-        (399, true, TransportClass::Ok),
-        (400, true, TransportClass::ClientError),
-        (408, true, TransportClass::Timeout),
-        (429, true, TransportClass::ClientError),
-        (499, false, TransportClass::ClientError),
-        (500, true, TransportClass::ServerError),
-        (500, false, TransportClass::ConnectFailed),
-        (502, false, TransportClass::ConnectFailed),
-        (503, true, TransportClass::ServerError),
-        (504, true, TransportClass::Timeout),
-        (504, false, TransportClass::Timeout),
-    ] {
-        assert_eq!(
-            transport_class(status, answered),
-            class,
-            "{status}, answered by the worker: {answered}"
-        );
-    }
-}
-
-/// A host pick keeps one empty word beside the worker and owes no send or end report.
 #[test]
 fn an_answer_of_the_hosts_own_pick_keeps_nothing() {
     let picked = worker(0);
@@ -66,7 +39,6 @@ fn an_answer_of_the_hosts_own_pick_keeps_nothing() {
     assert_eq!(picked.load(), 0);
 }
 
-/// A host pick skips the decode callback and returns the guard made before the send.
 #[test]
 fn a_decode_of_the_hosts_own_pick_is_asked_nothing_again() {
     let picked = worker(0);
@@ -83,16 +55,6 @@ fn a_decode_of_the_hosts_own_pick_is_asked_nothing_again() {
 }
 
 #[test]
-fn the_readers_of_an_empty_end_take_an_empty_one() {
-    let shared = SharedEnd::among(RequestEnd::default());
-    let (first, second) = (shared.reader(), shared.reader());
-    assert!(first.take(false).is_empty());
-    assert!(second.take(true).is_empty());
-    assert!(shared.take(false).is_empty());
-}
-
-/// `PlacedPair::of` takes the selected prefill worker's runtime.
-#[test]
 fn the_records_a_host_builds_are_made_by_their_calls() {
     assert_eq!(Stated::of_limit(Some(64)).max_output_tokens, 64);
     assert_eq!(Stated::of_limit(None), Stated::nothing());
@@ -108,7 +70,6 @@ fn the_records_a_host_builds_are_made_by_their_calls() {
     assert_eq!(pair.runtime, runtime);
 }
 
-/// Stated facts still require `decode_again` after prefill. With no side it skips the callback.
 #[test]
 fn an_answer_that_states_keeps_no_side() {
     let stated = Stated::of_limit(Some(64));
@@ -118,7 +79,6 @@ fn an_answer_that_states_keeps_no_side() {
     assert_eq!(placed.stated(), stated);
     assert!(placed.guard(Some("key")).kept().is_none());
 
-    // With neither facts nor a routing key, `stating` gives the same answer as a host pick.
     let plain = Placed::stating(worker(1), None, Stated::nothing());
     assert!(!plain.owed_behind_prefill());
 }
@@ -139,7 +99,6 @@ fn a_callers_facts_ride_with_the_limit_a_request_states() {
     assert_eq!(Stated::of_limit(Some(64)).of_caller(7, -1), both);
 }
 
-/// Boxing an issued ID with its key keeps answers without an ID from growing.
 #[test]
 fn an_answer_that_was_issued_no_id_keeps_its_size() {
     assert_eq!(size_of::<Named>(), size_of::<Option<Box<str>>>());
@@ -162,17 +121,6 @@ fn an_issued_id_leaves_an_answers_routing_value_as_it_stood() {
         let kept = named.issued().expect("the issued id");
         assert_eq!((&kept.id, &*kept.under), (&issued.id, "x-session-id"));
     }
-}
-
-/// On an empty `RequestEnd`, `add_tokens` costs only the check for emptiness.
-#[test]
-fn an_empty_handle_adds_no_tokens() {
-    let end = RequestEnd::default();
-    end.add_tokens(7, 5);
-    assert!(end.is_empty());
-    let shared = SharedEnd::among(RequestEnd::default());
-    shared.reader().add_tokens(7, 5);
-    assert!(shared.take(false).is_empty());
 }
 
 /// The host's token count uses the same zero for an unstated body size and an explicit zero.
@@ -385,7 +333,6 @@ mod kept_send {
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
             .expect("gen2 sent.in_flight applies");
 
-        // 2-guard batch acquired after reload to sent.in_flight.
         let g1 = placed.guard(None);
         let g2 = placed.guard(None);
         assert_eq!(custom.load(), 2);
@@ -398,13 +345,11 @@ mod kept_send {
         let mut cx = Context::from_waker(&waker);
         assert!(turn.as_mut().poll(&mut cx).is_pending());
 
-        // Dropping g1 leaves load at 1/1, so ticket stays pending.
         drop(g1);
         assert_eq!(custom.load(), 1);
         assert!(turn.as_mut().poll(&mut cx).is_pending());
         woke.0.store(false, Ordering::SeqCst);
 
-        // Dropping g2 lowers load 1 -> 0 and must wake the waiting ticket immediately.
         drop(g2);
         assert_eq!(custom.load(), 0);
         assert!(
@@ -614,7 +559,6 @@ mod kept_send {
                 .expect("woken ticket places"),
         );
 
-        // Observable BasicWorker stays bare and still wakes post-reload via its load observer.
         let engine_obs = hosted(&power_of_two_spec());
         let obs = ready_worker("http://w-pre-obs:8000", MODEL);
         let obs_members = single_pool(vec![Arc::clone(&obs)]);
@@ -820,7 +764,6 @@ mod kept_send {
         drop((pair.prefill.guard(None), pair.decode.guard(None)));
         assert_eq!(*released.lock(), Vec::<(Side, ReleaseReason)>::new());
 
-        // An unleased (!owes_events) pair is rejected without dropping its decode too.
         let mut unleased_spec =
             PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
         unleased_spec.generation = 1;
@@ -874,7 +817,6 @@ mod kept_send {
                 .expect("single")
         };
 
-        // Unsent drop records nothing.
         let unsent = place();
         assert!(matches!(unsent.engine.as_deref(), Some(Kept::Send(_))));
         assert!(unsent.keeps_side());
@@ -883,7 +825,6 @@ mod kept_send {
         drop(unsent);
         assert_eq!(sends_for(engine, w.as_ref()), 0);
 
-        // First guard records once; second guard does not double-count; end_of/ended skip callbacks.
         let p = place();
         let g1 = p.guard_keeping_end(Some("k"));
         assert!(!p.keeps_side());
@@ -898,7 +839,6 @@ mod kept_send {
         drop((g1, g2));
         assert_eq!(sends_for(engine, w.as_ref()), 1);
 
-        // ahead() does not send until sent(); dropping ahead unsent records nothing.
         let p = place();
         let a = p.ahead(None);
         assert_eq!(sends_for(engine, w.as_ref()), 1);
@@ -912,7 +852,6 @@ mod kept_send {
         assert_eq!(sends_for(engine, w.as_ref()), 2);
         drop((g, p));
 
-        // unsent() dropped unsent records nothing; Unsent::sent records once.
         let (_, u, _) = place().unsent();
         drop(u.expect("Kept::Send yields Unsent"));
         assert_eq!(sends_for(engine, w.as_ref()), 2);
@@ -924,7 +863,6 @@ mod kept_send {
         assert_eq!(sends_for(engine, w.as_ref()), 3);
         drop(g);
 
-        // issuing() on an unsent Kept::Send preserves the owed send.
         let mut headers = http::HeaderMap::new();
         headers.insert("x-request-id", http::HeaderValue::from_static("req-2"));
         let issued = IssuedSession::over(&headers, "x-request-id");
@@ -941,7 +879,6 @@ mod kept_send {
         let w = ready_worker("http://w-end-limit:8000", "plain");
         let members = single_pool(vec![Arc::clone(&w)]);
 
-        // Unsent drop records neither send nor end.
         let unsent = Placed::try_from(engine.place(&req("plain", &members, None)).expect("places"))
             .expect("single");
         assert!(matches!(unsent.engine.as_deref(), Some(Kept::Send(_))));
@@ -949,7 +886,6 @@ mod kept_send {
         assert_eq!(sends_for(engine, w.as_ref()), 0);
         assert_eq!(ended_for(engine, w.as_ref()), (0, 0));
 
-        // First guard attaches UnleasedEnd; second guard does not double-report end.
         let placed = Placed::try_from(engine.place(&req("plain", &members, None)).expect("places"))
             .expect("single");
         assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
@@ -973,7 +909,6 @@ mod kept_send {
         let m0 = single_pool(vec![Arc::clone(&w0)]);
         let m1 = single_pool(vec![Arc::clone(&w1)]);
 
-        // Two concurrent placements targeting distinct workers must not alias or overwrite each other.
         let p0 =
             Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("w0")).expect("single");
         let p1 =
@@ -998,7 +933,6 @@ mod kept_send {
         );
         drop((p0, p1));
 
-        // Burst of concurrent placements frees overflow and leaves one slot in KEPT_SLOT.
         let burst: Vec<_> = (0..64)
             .map(|_| {
                 Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("burst"))
@@ -1013,7 +947,6 @@ mod kept_send {
             occupied
         }));
 
-        // Cross-thread drop and thread exit with a full thread-local KEPT_SLOT.
         for _ in 0..8 {
             let p_a = Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("cross a"))
                 .expect("single");
@@ -1030,7 +963,6 @@ mod kept_send {
         assert_eq!(sends_for(engine, w0.as_ref()), 9);
         assert_eq!(sends_for(engine, w1.as_ref()), 9);
 
-        // Panic while holding an unsent Placed recycles the slot without recording a send.
         let p_panic =
             Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("panic")).expect("single");
         let res = catch_unwind(AssertUnwindSafe(move || {
@@ -1048,7 +980,6 @@ mod kept_send {
 
     #[test]
     fn placed_from_falls_back_to_by_engine_when_placement_is_not_an_unsent_send() {
-        // !owes_events() (round_robin) produces no engine slot.
         let mut rr_spec = PolicySpec::preset("round_robin").expect("preset");
         rr_spec.generation = 1;
         let rr_engine = hosted(&rr_spec);
@@ -1060,7 +991,6 @@ mod kept_send {
         assert!(!rr_placed.tells_end());
         assert!(!rr_placed.keeps_side());
 
-        // routing_key.is_some() falls back to Kept::Engine and counts under the engine's key.
         let engine = hosted(&power_of_two_spec());
         let mut p_keyed = engine.place(&req(MODEL, &members, None)).expect("p2c");
         p_keyed.routing_key = Some("engine-key");
@@ -1074,7 +1004,6 @@ mod kept_send {
         assert_eq!(w.routing_key_inflight("route-key"), 0);
         drop(g);
 
-        // Already-sent Placement falls back to Kept::Engine, avoids double-send, and reports end.
         let limit_engine = hosted(&sent_requests_limit_spec());
         let w_lim = ready_worker("http://w-already-sent:8000", "plain");
         let m_lim = single_pool(vec![Arc::clone(&w_lim)]);

@@ -28,7 +28,6 @@ use crate::{
 };
 
 impl Generations {
-    /// Use controller validation without a worker holder hook.
     pub(in crate::service::controller) fn new(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
@@ -40,7 +39,6 @@ impl Generations {
         )
     }
 
-    /// Tests can inject a failing or stalling validator and a shared lease's fence.
     pub(crate) fn validating(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
@@ -85,12 +83,10 @@ fn yaml(
     generations.apply(document.into(), Format::Yaml)
 }
 
-/// The hour-long deadline keeps this lone candidate's fence open from take to release in tests.
 pub(crate) fn election() -> Elector {
     election_under(Duration::from_secs(3_600))
 }
 
-/// A short deadline lets the fence expire between renewals of the same term.
 pub(crate) fn election_under(deadline: Duration) -> Elector {
     let settings = ElectionSettings {
         duration: 2 * deadline,
@@ -144,7 +140,6 @@ impl Gate {
         self.entered.load(Ordering::SeqCst)
     }
 
-    /// Give a concurrent pass time to enter while the first waits.
     pub(crate) async fn entered_a_pace_on(&self) -> u64 {
         let started = Instant::now();
         while self.entered() == 0 {
@@ -159,7 +154,6 @@ impl Gate {
     }
 }
 
-/// A validator is a plain function, so each test selects its gate by type.
 pub(crate) trait Gated {
     fn gate() -> &'static Gate;
 }
@@ -177,7 +171,6 @@ macro_rules! gate {
 }
 pub(crate) use gate;
 
-/// Limit the wait to 10,000 one-millisecond sleeps if the test never releases the gate.
 fn stalling<G: Gated>(
     document: &PolicySpec,
     digest: Digest,
@@ -236,7 +229,6 @@ fn sent(leader: &Generations) -> proto::GenerationEvent {
     leader.standing_sent().expect("a held document")
 }
 
-/// A restore follows the generation without a log position.
 fn followed(standby: &Generations, told: &proto::GenerationEvent) -> Result<(), Unfollowed> {
     standby.following(told)?.land(None)
 }

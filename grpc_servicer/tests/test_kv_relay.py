@@ -834,6 +834,7 @@ async def bridge(request):
             context,
             topic=config.topic,
             zmq_context=ctx,
+            load_records_before_first_batch=request.load_records_before_first_batch,
             **options,
         ):
             yield batch
@@ -862,8 +863,13 @@ async def bridge(request):
         response_deserializer=common_pb2.KvEventBatch.FromString,
     )
 
-    def subscribe(cursor=0):
-        return rpc(common_pb2.SubscribeKvEventsRequest(start_sequence_number=cursor))
+    def subscribe(cursor=0, *, load_records_before_first_batch=False):
+        return rpc(
+            common_pb2.SubscribeKvEventsRequest(
+                start_sequence_number=cursor,
+                load_records_before_first_batch=load_records_before_first_batch,
+            )
+        )
 
     async def subscribed():
         # XPUB acknowledges each actual subscription; no timing sleeps needed.
@@ -1375,3 +1381,82 @@ async def test_without_a_load_source_the_stream_carries_cache_events_only(bridge
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(call.read(), 0.5)  # no heartbeat either
     call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_idle_reconnect_emits_pre_first_batch_load_records_when_requested(bridge):
+    _LOADS.record.running_requests = 2
+    call = bridge.subscribe(load_records_before_first_batch=True)
+    await bridge.subscribed()
+    seen = [await read(call) for _ in range(2)]
+    assert sorted((b.dp_rank, b.sequence_number, list(b.events)) for b in seen) == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert all(b.load.load_only and b.load.running_requests == 2 for b in seen)
+    assert [b.load.sample for b in seen] == [1, 2]
+    # A subsequent real batch still carries the record and advances the rank's sequence.
+    await bridge.publish(0, 7)
+    real = await read(call)
+    assert (real.dp_rank, real.sequence_number, real.load.load_only) == (0, 7, False)
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_idle_stream_without_records_before_first_batch_waits_for_first_event(bridge):
+    _LOADS.record.running_requests = 1
+    call = bridge.subscribe(load_records_before_first_batch=False)
+    await bridge.subscribed()
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(call.read(), 0.35)
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes(bridge):
+    _LOADS.record.running_requests = 1
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0)
+    await bridge.publish(1, 0)
+    initial = [await read(call) for _ in range(2)]
+    assert sorted((b.dp_rank, b.sequence_number) for b in initial) == [(0, 0), (1, 0)]
+
+    stop = asyncio.Event()
+
+    async def flood_rank_zero():
+        seq = 1
+        while not stop.is_set():
+            await bridge.publish(0, seq)
+            seq += 1
+            await asyncio.sleep(0.005)
+
+    publisher = asyncio.create_task(flood_rank_zero())
+    quiet_beats = []
+    rank_zero_batches = 0
+    try:
+        deadline = asyncio.get_running_loop().time() + 1.5
+        while len(quiet_beats) < 2:
+            remaining = deadline - asyncio.get_running_loop().time()
+            assert remaining > 0, (
+                f"timed out waiting for quiet rank 1 heartbeats after {rank_zero_batches} rank-0 batches"
+            )
+            batch = await asyncio.wait_for(call.read(), remaining)
+            if batch.dp_rank == 1:
+                assert batch.load.load_only
+                assert batch.sequence_number == 0
+                assert list(batch.events) == []
+                quiet_beats.append(batch.load.sample)
+            else:
+                rank_zero_batches += 1
+        assert not publisher.done()
+    finally:
+        stop.set()
+        await publisher
+        call.cancel()
+
+    assert len(quiet_beats) >= 2
+    assert rank_zero_batches >= 20

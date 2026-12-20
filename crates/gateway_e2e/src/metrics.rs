@@ -1,5 +1,3 @@
-//! The gateway's metrics page, read as samples.
-
 use std::{collections::BTreeMap, convert::identity, fmt};
 
 use anyhow::{ensure, Result};
@@ -7,44 +5,32 @@ use serde::{de, Deserialize, Deserializer};
 
 use crate::written::{each_key_once, key_written, Written};
 
-/// The `metric.of` word that reads every gateway's metrics page alone.
 pub const EACH_GATEWAY: &str = "each";
 
-/// The refusal of a `metric.of` written as `null`.
 pub(crate) fn null_of() -> String {
     format!("`metric.of` is null: name a program or `{EACH_GATEWAY}`, or leave the key out")
 }
 
-/// An expectation on a sum of matching samples or a difference of sums from one scrape.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metric {
     /// In a difference such as `a{kind="x"} - b`, `labels` selects the last term.
     pub name: String,
-    /// Labels a sample must carry. A value may hold a placeholder.
     #[serde(default, deserialize_with = "label_texts")]
     pub labels: BTreeMap<String, String>,
-    /// The value itself.
     pub is: Option<f64>,
-    /// The least value.
     pub min: Option<f64>,
-    /// The greatest value.
     pub max: Option<f64>,
-    /// The program whose page is read, or `each` gateway alone.
     #[serde(default, deserialize_with = "key_written")]
     pub of: Written<String>,
-    /// The mark the rise is read from.
     #[serde(default, deserialize_with = "key_written")]
     pub since: Written<String>,
-    /// The mark the value, or the rise, is read at.
     #[serde(default, deserialize_with = "key_written")]
     pub until: Written<String>,
-    /// How much the value rose between the two marks.
     #[serde(default, deserialize_with = "key_written")]
     pub rose: Written<Rise>,
 }
 
-/// A label's value: the text the file holds, a number's as it is written.
 struct LabelText(String);
 
 impl<'de> Deserialize<'de> for LabelText {
@@ -65,7 +51,6 @@ impl<'de> Deserialize<'de> for LabelText {
     }
 }
 
-/// Reads a series' labels: each name once, each value as text.
 fn label_texts<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<String, String>, D::Error> {
     let labels: BTreeMap<String, LabelText> = each_key_once(from, identity)?;
     Ok(labels
@@ -74,7 +59,6 @@ fn label_texts<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<String, St
         .collect())
 }
 
-/// A rise of a series: one value, or a range of `min` and `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(
     untagged,
@@ -87,7 +71,6 @@ pub enum Rise {
 }
 
 impl Metric {
-    /// The first word of the series that the harness does not run.
     pub(crate) fn unsupported(&self) -> Option<&'static str> {
         [
             (self.since.is_some(), "`metric.since`"),
@@ -98,7 +81,6 @@ impl Metric {
         .find_map(|(written, word)| written.then_some(word))
     }
 
-    /// The series held against the cell's names.
     pub(crate) fn check(
         &self,
         filled: &impl Fn(&str, bool) -> Result<()>,
@@ -128,18 +110,13 @@ impl Metric {
     }
 }
 
-/// The counters that a request's decision moves, and nothing later does:
-/// behind a held send `expect` reads these alone. A gauge moves with time.
 pub const COUNTED_AT_DECISION: [&str; 2] = [
     "smg_policy_admission_requests_total",
     "smg_policy_admission_rate_limit_requests_total",
 ];
 
-/// How far a metric's value may stand from the value a cell names and
-/// still be that value.
 const SAME: f64 = 1e-9;
 
-/// One sample of a metrics page: a series' name, its labels and its value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub name: String,
@@ -147,9 +124,6 @@ pub struct Sample {
     pub value: f64,
 }
 
-/// Every sample of a metrics page in the Prometheus text format. A line that
-/// is no sample (a comment, a blank line, a line this reader cannot split)
-/// is passed over.
 pub fn parse(page: &str) -> Vec<Sample> {
     page.lines().filter_map(sample).collect()
 }
@@ -182,7 +156,6 @@ fn terms<'a>(
     Ok(terms)
 }
 
-/// The sum of each term's matching samples, subtracted in order. Every term needs a sample.
 pub fn sum(samples: &[Sample], name: &str, labels: &BTreeMap<String, String>) -> Option<f64> {
     if !name.contains('{') {
         return matching_sum(samples, name, labels);
@@ -213,7 +186,6 @@ fn matching_sum(samples: &[Sample], name: &str, labels: &Labels) -> Option<f64> 
     Some(matching.sum())
 }
 
-/// The finding for this metric, or `None` where the expectation holds.
 pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> Option<String> {
     if let Some(word) = want.unsupported() {
         return Some(format!("{word} is not supported yet"));
@@ -242,9 +214,8 @@ pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> 
     let Some(value) = difference(page, &terms) else {
         return Some(format!("the metrics page has no sample of {series}"));
     };
+    // No comparison below would catch it: NaN compares false with every number.
     if value.is_nan() {
-        // No comparison below would name it: NaN is on neither side of a
-        // number.
         return Some(format!("{series} reads NaN, which is no value"));
     }
     let mut expected = Vec::new();
@@ -266,7 +237,6 @@ pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> 
     ))
 }
 
-/// One line as a sample: `name{label="value",...} value`, or `name value`.
 fn sample(line: &str) -> Option<Sample> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -285,8 +255,6 @@ fn sample(line: &str) -> Option<Sample> {
     })
 }
 
-/// The labels of a sample, from behind the opening brace, and the text
-/// behind the closing one.
 fn labels(text: &str) -> Option<(Labels, &str)> {
     let mut labels = BTreeMap::new();
     let mut rest = text;
@@ -304,8 +272,6 @@ fn labels(text: &str) -> Option<(Labels, &str)> {
     }
 }
 
-/// A label's value, from behind its opening quote, with its escapes read,
-/// and the text behind its closing quote.
 fn label_value(text: &str) -> Option<(String, &str)> {
     let mut value = String::new();
     let mut chars = text.char_indices();

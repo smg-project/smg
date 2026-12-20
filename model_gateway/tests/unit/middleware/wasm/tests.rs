@@ -29,7 +29,6 @@ fn manager_with_an_inert_module() -> WasmModuleManager {
     manager_with_an_inert_module_under(WasmRuntimeConfig::default())
 }
 
-/// With no exports, this valid component lets both hooks rebuild messages without taking action.
 fn manager_with_an_inert_module_under(config: WasmRuntimeConfig) -> WasmModuleManager {
     use wasm_encoder::{Component, Module, ModuleSection, TypeSection};
     let mut module = Module::new();
@@ -108,8 +107,6 @@ async fn the_request_hook_passes_a_request_through_an_empty_hook() {
     assert_eq!(body_of(request.into_body()).await, b"body");
 }
 
-/// With a module, the hook measures upload wait once. Reading the buffered body adds none.
-/// An empty hook skips the read and records no upload wait.
 #[tokio::test(start_paused = true)]
 async fn the_request_hook_measures_the_upload_wait_at_its_own_read() {
     const PAUSE: Duration = Duration::from_secs(2);
@@ -201,7 +198,6 @@ async fn the_response_hook_leaves_a_streaming_response_alone() {
     }
 }
 
-/// Like a relayed stream, this body gives no advance size for its `len` bytes.
 fn unsized_body(len: usize) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
     tx.try_send(Ok(Bytes::from(vec![b'x'; len])))
@@ -342,7 +338,6 @@ fn small_cap() -> WasmRuntimeConfig {
     }
 }
 
-/// Either the edge limit or the WASM cap can trigger `request_body_too_large`.
 #[tokio::test]
 async fn the_request_hook_answers_a_body_over_the_cap_with_the_gateways_413() {
     let manager = manager_with_an_inert_module_under(small_cap());
@@ -362,8 +357,6 @@ async fn the_request_hook_answers_a_body_over_the_cap_with_the_gateways_413() {
     assert_eq!(body["error"]["code"], "request_body_too_large");
 }
 
-/// Framing removes transfer encoding but leaves content encoding to `apply_modify`.
-/// Use the actual length for nonempty bodies and replacements, preserving HEAD lengths otherwise.
 #[test]
 fn a_forwarded_body_is_framed_as_it_is_now() {
     let mut headers = HeaderMap::new();
@@ -416,7 +409,6 @@ fn modify(body: Option<&[u8]>, set: &[(&str, &str)]) -> ModifyAction {
     }
 }
 
-/// On replacement, clear the old encoding before header edits so the module can set its own.
 #[test]
 fn a_modules_replacement_carries_its_own_encoding() {
     let mut headers = HeaderMap::new();
@@ -473,7 +465,6 @@ fn a_rejection_keeps_the_responses_extensions() {
     );
 }
 
-/// Rebuilding must preserve extensions from inner layers, including the admission permit.
 #[tokio::test]
 async fn the_response_hook_frames_the_body_it_forwards_and_keeps_the_extensions() {
     let manager = manager_with_an_inert_module();
@@ -534,7 +525,6 @@ async fn the_response_hook_passes_a_declared_body_over_the_cap_through() {
     assert_eq!(body_of(response.into_body()).await, payload);
 }
 
-/// A typed JSON response can already exceed the cap in memory before it has a `Content-Length`.
 #[tokio::test]
 async fn the_response_hook_passes_an_in_memory_body_over_the_cap_through() {
     let manager = manager_with_an_inert_module_under(small_cap());
@@ -550,7 +540,6 @@ async fn the_response_hook_passes_an_in_memory_body_over_the_cap_through() {
     assert_eq!(body_of(response.into_body()).await, payload);
 }
 
-/// Once the hook reads past the cap on a stream of unknown size, it cannot relay the body.
 #[tokio::test]
 async fn the_response_hook_names_a_streamed_body_over_the_cap() {
     let manager = manager_with_an_inert_module_under(small_cap());
@@ -574,7 +563,6 @@ async fn the_response_hook_names_a_streamed_body_over_the_cap() {
 
 const CHAT: &[u8] = br#"{"model":"mock-model","messages":[{"role":"user","content":"hi"}]}"#;
 
-/// [`CHAT`] as a gzip stream (`gzip -9n`).
 const CHAT_GZIP: &[u8] = &[
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0xca, 0xcd, 0x4f, 0x49,
     0xcd, 0x51, 0xb2, 0x52, 0xca, 0xcd, 0x4f, 0xce, 0xd6, 0x85, 0x70, 0x74, 0x94, 0x72, 0x53, 0x8b,
@@ -595,8 +583,6 @@ fn encoded(coding: &str, body: Vec<u8>) -> Request {
         .expect("a request")
 }
 
-/// When `under_gzip_alone` matches, decode before running modules. A request forwarded without
-/// replacement carries those same bytes. The hook leaves other codings intact.
 #[tokio::test]
 async fn the_request_hook_decodes_a_gzip_body_ahead_of_the_modules() {
     let manager = manager_with_an_inert_module();
@@ -621,8 +607,6 @@ async fn the_request_hook_decodes_a_gzip_body_ahead_of_the_modules() {
     assert_eq!(body_of(request.into_body()).await, CHAT_GZIP);
 }
 
-/// One chat message of 1.5 MiB of `a` compressed with `gzip -9n`.
-/// The 1,616 wire bytes decode to 1,572,928 bytes.
 fn chat_of_one_long_run_gzip() -> Vec<u8> {
     const HEAD: &[u8] = &[
         0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xed, 0xc7, 0xb1, 0x0d, 0xc2,
@@ -641,12 +625,9 @@ fn chat_of_one_long_run_gzip() -> Vec<u8> {
     wire
 }
 
-/// Reject gzip decoding failures before running modules, matching the JSON extractor's
-/// status, code and message.
 #[tokio::test]
 async fn a_broken_gzip_body_reads_the_same_answer_with_a_module_as_without() {
     let manager = manager_with_an_inert_module();
-    // An empty gzip member (`gzip -9n` of nothing).
     let empty: &[u8] = &[
         0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0x02, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
@@ -689,8 +670,6 @@ async fn a_broken_gzip_body_reads_the_same_answer_with_a_module_as_without() {
     }
 }
 
-/// A chat request whose one message repeats one sentence 200 times, as a
-/// gzip stream (`gzip -9n`): 151 bytes on the wire that decode to 8,863.
 const LONG_CHAT_GZIP: &[u8] = &[
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xed, 0xca, 0xcb, 0x0d, 0xc2, 0x30,
     0x10, 0x84, 0xe1, 0x56, 0x56, 0x3e, 0x43, 0x03, 0x69, 0x05, 0x71, 0x08, 0xce, 0x12, 0x20, 0xb6,
@@ -704,7 +683,6 @@ const LONG_CHAT_GZIP: &[u8] = &[
     0x53, 0x19, 0x46, 0x9f, 0x22, 0x00, 0x00,
 ];
 
-/// Apply the edge's payload limit where the JSON extractor reads it.
 async fn under_the_payload_limit(limit: usize, request: Request) -> Request {
     let edge = tower::ServiceBuilder::new()
         .layer(axum::extract::DefaultBodyLimit::max(limit))
@@ -714,8 +692,6 @@ async fn under_the_payload_limit(limit: usize, request: Request) -> Request {
         .expect("the edge hands the request on")
 }
 
-/// The wire bytes fit the edge limit, which is below the WASM cap. If decoded gzip exceeds
-/// that limit, the hook must match the JSON extractor's 413 before running any module.
 #[tokio::test]
 async fn a_gzip_body_that_decodes_past_the_payload_limit_is_the_413_ahead_of_the_modules() {
     const LIMIT: usize = 4096;
@@ -750,8 +726,6 @@ async fn a_gzip_body_that_decodes_past_the_payload_limit_is_the_413_ahead_of_the
     }
 }
 
-/// Zero wire bytes under `gzip` count as an empty body. Routes that skip the body can proceed,
-/// while JSON extraction returns the same 400 as for an empty plain body.
 #[tokio::test]
 async fn a_request_that_names_gzip_and_holds_no_byte_goes_through_the_hook() {
     let manager = manager_with_an_inert_module();
@@ -799,7 +773,6 @@ async fn a_request_that_names_gzip_and_holds_no_byte_goes_through_the_hook() {
     }
 }
 
-/// Frame decoded gzip before the first module, even when the wire body was chunked.
 #[test]
 fn a_decoded_body_is_framed_before_the_modules_are_shown_it() {
     let mut chunked = HeaderMap::new();

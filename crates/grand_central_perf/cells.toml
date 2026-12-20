@@ -12,7 +12,9 @@
 # A run starts with the named cells or the chosen set, `pull-request` by default.
 # Each cell brings its controls, even across the boundary between sets.
 
-# The pool sizes every cell runs at.
+# The pool sizes every cell runs at. A cell whose bench refuses a pool states the smallest
+# or the largest it runs at (`smallest_size`, `largest_size`): a run asked a size outside
+# refuses before it measures.
 sizes = [8, 64, 512]
 
 # The two run lengths of a cell. What one decision costs in instructions and allocation
@@ -150,6 +152,12 @@ args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {co
 control = "pair-two"
 
 [[cell]]
+name = "pair-decode-later"
+part = "A decode asked after its prefill over the pool's prefills and 8 decodes, with the held prefill at the midpoint."
+program = "in_process"
+args = "--cell pair_decode_later --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0"
+
+[[cell]]
 name = "all-overloaded"
 part = "A decision over a pool whose every worker is over its overload threshold."
 program = "in_process"
@@ -163,11 +171,15 @@ program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced"
 control = "plain"
 
+# A single caller's ticket needs every worker full: a worker's share of the load limit is
+# a request and a half over the pool's size, and one request must exceed it. So this cell
+# and the seven below, by `enforced-reach` or `enforced-turn`, run at two workers or more.
 [[cell]]
 name = "ticket"
 part = "A ticket under `first-fit`: a request finds its load limit full and takes a ticket, and its host gives the ticket up."
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-issue --order first-fit"
+smallest_size = 2
 
 [[cell]]
 name = "scheduler-pass"
@@ -175,6 +187,7 @@ part = "A scheduler's pass: such a ticket, whose give-up wakes the order while t
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-reach --order first-fit"
 control = "ticket"
+smallest_size = 2
 
 [[cell]]
 name = "turn-fifo"
@@ -182,6 +195,7 @@ part = "A queued turn under `fifo`: a request fills the load limit, two take tic
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "turn-first-fit"
@@ -189,6 +203,7 @@ part = "That queued turn under `first-fit`. Its two tickets are equal: the figur
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order first-fit"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "turn-best-fit"
@@ -196,6 +211,7 @@ part = "That queued turn under `best-fit`, over two equal tickets."
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order best-fit"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "turn-smallest-first"
@@ -203,6 +219,7 @@ part = "That queued turn under `smallest-first`, over two equal tickets."
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order smallest-first"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "turn-tenant-fair"
@@ -210,12 +227,14 @@ part = "That queued turn under `tenant-fair`, over two equal tickets of no tenan
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order tenant-fair"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "eviction"
 part = "An eviction: a request of the band below fills the load limit, an arrival puts it out and takes a ticket, and the arrival is placed in its turn."
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --put-out 4"
+smallest_size = 2
 
 # Both lengths stand over 37,894 counted requests. A bench from before the untimed
 # request of every session met its 4,096th key at that request, so on such a base too
@@ -243,6 +262,18 @@ args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions 
 counts = [20000, 60000]
 
 [[cell]]
+name = "sessions-held"
+part = "A returning session on a labelled binding: places defer the keyed path, so the full path finds the pin among the matching half of the pool."
+program = "in_process"
+args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --labels 2"
+
+[[cell]]
+name = "sessions-ruled"
+part = "A returning sticky session under a row-ordering profile (`session-affinity` and `least-load`, `best` picker) carrying a route `admits` rule."
+program = "in_process"
+args = "--cell session_affinity_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed_ruled --upkeep-thread 0"
+
+[[cell]]
 name = "consistent-hashing"
 part = "A keyed decision under the `consistent_hashing` preset at the engine's own entry, placed on the host's lent ring."
 program = "in_process"
@@ -253,6 +284,98 @@ name = "consistent-hashing-no-key"
 part = "The `consistent_hashing` preset with a request that carries no routing key: `place` checks headers and places it on the short path."
 program = "in_process"
 args = "--cell consistent_hashing_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "consistent-hashing-by-header"
+part = "A keyed decision under `consistent_hashing` behind a binding matching the session-key header, placed on the host's lent ring."
+program = "in_process"
+args = "--cell consistent_hashing_by_header --workers {workers} --callers 1 --decisions {count} --entry decide_at --upkeep-thread 0"
+control = "consistent-hashing"
+
+[[cell]]
+name = "consistent-hashing-by-header-no-key"
+part = "That header-matched `consistent_hashing` spec with no routing key: `place` misses the header binding and takes the short path."
+program = "in_process"
+args = "--cell consistent_hashing_by_header_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "consistent-hashing-no-key"
+
+# The other shipped presets, each as its own document by the placing call: `plain` is
+# `power_of_two`'s cell, and `consistent-hashing` and its `-no-key` cell are `consistent_hashing`'s.
+[[cell]]
+name = "random"
+part = "A plain decision under the `random` preset: its three standard filters and one pick of its picker."
+program = "in_process"
+args = "--cell random --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "round-robin"
+part = "A plain decision under the `round_robin` preset: its three standard filters and one pick of its picker, a turn of the rotation."
+program = "in_process"
+args = "--cell round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "passthrough"
+part = "A plain decision under the `passthrough` preset: its three standard filters and one pick of its picker, the first worker the host lists."
+program = "in_process"
+args = "--cell passthrough --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "least-load"
+part = "A plain decision under the `least_load` preset: `least-load` scores every worker by its report, and `best` picks."
+program = "in_process"
+args = "--cell least_load --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "plain"
+
+[[cell]]
+name = "bucket"
+part = "A single request under the `bucket` preset: its scorer orders prefills alone, so it gives every worker one score, and `best` picks."
+program = "in_process"
+args = "--cell bucket --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "plain"
+
+[[cell]]
+name = "pair-bucket"
+part = "A pair under the `bucket` preset on both sides, over a pool as `pair`'s: the prefill is led by the worker whose range holds the prompt's size or by the least booked, and its tokens are booked."
+program = "in_process"
+args = "--cell pair_bucket --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "prefix-hash"
+part = "A request with no routing key under the `prefix_hash` preset: `place` keys the prompt's first 256 tokens on the host's lent ring, and `best` picks over every worker."
+program = "in_process"
+args = "--cell prefix_hash_prompt --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "manual"
+part = "A returning key under the `manual` preset: a request that states one of 4,096 routing keys in the preset's header, placed by its pin."
+program = "in_process"
+args = "--cell manual --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0"
+
+# A conversation's caller prepares its prompts ahead of its turns, by the run's length, and
+# `cache-aware-held` fills its index with them. Both runs of such a cell prepare the longer
+# run's (`--prepared`), so the difference of the two holds none of the preparing. The cell
+# states its lengths as its own: no run's lengths take their place and leave the line behind.
+[[cell]]
+name = "cache-aware"
+part = "A conversation's turn under the `cache_aware` preset over the host's lent token tree: a prompt of 1,024 tokens grows by 64 a turn to 2,048, so 16 turns in 17 find the worker their conversation was sent to, and each turn is written to the tree."
+program = "in_process"
+args = "--cell cache_aware --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
+counts = [20000, 60000]
+
+[[cell]]
+name = "cache-aware-held"
+part = "That turn over the host's cache-event index and no tree: before the first request the index holds each conversation on one worker, and the 32 tokens all conversations share on every worker."
+program = "in_process"
+args = "--cell cache_aware_held --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
+counts = [20000, 60000]
+# The bench numbers every worker in its index of cache events, which numbers 1,024.
+largest_size = 1024
+
+[[cell]]
+name = "cache-aware-no-holder"
+part = "The `cache_aware` preset over a prompt no worker holds: the host's cache-event index holds one block of another prompt, so the lookup names nobody."
+program = "in_process"
+args = "--cell cache_aware_one_prompt_beside --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
 
 # The cost map: what a profile a user composes costs, stage by stage. Each cell of the
 # `composed` cell's line states its profile as a document writes it; its control is the
@@ -286,7 +409,7 @@ control = "pick-random"
 
 [[cell]]
 name = "pick-best-sample"
-part = "The `best` picker with a sample of 16, over no scorer, for a request whose host names no holder: it draws no sample and decides as `best` does."
+part = "The `best` picker with a sample of 16, over no filter, no scorer and no affinity stage: over a pool above twice the sample it draws the whole pass's four rows directly."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":{"best":{"sample":16}}}'
 control = "pick-best"
@@ -383,6 +506,13 @@ args = '--cell composed --workers {workers} --callers 1 --decisions {count} --en
 control = "pick-best"
 
 [[cell]]
+name = "score-session-affinity-pinned"
+part = "The `session-affinity` scorer alone, under the `best` picker, over a keyed returning request with its session's pin armed."
+program = "in_process"
+args = "--cell session_affinity_pinned --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0"
+control = "score-session-affinity"
+
+[[cell]]
 name = "score-prefix-affinity"
 part = "The `prefix-affinity` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
 program = "in_process"
@@ -474,6 +604,13 @@ args = '--cell composed --workers {workers} --callers 1 --decisions {count} --en
 control = "plain"
 
 [[cell]]
+name = "compose-least-load-sample"
+part = "The two standard filters, `least-load` with no affinity stage, and `best` with a sample of 16: draws its sample on every request."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}'
+control = "plain"
+
+[[cell]]
 name = "limit-requests"
 part = "A limit by admission in `enforce` that counts requests alone."
 program = "in_process"
@@ -523,12 +660,28 @@ args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} 
 control = "plain"
 
 [[cell]]
+name = "listed-tenants-1024"
+part = "A tenant limit in `count-only` over 1,024 tenants that the spec lists by id, each request stating one by its id's fingerprint, with every counter populated before timing."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --listed-tenants 1024'
+control = "plain"
+
+[[cell]]
+name = "named-tenants-1024"
+part = "That limit, naming each of the 1,024 tenants with an amount of its own: one lookup of the tenant's fingerprint finds the budget that judges its counter."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --listed-tenants 1024 --limit-named 1'
+control = "listed-tenants-1024"
+
+[[cell]]
 name = "tenants-new"
 part = "A tenant limit in `count-only`. Each request between the two run lengths adds one counter. Both runs replay the warm-up seeds and stay within 65,536 counters."
 program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --tenants 4294967296'
 control = "tenants-1"
 counts = [20000, 60000]
+# The shorter run and its caller's 256 untimed requests cover eight requests a worker.
+largest_size = 2532
 
 [[cell]]
 name = "canary-half"
@@ -574,7 +727,7 @@ counts = [5000, 15000]
 
 [[cell]]
 name = "spec-apply"
-part = "Validate and apply the next generation with an unchanged profile, then decide on a fresh list. Subtract `spec-validate` for application, including registry reads without new worker joins."
+part = "Validate and apply the next generation with an unchanged profile, then publish the list again with a fresh cell before deciding, as the gateway does. Subtract `spec-validate` for application, including registry reads without new worker joins."
 program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild apply'
 control = "spec-validate"

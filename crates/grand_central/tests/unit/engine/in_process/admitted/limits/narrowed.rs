@@ -1,11 +1,6 @@
-//! For placements here, a token charge requires a whole decision and a lease to retain the
-//! charge for settlement. Bindings outside that admission keep their usual placement and
-//! lease rules, even with shared profiles. A request limit can still precede a pick or draw.
-
 use super::*;
 use crate::engine::framework::admission::booked::tests::charged;
 
-/// `free` shares the token-limited binding's profiles and has no admission unless given `limits`.
 fn beside(document: PolicySpec, limits: Option<Value>) -> PolicySpec {
     let tokens = json!([{ "by": "admission", "tokens_per_minute": 600 }]);
     let mut document = limiting(document, 1, tokens);
@@ -31,14 +26,12 @@ fn leased(engine: &InProcess) -> u64 {
     engine.leases.0.load(Ordering::Relaxed)
 }
 
-/// The requests that `engine` keeps the word of a charge for.
 fn words(engine: &InProcess) -> usize {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
     charged(admitted.expect("an admission is on"))
 }
 
-/// Assumes one limit on the named admission.
 fn passed(engine: &InProcess, name: &str) -> u64 {
     let counted = capped_of(engine);
     let of = counted.iter().find(|(admission, ..)| admission == name);
@@ -116,7 +109,6 @@ fn a_whole_decision_that_owes_its_send_takes_no_lease_beside_a_limit_of_tokens()
     }
 }
 
-/// These pairs need no lease without a token charge because no stage needs lease events.
 #[test]
 fn a_pair_that_no_limit_of_tokens_charges_takes_the_road_of_any_document() {
     for limits in [None, Some(requests())] {
@@ -210,8 +202,6 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
     assert_eq!(words(engine), 0, "its release took the word");
 }
 
-/// With both bindings, the early draw finds no place for the token-limited one. If all
-/// single places limit tokens, `power_of_two` starts with a decision.
 #[test]
 fn a_draw_is_asked_first_where_a_place_of_the_spec_takes_one() {
     let tokens = json!([{ "by": "admission", "tokens_per_minute": 600 }]);
@@ -242,8 +232,6 @@ fn a_draw_is_asked_first_where_a_place_of_the_spec_takes_one() {
     assert_eq!(words(engine), 0, "its release took the word");
 }
 
-/// On the token-limited model's list, the first lookup lets later requests skip labelled
-/// picks until another model uses that list. The labelled model keeps its pick on either list.
 #[test]
 fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -297,7 +285,6 @@ fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
         drop(charged);
         assert_eq!(words(engine), 0, "its release took the word");
     }
-    // A second model restores lookup for every request but leaves the first model's word intact.
     let free = engine.place(&PlaceRequest::of("free", lists));
     let free = free.expect("a placement");
     assert!(Arc::ptr_eq(&free.worker, &list[1]), "the labelled worker");

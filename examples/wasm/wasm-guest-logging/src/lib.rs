@@ -1,11 +1,5 @@
-//! WASM Guest Logging Example for Shepherd Model Gateway
-//!
-//! This example demonstrates logging and tracing middleware
-//! for Shepherd Model Gateway using the WebAssembly Component Model.
-//!
-//! Features:
-//! - Request tracking and tracing headers
-//! - Response status code conversion
+//! WASM Guest Logging Example for Shepherd Model Gateway. This example demonstrates logging and
+//! tracing middleware for Shepherd Model Gateway using the WebAssembly Component Model.
 
 wit_bindgen::generate!({
     path: "../../../crates/wasm/src/interface",
@@ -18,10 +12,8 @@ use exports::smg::gateway::{
 };
 use smg::gateway::middleware_types::{Action, Header, ModifyAction, Request, Response};
 
-/// Main middleware implementation
 struct Middleware;
 
-// Helper function to create header
 fn create_header(name: &str, value: &str) -> Header {
     Header {
         name: name.to_string(),
@@ -29,7 +21,6 @@ fn create_header(name: &str, value: &str) -> Header {
     }
 }
 
-// Implement on-request interface
 impl OnRequestGuest for Middleware {
     fn on_request(req: Request) -> Action {
         let mut modify_action = ModifyAction {
@@ -40,8 +31,6 @@ impl OnRequestGuest for Middleware {
             body_replace: None,
         };
 
-        // Request Logging and Tracing
-        // Add tracing headers with request ID
         modify_action
             .headers_add
             .push(create_header("x-request-id", &req.request_id));
@@ -53,7 +42,6 @@ impl OnRequestGuest for Middleware {
             &req.now_epoch_ms.to_string(),
         ));
 
-        // Add custom header for API requests
         if req.path.starts_with("/api") || req.path.starts_with("/v1") {
             modify_action
                 .headers_add
@@ -64,10 +52,8 @@ impl OnRequestGuest for Middleware {
     }
 }
 
-// Implement on-response interface
 impl OnResponseGuest for Middleware {
     fn on_response(resp: Response) -> Action {
-        // Status code conversion: Convert 500 to 503 for better client handling
         if resp.status == 500 {
             let modify_action = ModifyAction {
                 status: Some(503),
@@ -78,11 +64,9 @@ impl OnResponseGuest for Middleware {
             };
             Action::Modify(modify_action)
         } else {
-            // No modification needed
             Action::Continue
         }
     }
 }
 
-// Export the component
 export!(Middleware);

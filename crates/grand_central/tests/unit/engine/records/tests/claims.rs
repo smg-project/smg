@@ -1,11 +1,5 @@
-//! The draw that claims its worker for a key: the look-ups it pays, and
-//! the room it makes for the list's rows.
-
 use super::*;
 
-/// A document whose sessions rule leaves a key with no pin to a profile that
-/// takes turns: over a list of the draw's floor or more, such a key's
-/// decision is a draw that claims ([`PoolRecords::claim`]).
 fn turns_under_a_rule_that_delegates() -> AppliedSpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let turns = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -16,8 +10,6 @@ fn turns_under_a_rule_that_delegates() -> AppliedSpec {
     applied_of(document)
 }
 
-/// One decision of `spec`'s engine for the session key `key` over `pool`
-/// under `loads`, with the list's own `word` lent to it.
 fn keyed(
     spec: &AppliedSpec,
     clock: &DecisionClock,
@@ -37,9 +29,8 @@ fn keyed(
     decide(spec.engine(), pool, workers, &live, &mut facts, &cx)
 }
 
-/// Draws that claim pay their look-ups as plain draws do: a turn asks about
-/// four workers, so the fourth new key pays the last of the 16 and converts
-/// the list's reports. The keys behind it copy the list's rows.
+/// A turn asks about four workers, so the fourth new key pays the last of the 16 and converts the
+/// list's reports.
 #[test]
 fn draws_that_claim_convert_a_lists_reports_once_they_looked_up_a_lists_length() {
     let (spec, clock) = (turns_under_a_rule_that_delegates(), DecisionClock::new());
@@ -67,8 +58,6 @@ fn draws_that_claim_convert_a_lists_reports_once_they_looked_up_a_lists_length()
     assert_eq!(pool.conversions(), 1, "the rows are copied");
 }
 
-/// A draw that claims may be its thread's first decision: it makes room for
-/// the list's rows in the thread's buffer, as a plain draw does.
 #[test]
 fn a_draw_that_claims_makes_room_for_its_lists_rows_on_a_new_thread() {
     // A thread of its own: no earlier decision made room in its buffers.

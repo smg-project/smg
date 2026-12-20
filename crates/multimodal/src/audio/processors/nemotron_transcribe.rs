@@ -1,6 +1,3 @@
-//! Native Nemotron-3.5-Transcribe waveform inputs. The model owns the mel
-//! frontend; the host only resamples, minimally pads and counts embeddings.
-
 use std::sync::Arc;
 
 use ndarray::Array2;
@@ -8,18 +5,20 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{reserve_refused, transforms::bandlimited_resample, AudioPreProcessor, DecodedAudio},
+    audio::{
+        finite::all_finite_f32, reserve_refused, transforms::bandlimited_resample,
+        AudioPreProcessor, DecodedAudio,
+    },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
+    vision::scratch,
 };
 
 pub const NEMOTRON_AUDIO_LENGTH_KEY: &str = "audio_signal_length";
 
-/// Maximum bytes in the dense, right-padded f32 waveform batch (256 MiB).
-/// Checked before resampling or allocating the output tensor. This is a
-/// processor output limit, independent of the decoder's per-clip byte limit;
-/// decoded inputs and one clip's resampling scratch are additional memory.
+/// Limit on the padded output batch (256 MiB), independent of the decoder's per-clip byte limit;
+/// decoded inputs and resampling scratch are additional memory.
 pub const NEMOTRON_MAX_PADDED_AUDIO_BYTES: usize = 256 * 1024 * 1024;
 
 /// A required geometry field is absent, or a supplied value is invalid.
@@ -31,8 +30,8 @@ pub enum NemotronTranscribeConfigError {
     Invalid { field: String, reason: String },
 }
 
-/// Geometry consumed by vLLM's native audio tower, resolved from either its
-/// normalized config or the published NeMo checkpoint's perception config.
+/// Geometry consumed by vLLM's native audio tower, resolved from either its normalized config or
+/// the published NeMo checkpoint's perception config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NemotronTranscribeAudioParams {
     pub sample_rate: usize,
@@ -140,8 +139,7 @@ impl NemotronTranscribeAudioParams {
                 )?,
             )
         };
-        // The published native family consumes 16 kHz mono. Refuse other
-        // towers instead of silently treating an unrelated SpeechLM as this model.
+        // Refuse other rates instead of silently treating an unrelated SpeechLM as this model.
         if sample_rate != 16_000 {
             return Err(invalid(
                 "sample_rate",
@@ -159,8 +157,7 @@ impl NemotronTranscribeAudioParams {
         })
     }
 
-    /// Native `_num_audio_embeddings`: STFT frame floor followed by the
-    /// feature-stacking ceiling. Minimal padding supplies at least one frame.
+    /// Native `_num_audio_embeddings`: STFT frame floor followed by the feature-stacking ceiling.
     pub fn token_count(&self, samples: usize) -> usize {
         (samples.max(self.hop_length) / self.hop_length).div_ceil(self.subsampling_factor)
     }
@@ -182,10 +179,7 @@ impl NemotronTranscribeAudioProcessor {
         &self.params
     }
 
-    /// Batched waveforms right-padded to a common width. The native tower
-    /// slices each row to its true post-minimum-pad `audio_signal_length`.
-    /// Rejects batches exceeding [`NEMOTRON_MAX_PADDED_AUDIO_BYTES`] before
-    /// resampling or allocating their output tensor.
+    /// Resamples each clip to the model's rate and right-pads the batch to its longest clip.
     pub fn preprocess_decoded(
         &self,
         clips: &[DecodedAudio],
@@ -209,15 +203,11 @@ impl NemotronTranscribeAudioProcessor {
         if batch_size == 0 {
             return Err(TransformError::EmptyBatch);
         }
-        // Match the resampler's ceil(input_samples * target_rate / source_rate).
-        // Inspect the entire batch before allocating or resampling any clip:
-        // a short clip beside a long one still consumes a full padded row.
+        // Inspect the entire batch before allocating or resampling: a short clip beside a long one
+        // still consumes a full padded row.
         let mut width = 0;
         for (index, clip) in clips.clone().enumerate() {
-            if clip.sample_rate == 0
-                || clip.samples.is_empty()
-                || clip.samples.iter().any(|s| !s.is_finite())
-            {
+            if clip.sample_rate == 0 || clip.samples.is_empty() || !all_finite_f32(&clip.samples) {
                 return Err(TransformError::ShapeError(format!("invalid audio clip at batch index {index}: expected finite samples and a positive sample rate")));
             }
             let length = resampled_length(
@@ -231,13 +221,13 @@ impl NemotronTranscribeAudioProcessor {
             width = width.max(length);
         }
         let elements = padded_batch_elements(batch_size, width, max_bytes)?;
-        let mut samples = reserved_vec(elements, "padded audio batch")?;
-        samples.resize(elements, 0.0);
+        let mut samples = scratch::try_take_f32_from_shelf(elements)
+            .map_err(|error| reserve_refused("failed to allocate padded audio batch", error))?;
+        samples.clear();
         let mut lengths = reserved_vec(batch_size, "audio lengths")?;
         let mut counts = reserved_vec(batch_size, "audio token counts")?;
         let mut sizes = reserved_vec(batch_size, "audio item sizes")?;
-        for (clip, row) in clips.zip(samples.chunks_exact_mut(width)) {
-            // Borrow native-rate clips; keep at most one resampled clip alive.
+        for clip in clips {
             let resampled;
             let waveform = if clip.sample_rate == self.params.sample_rate {
                 &clip.samples
@@ -250,10 +240,16 @@ impl NemotronTranscribeAudioProcessor {
             let size = u32::try_from(length)
                 .map_err(|_| TransformError::ShapeError("audio length exceeds u32".to_string()))?;
             // Keep a mismatch in the shared resampler's sizing a typed error.
-            let target = row.get_mut(..waveform.len()).ok_or_else(|| {
-                TransformError::ShapeError("resampled audio exceeds preflight width".to_string())
-            })?;
-            target.copy_from_slice(waveform);
+            if waveform.len() > width {
+                return Err(TransformError::ShapeError(
+                    "resampled audio exceeds preflight width".to_string(),
+                ));
+            }
+            let row_end = samples.len() + width;
+            samples.extend_from_slice(waveform);
+            if samples.len() < row_end {
+                samples.resize(row_end, 0.0);
+            }
             lengths.push(i64::from(size));
             sizes.push((size, 1));
             counts.push(self.params.token_count(length));
@@ -360,7 +356,6 @@ mod tests {
         ] {
             assert_eq!(params.token_count(samples), expected, "samples={samples}");
         }
-        // Even non-power-of-two FFTs cancel in the native center-pad arithmetic.
         let mut varied = config();
         varied["audio_config"]["preprocessor"]["n_fft"] = json!(400);
         assert_eq!(
@@ -545,6 +540,56 @@ mod tests {
         ] {
             assert!(processor.preprocess_decoded(&[bad]).is_err());
         }
+    }
+
+    /// Pins per-clip refusal order and batch index text across `[valid, NaN]`,
+    /// `[NaN, over-cap]`, and `[empty, NaN]` batches.
+    #[test]
+    fn batch_refusal_order_names_the_first_invalid_clip() {
+        let processor = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+        let valid = clip(100, 16_000);
+        let mut nan_clip = clip(100, 16_000);
+        nan_clip.samples[73] = f32::NAN;
+        let mut tail_inf = clip(37, 16_000);
+        tail_inf.samples[36] = f32::NEG_INFINITY;
+        let over_cap = clip(512, 16_000);
+        let empty = clip(0, 16_000);
+
+        let check_err = |err: TransformError, expected: &str| {
+            assert!(
+                matches!(&err, TransformError::ShapeError(msg) if msg == expected),
+                "expected ShapeError({expected:?}), got {err:?}"
+            );
+        };
+        let msg = |idx: usize| {
+            format!(
+                "invalid audio clip at batch index {idx}: expected finite samples and a positive sample rate"
+            )
+        };
+        check_err(
+            processor
+                .preprocess_decoded(&[valid.clone(), nan_clip.clone()])
+                .unwrap_err(),
+            &msg(1),
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[valid, tail_inf])
+                .unwrap_err(),
+            &msg(1),
+        );
+        check_err(
+            processor
+                .preprocess_refs_with_budget([&nan_clip, &over_cap].into_iter(), 64)
+                .unwrap_err(),
+            &msg(0),
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[empty, nan_clip])
+                .unwrap_err(),
+            &msg(0),
+        );
     }
 
     #[test]

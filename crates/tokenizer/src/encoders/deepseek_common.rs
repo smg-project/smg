@@ -179,8 +179,8 @@ pub(super) fn find_last_user_index(messages: &[Value]) -> Option<usize> {
 /// Returns `true` when `index >= last_user_idx` in the Python sense, treating
 /// the "no user message" case (-1) as: every non-negative index satisfies it.
 ///
-/// Used by [`drop_thinking_messages`] here and by every DeepSeek renderer's
-/// `render_message` (V3.2, V4 and V4.1).
+/// Used by [`drop_thinking_messages`] here and by the V3.2, V4, and V4.1
+/// renderers.
 pub(super) fn at_or_after_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
     match last_user_idx {
         Some(idx) => index >= idx,
@@ -224,17 +224,56 @@ pub(super) enum IncomingBlocks {
     Kept,
 }
 
+/// Whether [`merge_tool_messages`] could change the rendered prompt: a `tool` turn, a user
+/// turn after a user whose `task` is absent or null, or (under [`IncomingBlocks::Rebuilt`])
+/// a user turn with a key the rebuild drops. A lone user turn still gains `content_blocks`
+/// (and clears `content`) when merged, rendering identically only because `render_user` and
+/// `holds_tool_results_alone` treat missing or non-array `content_blocks` as that single block.
+pub(super) fn merge_tool_messages_would_change(
+    messages: &[Value],
+    incoming: IncomingBlocks,
+) -> bool {
+    let mut prev_user_mergeable = false;
+    for msg in messages {
+        let role = text(msg, "role");
+        if role == "tool" {
+            return true;
+        }
+        if role == "user" {
+            if prev_user_mergeable {
+                return true;
+            }
+            if incoming == IncomingBlocks::Rebuilt
+                && msg.as_object().is_some_and(|obj| {
+                    obj.keys().any(|k| {
+                        !matches!(k.as_str(), "role" | "content" | "task" | "wo_eos" | "mask")
+                    })
+                })
+            {
+                return true;
+            }
+            prev_user_mergeable = msg.get("task").is_none_or(Value::is_null);
+        } else {
+            prev_user_mergeable = false;
+        }
+    }
+    false
+}
+
 pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
     for mut msg in messages {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let (is_tool, is_user) = (role == "tool", role == "user");
         if is_tool {
-            let tool_block = json!({
-                "type": "tool_result",
-                "tool_use_id": taken_or_empty(&mut msg, "tool_call_id"),
-                "content": taken_or_empty(&mut msg, "content"),
-            });
+            let mut block = serde_json::Map::with_capacity(3);
+            block.insert("type".to_string(), Value::String("tool_result".to_string()));
+            block.insert(
+                "tool_use_id".to_string(),
+                taken_or_empty(&mut msg, "tool_call_id"),
+            );
+            block.insert("content".to_string(), taken_or_empty(&mut msg, "content"));
+            let tool_block = Value::Object(block);
             // Append to a previous user message that already has content_blocks.
             let prev_blocks = merged.last_mut().and_then(|prev| {
                 let prev_role = prev.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -247,10 +286,12 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
             });
             match prev_blocks {
                 Some(blocks) => blocks.push(tool_block),
-                None => merged.push(json!({
-                    "role": "user",
-                    "content_blocks": [tool_block],
-                })),
+                None => {
+                    let mut user = serde_json::Map::with_capacity(2);
+                    user.insert("role".to_string(), Value::String("user".to_string()));
+                    user.insert("content_blocks".to_string(), Value::Array(vec![tool_block]));
+                    merged.push(Value::Object(user));
+                }
             }
         } else if is_user {
             let own = match incoming {
@@ -261,10 +302,12 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
                 IncomingBlocks::Rebuilt => None,
             }
             .unwrap_or_else(|| {
-                vec![json!({
-                    "type": "text",
-                    "text": msg.get("content").cloned().unwrap_or(Value::String(String::new())),
-                })]
+                // Move `content` into the single non-empty text block; `render_user` reads
+                // `content_blocks` when present and never reads `turn.content` again.
+                let mut block = serde_json::Map::with_capacity(2);
+                block.insert("type".to_string(), Value::String("text".to_string()));
+                block.insert("text".to_string(), taken_or_empty(&mut msg, "content"));
+                vec![Value::Object(block)]
             });
             let prev_blocks = merged.last_mut().and_then(|prev| {
                 let prev_role = prev.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -289,20 +332,17 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
                     msg
                 }
                 IncomingBlocks::Rebuilt => {
-                    let mut rebuilt = json!({
-                        "role": "user",
-                        "content": taken_or_empty(&mut msg, "content"),
-                    });
-                    if let Some(obj) = rebuilt.as_object_mut() {
-                        obj.insert("content_blocks".to_string(), Value::Array(own));
-                        // Preserve extra fields (task, wo_eos, mask, etc.).
-                        for key in ["task", "wo_eos", "mask"] {
-                            if let Some(v) = msg.get_mut(key) {
-                                obj.insert(key.to_string(), v.take());
-                            }
+                    let mut obj = serde_json::Map::with_capacity(6);
+                    obj.insert("role".to_string(), Value::String("user".to_string()));
+                    obj.insert("content".to_string(), Value::String(String::new()));
+                    obj.insert("content_blocks".to_string(), Value::Array(own));
+                    // Preserve extra fields (task, wo_eos, mask, etc.).
+                    for key in ["task", "wo_eos", "mask"] {
+                        if let Some(v) = msg.get_mut(key) {
+                            obj.insert(key.to_string(), v.take());
                         }
                     }
-                    rebuilt
+                    Value::Object(obj)
                 }
             };
             merged.push(new_msg);
@@ -321,9 +361,29 @@ fn taken_or_empty(msg: &mut Value, key: &str) -> Value {
         .unwrap_or_else(|| Value::String(String::new()))
 }
 
+/// Whether [`sort_tool_results_by_call_order`] has any user turn with multiple tool results.
+pub(super) fn tool_results_need_sorting(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        text(msg, "role") == "user"
+            && msg
+                .get("content_blocks")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| text(b, "type") == "tool_result")
+                        .count()
+                        > 1
+                })
+    })
+}
+
 /// Sort `tool_result` blocks within user messages by the tool-call order
 /// of the *preceding* assistant turn.
 pub(super) fn sort_tool_results_by_call_order(messages: Vec<Value>) -> Vec<Value> {
+    if !tool_results_need_sorting(&messages) {
+        return messages;
+    }
     let mut out = messages;
     let mut last_tool_call_order: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -426,22 +486,50 @@ pub(super) fn drop_thinking_messages(
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
 ) -> Vec<Value> {
-    drop_thinking_messages_keeping(messages, last_user_idx, kept_roles, |_| false)
+    retain_thinking_messages(messages, last_user_idx, kept_roles, |_| false, None)
+}
+
+/// [`drop_thinking_messages`], returning each surviving message's index in the
+/// input slice alongside the filtered messages.
+pub(super) fn drop_thinking_messages_with_indices(
+    messages: Vec<Value>,
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+) -> (Vec<Value>, Vec<usize>) {
+    let mut indices = Vec::with_capacity(messages.len());
+    let dropped = retain_thinking_messages(
+        messages,
+        last_user_idx,
+        kept_roles,
+        |_| false,
+        Some(&mut indices),
+    );
+    (dropped, indices)
 }
 
 /// [`drop_thinking_messages`], keeping besides every message of another role
 /// that `keep` holds to.
 pub(super) fn drop_thinking_messages_keeping(
+    messages: Vec<Value>,
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+    keep: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    retain_thinking_messages(messages, last_user_idx, kept_roles, keep, None)
+}
+
+fn retain_thinking_messages(
     mut messages: Vec<Value>,
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
     keep: impl Fn(&Value) -> bool,
+    mut orig_indices: Option<&mut Vec<usize>>,
 ) -> Vec<Value> {
     let mut idx = 0;
     messages.retain_mut(|msg| {
         let at = idx;
         idx += 1;
-        match dropped(at, msg, last_user_idx, kept_roles) {
+        let retained = match dropped(at, msg, last_user_idx, kept_roles) {
             Dropped::Kept => true,
             Dropped::Stripped => {
                 if let Some(obj) = msg.as_object_mut() {
@@ -450,7 +538,13 @@ pub(super) fn drop_thinking_messages_keeping(
                 true
             }
             Dropped::Gone => keep(msg),
+        };
+        if retained {
+            if let Some(indices) = orig_indices.as_deref_mut() {
+                indices.push(at);
+            }
         }
+        retained
     });
     messages
 }
@@ -461,13 +555,23 @@ pub(super) fn drop_thinking_would_change(
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
 ) -> bool {
+    drop_thinking_would_change_keeping(messages, last_user_idx, kept_roles, |_| false)
+}
+
+/// Whether [`drop_thinking_messages_keeping`] would remove or edit any entry of `messages`.
+pub(super) fn drop_thinking_would_change_keeping(
+    messages: &[Value],
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+    keep: impl Fn(&Value) -> bool,
+) -> bool {
     messages.iter().enumerate().any(
         |(at, msg)| match dropped(at, msg, last_user_idx, kept_roles) {
             Dropped::Kept => false,
             Dropped::Stripped => msg
                 .as_object()
                 .is_some_and(|obj| obj.contains_key("reasoning_content")),
-            Dropped::Gone => true,
+            Dropped::Gone => !keep(msg),
         },
     )
 }
@@ -1223,6 +1327,105 @@ mod tests {
         assert_eq!(kept[1]["content"].as_str().map(str::as_ptr), answer);
         assert_eq!(kept[1].get("reasoning_content"), None);
     }
+
+    /// `merge_tool_messages_would_change` triggers on tools, mergeable consecutive users, and
+    /// `IncomingBlocks::Rebuilt` extra keys, and moves user content without copying on merge.
+    #[test]
+    fn merge_tool_messages_would_change_matches_all_shapes() {
+        let plain = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": "ok" }),
+        ];
+        assert!(!merge_tool_messages_would_change(
+            &plain,
+            IncomingBlocks::Kept
+        ));
+        assert!(!merge_tool_messages_would_change(
+            &plain,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Tool message anywhere triggers merge.
+        for with_tool in [
+            vec![json!({ "role": "tool", "tool_call_id": "1", "content": "r" })],
+            vec![
+                json!({ "role": "user", "content": "u" }),
+                json!({ "role": "tool", "tool_call_id": "1", "content": "r" }),
+                json!({ "role": "assistant", "content": "a" }),
+            ],
+        ] {
+            assert!(merge_tool_messages_would_change(
+                &with_tool,
+                IncomingBlocks::Kept
+            ));
+            assert!(merge_tool_messages_would_change(
+                &with_tool,
+                IncomingBlocks::Rebuilt
+            ));
+        }
+
+        // Consecutive users merge unless `prev["task"]` is non-null.
+        let two_users = vec![
+            json!({ "role": "user", "content": "a" }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(merge_tool_messages_would_change(
+            &two_users,
+            IncomingBlocks::Kept
+        ));
+        let null_task = vec![
+            json!({ "role": "user", "content": "a", "task": null }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(merge_tool_messages_would_change(
+            &null_task,
+            IncomingBlocks::Kept
+        ));
+        let with_task = vec![
+            json!({ "role": "user", "content": "a", "task": "query" }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(!merge_tool_messages_would_change(
+            &with_task,
+            IncomingBlocks::Kept
+        ));
+        assert!(!merge_tool_messages_would_change(
+            &with_task,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Existing `content_blocks` triggers rebuild under `Rebuilt`, stays kept under `Kept`.
+        let with_blocks = vec![json!({
+            "role": "user",
+            "content": "ignored",
+            "content_blocks": [{ "type": "text", "text": "blk" }],
+        })];
+        assert!(!merge_tool_messages_would_change(
+            &with_blocks,
+            IncomingBlocks::Kept
+        ));
+        assert!(merge_tool_messages_would_change(
+            &with_blocks,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Merging moves user content's buffer into `content_blocks[0]["text"]` without cloning.
+        let big = "x".repeat(4096);
+        let conv = vec![
+            json!({ "role": "user", "content": big }),
+            json!({ "role": "tool", "tool_call_id": "1", "content": "res" }),
+        ];
+        let ptr_before = conv[0]["content"].as_str().map(str::as_ptr);
+        let merged = merge_tool_messages(conv, IncomingBlocks::Kept);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0]["content_blocks"][0]["text"]
+                .as_str()
+                .map(str::as_ptr),
+            ptr_before
+        );
+    }
     /// Pins `drop_thinking_would_change` against `drop_thinking_messages` over 1- and 2-message
     /// exhaustive lists plus 300 generated multi-turn lists.
     #[test]
@@ -1355,7 +1558,7 @@ mod tests {
                 panic!("simulated panic");
             });
             let after_panic = deepseek_v41::render_messages(
-                vec![json!({ "role": "user", "content": "ok" })],
+                Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
@@ -1373,7 +1576,7 @@ mod tests {
                 json!({ "role": "unknown_role", "content": "boom" }),
             ];
             assert!(deepseek_v41::render_messages(
-                bad_v41,
+                Cow::Owned(bad_v41),
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
@@ -1387,7 +1590,7 @@ mod tests {
             );
             let fresh_v41 = std::thread::spawn(move || {
                 deepseek_v41::render_messages(
-                    vec![json!({ "role": "user", "content": "ok" })],
+                    Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
                     None,
                     None,
                     deepseek_v41::ThinkingMode::Chat,
@@ -1401,7 +1604,7 @@ mod tests {
             .join()
             .unwrap();
             let after_v41_err = deepseek_v41::render_messages(
-                vec![json!({ "role": "user", "content": "ok" })],
+                Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
@@ -1922,7 +2125,7 @@ mod tests {
                     effort_table,
                 };
                 let warm = deepseek_v41::render_messages(
-                    msgs.clone(),
+                    Cow::Borrowed(&msgs),
                     req_tools.as_deref(),
                     req_rf.clone(),
                     mode,
@@ -1933,7 +2136,7 @@ mod tests {
                 // Save warm buffer, run on a fresh empty TLS cell, then restore warm buffer.
                 let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
                 let fresh = deepseek_v41::render_messages(
-                    msgs,
+                    Cow::Owned(msgs),
                     req_tools.as_deref(),
                     req_rf,
                     mode,
