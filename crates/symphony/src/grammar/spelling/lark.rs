@@ -79,6 +79,158 @@ impl AddedTokens {
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
+
+    /// A fixed word split into the pieces the vocabulary has as one token (the longest at every
+    /// position) and the bytes between them.
+    fn segments(&self, text: &str) -> Vec<Piece> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let candidates: Vec<&str> = self
+            .longest_first
+            .iter()
+            .map(String::as_str)
+            .filter(|t| text.contains(t))
+            .collect();
+        if candidates.is_empty() {
+            return vec![Piece::Bytes(text.to_string())];
+        }
+        let mut out = Vec::new();
+        let mut bytes = String::new();
+        let mut at = 0;
+        while at < text.len() {
+            let rest = &text[at..];
+            if let Some(hit) = candidates.iter().find(|t| rest.starts_with(*t)) {
+                if !bytes.is_empty() {
+                    out.push(Piece::Bytes(std::mem::take(&mut bytes)));
+                }
+                out.push(Piece::Token(hit.to_string()));
+                at += hit.len();
+            } else if let Some(ch) = rest.chars().next() {
+                bytes.push(ch);
+                at += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !bytes.is_empty() {
+            out.push(Piece::Bytes(bytes));
+        }
+        out
+    }
+
+    /// The vocabulary's added tokens against the words free text may not hold. A token equal to a
+    /// word, holding one, standing inside one between bytes, or beside another token in one is
+    /// left out of the text altogether; the left-out tokens are found first (a pass that leaves a
+    /// token out repeats the reading without it), and a word is read as bytes across them, so
+    /// none of them names a state. A token piece equal to or holding a word never stands in the
+    /// text, so a word that runs through such a piece is read as bytes there and the piece
+    /// constrains nothing.
+    fn classify(&self, forbid: &[String]) -> Classes {
+        let words: Vec<&str> = forbid
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !w.is_empty())
+            .collect();
+        // the end-of-sequence token never stands in free text: a word is read as bytes across
+        // it, as across a left-out token, so it never cuts a word nor names a state
+        let mut skip: HashSet<&str> = self
+            .longest_first
+            .iter()
+            .map(String::as_str)
+            .filter(|t| self.id(t) == self.eos || words.iter().any(|w| t == w || t.contains(*w)))
+            .collect();
+        loop {
+            let mut classes = Classes::default();
+            let mut left_out: Vec<&str> = Vec::new();
+            for text in &self.longest_first {
+                let Some(id) = self.id(text) else {
+                    continue;
+                };
+                if skip.contains(text.as_str()) {
+                    continue;
+                }
+                let mut out = false;
+                let mut prefix: Vec<String> = Vec::new();
+                let mut suffix: Vec<(String, Option<String>)> = Vec::new();
+                'words: for w in &words {
+                    let mut start = 0;
+                    while let Some(found) = w[start..].find(text.as_str()) {
+                        let i = start + found;
+                        let mut lead = &w[..i];
+                        let mut rest = &w[i + text.len()..];
+                        let mut adjacent = false;
+                        let mut before: Option<&str> = None;
+                        let mut cut: Option<usize> = None;
+                        for t in &self.longest_first {
+                            if skip.contains(t.as_str()) {
+                                continue;
+                            }
+                            if let Some(j) = lead.rfind(t.as_str()) {
+                                let end = j + t.len();
+                                if cut.is_none_or(|c| end > c) {
+                                    cut = Some(end);
+                                    before = Some(t.as_str());
+                                }
+                            }
+                        }
+                        if let Some(c) = cut {
+                            adjacent |= c == lead.len();
+                            lead = &lead[c..];
+                        }
+                        let mut cut: Option<usize> = None;
+                        for t in &self.longest_first {
+                            if skip.contains(t.as_str()) {
+                                continue;
+                            }
+                            if let Some(k) = rest.find(t.as_str()) {
+                                if cut.is_none_or(|c| k < c) {
+                                    cut = Some(k);
+                                }
+                            }
+                        }
+                        if let Some(c) = cut {
+                            adjacent |= c == 0;
+                            rest = &rest[..c];
+                        }
+                        if adjacent
+                            || (!lead.is_empty() && !rest.is_empty())
+                            || (lead.is_empty() && rest.is_empty())
+                        {
+                            out = true;
+                            break 'words;
+                        } else if !lead.is_empty() {
+                            suffix.push((lead.to_string(), before.map(str::to_string)));
+                        } else {
+                            // the text after this token may not start with the rest of the word
+                            // as bytes (the head spells a later token as itself or its bytes);
+                            // where the word goes on with another token, that token's suffix
+                            // entry also holds the bytes between them, exactly, in this state
+                            prefix.push(w[i + text.len()..].to_string());
+                        }
+                        start = i + text.chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                if out {
+                    left_out.push(text.as_str());
+                    continue;
+                }
+                if prefix.is_empty() && suffix.is_empty() {
+                    classes.free.push(id);
+                }
+                if !prefix.is_empty() {
+                    classes.prefix.insert(text.clone(), prefix);
+                }
+                if !suffix.is_empty() {
+                    classes.suffix.insert(text.clone(), suffix);
+                }
+            }
+            if left_out.is_empty() {
+                return classes;
+            }
+            skip.extend(left_out);
+        }
+    }
 }
 
 /// What the Lark cannot carry, by name: the grammar is refused for the backend, never loosened in
@@ -544,46 +696,6 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// A fixed word split into the pieces the vocabulary has as one token (the longest at every
-    /// position) and the bytes between them.
-    fn segments(&self, text: &str) -> Vec<Piece> {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        let candidates: Vec<&str> = self
-            .tokens
-            .longest_first
-            .iter()
-            .map(String::as_str)
-            .filter(|t| text.contains(t))
-            .collect();
-        if candidates.is_empty() {
-            return vec![Piece::Bytes(text.to_string())];
-        }
-        let mut out = Vec::new();
-        let mut bytes = String::new();
-        let mut at = 0;
-        while at < text.len() {
-            let rest = &text[at..];
-            if let Some(hit) = candidates.iter().find(|t| rest.starts_with(*t)) {
-                if !bytes.is_empty() {
-                    out.push(Piece::Bytes(std::mem::take(&mut bytes)));
-                }
-                out.push(Piece::Token(hit.to_string()));
-                at += hit.len();
-            } else if let Some(ch) = rest.chars().next() {
-                bytes.push(ch);
-                at += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if !bytes.is_empty() {
-            out.push(Piece::Bytes(bytes));
-        }
-        out
-    }
-
     fn piece(&self, piece: &Piece) -> Result<String, Inexpressible> {
         match piece {
             Piece::Bytes(text) => Ok(literal(text)),
@@ -598,6 +710,7 @@ impl<'a> Lowering<'a> {
             return Ok("\"\"".to_string());
         }
         let pieces = self
+            .tokens
             .segments(text)
             .iter()
             .map(|p| self.piece(p))
@@ -625,123 +738,6 @@ impl<'a> Lowering<'a> {
             ));
         }
         body
-    }
-
-    /// The vocabulary's added tokens against the words free text may not hold. A token equal to a
-    /// word, holding one, standing inside one between bytes, or beside another token in one is
-    /// left out of the text altogether; the left-out tokens are found first (a pass that leaves a
-    /// token out repeats the reading without it), and a word is read as bytes across them, so
-    /// none of them names a state. A token piece equal to or holding a word never stands in the
-    /// text, so a word that runs through such a piece is read as bytes there and the piece
-    /// constrains nothing.
-    fn classify(&self, forbid: &[String]) -> Classes {
-        let words: Vec<&str> = forbid
-            .iter()
-            .map(String::as_str)
-            .filter(|w| !w.is_empty())
-            .collect();
-        // the end-of-sequence token never stands in free text: a word is read as bytes across
-        // it, as across a left-out token, so it never cuts a word nor names a state
-        let mut skip: HashSet<&str> = self
-            .tokens
-            .longest_first
-            .iter()
-            .map(String::as_str)
-            .filter(|t| {
-                self.tokens.id(t) == self.tokens.eos
-                    || words.iter().any(|w| t == w || t.contains(*w))
-            })
-            .collect();
-        loop {
-            let mut classes = Classes::default();
-            let mut left_out: Vec<&str> = Vec::new();
-            for text in &self.tokens.longest_first {
-                let Some(id) = self.tokens.id(text) else {
-                    continue;
-                };
-                if skip.contains(text.as_str()) {
-                    continue;
-                }
-                let mut out = false;
-                let mut prefix: Vec<String> = Vec::new();
-                let mut suffix: Vec<(String, Option<String>)> = Vec::new();
-                'words: for w in &words {
-                    let mut start = 0;
-                    while let Some(found) = w[start..].find(text.as_str()) {
-                        let i = start + found;
-                        let mut lead = &w[..i];
-                        let mut rest = &w[i + text.len()..];
-                        let mut adjacent = false;
-                        let mut before: Option<&str> = None;
-                        let mut cut: Option<usize> = None;
-                        for t in &self.tokens.longest_first {
-                            if skip.contains(t.as_str()) {
-                                continue;
-                            }
-                            if let Some(j) = lead.rfind(t.as_str()) {
-                                let end = j + t.len();
-                                if cut.is_none_or(|c| end > c) {
-                                    cut = Some(end);
-                                    before = Some(t.as_str());
-                                }
-                            }
-                        }
-                        if let Some(c) = cut {
-                            adjacent |= c == lead.len();
-                            lead = &lead[c..];
-                        }
-                        let mut cut: Option<usize> = None;
-                        for t in &self.tokens.longest_first {
-                            if skip.contains(t.as_str()) {
-                                continue;
-                            }
-                            if let Some(k) = rest.find(t.as_str()) {
-                                if cut.is_none_or(|c| k < c) {
-                                    cut = Some(k);
-                                }
-                            }
-                        }
-                        if let Some(c) = cut {
-                            adjacent |= c == 0;
-                            rest = &rest[..c];
-                        }
-                        if adjacent
-                            || (!lead.is_empty() && !rest.is_empty())
-                            || (lead.is_empty() && rest.is_empty())
-                        {
-                            out = true;
-                            break 'words;
-                        } else if !lead.is_empty() {
-                            suffix.push((lead.to_string(), before.map(str::to_string)));
-                        } else {
-                            // the text after this token may not start with the rest of the word
-                            // as bytes (the head spells a later token as itself or its bytes);
-                            // where the word goes on with another token, that token's suffix
-                            // entry also holds the bytes between them, exactly, in this state
-                            prefix.push(w[i + text.len()..].to_string());
-                        }
-                        start = i + text.chars().next().map_or(1, char::len_utf8);
-                    }
-                }
-                if out {
-                    left_out.push(text.as_str());
-                    continue;
-                }
-                if prefix.is_empty() && suffix.is_empty() {
-                    classes.free.push(id);
-                }
-                if !prefix.is_empty() {
-                    classes.prefix.insert(text.clone(), prefix);
-                }
-                if !suffix.is_empty() {
-                    classes.suffix.insert(text.clone(), suffix);
-                }
-            }
-            if left_out.is_empty() {
-                return classes;
-            }
-            skip.extend(left_out);
-        }
     }
 
     /// The text lexeme holding none of `excludes`, not starting with one of `starts`, not ending
@@ -855,7 +851,7 @@ impl<'a> Lowering<'a> {
         }
         let mut all: Vec<String> = excludes.to_vec();
         all.extend(forbid.iter().cloned());
-        let mut classes = self.classify(&all);
+        let mut classes = self.tokens.classify(&all);
         if classes.free.is_empty() && classes.prefix.is_empty() && classes.suffix.is_empty() {
             let lexeme = self.lexeme(excludes, &[], &[], &[]);
             let names = StateNames::from([(None, lexeme)]);
@@ -913,7 +909,7 @@ impl<'a> Lowering<'a> {
         let mut all_forbid: Vec<String> = excludes.to_vec();
         all_forbid.extend(forbid.iter().cloned());
         all_forbid.extend(texts.iter().cloned());
-        let mut classes = self.classify(&all_forbid);
+        let mut classes = self.tokens.classify(&all_forbid);
         let tails = Self::tails(&mut classes);
         let mut out = Vec::with_capacity(words.len());
         for (word, text) in words.iter().zip(&texts) {
@@ -929,7 +925,7 @@ impl<'a> Lowering<'a> {
             let mut pieces: Vec<Piece> = Vec::new();
             for part in word {
                 match part {
-                    Part::Bytes(bytes) => pieces.extend(self.segments(bytes)),
+                    Part::Bytes(bytes) => pieces.extend(self.tokens.segments(bytes)),
                     Part::Token(token) => pieces.push(Piece::Node(token.clone())),
                 }
             }
