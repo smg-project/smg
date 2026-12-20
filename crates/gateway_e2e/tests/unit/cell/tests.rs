@@ -863,11 +863,12 @@ fn every_cell_of_the_crate_reads_and_checks() {
     }
 }
 
-fn realistic_worker_output_tokens(worker: &Worker) -> Option<u64> {
+fn realistic_worker_output_tokens(worker: &Worker, route: &str) -> Option<u64> {
     if !matches!(worker.role(), Role::Single | Role::Decode) {
         return None;
     }
     let mut realistic = false;
+    let mut trtllm = false;
     let mut output_tokens = 8_u64;
     let mut args = worker.args.iter();
     while let Some(flag) = args.next() {
@@ -875,6 +876,11 @@ fn realistic_worker_output_tokens(worker: &Worker) -> Option<u64> {
             "--engine" => {
                 if let Some(kind) = args.next() {
                     realistic = kind == "realistic";
+                }
+            }
+            "--grpc-wire" => {
+                if let Some(wire) = args.next() {
+                    trtllm = wire == "trtllm";
                 }
             }
             "--output-tokens" => {
@@ -885,7 +891,13 @@ fn realistic_worker_output_tokens(worker: &Worker) -> Option<u64> {
             _ => {}
         }
     }
-    realistic.then_some(output_tokens)
+    if !realistic {
+        return None;
+    }
+    if worker.speaks_grpc() && trtllm {
+        return Some(if route == "/v1/completions" { 16 } else { 2048 });
+    }
+    Some(output_tokens)
 }
 
 fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
@@ -920,16 +932,23 @@ fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
         let Some(send) = sends.get(answers.of.as_str()) else {
             continue;
         };
+        let route = send
+            .path
+            .as_deref()
+            .unwrap_or("/v1/chat/completions")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("/v1/chat/completions");
         let fallback_tokens = match send.to.as_deref() {
             Some(target) => cell
                 .workers
                 .iter()
                 .find(|worker| worker.name == target)
-                .and_then(realistic_worker_output_tokens),
+                .and_then(|worker| realistic_worker_output_tokens(worker, route)),
             None => cell
                 .workers
                 .iter()
-                .filter_map(realistic_worker_output_tokens)
+                .filter_map(|worker| realistic_worker_output_tokens(worker, route))
                 .min(),
         };
         let Some(fallback_tokens) = fallback_tokens else {
@@ -938,16 +957,15 @@ fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
         let Some(body) = send.body.as_ref() else {
             continue;
         };
-        let body_tokens =
-            if speaks_grpc && send.to.is_none() && send.path.as_deref() == Some("/generate") {
-                body.get("sampling_params")
-                    .and_then(|params| params.get("max_new_tokens"))
-                    .and_then(Value::as_u64)
-            } else {
-                ["max_completion_tokens", "max_tokens", "max_new_tokens"]
-                    .iter()
-                    .find_map(|key| body.get(*key).and_then(Value::as_u64))
-            };
+        let body_tokens = if speaks_grpc && send.to.is_none() && route == "/generate" {
+            body.get("sampling_params")
+                .and_then(|params| params.get("max_new_tokens"))
+                .and_then(Value::as_u64)
+        } else {
+            ["max_completion_tokens", "max_tokens", "max_new_tokens"]
+                .iter()
+                .find_map(|key| body.get(*key).and_then(Value::as_u64))
+        };
         let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
         if effective_tokens <= 1 {
             violations.push(format!(
@@ -1076,6 +1094,44 @@ expect:
         ended_after_token_violations("grpc-generate-one", &grpc_generate_one),
         vec!["grpc-generate-one: `behind` checks `ended_after` with only 1 output token(s)"]
     );
+
+    let grpc_generate_query = parse(
+        "shows: gRPC generate with a query string still honors sampling_params.max_new_tokens.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate?x=1
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("grpc-generate-query", &grpc_generate_query).is_empty());
+
+    let trtllm_generate = parse(
+        "shows: TRT-LLM supplies its own default limit instead of the worker output-tokens fallback.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, max_tokens: 2 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("trtllm-generate", &trtllm_generate).is_empty());
 }
 
 #[test]
