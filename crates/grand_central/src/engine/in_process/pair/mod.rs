@@ -1508,7 +1508,7 @@ pub(super) fn issue_decode(
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
-    prefill: &Lease,
+    (prefill, booked): (&Lease, Option<lease_events::BookingKey>),
     now_micros: u64,
 ) -> Option<Lease> {
     let decode = decode_side(facts, decision, prefill)?;
@@ -1518,7 +1518,10 @@ pub(super) fn issue_decode(
             ..decode
         };
         if let Some(target) = lease_events::decode_target(decision) {
-            counts.decode_issued(&issued, &target, || true);
+            match booked {
+                Some(key) => counts.decode_issued_booked(&issued, &target, || true, (key, true)),
+                None => counts.decode_issued(&issued, &target, || true),
+            }
         }
         engine.decision_issued(&issued, decision);
     }
@@ -1541,11 +1544,11 @@ fn issue_decode_caught(
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
-    prefill: &Lease,
+    prefill: (&Lease, Option<lease_events::BookingKey>),
 ) -> Option<Lease> {
     let (counts, now) = (own.document.spec.engine(), facts.now_micros);
     let told = own.word_caught(|| issue_decode(counts, engine, facts, decision, prefill, now));
-    told.unwrap_or_else(|| decode_side(facts, decision, prefill))
+    told.unwrap_or_else(|| decode_side(facts, decision, prefill.0))
 }
 
 /// Notify only the issuing generation's stages. Use this path for all decode
@@ -1564,19 +1567,24 @@ fn issue_decode_apart(
 ) -> Option<Lease> {
     let document = own.document;
     let current = lease.generation == document.spec.generation();
+    let engine = document.spec.engine();
+    let booked = lease_events::booked(first, lease).map(|key| (lease.generation, key));
     let issued = if current {
-        let engine = Apart(document.spec.engine());
-        issue_decode_caught(own, engine, facts, decision, lease)
+        issue_decode_caught(own, Apart(engine), facts, decision, (lease, booked))
     } else {
         let stood = document.stood_at(lease.generation);
-        issue_decode_caught(own, stood, facts, decision, lease)
+        issue_decode_caught(own, stood, facts, decision, (lease, booked))
     };
     if issued.is_some() {
         if current && document.settles {
             let kept = !lease_events::stages_hear(decision, Side::Decode);
             hold::decode_taken_charged(own, first, lease, kept);
         } else if lease_events::stages_hear(decision, Side::Decode) {
-            hold::decode_taken(own, first, lease);
+            if !current && engine.admitted().is_some_and(|a| a.reads_sends()) {
+                own.object.wake_owed(document);
+            } else {
+                hold::decode_taken(own, first, lease);
+            }
         } else {
             hold::decode_kept(own, first, lease);
         }
@@ -2139,7 +2147,8 @@ pub(super) fn issued(
         Some(held) => {
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
-                issue_decode_caught(own, document.spec.engine(), facts, decision, held.lease)
+                let engine = document.spec.engine();
+                issue_decode_caught(own, engine, facts, decision, (held.lease, None))
             } else {
                 issue_decode_apart(own, facts, decision, held.decision, held.lease)
             };

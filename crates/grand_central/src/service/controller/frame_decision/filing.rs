@@ -306,14 +306,13 @@ pub(crate) fn issue_pair(
         }
         if lease.side == Side::Decode {
             if let Some(target) = lease_events::decode_target(decision) {
-                stages.decode_issued(lease, &target, || {
-                    objects.lists_rank(target.id, target.dp_rank)
-                });
+                let present = || objects.lists_rank(target.id, target.dp_rank);
                 if booked {
-                    // The counts of sends hold the decode from here, so its part of the booking
-                    // ends behind them: a load limit reads it twice for an instant, never in
-                    // neither.
+                    let key = (lease.generation, Key::Lease(lease.id.0));
+                    stages.decode_issued_booked(lease, &target, present, (key, false));
                     decode_taken(front, lease);
+                } else {
+                    stages.decode_issued(lease, &target, present);
                 }
             }
         }
@@ -399,9 +398,9 @@ pub(crate) fn issue_decode(
                 ..*lease
             };
             let counts = world.spec().engine();
-            counts.decode_issued(&issued, &target, || {
-                objects.lists_rank(target.id, target.dp_rank)
-            });
+            let key = (issued.generation, Key::Lease(issued.id.0));
+            let present = || objects.lists_rank(target.id, target.dp_rank);
+            counts.decode_issued_booked(&issued, &target, present, (key, false));
         }
         let Some(engine) = issuing(world, lease) else {
             return;
@@ -469,6 +468,7 @@ fn decode_taken(front: Loaded<'_, '_>, lease: &Lease) {
     front.booked_under(lease.generation, |on| {
         on.unbook(Key::Lease(lease.id.0), lease_events::DECODE_POOL);
     });
+    front.wake_owed_orders();
 }
 
 #[cold]

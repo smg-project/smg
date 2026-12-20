@@ -60,6 +60,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     if let Some(at) = found.filed_again_by(said) {
         return tell_again(world, found, said, at, listed);
     }
+    let booked = found.record.picked.booked();
     let hearers = Hearers {
         issuing: issuing(world, &found.record.lease),
         sends: world.spec().engine(),
@@ -74,10 +75,8 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         // A single's record says whether the counts took its send at its issue: its dispatch
         // to the pick's first target then counts nothing. A pair's record never says so.
         single_issued: found.decode.is_none() && found.record.picked.issue_counted(),
+        booked_by_lease: booked,
     };
-    // A request that booked its part on an admission's load limits: its booking
-    // ends behind the word, at the drop of the value made below.
-    let booked = found.record.picked.booked();
     let lease = (found.record.lease.generation, found.record.lease.id);
     // A release behind a dispatch ends a send: the counts hear it first.
     // A release alone reads a state, each side's own, and the end is told

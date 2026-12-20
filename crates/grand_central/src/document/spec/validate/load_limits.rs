@@ -90,6 +90,7 @@ pub(super) fn admitted_of(
     deferred: &mut Deferred,
 ) -> Result<Option<Admitted>, SpecError> {
     let mut admitted = Admitted::new(spec.bindings.len());
+    admitted.set_generation(spec.generation);
     let (mut any, mut reads) = (false, false);
     for (name, admission) in &spec.admissions {
         let bindings = spec.bindings.iter().enumerate();

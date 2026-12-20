@@ -536,6 +536,9 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn left_of(&self, part: Part, held: Option<u32>) -> i64 {
+        if self.pool == 0 && !self.load_limits.sized() {
+            return i64::from(part.tokens);
+        }
         let sized = |_: &u32| self.pool == 0 && self.load_limits.sized();
         let left = held.filter(sized);
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))

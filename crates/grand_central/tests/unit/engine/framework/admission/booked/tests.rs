@@ -1,10 +1,25 @@
 //! Booking and token charge counts for the hold and rate limit tests.
 
-use std::sync::{atomic::Ordering::SeqCst, Arc};
+use std::{
+    cell::Cell,
+    sync::{atomic::Ordering::SeqCst, Arc},
+};
 
 use rustc_hash::FxHashMap;
 
 use super::{Admitted, Bookings, Standing, SHARDS};
+
+thread_local! {
+    static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(super) fn looked_up() {
+    LOOKUPS.with(|count| count.set(count.get() + 1));
+}
+
+pub(crate) fn lookups() -> u32 {
+    LOOKUPS.with(Cell::get)
+}
 
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
