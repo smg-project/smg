@@ -17,6 +17,7 @@ use super::*;
 use crate::{
     app_context::{testing::app_context_for_tests, AppContext},
     config::{PolicyConfig, RouterConfig},
+    observability::logging::test_support::traced_lines_assert,
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
     workflow::steps::local::create_worker_update_workflow_data,
@@ -257,7 +258,7 @@ async fn a_rebuilt_worker_that_streams_nothing_ends_the_stream_of_the_object_it_
         old.upgrade().is_none(),
         "the old stream's task has ended and released the object it streamed for"
     );
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         match lines
             .iter()
             .filter(|line| line.contains("Starting KV event subscription"))
@@ -328,7 +329,7 @@ async fn a_rebuilt_worker_the_registry_no_longer_holds_gets_no_stream() {
         !logs_contain("Restarting KV event subscription"),
         "no restart for an object the registry no longer holds"
     );
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         match lines
             .iter()
             .filter(|line| line.contains("Starting KV event subscription"))
@@ -490,7 +491,7 @@ async fn a_rebuilt_worker_replaced_again_before_the_step_keeps_the_urls_stream()
         !logs_contain("Restarting KV event subscription"),
         "no restart for an object the registry no longer holds"
     );
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         match lines
             .iter()
             .filter(|line| line.contains("Starting KV event subscription"))

@@ -200,8 +200,8 @@ impl EngineLink {
         Some(u32::try_from(silence.as_millis()).unwrap_or(u32::MAX))
     }
 
-    /// `EngineLoad.engine_reports_steps` is true after a stats-only scheduler step with a load
-    /// record or launcher confirmation of step reporting. `None` until connected.
+    /// `EngineLoad.engine_reports_steps`: true once a stats-only scheduler step carried a load
+    /// tail, or the launcher confirmed step reporting. `None` until connected.
     pub(crate) fn reports_steps(&self) -> Option<bool> {
         Some(self.client.get()?.reports_steps())
     }

@@ -449,7 +449,7 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
     assert!(followed.plugins.is_empty() && led.plugins.is_empty());
 }
 
-/// Local data could hide the leader's health observations, load reports, leases and sessions.
+/// Local data could hide the leader's health observations, load reports, leases and gateways.
 #[tokio::test]
 async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     use proto::snapshot_request::Slice;
