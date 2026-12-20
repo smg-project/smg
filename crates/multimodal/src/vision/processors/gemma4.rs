@@ -1,24 +1,5 @@
-//! Gemma 4 image and video preprocessing.
-//!
-//! Port of transformers' `Gemma4ImageProcessor` (its torchvision backend, the
-//! one the serving engine runs) in the form the engine's Gemma 4 model consumes: per image a
-//! flat `(max_patches, patch_pixels)` tensor of `patch_size` x `patch_size`
-//! RGB patches in row-major order, zero-padded to `max_patches =
-//! max_soft_tokens * pooling_kernel_size^2`, and per patch its `(x, y)` grid
-//! coordinates, `-1` for the padding (`pixel_position_ids` on the engine
-//! side). The image is resized with its aspect ratio kept to the largest size
-//! whose sides are multiples of `pooling_kernel_size * patch_size` within the
-//! patch budget (the reference `get_aspect_ratio_preserving_size`), rescaled
-//! by `rescale_factor` and not normalized (the encoder standardizes on device).
-//! The vision tower pools every `pooling_kernel_size`^2 block of patches into
-//! one soft token, so an image costs `num_patches / pooling_kernel_size^2`
-//! tokens: 280 at most with the default budget, 256 for a square image.
-//!
-//! Video has no processor of its own in the engine: it runs the image
-//! processor over the sampled frames with the video budget (70 soft tokens per
-//! frame by default), so a clip is encoded here as its frames stacked along
-//! the first dimension, with `video_frame_counts` saying how many belong to
-//! each clip.
+//! Gemma 4 image and video preprocessing, a port of transformers' `Gemma4ImageProcessor`
+//! (torchvision backend) in the engine's patch-and-position-id form.
 
 use std::borrow::Cow;
 
@@ -44,14 +25,12 @@ use crate::{
 const DEFAULT_PATCH_SIZE: usize = 16;
 const DEFAULT_POOLING_KERNEL_SIZE: usize = 3;
 const DEFAULT_IMAGE_SOFT_TOKENS: usize = 280;
-/// The per-frame budget the engine applies to video, the reference video
-/// processor's default; the engine does not read it from the config.
+/// The reference video processor's per-frame budget, which the engine applies to frames.
 const DEFAULT_VIDEO_SOFT_TOKENS: usize = 70;
 /// The budgets the reference processor accepts (`_SUPPORTED_SOFT_TOKENS`).
 const SUPPORTED_SOFT_TOKENS: [usize; 5] = [70, 140, 280, 560, 1120];
 const CHANNELS: usize = 3;
 
-/// The geometry a config pins: patch size, pooling kernel and token budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Params {
     patch: usize,
@@ -63,11 +42,8 @@ impl Params {
     fn from_config(config: &PreProcessorConfig, video: bool) -> Result<Self, TransformError> {
         let patch = config.get_patch_size(DEFAULT_PATCH_SIZE);
         let pool = extra_usize(config, "pooling_kernel_size", DEFAULT_POOLING_KERNEL_SIZE)?;
-        // The engine feeds frames to the image processor at the video processor's
-        // default budget whatever the configs say; the video processor's own
-        // config is honoured when it is the one handed in (its budget is that
-        // default on the released checkpoints), the image config's budget is
-        // not applied to frames.
+        // Frames take a video processor config's budget, else the video default; an image
+        // config's budget never applies to frames.
         let max_soft_tokens = if video && !config.extra.contains_key("video_processor_type") {
             DEFAULT_VIDEO_SOFT_TOKENS
         } else {
@@ -105,7 +81,6 @@ impl Params {
         self.max_soft_tokens * self.pool * self.pool
     }
 
-    /// The multiple each resized side is rounded down to.
     fn side_mult(self) -> usize {
         self.pool * self.patch
     }
@@ -114,12 +89,6 @@ impl Params {
         CHANNELS * self.patch * self.patch
     }
 
-    /// The reference `get_aspect_ratio_preserving_size`: the `(height, width)`
-    /// an image of this size is resized to. The largest size that keeps the
-    /// aspect ratio, fits `max_patches` patches and has both sides divisible
-    /// by `pooling_kernel_size * patch_size`; a side that rounds to nothing
-    /// becomes one block and the other side the aspect ratio's worth, within
-    /// the budget.
     fn target_size(self, height: usize, width: usize) -> Result<(usize, usize), TransformError> {
         if height == 0 || width == 0 {
             return Err(shape(format!(
@@ -154,17 +123,12 @@ impl Params {
         Ok((target_h, target_w))
     }
 
-    /// Soft tokens for a resized `(height, width)`: the pooled patch grid.
     fn soft_tokens(self, target: (usize, usize)) -> usize {
         (target.0 / self.patch) * (target.1 / self.patch) / (self.pool * self.pool)
     }
 
-    /// The `(height, width)` the encode works on for a `source_h` x
-    /// `source_w` input: the reference's resize target when `do_resize` is
-    /// on, the source itself otherwise, refused as the encode refuses it (a
-    /// side that is zero or not a multiple of the pooled patch, a grid above
-    /// the patch budget). The count and the encode take their size from here,
-    /// so they agree in both modes.
+    /// The count and the encode both take their size from here, so they agree with and without
+    /// resize.
     fn input_size(
         self,
         do_resize: bool,
@@ -194,12 +158,8 @@ impl Params {
     }
 }
 
-/// The pixel transform in the crate's form: `rescale_factor` times the byte,
-/// and the fused normalization of the reference when it is not the identity.
-/// An identity normalization (mean 0, std 1) is skipped: the engine's image
-/// processor never normalizes, and `x * rescale` is its arithmetic where
-/// `(x - 0) / (1 / rescale)` could differ in the last bit. The channel block
-/// is one: a patch row interleaves its channels.
+/// An identity normalization is skipped: `x * rescale` is the engine's arithmetic where `(x - 0) /
+/// (1 / rescale)` could differ in the last bit.
 fn pixel_norm(config: &PreProcessorConfig) -> Result<PixelNorm, TransformError> {
     let rescale = if config.do_rescale.unwrap_or(true) {
         config.rescale_factor.unwrap_or(1.0 / 255.0)
@@ -250,9 +210,6 @@ fn pixel_norm(config: &PreProcessorConfig) -> Result<PixelNorm, TransformError> 
         .ok_or_else(|| shape("Gemma 4 pixel transform overflow"))
 }
 
-/// The pixel pipeline a config sets: whether an image is resized, the
-/// filter it is resized with, the normalization of [`pixel_norm`] and its
-/// per-channel table.
 #[derive(Debug, Clone)]
 struct Pixels {
     do_resize: bool,
@@ -356,8 +313,6 @@ impl RgbSource for RgbFrameRef<'_> {
     }
 }
 
-/// The geometry of one image or frame after the resize rule: its size and
-/// its patch grid, within the budget.
 struct Layout {
     height: usize,
     width: usize,
@@ -386,8 +341,6 @@ impl Layout {
         self.grid_h * self.grid_w
     }
 
-    /// The frame's pixels at this size: its own when the rule keeps it, else
-    /// resized with the configured filter.
     fn pixels<'a>(
         &self,
         raw: Cow<'a, [u8]>,
@@ -802,7 +755,6 @@ fn preprocess_video_frames<F: RgbSource>(
     )
 }
 
-/// A `usize` extra key under [`PreProcessorConfig::extra_usize`]'s rule, absent -> `default`.
 fn extra_usize(
     config: &PreProcessorConfig,
     key: &str,
@@ -822,7 +774,6 @@ fn shape(message: impl Into<String>) -> TransformError {
     TransformError::ShapeError(message.into())
 }
 
-/// The request's error for a patch output the allocator refuses.
 fn refused(error: std::collections::TryReserveError) -> TransformError {
     TransformError::ReserveRefused(format!("cannot reserve Gemma 4 patch output: {error}"))
 }
@@ -830,7 +781,6 @@ fn refused(error: std::collections::TryReserveError) -> TransformError {
 /// Gemma 4 image and video preprocessor.
 #[derive(Debug, Clone)]
 pub struct Gemma4Processor {
-    /// The modality the processor was built for, whose geometry `params` is.
     modality: Modality,
     params: Params,
     pixels: Pixels,
@@ -854,11 +804,8 @@ impl Gemma4Processor {
             .expect("the default preprocessor config is valid")
     }
 
-    /// Resolve the geometry of `modality` (image or video) and the pixel
-    /// transform of `config` once; a config the processor cannot serve for
-    /// that modality is refused here. Only that modality's settings are
-    /// read, so a setting only the other modality's path would refuse does
-    /// not stop it. Any other modality is refused.
+    /// The processor of `config` for `modality`; an error for a modality other than image or
+    /// video, or a config the processor cannot serve for it.
     pub fn from_config_for(
         config: &PreProcessorConfig,
         modality: Modality,
@@ -883,8 +830,6 @@ impl Gemma4Processor {
         })
     }
 
-    /// The geometry for a call of `modality`: this processor's own, or the
-    /// error for a call of the modality it was not built for.
     fn params_for(&self, modality: Modality) -> Result<Params, TransformError> {
         if modality == self.modality {
             Ok(self.params)
@@ -896,10 +841,6 @@ impl Gemma4Processor {
         }
     }
 
-    /// [`VisionPreProcessor::preprocess_wire`]'s work once the writer exists:
-    /// a pooled wire buffer with one band per image, each image's patches and
-    /// their zero padding written once in the wire's dtype, the positions
-    /// beside them.
     #[inline(never)]
     fn preprocess_into_wire<W: StripWriter>(
         &self,
@@ -958,12 +899,10 @@ impl Gemma4Processor {
 }
 
 impl VisionPreProcessor for Gemma4Processor {
-    /// Each image is resized, patchified and padded on its own.
     fn supports_per_image_preprocessing(&self) -> bool {
         true
     }
 
-    /// The BF16 wire has one independently padded slice per image.
     fn supports_bf16_batch_cache(&self) -> bool {
         self.pixels.one_table()
     }
@@ -1035,9 +974,6 @@ impl VisionPreProcessor for Gemma4Processor {
         preprocess_video_frames(frames, self.params_for(Modality::Video)?, &self.pixels)
     }
 
-    /// Soft tokens for an image of this size, counted on the size the encode
-    /// works on (the resize target, or the source itself under
-    /// `do_resize: false`); the preprocessing error for a size it refuses.
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         let params = self.params_for(Modality::Image)?;
         let input = params.input_size(self.pixels.do_resize, height as usize, width as usize)?;
@@ -1048,7 +984,6 @@ impl VisionPreProcessor for Gemma4Processor {
         "gemma4"
     }
 
-    /// The size depends on the image's aspect ratio.
     fn get_processed_size(&self) -> Option<(u32, u32)> {
         None
     }
@@ -1089,9 +1024,6 @@ mod tests {
         Params::from_config(&image_config(), false).unwrap()
     }
 
-    /// The resize filter follows the `resample` key: the checkpoint's 3,
-    /// and a config without the key, keep bicubic; another value takes its
-    /// own filter.
     #[test]
     fn the_resize_filter_follows_the_resample_key() {
         let filter = |resample: Option<u64>| {
@@ -1115,10 +1047,6 @@ mod tests {
         DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb(color)))
     }
 
-    /// Target sizes and token counts of the reference `get_aspect_ratio_preserving_size`
-    /// (height, width in; height, width out), as transformers computes them.
-    /// A processor is built for images or video; any other modality is
-    /// refused when it is built rather than on every call.
     #[test]
     fn construction_refuses_a_modality_it_does_not_preprocess() {
         for modality in [Modality::Audio, Modality::ImageEmbeds] {
@@ -1162,13 +1090,10 @@ mod tests {
         let video = Params::from_config(&video_config(), true).unwrap();
         assert_eq!(video.max_soft_tokens, 70);
         assert_eq!(video.max_patches(), 630);
-        // 320x240 frames: 336x432 -> 21 x 27 patches -> 63 tokens.
         assert_eq!(video.target_size(240, 320).unwrap(), (336, 432));
         assert_eq!(video.soft_tokens((336, 432)), 63);
-        // Handed the image config, frames keep the engine's video budget.
         let from_image = Params::from_config(&image_config(), true).unwrap();
         assert_eq!(from_image.max_soft_tokens, 70);
-        // An unsupported budget is refused like the reference refuses it.
         let odd: PreProcessorConfig =
             serde_json::from_value(serde_json::json!({"max_soft_tokens": 100})).unwrap();
         assert!(Params::from_config(&odd, false).is_err());
@@ -1185,7 +1110,6 @@ mod tests {
         assert_eq!(out.feature_token_counts, vec![256]);
         assert_eq!(out.item_sizes, vec![(512, 512)]);
         let values = out.encoder_input.as_f32();
-        // 768x768 -> 48 x 48 patches = 2304 real patches, then zero padding.
         let red = 255.0_f32 * (1.0_f32 / 255.0);
         let blue = 51.0_f32 * (1.0_f32 / 255.0);
         assert_eq!(values[[0, 0, 0]], red);
@@ -1208,9 +1132,6 @@ mod tests {
 
     #[test]
     fn the_patch_tensor_equals_its_zero_filled_form() {
-        // The patches in reading order, then zero padding to the budget, as the
-        // zero-filled tensor held them; an unresized gradient, so every patch
-        // element is checked against the index form.
         let params = params();
         let side = params.side_mult();
         let (width, height) = (2 * side, side);
@@ -1265,7 +1186,6 @@ mod tests {
         assert_eq!(out.item_sizes, vec![(64, 64), (1920, 1080)]);
         let values = out.encoder_input.as_f32();
         assert_eq!(values[[1, 0, 0]], 4.0 * (1.0_f32 / 255.0));
-        // 1056x576 -> 66 x 36 = 2376 patches; the rest is padding.
         assert_eq!(values[[1, 2375, 0]], 4.0 * (1.0_f32 / 255.0));
         assert_eq!(values[[1, 2376, 0]], 0.0);
     }
@@ -1285,7 +1205,6 @@ mod tests {
             panic!("pixel_position_ids_videos must be an int tensor");
         };
         assert_eq!(shape, &[3, 630, 2]);
-        // 432x336 -> 27 x 21 patches = 567 real, 63 padded, per frame.
         assert_eq!(&data[566 * 2..567 * 2], &[26, 20]);
         assert_eq!(&data[567 * 2..568 * 2], &[-1, -1]);
         assert_eq!(&data[630 * 2..630 * 2 + 2], &[0, 0]);
@@ -1295,7 +1214,6 @@ mod tests {
         };
         assert_eq!(data, &[3]);
 
-        // The borrowed-frame path is the same computation.
         let rgb: Vec<Vec<u8>> = frames.iter().map(|f| f.to_rgb8().into_raw()).collect();
         let refs: Vec<RgbFrameRef<'_>> = rgb
             .iter()
@@ -1319,8 +1237,6 @@ mod tests {
 
     #[test]
     fn construction_refuses_a_config_the_parameters_cannot_read() {
-        // A config the parameters cannot be read from is the parameters' error
-        // when the processor is built, not a count of zero later.
         let mut config = image_config();
         config.extra.insert(
             "pooling_kernel_size".to_string(),
@@ -1384,14 +1300,6 @@ mod tests {
         DynamicImage::ImageRgb8(RgbImage::from_raw(width, height, pixels).unwrap())
     }
 
-    /// The one-pass wire carries the bytes of `preprocess` followed by the
-    /// write in the wire's dtype, with the same counts, sizes and positions:
-    /// single images and batches of different sizes, resized (640x480,
-    /// 1920x1080 and 96x48 all map to other sizes under the budget) and not
-    /// (768x768 is the budget's own square and maps to itself, so its bytes
-    /// are the frame's own), in every float dtype. The pool hands the writer
-    /// a buffer with a previous request's bytes (the debug sentinel here), so
-    /// the padding is checked as written, not as inherited.
     #[test]
     fn the_wire_equals_the_two_pass_bytes() {
         let processor = Gemma4Processor::from_config_for(&image_config(), Modality::Image).unwrap();
@@ -1433,11 +1341,6 @@ mod tests {
         }
     }
 
-    /// Where the two-pass path is the form: the `uint8` wire (the processor
-    /// emits floats) and a normalization whose channels differ (the rows
-    /// cannot convert as one run); a shared non-identity normalization is
-    /// written; the empty batch and the other modality's processor answer as
-    /// `preprocess` does.
     #[test]
     fn the_wire_is_refused_where_the_two_pass_path_is_the_form() {
         let processor = Gemma4Processor::from_config_for(&image_config(), Modality::Image).unwrap();
@@ -1476,10 +1379,6 @@ mod tests {
             .is_err());
     }
 
-    /// A patch too large for any allocation, and a batch of them too large
-    /// for any layout: the request reads an error in both forms of the
-    /// output, under the same variant when the batch's size passes `usize`.
-    /// A geometry too large to count is refused when the processor is built.
     #[test]
     fn a_patch_output_that_cannot_be_reserved_is_an_error() {
         let built = |patch: u32| {
