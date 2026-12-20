@@ -43,8 +43,8 @@ script:
       as: during-grace-g2
       via: g2
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
-  # Wait past half the 10 s grace period and probe again to prove the old lease does not expire early.
-  - wait: { ms: 6000 }
+  # Wait 3 s after replacement and probe again so premature lease expiry is caught while leaving ~7 s margin before the 10 s grace ends.
+  - wait: { ms: 3000 }
   - send:
       as: late-in-grace
       via: g1

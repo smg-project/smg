@@ -322,6 +322,7 @@ pub(crate) async fn check_with_stopped(
                 .explained_ambiguous
                 .extend(sg.explained.ambiguous.iter().cloned());
         }
+        let mut final_explained = Explained::default();
         if sample.is_some() {
             let target = if bed_names.is_empty() {
                 bed.gateway(None)
@@ -332,8 +333,13 @@ pub(crate) async fn check_with_stopped(
                 Ok(url) => {
                     match explain_requests_via(url, name, is_first, client, receipts).await {
                         Ok(explained) => {
-                            gw_trace.explained_locally.extend(explained.locally);
-                            gw_trace.explained_ambiguous.extend(explained.ambiguous);
+                            gw_trace
+                                .explained_locally
+                                .extend(explained.locally.iter().cloned());
+                            gw_trace
+                                .explained_ambiguous
+                                .extend(explained.ambiguous.iter().cloned());
+                            final_explained = explained;
                         }
                         Err(error) => {
                             findings.push(label(
@@ -357,17 +363,22 @@ pub(crate) async fn check_with_stopped(
         }
         if under_controller {
             let expected = &cell.cell.expect;
-            let unstated = prior
-                .iter()
-                .flat_map(|sg| &sg.page)
-                .chain(page)
-                .filter(|sample| !states(expected, name, is_first, sample));
+            // Final-process expectations read only the surviving page, so stopped processes are
+            // never exempted by them.
+            let unstated = prior.iter().flat_map(|sg| &sg.page).chain(
+                page.iter()
+                    .filter(|sample| !states(expected, name, is_first, sample)),
+            );
             let mut rest = Trace::from_metrics(unstated);
-            if !expects_local_placement_for(expected, name, is_first) {
+            for sg in &prior {
                 rest.explained_locally
-                    .clone_from(&gw_trace.explained_locally);
+                    .extend(sg.explained.locally.iter().cloned());
                 rest.explained_ambiguous
-                    .clone_from(&gw_trace.explained_ambiguous);
+                    .extend(sg.explained.ambiguous.iter().cloned());
+            }
+            if !expects_local_placement_for(expected, name, is_first) {
+                rest.explained_locally.extend(final_explained.locally);
+                rest.explained_ambiguous.extend(final_explained.ambiguous);
             }
             for finding in check_controller(&rest) {
                 findings.push(label(name, finding));

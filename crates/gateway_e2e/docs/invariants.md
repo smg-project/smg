@@ -26,11 +26,12 @@ Once every request has ended, the gateway and controller hold no booking, ticket
 
 A worker counts a request only after a gateway booked it, so its row is on that gateway's page read next.
 With more than one gateway, each listed worker that counted a request of the gateways appears on at least one gateway's page, and every gateway's bookings and holds read 0.
+When a gateway stops (`kill`, `restart` or `replace`), receipts actually delivered to the worker by that stopped process (since the worker's last `replace`) are credited only when its pre-kill page showed `smg_worker_requests_active` for that worker, so surviving gateways keep their booking requirements.
 Under a controller, the leader's holds read 0 as well.
 A send that names a worker raises its count too, by as many of the send's requests as it counted.
 Its row is due once its count passes those, so a request it refused hides no row.
 Every row of the gauges above reads 0.
-The unit tests `a_hold_gauge_of_one_at_rest_is_one_finding`, `a_worker_is_booked_once_it_counts_a_request_of_the_gateway`, `gateway_admission_scheduler_and_prefill_bookings_nonzero_at_rest_are_findings`, `pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale` and `controller_holds_and_credits_nonzero_at_rest_are_findings` trip it.
+The unit tests `a_hold_gauge_of_one_at_rest_is_one_finding`, `a_worker_is_booked_once_it_counts_a_request_of_the_gateway`, `gateway_admission_scheduler_and_prefill_bookings_nonzero_at_rest_are_findings`, `pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale`, `controller_holds_and_credits_nonzero_at_rest_are_findings`, `killing_one_gateway_keeps_surviving_gateways_worker_booking_required` and `failed_stopped_gateway_dispatch_does_not_mask_surviving_gateway_booking` trip it.
 
 ## Rate limits
 
@@ -49,9 +50,10 @@ Each process of the controller has a budget of its own, and the controller's pag
 Where every gateway reports zero, the answers sent under each process are held on that process.
 Those of an earlier process are not held by tenant: no page is left to say that it counted every request.
 Where a gateway passed a request of its own, the pages do not say which of the answers sent under a controller were whose, and those answers are held on neither.
+Where a script kills, restarts or replaces a gateway, both gateway token-bucket checks and gateway-local policy fallback checks partition routed windows, counter requirements and monotonic refill durations by gateway process lifetime, reading earlier lifetimes from each process's pre-kill page and the last lifetime from the final page.
 Token-only limits are not checked by a universal window cap: output tokens settle at response end, and HTTP input estimates true up at response end, so concurrent requests can legitimately overshoot and leave debt.
 Across accepted live `spec` edits, the harness captures gateway metrics before and after each edit (taking a fresh post-apply scrape at the same generation so admission counters match the new spec) and checks policy counter deltas and routed windows per interval against the spec in force for that interval. Retained limits (same admission, index, scope and plain/by-kind slot) must not decrease counters across an edit, and unchanged retained limits also keep cumulative counter and sliding-window checks across contiguous edits, while standalone request-ID restatement follows the startup spec and `--rate-limit-tokens-per-second` stays checked over the full run.
-The unit tests `policy_rate_limit_metric_over_window_and_missing_series_are_findings`, `policy_rate_limit_burst_inside_long_run_trips_sliding_window`, `per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted`, `gateway_token_rate_limit_metric_and_sliding_window_catch_excess`, `live_spec_edit_checks_rate_limits_per_interval`, `unchanged_retained_rate_limit_across_spec_edit_preserves_cumulative_checks`, `a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway`, `a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent` and `a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway` trip it.
+The unit tests `policy_rate_limit_metric_over_window_and_missing_series_are_findings`, `policy_rate_limit_burst_inside_long_run_trips_sliding_window`, `per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted`, `gateway_token_rate_limit_metric_and_sliding_window_catch_excess`, `live_spec_edit_checks_rate_limits_per_interval`, `unchanged_retained_rate_limit_across_spec_edit_preserves_cumulative_checks`, `a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway`, `a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent`, `a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway`, `a_restarted_gateway_partitions_gateway_rate_limit_windows_and_counters`, `stopped_gateway_rate_limit_uses_its_own_lifetime_duration` and `a_restarted_gateway_partitions_policy_rate_limit_fallback_windows` trip it.
 
 ## Metrics add up
 
@@ -74,7 +76,7 @@ A cell that declares `controller` expects its controller, not a gateway's own en
 A cell states a count with a `metric` entry of `expect` that reads the series on that gateway: the first gateway when `of` is omitted, every gateway under `of: each`, or the named gateway.
 The entry states the rows that carry its labels, and an entry of no label states every row of the series.
 The entry holds the value of the rows it states, and the rule holds every other row, so a gateway that decides alone for a reason the cell did not name still fails the cell.
-After the gateways come to rest, the harness checks three signals on every gateway of the bed:
+After the gateways come to rest, the harness checks three signals on every gateway of the bed (plus each stopped gateway's pre-kill metrics page and sampled explain records captured before `SIGKILL`, which must carry `smg_policy_spec_generation` and are never exempted by final-process `expect` rules):
 
 - `smg_policy_placed_without_controller_total` must be zero under every `reason` that the cell states no count of.
 - `smg_policy_sheds_total` on each gateway's own page must be zero in every row that the cell states no count of (refusals decided by the controller count on the controller's page alone).
@@ -84,6 +86,7 @@ After the gateways come to rest, the harness checks three signals on every gatew
   `DECISION_NOT_KEPT` leaves a request unclassified, and any other refusal, such as `EXPLAIN_SAMPLE_OFF`, fails the cell.
 
 The summary is written into `trace` in `seen.json`: `explained_locally` names the requests with a local decision, and `explained_ambiguous` names the shared IDs (prefixed with `<gateway>:` when the bed has more than one gateway).
+The unit tests `a_restarted_gateway_preserves_prior_local_decision_evidence`, `a_restarted_gateway_preserves_prior_explain_records` and `final_process_metric_expectation_does_not_hide_pre_restart_local_decisions` cover stopped gateway processes.
 
 ## No rule reads a worker's peak
 

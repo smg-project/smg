@@ -1,11 +1,14 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -32,14 +35,22 @@ pub(crate) use self::send::{MODEL, ROUTED_WORKER};
 pub(crate) const CHAT: &str = "/v1/chat/completions";
 const POLL: Duration = Duration::from_millis(50);
 
+const SPEC_GENERATION: &str = "smg_policy_spec_generation";
+
 pub(super) type OpenEnded = Arc<Mutex<BTreeMap<String, Vec<Option<Duration>>>>>;
-type StopSignal = (oneshot::Sender<Result<()>>, oneshot::Receiver<()>);
+type StopSignal = (
+    oneshot::Sender<Result<()>>,
+    oneshot::Receiver<()>,
+    Arc<AtomicBool>,
+);
 pub(super) type GatewayOpen = BTreeMap<String, Vec<(String, oneshot::Sender<StopSignal>)>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct StoppedGateway {
     pub name: String,
     pub step: usize,
+    pub sent_end: usize,
+    pub stopped_at: Duration,
     pub page: Vec<Sample>,
     pub explained: crate::trace::Explained,
 }
@@ -162,6 +173,8 @@ pub struct Seen {
     pub spec_edits: Vec<SpecEdit>,
     #[serde(skip)]
     pub stopped_gateways: Vec<StoppedGateway>,
+    #[serde(skip)]
+    pub gateway_started_at: BTreeMap<String, Vec<(usize, Duration)>>,
     #[serde(skip)]
     pub replaced_at: BTreeMap<String, usize>,
 }
@@ -370,7 +383,8 @@ async fn run_steps<'a>(
                     .with_context(at)?;
                 let prior_own = own.get(worker.as_str()).copied().unwrap_or(0);
                 seen.own_before_replace.insert(worker.clone(), prior_own);
-                seen.replaced_at.insert(worker.clone(), index);
+                seen.replaced_at
+                    .insert(worker.clone(), seen.receipts.sent.len());
             }
             Step::Kill(Kill::Process(worker)) => {
                 membership::kill(worker, bed, open).await.with_context(at)?;
@@ -400,7 +414,7 @@ fn watch_open(
         loop {
             select! {
                 biased;
-                Ok((ack, reaped)) = &mut stop_rx => {
+                Ok((ack, reaped, killing)) = &mut stop_rx => {
                     let mut prior = Ok(());
                     while let Some(r) = set.try_join_next() {
                         prior = prior.and_then(|()| flat(r));
@@ -409,11 +423,12 @@ fn watch_open(
                     let _ = ack.send(prior);
                     if failed { return Ok(()); }
                     let _ = reaped.await;
+                    let killed = killing.load(Ordering::Acquire);
                     set.abort_all();
                     let mut after = Ok(());
                     while let Some(r) = set.join_next().await {
                         match r {
-                            Ok(Err(e)) if is_cut(&e) => {}
+                            Ok(Err(e)) if killed && is_cut(&e) => {}
                             Err(e) if e.is_cancelled() => {}
                             other => after = after.and_then(|()| flat(other)),
                         }
@@ -440,10 +455,27 @@ async fn gateway_step(
     (gw_open, open_ended, seen): (&mut GatewayOpen, &OpenEnded, &mut Seen),
 ) -> Result<()> {
     if start.is_none() || bed.gateway_alive(name) == Some(true) {
+        let page = page_beside(open, client, bed, Some(name)).await?;
+        ensure!(
+            page.iter().any(|s| s.name == SPEC_GENERATION),
+            "the gateway `{name}` metrics page before kill lacks `{SPEC_GENERATION}`"
+        );
+        let explained = if bed.explain_sample {
+            let first = bed.gateway_names().first().map(String::as_str) == Some(name);
+            let url = bed.gateway(Some(name))?;
+            let fut = crate::trace::explain_requests_via(url, name, first, client, &seen.receipts);
+            beside_open(open, fut).await??
+        } else {
+            Default::default()
+        };
+        let killing = Arc::new(AtomicBool::new(false));
         let mut held = Vec::new();
         for (send, tx) in gw_open.remove(name).unwrap_or_default() {
             let ((a_tx, a_rx), (r_tx, r_rx)) = (oneshot::channel(), oneshot::channel());
-            let reap = tx.send((a_tx, r_rx)).ok().map(|()| r_tx);
+            let reap = tx
+                .send((a_tx, r_rx, Arc::clone(&killing)))
+                .ok()
+                .map(|()| r_tx);
             if reap.is_some() {
                 if let Ok(prior) = beside_open(open, a_rx).await? {
                     prior?;
@@ -454,21 +486,15 @@ async fn gateway_step(
         while let Some(done) = open.try_join_next() {
             done??;
         }
-        let page = page_beside(open, client, bed, Some(name)).await?;
-        let explained = if bed.explain_sample {
-            let first = bed.gateway_names().first().map(String::as_str) == Some(name);
-            let url = bed.gateway(Some(name))?;
-            let fut = crate::trace::explain_requests_via(url, name, first, client, &seen.receipts);
-            beside_open(open, fut).await??
-        } else {
-            Default::default()
-        };
         seen.stopped_gateways.push(StoppedGateway {
             name: name.to_string(),
             step,
+            sent_end: seen.receipts.sent.len(),
+            stopped_at: started.elapsed(),
             page,
             explained,
         });
+        killing.store(true, Ordering::Release);
         let killed = beside_open(open, bed.kill_gateway(name)).await;
         let at = started.elapsed();
         let mut ends = open_ended
@@ -485,10 +511,14 @@ async fn gateway_step(
         drop(ends);
         killed??;
     }
-    match start {
-        Some(new_ports) => beside_open(open, bed.start_gateway(name, new_ports)).await?,
-        None => Ok(()),
+    if let Some(new_ports) = start {
+        seen.gateway_started_at
+            .entry(name.to_string())
+            .or_default()
+            .push((step, started.elapsed()));
+        beside_open(open, bed.start_gateway(name, new_ports)).await??;
     }
+    Ok(())
 }
 
 async fn finish_seen(

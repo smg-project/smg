@@ -3451,19 +3451,25 @@ async fn killing_one_gateway_keeps_surviving_gateways_worker_booking_required() 
         "killing gateway must not erase g2's booking requirement on worker a"
     );
 
-    // If the stopped gateway itself booked worker a (and showed its active gauge), its share is credited.
+    // If the stopped gateway delivered a receipt to worker a (and showed its active gauge), its share is credited.
+    let mut receipts = crate::receipts::Receipts::default();
+    let id = receipts.issue("before", 0, None, false, None, None);
+    receipts.set_via("before", 0, Some("gateway"));
+    receipts.ingest([crate::receipts::Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: id,
+        x_request_id: None,
+    }]);
     let booked_by_stopped = Seen {
+        receipts,
         stopped_gateways: vec![script::StoppedGateway {
             name: "gateway".to_string(),
             step: 1,
-            page: vec![
-                sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0),
-                sample(
-                    "smg_worker_requests_total",
-                    &[("worker", "http://127.0.0.1:7001")],
-                    1.0,
-                ),
-            ],
+            sent_end: 1,
+            page: vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)],
             ..script::StoppedGateway::default()
         }],
         ..Seen::default()
@@ -3566,6 +3572,118 @@ fn a_restarted_gateway_partitions_gateway_rate_limit_windows_and_counters() {
         &[("g1", &[])],
         Duration::from_secs(1),
         Some(("lead", &[])),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn failed_stopped_gateway_dispatch_does_not_mask_surviving_gateway_booking() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    let _g1_failed_id = receipts.issue("g1-fail", 0, None, false, None, None);
+    receipts.set_via("g1-fail", 0, Some("g1"));
+    let g2_ok_id = receipts.issue("g2-ok", 0, None, false, None, None);
+    receipts.set_via("g2-ok", 0, Some("g2"));
+    receipts.ingest([Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: g2_ok_id,
+        x_request_id: None,
+    }]);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page: vec![
+                sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0),
+                sample(
+                    "smg_worker_requests_total",
+                    &[("worker", "http://127.0.0.1:7001")],
+                    1.0,
+                ),
+            ],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+        "failed g1 dispatch must not mask g2's actual receipt on worker a"
+    );
+}
+
+#[test]
+fn a_restarted_gateway_partitions_policy_rate_limit_fallback_windows() {
+    let cell = cell::parse(
+        "shows: Policy fallback rate-limit windows split across gateway restart.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - kill: lead\n\
+           - send: { as: before, via: g1 }\n\
+           - restart: lead\n\
+           - restart: g1\n\
+           - kill: lead\n\
+           - send: { as: after, via: g1 }\n\
+           - restart: lead\n\
+         expect:\n\
+           - answers: { of: before, status: 200 }\n\
+           - answers: { of: after, status: 200 }\n",
+    )
+    .unwrap();
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "shared": true,
+                    "requests_per_minute": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let mut seen = Seen::default();
+    seen.answers.insert(
+        "before".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(10),
+            ended_at: Duration::from_millis(20),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "after".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(50),
+            ended_at: Duration::from_millis(60),
+            ..script::Answer::default()
+        }],
+    );
+    let gw_page = rl_rows("ten", "0", 1.0);
+    let ctl_page = rl_rows("ten", "0", 0.0);
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &gw_page)],
+        Duration::from_secs(1),
+        Some(("lead", &ctl_page)),
         &fill,
     );
     assert!(findings.is_empty(), "{findings:?}");

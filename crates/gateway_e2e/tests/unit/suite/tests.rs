@@ -1400,9 +1400,9 @@ async fn a_restarted_gateway_preserves_prior_local_decision_evidence() {
     let flag = Arc::clone(&restarted);
     let gw_metrics = writing(move |_| {
         let body = if flag.load(Ordering::SeqCst) {
-            "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 0\n"
+            "smg_policy_spec_generation 1\nsmg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 0\n"
         } else {
-            "smg_policy_placed_without_controller_total{reason=\"late\"} 1\n"
+            "smg_policy_spec_generation 1\nsmg_policy_placed_without_controller_total{reason=\"late\"} 1\n"
         };
         format!(
             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1515,7 +1515,11 @@ async fn a_restarted_gateway_preserves_prior_explain_records() {
         }
     });
     let gw_metrics = writing(|_| {
-        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        let body = "smg_policy_spec_generation 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
     });
     let ctl_metrics = writing(|_| {
         "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
@@ -1571,6 +1575,161 @@ async fn a_restarted_gateway_preserves_prior_explain_records() {
             .iter()
             .any(|f| f.contains("explain ring holds 1 local decision(s)")),
         "expected prior explain finding, got: {trace_findings:?}"
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn final_process_metric_expectation_does_not_hide_pre_restart_local_decisions() {
+    use crate::{bed::tests::bed_of, metrics::Sample, script::StoppedGateway, trace::Explained};
+
+    let root = tempfile::tempdir().unwrap();
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let loaded = Loaded {
+        name: "controller/pre-restart-hidden".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: Final expectation does not exempt stopped process local placements.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - kill: gateway\n\
+               - restart: gateway\n\
+               - send: { as: after }\n\
+             expect:\n\
+               - answers: { of: after, status: 200 }\n\
+               - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, is: 1 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+    let sample_late = |v: f64| Sample {
+        name: "smg_policy_placed_without_controller_total".to_string(),
+        labels: [("reason".to_string(), "late".to_string())].into(),
+        value: v,
+    };
+    let stopped = vec![StoppedGateway {
+        name: "gateway".to_string(),
+        step: 0,
+        sent_end: 0,
+        stopped_at: Duration::ZERO,
+        page: vec![sample_late(2.0)],
+        explained: Explained {
+            locally: std::collections::BTreeSet::from(["req-before".to_string()]),
+            ambiguous: std::collections::BTreeSet::new(),
+        },
+    }];
+    let final_page = vec![sample_late(1.0)];
+    let client = http::client().unwrap();
+    let (_, findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped,
+        &bed,
+        &client,
+        &[("gateway", &final_page)],
+    )
+    .await;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("placed 2 request(s) without its controller")),
+        "expected pre-restart late count finding, got: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("explain ring holds 1 local decision(s)")),
+        "expected pre-restart explain finding, got: {findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn stopped_gateway_rate_limit_uses_its_own_lifetime_duration() {
+    use crate::{
+        bed::tests::{
+            bed_of, idle_admin, setup_gateway_restart_bed, with_admin, with_controller,
+            with_standing_gateway, writing,
+        },
+        invariants::rate_limit,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_url = "http://127.0.0.1:7001";
+    let admin = idle_admin("http:7001", 0);
+    let ok_workers =
+        serde_json::json!({ "workers": [{ "url": worker_url, "is_healthy": true }] }).to_string();
+    let gw_http = writing(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok_workers}",
+            ok_workers.len()
+        )
+    });
+    let gw_metrics = writing(|_| {
+        let body =
+            "smg_policy_spec_generation 1\nsmg_http_rate_limit_total{result=\"allowed\"} 2\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let ctl_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let metrics_port: u16 = gw_metrics.rsplit(':').next().unwrap().parse().unwrap();
+
+    let cell = cell::parse(
+        "shows: Stopped gateway uses its own elapsed time for refill.\n\
+         controller: { replicas: [lead] }\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"1\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - kill: gateway\n\
+           - restart: gateway\n\
+           - wait: { ms: 1500 }\n\
+         expect:\n\
+           - received: { a: 0 }\n",
+    )
+    .unwrap();
+    let mut bed = bed_of(&[("a", worker_url)]);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:7200",
+        &format!("{ctl_metrics}/metrics"),
+    );
+    with_standing_gateway(&mut bed, root.path()).await;
+    setup_gateway_restart_bed(
+        &mut bed,
+        root.path(),
+        cell.clone(),
+        &gw_http,
+        &gw_http,
+        metrics_port,
+    );
+
+    let client = http::client().unwrap();
+    let (seen, ran) = script::run_to_end(&cell, &mut bed, &client).await;
+    ran.unwrap();
+    let spec = serde_json::json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &[])],
+        seen.duration,
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("allowed 2")),
+        "expected stopped-process lifetime cap violation, got: {findings:?}"
     );
     bed.stop().await;
 }

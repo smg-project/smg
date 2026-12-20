@@ -449,7 +449,11 @@ async fn the_steps_of_a_gateways_name_kill_restart_and_replace_its_process() {
     let gw_one = writing(move |_| r1.clone());
     let gw_two = writing(move |_| ok_resp.clone());
     let gw_metrics = writing(|_| {
-        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        let body = "smg_policy_spec_generation 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
     });
     let metrics_port: u16 = gw_metrics.rsplit(':').next().unwrap().parse().unwrap();
 
@@ -519,7 +523,11 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
     let root = tempfile::tempdir().unwrap();
     let client = http::client().unwrap();
     let ok_page = writing(|_| {
-        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        let body = "smg_policy_spec_generation 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
     });
     let open_ended: OpenEnded = Arc::default();
 
@@ -642,7 +650,11 @@ async fn gateway_kill_catches_open_failure_that_finished_just_before_kill() {
     let root = tempfile::tempdir().unwrap();
     let client = http::client().unwrap();
     let ok_page = writing(|_| {
-        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        let body = "smg_policy_spec_generation 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
     });
     let open_ended: OpenEnded = Arc::default();
 
@@ -699,7 +711,11 @@ async fn gateway_kill_records_interruption_time_in_open_ended() {
         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
     });
     let gw_metrics = writing(|_| {
-        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        let body = "smg_policy_spec_generation 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
     });
     *gateway_of(&mut bed) = gw_server;
     *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
@@ -768,5 +784,120 @@ async fn gateway_kill_records_interruption_time_in_open_ended() {
             .any(|f| f.contains("did not end before `gone`")),
         "{findings:?}"
     );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_kill_catches_stream_cut_during_pre_kill_scrape() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+    };
+
+    use tokio::sync::oneshot;
+
+    use crate::bed::tests::with_standing_gateway;
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+    let (scrape_entered_tx, scrape_entered_rx) = mpsc::channel::<()>();
+    let (scrape_go_tx, scrape_go_rx) = mpsc::channel::<()>();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_addr = format!("http://{}/metrics", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = scrape_entered_tx.send(());
+            let _ = scrape_go_rx.recv();
+            let body = "smg_policy_spec_generation 1\n";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let mut bed = bed_of(&[]);
+    *metrics_of(&mut bed) = metrics_addr;
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let mut open = JoinSet::new();
+    let mut gw_open = GatewayOpen::new();
+    let open_ended: OpenEnded = Arc::default();
+    let (cut_tx, cut_rx) = oneshot::channel::<()>();
+    let mut set = JoinSet::new();
+    set.spawn(async move {
+        let _ = cut_rx.await;
+        Err(anyhow!("`gone`: open request 1 ended with its answer cut"))
+    });
+    watch_open(
+        "gateway".to_string(),
+        "gone".to_string(),
+        set,
+        &mut open,
+        &mut gw_open,
+    );
+
+    thread::spawn(move || {
+        let _ = scrape_entered_rx.recv();
+        let _ = cut_tx.send(());
+        thread::sleep(Duration::from_millis(20));
+        let _ = scrape_go_tx.send(());
+    });
+
+    let mut seen = Seen::default();
+    let step_res = gateway_step(
+        ("gateway", 0, None),
+        &mut bed,
+        &client,
+        Instant::now(),
+        &mut open,
+        (&mut gw_open, &open_ended, &mut seen),
+    )
+    .await;
+    let err = step_res
+        .and(open::end_open(&mut open).await)
+        .expect_err("stream cut during pre-kill metrics scrape was silently discarded");
+    assert!(format!("{err:#}").contains("its answer cut"), "{err:#}");
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_kill_rejects_empty_or_malformed_pre_kill_metrics_page() {
+    use crate::bed::tests::with_standing_gateway;
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+    let empty_page = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 14\r\nconnection: close\r\n\r\nnot prometheus"
+            .to_string()
+    });
+    let mut bed = bed_of(&[]);
+    *metrics_of(&mut bed) = format!("{empty_page}/metrics");
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let mut open = JoinSet::new();
+    let mut gw_open = GatewayOpen::new();
+    let open_ended: OpenEnded = Arc::default();
+    let mut seen = Seen::default();
+    let err = gateway_step(
+        ("gateway", 0, None),
+        &mut bed,
+        &client,
+        Instant::now(),
+        &mut open,
+        (&mut gw_open, &open_ended, &mut seen),
+    )
+    .await
+    .expect_err("malformed pre-kill metrics response must be rejected");
+    assert!(
+        format!("{err:#}").contains("smg_policy_spec_generation"),
+        "{err:#}"
+    );
+    assert_eq!(bed.gateway_alive("gateway"), Some(true));
     bed.stop().await;
 }

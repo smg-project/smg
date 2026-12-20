@@ -380,20 +380,35 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
         .saturating_sub(own_before);
     let after = seen.replaced_at.get(&worker.name).copied().unwrap_or(0);
     let url = worker.url.as_str();
-    let has = |s: &Sample, metric| {
-        s.name == metric
-            && s.labels
-                .get("worker")
-                .is_some_and(|w| w.trim_end_matches('/') == url)
+    let default_gw = seen.gateways.first().map_or("gateway", String::as_str);
+    let has_booked = |page: &[Sample]| {
+        page.iter().any(|s| {
+            s.name == BOOKED
+                && s.labels
+                    .get("worker")
+                    .is_some_and(|w| w.trim_end_matches('/') == url)
+        })
     };
-    let stopped: u64 = seen
-        .stopped_gateways
-        .iter()
-        .filter(|sg| sg.step >= after && sg.page.iter().any(|s| has(s, BOOKED)))
-        .flat_map(|sg| &sg.page)
-        .filter(|s| has(s, "smg_worker_requests_total"))
-        .map(|s| s.value.max(0.0).floor() as u64)
-        .sum();
+    let mut stopped = 0_u64;
+    for (idx, sent) in seen.receipts.sent.iter().enumerate().skip(after) {
+        if sent.to.is_some() {
+            continue;
+        }
+        let gw = sent.via.as_deref().unwrap_or(default_gw);
+        let owner = seen
+            .stopped_gateways
+            .iter()
+            .find(|sg| sg.name == gw && idx < sg.sent_end);
+        if owner.is_some_and(|sg| has_booked(&sg.page)) {
+            let count = seen
+                .receipts
+                .of(&sent.id)
+                .iter()
+                .filter(|r| r.worker == worker.name)
+                .count() as u64;
+            stopped = stopped.saturating_add(count);
+        }
+    }
     since > own_since.saturating_add(stopped)
 }
 

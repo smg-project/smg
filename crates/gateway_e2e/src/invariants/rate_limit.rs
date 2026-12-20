@@ -243,16 +243,20 @@ fn check_with_specs(
         let all_steps = 0..cell.script.len();
         let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
         let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
-        let routed = |steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill);
-        let by_process: Vec<_> = steps_by_process(cell).into_iter().map(routed).collect();
+        let process_steps = steps_by_process(cell);
+        let by_process: Vec<_> = process_steps
+            .iter()
+            .map(|s| routed_intervals(cell, s.iter().copied(), seen, &tenant_cfg, fill))
+            .collect();
         for limit in &policy_limits {
             check_policy_limit(
+                (cell, seen, &tenant_cfg, fill),
                 limit,
                 gateways,
                 window,
                 controller,
                 &traffic,
-                &by_process,
+                (&process_steps[0], &by_process),
                 &by_gateway,
                 &mut findings,
             );
@@ -298,6 +302,63 @@ fn check_with_specs(
     findings
 }
 
+fn gateway_lifetimes(cell: &Cell, gw_name: &str) -> Vec<Range<usize>> {
+    let (mut ranges, mut start, mut alive) = (Vec::new(), 0, true);
+    for (i, step) in cell.script.iter().enumerate() {
+        match step {
+            Step::Kill(Kill::Process(n)) if n == gw_name => {
+                ranges.push(start..i);
+                alive = false;
+                start = i + 1;
+            }
+            Step::Restart(n) | Step::Replace(n) if n == gw_name => {
+                if alive {
+                    ranges.push(start..i);
+                }
+                alive = true;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    ranges.push(start..cell.script.len());
+    ranges
+}
+
+fn lifetime_snapshot<'a>(
+    seen: &'a Seen,
+    gw_name: &str,
+    range: &Range<usize>,
+    is_last: bool,
+    gw_page: &'a [Sample],
+    full_window: Duration,
+) -> (Option<&'a [Sample]>, Duration) {
+    let born = if range.start == 0 {
+        Duration::ZERO
+    } else {
+        seen.gateway_started_at
+            .get(gw_name)
+            .and_then(|s| {
+                s.iter()
+                    .rev()
+                    .find(|&&(i, _)| i <= range.start)
+                    .map(|&(_, t)| t)
+            })
+            .unwrap_or(Duration::ZERO)
+    };
+    if is_last {
+        return (Some(gw_page), full_window.saturating_sub(born));
+    }
+    match seen
+        .stopped_gateways
+        .iter()
+        .find(|sg| sg.name == gw_name && sg.step == range.end)
+    {
+        Some(sg) => (Some(sg.page.as_slice()), sg.stopped_at.saturating_sub(born)),
+        None => (None, full_window.saturating_sub(born)),
+    }
+}
+
 fn check_gateway_limits(
     (cell, seen): (&Cell, &Seen),
     gw: GatewayRateLimit,
@@ -315,39 +376,26 @@ fn check_gateway_limits(
         } else {
             String::new()
         };
-        let (mut ranges, mut start) = (Vec::new(), 0);
-        for (i, step) in cell.script.iter().enumerate() {
-            if matches!(step, Step::Kill(Kill::Process(n)) | Step::Restart(n) | Step::Replace(n) if n == gw_name)
-            {
-                if start < i {
-                    ranges.push(start..i);
-                }
-                start = i + 1;
-            }
-        }
-        ranges.push(start..cell.script.len());
+        let ranges = gateway_lifetimes(cell, gw_name);
         let last = ranges.len() - 1;
         for (idx, range) in ranges.into_iter().enumerate() {
+            let is_last = idx == last;
             let (_, life) = routed_intervals(cell, range.clone(), seen, tenant_cfg, fill);
             let routed = life.get(gw_name).map_or(&[][..], |e| e.all.as_slice());
-            let page = if idx == last {
-                gw_page
-            } else {
-                seen.stopped_gateways
-                    .iter()
-                    .find(|sg| sg.name == gw_name && sg.step == range.end)
-                    .map_or(&[][..], |sg| sg.page.as_slice())
-            };
+            let (snap, life_window) =
+                lifetime_snapshot(seen, gw_name, &range, is_last, gw_page, window);
             let active = !routed.is_empty()
                 || script_traffic(cell, range, tenant_cfg, fill)
                     .open_placed
                     .contains(gw_name);
-            let placed = if idx == last {
-                active || (!many && last == 0 && any_placed)
-            } else {
-                !page.is_empty() && active
+            let (page, placed) = match snap {
+                Some(page) => (
+                    page,
+                    active || (is_last && last == 0 && !many && any_placed),
+                ),
+                None => (&[][..], false),
             };
-            check_gateway_limit(gw, page, window, placed, routed, &prefix, findings);
+            check_gateway_limit(gw, page, life_window, placed, routed, &prefix, findings);
         }
     }
 }
@@ -859,17 +907,69 @@ fn worst_window(intervals: &[Span], allowed: impl Fn(f64) -> u64) -> Option<Wind
     worst
 }
 
+type PolicyCtx<'a> = (
+    &'a Cell,
+    &'a Seen,
+    &'a TenantConfig<'a>,
+    &'a dyn Fn(&str, u32) -> String,
+);
+type ProcessRouted = (Routed, BTreeMap<String, Routed>);
+type GatewayLife<'a> = (Range<usize>, Option<&'a [Sample]>, Option<f64>);
+
+fn check_gw_policy_metrics<'a>(
+    (cell, seen, tenant_cfg, fill): PolicyCtx<'a>,
+    limit: &PolicyRateLimit,
+    (gw_name, gw_page, prefix): (&str, &'a [Sample], &str),
+    (window, all_tenants): (Duration, u64),
+    all_gw_zero: &mut bool,
+    findings: &mut Vec<String>,
+) -> Vec<GatewayLife<'a>> {
+    let ranges = gateway_lifetimes(cell, gw_name);
+    let last = ranges.len() - 1;
+    let mut lives = Vec::with_capacity(ranges.len());
+    for (idx, range) in ranges.into_iter().enumerate() {
+        let (snap, life_window) =
+            lifetime_snapshot(seen, gw_name, &range, idx == last, gw_page, window);
+        let share = match snap {
+            Some(page) => {
+                let s = limit.share.resolve(page).map_or_else(
+                    |err| {
+                        push_unique(findings, format!("{prefix}{err}"));
+                        None
+                    },
+                    Some,
+                );
+                let tenants = if last == 0 {
+                    all_tenants
+                } else {
+                    script_traffic(cell, range.clone(), tenant_cfg, fill)
+                        .by_gateway_tenants
+                        .get(gw_name)
+                        .map_or(0, BTreeSet::len) as u64
+                };
+                check_policy_metric(limit, None, page, s, life_window, tenants, prefix, findings);
+                *all_gw_zero &= reported_zero_admissions(page, limit);
+                s
+            }
+            None => limit.share.resolve(gw_page).ok(),
+        };
+        lives.push((range, snap, share));
+    }
+    lives
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "checks policy counters and sliding windows across gateways and controller"
+    reason = "checks policy rate-limit metrics and windows across controller and gateway lifetimes"
 )]
 fn check_policy_limit(
+    ctx @ (cell, seen, tenant_cfg, fill): PolicyCtx<'_>,
     limit: &PolicyRateLimit,
     gateways: &[(&str, &[Sample])],
     window: Duration,
     controller: Option<(&str, &[Sample])>,
     traffic: &ScriptTraffic,
-    by_process: &[(Routed, BTreeMap<String, Routed>)],
+    (no_ctl_steps, by_process): (&[usize], &[ProcessRouted]),
     by_gateway: &BTreeMap<String, Routed>,
     findings: &mut Vec<String>,
 ) {
@@ -902,30 +1002,18 @@ fn check_policy_limit(
                 findings,
             );
             let mut all_gw_zero = true;
-            let mut gw_resolved = Vec::with_capacity(gateways.len());
+            let mut gw_lives = Vec::with_capacity(gateways.len());
             for &(gw_name, gw_page) in gateways {
                 let prefix = gw_prefix(gw_name);
-                let gw_share = match limit.share.resolve(gw_page) {
-                    Ok(share) => Some(share),
-                    Err(err) => {
-                        push_unique(findings, format!("{prefix}{err}"));
-                        None
-                    }
-                };
-                check_policy_metric(
+                let lives = check_gw_policy_metrics(
+                    ctx,
                     limit,
-                    None,
-                    gw_page,
-                    gw_share,
-                    window,
-                    gw_tenants(gw_name),
-                    &prefix,
+                    (gw_name, gw_page, &prefix),
+                    (window, gw_tenants(gw_name)),
+                    &mut all_gw_zero,
                     findings,
                 );
-                if !reported_zero_admissions(gw_page, limit) {
-                    all_gw_zero = false;
-                }
-                gw_resolved.push((gw_name, gw_page, gw_share, prefix));
+                gw_lives.push((gw_name, prefix, lives));
             }
             if limit.all_bindings {
                 if all_gw_zero {
@@ -941,11 +1029,28 @@ fn check_policy_limit(
                     && reported_zero_admissions(ctl_page, limit);
                 let own = if alone { by_gateway } else { &by_process[0].1 };
                 if !own.is_empty() {
-                    for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
-                        if let Some(share) = gw_share {
-                            let routed = own.get(gw_name).unwrap_or(&empty);
+                    for (gw_name, prefix, lives) in gw_lives {
+                        for (range, snap, share) in lives {
+                            let Some(share) = share else { continue };
+                            let steps: Vec<usize> = if alone {
+                                range.collect()
+                            } else {
+                                no_ctl_steps
+                                    .iter()
+                                    .copied()
+                                    .filter(|s| range.contains(s))
+                                    .collect()
+                            };
+                            let (_, life) = routed_intervals(cell, steps, seen, tenant_cfg, fill);
+                            let routed = life.get(gw_name).unwrap_or(&empty);
                             check_policy_windows(
-                                limit, None, gw_page, share, routed, &prefix, findings,
+                                limit,
+                                None,
+                                snap.unwrap_or(&[]),
+                                share,
+                                routed,
+                                &prefix,
+                                findings,
                             );
                         }
                     }
