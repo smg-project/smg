@@ -1092,3 +1092,185 @@ fn the_crates_manifest_asks_the_json_library_for_its_exact_reading() {
         "{entry}"
     );
 }
+
+#[test]
+fn a_list_in_a_structs_place_is_refused_in_both_forms() {
+    let base_yaml = |more: &str| {
+        format!("apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\n{more}")
+    };
+    let base_json = |more: &str| {
+        format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"pick":"random"}}}}{more}}}"#
+        )
+    };
+    let cases = [
+        (
+            base_yaml("tenants:\n  \"ip:127.0.0.1\": [9]\n"),
+            base_json(r#","tenants":{"ip:127.0.0.1":[9]}"#),
+            "tenants.ip:127.0.0.1",
+            "invalid type: sequence, expected struct TenantSpec",
+        ),
+        (
+            base_yaml("tenants:\n  \"ip:127.0.0.1\": [1, 9]\n"),
+            base_json(r#","tenants":{"ip:127.0.0.1":[1,9]}"#),
+            "tenants.ip:127.0.0.1",
+            "invalid type: sequence, expected struct TenantSpec",
+        ),
+        (
+            base_yaml("tenants:\n  \"ip:127.0.0.1\": []\n"),
+            base_json(r#","tenants":{"ip:127.0.0.1":[]}"#),
+            "tenants.ip:127.0.0.1",
+            "invalid type: sequence, expected struct TenantSpec",
+        ),
+        (
+            base_yaml("plans:\n  pd-pair: [strict, after-prefill]\n"),
+            base_json(r#","plans":{"pd-pair":["strict","after-prefill"]}"#),
+            "plans.pd-pair",
+            "invalid type: sequence, expected struct PdPairPlanSpec",
+        ),
+        (
+            base_yaml("view: []\n"),
+            base_json(r#","view":[]"#),
+            "view",
+            "invalid type: sequence, expected struct ViewSpec",
+        ),
+        (
+            base_yaml("bindings: [[]]\n"),
+            base_json(r#","bindings":[[]]"#),
+            "bindings[0]",
+            "invalid type: sequence, expected struct BindingSpec",
+        ),
+        (
+            base_yaml("bindings:\n- match: []\n  profile: default\n"),
+            base_json(r#","bindings":[{"match":[],"profile":"default"}]"#),
+            "bindings[0].match",
+            "invalid type: sequence, expected struct Match",
+        ),
+        (
+            base_yaml("bindings:\n- match: {model: \"*\"}\n  profile: default\n  overload: []\n"),
+            base_json(r#","bindings":[{"match":{"model":"*"},"profile":"default","overload":[]}]"#),
+            "bindings[0].overload",
+            "invalid type: sequence, expected struct OverloadSpec",
+        ),
+        (
+            base_yaml("admissions:\n  held:\n    rate_limits: [[true]]\n"),
+            base_json(r#","admissions":{"held":{"rate_limits":[[true]]}}"#),
+            "admissions.held.rate_limits[0]",
+            "invalid type: sequence, expected struct Fields",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [{has-room: [{load.running: 1}, 10, 0.25]}]\n    pick: random\n".to_owned(),
+            r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"filter":[{"has-room":[{"load.running":1},10,0.25]}],"pick":"random"}}}"#.to_owned(),
+            "profiles.default.filter[0].has-room",
+            "invalid type: sequence, expected a rule with `used` and `capacity_per_worker`, or the bare name `has-room`",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{least-cost: {terms: {load.queued: 1}, unreported: {over-least: [1.5]}}}]\n    pick: best\n".to_owned(),
+            r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"score":[{"least-cost":{"terms":{"load.queued":1},"unreported":{"over-least":[1.5]}}}],"pick":"best"}}}"#.to_owned(),
+            "profiles.default.score[0].least-cost.unreported.over-least",
+            "invalid type: sequence, expected struct RequestCost",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{least-cost: {terms: {load.queued: 1}, unreported: [[1.5]]}}]\n    pick: best\n".to_owned(),
+            r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"score":[{"least-cost":{"terms":{"load.queued":1},"unreported":[[1.5]]}}],"pick":"best"}}}"#.to_owned(),
+            "profiles.default.score[0].least-cost.unreported",
+            "invalid type: sequence, expected `missing-as-zero` or `{ over-least: { request_cost } }`",
+        ),
+        (
+            "[]\n".to_owned(),
+            "[]".to_owned(),
+            "",
+            "invalid type: sequence, expected struct PolicySpec",
+        ),
+    ];
+    for (yaml, json, path, message) in cases {
+        for (format, bytes) in [
+            (Format::Yaml, yaml.as_bytes()),
+            (Format::Json, json.as_bytes()),
+        ] {
+            let err = format
+                .read(bytes)
+                .expect_err("a list where a struct map is required must be refused");
+            assert_eq!(err.field_path(), path, "{format:?} {yaml}");
+            let expected = if path.is_empty() {
+                format!("not a policy spec in {}: {message}", format.as_str())
+            } else {
+                format!(
+                    "not a policy spec in {}: {path}: {message}",
+                    format.as_str()
+                )
+            };
+            assert_eq!(err.to_string(), expected, "{format:?} {yaml}");
+        }
+    }
+}
+
+#[test]
+fn sequence_fields_still_read_lists_in_both_forms() {
+    let yaml = "\
+apiVersion: smg.policy/v1
+view:
+  boundaries: [128, 512]
+  headers: [x-tenant]
+  zones: [us-east]
+  runtimes: [sglang]
+  routing_key:
+    sources:
+    - header: x-tenant
+profiles:
+  default:
+    filter:
+    - healthy
+    - has-room:
+        used: {load.running: 1}
+        capacity_per_worker: 10
+    score:
+    - least-cost:
+        terms: {load.queued: 1}
+        unreported:
+          over-least: {request_cost: 1.5}
+    pick: best
+admissions:
+  held:
+    rate_limits:
+    - shared: true
+      requests_per_minute: 600
+    load_limits:
+      single:
+      - limit: 4
+        metrics: [{name: load.running}]
+bindings:
+- match: {model: \"*\"}
+  profile: default
+";
+    let json = r#"{
+        "apiVersion": "smg.policy/v1",
+        "view": {
+            "boundaries": [128, 512],
+            "headers": ["x-tenant"],
+            "zones": ["us-east"],
+            "runtimes": ["sglang"],
+            "routing_key": { "sources": [{ "header": "x-tenant" }] }
+        },
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-room": { "used": { "load.running": 1 }, "capacity_per_worker": 10 } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": { "over-least": { "request_cost": 1.5 } } } }],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "held": {
+                "rate_limits": [{ "shared": true, "requests_per_minute": 600 }],
+                "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "load.running" }] }] }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    }"#;
+    let from_yaml = Format::Yaml.read(yaml.as_bytes()).expect("yaml reads");
+    let from_json = Format::Json.read(json.as_bytes()).expect("json reads");
+    assert_eq!(from_yaml, from_json);
+    assert_eq!(from_yaml.view.boundaries, [128, 512]);
+    assert_eq!(from_yaml.admissions["held"].rate_limits.len(), 1);
+    from_yaml.validate().expect("validates");
+}

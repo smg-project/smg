@@ -38,7 +38,10 @@ use crate::plugins::shared::Shown;
 #[cfg(any(feature = "wasm", feature = "controller"))]
 use crate::plugins::shared::{BuildHold, Loaded};
 use crate::{
-    document::spec::{Needs, PluginFailure, PolicySpec, SpecError, SCORERS},
+    document::{
+        spec::{Needs, PluginFailure, PolicySpec, SpecError, SCORERS},
+        MapStructs,
+    },
     engine::{
         decision::KEPT,
         framework::{Filter, Picker, Scorer},
@@ -202,7 +205,7 @@ impl StageBuild<'_> {
     /// parameter is ignored, a field with a default takes it, and a
     /// required field is reported missing.
     pub fn params<T: DeserializeOwned>(&self) -> Result<T, StageError> {
-        serde_json::from_value(Value::Object(self.written.clone())).map_err(StageError::from)
+        T::deserialize(MapStructs(Value::Object(self.written.clone()))).map_err(StageError::from)
     }
 
     /// The document's parameter map, a scorer's with `weight` removed,

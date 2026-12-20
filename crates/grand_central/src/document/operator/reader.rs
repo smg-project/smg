@@ -6,7 +6,10 @@ use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqA
 use serde_json::{map::Entry, Map, Number, Value};
 use serde_path_to_error::Segment;
 
-use crate::document::spec::{PolicySpec, DOCUMENT_BYTES};
+use crate::document::{
+    spec::{PolicySpec, DOCUMENT_BYTES},
+    MapStructs,
+};
 
 /// 128 KiB per source document, sized for a controller's 64 MiB budget per apply beyond the input.
 /// A host using separate turns allows one apply at a time alongside one dry run.
@@ -105,7 +108,7 @@ fn placed(values: Value) -> Result<PolicySpec, Refused> {
             item: false,
         });
     }
-    serde_path_to_error::deserialize(values).map_err(|refused| {
+    serde_path_to_error::deserialize(MapStructs(values)).map_err(|refused| {
         let item = matches!(refused.path().iter().next_back(), Some(Segment::Seq { .. }));
         let renamed = renamed(refused.path());
         let path = refused.path().to_string();
