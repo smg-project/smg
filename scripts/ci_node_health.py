@@ -37,6 +37,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 ISSUE_LABEL = "ci-node-health"
 REPOSITORY_H100_LABELS = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100")
@@ -175,8 +176,9 @@ CHECKS: dict[str, Check] = {
             "An H100 node with an open state alert disappeared from 8-GPU discovery (for example "
             "it now exposes fewer than 8 GPUs or was replaced). Its open issues are held open "
             "because the monitor cannot confirm they cleared.",
-            "Check `kubectl get node <node>` and its GPU capacity. If the node was removed or "
-            "replaced, close its open `ci-node-health` issues by hand.",
+            "Check `kubectl get node <node>` and its GPU capacity. Issues are grouped by check: "
+            "if the node was removed or replaced, close a `ci-node-health` issue only once every "
+            "node listed in it is resolved or retired.",
         ),
         Check(
             "node_cordoned",
@@ -348,17 +350,29 @@ def h100_nodes(prom: Prom) -> set[str]:
     return nodes
 
 
-def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
-    """Run every PromQL check and keep the samples that belong to H100 nodes."""
+def _query_prom_samples(prom: Prom) -> list[tuple[PromCheck, list[dict]]]:
+    """Run every PromQL check and retain raw result vectors until node filtering."""
+    return [(pc, prom.query(pc.promql)) for pc in PROM_CHECKS]
+
+
+def _filter_prom_findings(
+    raw: list[tuple[PromCheck, list[dict]]], nodes: set[str]
+) -> list[Finding]:
+    """Keep samples that belong to ``nodes`` and convert them into findings."""
     findings: list[Finding] = []
-    for pc in PROM_CHECKS:
-        for sample in prom.query(pc.promql):
+    for pc, samples in raw:
+        for sample in samples:
             node = node_of(sample["metric"])
             if node not in nodes:
                 continue
             value = float(sample["value"][1])
             findings.append(Finding(pc.check, node, pc.detail(sample["metric"], value)))
     return findings
+
+
+def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
+    """Run every PromQL check and keep the samples that belong to H100 nodes."""
+    return _filter_prom_findings(_query_prom_samples(prom), nodes)
 
 
 # --- runner status supplied by the read-only cluster trigger -----------------
@@ -460,7 +474,15 @@ class GitHub:
         self.token = token
         self.timeout = timeout
 
-    def _request(self, method: str, path: str, params: dict | None, body: dict | None):
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: dict | None,
+        body: dict | None,
+        *,
+        parse_response: bool = True,
+    ) -> Any:
         url = f"{self.base}/{path}"
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -476,7 +498,7 @@ class GitHub:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.load(resp)
+                return json.load(resp) if parse_response else None
         except urllib.error.HTTPError as exc:
             snippet = _read_error_body(exc)
             raise GitHubError(
@@ -485,17 +507,17 @@ class GitHub:
         except (OSError, ValueError, http.client.HTTPException) as exc:
             raise GitHubError(f"{method} {path} failed: {exc}") from exc
 
-    def get(self, path: str, params: dict | None = None):
+    def get(self, path: str, params: dict | None = None) -> Any:
         """GET a repository-relative path."""
         return self._request("GET", path, params, None)
 
-    def post(self, path: str, body: dict):
+    def post(self, path: str, body: dict) -> None:
         """POST a JSON body to a repository-relative path."""
-        return self._request("POST", path, None, body)
+        self._request("POST", path, None, body, parse_response=False)
 
-    def patch(self, path: str, body: dict):
+    def patch(self, path: str, body: dict) -> None:
         """PATCH a JSON body to a repository-relative path."""
-        return self._request("PATCH", path, None, body)
+        self._request("PATCH", path, None, body, parse_response=False)
 
     def paginate(
         self, path: str, key: str | None, params: dict | None = None, max_pages: int = 3
@@ -918,8 +940,8 @@ def ensure_label(gh: GitHub, dry_run: bool) -> None:
             raise
 
 
-def _open_issue_states(gh: GitHub) -> list[IssueState]:
-    """Open monitor issues as state."""
+def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, datetime]]]:
+    """Open monitor issues as state, plus the latest close time per check key and scope."""
     open_states = []
     for issue in gh.paginate("issues", None, {"labels": ISSUE_LABEL, "state": "open"}):
         if "pull_request" in issue:
@@ -927,12 +949,6 @@ def _open_issue_states(gh: GitHub) -> list[IssueState]:
         state = parse_issue(issue)
         if state is not None:
             open_states.append(state)
-    return open_states
-
-
-def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, datetime]]]:
-    """Open monitor issues as state, plus the latest close time per check key and scope."""
-    open_states = _open_issue_states(gh)
     recently_closed: dict[str, dict[str, datetime]] = {}
     closed = gh.paginate(
         "issues",
@@ -1080,7 +1096,7 @@ def _write_summary(text: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run every check once and reconcile the issues. Exit 1 if Prometheus was down, 2 on GitHub errors."""
+    """Run every check once and reconcile issues. Exit 1 on Prometheus/gap/runner errors, 2 on GitHub errors."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dry-run", action="store_true", help="print issue ops, write nothing")
     parser.add_argument("--prom-url", default=os.environ.get("PROM_URL", DEFAULT_PROM_URL))
@@ -1104,28 +1120,12 @@ def main(argv: list[str] | None = None) -> int:
     evaluated |= runner_evaluated
     runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
 
-    try:
-        early_open = _open_issue_states(gh)
-    except GitHubError as exc:
-        print(f"::error::{exc}")
-        return 2
-
-    open_prom_nodes = {
-        node for state in early_open if state.key in PROM_CHECK_KEYS for node in state.nodes
-    }
     discovered_nodes: set[str] | None = None
-    prom_res: list[Finding] = []
+    raw_prom: list[tuple[PromCheck, list[dict]]] = []
     prom_ok = True
     try:
         discovered_nodes = h100_nodes(prom)
-        query_nodes = discovered_nodes | open_prom_nodes
-        prom_res = prom_findings(prom, query_nodes)
-        findings.extend(prom_res)
-        try:
-            rows = fleet_rows(prom, query_nodes)
-        except PromError as exc:
-            prom_ok = False
-            print(f"::error::fleet summary failed: {exc}")
+        raw_prom = _query_prom_samples(prom)
     except PromError as exc:
         prom_ok = False
         discovered_nodes = None
@@ -1143,6 +1143,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if discovered_nodes is not None:
+        open_prom_nodes = {
+            node for state in open_states if state.key in PROM_CHECK_KEYS for node in state.nodes
+        }
+        query_nodes = discovered_nodes | open_prom_nodes
+        prom_res = _filter_prom_findings(raw_prom, query_nodes)
+        findings.extend(prom_res)
+        try:
+            rows = fleet_rows(prom, query_nodes)
+        except PromError as exc:
+            prom_ok = False
+            print(f"::error::fleet summary failed: {exc}")
         live_prom = {(f.check.key, f.scope) for f in prom_res}
         held_by_node: dict[str, set[str]] = {}
         for state in open_states:

@@ -525,7 +525,9 @@ with the set's floor at zero.
 - An issue opens on the first sighting and is edited in place while the problem persists,
   which the Slack app does not relay.
 - A state finding closes only after it has been absent for two consecutive runs. Checks that
-  were not evaluated (Prometheus down) are never closed.
+  were not evaluated (Prometheus down) are never closed. An issue whose tracked node left
+  8-GPU discovery (`H100 node left 8-GPU discovery`) stays open until the node returns clean
+  or a human closes the issue once every node listed in it is resolved or retired.
 - Event findings (XID) never auto-close and get at most one comment per 24 h. After a human
   closes an XID issue, the same nodes are not re-reported for the hour the lookback still sees
   the event; an XID on another node opens a new issue immediately.

@@ -1049,7 +1049,7 @@ def test_main_empty_node_discovery_reports_blind_and_keeps_open_prom_issues(mod,
     assert rc == 1
 
 
-def test_main_partial_node_discovery_preserves_dropped_node_alerts_and_reports_blind(
+def test_main_partial_node_discovery_preserves_dropped_node_alerts_and_reports_gap(
     mod, monkeypatch
 ):
     ops = []
@@ -1098,6 +1098,7 @@ def test_main_partial_node_discovery_preserves_dropped_node_alerts_and_reports_b
     assert gap_op.title == "[node-health][WARN] H100 node left 8-GPU discovery: 10.0.98.28"
     assert "gpu_hot, node_cordoned" in gap_op.body
     assert "disk_full" not in gap_op.body
+    assert "only once every node listed" in gap_op.body
     cordon_op = by_key[("update", 13, "node_cordoned")]
     assert cordon_op.title == "[node-health][WARN] H100 node cordoned: 10.0.121.183, 10.0.98.28"
     assert cordon_op.body.count("| 10.0.121.183 |") == 1
@@ -1294,7 +1295,7 @@ def test_main_handles_truncated_github_response_without_traceback(mod, monkeypat
         lambda *a, **k: _TruncatedResponse(http.client.IncompleteRead(b'[{"number":', 50)),
     )
     assert mod.main(["--dry-run", "--repo", "x/y"]) == 2
-    assert "::error::GET issues failed:" in capsys.readouterr().out
+    assert "::error::GET " in capsys.readouterr().out
 
 
 def test_github_request_bounds_error_body_read(mod, monkeypatch):
@@ -1618,20 +1619,7 @@ def test_main_refreshes_issue_states_before_reconciliation_after_mid_run_close(m
     xid_a = _issue(mod, 7, "gpu_xid", first, first, last_comment=first, nodes=["10.0.1.1"])
     closed_a = {**xid_a, "closed_at": _ts(now)}
 
-    class MidRunCloseGitHub(FakeGitHub):
-        def __init__(self, table):
-            super().__init__(table)
-            self.open_reads = 0
-
-        def get(self, path, params=None):
-            if self.key(path, params) == "issues?state=open":
-                self.open_reads += 1
-                if self.open_reads >= 2:
-                    self.table["issues?state=open"] = []
-                    self.table["issues?state=closed"] = [closed_a]
-            return super().get(path, params)
-
-    gh = MidRunCloseGitHub(
+    gh = FakeGitHub(
         {
             "actions/runs": {"workflow_runs": []},
             **NO_ACTIVE_RUNS,
@@ -1639,7 +1627,15 @@ def test_main_refreshes_issue_states_before_reconciliation_after_mid_run_close(m
             "issues?state=open": [xid_a],
         }
     )
-    prom = FakeProm(
+
+    class CloseDuringDiscoveryProm(FakeProm):
+        def query(self, promql: str) -> list[dict]:
+            if promql == mod.H100_NODES_QUERY:
+                gh.table["issues?state=open"] = []
+                gh.table["issues?state=closed"] = [closed_a]
+            return super().query(promql)
+
+    prom = CloseDuringDiscoveryProm(
         {
             mod.H100_NODES_QUERY: [
                 _sample({"node": "10.0.1.1"}, 8),
@@ -1656,6 +1652,71 @@ def test_main_refreshes_issue_states_before_reconciliation_after_mid_run_close(m
     assert mod.main(["--dry-run", "--repo", "x/y"]) == 0
     assert [(op.kind, op.number, op.key) for op in ops] == [("create", None, "gpu_xid")]
     assert ops[0].title == "[node-health][CRIT] GPU XID error: 10.0.1.2"
+
+
+def test_main_mid_run_reopened_omitted_node_issue_keeps_live_sample(mod, monkeypatch):
+    ops = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    first = datetime.now(UTC) - timedelta(hours=5)
+    npd = _issue(mod, 5, "npd_condition", first, first, nodes=["10.0.1.9"])
+    gh = FakeGitHub({"actions/runs": {"workflow_runs": []}, **NO_ACTIVE_RUNS, **NO_ISSUES})
+
+    class ReopenDuringDiscoveryProm(FakeProm):
+        def query(self, promql: str) -> list[dict]:
+            if promql == mod.H100_NODES_QUERY:
+                gh.table["issues?state=open"] = [npd]
+            return super().query(promql)
+
+    prom = ReopenDuringDiscoveryProm(
+        {
+            mod.H100_NODES_QUERY: [_sample({"node": "10.0.1.1"}, 8)],
+            _promql(mod, "npd_condition"): [
+                _sample({"node": "10.0.1.9", "condition": "GpuCount"}, 1)
+            ],
+        }
+    )
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
+    monkeypatch.setattr(mod, "GitHub", lambda *a, **k: gh)
+    rc = mod.main(["--dry-run", "--repo", "x/y"])
+    assert [(op.kind, op.number, op.key) for op in ops] == [("update", 5, "npd_condition")]
+    assert rc == 0
+
+
+def test_apply_ops_posts_comment_after_truncated_200_patch_response(mod, monkeypatch):
+    seen: list[tuple[str, str]] = []
+
+    def fake_urlopen(req, timeout=30.0):
+        seen.append((req.get_method(), req.full_url))
+        return _TruncatedResponse(http.client.IncompleteRead(b'{"number":', 50))
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    ops = [
+        mod.Op("update", 7, "gpu_xid", "t7", "b7"),
+        mod.Op("comment", 7, "gpu_xid", "", "still firing 7"),
+    ]
+    mod.apply_ops(mod.GitHub("x/y", "tok"), ops, dry_run=False)
+    assert seen == [
+        ("PATCH", "https://api.github.com/repos/x/y/issues/7"),
+        ("POST", "https://api.github.com/repos/x/y/issues/7/comments"),
+    ]
+
+    # A rejected HTTP 502 PATCH still fails and skips the dependent comment.
+    seen.clear()
+
+    def reject_patch(req, timeout=30.0):
+        seen.append((req.get_method(), req.full_url))
+        if req.get_method() == "PATCH":
+            raise urllib.error.HTTPError(
+                req.full_url, 502, "bad gateway", email.message.Message(), io.BytesIO(b"upstream")
+            )
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", reject_patch)
+    with pytest.raises(mod.GitHubError, match="1 of 2"):
+        mod.apply_ops(mod.GitHub("x/y", "tok"), ops, dry_run=False)
+    assert seen == [("PATCH", "https://api.github.com/repos/x/y/issues/7")]
 
 
 def test_apply_ops_skips_comment_when_its_update_failed_and_continues_other_ops(mod, capsys):
