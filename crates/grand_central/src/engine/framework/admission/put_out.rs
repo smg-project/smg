@@ -170,7 +170,7 @@ impl Mark {
 pub(crate) struct Carried {
     pub(crate) seed: u64,
     pub(crate) waited: Duration,
-    pub(crate) held_blocks: u16,
+    pub(crate) held_tokens: u32,
     /// `None` with no ticket: the document that lent the load limits that list it charged it.
     pub(crate) under: Option<u64>,
 }

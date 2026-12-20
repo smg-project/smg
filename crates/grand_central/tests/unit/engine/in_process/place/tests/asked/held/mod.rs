@@ -278,6 +278,7 @@ async fn a_ticket_given_up_is_said_to_its_controller_once() {
 }
 
 /// On host timeout use the bound admission's retry range, or one second without an admission.
+/// The word to the controller is `Expired`: only this reason tells it that the wait ran out.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_past_its_longest_wait_is_refused_and_given_up() {
     for (own, hint) in [(true, HINT), (false, 1)] {
@@ -290,7 +291,7 @@ async fn a_ticket_past_its_longest_wait_is_refused_and_given_up() {
             retry_after_secs: hint,
         };
         assert_eq!(host.engine.turn(ticket).await, waited);
-        assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+        assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
     }
 }
 
@@ -315,7 +316,7 @@ async fn a_queue_under_another_number_waits_no_longer_than_the_first() {
     assert!(began.elapsed() < 2 * LEFT, "the first ticket's wait");
     assert_eq!(
         report(&mut peer).await,
-        given_up(TICKET + 1, Reason::Abandoned)
+        given_up(TICKET + 1, Reason::Expired)
     );
     assert_eq!(host.engine.turn(first).await, Turn::Now, "on file no more");
 }
