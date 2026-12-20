@@ -328,9 +328,8 @@ fn claim_named_port(port: u16) -> Result<(), String> {
     } else {
         Err(format!(
             "mock worker port {port} is the name of a worker still live in this process: the \
-             harness keys its stream script, request recorder and scheduler controls by that \
-             name and clears them when the worker drops, so name a port no other test of this \
-             binary uses"
+             harness keys its test tables by that name and clears them when the worker drops, \
+             so name a port no other test of this binary uses"
         ))
     }
 }
@@ -433,9 +432,9 @@ pub struct MockWorker {
     shutdown_handle: Option<tokio::task::JoinHandle<()>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// The port the worker is known by: the configured one, or the bound one
-    /// when the config left it 0. The per-port test tables (scheduler
-    /// controls, request recorders) are keyed by it, and sync `Drop` prunes
-    /// this worker's entries with it.
+    /// when the config left it 0. The per-port test tables, listed on
+    /// `LIVE_NAMED_PORTS`, are keyed by it, and sync `Drop` prunes this
+    /// worker's entries with it.
     named_port: Option<u16>,
 }
 
@@ -580,8 +579,8 @@ impl Drop for MockWorker {
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
         }
-        // Prune our scheduler controls and recorder so a later worker reusing
-        // this name doesn't inherit stale state.
+        // Prune this name's test tables so a later worker reusing the name
+        // doesn't inherit stale state.
         if let Some(port) = self.named_port {
             clear_scheduler_controls(port);
             clear_request_recorder(port);

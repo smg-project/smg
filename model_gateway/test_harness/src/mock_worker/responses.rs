@@ -846,7 +846,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_background_answer_names_an_id_its_worker_finds() {
+    async fn every_background_answer_names_its_request_id_or_a_new_one_its_worker_finds() {
         let mut worker = MockWorker::new(MockWorkerConfig::default());
         worker.start().await.expect("the worker starts");
         let config = worker.config.clone();
@@ -858,6 +858,9 @@ mod tests {
         ] {
             let answer = responses_handler(State(config.clone()), Json(request.clone())).await;
             let id = answered_id(answer).await;
+            if let Some(chosen) = request["request_id"].as_str() {
+                assert_eq!(id, chosen, "the id of the answer to {request}");
+            }
             let found = responses_get_handler(State(config.clone()), Path(id.clone())).await;
             assert_eq!(
                 found.status(),
