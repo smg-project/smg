@@ -28,7 +28,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -2105,6 +2105,16 @@ struct Admission {
     counts: ArcSwap<Counts>,
 }
 
+impl Admission {
+    fn sizes_prompts(&self) -> bool {
+        self.hold.entries.by_size()
+            || self
+                .rules
+                .iter()
+                .any(|rule| rule.terms.sizes_sends() || rule.left.is_some())
+    }
+}
+
 #[derive(Debug)]
 struct Limited {
     name: Box<str>,
@@ -2432,13 +2442,16 @@ impl Admitted {
     }
 
     pub(crate) fn needs(&self) -> (bool, bool) {
-        let mut rules = self.admissions.iter().flat_map(|a| a.rules.iter());
-        let sizes = rules.any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
-        let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        (
-            self.has_load_limits(),
-            sizes || limits.any(Limit::counts_tokens),
-        )
+        let sizes = self.admissions.iter().any(Admission::sizes_prompts);
+        (self.has_load_limits(), sizes || self.trues)
+    }
+
+    pub(crate) fn sizes_prompts_at(&self, at: u32) -> bool {
+        let load = self
+            .of_binding(at)
+            .and_then(|admission| self.admissions.get(admission))
+            .is_some_and(Admission::sizes_prompts);
+        load || self.trues_at(at)
     }
 
     #[cfg(feature = "follower")]
@@ -3453,6 +3466,20 @@ impl Engine {
         }
         if admitted.puts_out() {
             self.seat_flags |= PUTS_OUT;
+        }
+        let (loads, sizes) = admitted.needs();
+        self.needs.loads |= loads;
+        self.needs.prompt_size |= sizes;
+        if sizes {
+            for (at, entry) in self.bindings.iter().enumerate() {
+                if u32::try_from(at).is_ok_and(|at| admitted.sizes_prompts_at(at)) {
+                    for phase in PHASES {
+                        if entry.covers(phase) {
+                            self.phase_needs[slot(phase)].prompt_size = true;
+                        }
+                    }
+                }
+            }
         }
         self.admitted = Some(Arc::new(admitted));
         self.count_sends();

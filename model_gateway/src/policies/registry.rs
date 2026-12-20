@@ -4057,6 +4057,152 @@ mod tests {
     }
 
     #[test]
+    fn an_admission_that_sizes_prompts_asks_for_request_text() {
+        use serde_json::{json, Value};
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            stages::StageRegistry,
+        };
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let catalog = StageRegistry::builtin()
+            .holding_requests()
+            .stating_tenants();
+        let install = |written: Value| {
+            let document: PolicySpec = serde_json::from_value(written).expect("a policy spec");
+            let spec =
+                AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
+            let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+            engine_on(&reg, spec);
+            reg
+        };
+        let single_ordered = |order: &str, metric: &str| {
+            let mut queue = json!({ "size": 8, "timeout_ms": 1000, "order": order });
+            if order != "fifo" {
+                queue["starvation_threshold_ms"] = json!(500);
+            }
+            json!({
+                "apiVersion": "smg.policy/v1",
+                "generation": 1,
+                "profiles": { "default": { "pick": "round-robin" } },
+                "admissions": {
+                    "gate": {
+                        "load_limits": {
+                            "single": [{ "limit": 1, "metrics": [{ "name": metric }] }]
+                        },
+                        "scheduler": {
+                            "mode": "enforce",
+                            "retry_after_s": { "min": 1, "max": 2 },
+                            "queues": [queue]
+                        }
+                    }
+                },
+                "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "gate" }]
+            })
+        };
+        let hinted = headers_with_tokens("1,2,3");
+        for (order, metric, wants) in [
+            ("smallest-first", "sent.requests", true),
+            ("first-fit", "sent.tokens", true),
+            ("best-fit", "sent.tokens", true),
+            ("fifo", "sent.tokens", true),
+            ("fifo", "sent.uncached_tokens", true),
+            ("fifo", "sent.requests", false),
+            ("tenant-fair", "sent.requests", false),
+            ("first-fit", "sent.requests", false),
+            ("best-fit", "sent.requests", false),
+        ] {
+            let reg = install(single_ordered(order, metric));
+            assert_eq!(
+                reg.any_policy_needs_request_text(None),
+                wants,
+                "single {order} / {metric}"
+            );
+            assert_eq!(
+                reg.any_policy_needs_request_body(None),
+                wants,
+                "single body {order} / {metric}"
+            );
+            assert!(
+                !reg.any_policy_needs_request_body(Some(&hinted)),
+                "hinted tokens stay streamed for {order} / {metric}"
+            );
+        }
+
+        let pair_admitted = |admission: Value| {
+            json!({
+                "apiVersion": "smg.policy/v1",
+                "generation": 1,
+                "profiles": { "default": { "pick": "round-robin" } },
+                "admissions": { "gate": admission },
+                "bindings": [{
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" },
+                    "admission": "gate"
+                }]
+            })
+        };
+        let pair_queue = |role: &str, metric: &str, order: &str| {
+            let mut queue = json!({ "size": 8, "timeout_ms": 1000, "order": order });
+            if order != "fifo" {
+                queue["starvation_threshold_ms"] = json!(500);
+            }
+            json!({
+                "load_limits": {
+                    role: [{ "limit": 1, "metrics": [{ "name": metric }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [queue]
+                }
+            })
+        };
+        for (name, admission, wants) in [
+            (
+                "smallest-first requests",
+                pair_queue("prefill", "sent.requests", "smallest-first"),
+                true,
+            ),
+            (
+                "first-fit tokens",
+                pair_queue("prefill", "sent.tokens", "first-fit"),
+                true,
+            ),
+            (
+                "best-fit tokens",
+                pair_queue("prefill", "sent.tokens", "best-fit"),
+                true,
+            ),
+            (
+                "prefill uncached",
+                pair_queue("prefill", "sent.uncached_tokens", "fifo"),
+                true,
+            ),
+            (
+                "decode uncached",
+                pair_queue("decode", "sent.uncached_tokens", "fifo"),
+                true,
+            ),
+            (
+                "token rate limit",
+                json!({ "rate_limits": [{ "by": "admission", "tokens_per_minute": 1000 }] }),
+                true,
+            ),
+            (
+                "fifo requests",
+                pair_queue("prefill", "sent.requests", "fifo"),
+                false,
+            ),
+        ] {
+            let reg = install(pair_admitted(admission));
+            assert_eq!(reg.pair_needs_request_text(), wants, "pair {name}");
+        }
+    }
+
+    #[test]
     fn the_settings_name_each_side_of_a_pair() {
         let sides = [Side::Prefill, Side::Decode, Side::Encode];
         let names = |reg: &PolicyRegistry| sides.map(|side| reg.side_policy_name(side));
