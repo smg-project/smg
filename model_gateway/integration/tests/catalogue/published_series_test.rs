@@ -1,7 +1,9 @@
-//! Keep the kind and distinct label sets of each resolved record, even without a description.
-//! Use `-` for no labels and `?` for unknown keys, including those on hand-written pages.
-//! We follow a local closure's first parameter once. Other unresolved names leave no mark.
-//! The gateway's exporter supplies the buckets for histograms described by macro.
+//! Each row of `published_series.txt` keeps one family, described or not: its kind, the distinct
+//! label sets of its records and, for a histogram described by a macro, the buckets the gateway's
+//! exporter renders. `-` means no labels, `?` keys this scan cannot read, as on every hand-written
+//! page. A name that reaches a record through a local closure's first parameter is followed once;
+//! any other unresolved name leaves no mark.
+//! Run: `cargo test -p smg-gateway-tests --test catalogue_tests`.
 
 #![expect(clippy::expect_used, reason = "test failures should panic")]
 
