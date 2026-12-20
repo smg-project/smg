@@ -49,7 +49,8 @@ pub(crate) fn first_count<N: FromStr + PartialOrd + From<u8>>(
 /// Running-window capacity bound across paired decode workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeWindowBound {
-    /// At least one paired decode reports no running window yet.
+    /// No bound can be stated: a paired decode states no running window, cannot be tracked, or
+    /// has a move in flight.
     Unbounded,
     /// Every paired decode reports a running window; this is the widest.
     Bounded(u16),
@@ -64,10 +65,6 @@ impl DecodeWindowBound {
         }
     }
 }
-
-/// Subscription handle for [`crate::identity::basic::Worker::subscribe_running_window`].
-#[derive(Debug)]
-pub struct RunningWindowObserver(pub(crate) Arc<DecodeWindowBucket>);
 
 const UNBOUNDED_PACKED: u32 = u32::MAX;
 const IN_FLIGHT_MASK: u64 = (1 << 20) - 1;
@@ -268,7 +265,7 @@ impl DecodeWindowBucket {
 /// sent on a watch for whoever derived a value from the window before it.
 /// Requests read the atomic, which takes no lock.
 #[derive(Debug)]
-pub(crate) struct ReportedWindow {
+pub struct ReportedWindow {
     window: AtomicU16,
     moves: watch::Sender<u16>,
     // Lock order: `observers` before any `DecodeWindowBucket::state`.
@@ -286,7 +283,8 @@ impl ReportedWindow {
         }
     }
 
-    pub(crate) fn get(&self) -> Option<u16> {
+    /// Current reported running window, or `None` while unreported.
+    pub fn get(&self) -> Option<u16> {
         NonZeroU16::new(self.window.load(Ordering::Relaxed)).map(NonZeroU16::get)
     }
 
@@ -322,12 +320,8 @@ impl ReportedWindow {
         }
     }
 
-    /// Keep the window `load` states; a record that states none leaves the
-    /// window kept before.
-    pub(crate) fn record(&self, load: &WorkerLoadResponse) {
-        let Some(window) = stated_window(load) else {
-            return;
-        };
+    /// Set the reported running window (`0` marks it unreported) and notify observers.
+    pub fn set(&self, window: u16) {
         if self.window.load(Ordering::Acquire) == window {
             return;
         }
@@ -355,8 +349,16 @@ impl ReportedWindow {
         self.unlock_and_drain(observers);
     }
 
+    /// Keep the window `load` states; a record that states none leaves the
+    /// window kept before.
+    pub fn record(&self, load: &WorkerLoadResponse) {
+        if let Some(window) = stated_window(load) {
+            self.set(window);
+        }
+    }
+
     /// A receiver told of each later move, with the window it moved to.
-    pub(crate) fn moves(&self) -> watch::Receiver<u16> {
+    pub fn moves(&self) -> watch::Receiver<u16> {
         self.moves.subscribe()
     }
 }

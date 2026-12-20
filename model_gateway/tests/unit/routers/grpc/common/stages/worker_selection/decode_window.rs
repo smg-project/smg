@@ -17,7 +17,7 @@ use smg_worker::{
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerMetadata, WorkerType},
         error::WorkerResult,
-        running_window::RunningWindowObserver,
+        running_window::ReportedWindow,
     },
     pd::pairing::PdPairingMode,
     test_support::no_health_check,
@@ -122,8 +122,9 @@ impl Worker for DynamicCountedWorker {
         self.window_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.running_window_moves()
     }
-    fn subscribe_running_window(&self, observer: &RunningWindowObserver) -> bool {
-        self.inner.subscribe_running_window(observer)
+    fn reported_window(&self) -> Option<&ReportedWindow> {
+        self.window_reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.reported_window()
     }
     fn circuit_breaker_state(&self) -> CircuitState {
         self.inner.circuit_breaker_state()
@@ -1338,8 +1339,191 @@ fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() {
     reads.store(0, Ordering::Relaxed);
     assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
     assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 9),
+        None,
+        "watch-only decode must keep bucket unbounded against 9 rooms beside fixed 8-slot decode"
+    );
+    assert_eq!(
         reads.load(Ordering::Relaxed),
         0,
         "fixed wide decode must not scan default-hook decodes on the request path"
     );
+}
+
+#[derive(Debug)]
+struct CustomReportedWorker {
+    inner: BasicWorker,
+    window: ReportedWindow,
+    reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Worker for CustomReportedWorker {
+    fn metadata(&self) -> &WorkerMetadata {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.metadata()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        &self.metadata().spec.worker_type
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        &self.metadata().spec.connection_mode
+    }
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+    fn routing_key_inflight(&self, key: &str) -> usize {
+        self.inner.routing_key_inflight(key)
+    }
+    fn increment_routing_key_load(&self, key: &str) {
+        self.inner.increment_routing_key_load(key);
+    }
+    fn decrement_routing_key_load(&self, key: &str) {
+        self.inner.decrement_routing_key_load(key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+    fn max_running_requests(&self) -> Option<u16> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.window.get()
+    }
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        self.window.record(load);
+    }
+    fn reported_window(&self) -> Option<&ReportedWindow> {
+        Some(&self.window)
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+#[test]
+fn widest_decode_short_of_reads_no_worker_for_custom_reported_window_source() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut decodes = Vec::new();
+    for idx in 0..8usize {
+        let prefill = Arc::new(CustomReportedWorker {
+            inner: build_worker(
+                &format!("grpc://127.0.0.1:{}", 56_000 + idx),
+                WorkerType::Prefill,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+                Some("NixlConnector"),
+                &[],
+            ),
+            window: ReportedWindow::default(),
+            reads: Arc::clone(&reads),
+        });
+        registry.register(prefill).expect("register prefill");
+        let decode = Arc::new(CustomReportedWorker {
+            inner: build_worker(
+                &format!("grpc://127.0.0.1:{}", 57_000 + idx),
+                WorkerType::Decode,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+                Some("NixlConnector"),
+                &[],
+            ),
+            window: ReportedWindow::default(),
+            reads: Arc::clone(&reads),
+        });
+        registry
+            .register(Arc::clone(&decode) as Arc<dyn Worker>)
+            .expect("register decode");
+        decodes.push(decode);
+    }
+
+    let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
+    reads.store(0, Ordering::Relaxed);
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    for decode in &decodes {
+        decode.window.set(4);
+    }
+    reads.store(0, Ordering::Relaxed);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 5),
+        Some((5, 4))
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    decodes[0].window.set(12);
+    reads.store(0, Ordering::Relaxed);
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 13),
+        Some((13, 12))
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:57999",
+            WorkerType::Decode,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            Some("NixlConnector"),
+            &[("max_running_requests", "8")],
+        )))
+        .expect("register fixed wide decode");
+    decodes[0].window.set(4);
+    reads.store(0, Ordering::Relaxed);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 9),
+        Some((9, 8))
+    );
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
 }

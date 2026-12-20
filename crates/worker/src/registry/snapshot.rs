@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
-    identity::running_window::{DecodeWindowBound, DecodeWindowBucket, RunningWindowObserver},
+    identity::running_window::{DecodeWindowBound, DecodeWindowBucket, ReportedWindow},
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     pd::pairing::{PdPairing, PdPairingMode},
     runtime::PoolRoutingSummary,
@@ -33,24 +33,37 @@ fn push_member<K: Copy + Eq>(groups: &mut Vec<(K, Vec<usize>)>, key: K, idx: usi
     }
 }
 
+#[derive(Clone, Copy)]
+enum DecodeWindow<'a> {
+    Fixed(Option<u16>),
+    Reported(&'a ReportedWindow),
+    WatchOnly,
+}
+
 fn build_mode_bucket(
-    decodes: &[Arc<dyn Worker>],
-    facts: &[(Wire, &PdPairing, Option<Option<u16>>)],
+    facts: &[(Wire, &PdPairing, DecodeWindow<'_>)],
     indices: &[usize],
 ) -> Arc<DecodeWindowBucket> {
-    if indices.iter().any(|&i| facts[i].2 == Some(None)) {
+    if indices.iter().any(|&i| {
+        matches!(
+            facts[i].2,
+            DecodeWindow::Fixed(None) | DecodeWindow::WatchOnly
+        )
+    }) {
         return DecodeWindowBucket::new(None);
     }
     let fixed_max = indices
         .iter()
-        .filter_map(|&i| facts[i].2.flatten())
+        .filter_map(|&i| match facts[i].2 {
+            DecodeWindow::Fixed(Some(w)) => Some(w),
+            _ => None,
+        })
         .max()
         .unwrap_or(0);
     let tracked = DecodeWindowBucket::new(Some(fixed_max));
-    let observer = RunningWindowObserver(Arc::clone(&tracked));
     for &i in indices {
-        if facts[i].2.is_none() && !decodes[i].subscribe_running_window(&observer) {
-            return DecodeWindowBucket::new(None);
+        if let DecodeWindow::Reported(source) = facts[i].2 {
+            source.attach(&tracked);
         }
     }
     tracked
@@ -77,14 +90,15 @@ fn build_grpc_decode_windows(
             None => prefill_groups.push((desc, bit)),
         }
     }
-    let facts: Vec<(Wire, &PdPairing, Option<Option<u16>>)> = decodes
+    let facts: Vec<(Wire, &PdPairing, DecodeWindow<'_>)> = decodes
         .iter()
         .map(|d| {
-            let fixed = d
-                .running_window_moves()
-                .is_none()
-                .then(|| d.max_running_requests());
-            (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), fixed)
+            let window = match d.reported_window() {
+                Some(source) => DecodeWindow::Reported(source),
+                None if d.running_window_moves().is_some() => DecodeWindow::WatchOnly,
+                None => DecodeWindow::Fixed(d.max_running_requests()),
+            };
+            (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), window)
         })
         .collect();
     let mut out = std::array::from_fn(|_| Arc::clone(&empty));
@@ -127,7 +141,7 @@ fn build_grpc_decode_windows(
                 }
                 let by_runtime: Box<[_]> = rt_members
                     .iter()
-                    .map(|(rt, idxs)| (*rt, build_mode_bucket(decodes, &facts, idxs)))
+                    .map(|(rt, idxs)| (*rt, build_mode_bucket(&facts, idxs)))
                     .collect();
                 let by_wire: Box<[_]> = wire_members
                     .iter()
@@ -137,7 +151,7 @@ fn build_grpc_decode_windows(
                             .zip(&*by_runtime)
                             .find(|((rt, r_idxs), _)| *rt == wire.0 && r_idxs == idxs)
                             .map_or_else(
-                                || build_mode_bucket(decodes, &facts, idxs),
+                                || build_mode_bucket(&facts, idxs),
                                 |(_, (_, b))| Arc::clone(b),
                             );
                         (*wire, bucket)
@@ -1046,11 +1060,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn routing_snapshot_of_does_not_block_on_default_hook_watch_writer() {
+    #[test]
+    fn routing_snapshot_of_does_not_block_on_default_hook_watch_writer() {
         use std::{sync::mpsc, time::Duration};
-
-        use tokio::runtime::Handle;
 
         let prefill: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://p1:8000")
@@ -1081,10 +1093,8 @@ mod tests {
             });
         });
         locked_rx.recv().expect("writer holds watch write lock");
-        let handle = Handle::current();
         let (done_tx, done_rx) = mpsc::channel();
         let bg = std::thread::spawn(move || {
-            let _enter = handle.enter();
             let _snap = RoutingSnapshot::of(members);
             let _ = done_tx.send(());
         });
@@ -1098,8 +1108,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn default_hook_widening_does_not_leave_stale_narrow_bound_before_yield() {
+    #[test]
+    fn default_hook_widening_does_not_leave_stale_narrow_bound_before_yield() {
         let prefill: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://p1:8000")
                 .model(ModelCard::new("m"))
@@ -1125,10 +1135,138 @@ mod tests {
             RuntimeType::Vllm,
             ConnectionMode::Grpc,
         );
-        assert_ne!(
+        assert_eq!(
             bound,
-            Some(DecodeWindowBound::Bounded(4)),
-            "default-hook widening exposed stale narrow bound before yielding"
+            Some(DecodeWindowBound::Unbounded),
+            "a decode without reported_window must leave its bucket unbounded"
         );
+    }
+
+    #[derive(Debug)]
+    struct CustomSourceWorker {
+        inner: BasicWorker,
+        window: ReportedWindow,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for CustomSourceWorker {
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn max_running_requests(&self) -> Option<u16> {
+            self.window.get()
+        }
+        fn reported_window(&self) -> Option<&ReportedWindow> {
+            Some(&self.window)
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    #[test]
+    fn custom_worker_with_reported_window_tracks_live_bounds_without_basic_worker() {
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://p1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let decode = Arc::new(CustomSourceWorker {
+            inner: BasicWorkerBuilder::new("grpc://d1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+            window: ReportedWindow::default(),
+        });
+        assert!(decode.running_window_moves().is_some());
+        let snap = RoutingSnapshot::of(Arc::from([prefill, decode.clone() as Arc<dyn Worker>]));
+        let bound = || {
+            snap.grpc_decode_window_on(
+                PdPairingMode::Lenient,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+            )
+        };
+        assert_eq!(bound(), Some(DecodeWindowBound::Unbounded));
+        decode.window.set(4);
+        assert_eq!(bound(), Some(DecodeWindowBound::Bounded(4)));
+        decode.window.set(12);
+        assert_eq!(bound(), Some(DecodeWindowBound::Bounded(12)));
+        decode.window.set(0);
+        assert_eq!(bound(), Some(DecodeWindowBound::Unbounded));
     }
 }

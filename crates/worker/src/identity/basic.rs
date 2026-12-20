@@ -17,10 +17,7 @@ use tokio::{
     time,
 };
 
-use super::{
-    metadata::http_route_url,
-    running_window::{ReportedWindow, RunningWindowObserver},
-};
+use super::{metadata::http_route_url, running_window::ReportedWindow};
 pub use super::{
     metadata::WorkerMetadata,
     running_window::{running_window, WINDOW_LABELS},
@@ -383,17 +380,16 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Keep the running window `load` states, for [`Self::max_running_requests`].
     fn record_running_window(&self, _load: &WorkerLoadResponse) {}
 
-    /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
-    /// event says.
-    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+    /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
+    /// and `RoutingSnapshot` both subscribe through it.
+    fn reported_window(&self) -> Option<&ReportedWindow> {
         None
     }
 
-    /// Subscribe `observer` to live running-window moves when this worker has no fixed label.
-    /// Workers overriding [`Self::running_window_moves`] without this hook are treated as unbounded
-    /// by `RoutingSnapshot`.
-    fn subscribe_running_window(&self, _observer: &RunningWindowObserver) -> bool {
-        false
+    /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
+    /// event says.
+    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+        self.reported_window().map(ReportedWindow::moves)
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST relay).
@@ -1583,17 +1579,11 @@ impl Worker for BasicWorker {
         self.reported_window.record(load);
     }
 
-    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        let labelled = self.metadata.running_window.is_some();
-        (!labelled).then(|| self.reported_window.moves())
-    }
-
-    fn subscribe_running_window(&self, observer: &RunningWindowObserver) -> bool {
-        if self.metadata.running_window.is_some() {
-            return false;
-        }
-        self.reported_window.attach(&observer.0);
-        true
+    fn reported_window(&self) -> Option<&ReportedWindow> {
+        self.metadata
+            .running_window
+            .is_none()
+            .then_some(&self.reported_window)
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
