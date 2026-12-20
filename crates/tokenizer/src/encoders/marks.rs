@@ -366,7 +366,7 @@ fn pieces_long<'a>(marked: &'a str, piece: &mut impl FnMut(bool, &'a str)) -> Re
 /// spelling between two marks (`true`) and the text outside them (`false`,
 /// never empty). One scan of the bytes. An error when the marks do not pair
 /// up, which a renderer never produces.
-pub(crate) fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<()> {
+fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<()> {
     let bytes = marked.as_bytes();
     if bytes.len() >= PIECES_THRESHOLD {
         return pieces_long(marked, &mut piece);

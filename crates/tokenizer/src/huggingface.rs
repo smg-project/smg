@@ -4218,6 +4218,17 @@ impl HuggingFaceTokenizer {
             PromptEncoding::FromText
         } else {
             let mut segments = marks::segments(&marked)?;
+            if matches!(self.renderer, Renderer::Jinja) && !control_spans.is_empty() {
+                if let Some(bad) = segments
+                    .iter()
+                    .find(|s| s.allow_special && !self.core.is_added(&s.text))
+                {
+                    return Err(Error::msg(format!(
+                        "marked control segment {:?} does not match an added token",
+                        bad.text
+                    )));
+                }
+            }
             if let (Some(kept), Some(added)) = (kept, self.core.added()) {
                 segments = marks::with_kept(segments, added, kept);
             }

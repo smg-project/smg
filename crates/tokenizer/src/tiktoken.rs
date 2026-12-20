@@ -1294,16 +1294,19 @@ impl TiktokenTokenizer {
             if let (Some(matcher), Some(kept)) = (&self.controls, &self.kept) {
                 segments = marks::with_kept(segments, matcher, kept);
             }
-            let pieces: Vec<(Option<TokenIdType>, String)> = segments
-                .into_iter()
-                .map(|seg| {
-                    let id = seg
-                        .allow_special
-                        .then(|| self.added_token_id(&seg.text))
-                        .flatten();
-                    (id, seg.text)
-                })
-                .collect();
+            let mut pieces: Vec<(Option<TokenIdType>, String)> = Vec::with_capacity(segments.len());
+            for seg in segments {
+                if !seg.allow_special {
+                    pieces.push((None, seg.text));
+                } else if let Some(id) = self.added_token_id(&seg.text) {
+                    pieces.push((Some(id), seg.text));
+                } else {
+                    return Err(Error::msg(format!(
+                        "marked control segment {:?} does not match an added token",
+                        seg.text
+                    )));
+                }
+            }
             let cut_offsets: Vec<usize> = if self.checkpoint_pieces && may_cut(&text) {
                 let mut off = 0;
                 checkpoint_pieces(&text)

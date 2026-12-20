@@ -3722,40 +3722,129 @@ fn replace_with_limit(
     }
 }
 
-fn replace_preserving_marks(
-    text: &str,
+fn replace_control_piece(
+    piece: &str,
     old: &str,
     new: &str,
-    limit: Option<usize>,
-) -> std::result::Result<String, MinijinjaError> {
+    rem: &mut Option<usize>,
+    started: bool,
+    out: &mut String,
+) {
+    if *rem == Some(0) {
+        out.push(marks::START);
+        out.push_str(piece);
+        out.push(marks::END);
+        return;
+    }
+    if old.is_empty() {
+        if *rem == Some(1) && !started {
+            *rem = Some(0);
+            out.push_str(new);
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+            return;
+        }
+        out.push_str(&replace_with_limit(piece, old, new, rem, started));
+        return;
+    }
+    let limit = rem.unwrap_or(usize::MAX);
+    let mut matches = piece.match_indices(old).take(limit);
+    let first = matches.next();
+    let second = matches.next();
+    match (first, second) {
+        (None, _) => {
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+        }
+        (Some((start, _)), None) => {
+            if let Some(r) = rem {
+                *r -= 1;
+            }
+            let end = start + old.len();
+            let prefix_insert = (start == 0 && end < piece.len())
+                .then(|| new.strip_suffix(old))
+                .flatten();
+            let suffix_insert = (end == piece.len() && start > 0)
+                .then(|| new.strip_prefix(old))
+                .flatten();
+            let whole_insert = (start == 0 && end == piece.len())
+                .then(|| match (new.strip_prefix(old), new.strip_suffix(old)) {
+                    (Some(s), None) => Some(("", s)),
+                    (None, Some(p)) => Some((p, "")),
+                    _ => None,
+                })
+                .flatten();
+            if let Some(prefix) = prefix_insert {
+                out.push_str(prefix);
+                out.push(marks::START);
+                out.push_str(piece);
+                out.push(marks::END);
+            } else if let Some(suffix) = suffix_insert {
+                out.push(marks::START);
+                out.push_str(piece);
+                out.push(marks::END);
+                out.push_str(suffix);
+            } else if let Some((prefix, suffix)) = whole_insert {
+                out.push_str(prefix);
+                out.push(marks::START);
+                out.push_str(piece);
+                out.push(marks::END);
+                out.push_str(suffix);
+            } else {
+                out.push_str(&piece[..start]);
+                out.push_str(new);
+                out.push_str(&piece[end..]);
+            }
+        }
+        (Some(_), Some(_)) => {
+            out.push_str(&replace_with_limit(piece, old, new, rem, started));
+        }
+    }
+}
+
+fn replace_preserving_marks(text: &str, old: &str, new: &str, limit: Option<usize>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rem = limit;
     let mut started = false;
-    marks::pieces(text, |is_control, piece| {
-        let replaced = replace_with_limit(piece, old, new, &mut rem, started);
-        started = true;
-        if !is_control {
-            out.push_str(&replaced);
-        } else if replaced == piece {
-            out.push(marks::START);
-            out.push_str(piece);
-            out.push(marks::END);
-        } else if let Some(suffix) = replaced.strip_prefix(piece) {
-            out.push(marks::START);
-            out.push_str(piece);
-            out.push(marks::END);
-            out.push_str(suffix);
-        } else if let Some(prefix) = replaced.strip_suffix(piece) {
-            out.push_str(prefix);
-            out.push(marks::START);
-            out.push_str(piece);
-            out.push(marks::END);
-        } else {
-            out.push_str(&replaced);
+    let mut rest = text;
+    while let Some(pos) = rest.find([marks::START, marks::END]) {
+        let before = &rest[..pos];
+        if !before.is_empty() {
+            out.push_str(&replace_with_limit(before, old, new, &mut rem, started));
+            started = true;
         }
-    })
-    .map_err(|e| MinijinjaError::new(ErrorKind::InvalidOperation, e.to_string()))?;
-    Ok(out)
+        let Some(mark) = rest[pos..].chars().next() else {
+            break;
+        };
+        let after = &rest[pos + mark.len_utf8()..];
+        if mark == marks::START {
+            if let Some(next_pos) = after.find([marks::START, marks::END]) {
+                if let Some(next_mark) = after[next_pos..].chars().next() {
+                    if next_mark == marks::END && next_pos > 0 {
+                        replace_control_piece(
+                            &after[..next_pos],
+                            old,
+                            new,
+                            &mut rem,
+                            started,
+                            &mut out,
+                        );
+                        started = true;
+                        rest = &after[next_pos + next_mark.len_utf8()..];
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(mark);
+        rest = after;
+    }
+    if !rest.is_empty() {
+        out.push_str(&replace_with_limit(rest, old, new, &mut rem, started));
+    }
+    out
 }
 
 /// Jinja2's `replace` filter, `str(value).replace(old, new, count)`: a
@@ -3772,10 +3861,13 @@ fn python_replace_filter(
         if limit == Some(0) || old == new || (!old.is_empty() && !text.contains(&*old)) {
             return Ok(value);
         }
-        if PRESERVE_MARKS.with(std::cell::Cell::get) && marks::has_marks(text) {
+        if PRESERVE_MARKS.with(std::cell::Cell::get)
+            && marks::has_marks(text)
+            && !marks::has_marks(&old)
+        {
             return Ok(Value::from(replace_preserving_marks(
                 text, &old, &new, limit,
-            )?));
+            )));
         }
         return Ok(match limit {
             Some(count) => Value::from(text.replacen(&*old, &new, count)),
@@ -3783,10 +3875,13 @@ fn python_replace_filter(
         });
     }
     let text = python_str(&value)?;
-    if PRESERVE_MARKS.with(std::cell::Cell::get) && marks::has_marks(&text) {
+    if PRESERVE_MARKS.with(std::cell::Cell::get)
+        && marks::has_marks(&text)
+        && !marks::has_marks(&old)
+    {
         return Ok(Value::from(replace_preserving_marks(
             &text, &old, &new, limit,
-        )?));
+        )));
     }
     Ok(match limit {
         Some(count) => Value::from(text.replacen(&*old, &new, count)),

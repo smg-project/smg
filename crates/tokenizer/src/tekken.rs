@@ -1702,32 +1702,35 @@ mod tests {
             "v13",
         );
         let dir = testing::dir_with(&vocabulary);
-        std::fs::write(
-            dir.path().join("chat_template.jinja"),
+        for template in [
             "{{ bos_token }}[INST]{{ messages[0]['content'] | replace(']', ']' ~ messages[1]['content']) }}[/INST]",
-        )
-        .unwrap();
-        let tokenizer = load(dir.path());
-        let rendered = tokenizer
-            .apply_chat_template_with_encoding_and_controls(
-                vec![
-                    json!({"role": "user", "content": "[IMG]"}),
-                    json!({"role": "user", "content": "[IMG]"}),
-                ],
-                ChatTemplateParams::default(),
-                None,
-                &[ControlSpan {
-                    message: 0,
-                    range: 0..5,
-                }],
-            )
-            .unwrap();
-        assert_eq!(rendered.text, "<s>[INST][IMG][IMG][/INST]");
-        let PromptEncoding::Deferred(job) = rendered.encoding else {
-            panic!("untrusted appended [IMG] must force deferred encoding");
-        };
-        let encoded = job.run().unwrap().into_token_ids();
-        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+            "{{ bos_token }}[INST]{{ messages[0]['content'].replace(']', ']' ~ messages[1]['content']) }}[/INST]",
+        ] {
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![
+                        json!({"role": "user", "content": "[IMG]"}),
+                        json!({"role": "user", "content": "[IMG]"}),
+                    ],
+                    ChatTemplateParams::default(),
+                    None,
+                    &[ControlSpan {
+                        message: 0,
+                        range: 0..5,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(rendered.text, "<s>[INST][IMG][IMG][/INST]");
+            let PromptEncoding::Deferred(job) = rendered.encoding else {
+                panic!("untrusted appended [IMG] must force deferred encoding ({template})");
+            };
+            let encoded = job.run().unwrap().into_token_ids();
+            assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+            assert_eq!(&encoded[..3], &[1, 3, 10]);
+            assert_eq!(*encoded.last().unwrap(), 4);
+        }
     }
 
     #[test]
@@ -1780,5 +1783,184 @@ mod tests {
                 "untrusted [INST] injected via replace must not become ID 3 ({template})"
             );
         }
+    }
+
+    #[test]
+    fn replace_prepending_identical_untrusted_spelling_keeps_original_control_position() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        for template in [
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace('[', messages[1]['content'] ~ '![') }}[/INST]",
+            "{{ bos_token }}[INST]{{ messages[0]['content'].replace('[', messages[1]['content'] ~ '![') }}[/INST]",
+        ] {
+            let dir = testing::dir_with(&vocabulary);
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![
+                        json!({"role": "user", "content": "[IMG]"}),
+                        json!({"role": "user", "content": "[IMG]"}),
+                    ],
+                    ChatTemplateParams::default(),
+                    None,
+                    &[ControlSpan {
+                        message: 0,
+                        range: 0..5,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(rendered.text, "<s>[INST][IMG]![IMG][/INST]");
+            let PromptEncoding::Deferred(job) = rendered.encoding else {
+                panic!("prepended untrusted [IMG] must force deferred encoding ({template})");
+            };
+            let encoded = job.run().unwrap().into_token_ids();
+            assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+            assert_ne!(encoded[2], 10, "prepended untrusted [IMG] must stay plain text");
+            assert_eq!(&encoded[encoded.len() - 2..], &[10, 4]);
+        }
+    }
+
+    #[test]
+    fn replace_with_marked_control_literal_replaces_trusted_control_in_filter_and_method() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        for template in [
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace('[IMG]', '<image>') }}[/INST]",
+            "{{ bos_token }}[INST]{{ messages[0]['content'].replace('[IMG]', '<image>') }}[/INST]",
+        ] {
+            let dir = testing::dir_with(&vocabulary);
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![json!({"role": "user", "content": "[IMG]hi"})],
+                    ChatTemplateParams::default(),
+                    None,
+                    &[ControlSpan {
+                        message: 0,
+                        range: 0..5,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(rendered.text, "<s>[INST]<image>hi[/INST]");
+            let encoded = match rendered.encoding {
+                PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+                PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+            };
+            assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 0);
+        }
+    }
+
+    #[test]
+    fn split_and_join_corrupting_marked_control_is_rejected() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}[INST]{{ messages[0]['content'].split(']') | join(']!') }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "[IMG]"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..5,
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "unresolved marked control segment must fail instead of silently dropping ID 10"
+        );
+    }
+
+    #[test]
+    fn replace_on_intermediate_slice_with_unpaired_mark_succeeds_when_prompt_balances() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:1] }}{{ c[1:] | replace('x', 'y') }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![json!({"role": "user", "content": "[IMG]x"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert_eq!(rendered.text, "<s>[INST][IMG]y[/INST]");
+        let encoded = match rendered.encoding {
+            PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
     }
 }
