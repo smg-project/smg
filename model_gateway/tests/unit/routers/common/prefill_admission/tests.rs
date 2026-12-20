@@ -304,7 +304,9 @@ async fn admitted_head_wakes_next_head_while_capacity_remains() {
     assert_eq!(worker.load(), 0);
 }
 
-#[tokio::test]
+/// The breaker's own timeout never passes here. The case puts the open circuit on trial, as that
+/// timeout would, once the request is queued, and tells the admission nothing.
+#[tokio::test(start_paused = true)]
 async fn queue_head_rechecks_circuit_breaker_recovery_without_event() {
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let full = worker("http://prefill-full");
@@ -314,7 +316,7 @@ async fn queue_head_rechecks_circuit_breaker_recovery_without_event() {
             .worker_type(WorkerType::Prefill)
             .circuit_breaker_config(CircuitBreakerConfig {
                 failure_threshold: 1,
-                timeout_duration: Duration::from_millis(250),
+                timeout_duration: Duration::from_secs(3600),
                 ..Default::default()
             })
             .build(),
@@ -323,23 +325,24 @@ async fn queue_head_rechecks_circuit_breaker_recovery_without_event() {
     recovering.record_circuit_breaker_outcome(false);
     assert!(!recovering.is_available());
 
-    let admitted = tokio::time::timeout(
-        Duration::from_secs(3),
-        admission.admit(None, {
-            let full = Arc::clone(&full);
-            let recovering = Arc::clone(&recovering);
-            move |capacity| {
-                if recovering.is_available() {
-                    capacity.select(Arc::clone(&recovering), ())
-                } else {
-                    capacity.select(Arc::clone(&full), ())
-                }
+    let queued = admission.admit(None, {
+        let full = Arc::clone(&full);
+        let recovering = Arc::clone(&recovering);
+        move |capacity| {
+            if recovering.is_available() {
+                capacity.select(Arc::clone(&recovering), ())
+            } else {
+                capacity.select(Arc::clone(&full), ())
             }
-        }),
-    )
-    .await
-    .expect("queue head should recheck a silently recovered worker")
-    .unwrap();
+        }
+    });
+    let recovery = async {
+        wait_for_queued(&admission, 1).await;
+        let on_trial = recovering.readmit_circuit_breaker();
+        assert!(on_trial, "the open circuit goes on trial");
+    };
+    let (admitted, ()) = tokio::join!(queued, recovery);
+    let admitted = admitted.expect("queue head should recheck a silently recovered worker");
 
     assert_eq!(full.load(), 1);
     assert_eq!(recovering.load(), 1);

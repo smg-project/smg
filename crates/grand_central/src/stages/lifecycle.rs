@@ -1,14 +1,12 @@
-//! The lifecycle of a stage: the calls that tell a stateful stage what became of a decision,
-//! of the membership and of a worker's signals. What a call carries (the lease, outcome,
-//! membership change, signal) is in `tracking`.
+//! The calls that tell a stateful stage what became of a decision, the membership and a
+//! worker's signals. What a call carries is in `tracking`.
 
 use crate::{
     engine::decision::{Decision, Target},
     tracking::lease::{EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
-/// The lifecycle a stateful stage implements. Every hook defaults to a no-op, so a stateless
-/// stage writes none.
+/// The lifecycle a stateful stage implements. Every hook defaults to a no-op.
 ///
 /// A stage may hear a lease's dispatch and end with no issue ahead of them (in process, after a
 /// panic at the issue), or its end alone (in either host, under the untold rule below). It
@@ -17,16 +15,16 @@ use crate::{
 /// # Invariants
 /// - Behind a controller, the four lease hooks run under the turn of the lease's file, and the
 ///   release of a decode call's issue its decision takes back right after it: they are bounded.
-/// - Those hooks call no door of the leases' store.
+///   They call no door of the leases' store.
 /// - Under [`RulePlaced::Untold`](crate::document::RulePlaced::Untold), stages in either host hear
-///   no issue or dispatch of a single request or pair side the sessions rule placed alone.
-/// - Such a request's or side's completion and release are told as any request's.
+///   no issue or dispatch of a single request or pair side the sessions rule placed alone; its
+///   completion and release are told as any request's.
 ///
 /// # Panics in a hook
 /// - Controller: a hook's panic at a frame's dispatch, completion or release, a dispatch deadline's
 ///   end, or the release of a lease its decision gives up is held; the event stands as applied.
-/// - Controller: a panic at the issue a dispatch or decode call brings is held, the event stands
-///   as applied, and that call still hands its host the pick on file.
+///   A panic at the issue a dispatch or decode call brings is held likewise, the event stands as
+///   applied, and that call still hands its host the pick on file.
 /// - Controller: a panic at another decision's issue, or at the release of a decode call's issue
 ///   its decision takes back, costs that request its decision.
 /// - In process every lease event, a first decision's issue included, is told under a catch: a
@@ -46,7 +44,7 @@ pub trait Lifecycle: Send + Sync {
     ///   and ranks, no trace, each target at position 0. A stage reads the worker by its id.
     /// - A later decode's instant is its decode call's or its dispatch's telling, never the pair's
     ///   first decision's nor the date a gateway gives the dispatch; in process the host states it.
-    /// - A later decode's later events keep the instant of the pair's first decision.
+    ///   A later decode's later events keep the instant of the pair's first decision.
     fn on_decision_issued(&self, _lease: &Lease, _decision: &Decision) {}
 
     /// The host dispatched to `target` (one of the decision's targets), on `side`,
@@ -59,8 +57,8 @@ pub trait Lifecycle: Send + Sync {
     ///   still the worker its issue booked.
     /// - This event and the lease's later ones keep the decision's `issued_micros`, so
     ///   `issued_micros + since_decision_micros` dates the dispatch.
-    /// - A decode side no call issued was told issued just before this event, on this target,
-    ///   dated at that telling ([`Self::on_decision_issued`]).
+    /// - A decode side no call issued was told issued just before this event
+    ///   ([`Self::on_decision_issued`]), on this target, dated at that telling.
     fn on_dispatched(
         &self,
         _lease: &Lease,
@@ -87,7 +85,7 @@ pub trait Lifecycle: Send + Sync {
 
     /// A signal about one worker: a load row, a health change or a gateway's veto. A load row
     /// lends its report's named values for this call alone ([`Signal::Load`]): a stage copies
-    /// out what it keeps (a cell is `Copy`).
+    /// out what it keeps.
     fn on_signal(&self, _signal: &Signal<'_>) {}
 
     /// Whether the stage keeps a number of each rank's report, which a host tells it

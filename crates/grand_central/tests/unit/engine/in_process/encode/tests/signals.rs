@@ -282,7 +282,8 @@ fn a_side_of_an_encode_request_that_reads_no_signal_is_lent_no_cells() {
     }
 }
 
-/// Pair rows keep their positions. Encoder cells must follow the renumbered rows offered to a key.
+/// Prefill 0's class has no encoder, decode 2 alone takes images, and class 2 offers encoders 1
+/// and 3. Pair rows keep their positions; encoder cells follow the rows renumbered for the key.
 #[test]
 fn the_rows_admitted_for_an_encode_requests_items_read_their_own_values() {
     let mut reading = reading(&epd(HELD, [READS; 3]), [3, 3, 4]);

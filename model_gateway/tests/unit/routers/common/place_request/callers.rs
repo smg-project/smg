@@ -23,6 +23,7 @@ use crate::{
     app_context::AppContext,
     config::types::{PolicyConfig, RouterConfig, TenantApiKeyEntry},
     middleware::AuthConfig,
+    observability::logging::test_support::traced_lines_assert,
     routers::{
         common::{placement::tests::engine_on, snapshot::WorkerRegistry},
         gateway::Gateway,
@@ -547,7 +548,7 @@ fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
         let put = policies.put_pushed(engine, &workers, document, spec);
         assert!(put.is_ok(), "the engine's next number");
     }
-    logs_assert(|lines: &[&str]| match out_of_reach(lines).count() {
+    traced_lines_assert(|lines: &[&str]| match out_of_reach(lines).count() {
         2 => Ok(()),
         said => Err(format!(
             "{said} warnings of three specs, two of them cut off"
@@ -564,7 +565,7 @@ fn one_warning_names_every_admission_cut_off() {
         ..RouterConfig::default()
     });
     engine_on(&policies, queued(&["first", "second"], &CUT, 1).1);
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         let said: Vec<_> = out_of_reach(lines).collect();
         match said[..] {
             [line] if line.contains("`first`") && line.contains("`second`") => Ok(()),
@@ -648,7 +649,7 @@ fn only_a_tenant_the_gateway_can_resolve_can_raise_the_band() {
         engine_on(&policies, queued_under(&tenants, &[name], &CUT, 1).1);
         expected.push((name, (!reachable).then_some("above 0")));
     }
-    logs_assert(|lines| check_warnings(lines, expected.iter().copied()));
+    traced_lines_assert(|lines| check_warnings(lines, expected.iter().copied()));
 }
 
 #[test]
@@ -687,7 +688,7 @@ fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
     let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
     assert!(put.is_ok(), "the engine's next number");
     let expected = [("before_reload", Some("above 0")), ("after_reload", None)];
-    logs_assert(|lines| check_warnings(lines, expected));
+    traced_lines_assert(|lines| check_warnings(lines, expected));
 }
 
 #[tokio::test]
@@ -739,7 +740,7 @@ async fn a_pushed_spec_is_checked_against_the_keys_the_routes_serve_with() {
     let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
     assert!(put.is_ok(), "the engine's next number");
     let expected = [("before", Some("above 0")), ("pushed", None)];
-    logs_assert(|lines| check_warnings(lines, expected));
+    traced_lines_assert(|lines| check_warnings(lines, expected));
 }
 
 /// A push can lower the wildcard cap while both queues keep their priorities.
@@ -771,7 +772,7 @@ fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
             rows.push((name, cut, band));
         }
     }
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         for (name, cut, band) in &rows {
             let named = format!("`{name}`");
             let said: Vec<_> = out_of_reach(lines)
@@ -838,5 +839,7 @@ fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
         let spec = AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec");
         policies.callers().read_spec(&spec);
     }
-    logs_assert(|lines| check_warnings(lines, rows.map(|(name, .., reason)| (name, reason))));
+    traced_lines_assert(|lines| {
+        check_warnings(lines, rows.map(|(name, .., reason)| (name, reason)))
+    });
 }

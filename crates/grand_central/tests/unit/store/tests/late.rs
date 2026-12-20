@@ -228,6 +228,7 @@ fn a_dispatch_a_lease_on_file_took_nothing_of_files_no_remembered_lease_over_it(
     let hand = Hand::new(GATEWAY);
     let sent = Said::Dispatched(SENT, end);
     store.hand(&hand, LeaseId(id), sent);
+    // Sent twice on purpose: the lease on file takes nothing of the second dispatch.
     store.hand(&hand, LeaseId(id), sent);
     assert_eq!(store.remembered(), (1, 1), "nothing is filed over it");
     let filed = store.get(GATEWAY, LeaseId(id)).expect("on file");

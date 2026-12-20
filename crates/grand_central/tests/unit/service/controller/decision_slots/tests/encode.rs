@@ -1,4 +1,4 @@
-//! Encode fixtures shared with the frame decision tests.
+//! Encode requests through the deciding threads, and fixtures the frame decision tests share.
 
 use std::sync::atomic::Ordering;
 

@@ -64,8 +64,7 @@ impl SessionSides {
 }
 
 impl SessionRule {
-    /// Whether the rule places a request that states no key of it. No rule in this build does: a
-    /// rule pins and counts a key's requests, and an issued session id is one more key source.
+    /// Whether the rule places a request that states no key of it. No rule in this build does.
     #[inline]
     #[must_use]
     #[expect(
@@ -238,10 +237,8 @@ struct Entry {
     /// a life. A dispatch, move or decode call dated earlier is dropped ([`Entry::predates_life`]).
     /// `0`: no date (an entry a claim, dispatch or stated pin made, or a reader with no instant).
     oldest_reader_micros: u64,
-    /// What the claim of record replaced. Beside its lease's unconfirmed first claim
-    /// ([`ClaimTie::Own`]), the lease's dispatch on one of the two may withdraw the other; after
-    /// the first claim's withdrawal it keeps that slot until a write fronts or appends a pin or the
-    /// pin is put back. One byte of the slot's padding.
+    /// What the claim of record replaced; after a first claim's withdrawal it keeps that slot until
+    /// a write fronts or appends a pin or the pin is put back. One byte of the slot's padding.
     tie: ClaimTie,
     /// Whether another call may have read this life where the dates cannot show it; such a life
     /// gives no room back ([`Entry::gives_room_back`]). One byte of the slot's padding.
@@ -302,7 +299,6 @@ impl Entry {
             pins: [worker, WorkerId(0)],
             expires_at_micros: ends,
             touched_at_micros: read,
-            // Its readers leave no date: the entry gives no room back.
             hidden_reader: true,
             ..Self::default()
         };
@@ -336,7 +332,6 @@ impl Entry {
         };
         self.claim = worker;
         self.leased = leased;
-        // The low 32 bits: the map's slot keeps its size.
         self.claimed_at = at as u32;
         replaced
     }
@@ -403,9 +398,8 @@ impl Entry {
         self.read_under(date);
     }
 
-    /// The entry stays after a withdrawn claim no worker replaced. With no reader's date the dates
-    /// say nothing of earlier readers, so it marks `hidden_reader`: no later call gives its room
-    /// back.
+    /// The entry stays after a withdrawn claim no worker replaced. With no reader's date it marks
+    /// `hidden_reader`: no later call gives its room back.
     fn outlasts_its_claim(&mut self) {
         self.hidden_reader |= self.oldest_reader_micros == 0;
     }
@@ -806,7 +800,6 @@ impl SessionTable {
 
     #[inline]
     fn shard_of(&self, key: u64) -> &Shard {
-        // A power of two of shards, so the mask names one of them.
         &self.shards[(key >> 32) as usize & (self.shards.len() - 1)]
     }
 

@@ -296,8 +296,8 @@ impl Ring {
 #[cfg(feature = "controller")]
 type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
 
-/// The log of one store ([`Event`]s). A reader keeps its place for as long as the ring holds what
-/// follows it.
+/// The last replicated writes of one store ([`Event`]s), each at its position and under its term.
+/// A reader keeps its place for as long as the ring holds what follows it.
 ///
 /// A slot is at most 120 bytes. A membership event's rows stand apart (a replacement has two), 376
 /// bytes a row and its strings: about 0.57 KB an event at a short URL, one model and no label,
@@ -396,11 +396,10 @@ impl Log {
         }
     }
 
-    /// Calls `told` after a write of the watched kinds and after a restart: how a reader of those
+    /// Calls `told` after a write of the watched kinds and after a restart, so a reader of those
     /// kinds learns the log moved without polling. `told` runs under no lock of the log or of the
-    /// store: a store's write is told once the store has let its locks go ([`Journal::released`]),
-    /// so what `told` wakes holds no writer back. It is handed no place, so a telling takes no
-    /// lock of the log: its reader reads the head ([`Log::head`]), which stands at or after each
+    /// store: a write is told once the store has let its locks go ([`Journal::released`]). It is
+    /// handed no place: its reader reads the head ([`Log::head`]), which stands at or after each
     /// write told. Writes that landed together may be told once.
     #[must_use]
     pub fn on_watched(mut self, told: impl Fn() + Send + Sync + 'static) -> Self {
@@ -513,12 +512,11 @@ impl Log {
     /// Whether a reader that another store's history left at `at` continues from it: the log has
     /// that position under that term, so the two share the history before it (the replication
     /// contract's rejoin rule), and every event after it is retained. The log has a place while
-    /// the ring retains its event, and as the place before the ring's oldest event (the place
-    /// before every write until the ring lets its first go). Refused: another term at the
-    /// position, a position past the head or one the log let go, and a position that names no term
-    /// (nobody led term `0`: two stores may each hold a write of their own there, and so may one
-    /// store before and after its process restarts, since a number under no term lives as long as
-    /// the log and no longer).
+    /// the ring retains its event, and as the place before the ring's oldest event. Refused:
+    /// another term at the position, a position past the head or one the log let go, and a
+    /// position that names no term (nobody led term `0`: two stores may each hold a write of
+    /// their own there, and so may one store before and after its process restarts, since a
+    /// number under no term lives as long as the log and no longer).
     pub fn holds(&self, at: Position) -> bool {
         (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
     }
@@ -526,10 +524,10 @@ impl Log {
     /// Whether a standby's log stands behind `at` and may come to hold it by the events it
     /// applies: a place past the head, under a term no lower than the head's, and no further past
     /// the head than the writes the log retains. A leader numbers its writes one after the other
-    /// and its terms never fall, so a later place under a lower term is another history's. A
-    /// leader whose log let go a write after this head restores the standby from a snapshot, and
-    /// the log restarts at another place. A place that names no term is no leader's
-    /// ([`Log::holds`]).
+    /// and its terms never fall, so a later place under a lower term is another history's; a
+    /// place that names no term is no leader's ([`Log::holds`]). A leader whose log let go a
+    /// write after this head restores the standby from a snapshot, and the log restarts at
+    /// another place.
     #[cfg(feature = "controller")]
     pub(crate) fn behind(&self, at: Position) -> bool {
         let head = self.ring.lock().head;
@@ -543,11 +541,10 @@ impl Log {
     }
 
     /// Whether this log's own line of places passed `at` and the ring retains it no more: a place
-    /// under a term, numbered from where the line started up to the ring's floor. The line starts
-    /// at the place before every write, and again at a restart's place: what the log numbered
-    /// before a restart is no part of it. A reader at a passed place followed this history and
-    /// fell behind the ring. A place before the line's start, past the head or under no term is
-    /// not one: it may be another history's, and a place the log cannot tell reads as that. A
+    /// under a term, numbered from where the line started (the place before every write, or the
+    /// last restart's) up to the ring's floor. A reader at a passed place followed this history
+    /// and fell behind the ring. A place before the line's start, past the head or under no term
+    /// is not one: it may be another history's, and a place the log cannot tell reads as that. A
     /// place of another run whose number falls inside the passed range reads as passed: its odds
     /// are that range over the places a run's start is drawn from.
     #[cfg(feature = "controller")]
@@ -556,17 +553,14 @@ impl Log {
         at.term != 0 && (ring.watched.since..ring.watched.floor.seq).contains(&at.seq)
     }
 
-    /// The writes after `after`, oldest first, into `out` (cleared first):
-    /// at most `at_most` and never more than [`Log::BATCH`], and all under
-    /// one term, so a batch splits where the term changed. Nothing when
-    /// none followed.
+    /// The writes after `after`, oldest first, into `out` (cleared first): at most `at_most` and
+    /// never more than [`Log::BATCH`], all under one term, so a batch splits where the term
+    /// changed. Nothing when none followed.
     ///
-    /// `after` is where the reader stands: the place [`Log::holds`]
-    /// accepted or a cut's, then the `at` of the last entry it read.
-    /// [`LogPositionLost`] unless the log has that position under that term and
-    /// retains every event after it: whatever befell the log between two
-    /// reads (the ring let the place go, the log restarted at a snapshot),
-    /// a reader is served the history it stands in or nothing.
+    /// `after` is where the reader stands: the place [`Log::holds`] accepted or a cut's, then the
+    /// `at` of the last entry it read. [`LogPositionLost`] unless the log has that position under
+    /// that term and retains every event after it: whatever befell the log between two reads, a
+    /// reader is served the history it stands in or nothing.
     pub fn read(
         &self,
         after: Position,
