@@ -15,7 +15,7 @@ use tokio::{
 use super::{
     beside_open, fill, held_so_far,
     open::{held_open, ListedEnding, Outcome},
-    page_beside, rebind_open_echoed, Answer, OpenEchoed, OpenEnded, Seen, CHAT, POLL,
+    page_beside, rebind_open_echoed, Answer, OpenEchoed, OpenEnded, OpenListed, Seen, CHAT, POLL,
 };
 use crate::{
     bed::Bed,
@@ -43,6 +43,7 @@ pub(super) struct State<'a, 'b> {
     pub(super) open: &'b mut JoinSet<Result<()>>,
     pub(super) open_ended: &'b OpenEnded,
     pub(super) open_echoed: &'b OpenEchoed,
+    pub(super) open_listed: &'b OpenListed,
     pub(super) own: &'b mut BTreeMap<&'a str, u64>,
     pub(super) held: &'b mut Option<(f64, u64)>,
     pub(super) seen: &'b mut Seen,
@@ -93,6 +94,7 @@ pub(super) async fn run<'a>(
                 ends.to_vec(),
             );
             let echoed = to_gateway.then(|| Arc::clone(state.open_echoed));
+            let track_listed = (to_gateway && !send.held).then(|| Arc::clone(state.open_listed));
             state.open.spawn(async move {
                 let outcome =
                     held_open(name.clone(), number, request, cancel, ends, echoed).await?;
@@ -101,6 +103,11 @@ pub(super) async fn run<'a>(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push((number as u32, ending));
+                    if let Some(all) = track_listed {
+                        all.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((name.clone(), number as u32));
+                    }
                 }
                 let at = started.elapsed();
                 if let Some(slot) = ended

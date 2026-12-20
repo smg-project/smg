@@ -906,3 +906,57 @@ async fn send_ends_does_not_fall_back_to_header_on_malformed_json_or_non_string_
         );
     }
 }
+
+#[tokio::test]
+async fn held_open_records_valid_echoed_id_on_success_and_ignores_invalid_ids() {
+    use std::sync::{Arc, Mutex};
+
+    let client = http::client().unwrap();
+    let echoed: OpenEchoed = Arc::new(Mutex::new(Vec::new()));
+    let body = r#"{"choices":[{"finish_reason":"stop"}]}"#;
+    let valid = writing(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             x-request-id: gw-1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let outcome = held_open(
+        "ok_send".to_string(),
+        0,
+        client.post(&valid),
+        None,
+        Vec::new(),
+        Some(Arc::clone(&echoed)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(
+        *echoed.lock().unwrap(),
+        vec![("ok_send".to_string(), 0, "gw-1".to_string())]
+    );
+
+    let invalid = writing(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             x-request-id: gw 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let outcome = held_open(
+        "ok_send".to_string(),
+        1,
+        client.post(&invalid),
+        None,
+        Vec::new(),
+        Some(Arc::clone(&echoed)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(
+        *echoed.lock().unwrap(),
+        vec![("ok_send".to_string(), 0, "gw-1".to_string())]
+    );
+}
