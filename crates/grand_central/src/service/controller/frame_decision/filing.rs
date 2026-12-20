@@ -467,9 +467,7 @@ pub(crate) fn issue_decode(
 #[inline(never)]
 fn decode_taken(front: Loaded<'_, '_>, lease: &Lease) {
     front.booked_under(lease.generation, |on| {
-        if on.holds() {
-            on.unbook(Key::Lease(lease.id.0), lease_events::DECODE_POOL);
-        }
+        on.unbook(Key::Lease(lease.id.0), lease_events::DECODE_POOL);
     });
 }
 

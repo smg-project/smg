@@ -2074,7 +2074,7 @@ pub(crate) struct Admitted {
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
     /// By request key until lease end, keep the booked part and the amount charged.
-    bookings: booked::Bookings,
+    bookings: booked::LazyBookings,
     columns: Box<[SignalColumn]>,
     untold: Vec<(usize, Arc<DispatchCredit>)>,
     sized: bool,
@@ -2099,6 +2099,14 @@ pub(crate) struct Admitted {
     in_flight_wake: OnceLock<InFlightWake>,
 }
 
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if let Some(bookings) = self.bookings.get().filter(|b| Arc::strong_count(b) > 1) {
+            bookings.clear_auxiliary();
+        }
+    }
+}
+
 impl Admitted {
     pub(crate) fn new(bindings: usize, max_age_micros: u64) -> Self {
         Self {
@@ -2111,7 +2119,7 @@ impl Admitted {
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
-            bookings: booked::Bookings::default(),
+            bookings: booked::LazyBookings::default(),
             columns: Box::default(),
             untold: Vec::new(),
             sized: false,
@@ -2131,6 +2139,14 @@ impl Admitted {
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn bookings(&self) -> &booked::Bookings {
+        self.bookings.table()
+    }
+
+    pub(in crate::engine) fn shared_bookings(&self) -> Arc<booked::Bookings> {
+        Arc::clone(self.bookings.table())
     }
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
