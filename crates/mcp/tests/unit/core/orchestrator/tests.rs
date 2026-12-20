@@ -2712,6 +2712,8 @@ async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
 enum ListToolsOutcome {
     Empty,
     Error(&'static str),
+    Stall,
+    StallOnce,
 }
 
 struct DynamicListServer {
@@ -2728,8 +2730,13 @@ impl DynamicListServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let deletes = Arc::new(AtomicUsize::new(0));
+        let list_calls = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (counted, stopped) = (Arc::clone(&deletes), Arc::clone(&stop));
+        let (counted, calls, stopped) = (
+            Arc::clone(&deletes),
+            Arc::clone(&list_calls),
+            Arc::clone(&stop),
+        );
         thread::spawn(move || {
             for socket in listener.incoming() {
                 let Ok(socket) = socket else { break };
@@ -2737,7 +2744,9 @@ impl DynamicListServer {
                     break;
                 }
                 let counted = Arc::clone(&counted);
-                thread::spawn(move || Self::answer(socket, &counted, outcome));
+                let calls = Arc::clone(&calls);
+                let stopped = Arc::clone(&stopped);
+                thread::spawn(move || Self::answer(socket, &counted, &calls, &stopped, outcome));
             }
         });
         Self {
@@ -2748,7 +2757,28 @@ impl DynamicListServer {
         }
     }
 
-    fn answer(mut socket: std::net::TcpStream, deletes: &AtomicUsize, outcome: ListToolsOutcome) {
+    fn hold_until_closed(socket: &mut std::net::TcpStream, stop: &AtomicBool) {
+        use std::io::{ErrorKind, Read};
+
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut buf = [0u8; 64];
+        while !stop.load(Ordering::Acquire) {
+            match socket.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn answer(
+        mut socket: std::net::TcpStream,
+        deletes: &AtomicUsize,
+        list_calls: &AtomicUsize,
+        stop: &AtomicBool,
+        outcome: ListToolsOutcome,
+    ) {
         use std::io::Write;
 
         let Some((head, body)) = read_http_request(&mut socket) else {
@@ -2804,6 +2834,30 @@ impl DynamicListServer {
                         "error": { "code": -32603, "message": message },
                     }),
                 ),
+                ListToolsOutcome::Stall => {
+                    Self::hold_until_closed(&mut socket, stop);
+                    return;
+                }
+                ListToolsOutcome::StallOnce => {
+                    if list_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                        Self::hold_until_closed(&mut socket, stop);
+                        return;
+                    }
+                    (
+                        "",
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": {
+                                "tools": [{
+                                    "name": "lookup",
+                                    "description": "Dynamic lookup tool",
+                                    "inputSchema": { "type": "object" },
+                                }],
+                            },
+                        }),
+                    )
+                }
             },
             _ => (
                 "",
@@ -3037,4 +3091,183 @@ async fn request_context_add_dynamic_server_holds_tools_lock_across_client_inser
         "dynamic_tools lock was released before dynamic_clients was updated"
     );
     assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-lock".to_string()]);
+}
+
+#[tokio::test]
+async fn connect_dynamic_server_times_out_when_tool_listing_stalls() {
+    let server = DynamicListServer::start(ListToolsOutcome::StallOnce);
+    let mut orchestrator = McpOrchestrator::new_test();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
+
+    let first = timeout(
+        Duration::from_secs(5),
+        orchestrator.connect_dynamic_server(streamable("dyn-stalled", &server.url)),
+    )
+    .await
+    .expect("stalled tools/list must time out at listing bound")
+    .expect("stalled listing returns ConnectedServer with list_error");
+    assert_eq!(
+        first.list_error.as_deref(),
+        Some("the tool listing did not end in time")
+    );
+    assert!(!orchestrator.connection_pool.is_listed(&first.pool_key));
+    assert!(orchestrator
+        .list_tools_for_servers(std::slice::from_ref(&first.server_key))
+        .is_empty());
+
+    let second = timeout(
+        Duration::from_secs(5),
+        orchestrator.connect_dynamic_server(streamable("dyn-stalled", &server.url)),
+    )
+    .await
+    .expect("subsequent connect retries listing")
+    .expect("second listing succeeds");
+    assert_eq!(second.list_error, None);
+    assert!(orchestrator.connection_pool.is_listed(&second.pool_key));
+    let listed = orchestrator.list_tools_for_servers(std::slice::from_ref(&second.server_key));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].tool_name(), "lookup");
+    assert_eq!(listed[0].category, ToolCategory::Dynamic);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_times_out_when_tool_listing_stalls() {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let stalled = DynamicListServer::start(ListToolsOutcome::Stall);
+    let mut orchestrator = McpOrchestrator::new_test();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-timeout",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+
+    let err = timeout(
+        Duration::from_secs(5),
+        ctx.add_dynamic_server(&streamable("dyn-stalled", &stalled.url)),
+    )
+    .await
+    .expect("stalled tools/list must time out at listing bound")
+    .expect_err("stalled tools/list must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-stalled")
+                    && message.contains("the tool listing did not end in time")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(ctx.dynamic_server_keys().is_empty());
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(stalled.deletes.load(Ordering::Acquire), 1);
+
+    ctx.add_dynamic_server(&streamable("dyn-existing", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    let before_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-existing").unwrap());
+    let existing_tool = ctx
+        .list_tools()
+        .into_iter()
+        .find(|entry| entry.server_key() == "dyn-existing")
+        .expect("registered dynamic tool present");
+    assert_eq!(existing_tool.category, ToolCategory::Dynamic);
+
+    let rereg_err = timeout(
+        Duration::from_secs(5),
+        ctx.add_dynamic_server(&streamable("dyn-existing", &stalled.url)),
+    )
+    .await
+    .expect("stalled re-registration must time out at listing bound")
+    .expect_err("stalled re-registration must propagate an error");
+    assert!(
+        matches!(
+            &rereg_err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-existing")
+                    && message.contains("the tool listing did not end in time")
+        ),
+        "unexpected error: {rereg_err:?}"
+    );
+    let after_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-existing").unwrap());
+    assert!(Arc::ptr_eq(&before_client, &after_client));
+    assert!(ctx
+        .list_tools()
+        .iter()
+        .any(|entry| entry.server_key() == "dyn-existing" && entry.tool_name() == "lookup"));
+    assert_eq!(stalled.deletes.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn tools_within_times_out_at_bound_and_tags_category() {
+    use rmcp::{
+        model::{ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig},
+        service::RequestContext,
+        RoleServer, ServerHandler, ServiceExt,
+    };
+
+    struct Silent;
+    impl ServerHandler for Silent {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, rmcp::ErrorData> {
+            std::future::pending().await
+        }
+    }
+
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (silent_server, silent_client) = tokio::join!(Silent.serve(server_io), ().serve(client_io));
+    let (_silent_server, silent_client) = (silent_server.unwrap(), silent_client.unwrap());
+
+    let warnings = Warnings::default();
+    let _default = tracing::subscriber::set_default(warnings.clone());
+    let bound = Duration::from_millis(20);
+    let err = timeout(
+        Duration::from_secs(5),
+        tools_within(bound, &silent_client, "slow-dyn", ToolCategory::Dynamic),
+    )
+    .await
+    .expect("tools_within must end at its bound")
+    .expect_err("stalled tools/list must time out");
+    assert_eq!(err, "the tool listing did not end in time");
+    assert_eq!(
+        *warnings.0.lock(),
+        ["Listing tools from 'slow-dyn' did not end in time"]
+    );
+
+    let pages = Arc::new(AtomicUsize::new(0));
+    let paging = Paging {
+        pages: Arc::clone(&pages),
+        last: Some(1),
+        description_len: 1,
+    };
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (fast_server, fast_client) = tokio::join!(paging.serve(server_io), ().serve(client_io));
+    let (_fast_server, fast_client) = (fast_server.unwrap(), fast_client.unwrap());
+    for category in [ToolCategory::Static, ToolCategory::Dynamic] {
+        pages.store(0, Ordering::SeqCst);
+        let entries = tools_within(Duration::from_secs(5), &fast_client, "fast", category)
+            .await
+            .expect("fast tools/list succeeds");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].category, category);
+    }
 }

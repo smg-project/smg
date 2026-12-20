@@ -115,8 +115,9 @@ async fn tools_within<S: rmcp::service::Service<RoleClient>>(
     bound: Duration,
     client: &RunningService<RoleClient, S>,
     server_key: &str,
+    category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
-    let listing = Box::pin(tools_of(client, server_key, ToolCategory::Static));
+    let listing = Box::pin(tools_of(client, server_key, category));
     match tokio::time::timeout(bound, listing).await {
         Ok(listed) => listed,
         Err(_) => {
@@ -803,10 +804,11 @@ impl StaticConnector {
 
         let key = config.name.as_str();
         let bound = self.listing_bound;
-        let (tools, list_error) = match tools_within(bound, client.as_ref(), key).await {
-            Ok(tools) => (tools, None),
-            Err(message) => (Vec::new(), Some(message)),
-        };
+        let (tools, list_error) =
+            match tools_within(bound, client.as_ref(), key, ToolCategory::Static).await {
+                Ok(tools) => (tools, None),
+                Err(message) => (Vec::new(), Some(message)),
+            };
         let prompts = Box::pin(prompts_of(client.as_ref(), key));
         let prompts = listed_within(bound, prompts, key, "prompts").await;
         let resources = Box::pin(resources_of(client.as_ref(), key));
@@ -939,7 +941,9 @@ impl McpOrchestrator {
                             // When the tool listing fails nothing changes; prompts and resources
                             // are cleared only when their own listing succeeded.
                             let key = request.server_key.as_str();
-                            let Ok(tools) = tools_within(bound, client.as_ref(), key).await
+                            let Ok(tools) =
+                                tools_within(bound, client.as_ref(), key, ToolCategory::Static)
+                                    .await
                             else {
                                 continue;
                             };
@@ -1923,11 +1927,17 @@ impl McpOrchestrator {
             }
         };
 
-        let (entries, list_error) =
-            match tools_of(client.as_ref(), &server_key, ToolCategory::Dynamic).await {
-                Ok(entries) => (entries, None),
-                Err(message) => (Vec::new(), Some(message)),
-            };
+        let (entries, list_error) = match tools_within(
+            self.reconnect_attempt_bound,
+            client.as_ref(),
+            &server_key,
+            ToolCategory::Dynamic,
+        )
+        .await
+        {
+            Ok(entries) => (entries, None),
+            Err(message) => (Vec::new(), Some(message)),
+        };
         let mut names = HashSet::with_capacity(entries.len());
         let mut own: Vec<ToolEntry> = entries
             .iter()
@@ -2166,7 +2176,14 @@ impl<'a> McpRequestContext<'a> {
             .connect_server_impl(config, handler)
             .await?;
 
-        let entries = match tools_of(&client, &config.name, ToolCategory::Dynamic).await {
+        let entries = match tools_within(
+            self.orchestrator.reconnect_attempt_bound,
+            &client,
+            &config.name,
+            ToolCategory::Dynamic,
+        )
+        .await
+        {
             Ok(entries) => entries,
             Err(e) => {
                 if let Err(close_err) = client.cancel().await {
