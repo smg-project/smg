@@ -668,6 +668,8 @@ impl CliArgs {
         Ok(rcf)
     }
 
+    /// Only flags whose raw form never reaches `RouterConfig`: a field it carries is checked by
+    /// `ConfigValidator`, which every construction path runs.
     fn validate_flag_formats(&self) -> ConfigResult<()> {
         let invalid = |field: &str, value: &str, reason: &str| ConfigError::InvalidValue {
             field: field.to_string(),
@@ -1436,6 +1438,8 @@ impl CliArgs {
         }
     }
 
+    /// Phase 2: runs before the configuration is built, so an operator sees what was asked for even
+    /// when it is refused.
     #[expect(
         clippy::print_stdout,
         reason = "pre-logger startup output: the banner and the flags' summary"

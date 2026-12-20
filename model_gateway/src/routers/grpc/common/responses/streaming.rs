@@ -335,6 +335,7 @@ fn serde_error_kind(error: &serde_json::Error) -> &'static str {
     }
 }
 
+/// One tool-call delta of a chat chunk, as the Responses events read it.
 pub struct ToolCallParts<'a> {
     pub index: u32,
     pub id: Option<&'a str>,
@@ -342,9 +343,12 @@ pub struct ToolCallParts<'a> {
     pub arguments: Option<&'a str>,
 }
 
+/// What the Responses events read of one chat chunk: its first choice's delta texts, its tool-call
+/// deltas in order and its finish reason.
 pub trait ChatChunkParts {
     fn reasoning(&self) -> Option<&str>;
     fn content(&self) -> Option<&str>;
+    /// The tool-call delta at position `at` of the delta's list.
     fn tool_call(&self, at: usize) -> Option<ToolCallParts<'_>>;
     fn finish_reason(&self) -> Option<&str>;
 }
@@ -402,6 +406,7 @@ impl ResponseStreamEventEmitter {
         }
     }
 
+    /// Set the original request for including all fields in response.completed.
     pub fn set_original_request(&mut self, request: Arc<ResponsesRequest>) {
         self.background = request.background.unwrap_or(false);
         self.original_request = Some(request);
@@ -437,6 +442,7 @@ impl ResponseStreamEventEmitter {
         seq
     }
 
+    /// `response.created`, the first frame of the stream, sent as [`ResponseCreated`].
     pub async fn send_created(&mut self, tx: &SseSender) -> Result<(), String> {
         let sequence_number = self.next_sequence();
         let event = ResponseCreated {
@@ -466,6 +472,7 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
+    /// The `response.queued` event that follows `response.created` on a background stream.
     pub fn emit_queued(&mut self) -> serde_json::Value {
         json!({
             "type": ResponseEvent::QUEUED,
@@ -479,6 +486,7 @@ impl ResponseStreamEventEmitter {
         })
     }
 
+    /// `response.in_progress`, sent as [`ResponseInProgress`].
     pub async fn send_in_progress(&mut self, tx: &SseSender) -> Result<(), String> {
         let sequence_number = self.next_sequence();
         let event = ResponseInProgress {
@@ -500,6 +508,7 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
+    /// `content_part.added` for the text part, sent as [`ContentPartFrame`] with an empty text.
     pub async fn send_content_part_added(
         &mut self,
         output_index: usize,
@@ -529,6 +538,8 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
+    /// `output_text.done` with the whole accumulated text, sent as [`OutputTextDone`]; the text is
+    /// borrowed, not copied.
     pub async fn send_text_done(
         &mut self,
         output_index: usize,
@@ -555,6 +566,8 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
+    /// `content_part.done` with the whole accumulated text, sent as [`ContentPartFrame`]; the text
+    /// is borrowed, not copied.
     pub async fn send_content_part_done(
         &mut self,
         output_index: usize,
@@ -670,6 +683,8 @@ impl ResponseStreamEventEmitter {
         self.close_tool_call_items(tx).await
     }
 
+    /// Close remaining item event sequences, retaining unfinished wire statuses, and emit exactly
+    /// one terminal event.
     pub async fn emit_terminal(
         &mut self,
         usage: Option<serde_json::Value>,
@@ -701,6 +716,8 @@ impl ResponseStreamEventEmitter {
             .collect()
     }
 
+    /// The list-tools item's `in_progress` event, carrying `item_id` so a client joins it to the
+    /// item's `output_item.added`.
     pub fn emit_mcp_list_tools_in_progress(
         &mut self,
         output_index: usize,
@@ -729,6 +746,8 @@ impl ResponseStreamEventEmitter {
         })
     }
 
+    /// The list-tools item's `failed` event; the error itself is on the done item, not on this
+    /// event.
     pub fn emit_mcp_list_tools_failed(
         &mut self,
         output_index: usize,
@@ -796,6 +815,8 @@ impl ResponseStreamEventEmitter {
         self.emit_tool_event(event_type, output_index, item_id)
     }
 
+    /// Emit the searching/interpreting/generating event; `None` for formats with no intermediate
+    /// phase.
     pub fn emit_tool_call_searching(
         &mut self,
         output_index: usize,
@@ -861,6 +882,8 @@ impl ResponseStreamEventEmitter {
         Cow::Borrowed(item)
     }
 
+    /// Sends the `response.output_item.added` event of `item` under `output_index`, the item
+    /// borrowed into the frame rather than copied.
     pub async fn send_output_item_added(
         &mut self,
         output_index: usize,
@@ -884,6 +907,8 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
+    /// Sends the `response.output_item.done` event of `item` at `output_index`, keeping the item
+    /// in the record when `retain` is set.
     pub async fn send_output_item_done(
         &mut self,
         output_index: usize,
@@ -932,6 +957,8 @@ impl ResponseStreamEventEmitter {
         }
     }
 
+    /// Sends the `response.output_item.done` event of the item [`Self::keep_output_item`] kept at
+    /// `output_index`; an error when nothing is kept there.
     pub async fn send_kept_output_item_done(
         &mut self,
         output_index: usize,
@@ -961,6 +988,8 @@ impl ResponseStreamEventEmitter {
         format!("{}_{}", prefix, Uuid::now_v7().simple())
     }
 
+    /// Allocate next output index and track item, deriving the item-id from `id_prefix` (e.g.
+    /// `"msg"`, `"mcp"`, `"ws"` — without trailing `_`).
     pub fn allocate_output_index_with_prefix(&mut self, id_prefix: &str) -> (usize, String) {
         let index = self.next_output_index;
         self.next_output_index += 1;
@@ -980,6 +1009,8 @@ impl ResponseStreamEventEmitter {
         self.allocate_output_index_with_prefix(kind.id_prefix())
     }
 
+    /// Allocates for a `ResponseFormat`-driven item, falling back to `function_call` (`"fc"`) when
+    /// no format applies; the prefix is read off the format descriptor.
     pub fn allocate_output_index_for_format(
         &mut self,
         response_format: Option<ResponseFormat>,
@@ -1010,6 +1041,7 @@ impl ResponseStreamEventEmitter {
         slots.get_mut(Self::output_slot_at(slots, output_index)?)
     }
 
+    /// Marks the item completed; the terminal event's output holds completed items only.
     pub fn complete_output_item(&mut self, output_index: usize) {
         if let Some(item) = Self::output_slot_mut(&mut self.output_items, output_index) {
             item.status = ItemStatus::Completed;
@@ -1283,6 +1315,8 @@ impl ResponseStreamEventEmitter {
         sent
     }
 
+    /// Process a chunk and emit appropriate events: the reasoning delta, the content delta, the
+    /// tool-call deltas, then the finish, in that order.
     pub async fn process_chunk(
         &mut self,
         chunk: &impl ChatChunkParts,
@@ -1517,6 +1551,8 @@ impl ResponseStreamEventEmitter {
         Ok(())
     }
 
+    /// Send `event` as one frame: its `type` on the `event:` line (`message` when it has none), its
+    /// JSON on the `data:` line, serialized straight into the encoder's buffer.
     pub async fn send_event(
         &mut self,
         event: &serde_json::Value,
@@ -1582,6 +1618,8 @@ impl ResponseStreamEventEmitter {
         Ok(())
     }
 
+    /// One fragment of a call's arguments under `kind` (a function call's event name or an MCP
+    /// call's), sent as [`ArgumentsDelta`].
     pub async fn send_arguments_delta(
         &mut self,
         kind: &'static str,
@@ -1600,6 +1638,8 @@ impl ResponseStreamEventEmitter {
         self.send_typed(kind, &event, tx).await
     }
 
+    /// Sends the list-tools item's events from `output_item.added` to `output_item.done`, with
+    /// `completed` and the tools, or `failed` when the server's listing failed (`error`).
     pub async fn emit_mcp_list_tools_sequence(
         &mut self,
         server_label: &str,

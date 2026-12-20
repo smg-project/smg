@@ -1,5 +1,5 @@
 //! Llama Nemotron: the calls as one JSON list between `<TOOLCALL>` and `</TOOLCALL>`, content
-//! before the list; the thought between `<think>` and `</think>`, which the model writes itself.
+//! before the list; the thought between `<think>` and `</think>`, which the model opens itself.
 
 use crate::format::{CallSyntax, Emits, Format};
 

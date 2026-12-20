@@ -210,7 +210,7 @@ impl LentRing for Stands {
     fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
 }
 
-/// The expected ring position must equal the text the gateway policy asks its own ring for
+/// The expected ring position must be that of the text the gateway policy asks its own ring for
 /// (`model_gateway/src/policies/registry.rs`, `consistent_hashing.rs`).
 #[test]
 fn the_keys_of_a_request_state_where_its_key_stands_on_the_lent_ring() {

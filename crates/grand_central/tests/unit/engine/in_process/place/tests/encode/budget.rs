@@ -20,6 +20,7 @@ impl Picker for Noting {
         out: &mut Targets,
     ) {
         self.0.lock().push(facts.budget_micros);
+        // This millisecond counts against the request, so the next decision gets less.
         thread::sleep(Duration::from_millis(1));
         push_drawn(candidates, kept, out);
     }

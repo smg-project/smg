@@ -120,6 +120,7 @@ async fn turned(host: &Host, peer: &Peer, tickets: &[u64]) {
     timeout(PATIENCE, read).await.expect("the reader took it");
 }
 
+/// Pass a term above the link's floor: one it already reached confirms nothing.
 async fn read_to(host: &Host, term: u64) {
     let read = async {
         while host.link.term_floor() < term {

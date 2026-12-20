@@ -27,6 +27,7 @@ use crate::error::Result;
 /// See `vllm/v1/serial_utils.py` `CUSTOM_TYPE_RAW_VIEW`.
 pub(crate) const CUSTOM_TYPE_RAW_VIEW: i8 = 3;
 
+/// Total number of elements implied by `shape`, or `None` on overflow.
 pub fn checked_numel(shape: &[usize]) -> Option<usize> {
     shape
         .iter()
@@ -75,6 +76,7 @@ where
     MsgpackExtRef((code, ByteSlice(payload))).serialize(serializer)
 }
 
+/// Python ndarray/tensor wire tuple encoded as `(dtype, shape, data)`.
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub struct WireNdArray {
     #[serde(deserialize_with = "deserialize_dtype")]
@@ -113,6 +115,7 @@ where
 }
 
 impl WireNdArray {
+    /// float32 tensor/ndarray backed by native-endian raw-view bytes (no copy).
     pub fn from_f32(shape: Vec<usize>, data: Vec<f32>) -> std::result::Result<Self, String> {
         validate_element_count(&shape, data.len())?;
         Ok(Self::from_raw_bytes(
@@ -122,6 +125,7 @@ impl WireNdArray {
         ))
     }
 
+    /// float16 tensor/ndarray backed by native-endian raw-view bytes (no copy).
     pub fn from_f16(shape: Vec<usize>, data: Vec<f16>) -> std::result::Result<Self, String> {
         validate_element_count(&shape, data.len())?;
         Ok(Self::from_raw_bytes(
@@ -131,6 +135,7 @@ impl WireNdArray {
         ))
     }
 
+    /// bfloat16 tensor/ndarray backed by native-endian raw-view bytes (no copy).
     pub fn from_bf16(shape: Vec<usize>, data: Vec<bf16>) -> std::result::Result<Self, String> {
         validate_element_count(&shape, data.len())?;
         Ok(Self::from_raw_bytes(
@@ -140,6 +145,7 @@ impl WireNdArray {
         ))
     }
 
+    /// int64 tensor/ndarray backed by native-endian raw-view bytes (no copy).
     pub fn from_i64(shape: Vec<usize>, data: Vec<i64>) -> std::result::Result<Self, String> {
         validate_element_count(&shape, data.len())?;
         Ok(Self::from_raw_bytes(
@@ -149,6 +155,7 @@ impl WireNdArray {
         ))
     }
 
+    /// uint32 tensor/ndarray backed by native-endian raw-view bytes (no copy).
     pub fn from_u32(shape: Vec<usize>, data: Vec<u32>) -> std::result::Result<Self, String> {
         validate_element_count(&shape, data.len())?;
         Ok(Self::from_raw_bytes(
@@ -170,6 +177,7 @@ impl WireNdArray {
         })
     }
 
+    /// Build from already-encoded raw-view bytes matching `dtype`/`shape`.
     pub fn from_raw(dtype: impl Into<Cow<'static, str>>, shape: Vec<usize>, data: Vec<u8>) -> Self {
         Self::from_raw_bytes(dtype, shape, Bytes::from(data))
     }
@@ -209,6 +217,7 @@ impl WireNdArray {
         })
     }
 
+    /// Build from an owned immutable raw-view buffer.
     pub fn from_raw_bytes(
         dtype: impl Into<Cow<'static, str>>,
         shape: Vec<usize>,
@@ -234,8 +243,11 @@ fn validate_element_count(shape: &[usize], len: usize) -> std::result::Result<()
     }
 }
 
+/// Same wire shape as [`WireNdArray`]; multimodal payloads use it for tensors.
 pub type WireTensor = WireNdArray;
 
+/// Array/tensor payload inside [`WireNdArray`]: an inline raw-view ext, or a one-based index into
+/// the multipart aux-frame list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireArrayData {
     /// Index of the aux frame holding this array's raw bytes (one-based).
@@ -244,6 +256,7 @@ pub enum WireArrayData {
 }
 
 impl WireArrayData {
+    /// Consume into the inline raw view, if present.
     pub fn into_raw_view(self) -> Option<Bytes> {
         match self {
             Self::RawView(bytes) => Some(bytes),
@@ -251,6 +264,7 @@ impl WireArrayData {
         }
     }
 
+    /// Borrow the inline raw view, if present.
     pub fn as_raw_view(&self) -> Option<&Bytes> {
         match self {
             Self::RawView(bytes) => Some(bytes),
@@ -418,10 +432,16 @@ impl Serialize for WireArrayData {
     }
 }
 
+/// Tensors of at least this many bytes travel as auxiliary frames of the same message, sharing
+/// their [`Bytes`] storage ([`encode_with_aux_frames`]).
 pub const TENSOR_AUX_MIN_BYTES: usize = 32 * 1024;
 
+/// A wire value that carries tensors, implemented by a request payload over its own shape so the
+/// send side can move large tensors into auxiliary frames without knowing that shape.
 pub trait TensorFields {
+    /// Visit every tensor payload, in wire order.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData));
+    /// Visit every tensor payload mutably, in wire order.
     fn for_each_tensor_mut(&mut self, visit: &mut dyn FnMut(&mut WireArrayData));
 }
 
@@ -477,6 +497,7 @@ impl<K, T: TensorFields> TensorFields for BTreeMap<K, T> {
     }
 }
 
+/// Where a payload's tensors go on the wire, decided by one scan before anything is cloned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensorPlacement {
     /// Every tensor stays inline: none reaches [`TENSOR_AUX_MIN_BYTES`], or the payload already
@@ -528,6 +549,7 @@ pub(crate) fn encode_with_aux_frames_by<T: Clone + TensorFields>(
     Ok((encode(&wire)?, frames))
 }
 
+/// A decoded rank-2 array with its dimensions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedArray2<T> {
     pub rows: usize,
@@ -535,6 +557,8 @@ pub struct DecodedArray2<T> {
     pub data: Vec<T>,
 }
 
+/// Resolve an array payload to raw bytes, following an aux-frame index into `frames` (frame 0 is
+/// the primary msgpack, so indices are one-based).
 pub fn resolve_array_bytes(value: WireArrayData, field: &str, frames: &[Bytes]) -> Result<Bytes> {
     match value {
         WireArrayData::RawView(bytes) => Ok(bytes),
@@ -553,6 +577,7 @@ pub fn resolve_array_bytes(value: WireArrayData, field: &str, frames: &[Bytes]) 
     }
 }
 
+/// Validate that `byte_len` matches the shape product times the scalar size.
 pub fn validate_byte_length(
     shape: &[usize],
     byte_len: usize,
@@ -592,6 +617,7 @@ fn decode_array_metadata(
     Ok((shape, bytes, scalar, endianness))
 }
 
+/// Decode a rank-2 integer array (i32/i64) to `u32` rows.
 pub fn decode_array2_u32(
     value: WireNdArray,
     field: &str,
@@ -613,6 +639,7 @@ pub fn decode_array2_u32(
     })
 }
 
+/// Decode a rank-1 integer array (i32/i64) to a `Vec<u32>`.
 pub fn decode_array1_u32(value: WireNdArray, field: &str, frames: &[Bytes]) -> Result<Vec<u32>> {
     let (shape, bytes, scalar, endianness) =
         decode_array_metadata(value, field, frames, &[ScalarType::I32, ScalarType::I64])?;
@@ -625,6 +652,7 @@ pub fn decode_array1_u32(value: WireNdArray, field: &str, frames: &[Bytes]) -> R
     decode_int_as_u32(&bytes, scalar, endianness, field)
 }
 
+/// Decode a rank-2 float32 array.
 pub fn decode_array2_f32(
     value: WireNdArray,
     field: &str,
@@ -646,12 +674,15 @@ pub fn decode_array2_f32(
     })
 }
 
+/// A floating-point tensor decoded to `f32`, flattened in row-major order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedFloatTensor {
     pub shape: Vec<usize>,
     pub data: Vec<f32>,
 }
 
+/// Decode a floating-point tensor of any rank (float32, float16, bfloat16 or float64 elements) to
+/// `f32` values.
 pub fn decode_tensor_f32(
     value: WireNdArray,
     field: &str,

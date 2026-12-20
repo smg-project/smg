@@ -182,6 +182,7 @@ fn a_waiting_start_reads_the_directory_once_its_holder_let_go() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut first = SpecStore::open(dir.path().to_owned()).expect("it opens");
     let waiter = Waiter::held_off(dir.path().to_owned());
+    // Let several retries pass, so a line logged at each retry would show.
     thread::sleep(3 * HELD_PACE);
     first.persist(at(1, YAML), b"first").expect("it persists");
     drop(first);

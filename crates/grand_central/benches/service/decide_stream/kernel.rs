@@ -60,6 +60,7 @@ impl Counter {
         let attr = Attr {
             size: 64,
             config: event,
+            // exclude_kernel and exclude_hv.
             flags: (1 << 5) | (1 << 6),
             ..Attr::default()
         };

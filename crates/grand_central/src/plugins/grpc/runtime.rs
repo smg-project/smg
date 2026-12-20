@@ -575,8 +575,8 @@ impl Lane {
         at
     }
 
-    /// The state is failed before the plugin is told, because the telling reads the host's clock;
-    /// the telling carries the instant the lane's pause runs from.
+    /// The state is failed before the plugin is told, because the telling reads the host's clock,
+    /// which may panic; the telling carries the instant the lane's pause runs from.
     fn fail_and_tell(&self, why: Fault) {
         let said = why.to_string();
         let at = self.fail(why);
@@ -651,6 +651,8 @@ pub(crate) enum Command {
     Hold(Duration, oneshot::Sender<()>),
 }
 
+/// The I/O thread every gRPC plugin of a process shares: a current-thread runtime that owns the
+/// streams, and the clock the breakers read.
 pub struct Runtime {
     decisions: Arc<OpenDecisions>,
     commands: mpsc::UnboundedSender<Command>,
@@ -666,6 +668,7 @@ impl fmt::Debug for Runtime {
 }
 
 impl Runtime {
+    /// The runtime over `decisions`, on the process's monotonic clock.
     pub fn new(decisions: &Arc<OpenDecisions>) -> Result<Arc<Self>, io::Error> {
         let start = Instant::now();
         Self::with_clock(decisions, move || {
@@ -724,6 +727,7 @@ impl Runtime {
         }))
     }
 
+    /// Microseconds on the runtime's clock.
     pub fn now_micros(&self) -> u64 {
         (self.clock)()
     }
@@ -744,6 +748,8 @@ impl Runtime {
         self.commands.send(command).is_ok()
     }
 
+    /// Holds the I/O thread off its work for `hold` and returns once the hold began, so a test can
+    /// stand in for a host that takes the thread's core.
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub fn hold_io(&self, hold: Duration) {

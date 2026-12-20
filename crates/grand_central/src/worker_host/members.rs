@@ -2,6 +2,8 @@ use std::sync::Arc;
 #[cfg(feature = "in-process")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "in-process")]
+use smg_worker::runtime::PoolRoutingSummary;
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
 #[cfg(feature = "in-process")]
@@ -9,27 +11,41 @@ use super::reach::{ListReach, Reach};
 #[cfg(feature = "in-process")]
 use crate::engine::{FixedFacts, LentList, ListCell, Role};
 
-/// The registry constructs a generation under its guard. Read no member and take no lock
-/// there. With `in-process`, defer cutting role lists, facts and reach until first use.
-/// Each list keeps its own cell for the generation's lifetime. Membership changes publish
-/// a new generation with empty cells; [`Generation::again`] shares an initialized cut.
+/// The registry constructs a generation under its guard: take no lock there. With `in-process`
+/// the worker crate builds each role's routing summary there without blocking
+/// ([`PoolRoutingSummary::by_worker_type`]); cutting lists, facts and reach waits for first use.
+/// Each list keeps its own cell for the generation's lifetime. Membership changes publish a new
+/// generation with empty cells; [`Generation::again`] shares the summaries and an initialized cut.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
+    /// One a role, over every member of the role.
     #[cfg(feature = "in-process")]
-    by_role: OnceLock<Arc<Cut>>,
+    summaries: [Option<Arc<PoolRoutingSummary>>; 4],
     #[cfg(feature = "in-process")]
+    by_role: OnceLock<ByRole>,
+}
+
+/// A cut with the cells of one publication of it.
+#[cfg(feature = "in-process")]
+#[derive(Debug)]
+struct ByRole {
+    cut: Arc<Cut>,
     cells: [ListCell; 4],
 }
 
 impl Generation for Members {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        #[cfg(feature = "in-process")]
+        let summaries = PoolRoutingSummary::by_worker_type(&members, |worker_type| {
+            place(Role::from(worker_type))
+        });
         Self {
             members,
             #[cfg(feature = "in-process")]
-            by_role: OnceLock::new(),
+            summaries,
             #[cfg(feature = "in-process")]
-            cells: Default::default(),
+            by_role: OnceLock::new(),
         }
     }
 
@@ -37,13 +53,13 @@ impl Generation for Members {
         Self {
             members: Arc::clone(&self.members),
             #[cfg(feature = "in-process")]
+            summaries: self.summaries.clone(),
+            #[cfg(feature = "in-process")]
             by_role: self
                 .by_role
                 .get()
-                .cloned()
+                .map(|by_role| self.with_cells(Arc::clone(&by_role.cut)))
                 .map_or_else(OnceLock::new, OnceLock::from),
-            #[cfg(feature = "in-process")]
-            cells: Default::default(),
         }
     }
 
@@ -83,22 +99,44 @@ const fn place(role: Role) -> usize {
 }
 
 #[cfg(feature = "in-process")]
+impl ByRole {
+    #[inline]
+    fn lent(&self, at: usize) -> LentList<'_> {
+        LentList {
+            workers: &self.cut.workers[at],
+            cell: &self.cells[at],
+            facts: Some(&self.cut.facts[at]),
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
 impl Members {
+    /// `cut` with an empty cell a role. A role's cell carries the role's summary where the
+    /// cut left no member of the role out: the summary is then of the list's own workers.
+    fn with_cells(&self, cut: Arc<Cut>) -> ByRole {
+        let cells = std::array::from_fn(|at| {
+            let whole = |summary: &&Arc<PoolRoutingSummary>| summary.len() == cut.workers[at].len();
+            ListCell::with_summary(self.summaries[at].as_ref().filter(whole).cloned())
+        });
+        ByRole { cut, cells }
+    }
+
+    #[inline]
+    fn by_role_or_init(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+    ) -> &ByRole {
+        self.by_role
+            .get_or_init(|| self.with_cells(self.cut(&state(&self.members))))
+    }
+
     #[inline]
     pub(super) fn cut_or_init(
         &self,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> &Cut {
-        self.by_role.get_or_init(|| self.cut(&state(&self.members)))
-    }
-
-    #[inline]
-    fn lent_from<'a>(&'a self, cut: &'a Cut, at: usize) -> LentList<'a> {
-        LentList {
-            workers: &cut.workers[at],
-            cell: &self.cells[at],
-            facts: Some(&cut.facts[at]),
-        }
+        &self.by_role_or_init(state).cut
     }
 
     /// `state` must supply one answer per member in registry order; `None` excludes that member.
@@ -108,7 +146,7 @@ impl Members {
         role: Role,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> LentList<'_> {
-        self.lent_from(self.cut_or_init(state), place(role))
+        self.by_role_or_init(state).lent(place(role))
     }
 
     /// One entry per worker in [`Self::lent`] order. The same `state` contract applies.
@@ -126,12 +164,12 @@ impl Members {
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
         before: impl FnOnce() -> Option<Arc<MembersRing>>,
     ) -> &Arc<MembersRing> {
-        let cut = self.cut_or_init(state);
+        let by_role = self.by_role_or_init(state);
         let laid = || {
-            let lists = (0..4).map(|at| self.lent_from(cut, at));
+            let lists = (0..4).map(|at| by_role.lent(at));
             Arc::new(MembersRing::over(lists, before().as_deref()))
         };
-        cut.ring.get_or_init(laid)
+        by_role.cut.ring.get_or_init(laid)
     }
 
     /// Check the count in every build. A short zip would silently omit workers.

@@ -69,7 +69,7 @@ const DIVERT_WINDOW_MICROS: u64 = 2_000_000;
 /// Tokens per block when the document names none: the block size of record of the common engines.
 const DEFAULT_BLOCK_SIZE: u32 = 16;
 
-/// Also the slice's default share at or under which a hit is a miss.
+/// The default match threshold, and the slice's default share at or under which a hit is a miss.
 pub(crate) const DEFAULT_THRESHOLD: f32 = 0.3;
 
 pub(crate) const DEFAULT_WARMUP_SECS: u64 = 60;
@@ -82,6 +82,8 @@ pub(crate) const DEFAULT_WARMUP_THIN_RATIO: f32 = 0.5;
 
 pub(crate) const DEFAULT_WARMUP_DIVERT_EVERY: u64 = 8;
 
+/// The gates the affinity stages of one profile share: the spill gate of `prefix-affinity`, the
+/// fleet KV gate of `kv-pressure`, and the block size a held prefix is priced by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Gates {
@@ -114,6 +116,8 @@ impl Default for Gates {
 }
 
 impl Gates {
+    /// The gates of a profile from the parameters its affinity stages wrote and the view's block
+    /// size.
     pub fn of(
         affinity: Option<&PrefixAffinityParams>,
         kv: Option<&KvPressureParams>,
@@ -393,6 +397,8 @@ fn under_gate(out: &mut [f32], best: u32, proportional: bool) -> u32 {
     ceilings
 }
 
+/// Scores rows under the spill gate above those past it, and among them the deepest prefix match
+/// highest; under the fleet KV gate it scores every row alike.
 #[derive(Debug)]
 pub struct PrefixAffinity<const TEMPERED: bool = false> {
     threshold: f32,
@@ -407,12 +413,15 @@ pub struct PrefixAffinity<const TEMPERED: bool = false> {
 }
 
 impl PrefixAffinity {
+    /// The stage from its parameters and its profile's gates.
     pub fn new(params: &PrefixAffinityParams, gates: Gates) -> Self {
         Self::built(params, gates)
     }
 }
 
 impl PrefixAffinity<true> {
+    /// The stage that draws which holder takes its ceiling by the temperature in `params`, and
+    /// decays a holder's match by its waiting backlog by the decay in `params`.
     pub fn tempered(params: &PrefixAffinityParams, gates: Gates) -> Self {
         Self::built(params, gates)
     }
@@ -1261,6 +1270,8 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
     }
 }
 
+/// The fleet KV gate: its parameters set the gate the profile's affinity stages read, and the stage
+/// itself orders nothing.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct KvPressure;
@@ -1313,6 +1324,7 @@ pub struct WarmupSlice {
 }
 
 impl WarmupSlice {
+    /// The stage from its parameters and its profile's gates.
     pub fn new(params: &WarmupSliceParams, gates: Gates) -> Self {
         Self {
             secs_micros: params

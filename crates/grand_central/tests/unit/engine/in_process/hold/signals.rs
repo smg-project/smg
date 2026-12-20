@@ -145,6 +145,7 @@ async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
 
 #[tokio::test(start_paused = true)]
 async fn the_signals_of_a_load_limit_add_up_in_the_order_of_their_names() {
+    // Added in this list's order the three read a float step under 1.6; in name order, 1.6.
     let metrics = json!([
         { "name": "signal.ahead" },
         { "name": "signal.more", "multiplier": 0.4 },

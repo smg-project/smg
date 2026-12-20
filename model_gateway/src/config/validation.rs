@@ -241,6 +241,7 @@ pub fn unused_credentials_warning(url: &str) -> Option<String> {
     })
 }
 
+/// Collect [`unused_credentials_warning`] results in configured worker URL order.
 pub fn unused_credentials_warnings(mode: &RoutingMode) -> Vec<String> {
     let urls: Vec<&str> = match mode {
         RoutingMode::Regular { worker_urls }
@@ -273,6 +274,7 @@ pub fn unused_credentials_warnings(mode: &RoutingMode) -> Vec<String> {
         .collect()
 }
 
+/// Accepts an encode policy only when it is random, round-robin or consistent hashing.
 pub fn validate_encode_policy(policy: &PolicyConfig) -> ConfigResult<()> {
     match policy {
         PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::ConsistentHashing => Ok(()),
@@ -284,6 +286,7 @@ pub fn validate_encode_policy(policy: &PolicyConfig) -> ConfigResult<()> {
     }
 }
 
+/// Parses a listener's bind host as an IP address, bare or in square brackets.
 pub fn parse_bind_host(host: &str) -> Result<IpAddr, String> {
     let bare = host
         .strip_prefix('[')
@@ -297,6 +300,7 @@ pub fn parse_bind_host(host: &str) -> Result<IpAddr, String> {
     })
 }
 
+/// The socket address of `host`, parsed by [`parse_bind_host`], and `port`.
 pub fn bind_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
     parse_bind_host(host).map(|ip| SocketAddr::new(ip, port))
 }
@@ -311,8 +315,10 @@ pub(crate) fn parse_listen_ip(value: &str) -> Result<IpAddr, String> {
 /// It allows for large hosts and stays the same under cgroup CPU quotas.
 pub const RUNTIME_WORKER_THREADS_CEILING: usize = 4096;
 
+/// The most `runtime_worker_threads` per available CPU that draw no warning.
 pub const RUNTIME_WORKER_THREADS_PER_CPU: usize = 4;
 
+/// A warning when `threads` exceeds [`RUNTIME_WORKER_THREADS_PER_CPU`] times `cpus`, else `None`.
 pub fn runtime_worker_threads_oversubscription(threads: usize, cpus: usize) -> Option<String> {
     let advised = cpus.max(1).saturating_mul(RUNTIME_WORKER_THREADS_PER_CPU);
     (threads > advised).then(|| {
@@ -343,6 +349,7 @@ pub fn dp_minimum_tokens_scheduler_scope_warning(
     })
 }
 
+/// The CPUs this process may use, counting CPU affinity and cgroup quotas; 1 when unknown.
 pub fn available_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }

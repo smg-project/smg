@@ -373,8 +373,8 @@ impl End for &Ended {
     }
 }
 
-/// Counts lie in written order, pass count first, so it lies on the cache line of the lock it is
-/// counted under.
+/// Counts lie in written order, pass count first, so in a [`Shard`], and in a [`State`] of a limit
+/// that states no kind, it lies on the cache line of the lock it is counted under.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 struct Judged<const N: usize> {
@@ -501,7 +501,7 @@ impl<const N: usize> Counters<N> {
     }
 
     /// A table's turn holds the shards it has taken while it waits for each later shard's judgment
-    /// in flight, which keeps that shard while the limits behind it answer.
+    /// in flight, which under an enforcing limit keeps that shard while the limits behind answer.
     fn locked<R>(&self, turn: impl FnOnce() -> R) -> R {
         match self {
             Self::Admission(counter) => {
@@ -548,8 +548,6 @@ impl State {
 pub(crate) struct Limit {
     by: RateLimitBy,
     budget: Budget,
-    /// Whether the limit states an amount of tokens: of every kind
-    /// together, or of one kind ([`Self::counts_tokens`]).
     counts_tokens: bool,
     by_kind: bool,
     enforces: bool,
@@ -654,10 +652,6 @@ impl Limit {
         self.by_kind
     }
 
-    /// Whether the limit states the budget of a part of the input, the uncached or the
-    /// cached: a decision that estimates the cached part of a body charges such a limit by
-    /// the estimate ([`judge_estimated`]). One of the output or the whole input alone reads
-    /// no part of a body.
     pub(crate) fn takes_estimate(&self) -> bool {
         let states = self.budget.states();
         INPUT_PARTS.into_iter().any(|part| states[part as usize])
@@ -732,9 +726,6 @@ impl Limit {
                     return Answer::NoTenant;
                 }
                 let (answer, lacks) = tenants.charge(tenant, &self.budget, tokens, now);
-                // One test for a request that the table charged. Else the table
-                // answers no room with its amount, and otherwise that it is past
-                // its bound.
                 if answer != Answer::Passed {
                     match lacks {
                         Some(amount) => lacked(amount),
@@ -930,10 +921,6 @@ impl Limit {
         }
     }
 
-    /// The upkeep's pass at `now`: a limit by tenant drops every counter
-    /// that has filled again ([`Tenants::sweep`]). A limit by admission
-    /// holds its one counter always, and a limit that was never charged
-    /// has nothing to drop.
     pub(crate) fn sweep(&self, now: u64) {
         match self.state.get().map(|state| &state.counters) {
             Some(Slot::Plain(Counters::Tenants(tenants))) => tenants.sweep(&self.budget, now),

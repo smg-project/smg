@@ -236,8 +236,8 @@ fn shown_key(key: &str) -> String {
     format!("{head:?}... ({} bytes)", key.len())
 }
 
-/// An update that adds no key passes, so a worker over the cap through labels discovered at
-/// registration can still be updated; the queued merge holds the cap again.
+/// An update that does not grow the count passes, so a worker over the cap through labels
+/// discovered at registration can still be updated; the queued merge holds the cap again.
 fn validate_merged_labels(
     existing: &HashMap<String, String>,
     update: &HashMap<String, String>,
@@ -322,6 +322,7 @@ fn discovery_provider(worker: &dyn Worker) -> Option<&String> {
     worker.metadata().spec.labels.get(DISCOVERY_PROVIDER_LABEL)
 }
 
+/// Why a worker admin operation failed; each variant answers with its own HTTP status and code.
 #[derive(Debug)]
 pub enum WorkerServiceError {
     /// Worker with given ID was not found
@@ -486,6 +487,7 @@ impl IntoResponse for WorkerServiceError {
     }
 }
 
+/// Result of creating a worker (async job submission)
 #[derive(Debug)]
 pub struct CreateWorkerResult {
     pub worker_id: WorkerId,
@@ -514,6 +516,7 @@ impl IntoResponse for CreateWorkerResult {
     }
 }
 
+/// Result of deleting a worker (async job submission)
 #[derive(Debug)]
 pub struct DeleteWorkerResult {
     pub worker_id: WorkerId,
@@ -534,6 +537,7 @@ impl IntoResponse for DeleteWorkerResult {
     }
 }
 
+/// Result of updating a worker (async job submission)
 #[derive(Debug)]
 pub struct UpdateWorkerResult {
     pub worker_id: WorkerId,
@@ -590,6 +594,7 @@ impl IntoResponse for ListWorkersResult {
     }
 }
 
+/// A worker's info answered as JSON, with its address redacted.
 pub struct GetWorkerResponse(pub WorkerInfo);
 
 impl IntoResponse for GetWorkerResponse {
@@ -598,6 +603,8 @@ impl IntoResponse for GetWorkerResponse {
     }
 }
 
+/// Serves the admin API's worker requests: validates them, reads the registry and queues the jobs
+/// that register, update and remove workers.
 pub struct WorkerService {
     worker_registry: Arc<WorkerRegistry>,
     job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
@@ -617,6 +624,7 @@ impl WorkerService {
         }
     }
 
+    /// The worker id `raw` names; [`WorkerServiceError::InvalidId`] when `raw` is not a UUID.
     pub fn parse_worker_id(raw: &str) -> Result<WorkerId, WorkerServiceError> {
         uuid::Uuid::parse_str(raw)
             .map(|_| WorkerId::from_string(raw.to_string()))
@@ -653,8 +661,8 @@ impl WorkerService {
         let worker_url = config.url.clone();
         let queue = self.get_job_queue()?;
 
-        // Not while a registration of the URL is in flight: its id may never reach the ranks found,
-        // so that POST is told to poll here, not at the claim below.
+        // A rank found by URL answers for the group, but not while a registration of the URL is in
+        // flight: one that ended before the claim below would admit this POST over its ranks.
         let live = match self
             .worker_registry
             .get_id_by_url_or_reservation(&worker_url)
@@ -743,6 +751,7 @@ impl WorkerService {
         }
     }
 
+    /// Replace a worker by ID (full replace, re-runs registration workflow)
     pub async fn replace_worker(
         &self,
         worker_id_raw: &str,
@@ -756,8 +765,8 @@ impl WorkerService {
                 .ok_or_else(|| WorkerServiceError::NotFound {
                     worker_id: worker_id_raw.to_string(),
                 })?;
-        // Checked before the body is read: a discovered worker's own spec sent back carries the
-        // reserved labels, and the useful answer is where to make the change.
+        // Checked before the body is validated: a discovered worker's own spec sent back carries
+        // the reserved labels, and the useful answer is where to make the change.
         refuse_discovery_owned(existing.as_ref())?;
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
@@ -908,6 +917,7 @@ impl WorkerService {
         })
     }
 
+    /// Delete a worker by ID (submits async job)
     pub async fn delete_worker(
         &self,
         worker_id_raw: &str,
@@ -975,6 +985,7 @@ impl WorkerService {
             .map_err(|why| bad_request(why.to_owned()))
     }
 
+    /// Update a worker by ID (submits async job)
     pub async fn update_worker(
         &self,
         worker_id_raw: &str,

@@ -1020,8 +1020,9 @@ fn inject_kv_bootstrap_room(
     );
 }
 
-/// Draw in `0..bound`; for `RoomResidue`, `room % dp_size` equals the selected rank, which the
-/// engine uses for placement, so do not shard on the low bits.
+/// Draw in `0..bound`; for `RoomResidue` with a valid rank and `1 < dp_size < bound`,
+/// `room % dp_size` equals the selected rank, which the engine uses for placement, so do not
+/// shard on the low bits.
 pub(super) fn mint_room(dp_placement: DpPlacement, worker: &Arc<dyn Worker>, bound: i64) -> i64 {
     match (dp_placement, worker.dp_rank(), worker.dp_size()) {
         (DpPlacement::RoomResidue, Some(rank), Some(dp))

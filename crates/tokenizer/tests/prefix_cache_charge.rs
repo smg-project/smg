@@ -1,8 +1,4 @@
-//! What the prefix cache charges its budget against what it keeps. An entry
-//! keeps the ids of its prefix and a few fixed-size records; the text the
-//! prefix covers is hashed and never stored, so it is no part of the charge.
-//! A separate executable with one case, so the allocator's count of live
-//! bytes is the cache's own.
+//! A separate executable with one case, so the allocator's count of live bytes is the cache's own.
 
 mod common;
 
@@ -19,8 +15,6 @@ static GLOBAL: Counting = Counting;
 
 const TURN_END: &str = "<|im_end|>";
 
-/// One conversation of about 8 KiB whose only boundary ends its long turn:
-/// a miss seeds one prefix entry of several thousand ids for it.
 fn conversation(k: usize) -> String {
     let turn: String = (0..330)
         .map(|word| format!("talk{k}about{word} the hello "))
@@ -45,9 +39,6 @@ fn the_prefix_cache_charges_its_budget_what_its_entries_keep() {
         )
     };
     let texts: Vec<String> = (0..16).map(conversation).collect();
-    // Every word through the library's own word cache and every buffer the
-    // cached path sets up once on this thread, on a cache that is dropped:
-    // what stays live below is what the measured cache keeps.
     let warm = prefix_cached();
     for text in &texts {
         warm.encode(text, false).expect("the warm-up encode");

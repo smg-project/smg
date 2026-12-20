@@ -7,6 +7,7 @@ use std::sync::{
 
 use tokio::sync::Mutex;
 
+/// Runs calls one at a time, with a bounded number of calls let in to wait for their turn.
 #[derive(Debug)]
 pub struct SerialTurn {
     waiting: usize,
@@ -15,6 +16,7 @@ pub struct SerialTurn {
 }
 
 impl SerialTurn {
+    /// One running call and at most `waiting` calls awaiting their turn.
     pub fn new(waiting: usize) -> Self {
         Self {
             waiting,
@@ -29,7 +31,7 @@ impl SerialTurn {
         self.take_with(|| ()).await
     }
 
-    /// The callback also runs when a waiting caller leaves as the last place given back.
+    /// `out` runs if this place is the last given back, also when its caller leaves while waiting.
     pub(crate) async fn take_with<Out: FnOnce() + Send + 'static>(
         &self,
         out: Out,

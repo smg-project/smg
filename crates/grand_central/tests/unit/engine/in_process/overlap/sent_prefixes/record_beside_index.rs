@@ -326,6 +326,7 @@ fn an_empty_index_write_keeps_the_predicted_worker_named() {
     let index = index.expect("the index");
     let prefills = Bed::new(affinity, paired(), 2);
     let other = prompt(9_000, 1);
+    // Worker 1's block keeps the index nonempty, so each step reads it.
     store(&index, 1, &hashes_of(&other));
     let asked = prompt(1_000, 4);
     let facts = request(&asked, 7, NOW);

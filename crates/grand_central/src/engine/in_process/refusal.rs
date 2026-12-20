@@ -10,6 +10,7 @@ use crate::{
     engine::{decision::LimitAmount, framework::limits::AMOUNTS, view::RequestFacts},
 };
 
+/// Shared HTTP status and headers for a rate limit or scheduler refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusalBlock(Arc<Stated>);
 
@@ -40,6 +41,7 @@ impl RefusalBlock {
         self.0.status
     }
 
+    /// Headers in name order, ready to clone into a header map without copying bytes.
     #[must_use]
     pub fn headers(&self) -> &[(HeaderName, HeaderValue)] {
         &self.0.headers
@@ -162,7 +164,8 @@ impl Refusals {
     }
 
     /// Validation requires enforced limits in one admission to agree on status and headers for a
-    /// shared amount, so the first match suffices; without an amount, all must agree.
+    /// shared amount, so the first match suffices; without an amount, a block serves only where
+    /// all agree.
     fn of_limit(&self, binding: Option<u32>, amount: Option<LimitAmount>) -> RefusalBlock {
         let limits = self.at(binding).map_or(&[][..], |blocks| &blocks.limits);
         let found = match amount {

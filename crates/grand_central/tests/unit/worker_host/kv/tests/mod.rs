@@ -146,8 +146,8 @@ fn parked<T>(sink: &KvAdapter, openings: &[&std::thread::ScopedJoinHandle<'_, T>
     false
 }
 
-/// One that does not end is let go by the case itself: the row's entry is forgotten and the waiters
-/// are woken by hand.
+/// An opening that does not end within ten seconds is let go: its row's entry is forgotten and the
+/// waiters are woken.
 fn woken<T>(
     sink: &KvAdapter,
     row: WorkerId,

@@ -119,6 +119,7 @@ async fn a_wait_for_a_synced_standby_ends_unmet_where_the_lead_is_over() {
         let (replication, term, wait) = (replication.clone(), leader.term, FIVE_SECONDS);
         async move { replication.synced_standby(term, "", wait).await.is_ok() }
     });
+    // The wait takes its first look and sleeps, so the lead ends under a sleeping wait.
     tokio::task::yield_now().await;
     let released = leader.elector.step_down(None, Instant::now());
     assert!(released.expect("the release"));

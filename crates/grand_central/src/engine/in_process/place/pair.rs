@@ -1,6 +1,5 @@
 //! A pair's request placed: one decision over its caller's two lists, taking the first target both
-//! of whose workers can be sent to; where none holds, the request's rule is asked and the call
-//! decides again.
+//! of whose workers can be sent to.
 
 use std::{
     cell::Cell,

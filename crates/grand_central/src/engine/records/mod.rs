@@ -63,13 +63,15 @@ pub fn worker_id(worker: &dyn Worker) -> WorkerId {
     WorkerId::from_address(worker.url())
 }
 
+/// The data-parallel rank `worker`'s registration states, `0` where it states none.
 #[must_use]
 pub fn worker_rank(worker: &dyn Worker) -> u16 {
     u16::try_from(worker.dp_rank().unwrap_or(0)).unwrap_or(u16::MAX)
 }
 
-/// Instants are microseconds since the origin, which stands an hour before the clock was made, so a
-/// report sampled before the engine started keeps an instant of its own.
+/// Instants are microseconds since the origin, which [`Self::new`] sets an hour back where the
+/// host's clock reaches that far, so a report sampled before the engine started keeps an instant of
+/// its own.
 #[derive(Debug)]
 pub struct DecisionClock {
     origin: Instant,
@@ -77,6 +79,8 @@ pub struct DecisionClock {
 }
 
 impl DecisionClock {
+    /// A clock whose origin is an hour before now, or now where the host's clock does not reach
+    /// back that far.
     #[must_use]
     pub fn new() -> Self {
         let now = Instant::now();
@@ -99,6 +103,7 @@ impl DecisionClock {
         }
     }
 
+    /// Microseconds from this clock's origin to `at`, saturating at both ends.
     #[must_use]
     pub fn micros(&self, at: Instant) -> u64 {
         u64::try_from(at.saturating_duration_since(self.origin).as_micros()).unwrap_or(u64::MAX)
@@ -127,6 +132,8 @@ pub(crate) trait WorkerVerdict: std::fmt::Debug + Send + Sync {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool>;
 }
 
+/// What one decision reads the live half of its records from: its instant on the engine's clock,
+/// the load snapshot, and the request's session key where a stage counts its requests.
 #[derive(Clone, Copy, Debug)]
 pub struct Live<'a> {
     clock: &'a DecisionClock,
@@ -195,6 +202,8 @@ impl<'a> Live<'a> {
         self
     }
 
+    /// The reads of one decision at `now` on `clock` under `engine`'s spec, with reports from
+    /// `loads` and `session_key` as the name the request's key is counted under on a worker object.
     #[must_use]
     pub fn at(
         engine: &Engine,
@@ -253,7 +262,8 @@ impl<'a> Live<'a> {
     }
 
     /// The word is read here, before any list asks its workers under it and before any record is
-    /// written.
+    /// written. `stand` must say every list of the decision stands under it and no veto is stated
+    /// beside the rows: rows at rest are written ready.
     #[must_use]
     pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
         Self {
@@ -315,6 +325,7 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// The decision's instant on the engine's clock, as the request's facts carry it.
     #[must_use]
     pub fn now_micros(&self) -> u64 {
         self.now_micros
@@ -597,6 +608,8 @@ struct Cut {
 
 type Held = Guard<Option<Arc<Reported>>>;
 
+/// One list of worker objects as the engine reads it: records built once per membership, and the
+/// list's reports as one load snapshot holds them.
 #[derive(Debug)]
 pub struct PoolRecords {
     fixed: Box<[Candidate]>,
@@ -628,16 +641,20 @@ pub struct PoolRecords {
     no_draw_before: AtomicU64,
     whole_key: u64,
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
-    /// Empty where a worker is not the worker crate's own type or keeps no state.
+    /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
 }
 
 impl PoolRecords {
+    /// The records of `workers` under `spec` on `clock`, with no fixed facts given beyond each
+    /// worker object.
     #[must_use]
     pub fn new(workers: &[Arc<dyn Worker>], spec: &AppliedSpec, clock: &DecisionClock) -> Self {
         Self::with_fixed_facts(workers, spec, clock, |_| FixedFacts::default())
     }
 
+    /// Like [`Self::new`], with each worker's [`FixedFacts`] taken from `facts_of`, called once per
+    /// worker.
     #[must_use]
     pub fn with_fixed_facts(
         workers: &[Arc<dyn Worker>],
@@ -712,6 +729,7 @@ impl PoolRecords {
         let states: Option<Box<[Arc<WorkerRuntime>]>> = workers
             .iter()
             .map(|worker| {
+                // Not `as_any`: a host's type around a worker of the crate's keeps its own count.
                 let object: &dyn Any = &**worker;
                 object.downcast_ref::<BasicWorker>()?.runtime_state()
             })
@@ -854,6 +872,7 @@ impl PoolRecords {
             .store(word << 8 | Self::LOST_SKIPS, Ordering::Release);
     }
 
+    /// How many workers the list holds.
     #[must_use]
     pub fn len(&self) -> usize {
         self.fixed.len()
@@ -868,6 +887,8 @@ impl PoolRecords {
         self.regular
     }
 
+    /// Each worker's id, by its place in the list: the one its program stated ([`FixedFacts::id`]),
+    /// or the fingerprint of its address ([`worker_id`]).
     #[must_use]
     pub fn ids(&self) -> &[WorkerId] {
         &self.ids
@@ -940,6 +961,8 @@ impl PoolRecords {
         engines.rows(row.engine as usize)
     }
 
+    /// The fixed half of each worker's record, by its place in the list, with every live field at
+    /// rest.
     #[must_use]
     pub fn fixed(&self) -> &[Candidate] {
         &self.fixed
@@ -950,6 +973,8 @@ impl PoolRecords {
         self.demand_facts.as_deref().unwrap_or_default()
     }
 
+    /// Writes into `kept` the places whose worker meets `demands`, of every place or of `among`
+    /// alone, in order; `None` where every worker judged meets them, else the demand that failed.
     pub fn meeting(
         &self,
         demands: Demands,
@@ -1071,11 +1096,14 @@ impl PoolRecords {
         Some((&cut.places, cut.key))
     }
 
+    /// The generation of the spec the records were read under.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
+    /// How many times the list's reports were converted so far: once for each load snapshot a
+    /// decision wrote every record under ([`Self::write`]) or the list's draws paid for.
     #[must_use]
     pub fn conversions(&self) -> u64 {
         self.conversions.load(Ordering::Relaxed)
@@ -1116,8 +1144,8 @@ impl PoolRecords {
         }
     }
 
-    /// The pair class, the two admission bits and the session key's pin are left for the caller to
-    /// write.
+    /// The pair class (zero), the two admission bits (open) and the session key's pin are left
+    /// for a caller that holds them to write.
     #[inline]
     pub fn write<'a, 'f>(
         &'f self,
@@ -1133,6 +1161,8 @@ impl PoolRecords {
         }
     }
 
+    /// Rows that stand keep the last decision's pair class and admission bits, so the caller
+    /// stamps every row after this call.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn write_kept<'a, 'f>(
@@ -1478,6 +1508,8 @@ impl PoolRecords {
         }
     }
 
+    /// The record [`Self::write`] would write at `position` for one decision, `None` past the end
+    /// of the list; for a caller that reads a few workers and not the whole list.
     #[must_use]
     pub fn read(
         &self,
@@ -1761,7 +1793,8 @@ struct Standing {
     /// list's fixed rows or its rows of one snapshot. None where no rows
     /// stand.
     source: Option<NonZeroU64>,
-    /// A decision that reads neither count is handed zero in both, which only the copy puts back.
+    /// With `sessions`, which session counts the rows carry: a decision that reads neither is
+    /// handed zero in both, which only the copy puts back.
     keyed: bool,
     sessions: bool,
 }

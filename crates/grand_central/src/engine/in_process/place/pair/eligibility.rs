@@ -38,7 +38,7 @@ pub(super) fn ruled<'a>(
 }
 
 /// With three lists a hard demand makes the pair's pools partial, and the gateway's encode filter
-/// can leave a different set, so the pair cannot judge that shed from the demand alone.
+/// can leave a different set, so the pair cannot judge a shed from the demand alone.
 pub(super) fn demands_alone(request: &PlaceRequest<'_>) -> Demands {
     if demanding_alone(request) {
         request.demands

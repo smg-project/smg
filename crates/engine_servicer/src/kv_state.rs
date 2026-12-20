@@ -16,6 +16,8 @@ use crate::kv_wire::MAIN_ATTENTION_KINDS;
 /// rebuilds the counts the gateway would hold.
 pub const COPIES_CAP: u32 = 8;
 
+/// The most blocks a snapshot chunk holds, doubled while a rank would get more chunks than it has
+/// sequences to number them.
 pub const CHUNK_BLOCKS: usize = 2_048;
 
 /// Keeps a chunk under the 4 MiB a tonic client decodes by default, with room for framing at any
@@ -166,6 +168,8 @@ impl RankBlocks {
         self.slots[slot as usize].as_mut()
     }
 
+    /// Call before any change to `slot`, so a stepped copy that has not reached it reads its value
+    /// at the cut.
     fn keep_for_copies(&mut self, slot: u32) {
         let at = slot as usize;
         for log in &mut self.copying {
@@ -222,11 +226,12 @@ pub(crate) struct StateCounts {
     pub cleared: u64,
 }
 
+/// The engine's live blocks per rank, as the relayed stream describes them.
 #[derive(Default)]
 pub struct LiveState {
     ranks: BTreeMap<Option<i32>, RankBlocks>,
-    /// Learned from the stores (which name the kind) for the removals (which do not); kept across a
-    /// clear because the groups describe the model.
+    /// Learned from the stores (which name the kind) for the removals (which do not); kept when a
+    /// rank is cleared because the groups describe the model.
     groups: HashMap<(Option<i32>, u32), bool>,
     last_tail: Option<Arc<StoredTail>>,
     order: u64,
@@ -255,6 +260,7 @@ impl LiveState {
         Self::default()
     }
 
+    /// Fold one normalized batch into the state.
     pub fn apply(&mut self, batch: &common::KvEventBatch) {
         for event in &batch.events {
             match &event.data {
@@ -279,8 +285,8 @@ impl LiveState {
         tail
     }
 
-    /// A store names its kind and teaches the group; a removal follows what the group taught; a
-    /// group never seen, or no group, is the main lane.
+    /// A store names its kind and teaches the group; a removal, or a store without a kind, follows
+    /// what the group taught; a group never seen, or no group, is the main lane.
     fn lane_of(&mut self, rank: Option<i32>, group_idx: Option<u32>, kind: Option<&str>) -> u32 {
         let Some(group) = group_idx else {
             return MAIN_LANE;
@@ -402,6 +408,7 @@ impl LiveState {
         }
     }
 
+    /// Drops every live block and every learned group, as after a publisher restart.
     pub fn clear(&mut self) {
         for (rank, blocks) in std::mem::take(&mut self.ranks) {
             self.detach(rank, blocks);
@@ -411,14 +418,17 @@ impl LiveState {
         self.blocks = 0;
     }
 
+    /// Live `(rank, tier, lane, hash)` entries.
     pub fn entries(&self) -> usize {
         self.ranks.values().map(RankBlocks::len).sum()
     }
 
+    /// Live physical copies.
     pub fn blocks(&self) -> u64 {
         self.blocks
     }
 
+    /// Ranks holding at least one block.
     pub fn ranks(&self) -> usize {
         self.ranks.values().filter(|rank| !rank.is_empty()).count()
     }
@@ -427,6 +437,7 @@ impl LiveState {
         &self.counts
     }
 
+    /// Live copies of `hash` on `tier` for `rank`, on the main lane.
     pub fn copies(&self, rank: Option<i32>, tier: KvCacheTier, hash: i64) -> u32 {
         self.ranks
             .get(&rank)
@@ -445,6 +456,7 @@ impl LiveState {
             .map_or(0, |entry| entry.copies)
     }
 
+    /// The live set as it stands: the per-block records shared, nothing copied.
     pub fn snapshot(&self) -> Snapshot {
         let ranks = self
             .ranks
@@ -565,7 +577,7 @@ impl LiveState {
         }
     }
 
-    /// Returned for the caller to drop outside its lock.
+    /// What it releases for `copy` is returned for the caller to drop outside its lock.
     pub(crate) fn abandon_snapshot(&mut self, copy: &SnapshotCopy) -> Retired {
         let mut retired = Retired::default();
         for blocks in self
@@ -626,6 +638,7 @@ pub(crate) struct SnapshotEntry {
     pub(crate) copies: u32,
 }
 
+/// The live set at one point of the stream, unordered.
 pub struct Snapshot {
     pub(crate) ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
     pub(crate) blocks: u64,
@@ -645,6 +658,7 @@ pub struct RankCut {
     pub unknown_before: u64,
 }
 
+/// A snapshot ordered and cut into the batches a subscriber receives, built lazily chunk by chunk.
 pub struct SnapshotChunks {
     ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)>,
     cuts: Vec<(usize, usize, usize)>,
@@ -735,6 +749,8 @@ impl SnapshotChunks {
         }
     }
 
+    /// [`Self::new`] with one cut for every rank: a state whose ranks all stand at `through` with
+    /// `unknown_before` sequences before the record.
     pub fn at(snapshot: Snapshot, through: u64, timestamp: f64, unknown_before: u64) -> Self {
         let cut = RankCut {
             through,
@@ -749,10 +765,12 @@ impl SnapshotChunks {
         Self::new(snapshot, &cuts, timestamp)
     }
 
+    /// Chunks in the snapshot (at least one: the clear).
     pub fn chunk_count(&self) -> u32 {
         self.count
     }
 
+    /// Physical copies in the snapshot.
     pub fn blocks(&self) -> u64 {
         self.blocks
     }

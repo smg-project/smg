@@ -987,6 +987,61 @@ fn from_workers_builds_summary_for_basic_workers_and_rejects_empty_or_custom() {
 }
 
 #[test]
+fn by_worker_type_builds_one_summary_a_part() {
+    use crate::test_support::without_runtime_state;
+
+    let of_type = |url: &str, worker_type| -> Arc<dyn Worker> {
+        let builder = BasicWorkerBuilder::new(url).worker_type(worker_type);
+        let worker = Arc::new(builder.health_config(no_health_check()).build());
+        worker.set_status(WorkerStatus::Ready);
+        worker
+    };
+    let first = of_type("http://bt-regular-1:8000", WorkerType::Regular);
+    let second = of_type("http://bt-regular-2:8000", WorkerType::Regular);
+    let prefill = of_type("http://bt-prefill:8000", WorkerType::Prefill);
+    let decode = of_type("http://bt-decode:8000", WorkerType::Decode);
+    let workers = [
+        Arc::clone(&first),
+        Arc::clone(&prefill),
+        without_runtime_state(Arc::clone(&decode)),
+        Arc::clone(&second),
+    ];
+    let part_of = |worker_type| match worker_type {
+        WorkerType::Regular => 0,
+        WorkerType::Prefill => 1,
+        WorkerType::Decode => 2,
+        WorkerType::Encode => 3,
+    };
+    let attached = |worker: &Arc<dyn Worker>| {
+        let state = worker.runtime_state().expect("basic worker runtime");
+        state.live_routing_summary_count()
+    };
+
+    let [regulars, prefills, decodes, encoders] =
+        PoolRoutingSummary::by_worker_type(&workers, part_of);
+    let regulars = regulars.expect("the regular workers' summary");
+    let prefills = prefills.expect("the prefill's summary");
+    assert_eq!((regulars.len(), prefills.len()), (2, 1));
+    assert!(decodes.is_none(), "a part with a custom worker");
+    assert!(encoders.is_none(), "a part with no worker");
+    let counts = [&first, &second, &prefill, &decode].map(attached);
+    assert_eq!(counts, [1, 1, 1, 0], "one summary a worker of a part");
+
+    // Each summary follows its own part's workers.
+    assert!(regulars.all_available() && prefills.all_available());
+    assert!(second.set_overloaded(true));
+    assert!(!regulars.all_available() && prefills.all_available());
+    assert!(second.set_overloaded(false));
+    drop((regulars, prefills));
+
+    // A type whose part is past the last is in no summary.
+    let [regulars, prefills] = PoolRoutingSummary::by_worker_type(&workers, part_of);
+    let lens = [regulars, prefills].map(|part| part.map(|summary| summary.len()));
+    assert_eq!(lens, [Some(2), Some(1)]);
+    assert_eq!(attached(&decode), 0);
+}
+
+#[test]
 fn snapshot_attachment_does_not_block_behind_routing_state_update() {
     use std::sync::mpsc;
 

@@ -394,9 +394,9 @@ fn fill_record(record: &mut CellRecord, loaded: bool, m: &Measured, gateway_log:
     record.warnings = bad;
 }
 
-/// The allocator's counters are exit totals, so the idle cell's totals are subtracted whole; the
-/// remainder is the idle rate times the difference of the cells' lives, equal on both sides of an
-/// A/B.
+/// The allocator's counters are exit totals, so the idle cell's totals are subtracted whole; what
+/// stays beside the requests' own is the idle rate times the difference of the cells' lives, equal
+/// on both sides of an A/B.
 pub fn per_request(c: &CellRecord, idle: Option<&CellRecord>) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
     if c.sent == 0 {
@@ -610,6 +610,7 @@ pub fn write_outputs(
             "gateway-perf: {} cell warning(s); the run did not measure what it should",
             warnings.len()
         );
+        // 2, never the gate's 1: the gateway-perf workflow reads 2 as a run that measured nothing.
         return Ok(2);
     }
     Ok(rc)

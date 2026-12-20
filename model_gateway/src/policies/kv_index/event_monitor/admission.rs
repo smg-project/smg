@@ -29,7 +29,7 @@ pub(super) struct WorkerStreamState {
     pub(super) index: WorkerIndexState<WorkerBlocks>,
     pub(super) snapshot: Option<SnapshotProgress>,
     /// On a standalone row only this rank's batches (and unranked ones) enter or clear `index`; on
-    /// a shared row every batch routes to `dp_rank.unwrap_or(0)`.
+    /// a shared row every batch routes to the target of `dp_rank.unwrap_or(0)`, if attached.
     pub(super) rank: Option<i32>,
     pub(super) saw_unranked: bool,
     pub(super) targets: Option<HashMap<i32, RankTarget>>,

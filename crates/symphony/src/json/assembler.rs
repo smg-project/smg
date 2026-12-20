@@ -1,5 +1,6 @@
 //! Turns a tool-call object's JSON, arriving in pieces, into one call's events; argument fragments
-//! are the model's own bytes and are never revised.
+//! are never revised and are the model's bytes, but for `{}` where no arguments came and a raw
+//! control character inside a string, written as its escape.
 
 use crate::{
     event::{CallEnd, Event, Events, MalformedReason, Text},
@@ -15,6 +16,7 @@ const FIRST_PIECE: usize = 1024;
 
 const FIRST_ROOM: usize = 256;
 
+/// The events of one tool call, from the bytes of its object.
 #[derive(Clone, Debug)]
 pub struct Assembler {
     index: u32,
@@ -33,6 +35,7 @@ pub struct Assembler {
 }
 
 impl Assembler {
+    /// An assembler for the call at `index` with the id the format minted for it.
     pub fn new(index: u32, id: impl Into<String>) -> Self {
         Self {
             index,
@@ -58,17 +61,23 @@ impl Assembler {
         self.fragments.refused()
     }
 
+    /// The object ends where its bytes stop being a call's object, its arguments and other members'
+    /// values judged as JSON (see [`Self::refused_tail`]).
     pub fn ending_where_refused(mut self) -> Self {
         self.ends_where_refused = true;
         self.scanner = std::mem::take(&mut self.scanner).judging_values();
         self
     }
 
+    /// The object names the call at the key `name` alone and holds its arguments at the key
+    /// `arguments` alone, as the shape of an envelope names them.
     pub fn keyed(mut self, name: &str, arguments: &str) -> Self {
         self.scanner = std::mem::take(&mut self.scanner).keyed(name, arguments);
         self
     }
 
+    /// Whether the object ended where its arguments stopped being a JSON prefix: it ends there
+    /// ([`Self::ending_where_refused`]), and they did.
     pub fn ended_where_refused(&self) -> bool {
         self.ends_where_refused && self.fragments.refused()
     }
@@ -79,8 +88,8 @@ impl Assembler {
             .filter(|_| self.ends_where_refused)
     }
 
-    /// The bytes from where the object ended are handed back once, with the character before them,
-    /// for the caller to read as what follows the arguments; `None` otherwise.
+    /// For an object that ended where refused: the bytes from there on, handed back once with the
+    /// character before them, for the caller to read as what follows the arguments; else `None`.
     pub fn refused_tail(&mut self) -> Option<(String, Option<char>)> {
         let at = self.ended_at.take()?;
         let tail = self.text.split_off(at);
@@ -88,6 +97,8 @@ impl Assembler {
         Some((tail, before))
     }
 
+    /// Whether the object has closed, as a call or as an object that named none; `feed` takes
+    /// nothing after that.
     pub fn done(&self) -> bool {
         self.done
     }
@@ -98,8 +109,8 @@ impl Assembler {
         self.started
     }
 
-    /// Returns how many of the bytes the object took: all before the close, up to the closing brace
-    /// in the piece that carries it, none after it.
+    /// Returns how many of the bytes the object took: all before the close (maybe fewer for one
+    /// that ends where refused), up to the closing brace in the piece that carries it, none after.
     pub fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) -> usize {
         if self.done {
             return 0;
@@ -253,6 +264,8 @@ impl Assembler {
         }
     }
 
+    /// Ends the object at the end of the stream, sending what it held and reporting a call left
+    /// open; does nothing once the object has closed.
     pub fn finish(self, out: &mut Events) {
         self.end(returned, out);
     }
@@ -328,7 +341,8 @@ impl Assembler {
         }
     }
 
-    /// Returns the mark that still stands: none once the bytes are said.
+    /// Says the bytes between the name and the arguments value (`unsaid`) in front of the value's
+    /// first event, where it can; returns the mark that still stands, none once they are said.
     #[cold]
     #[inline(never)]
     fn say_the_gap<'d>(

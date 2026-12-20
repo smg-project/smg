@@ -30,6 +30,7 @@ const TREE_REPAIR_RETRY_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 const TREE_REPAIR_MAX_RETRIES: u32 = 3;
 
+/// Soft cap, in bincode bytes, on one [`TreeRepairPage`] this node sends.
 pub const TREE_REPAIR_PAGE_BYTE_CAP: usize = 2 * 1024 * 1024;
 
 /// Header reserve outside the entry budget; a model ID hundreds of characters long could exceed it.
@@ -42,6 +43,7 @@ const TREE_REPAIR_PAGE_HARD_CEILING: usize = MAX_STREAM_CHUNK_BYTES;
 const REPAIR_ENTRY_HARD_CEILING: usize =
     TREE_REPAIR_PAGE_HARD_CEILING - TREE_REPAIR_PAGE_HEADER_OVERHEAD;
 
+/// Lists the peers a tree repair can target.
 pub trait PeerList: Send + Sync + std::fmt::Debug {
     /// Currently ALIVE peers in any order, excluding the local node.
     fn alive_peers(&self) -> Vec<String>;
@@ -58,12 +60,15 @@ pub struct TreeDelta {
     pub epoch: u64,
 }
 
+/// Why a tree repair was requested, for diagnostics only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepairReason {
     /// Unknown hash from an inbound delta. Retries use zero as a placeholder.
     UnknownHash(u64),
 }
 
+/// A request, sent under `tree:req:{session_id}`, for one peer's tree entries of a model; that
+/// peer replies to `requester_peer_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRepairRequest {
     pub session_id: Uuid,
@@ -76,6 +81,8 @@ pub struct TreeRepairRequest {
     pub reason: RepairReason,
 }
 
+/// One tree entry of a repair page with its tenants; the variant matches the requested
+/// [`TreeKind`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepairEntry {
     String {
@@ -88,6 +95,8 @@ pub enum RepairEntry {
     },
 }
 
+/// One page of a tree repair's answer, sent under `tree:page:{session_id}:{page_index}`;
+/// `next_cursor` is set exactly on the pages that are not last.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRepairPage {
     pub session_id: Uuid,
@@ -366,6 +375,8 @@ fn encode<T: Serialize>(value: &T, on_error: impl FnOnce(&bincode::Error)) -> Op
 }
 
 impl TreeSyncAdapter {
+    /// Builds the adapter; panics unless the namespaces are scoped to `td:`, `tree:req:` and
+    /// `tree:page:` in that order and `node_name` is non-empty.
     pub fn new(
         tenant_deltas: Arc<StreamNamespace>,
         tree_repair_requests: Arc<StreamNamespace>,

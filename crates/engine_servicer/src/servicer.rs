@@ -313,8 +313,8 @@ impl Shared {
         self.serving.store(serving, Ordering::Release);
     }
 
-    /// Admission stays open to the lifecycle owner's warm-up requests alone; `set_serving(false)`
-    /// is the drain switch and also closes admission.
+    /// Held (`false`), admission stays open to the lifecycle owner's warm-up requests alone;
+    /// `set_serving(false)` is the drain switch and also closes admission.
     pub(crate) fn set_ready(&self, ready: bool) {
         self.registry.set_warming(!ready);
         self.serving.store(ready, Ordering::Release);

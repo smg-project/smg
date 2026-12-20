@@ -22,8 +22,10 @@ use kube::{
 use tokio::sync::watch;
 use tracing::{debug, error, warn};
 
+/// The label that names the Service an `EndpointSlice` serves.
 pub const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 
+/// A Service, by namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ServiceKey {
     pub namespace: String,
@@ -45,6 +47,7 @@ impl fmt::Display for ServiceKey {
     }
 }
 
+/// Where an endpoint is reached: an address, or a name to resolve.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EndpointAddress {
     Ip(IpAddr),
@@ -61,6 +64,7 @@ impl fmt::Display for EndpointAddress {
     }
 }
 
+/// One ready address on one port of a Service.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResolvedEndpoint {
     pub address: EndpointAddress,
@@ -73,21 +77,25 @@ pub struct ResolvedEndpoint {
 }
 
 impl ResolvedEndpoint {
+    /// `host:port`, with an IPv6 host in brackets.
     pub fn authority(&self) -> String {
         format!("{}:{}", self.address, self.port)
     }
 
+    /// The endpoint's URL under `scheme`, for example `http` or `grpc`.
     pub fn url(&self, scheme: &str) -> String {
         format!("{scheme}://{}", self.authority())
     }
 }
 
+/// The Service a slice serves, from its namespace and Service label.
 pub fn service_key_of(slice: &EndpointSlice) -> Option<ServiceKey> {
     let namespace = slice.metadata.namespace.as_deref()?;
     let service = slice.metadata.labels.as_ref()?.get(SERVICE_NAME_LABEL)?;
     (!namespace.is_empty() && !service.is_empty()).then(|| ServiceKey::new(namespace, service))
 }
 
+/// The ready endpoints one slice admits, sorted and deduplicated.
 pub fn resolve_endpoint_slice(slice: &EndpointSlice) -> Vec<ResolvedEndpoint> {
     let slice_name = slice.metadata.name.as_deref().unwrap_or_default();
     let parse: fn(&str) -> Option<EndpointAddress> = match slice.address_type.as_str() {
@@ -187,6 +195,7 @@ fn empty_endpoints() -> Arc<[ResolvedEndpoint]> {
     Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
+/// Ready endpoints of one Service, indexed by port name so reads allocate nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceEndpoints {
     all: Arc<[ResolvedEndpoint]>,
@@ -238,14 +247,18 @@ impl ServiceEndpoints {
         }
     }
 
+    /// Whether the Service currently has no ready endpoints.
     pub fn is_empty(&self) -> bool {
         self.all.is_empty()
     }
 
+    /// All ready endpoints of the Service across every TCP port, sorted.
     pub fn all(&self) -> &Arc<[ResolvedEndpoint]> {
         &self.all
     }
 
+    /// The ready endpoints backing `port_name` (`None` or `Some("")` for the Service's unnamed
+    /// port), without allocating.
     pub fn for_port(&self, port_name: Option<&str>) -> Arc<[ResolvedEndpoint]> {
         match port_name.filter(|name| !name.is_empty()) {
             Some(name) => self
@@ -258,8 +271,11 @@ impl ServiceEndpoints {
     }
 }
 
+/// Every Service's ready endpoints, nested `namespace -> service name` so reads probe with `&str`
+/// without allocating.
 pub type EndpointSnapshot = HashMap<String, Arc<NamespaceEndpoints>>;
 
+/// The ready endpoints of every Service in one namespace, by Service name.
 pub type NamespaceEndpoints = HashMap<String, Arc<ServiceEndpoints>>;
 
 type SliceId = (String, String);
@@ -326,6 +342,7 @@ fn remove_from_index(
     }
 }
 
+/// The ready endpoints of every Service in view, kept from the Service's `EndpointSlice`s.
 #[derive(Debug)]
 pub struct EndpointSliceStore {
     writer: Mutex<Slices>,
@@ -349,19 +366,24 @@ impl EndpointSliceStore {
         }
     }
 
+    /// Whether the store completed its initial list (`InitDone`) or had [`Self::replace_all`].
     pub fn is_synced(&self) -> bool {
         *self.synced_tx.borrow()
     }
 
+    /// Wait until [`Self::is_synced`] becomes `true`.
     pub async fn wait_until_synced(&self) {
         let mut rx = self.synced_tx.subscribe();
         let _ = rx.wait_for(|synced| *synced).await;
     }
 
+    /// Every Service's endpoints as of the last write.
     pub fn snapshot(&self) -> Arc<EndpointSnapshot> {
         self.snapshot.load_full()
     }
 
+    /// The ready endpoints of the Service `name` in `namespace`, sorted; empty when the Service has
+    /// none or is not in view.
     pub fn endpoints(&self, namespace: &str, name: &str) -> Arc<[ResolvedEndpoint]> {
         self.snapshot
             .load()
@@ -371,6 +393,8 @@ impl EndpointSliceStore {
             .unwrap_or_else(empty_endpoints)
     }
 
+    /// The ready endpoints of the Service that back its port `port_name` (`None` for the Service's
+    /// one unnamed port).
     pub fn endpoints_for_port(
         &self,
         namespace: &str,
@@ -385,6 +409,7 @@ impl EndpointSliceStore {
             .unwrap_or_else(empty_endpoints)
     }
 
+    /// Take in a slice that was added or changed.
     pub fn apply(&self, slice: &EndpointSlice) {
         let Some(id) = slice_id_of(slice) else {
             debug!("EndpointSlice without a namespace or a name, skipping");
@@ -396,6 +421,7 @@ impl EndpointSliceStore {
         self.publish(&writer, touched);
     }
 
+    /// Drop a slice that was deleted.
     pub fn delete(&self, slice: &EndpointSlice) {
         let Some(id) = slice_id_of(slice) else {
             return;
@@ -405,6 +431,7 @@ impl EndpointSliceStore {
         self.publish(&writer, touched);
     }
 
+    /// Replace every slice with `slices`, as a fresh API list does, and mark the store synced.
     pub fn replace_all<'a>(&self, slices: impl IntoIterator<Item = &'a EndpointSlice>) {
         let mut staged = HashMap::new();
         for slice in slices {
@@ -594,6 +621,8 @@ fn build_all(slices: &HashMap<SliceId, (ServiceKey, Vec<ResolvedEndpoint>)>) -> 
         .collect()
 }
 
+/// Watch the `EndpointSlice`s of `namespace` (every namespace when `None`) that `config` selects,
+/// and keep `store` current until the watch ends.
 pub async fn watch_endpoint_slices(
     client: Client,
     namespace: Option<&str>,

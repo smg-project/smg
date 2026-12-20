@@ -102,10 +102,12 @@ fn dropping_any_one_cost_term_or_using_active_kv_changes_the_winner() -> Result<
     Ok(())
 }
 
+/// Equals `SAME` in `src/metrics.rs`.
 const RUNNER_TOLERANCE: f64 = 1e-9;
 
 #[test]
 fn each_load_limit_wait_holds_only_on_every_newly_stated_report() -> Result<()> {
+    // What a worker reports before its first statement: idle, or its one setup request running.
     let summed: &[(&str, &str, &[u64])] = &[
         ("load.running", "num_running_reqs", &[0, 1]),
         ("load.queued", "num_waiting_reqs", &[0]),

@@ -1,5 +1,6 @@
-//! Both bind the port before they hand it out: a port picked first and bound later can be taken by
-//! another test in between, and the stub then fails with "address in use".
+//! The `mock_worker` server and a test's own scripted engine both bind the port before they hand it
+//! out: a port picked first and bound later can be taken by another test in between, and the stub
+//! then fails with "address in use".
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 

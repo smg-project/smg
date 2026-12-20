@@ -17,6 +17,7 @@ use tokio::{
 
 use super::{kv_tables::indexed_under, KvHost, Objects};
 
+/// A host's cache-event collector and the worker objects it follows.
 pub struct KvFeed<G: Generation> {
     collector: Arc<KvEventCollector<KvHost<G>>>,
     registry: Arc<WorkerRegistry<G>>,
@@ -26,6 +27,7 @@ pub struct KvFeed<G: Generation> {
 }
 
 impl<G: Generation> KvFeed<G> {
+    /// A collector over the worker objects `objects`, which opens no stream until [`Self::run`].
     pub fn new(objects: Arc<Objects<G>>) -> Self {
         let registry = Arc::clone(objects.registry());
         let collector = Arc::new(KvEventCollector::new(Arc::new(KvHost::new(Arc::clone(
@@ -50,6 +52,7 @@ impl<G: Generation> KvFeed<G> {
         let _ = self.loads.set(Arc::downgrade(monitor));
     }
 
+    /// Follows the registry until `stop` is true or either channel closes, then ends all streams.
     pub async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut told = HashSet::new();
         let mut removals = JoinSet::new();

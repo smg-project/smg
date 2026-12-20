@@ -64,7 +64,7 @@ enum RequestHook {
 }
 
 /// Decode only bodies matching `under_gzip_alone`, with the JSON extractor's decoder, so modules
-/// and the handler see the same bytes.
+/// and the handler see the same bytes unless a module replaces them.
 async fn run_request_hook(
     wasm_manager: &WasmModuleManager,
     request: Request<Body>,
@@ -193,8 +193,8 @@ async fn run_request_hook(
     RequestHook::Run(final_request)
 }
 
-/// Pass streaming responses through untouched: buffering breaks SSE and can exhaust memory, and a
-/// body read past the cap cannot be relayed.
+/// Pass streaming responses and ones known to exceed the cap through untouched: buffering breaks
+/// SSE and can exhaust memory, and a body read past the cap cannot be relayed.
 async fn run_response_hook(wasm_manager: &WasmModuleManager, response: Response) -> Response {
     let attach_point = WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnResponse);
     let modules = match wasm_manager.get_modules_by_attach_point(attach_point.clone()) {
