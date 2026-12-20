@@ -337,12 +337,7 @@ impl Receipts {
 
     /// A request's receipts, or an error when they cannot be correlated (stale index,
     /// ambiguity, empty gRPC `body.rid`, or an ID the gateway replaces).
-    pub(crate) fn correlation_of(
-        &self,
-        send: &str,
-        number: u32,
-        has_grpc: bool,
-    ) -> Result<&[Receipt], String> {
+    pub(crate) fn correlation_of(&self, send: &str, number: u32) -> Result<&[Receipt], String> {
         let n = self.sent.len();
         if self.by_sent.len() != n || self.ambiguous_by_sent.len() != n {
             return Err("receipts are not indexed".into());
@@ -357,7 +352,7 @@ impl Receipts {
         }
         let entry = &self.sent[i];
         let id = entry.effective_id();
-        if has_grpc && entry.rid.as_deref() == Some("") {
+        if self.grpc && entry.rid.as_deref() == Some("") {
             return Err("empty `body.rid`".into());
         }
         if !is_acceptable_inbound_id(id) {

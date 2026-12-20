@@ -173,10 +173,12 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     with_admin(&mut bed, "busy", &admin, "http:7002");
     let client = http::client().unwrap();
     let mut receipts = Receipts::default();
+    let open_echoed = OpenEchoed::default();
     let listed = Mutex::new(Vec::new());
     let mut corr = OpenCorrelation {
         send_name: "backlog",
         receipts: &mut receipts,
+        open_echoed: &open_echoed,
         listed: &listed,
     };
     until_counted(
@@ -206,10 +208,12 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
     with_admin(&mut bed, "busy", &counting("http:7002"), "http:7002");
     let client = http::client().unwrap();
     let mut receipts = Receipts::default();
+    let open_echoed = OpenEchoed::default();
     let listed = Mutex::new(Vec::new());
     let mut corr = OpenCorrelation {
         send_name: "backlog",
         receipts: &mut receipts,
+        open_echoed: &open_echoed,
         listed: &listed,
     };
     until_counted(
@@ -252,16 +256,19 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
             client.post(&refusing),
             None,
             Vec::new(),
+            None,
         )
         .await
         .map(drop)
     });
     let client = http::client().unwrap();
     let mut receipts = Receipts::default();
+    let open_echoed = OpenEchoed::default();
     let listed = Mutex::new(Vec::new());
     let mut corr = OpenCorrelation {
         send_name: "backlog",
         receipts: &mut receipts,
+        open_echoed: &open_echoed,
         listed: &listed,
     };
     let refused = until_counted(
@@ -314,6 +321,7 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
             client.post(&refusing),
             None,
             Vec::new(),
+            None,
         )
         .await
         .map(drop)
@@ -326,10 +334,12 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
     };
     timeout(COUNT_TIMEOUT, finished).await.unwrap();
     let mut receipts = Receipts::default();
+    let open_echoed = OpenEchoed::default();
     let listed = Mutex::new(Vec::new());
     let mut corr = OpenCorrelation {
         send_name: "backlog",
         receipts: &mut receipts,
+        open_echoed: &open_echoed,
         listed: &listed,
     };
     let refused = until_counted(
@@ -411,6 +421,7 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -434,6 +445,7 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -474,6 +486,7 @@ async fn echoed_shared_request_id_keeps_answer_ids_distinct_and_records_echoed_i
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -720,6 +733,7 @@ async fn open_send_cancel_and_ends_record_open_ended_without_failing() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -761,6 +775,7 @@ async fn open_send_cancel_and_ends_record_open_ended_without_failing() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -923,6 +938,7 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -973,6 +989,7 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1101,6 +1118,7 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
             started: Instant::now(),
             open: &mut open,
             open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
             own: &mut own,
             held: &mut held,
             seen: &mut seen,
@@ -1211,6 +1229,7 @@ async fn non_held_open_send_does_not_discount_upstream_504_timeout_in_queued_bat
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1281,6 +1300,7 @@ async fn non_held_open_send_discounts_messages_header_only_and_tenant_header_ref
             started: Instant::now(),
             open: &mut open,
             open_ended: &open_ended,
+            open_echoed: &OpenEchoed::default(),
             own: &mut own,
             held: &mut held,
             seen: &mut seen,
@@ -1380,6 +1400,7 @@ async fn non_held_open_send_does_not_discount_grpc_invalid_multimodal_request() 
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1455,6 +1476,7 @@ async fn non_held_open_send_discounts_policy_refusal_configured_as_408_or_499_an
             started: Instant::now(),
             open: &mut open,
             open_ended: &open_ended,
+            open_echoed: &OpenEchoed::default(),
             own: &mut own,
             held: &mut held,
             seen: &mut seen,
@@ -1508,6 +1530,7 @@ async fn non_held_open_send_discounts_messages_prefill_trailing_whitespace() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1560,6 +1583,7 @@ async fn non_held_open_send_correlates_ambiguous_invalid_multimodal_request_with
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1615,6 +1639,7 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1652,6 +1677,7 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
     let mut own = BTreeMap::new();
     let mut held = None;
     let mut seen = Seen::default();
+    seen.receipts.grpc = grpc_worker.speaks_grpc();
     let empty_rid: SendStep = serde_yaml::from_str(
         "{ as: empty_rid, count: 1, open: true, \
          body: { model: mock-model, rid: \"\", messages: [{ role: user, content: hi }] }, \
@@ -1662,6 +1688,7 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1720,6 +1747,7 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
             started: Instant::now(),
             open: &mut open,
             open_ended: &open_ended,
+            open_echoed: &OpenEchoed::default(),
             own: &mut own,
             held: &mut held,
             seen: &mut seen,
@@ -1762,7 +1790,7 @@ fn needed_after_ended_handles_pair_sides_stale_index_and_timeout_targets() {
     let id0 = receipts.issue("pair", 0, None, true, None, None);
     let _id1 = receipts.issue("pair", 1, None, true, None, None);
     assert!(
-        receipts.correlation_of("pair", 0, false).is_err(),
+        receipts.correlation_of("pair", 0).is_err(),
         "stale index before ingest must fail closed"
     );
     receipts.ingest([Receipt {
@@ -1773,10 +1801,7 @@ fn needed_after_ended_handles_pair_sides_stale_index_and_timeout_targets() {
         request_id: id0.clone(),
         x_request_id: Some(id0),
     }]);
-    let ending = |pre_admission| ListedEnding {
-        pre_admission,
-        echoed_id: None,
-    };
+    let ending = |pre_admission| ListedEnding { pre_admission };
     assert_eq!(
         needed_after_ended(
             &pd,

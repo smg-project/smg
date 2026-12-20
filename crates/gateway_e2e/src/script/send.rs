@@ -15,7 +15,7 @@ use tokio::{
 use super::{
     beside_open, fill, held_so_far,
     open::{held_open, ListedEnding, Outcome},
-    page_beside, Answer, OpenEnded, Seen, CHAT, POLL,
+    page_beside, rebind_open_echoed, Answer, OpenEchoed, OpenEnded, Seen, CHAT, POLL,
 };
 use crate::{
     bed::Bed,
@@ -27,6 +27,7 @@ use crate::{
 struct OpenCorrelation<'a> {
     send_name: &'a str,
     receipts: &'a mut Receipts,
+    open_echoed: &'a OpenEchoed,
     listed: &'a Mutex<Vec<(u32, ListedEnding)>>,
 }
 
@@ -41,6 +42,7 @@ pub(super) struct State<'a, 'b> {
     pub(super) started: Instant,
     pub(super) open: &'b mut JoinSet<Result<()>>,
     pub(super) open_ended: &'b OpenEnded,
+    pub(super) open_echoed: &'b OpenEchoed,
     pub(super) own: &'b mut BTreeMap<&'a str, u64>,
     pub(super) held: &'b mut Option<(f64, u64)>,
     pub(super) seen: &'b mut Seen,
@@ -90,8 +92,10 @@ pub(super) async fn run<'a>(
                 Arc::clone(&listed),
                 ends.to_vec(),
             );
+            let echoed = to_gateway.then(|| Arc::clone(state.open_echoed));
             state.open.spawn(async move {
-                let outcome = held_open(name.clone(), number, request, cancel, ends).await?;
+                let outcome =
+                    held_open(name.clone(), number, request, cancel, ends, echoed).await?;
                 if let (true, Outcome::Listed(ending)) = (to_gateway, outcome) {
                     listed
                         .lock()
@@ -116,19 +120,18 @@ pub(super) async fn run<'a>(
             let mut corr = OpenCorrelation {
                 send_name: &send.name,
                 receipts: &mut state.seen.receipts,
+                open_echoed: state.open_echoed,
                 listed: &listed,
             };
             let snap =
                 until_counted(bed, client, state.open, target, before, sent, &mut corr).await?;
             if to_gateway {
                 let r = &state.seen.receipts;
-                let has_grpc = bed.workers.iter().any(|worker| worker.speaks_grpc());
                 let pre = snap
                     .iter()
                     .filter(|(n, e)| {
                         e.pre_admission
-                            && r.correlation_of(&send.name, *n, has_grpc)
-                                .is_ok_and(<[_]>::is_empty)
+                            && r.correlation_of(&send.name, *n).is_ok_and(<[_]>::is_empty)
                     })
                     .count() as u64;
                 state
@@ -248,16 +251,13 @@ fn needed_after_ended(
     receipts: &Receipts,
 ) -> Result<(u64, u64)> {
     let (mut p_skip, mut s_skip) = (0_u64, 0_u64);
-    let has_grpc = bed.workers.iter().any(|worker| worker.speaks_grpc());
     for (n, _) in ended {
-        let got = receipts
-            .correlation_of(send_name, *n, has_grpc)
-            .map_err(|why| {
-                anyhow!(
-                    "`{send_name}`: cannot match ended open request {} to worker receipts: {why}",
-                    n + 1
-                )
-            })?;
+        let got = receipts.correlation_of(send_name, *n).map_err(|why| {
+            anyhow!(
+                "`{send_name}`: cannot match ended open request {} to worker receipts: {why}",
+                n + 1
+            )
+        })?;
         let on = |role| {
             got.iter().any(|r| {
                 bed.workers
@@ -305,13 +305,7 @@ async fn until_counted(
             let needed = if snap.is_empty() {
                 (sent, sent)
             } else {
-                for (n, ending) in &snap {
-                    if let Some(id) = &ending.echoed_id {
-                        if is_acceptable_inbound_id(id) {
-                            corr.receipts.rebind(corr.send_name, *n, id);
-                        }
-                    }
-                }
+                rebind_open_echoed(corr.open_echoed, corr.receipts);
                 let (records, collected) = beside_open(open, bed.collect_receipts(client)).await?;
                 collected?;
                 corr.receipts.ingest(records);

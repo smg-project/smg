@@ -427,6 +427,7 @@ async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> 
     let client = http::client().unwrap();
     let (mut open, mut own, mut seen) = (JoinSet::new(), BTreeMap::new(), Seen::default());
     let open_ended: OpenEnded = Arc::default();
+    let open_echoed: OpenEchoed = Arc::default();
     let started = Instant::now();
     run_steps(
         &cell,
@@ -435,6 +436,7 @@ async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> 
         started,
         &mut open,
         &open_ended,
+        &open_echoed,
         &mut own,
         &mut seen,
     )
@@ -728,4 +730,81 @@ expect:
         Vec::<String>::new()
     );
     bed.stop().await;
+}
+
+#[tokio::test]
+async fn open_send_echoed_id_after_until_counted_is_rebound_before_final_receipt_ingest() {
+    use std::io::{Read, Write};
+
+    let mut bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let grpc_worker: crate::cell::Worker = serde_yaml::from_str("{ name: a, wire: grpc }").unwrap();
+    on_port(&mut bed, "a", 7001, &grpc_worker);
+    let admin = serving(|read| {
+        if read == 0 {
+            json!({
+                "workers": [{ "worker": "grpc:7001", "requests": 0 }],
+                "records": [],
+                "next": 0
+            })
+        } else {
+            json!({
+                "workers": [{ "worker": "grpc:7001", "requests": 1 }],
+                "records": [{
+                    "seq": 1,
+                    "arrived_unix_ns": 1,
+                    "request_id": "gw-slow-504-00000000-0000-0000-0000-000000000001",
+                    "x_request_id": Value::Null,
+                }],
+                "next": 1
+            })
+        }
+    });
+    with_admin(&mut bed, "a", &admin, "grpc:7001");
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(|_| http_page("")));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut slow, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 4096];
+        let _ = slow.read(&mut buf);
+        let (mut refused, _) = listener.accept().unwrap();
+        let _ = refused.read(&mut buf);
+        let body_504 = r#"{"error":{"code":"call_upstream_timeout"}}"#;
+        let reply_504 = format!(
+            "HTTP/1.1 504 Gateway Timeout\r\ncontent-type: application/json\r\n\
+             x-request-id: gw-slow-504\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body_504}",
+            body_504.len()
+        );
+        let _ = slow.write_all(reply_504.as_bytes());
+        let body_429 = r#"{"error":{"code":"policy_hold_full"}}"#;
+        let reply_429 = format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+             x-request-id: gw-refused\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body_429}",
+            body_429.len()
+        );
+        let _ = refused.write_all(reply_429.as_bytes());
+    });
+    *gateway_of(&mut bed) = gw_addr;
+
+    let cell = crate::cell::parse(
+        "
+shows: Late 504 echoed ID is rebound before final receipt ingest.
+gateway:
+  args: [--request-id-headers, x-alt]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: slow, open: true, ends: [{ status: 504 }] }
+  - send: { as: refused }
+expect:
+  - answers: { of: refused, status: 429, attempts: 0 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let seen = run(&cell, &mut bed, &client).await.unwrap();
+    assert_eq!(
+        crate::expect::check(&cell, &seen, &str::to_string),
+        Vec::<String>::new()
+    );
 }

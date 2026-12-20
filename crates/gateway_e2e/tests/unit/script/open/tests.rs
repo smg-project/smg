@@ -9,7 +9,7 @@ use crate::{
 };
 
 async fn held_plain(name: String, number: usize, request: RequestBuilder) -> Result<()> {
-    held_open(name, number, request, None, Vec::new())
+    held_open(name, number, request, None, Vec::new(), None)
         .await
         .map(drop)
 }
@@ -503,6 +503,7 @@ async fn cancel_after_ms_drops_the_connection_on_time_and_keeps_earlier_failures
             client.post(&address),
             cancel,
             Vec::new(),
+            None,
         )
         .await
         .unwrap();
@@ -521,6 +522,7 @@ async fn cancel_after_ms_drops_the_connection_on_time_and_keeps_earlier_failures
             after_events: None,
         }),
         Vec::new(),
+        None,
     )
     .await
     .unwrap_err();
@@ -539,6 +541,7 @@ async fn cancel_after_ms_drops_the_connection_on_time_and_keeps_earlier_failures
             after_events: None,
         }),
         Vec::new(),
+        None,
     )
     .await
     .unwrap();
@@ -574,7 +577,7 @@ async fn cancel_after_events_drops_mid_stream_and_rejects_short_or_broken_stream
     });
     let req = http::with_json(client.post(&address), &json!({ "stream": true }));
     timeout(Duration::from_secs(2), async {
-        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new(), None)
             .await
             .unwrap();
         disconnected.await.unwrap();
@@ -592,7 +595,7 @@ async fn cancel_after_events_drops_mid_stream_and_rejects_short_or_broken_stream
     );
     let err = format!(
         "{:#}",
-        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new(), None)
             .await
             .unwrap_err()
     );
@@ -611,7 +614,7 @@ async fn cancel_after_events_drops_mid_stream_and_rejects_short_or_broken_stream
     );
     let err = format!(
         "{:#}",
-        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new(), None)
             .await
             .unwrap_err()
     );
@@ -630,7 +633,7 @@ async fn cancel_after_events_drops_mid_stream_and_rejects_short_or_broken_stream
     );
     let err = format!(
         "{:#}",
-        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new(), None)
             .await
             .unwrap_err()
     );
@@ -640,7 +643,7 @@ async fn cancel_after_events_drops_mid_stream_and_rejects_short_or_broken_stream
     let req = client.post(format!("{non_stream}{CHAT}"));
     let err = format!(
         "{:#}",
-        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new(), None)
             .await
             .unwrap_err()
     );
@@ -687,6 +690,7 @@ async fn send_ends_accepts_listed_non_success_outcomes_and_refuses_others() {
             after_events: Some(2),
         }),
         ends.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -698,6 +702,7 @@ async fn send_ends_accepts_listed_non_success_outcomes_and_refuses_others() {
         client.post(&any_429),
         None,
         ends.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -713,7 +718,8 @@ async fn send_ends_accepts_listed_non_success_outcomes_and_refuses_others() {
             0,
             client.post(&wrong_code),
             None,
-            ends.clone()
+            ends.clone(),
+            None,
         )
         .await
         .unwrap_err()
@@ -731,7 +737,8 @@ async fn send_ends_accepts_listed_non_success_outcomes_and_refuses_others() {
             0,
             client.post(&wrong_status),
             None,
-            ends.clone()
+            ends.clone(),
+            None,
         )
         .await
         .unwrap_err()
@@ -744,7 +751,7 @@ async fn send_ends_accepts_listed_non_success_outcomes_and_refuses_others() {
     let cut = hanging_up("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 100\r\n\r\npart");
     let err = format!(
         "{:#}",
-        held_open("ahead".to_string(), 0, client.post(&cut), None, ends)
+        held_open("ahead".to_string(), 0, client.post(&cut), None, ends, None)
             .await
             .unwrap_err()
     );
@@ -771,7 +778,7 @@ async fn cancel_after_events_fails_on_terminator_even_with_trailing_events() {
     );
     let err = format!(
         "{:#}",
-        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new(), None)
             .await
             .unwrap_err()
     );
@@ -791,7 +798,7 @@ async fn cancel_after_events_fails_on_terminator_even_with_trailing_events() {
     );
     let err = format!(
         "{:#}",
-        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new(), None)
             .await
             .unwrap_err()
     );
@@ -814,9 +821,16 @@ async fn send_ends_reports_missing_error_code_distinctly() {
     }];
     let err = format!(
         "{:#}",
-        held_open("ahead".to_string(), 0, client.post(&bare_503), None, ends)
-            .await
-            .unwrap_err()
+        held_open(
+            "ahead".to_string(),
+            0,
+            client.post(&bare_503),
+            None,
+            ends,
+            None,
+        )
+        .await
+        .unwrap_err()
     );
     assert_eq!(
         err,
@@ -845,6 +859,7 @@ async fn send_ends_matches_code_from_header_on_messages_envelope() {
         client.post(format!("{server}/v1/messages")),
         None,
         ends,
+        None,
     )
     .await
     .unwrap();
@@ -852,7 +867,6 @@ async fn send_ends_matches_code_from_header_on_messages_envelope() {
         outcome,
         Outcome::Listed(ListedEnding {
             pre_admission: false,
-            echoed_id: None,
         })
     );
 }
@@ -882,6 +896,7 @@ async fn send_ends_does_not_fall_back_to_header_on_malformed_json_or_non_string_
             client.post(&server),
             None,
             ends.clone(),
+            None,
         )
         .await
         .unwrap_err();

@@ -5,16 +5,15 @@ use reqwest::{header::CONTENT_TYPE, Body, Client, Request, RequestBuilder, Respo
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 
-use super::{CHAT, ROUTED_WORKER};
+use super::{OpenEchoed, CHAT, ROUTED_WORKER};
 use crate::{
     cell::{Cancel, Ending},
-    receipts::REQUEST_ID_HEADER,
+    receipts::{is_acceptable_inbound_id, REQUEST_ID_HEADER},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ListedEnding {
     pub(super) pre_admission: bool,
-    pub(super) echoed_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +88,7 @@ pub(super) async fn held_open(
     request: RequestBuilder,
     cancel: Option<Cancel>,
     ends: Vec<Ending>,
+    echoed: Option<OpenEchoed>,
 ) -> Result<Outcome> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
     let (client, request) = request.build_split();
@@ -103,6 +103,7 @@ pub(super) async fn held_open(
         streamed,
         after_events,
         &ends,
+        echoed.as_ref(),
     );
     match cancel.and_then(|c| c.after_ms) {
         Some(ms) => timeout(Duration::from_millis(ms), read)
@@ -112,6 +113,10 @@ pub(super) async fn held_open(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "open request context built ahead of the cancel timeout"
+)]
 async fn read_open(
     name: &str,
     number: usize,
@@ -120,6 +125,7 @@ async fn read_open(
     streamed: bool,
     after_events: Option<u64>,
     ends: &[Ending],
+    echoed: Option<&OpenEchoed>,
 ) -> Result<Outcome> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
     let fail_short = |seen: u64| -> Result<()> {
@@ -134,6 +140,18 @@ async fn read_open(
         .execute(request)
         .await
         .with_context(|| ended("no answer"))?;
+    if let (Some(slot), Some(id)) = (
+        echoed,
+        response
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|id| is_acceptable_inbound_id(id)),
+    ) {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((name.to_string(), number as u32, id.to_string()));
+    }
     let status = response.status();
     let cut = || ended("its answer cut");
     if !status.is_success() {
@@ -142,8 +160,11 @@ async fn read_open(
             candidates().next().is_some(),
             ended(&format!("status {status}"))
         );
-        let hdr = |k| response.headers().get(k)?.to_str().ok().map(str::to_string);
-        let (header_code, echoed_id) = (hdr("x-smg-error-code"), hdr(REQUEST_ID_HEADER));
+        let header_code = response
+            .headers()
+            .get("x-smg-error-code")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let no_worker = !response.headers().contains_key(ROUTED_WORKER)
             && !response.headers().contains_key("x-smg-preempted");
         let body = read_body(&mut response, &ended, &cut).await?;
@@ -160,7 +181,6 @@ async fn read_open(
             let gw = header_code.as_deref().or(present);
             return Ok(Outcome::Listed(ListedEnding {
                 pre_admission: gw.is_some_and(is_pre_admission),
-                echoed_id,
             }));
         }
         bail!(ended(&match match_code {
