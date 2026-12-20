@@ -1367,7 +1367,7 @@ impl TiktokenTokenizer {
             PromptEncoding::Deferred(EncodeJob::new(move || {
                 let cap: usize = pieces.iter().map(|(_, t)| t.len()).sum::<usize>() / 3 + 8;
                 let mut ids = Vec::with_capacity(cap);
-                let mut allowed = None;
+                let mut allowed = LazySpecials::new(&bpe);
                 let (mut offset, mut cut_idx) = (0usize, 0usize);
                 for (exact_id, piece) in &pieces {
                     if let Some(id) = exact_id {
@@ -1383,9 +1383,8 @@ impl TiktokenTokenizer {
                     while let Some(&cut) = cut_offsets.get(cut_idx).filter(|&&c| c < end) {
                         let rel = cut - offset;
                         encode_piece(
-                            &bpe,
-                            native.as_deref(),
                             &mut allowed,
+                            native.as_deref(),
                             &piece[local..rel],
                             false,
                             &mut ids,
@@ -1394,9 +1393,8 @@ impl TiktokenTokenizer {
                         cut_idx += 1;
                     }
                     encode_piece(
-                        &bpe,
-                        native.as_deref(),
                         &mut allowed,
+                        native.as_deref(),
                         &piece[local..],
                         false,
                         &mut ids,
@@ -1472,26 +1470,12 @@ impl TiktokenTokenizer {
         let native = self.native.clone();
         let job = EncodeJob::new(move || {
             let native = native.as_deref();
-            let mut allowed = None;
+            let mut allowed = LazySpecials::new(&bpe);
             let mut ids = Vec::with_capacity(ids_capacity(&segments));
             let (before, after) = (&segments[..pending.start], &segments[pending.end..]);
-            encode_segments_into(
-                &bpe,
-                native,
-                &mut allowed,
-                before,
-                checkpoint_pieces,
-                &mut ids,
-            )?;
+            encode_segments_into(&mut allowed, native, before, checkpoint_pieces, &mut ids)?;
             ids.extend_from_slice(&pending_ids);
-            encode_segments_into(
-                &bpe,
-                native,
-                &mut allowed,
-                after,
-                checkpoint_pieces,
-                &mut ids,
-            )?;
+            encode_segments_into(&mut allowed, native, after, checkpoint_pieces, &mut ids)?;
             Ok(Encoding::Tiktoken(ids))
         });
         Ok(ChatTemplateOutput {
@@ -1810,8 +1794,34 @@ fn last_run_start(window: &str, from: usize, reach: usize) -> Option<usize> {
     None
 }
 
-/// Encodes prompt segments in order, lazily building `bpe.special_tokens()`
-/// at most once if the fallback encoder runs on an `allow_special` piece.
+/// Pairs an [`OwnEncoder`] with its lazily built `special_tokens()` set so a
+/// caller cannot mix another encoder's set or pass an empty `Some`.
+struct LazySpecials<'a> {
+    bpe: &'a OwnEncoder,
+    set: Option<HashSet<&'a str>>,
+}
+
+impl<'a> LazySpecials<'a> {
+    #[inline(always)]
+    fn new(bpe: &'a OwnEncoder) -> Self {
+        Self { bpe, set: None }
+    }
+
+    #[inline(always)]
+    fn bpe(&self) -> Result<&'a CoreBPE> {
+        self.bpe.get()
+    }
+
+    #[inline(always)]
+    fn recognized(&mut self) -> &HashSet<&'a str> {
+        self.set.get_or_insert_with(|| self.bpe.special_tokens())
+    }
+}
+
+/// Piecewise encode: control segments recognize specials, text segments use
+/// ordinary BPE, and a prompt's ids equal any split of its segments encoded
+/// apart and joined. Lazily builds `bpe.special_tokens()` only on `CoreBPE`
+/// fallback with `allow_special`.
 fn encode_segments(
     bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
@@ -1822,15 +1832,8 @@ fn encode_segments(
         return Ok(Vec::new());
     }
     let mut ids = Vec::with_capacity(ids_capacity(segments));
-    let mut allowed = None;
-    encode_segments_into(
-        bpe,
-        native,
-        &mut allowed,
-        segments,
-        checkpoint_pieces,
-        &mut ids,
-    )?;
+    let mut allowed = LazySpecials::new(bpe);
+    encode_segments_into(&mut allowed, native, segments, checkpoint_pieces, &mut ids)?;
     Ok(ids)
 }
 
@@ -1846,12 +1849,11 @@ fn ids_capacity(segments: &[PromptSegment]) -> usize {
         + 8
 }
 
-/// [`encode_segments`], appending to `ids` and reusing `allowed` across calls
-/// so `bpe.special_tokens()` is built at most once per prompt on fallback.
-fn encode_segments_into<'a>(
-    bpe: &'a OwnEncoder,
+/// [`encode_segments`], appending to `ids` and reusing `allowed` across slices
+/// so `bpe.special_tokens()` is built at most once per slot on fallback.
+fn encode_segments_into(
+    allowed: &mut LazySpecials<'_>,
     native: Option<&NativeEncoder>,
-    allowed: &mut Option<HashSet<&'a str>>,
     segments: &[PromptSegment],
     checkpoint_pieces: bool,
     ids: &mut Vec<TokenIdType>,
@@ -1859,34 +1861,25 @@ fn encode_segments_into<'a>(
     for segment in segments {
         if checkpoint_pieces && may_cut(&segment.text) {
             for piece in self::checkpoint_pieces(&segment.text) {
-                encode_piece(bpe, native, allowed, piece, segment.allow_special, ids)?;
+                encode_piece(allowed, native, piece, segment.allow_special, ids)?;
             }
         } else {
-            encode_piece(
-                bpe,
-                native,
-                allowed,
-                &segment.text,
-                segment.allow_special,
-                ids,
-            )?;
+            encode_piece(allowed, native, &segment.text, segment.allow_special, ids)?;
         }
     }
     Ok(())
 }
 
-/// One piece's ids, appended: tries `native` first and initializes `allowed`
-/// lazily via `bpe.special_tokens()` only when `CoreBPE` runs with
-/// `allow_special`.
+/// Encodes one piece on `native` when present, else via fallible `CoreBPE::encode`
+/// (so pattern-engine backtracking limits answer an error rather than panicking
+/// or being swallowed), lazily populating `allowed` only when `allow_special`.
 #[inline(always)]
-fn encode_piece<'a>(
-    bpe: &'a OwnEncoder,
+fn encode_piece_ids(
+    allowed: &mut LazySpecials<'_>,
     native: Option<&NativeEncoder>,
-    allowed: &mut Option<HashSet<&'a str>>,
     piece: &str,
     allow_special: bool,
-    ids: &mut Vec<TokenIdType>,
-) -> Result<()> {
+) -> Result<Vec<TokenIdType>> {
     if let Some(native) = native {
         let encoded = if allow_special {
             native.encode(None, piece, false)
@@ -1895,47 +1888,34 @@ fn encode_piece<'a>(
             native.encode_plain(None, piece, false)
         };
         match encoded {
-            Ok(ids_of_piece) => {
-                ids.extend(ids_of_piece);
-                return Ok(());
-            }
+            Ok(ids_of_piece) => return Ok(ids_of_piece),
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
     let none = HashSet::new();
+    let bpe = allowed.bpe()?;
     let recognized: &HashSet<&str> = if allow_special {
-        allowed.get_or_insert_with(|| bpe.special_tokens())
+        allowed.recognized()
     } else {
         &none
     };
     let (ids_of_piece, _) = bpe
-        .get()?
         .encode(piece, recognized)
         .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
-    ids.extend(ids_of_piece);
-    Ok(())
+    Ok(ids_of_piece)
 }
 
-/// The ids of one piece with the special tokens recognized: tries `native`
-/// first, else lazily initializes `allowed` once across pieces on `CoreBPE`.
-fn encode_with_special_tokens<'a>(
-    bpe: &'a OwnEncoder,
+/// Appends [`encode_piece_ids`] for one piece into `ids`.
+#[inline(always)]
+fn encode_piece(
+    allowed: &mut LazySpecials<'_>,
     native: Option<&NativeEncoder>,
-    allowed: &mut Option<HashSet<&'a str>>,
     piece: &str,
-) -> Result<Vec<TokenIdType>> {
-    if let Some(native) = native {
-        match native.encode(None, piece, false) {
-            Ok(ids) => return Ok(ids),
-            Err(fallback) => encode_path::note_fallback(fallback),
-        }
-    }
-    let recognized = allowed.get_or_insert_with(|| bpe.special_tokens());
-    let (ids, _) = bpe
-        .get()?
-        .encode(piece, recognized)
-        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
-    Ok(ids)
+    allow_special: bool,
+    ids: &mut Vec<TokenIdType>,
+) -> Result<()> {
+    ids.extend(encode_piece_ids(allowed, native, piece, allow_special)?);
+    Ok(())
 }
 
 impl Encoder for TiktokenTokenizer {
@@ -1947,28 +1927,21 @@ impl Encoder for TiktokenTokenizer {
         // vocabulary's own encoder adds: BOS for a tekken.json file, nothing
         // for a tiktoken file (no concept of one).
         let native = self.native.as_deref();
-        let mut allowed = None;
+        let mut allowed = LazySpecials::new(&self.tokenizer);
         let mut tokens: Vec<TokenIdType> = if self.checkpoint_pieces && may_cut(input) {
             // The first piece's ids take the later pieces': a text of one piece, as most
             // long texts are, is not copied.
             let mut pieces = checkpoint_pieces(input).into_iter();
             let mut ids = match pieces.next() {
-                Some(piece) => {
-                    encode_with_special_tokens(&self.tokenizer, native, &mut allowed, piece)?
-                }
+                Some(piece) => encode_piece_ids(&mut allowed, native, piece, true)?,
                 None => Vec::new(),
             };
             for piece in pieces {
-                ids.extend(encode_with_special_tokens(
-                    &self.tokenizer,
-                    native,
-                    &mut allowed,
-                    piece,
-                )?);
+                encode_piece(&mut allowed, native, piece, true, &mut ids)?;
             }
             ids
         } else {
-            encode_with_special_tokens(&self.tokenizer, native, &mut allowed, input)?
+            encode_piece_ids(&mut allowed, native, input, true)?
         };
         if let Some(bos) = self.bos.filter(|_| add_special_tokens) {
             tokens.insert(0, bos);
@@ -2514,7 +2487,8 @@ mod tests {
         let bpe = OwnEncoder::built(core);
         let piece = "7".repeat(10_000) + "x";
         let mut ids = Vec::new();
-        let encoded = encode_piece(&bpe, None, &mut None, &piece, false, &mut ids);
+        let mut allowed = LazySpecials::new(&bpe);
+        let encoded = encode_piece(&mut allowed, None, &piece, false, &mut ids);
         assert!(encoded.is_err());
     }
 
