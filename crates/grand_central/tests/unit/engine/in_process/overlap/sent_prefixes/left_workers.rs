@@ -142,7 +142,7 @@ fn a_removal_waits_for_no_decider_of_another_model() {
 }
 
 #[test]
-fn forget_workers_purges_only_named_workers_and_stops_in_flight_writes() {
+fn forget_prefixes_purges_only_named_workers_and_stops_in_flight_writes() {
     let (affinity, _, _) = hosted(false);
     let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let shared = prompt(1_000, 4);
@@ -154,21 +154,22 @@ fn forget_workers_purges_only_named_workers_and_stops_in_flight_writes() {
     bed.decide(&request(&ok_only, 7, NOW), Some(0));
     bed.decide(&request(&fail_only, 7, NOW), Some(1));
 
-    let leaves_before = bed.affinity.leaves();
-    bed.affinity.forget_workers(&[]);
-    assert_eq!(bed.affinity.leaves(), leaves_before);
+    let seen_before = bed.affinity.leaves();
+    bed.affinity.forget_prefixes(&[]);
+    assert_eq!(bed.affinity.leaves(), seen_before);
     assert_eq!(bed.holders(&shared, NOW), [(0, 0, 4), (1, 0, 4)]);
 
-    bed.affinity.forget_workers(&[bed.ids[0]]);
-    assert_eq!(bed.affinity.leaves(), leaves_before + 1);
+    bed.affinity.forget_prefixes(&[bed.ids[0]]);
+    assert_eq!(bed.affinity.leaves(), (seen_before.0, seen_before.1 + 1));
     assert_eq!(bed.holders(&shared, NOW), [(1, 0, 4)]);
     assert!(bed.holders(&ok_only, NOW).is_empty());
     assert_eq!(bed.holders(&fail_only, NOW), [(1, 0, 4)]);
 
     let stale = prompt(4_000, 4);
-    let leaves = bed.affinity.leaves();
-    bed.affinity.forget_workers(&[bed.ids[2]]);
-    let decision = decide_behind(
+    let kept_behind = prompt(5_000, 4);
+    let seen = bed.affinity.leaves();
+    bed.affinity.forget_prefixes(&[bed.ids[2]]);
+    let dropped = decide_behind(
         &bed.affinity,
         &bed.pool,
         &bed.spec,
@@ -180,12 +181,114 @@ fn forget_workers_purges_only_named_workers_and_stops_in_flight_writes() {
         |_| true,
         || None,
         Instant::now,
-        leaves,
+        seen,
         picked(2, bed.ids[2]),
     );
-    assert!(decision.pick().is_some());
+    assert!(dropped.pick().is_some());
     assert!(bed.holders(&stale, NOW).is_empty());
+
+    let kept = decide_behind(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&kept_behind, 7, NOW),
+        |_| None,
+        || None,
+        |_| true,
+        || None,
+        Instant::now,
+        seen,
+        picked(3, bed.ids[3]),
+    );
+    assert!(kept.pick().is_some());
+    assert_eq!(bed.holders(&kept_behind, NOW), [(3, 0, 4)]);
 
     bed.decide(&request(&ok_only, 7, NOW), Some(0));
     assert_eq!(bed.holders(&ok_only, NOW), [(0, 0, 4)]);
+}
+
+#[test]
+fn partial_flush_preserves_queued_writes_of_unflushed_workers() {
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let flushed_queued = prompt(1_000, 4);
+    let kept_queued = prompt(2_000, 4);
+    let flushed_held = prompt(3_000, 4);
+    let kept_after_held = prompt(4_000, 4);
+    let trigger = prompt(5_000, 4);
+
+    assert!(bed.holders(&flushed_queued, NOW).is_empty());
+    let elsewhere = |asked: &PromptHashes| {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| bed.holders(asked, NOW))
+                .join()
+                .expect("a reader")
+        })
+    };
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let (seen_flushed, seen_kept) = bed.affinity.while_held(|| {
+                    bed.decide(&request(&flushed_queued, 7, NOW), Some(0));
+                    bed.decide(&request(&kept_queued, 7, NOW), Some(1));
+                    bed.affinity.forget_prefixes(&[bed.ids[0]]);
+                    (
+                        bed.holders(&flushed_queued, NOW),
+                        bed.holders(&kept_queued, NOW),
+                    )
+                });
+                assert!(
+                    seen_flushed.is_empty(),
+                    "flushed worker's queued write must leave Waiting::standing"
+                );
+                assert_eq!(
+                    seen_kept,
+                    [(1, 0, 4)],
+                    "unflushed worker's queued write must stay visible in Waiting::standing"
+                );
+                bed.decide(&request(&trigger, 7, NOW), Some(3));
+            })
+            .join()
+            .expect("worker thread");
+    });
+    assert!(
+        elsewhere(&flushed_queued).is_empty(),
+        "flushed worker's queued write must not commit"
+    );
+    assert_eq!(
+        elsewhere(&kept_queued),
+        [(1, 0, 4)],
+        "unflushed worker's queued write must commit after retry"
+    );
+
+    bed.decide(&request(&flushed_held, 7, NOW), Some(0));
+    assert_eq!(elsewhere(&flushed_held), [(0, 0, 4)]);
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&kept_after_held, 7, NOW), Some(1));
+                });
+                bed.affinity.forget_prefixes(&[bed.ids[0]]);
+                assert!(
+                    bed.holders(&flushed_held, NOW).is_empty(),
+                    "flushed worker must be purged from predictor"
+                );
+                assert_eq!(
+                    bed.holders(&kept_after_held, NOW),
+                    [(1, 0, 4)],
+                    "unflushed worker's queued write must survive write-path flush"
+                );
+                bed.decide(&request(&trigger, 7, NOW), Some(3));
+            })
+            .join()
+            .expect("worker thread");
+    });
+    assert!(elsewhere(&flushed_held).is_empty());
+    assert_eq!(elsewhere(&kept_after_held), [(1, 0, 4)]);
+    assert_eq!(bed.affinity.left_out(), 0);
 }
