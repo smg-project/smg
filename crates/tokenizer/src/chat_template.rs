@@ -1545,6 +1545,7 @@ struct TojsonArgs {
     indent: Option<Vec<u8>>,
     separators: JsonSeparators,
     ensure_ascii: bool,
+    preserve_marks: bool,
 }
 
 impl TojsonArgs {
@@ -1553,8 +1554,10 @@ impl TojsonArgs {
         indent: Option<&[u8]>,
         separators: &JsonSeparators,
         ensure_ascii: bool,
+        preserve_marks: bool,
     ) -> bool {
         self.ensure_ascii == ensure_ascii
+            && self.preserve_marks == preserve_marks
             && self.indent.as_deref() == indent
             && self.separators.item == separators.item
             && self.separators.key == separators.key
@@ -1593,15 +1596,16 @@ impl TojsonCache {
             return serialize_with_python_json(value, indent, separators, ensure_ascii)
                 .map(Value::from_safe_string);
         }
+        let preserve_marks = PRESERVE_MARKS.with(std::cell::Cell::get);
         let texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, text)) = texts
             .iter()
-            .find(|(args, _)| args.matches(indent, &separators, ensure_ascii))
+            .find(|(args, _)| args.matches(indent, &separators, ensure_ascii, preserve_marks))
         {
             return Ok(text.clone());
         }
         drop(texts);
-        self.store(value, indent, separators, ensure_ascii)
+        self.store(value, indent, separators, ensure_ascii, preserve_marks)
     }
 
     #[cold]
@@ -1612,6 +1616,7 @@ impl TojsonCache {
         indent: Option<&[u8]>,
         separators: JsonSeparators,
         ensure_ascii: bool,
+        preserve_marks: bool,
     ) -> std::result::Result<Value, MinijinjaError> {
         #[cfg(test)]
         TOJSON_STORE_CALLS.with(|c| c.set(c.get() + 1));
@@ -1629,7 +1634,7 @@ impl TojsonCache {
         if texts.len() < KEPT_TOJSON_TEXTS_PER_TOOL
             && !texts
                 .iter()
-                .any(|(args, _)| args.matches(indent, &separators, ensure_ascii))
+                .any(|(args, _)| args.matches(indent, &separators, ensure_ascii, preserve_marks))
             && key_bytes.is_some_and(|kb| {
                 self.budget
                     .try_charge(self.kind, text_bytes, kb, compact_list)
@@ -1640,6 +1645,7 @@ impl TojsonCache {
                     indent: indent.map(<[u8]>::to_vec),
                     separators,
                     ensure_ascii,
+                    preserve_marks,
                 },
                 text.clone(),
             ));
