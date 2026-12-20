@@ -2237,3 +2237,215 @@ async fn the_info_routes_track_custom_worker_readiness_transitions() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_info_routes_count_a_wrapper_that_forwards_as_any() {
+    use std::any::Any;
+
+    use async_trait::async_trait;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{basic::BasicWorker, error::WorkerResult, metadata::WorkerMetadata},
+    };
+
+    #[derive(Debug)]
+    struct ForwardingAsAnyWorker(BasicWorker);
+
+    #[async_trait]
+    impl Worker for ForwardingAsAnyWorker {
+        fn as_any(&self) -> &dyn Any {
+            self.0.as_any()
+        }
+        fn url(&self) -> &str {
+            self.0.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.0.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.0.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.0.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.0.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.0.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.0.load()
+        }
+        fn increment_load(&self) {
+            self.0.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.0.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.0.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.0.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.0.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.0.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.0.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.0.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.0.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.0.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.0.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.0.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.0.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.0.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.0.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.0.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.0.engine_connection().await
+        }
+    }
+
+    let gateway = info_gateway();
+    let wrapped: Arc<dyn Worker> = Arc::new(ForwardingAsAnyWorker(
+        BasicWorkerBuilder::new("http://wrapped-regular:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    ));
+    let wrapped_id = gateway
+        .worker_registry
+        .register(wrapped)
+        .expect("register forwarding wrapper");
+    register_worker_in(
+        &gateway,
+        "grpc://grpc-regular:9000",
+        ConnectionMode::Grpc,
+        WorkerType::Regular,
+        WorkerStatus::Ready,
+    );
+
+    let empty = || Request::new(Body::empty());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            http_answer(),
+            "server info must count forwarding wrapper over gRPC regular, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            http_answer(),
+            "model info must count forwarding wrapper over gRPC regular, call {call}"
+        );
+    }
+
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    register_worker_in(
+        &gateway,
+        "http://pd-prefill:8000",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        WorkerStatus::Ready,
+    );
+    gateway
+        .worker_registry
+        .transition_status(&wrapped_id, WorkerStatus::NotReady);
+    let pd = (StatusCode::OK, "pd".to_string());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            pd,
+            "server info after forwarding wrapper flips NotReady, call {call}"
+        );
+    }
+}
+
+#[test]
+fn the_info_draw_ignores_unpublished_custom_prefill_inside_membership_batch() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let gateway = info_gateway();
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    register_worker_in(
+        &gateway,
+        "http://published-regular:8000",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        WorkerStatus::Ready,
+    );
+
+    let raw_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://batched-custom-prefill:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let custom_prefill = without_runtime_state(raw_prefill);
+
+    gateway.worker_registry.batch_membership(2, || {
+        gateway
+            .worker_registry
+            .register(Arc::clone(&custom_prefill))
+            .expect("register custom prefill inside batch");
+        assert!(
+            gateway
+                .worker_registry
+                .global_generation()
+                .routing()
+                .self_hosted_http_prefill()
+                .is_empty(),
+            "fleet generation stays unpublished inside batch"
+        );
+        for call in 0..40 {
+            let picked = gateway
+                .select_router_for_fleet_info()
+                .expect("info router picked");
+            assert_eq!(
+                picked.router_type(),
+                "http",
+                "unpublished custom prefill must not receive info draw weight inside batch, call {call}"
+            );
+        }
+    });
+
+    assert_eq!(
+        gateway
+            .worker_registry
+            .global_generation()
+            .routing()
+            .self_hosted_http_prefill()
+            .len(),
+        1
+    );
+}

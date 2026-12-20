@@ -311,10 +311,7 @@ impl PoolRoutingSummary {
         }
         let summary = Self::new_empty(count);
         let mut initial = [0usize; 4];
-        for worker in workers {
-            let Some(basic) = Self::basic_of(worker) else {
-                continue;
-            };
+        for basic in workers.iter().filter_map(Self::basic_of) {
             let runtime = basic.runtime.load();
             if let Some(state) = runtime.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
@@ -508,16 +505,6 @@ impl RoutingSummaries {
             summary_hook(10);
             s.counts[after as usize].fetch_add(w, Ordering::Release);
             summary_hook(11);
-        });
-    }
-
-    fn notify_healthy(&mut self, became_healthy: bool, publish: impl FnOnce()) {
-        self.with_live(publish, false, |s, w| {
-            if became_healthy {
-                s.healthy.fetch_add(w, Ordering::Release);
-            } else {
-                s.healthy.fetch_sub(w, Ordering::Release);
-            }
         });
     }
 
@@ -1241,14 +1228,10 @@ impl WorkerRuntime {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
-                match (node.observed_healthy, is_healthy) {
-                    (false, true) => {
-                        summary.healthy.fetch_add(1, Ordering::AcqRel);
-                    }
-                    (true, false) => {
-                        summary.healthy.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    _ => {}
+                if !node.observed_healthy && is_healthy {
+                    summary.healthy.fetch_add(1, Ordering::AcqRel);
+                } else if node.observed_healthy && !is_healthy {
+                    summary.healthy.fetch_sub(1, Ordering::AcqRel);
                 }
                 summary.complete_init_step();
             }
@@ -1598,7 +1581,13 @@ impl WorkerRuntime {
         if was == now {
             store();
         } else {
-            summaries.notify_healthy(now, store);
+            summaries.with_live(store, false, |s, w| {
+                if now {
+                    s.healthy.fetch_add(w, Ordering::Release);
+                } else {
+                    s.healthy.fetch_sub(w, Ordering::Release);
+                }
+            });
         }
         self.unlock_and_drain(summaries);
     }

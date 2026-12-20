@@ -531,16 +531,14 @@ impl Gateway {
         }
         let snapshot = self.worker_registry.get_routing_snapshot(UNKNOWN_MODEL_ID);
         let routing = snapshot.routing();
-        let http_prefill = routing.healthy_self_hosted_http_prefill()
-            + self
-                .worker_registry
-                .custom_healthy_self_hosted_http_prefill();
-        let http_regular = routing.healthy_self_hosted_http_regular()
-            + self
-                .worker_registry
-                .custom_healthy_self_hosted_http_regular();
-        self.pick_router_by_weights(&[0, 0, http_prefill, 0, http_regular])
-            .or_else(|| self.select_router_for_request(None))
+        self.pick_router_by_weights(&[
+            0,
+            0,
+            routing.healthy_self_hosted_http_prefill(),
+            0,
+            routing.healthy_self_hosted_http_regular(),
+        ])
+        .or_else(|| self.select_router_for_request(None))
     }
 
     fn requires_explicit_generate_model(&self, model_id: &str) -> bool {
