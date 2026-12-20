@@ -2142,6 +2142,161 @@ def test_pending_route_guards_do_not_grow_exponentially_across_complementary_hop
     ]
 
 
+def test_shared_unit_file_reports_actual_never_true_attribute_not_test_gate(tmp_path):
+    base = dict(VIEW)
+    base["examples/demo.rs"] = '#[path = "../tests/unit/view/tests.rs"]\nmod demo_view;\n'
+
+    cfg_test_first = dict(base)
+    cfg_test_first["tests/unit/view/tests.rs"] = "#[cfg(test)]\n#[cfg(any())]\nmod shared;\n"
+    cfg_test_first["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "cfg-test-first", cfg_test_first) == [
+        f"tests/unit/view/tests.rs:2: {DISABLED_LOAD} tests/unit/view/shared.rs"
+    ]
+
+    inline_outer = dict(base)
+    inline_outer["tests/unit/view/tests.rs"] = (
+        "#[cfg(test)]\nmod outer {\n    #[cfg(any())]\n    mod shared;\n    mod live;\n}\n"
+    )
+    inline_outer["tests/unit/view/outer/shared.rs"] = ""
+    inline_outer["tests/unit/view/outer/live.rs"] = ""
+    assert faults(tmp_path / "inline-outer", inline_outer) == [
+        f"tests/unit/view/tests.rs:3: {DISABLED_LOAD} tests/unit/view/outer/shared.rs"
+    ]
+
+    not_test_first = dict(base)
+    not_test_first["tests/unit/view/tests.rs"] = "#[cfg(not(test))]\n#[cfg(any())]\nmod shared;\n"
+    not_test_first["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "not-test-first", not_test_first) == [
+        f"tests/unit/view/tests.rs:2: {DISABLED_LOAD} tests/unit/view/shared.rs"
+    ]
+
+    cfg_test_include = dict(base)
+    cfg_test_include["tests/unit/view/tests.rs"] = (
+        '#[cfg(test)]\n#[cfg(any())]\ninclude!("../../common/helper.rs");\n'
+    )
+    cfg_test_include["tests/common/helper.rs"] = ""
+    assert faults(tmp_path / "cfg-test-include", cfg_test_include) == [
+        f"tests/unit/view/tests.rs:2: {DISABLED_LOAD} tests/common/helper.rs"
+    ]
+
+
+def test_file_reached_only_under_non_test_path_flags_cfg_test_children(tmp_path):
+    only_non_test = dict(VIEW)
+    only_non_test["examples/demo.rs"] = '#[path = "../tests/unit/view/helper.rs"]\nmod helper;\n'
+    only_non_test["tests/unit/view/tests.rs"] = "mod helper;\n"
+    only_non_test["tests/unit/view/helper.rs"] = (
+        '#[cfg_attr(not(test), path = "sibling.rs")]\nmod cases;\n'
+    )
+    only_non_test["tests/unit/view/sibling.rs"] = "#[cfg(test)]\nmod dead;\n"
+    only_non_test["tests/unit/view/helper/cases.rs"] = ""
+    only_non_test["tests/unit/view/dead.rs"] = ""
+    assert faults(tmp_path / "only-non-test", only_non_test) == [
+        f"tests/unit/view/sibling.rs:1: {DISABLED_LOAD} tests/unit/view/dead.rs"
+    ]
+
+    also_in_test = dict(only_non_test)
+    also_in_test["tests/unit/view/tests.rs"] = 'mod helper;\n#[path = "sibling.rs"]\nmod sibling;\n'
+    assert faults(tmp_path / "also-in-test", also_in_test) == []
+
+
+def test_explicit_cfg_test_on_disabled_mod_in_shared_unit_file_does_not_invent_non_test_load(
+    tmp_path,
+):
+    base = dict(VIEW)
+    base["examples/demo.rs"] = '#[path = "../tests/unit/view/tests.rs"]\nmod demo_view;\n'
+    base["tests/unit/view/helper.rs"] = ""
+    base["tests/unit/view/hidden.rs"] = ""
+
+    test_first = dict(base)
+    test_first["tests/unit/view/tests.rs"] = (
+        "#[cfg(test)]\n#[cfg(any())]\n"
+        '#[cfg_attr(not(test), path = "helper.rs")]\nmod hidden;\nmod helper;\n'
+    )
+    assert faults(tmp_path / "test-first", test_first) == [
+        f"tests/unit/view/tests.rs:2: {DISABLED_LOAD} tests/unit/view/hidden.rs"
+    ]
+
+    any_first = dict(base)
+    any_first["tests/unit/view/tests.rs"] = (
+        "#[cfg(any())]\n#[cfg(test)]\n"
+        '#[cfg_attr(not(test), path = "helper.rs")]\nmod hidden;\nmod helper;\n'
+    )
+    assert faults(tmp_path / "any-first", any_first) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/hidden.rs"
+    ]
+
+    combined_test_any = dict(base)
+    combined_test_any["tests/unit/view/tests.rs"] = (
+        '#[cfg(all(test, any()))]\n#[cfg_attr(not(test), path = "helper.rs")]\n'
+        "mod hidden;\nmod helper;\n"
+    )
+    assert faults(tmp_path / "combined-test-any", combined_test_any) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/hidden.rs"
+    ]
+
+
+def test_contradictory_non_test_parent_guard_retains_compatible_item_guards(tmp_path):
+    files = dict(VIEW)
+    files["src/view.rs"] = (
+        '#[cfg(any(test, feature = "bench"))]\n#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n'
+        + pointer("../tests/unit/view/tests.rs")
+    )
+    files["tests/unit/view/tests.rs"] = (
+        '#[cfg(all(not(test), not(feature = "bench")))]\n'
+        "#[cfg(unix)]\n"
+        '#[cfg_attr(not(unix), path = "helper.rs")]\n'
+        "mod hidden;\nmod helper;\n"
+    )
+    files["tests/unit/view/helper.rs"] = ""
+    assert faults(tmp_path / "no-hidden", files) == []
+
+    with_hidden = dict(files)
+    with_hidden["tests/unit/view/hidden.rs"] = ""
+    assert faults(tmp_path / "with-hidden", with_hidden) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/hidden.rs"
+    ]
+
+
+def test_complementary_aliases_factor_before_size_widening_regardless_of_order(tmp_path):
+    big = "all(" + ", ".join(f"not(f{i})" for i in range(15)) + ")"
+    a_pos = f'#[cfg(all(a, {big}))]\n#[path = "../tests/unit/view/tests.rs"]\nmod a_pos;\n'
+    b_only = '#[cfg(b)]\n#[path = "../tests/unit/view/tests.rs"]\nmod b_only;\n'
+    a_neg = f'#[cfg(all(a, not({big})))]\n#[path = "../tests/unit/view/tests.rs"]\nmod a_neg;\n'
+    ptr = pointer("../tests/unit/view/tests.rs")
+
+    base = dict(VIEW)
+    base["tests/unit/view/tests.rs"] = "#[cfg(all(not(test), not(a), not(b)))]\nmod helper;\n"
+    base["tests/unit/view/helper.rs"] = ""
+
+    interleaved = {**base, "src/view.rs": a_pos + b_only + a_neg + ptr}
+    assert faults(tmp_path / "interleaved", interleaved) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+    grouped = {**base, "src/view.rs": a_pos + a_neg + b_only + ptr}
+    assert faults(tmp_path / "grouped", grouped) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+
+def test_inline_module_folder_guard_does_not_widen_and_fabricate_disabled_target(tmp_path):
+    many = ", ".join(f"not(f{i})" for i in range(29))
+    files = {
+        "tests/suite/main.rs": (
+            f'#[cfg_attr(all(a, {many}), path = "u")]\n'
+            '#[cfg_attr(all(not(a), b), path = "u")]\n'
+            "mod outer {\n"
+            "    #[cfg(any())]\n"
+            '    #[cfg_attr(all(not(a), not(b)), path = "other.rs")]\n'
+            "    mod inner;\n"
+            "}\n"
+            'include!("u/other.rs");\n'
+        ),
+        "tests/suite/u/other.rs": "",
+    }
+    assert faults(tmp_path, files) == []
+
+
 def test_disabled_test_target_does_not_exempt_unit_file_from_cfg_test(tmp_path):
     files = {
         **VIEW,
