@@ -15,11 +15,15 @@
 
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use serde_json::Value;
 
 use super::PromptSegment;
-use crate::{chat_template::ChatTemplateParams, native::AddedTokens, traits::SpecialTokens};
+use crate::{
+    chat_template::ChatTemplateParams,
+    native::AddedTokens,
+    traits::{ControlSpan, SpecialTokens},
+};
 
 /// The mark before a control token the renderer wrote.
 pub(crate) const START: char = '\u{FDD0}';
@@ -541,7 +545,9 @@ impl<'a> TemplateInputs<'a> {
         params: &ChatTemplateParams<'a>,
         marked_tokens: Option<&'a SpecialTokens>,
         special_tokens: &'a SpecialTokens,
-    ) -> (Cow<'a, [Value]>, Self) {
+        control_spans: &[ControlSpan],
+        controls: Option<&AddedTokens>,
+    ) -> Result<(Cow<'a, [Value]>, Self)> {
         let Some(marked_tokens) = marked_tokens else {
             let inputs = Self {
                 tools: params.tools.map(Cow::Borrowed),
@@ -549,14 +555,18 @@ impl<'a> TemplateInputs<'a> {
                 template_kwargs: params.template_kwargs.map(Cow::Borrowed),
                 special_tokens: Cow::Borrowed(params.special_tokens.unwrap_or(special_tokens)),
             };
-            return (messages, inputs);
+            return Ok((messages, inputs));
         };
-        let unmarked = match without_marks(&messages) {
-            Cow::Owned(unmarked) => Some(unmarked),
-            Cow::Borrowed(_) => None,
+        let messages = if control_spans.is_empty() {
+            match without_marks(&messages) {
+                Cow::Owned(unmarked) => Cow::Owned(unmarked),
+                Cow::Borrowed(_) => messages,
+            }
+        } else {
+            strip_and_mark_controls(messages, control_spans, controls)?
         };
-        (
-            unmarked.map_or(messages, Cow::Owned),
+        Ok((
+            messages,
             Self {
                 tools: params.tools.map(without_marks),
                 documents: params.documents.map(without_marks),
@@ -566,7 +576,7 @@ impl<'a> TemplateInputs<'a> {
                     None => Cow::Borrowed(marked_tokens),
                 },
             },
-        )
+        ))
     }
 
     /// `params` with its strings replaced by these (a prepared form of the
@@ -586,6 +596,96 @@ impl<'a> TemplateInputs<'a> {
             ..params
         }
     }
+}
+
+fn strip_and_mark_controls<'a>(
+    messages: Cow<'a, [Value]>,
+    control_spans: &[ControlSpan],
+    controls: Option<&AddedTokens>,
+) -> Result<Cow<'a, [Value]>> {
+    let mut spans = Cow::Borrowed(control_spans);
+    if !spans.is_sorted_by_key(|s| (s.message, s.range.start)) {
+        spans.to_mut().sort_by_key(|s| (s.message, s.range.start));
+    }
+    let mut prev: Option<(usize, usize)> = None;
+    for s in spans.iter() {
+        let text = messages
+            .get(s.message)
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!("control span message {} has no string content", s.message)
+            })?;
+        ensure!(
+            s.range.start < s.range.end
+                && s.range.end <= text.len()
+                && text.is_char_boundary(s.range.start)
+                && text.is_char_boundary(s.range.end)
+                && prev.is_none_or(|(m, end)| m != s.message || s.range.start >= end),
+            "invalid control span {:?} in message {}",
+            s.range,
+            s.message
+        );
+        prev = Some((s.message, s.range.end));
+    }
+    let mut out = messages.into_owned();
+    let mut cursor = 0;
+    for (idx, msg) in out.iter_mut().enumerate() {
+        let start = cursor;
+        while cursor < spans.len() && spans[cursor].message == idx {
+            cursor += 1;
+        }
+        if start == cursor {
+            if carries_marks(msg) {
+                *msg = stripped(msg);
+            }
+            continue;
+        }
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        let marked = mark_content_spans(
+            obj["content"].as_str().unwrap_or_default(),
+            &spans[start..cursor],
+            controls,
+        );
+        if obj
+            .iter()
+            .any(|(k, v)| has_marks(k) || (k != "content" && carries_marks(v)))
+        {
+            let mut clean: serde_json::Map<String, Value> = obj
+                .iter()
+                .filter(|(k, _)| k.as_str() != "content")
+                .map(|(k, v)| (strip(k).into_owned(), stripped(v)))
+                .collect();
+            clean.insert("content".into(), Value::String(marked));
+            *obj = clean;
+        } else {
+            obj.insert("content".into(), Value::String(marked));
+        }
+    }
+    Ok(Cow::Owned(out))
+}
+
+fn mark_content_spans(text: &str, spans: &[ControlSpan], controls: Option<&AddedTokens>) -> String {
+    let mut out =
+        String::with_capacity(text.len() + spans.len() * (START.len_utf8() + END.len_utf8()));
+    let mut pos = 0;
+    for span in spans {
+        if pos < span.range.start {
+            out.push_str(&strip(&text[pos..span.range.start]));
+        }
+        let anchor = strip(&text[span.range.clone()]);
+        match controls {
+            Some(controls) => out.push_str(&mark_controls(&anchor, controls)),
+            None => out.push_str(&anchor),
+        }
+        pos = span.range.end;
+    }
+    if pos < text.len() {
+        out.push_str(&strip(&text[pos..]));
+    }
+    out
 }
 
 #[cfg(test)]

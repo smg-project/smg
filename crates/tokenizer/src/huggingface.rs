@@ -58,9 +58,9 @@ use crate::{
     python_chat::PythonChatRenderer,
     token_text::{TokenTextStream, TokenTextTable},
     traits::{
-        append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
-        Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
-        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        append_step_text, AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder,
+        EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
+        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
     unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -2752,18 +2752,24 @@ impl HuggingFaceTokenizer {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
-        // A marked template (see `structural_controls`) writes its control
-        // tokens between marks, the special tokens it reads included, and
-        // reads every request string (messages, tools, documents, template
-        // kwargs) with its marks removed, so no request can forge one.
+        self.apply_jinja_with_controls(messages, params, &[])
+    }
+
+    fn apply_jinja_with_controls(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        control_spans: &[ControlSpan],
+    ) -> Result<(String, bool)> {
+        let marked_jinja = self.chat_template.marked();
         let (messages, inputs) = marks::TemplateInputs::new(
             messages,
             &params,
-            self.special_tokens_marked
-                .as_ref()
-                .filter(|_| self.chat_template.marked()),
+            self.special_tokens_marked.as_ref().filter(|_| marked_jinja),
             &self.special_tokens,
-        );
+            if marked_jinja { control_spans } else { &[] },
+            marked_jinja.then(|| self.core.added()).flatten(),
+        )?;
         let params = inputs.split(params);
         // A template that writes nothing for the request's tools gets them
         // as a system message block (the V3.1 template, see `deepseek_v31`).
@@ -2806,7 +2812,7 @@ impl HuggingFaceTokenizer {
             Renderer::Inkling2 => {
                 return self.apply_inkling2_with_encoding(&messages, params, assistant_prefix)
             }
-            _ => return self.apply_marked_with_encoding(&messages, params, assistant_prefix),
+            _ => return self.apply_marked_with_encoding(messages, params, assistant_prefix, &[]),
         };
         if let Some(prefix) = assistant_prefix {
             text.push_str(prefix);
@@ -4085,20 +4091,29 @@ impl HuggingFaceTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<(MarkedPrompt, bool)> {
+        self.render_marked_with_controls(Cow::Borrowed(messages), params, &[])
+    }
+
+    fn render_marked_with_controls(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        control_spans: &[ControlSpan],
+    ) -> Result<(MarkedPrompt, bool)> {
         match self.renderer {
             // The template compiled marked: whether it continued the final
             // message comes with the render.
             Renderer::Jinja if self.chat_template.marked() => self
-                .apply_jinja(Cow::Borrowed(messages), params)
+                .apply_jinja_with_controls(messages, params, control_spans)
                 .map(|(marked, continued)| (MarkedPrompt::Owned(marked), continued)),
             Renderer::Jinja | Renderer::Glm53(_) | Renderer::Inkling2 => Err(Error::msg(
                 "the Jinja, GLM and Inkling2 renderers render no marked prompt",
             )),
-            Renderer::DeepseekV32 => apply_deepseek_v32(messages, &params)
+            Renderer::DeepseekV32 => apply_deepseek_v32(&messages, &params)
                 .map(|hold| (MarkedPrompt::Scratch(hold), false)),
-            Renderer::DeepseekV4 => apply_deepseek_v4(messages, &params)
+            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params)
                 .map(|marked| (MarkedPrompt::Owned(marked), false)),
-            Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table)
+            Renderer::DeepseekV41(table) => apply_deepseek_v41(&messages, &params, table)
                 .map(|hold| (MarkedPrompt::Scratch(hold), false)),
         }
     }
@@ -4107,9 +4122,10 @@ impl HuggingFaceTokenizer {
     /// segments (see `apply_chat_template_with_encoding`).
     fn apply_marked_with_encoding(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
         // The native encoders read neither flag, as the engines' own encoders
         // do, and the flags report what the renderer wrote: a continuation by
@@ -4121,11 +4137,14 @@ impl HuggingFaceTokenizer {
         // tool-result render, before any trailing system text.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let continued_by_encoder = matches!(self.renderer, Renderer::DeepseekV41(_))
-            && continues_final_assistant_message(messages, &params);
-        let (mut marked, continued_by_template) = self.render_marked(messages, params)?;
+            && continues_final_assistant_message(&messages, &params);
+        let deepseek_v32_gen = matches!(self.renderer, Renderer::DeepseekV32)
+            && !final_message_is_assistant(&messages);
+        let (mut marked, continued_by_template) =
+            self.render_marked_with_controls(messages, params, control_spans)?;
         let continued_final_message = continued_by_encoder || continued_by_template;
         let generation_prompt = match self.renderer {
-            Renderer::DeepseekV32 => !final_message_is_assistant(messages),
+            Renderer::DeepseekV32 => deepseek_v32_gen,
             Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => ends_with_generation_header(&marked),
             // The template's header is the flag it rendered under.
             Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
@@ -4350,6 +4369,24 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
+        self.apply_with_encoding(Cow::Owned(messages), params, assistant_prefix)
+    }
+
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        if matches!(self.renderer, Renderer::Jinja) && self.chat_template.marked() {
+            return self.apply_marked_with_encoding(
+                Cow::Owned(messages),
+                params,
+                assistant_prefix,
+                control_spans,
+            );
+        }
         self.apply_with_encoding(Cow::Owned(messages), params, assistant_prefix)
     }
 

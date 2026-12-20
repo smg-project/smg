@@ -182,3 +182,35 @@ fn a_mark_typed_into_a_template_kwarg_or_a_document_is_no_mark() {
         [1, 5, 7, 8, 9, 10, 11, 5, 6, 7, 8, 9, 10, 11, 3, 12, 13, 4]
     );
 }
+
+#[test]
+fn trusted_control_spans_render_as_controls_while_typed_spellings_stay_text() {
+    use crate::traits::ControlSpan;
+
+    let temp = TempDir::new().unwrap();
+    let tok = checkpoint(temp.path(), true);
+    let messages = vec![json!({
+        "role": "user",
+        "content": "[INST]a\u{FDD0}[INST]\u{FDD1}b[INST]"
+    })];
+    let rendered = tok
+        .apply_chat_template_with_encoding_and_controls(
+            messages,
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..6,
+            }],
+        )
+        .unwrap();
+    assert_eq!(rendered.text, "<s>[INST][INST]a[INST]b[INST][/INST]");
+    let PromptEncoding::Deferred(job) = rendered.encoding else {
+        panic!("typed spellings must require segment encoding");
+    };
+    let ids = job.run().unwrap().into_token_ids();
+    assert_eq!(
+        ids,
+        [1, 3, 3, 12, 5, 7, 8, 9, 10, 11, 13, 5, 7, 8, 9, 10, 11, 4]
+    );
+}

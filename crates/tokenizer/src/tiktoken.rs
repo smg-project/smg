@@ -44,9 +44,9 @@ use crate::{
     python_chat::PythonChatRenderer,
     tekken,
     traits::{
-        past_emitted, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
-        IncrementalDecoder, PromptEncoding, RendererCapabilities, SpecialTokens, TokenIdType,
-        Tokenizer as TokenizerTrait, ToolTurn,
+        past_emitted, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder, EncodeJob, Encoder,
+        Encoding, IncrementalDecoder, PromptEncoding, RendererCapabilities, SpecialTokens,
+        TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
 };
 
@@ -1171,19 +1171,27 @@ impl TiktokenTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
-        // A marked template writes its control tokens between marks, the
-        // special tokens it reads included, and reads every request string
-        // (messages, tools, documents, template kwargs) with its marks
-        // removed, so no request can forge one; else the tokenizer's special
-        // tokens stand in when the caller passed none.
+        self.render_with_controls(Cow::Borrowed(messages), params, &[])
+    }
+
+    fn render_with_controls(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        control_spans: &[ControlSpan],
+    ) -> Result<(String, bool)> {
+        let marked_jinja = self.chat_template.marked()
+            && matches!(self.renderer, Renderer::Jinja | Renderer::KimiK25Tools);
         let (messages, inputs) = marks::TemplateInputs::new(
-            Cow::Borrowed(messages),
+            messages,
             &params,
             self.special_tokens_marked
                 .as_ref()
                 .filter(|_| self.uses_marked_render()),
             &self.special_tokens,
-        );
+            if marked_jinja { control_spans } else { &[] },
+            self.controls.as_ref().filter(|_| marked_jinja),
+        )?;
         let params = inputs.split(params);
         // The checkpoint's own class sorts the tools' keys before anything
         // reads them: so here, from the kept sorted form of the prepared set
@@ -1241,12 +1249,14 @@ impl TiktokenTokenizer {
     /// encode of the segments, the text between two controls as plain BPE.
     fn apply_marked_with_encoding(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
-        let (mut marked, continued_final_message) = self.render(messages, params)?;
+        let (mut marked, continued_final_message) =
+            self.render_with_controls(messages, params, control_spans)?;
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
             marked.push_str(&marks::strip(prefix));
@@ -2021,7 +2031,12 @@ impl TokenizerTrait for TiktokenTokenizer {
             // the prompt is encoded by segments, so that a control spelling
             // typed in a message stays text.
             if self.uses_marked_render() {
-                return self.apply_marked_with_encoding(messages, params, assistant_prefix);
+                return self.apply_marked_with_encoding(
+                    Cow::Borrowed(messages),
+                    params,
+                    assistant_prefix,
+                    &[],
+                );
             }
             let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
             let (mut text, continued_final_message) =
@@ -2077,6 +2092,24 @@ impl TokenizerTrait for TiktokenTokenizer {
             // continues a message (its prefill is the assistant prefix).
             generation_prompt: params.add_generation_prompt,
         })
+    }
+
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        if !matches!(self.renderer, Renderer::KimiXtml(_)) && self.uses_marked_render() {
+            return self.apply_marked_with_encoding(
+                Cow::Owned(messages),
+                params,
+                assistant_prefix,
+                control_spans,
+            );
+        }
+        self.apply_chat_template_with_encoding(&messages, params, assistant_prefix)
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {

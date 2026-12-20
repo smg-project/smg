@@ -62,6 +62,13 @@ pub enum ToolTurn<'a> {
     Other,
 }
 
+/// Byte range of a trusted control token inside a message's string `content`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSpan {
+    pub message: usize,
+    pub range: Range<usize>,
+}
+
 /// Renderer behaviours the gateway mirrors when it prepares a request, so the rendered prompt and
 /// the request handling never disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -861,6 +868,19 @@ pub trait Tokenizer: Encoder + Decoder {
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
         self.apply_chat_template_with_encoding(&messages, params, assistant_prefix)
+    }
+
+    /// [`Self::apply_chat_template_with_encoding_owned`] with trusted control
+    /// byte ranges in message string contents (e.g. gateway-inserted anchors).
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        let _ = control_spans;
+        self.apply_chat_template_with_encoding_owned(messages, params, assistant_prefix)
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
