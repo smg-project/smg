@@ -1690,3 +1690,48 @@ fn a_clock_expired_fence_keeps_tickets_for_late_renewal_then_drops_on_release() 
         "explicit release after clock expiry still drops held tickets"
     );
 }
+
+#[test]
+fn a_delayed_demotion_from_an_older_term_does_not_drain_a_newer_terms_tickets() {
+    let (mut elector, store, objects, gateways, t0) = saturated_gateways(GRACE);
+    assert!(elector.release().expect("term 1 release"));
+
+    let retaken = t0 + 3 * GRACE;
+    assert_eq!(
+        elector.tick(retaken).expect("term 2 take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert!(taken(&store, 2, true));
+
+    let _seat = welcomed(&gateways, A, "gateway-a", 2, retaken);
+    let session_turns = store.with_snapshot(|world| world.front().turned_of(A));
+    assert!(matches!(
+        decide_held(&store, &objects, A, 2, 1, None, retaken),
+        Decision::Pick(_)
+    ));
+    assert!(matches!(
+        decide_held(&store, &objects, A, 2, 2, None, retaken),
+        Decision::Queue(_)
+    ));
+    assert_eq!(held_tickets(&store), 1);
+
+    store.with_snapshot(|world| world.front().lead_left(TERM));
+    assert_eq!(
+        held_tickets(&store),
+        1,
+        "delayed demotion of an older term must not drain a newer term's held tickets"
+    );
+    let current_turns = store.with_snapshot(|world| world.front().turned_of(A));
+    assert!(
+        Arc::ptr_eq(&session_turns, &current_turns),
+        "delayed demotion of an older term must not clear a newer term's Turned list"
+    );
+
+    assert!(elector.release().expect("term 2 release"));
+    assert_eq!(gateways.sweep(retaken + MS), 0);
+    assert_eq!(
+        held_tickets(&store),
+        0,
+        "current term demotion still drops its own held tickets"
+    );
+}

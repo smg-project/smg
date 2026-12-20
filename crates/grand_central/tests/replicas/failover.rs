@@ -1622,6 +1622,7 @@ profiles:
   default:
     filter: [healthy]
     pick: round-robin
+    sent_report_delay_ms: 300000
 admissions:
   gate:
     load_limits:
@@ -1687,12 +1688,54 @@ async fn reads_within(
     }
 }
 
-fn signal_replica(replica: &Replica, signal: &str) {
+fn signal_pid(pid: u32, signal: &str) {
     let status = std::process::Command::new("kill")
-        .args([signal, &replica.pid().to_string()])
+        .args([signal, &pid.to_string()])
         .status()
         .expect("send signal");
     assert!(status.success(), "kill {signal} failed: {status}");
+}
+
+async fn pause_replica(replica: &Replica, lease: &Path) {
+    let lease = lease.to_path_buf();
+    let pid = replica.pid();
+    tokio::task::spawn_blocking(move || {
+        let lock_file = |path: std::path::PathBuf| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .expect("open lease lock");
+            file.lock().expect("acquire lease lock");
+            file
+        };
+        let lease_lock = lock_file(lease.with_added_extension("lock"));
+        let term_lock = lock_file(
+            lease
+                .with_added_extension("term")
+                .with_added_extension("lock"),
+        );
+        signal_pid(pid, "-STOP");
+        let pid_arg = pid.to_string();
+        let deadline = Instant::now() + ROOM;
+        let mut stopped = false;
+        while Instant::now() < deadline {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "state=", "-p", &pid_arg])
+                .output()
+                .expect("read replica process state");
+            if String::from_utf8_lossy(&out.stdout).trim().starts_with('T') {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop((term_lock, lease_lock));
+        assert!(stopped, "replica {pid} did not enter stopped state");
+    })
+    .await
+    .expect("pause replica task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1800,9 +1843,9 @@ async fn a_demoted_leader_drops_held_tickets_on_step_down_and_lease_loss() {
         assert!(reads(&leader, held_metric, 2.0).await);
 
         // Part 2: abrupt lease loss via SIGSTOP -> standby takes over -> SIGCONT.
-        signal_replica(&leader, "-STOP");
+        pause_replica(&leader, &lease).await;
         wait_for_lead(&standby, term_c).await;
-        signal_replica(&leader, "-CONT");
+        signal_pid(leader.pid(), "-CONT");
         assert_eq!(
             reads_within(&leader, held_metric, 0.0, Duration::from_secs(5)).await,
             Ok(()),

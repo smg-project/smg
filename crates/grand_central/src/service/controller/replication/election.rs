@@ -713,9 +713,6 @@ fn run_loop(
                 }
                 failing = true;
                 seen.holder.clear();
-                if held && elector.fence().leader_term(Instant::now()).is_none() {
-                    lead_left(store, 0);
-                }
             }
         }
         standing.send_replace(seen.clone());
@@ -971,13 +968,15 @@ fn leaves(
     seen: &mut ElectionObservation,
     failures: &StepFailures,
 ) -> Option<Left> {
+    let was_holder = elector.is_holder();
     let left = step_down(elector, above, failures)?;
-    if left {
+    let lost = was_holder && !elector.is_holder();
+    if left || lost {
         *leading = false;
         lead_left(store, elector.fence().term());
     }
     let highest = elector.highest_term();
-    let moved = left || highest > seen.term;
+    let moved = left || lost || highest > seen.term;
     if moved {
         seen.holder.clear();
         seen.term = seen.term.max(highest);

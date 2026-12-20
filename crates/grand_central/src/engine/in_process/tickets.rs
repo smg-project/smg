@@ -2798,7 +2798,10 @@ impl Tickets {
         if rooms.number() < file.under {
             return false;
         }
-        file.led = file.led.max(led);
+        if led <= file.led {
+            return true;
+        }
+        file.led = led;
         file.charged_here.keep(&file.tickets, rooms, now);
         file.leave_all(rooms, now);
         true
@@ -3256,12 +3259,14 @@ impl InProcess {
         until_taken(|| self.tickets.lead_taken(&*self.in_force(), led, now));
     }
 
-    /// Drops held tickets on leadership loss while keeping charges; when `term > 0`, blocks late
+    /// Drops held tickets on leadership loss while keeping charges and blocking late
     /// decisions of that ended term without overflowing `LeaseId::OWN` at `TERM_CEILING - 1`.
     #[cfg(feature = "controller")]
     pub(crate) fn lead_left(&self, term: u64) {
-        let led = (term << LeaseId::MINTED_UNDER) | u64::from(term != 0);
-        self.lead_taken(led);
+        if term == 0 {
+            return;
+        }
+        self.lead_taken((term << LeaseId::MINTED_UNDER) | 1);
     }
 
     pub(super) fn close_tickets(&self) {
