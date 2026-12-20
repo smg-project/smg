@@ -1,7 +1,3 @@
-//! The engine keeps a priority table for tenant priorities or caps, `view.priority`, priority
-//! matches, admissions that queue, or load-limited specs with a plugin, a host-added stage or a
-//! controller-backed host. Otherwise bands pass through.
-
 use super::super::*;
 use crate::{
     document::spec::PolicySpec,
@@ -167,7 +163,6 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     }
 }
 
-/// A named tenant's priority or cap needs its ID. A bare listing or `*` alone does not.
 #[test]
 fn a_document_reads_the_tenant_whose_entry_states_a_priority() {
     for stated in [r#""max_priority":5"#, r#""priority":-5"#] {
@@ -181,7 +176,6 @@ fn a_document_reads_the_tenant_whose_entry_states_a_priority() {
     assert_eq!(engine("", "").asks_of_callers(), (false, false));
 }
 
-/// Caps only lower bands. A missing cap falls back to `*`, then to the table default.
 #[test]
 fn a_band_is_cut_to_its_tenants_cap_and_every_other_to_the_stars() {
     let bands = bands(r#"{"acme":{"max_priority":-1},"free":{},"*":{"max_priority":5}}"#);
@@ -215,7 +209,6 @@ fn a_tenant_with_no_cap_is_held_at_the_tables_default() {
     assert_eq!(raised.cut(Identity::NONE, 9), 2);
 }
 
-/// Try the mapped header, nonzero host number, tenant priority and table default in order.
 #[test]
 fn the_band_a_request_asks_is_the_first_stated_of_four() {
     let bands = example();
@@ -243,7 +236,6 @@ fn the_band_a_request_asks_is_the_first_stated_of_four() {
     assert_eq!(bands.asked(Identity::NONE, 0, None), 0);
 }
 
-/// Trim header values and ignore ASCII case. Unknown or invalid UTF-8 values fall through.
 #[test]
 fn the_unwritten_table_reads_the_four_built_in_values() {
     let stock = bands("{}");
@@ -259,7 +251,6 @@ fn the_unwritten_table_reads_the_four_built_in_values() {
     }
 }
 
-/// The single tenant lookup in `asked_and_cut` must agree with the separate reads.
 #[test]
 fn the_design_pages_example_reads_row_for_row() {
     let bands = example();
@@ -287,7 +278,6 @@ fn the_design_pages_example_reads_row_for_row() {
     assert_eq!(made("other", None), 0, "the table's default");
 }
 
-/// Ask for the full inherited priority so the controller can apply its own cap.
 #[test]
 fn a_priority_read_from_the_star_is_asked_whole_and_cut_to_the_entrys_cap() {
     let bands = bands(r#"{"*":{"priority":40,"max_priority":50},"low":{"max_priority":10}}"#);
@@ -354,7 +344,6 @@ fn a_tenant_is_found_by_its_fingerprint_alone_among_the_most_ids() {
     assert_eq!(bands.cut(Identity::plain(&past), 7), 0, "the default");
 }
 
-/// On collision, compare IDs byte for byte. With no text, use the first matching fingerprint.
 #[test]
 fn two_ids_of_one_fingerprint_are_told_apart_by_their_text() {
     // No two ids of one fingerprint are at hand: the rows' are forged.

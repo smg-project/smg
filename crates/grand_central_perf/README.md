@@ -129,6 +129,7 @@ Profiles that score `resident-work` get a resident token count for each worker.
 |---|---|
 | `pick-...` | One picker alone, with no filter, and `least-load` where the picker needs a scorer. |
 | `filter-...`, `score-...` | One built-in filter or scorer alone, under the `best` picker, beside `pick-best`. |
+| `score-session-affinity-pinned` | `session-affinity` alone under `best` over a keyed returning request with its session's pin armed, beside `score-session-affinity`. |
 | `plugins-1`, `plugins-4`, `plugins-16` | That many host filters that keep every worker and scorers that score one: the framework's cost a stage. |
 | `filters-16`, `plugins-16-plain-stages` | The filters' share of `plugins-16`, and its stages with no word of their own. |
 | `compose-...` | A profile a user writes, beside the preset it differs from. |

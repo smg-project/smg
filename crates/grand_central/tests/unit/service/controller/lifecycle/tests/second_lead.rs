@@ -1,7 +1,3 @@
-//! What a replica that led before carries into its next lead on its
-//! worker objects. The table of what a new leader does not keep says such
-//! a replica keeps its own circuit breakers, open ones included.
-
 use std::{sync::Arc, time::Instant};
 
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
@@ -23,7 +19,6 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// A replica's store under the controller's word over its worker objects.
 fn replica() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -31,19 +26,15 @@ fn replica() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     (store, objects)
 }
 
-/// Takes the lead under `term` through the election's take.
 fn leads(store: &MemoryStore, term: u64) {
     assert!(taken(store, term, true), "the log follows no term yet");
 }
 
-/// Whether the breaker of `worker`'s object lets a request pass.
 fn passes(objects: &Objects<Members>, worker: WorkerId) -> bool {
     let object = objects.object_of(worker).expect("the worker's object");
     object.routing_state().can_execute
 }
 
-/// A ready worker on `store`, with enough requests the controller placed
-/// on it failing in a row to open its breaker.
 fn held_back(store: &MemoryStore, objects: &Objects<Members>) -> WorkerId {
     let worker = ready(store, objects, "a", COUNTED, Role::Single, WireModes::HTTP);
     drop(counting(store, 1));
@@ -65,7 +56,6 @@ fn held_back(store: &MemoryStore, objects: &Objects<Members>) -> WorkerId {
     worker
 }
 
-/// A replica gives its lead up and takes it again, with no other leader between.
 #[test]
 fn a_breaker_opened_in_an_earlier_lead_stays_open_at_the_next() {
     let (store, objects) = replica();
@@ -75,7 +65,6 @@ fn a_breaker_opened_in_an_earlier_lead_stays_open_at_the_next() {
     assert!(!passes(&objects, worker), "its own breaker stays open");
 }
 
-/// A standby that has not led takes over, and the first replica lays its whole cut and leads again.
 #[test]
 fn a_breaker_opened_before_a_restore_stays_open_at_the_next_lead() {
     let (first, firsts) = replica();

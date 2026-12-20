@@ -16,8 +16,6 @@ fn answer(embedding: Vec<f32>, prompt_tokens: u32) -> ProtoEmbedComplete {
     })
 }
 
-/// A batch's answers come out as one list, each vector at its input's
-/// index, the usage summed over the inputs.
 #[test]
 fn each_input_gets_its_vector_at_its_index_and_the_usage_sums() {
     let response = embedding_response(
@@ -50,7 +48,6 @@ fn each_input_gets_its_vector_at_its_index_and_the_usage_sums() {
     assert_eq!(response.usage.completion_tokens, 0);
 }
 
-/// One input is one vector at index 0, as it always was.
 #[test]
 fn a_single_input_is_one_vector_at_index_zero() {
     let response = embedding_response("m".to_owned(), &[answer(vec![1.0], 4)], false);
@@ -60,9 +57,6 @@ fn a_single_input_is_one_vector_at_index_zero() {
     assert_eq!(response.usage.prompt_tokens, 4);
 }
 
-/// A request that asked for `encoding_format: "base64"` gets each vector
-/// as the base64 of its little-endian f32 bytes (four values of 0.5 are
-/// `AAAAPwAAAD8AAAA/AAAAPw==`), at its index, the usage as before.
 #[test]
 fn a_base64_request_gets_the_little_endian_bytes_encoded() {
     let asked = request(json!({"model": "m", "input": ["a", "b"], "encoding_format": "base64"}));
@@ -88,8 +82,6 @@ fn a_base64_request_gets_the_little_endian_bytes_encoded() {
     assert_eq!(response.usage.prompt_tokens, 5);
 }
 
-/// `float`, no format, and a value the public API does not name all keep
-/// the float array, byte for byte as before.
 #[test]
 fn a_float_absent_or_unknown_format_keeps_the_float_array() {
     for body in [
@@ -110,11 +102,9 @@ fn a_float_absent_or_unknown_format_keeps_the_float_array() {
     }
 }
 
-/// The text of `base64_of` is the encoding of all the bytes of the vector at
-/// every length: the lengths that are no multiple of three (their encoding
-/// pads), those inside one part of 48 values and those across parts.
 #[test]
 fn base64_of_is_the_encoding_of_all_the_bytes_at_every_length() {
+    // 200 values span several parts of `BASE64_VALUES_A_PART` (48), so the part-joining path runs.
     let values: Vec<f32> = (0..200u16).map(|i| f32::from(i) * 0.37 - 11.0).collect();
     for len in 0..=values.len() {
         let vector = &values[..len];

@@ -1,5 +1,3 @@
-//! Lease accounting and delivery to the gateway and policy stages.
-
 use super::*;
 
 mod asked_again;
@@ -33,7 +31,6 @@ async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_fra
     assert!(bed.workers.contains(&first.id), "{decision:?}");
     assert_eq!(leased.lease.id, LeaseId(1 << 32 | 1));
     assert_eq!(leased.left, DISPATCH_TTL);
-    // The budget is gone when the decider takes the request, so it answers without a list.
     assert_eq!(bed.submit(frame(2, 2)), None);
     let handed = timeout(PATIENCE, bed.answers.recv()).await;
     let Ok(Some(wire::Decided::Frame(told))) = handed else {
@@ -43,7 +40,6 @@ async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_fra
     assert_eq!(told.request_id, [2]);
 }
 
-/// In-flight counts here come from outstanding lease bookings.
 #[tokio::test]
 async fn a_decision_by_the_fewest_requests_reads_the_leases_the_decisions_before_it_left() {
     let mut document = PolicySpec::power_of_two(PowerOfTwoMetric::LeastRequests)
@@ -74,7 +70,6 @@ async fn a_decision_by_the_fewest_requests_reads_the_leases_the_decisions_before
     }
 }
 
-/// Reusing the seed reproduces the first pick if the release precedes the count read.
 #[tokio::test]
 async fn a_decision_reads_its_rows_behind_what_was_handed_ahead_of_it() {
     let mut document = PolicySpec::power_of_two(PowerOfTwoMetric::LeastRequests)
@@ -82,7 +77,6 @@ async fn a_decision_reads_its_rows_behind_what_was_handed_ahead_of_it() {
     document.generation = 1;
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
     let first = bed.ask(frame(1, 7)).await;
-    // Holding the clock read leaves the release for the busy decider.
     let (reached, held) = std_mpsc::sync_channel(1);
     let (go, word) = std_mpsc::sync_channel(1);
     let hold = Step::Hold { reached, go: word };
@@ -144,7 +138,6 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
     );
     let store: &MemoryStore = bed.store.as_ref();
     assert_eq!((store.live(GATEWAY), store.live(OTHER)), (2, 0));
-    // For a supplied session, the lease key must be nonzero and match on file and on the wire.
     let session = lease_of(&next).session_key;
     let filed = store.get(GATEWAY, LeaseId(1 << 32 | 2));
     let filed = filed.expect("the lease is on file").lease;
@@ -152,11 +145,9 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
     assert_eq!(filed.session.get(), session);
 }
 
-/// An unsized dispatch costs the load stage's mean prompt size until the worker's next report.
 #[tokio::test]
 async fn a_dispatched_request_that_stated_no_size_is_priced_until_its_workers_next_report() {
     let mut bed = bed(Some(preset("least_load", 1)), true, (2, 8), []);
-    // Sample before all sends at equal rates. Each busy worker has a quarter of a mean prompt.
     let at = bed.script.taken;
     let loads = ["w0", "w1", "w2"].iter().enumerate();
     let loads = loads.map(|(turn, name)| {
@@ -166,7 +157,6 @@ async fn a_dispatched_request_that_stated_no_size_is_priced_until_its_workers_ne
     });
     bed.loads
         .send_replace(LoadSnapshot::from_loads_for_test(loads.collect()));
-    // If missing size cost nothing, every pick would see the first worker as free.
     let mut named = Vec::new();
     for id in 1..=3u8 {
         let answer = bed.ask(frame(id, u64::from(id))).await;
@@ -191,13 +181,9 @@ async fn a_dispatched_request_that_stated_no_size_is_priced_until_its_workers_ne
     assert_eq!(members.len(), 3, "each member took one request: {named:?}");
 }
 
-/// Closed-loop clients end their requests on one step and ask again within a fraction of a
-/// millisecond, ahead of either dispatch's word. Each report still reads one request running, so
-/// the leases on file add nothing: the second request reads the first in the count from its issue.
 #[tokio::test]
 async fn two_requests_asked_ahead_of_either_dispatch_go_to_two_workers_behind_a_report_of_one() {
     let mut bed = bed(Some(preset("least_load", 1)), true, (2, 8), []);
-    // The first member waits on nothing, each other on a quarter of a mean prompt.
     let at = bed.script.taken;
     let loads = ["w0", "w1", "w2"].iter().enumerate();
     let loads = loads.map(|(turn, name)| {
@@ -252,7 +238,6 @@ async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
     assert_eq!(bed.store.live(GATEWAY), 0);
 }
 
-/// A newer store term takes priority over a missing worker. A keyed lease would count for its key.
 #[tokio::test]
 async fn a_pick_that_is_no_member_of_the_store_gets_no_lease_and_leaves_as_busy() {
     let mut bed = leading([]);
@@ -276,7 +261,6 @@ async fn a_pick_that_is_no_member_of_the_store_gets_no_lease_and_leaves_as_busy(
     assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// Patching outside the holder makes its removal revision stale without removing the worker.
 #[tokio::test]
 async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
     let mut bed = leading([]);
@@ -299,7 +283,6 @@ async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
     assert_eq!(bed.store.live(GATEWAY), 1, "the pick's lease");
 }
 
-/// A stage from a fresh registry gets no abandonment notice for an issue it never saw.
 #[tokio::test]
 async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     let told = Arc::new(Mutex::new(Vec::new()));
@@ -318,7 +301,6 @@ async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     assert_eq!(store.live(GATEWAY), 1);
 }
 
-/// Worker records include lease counts even when the profile declares no dependency on them.
 #[tokio::test]
 async fn a_decision_reads_the_leases_on_file_in_its_workers_records() {
     let rows = Arc::new(Mutex::new(Vec::new()));

@@ -1,18 +1,21 @@
 use std::net::SocketAddr;
 
+#[cfg(unix)]
 use smg_grand_central::{
     document::PolicySpec,
     engine::{AdmissionResult, InProcess},
 };
+#[cfg(unix)]
 use smg_worker::{health::liveness, runtime::StallReason, test_support::RefusedAddress};
-use tokio::{
-    net::TcpStream,
-    sync::{watch, Notify},
-};
+use tokio::sync::Notify;
+#[cfg(unix)]
+use tokio::{net::TcpStream, sync::watch};
 
 use super::*;
+#[cfg(unix)]
 use crate::routers::common::placement::hold::{engine_under, until};
 
+#[cfg(unix)]
 struct KillableProxy {
     address: RefusedAddress,
     kill: watch::Sender<bool>,
@@ -20,6 +23,7 @@ struct KillableProxy {
     active_conns: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 impl KillableProxy {
     #[expect(
         clippy::disallowed_methods,
@@ -240,6 +244,7 @@ async fn spawn_park_server(scheduler: ParkScheduler) -> SocketAddr {
     addr
 }
 
+#[cfg(unix)]
 fn in_flight_limit_spec(limit: u32) -> PolicySpec {
     let spec = serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -279,6 +284,7 @@ fn in_flight_limit_spec(limit: u32) -> PolicySpec {
     serde_json::from_value(spec).expect("valid policy spec")
 }
 
+#[cfg(unix)]
 fn held_count(engine: &InProcess) -> u64 {
     let mut held = 0;
     engine.admission_counts(|count| {
@@ -299,6 +305,7 @@ fn chat_request() -> Arc<ChatCompletionRequest> {
     )
 }
 
+#[cfg(unix)]
 fn bulk_headers() -> http::HeaderMap {
     let mut headers = http::HeaderMap::new();
     headers.insert("x-smg-priority", http::HeaderValue::from_static("bulk"));
@@ -325,6 +332,7 @@ fn register_default_breaker_worker(registry: &WorkerRegistry, port: u16) -> Arc<
     worker
 }
 
+#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded concurrent test requests joined within the test"

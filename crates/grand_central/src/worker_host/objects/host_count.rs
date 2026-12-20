@@ -1,11 +1,4 @@
-//! The engine over worker lists reads in-flight counts from worker objects. A gateway
-//! uses load guards. A controller serves no requests itself, so the store asks
-//! [`Objects::count_of`] at booking and updates the count through the handle if present.
-//! Never file a lease for a request a guard counts on that object. It would count twice.
-//!
-//! Each process uses one session key format on its objects. Guards use the original text.
-//! Leases use [`Session::text`] for the numeric session to match the engine's lookup
-//! for requests counted by held decisions.
+//! Never file a lease for a request a guard counts on that object: it would count twice.
 
 use std::sync::Arc;
 
@@ -17,10 +10,8 @@ use crate::{
     tracking::HostCount,
 };
 
-/// A lease retains its booking handle until it ends, so it frees the same count even
-/// after removal. A replacement that inherits the running state shares that count.
-/// For a key's next life, only the new row answers for both lives' leases. An object
-/// with independent running state, as on restore, counts only leases booked on it.
+/// A lease retains its booking handle until it ends, so it frees the same count even after removal;
+/// a replacement that inherits the running state shares that count.
 struct ObjectCount(Arc<dyn Worker>);
 
 impl HostCount for ObjectCount {
@@ -43,17 +34,13 @@ impl HostCount for ObjectCount {
     }
 }
 
-/// The handle of `object`'s count: made once, where the object is laid.
 pub(super) fn of(object: &Arc<dyn Worker>) -> Arc<dyn HostCount> {
     Arc::new(ObjectCount(Arc::clone(object)))
 }
 
 impl<G: Generation> Objects<G> {
-    /// A host that files leases supplies this reader once at store construction
-    /// ([`MemoryStore::counted_by`](crate::store::MemoryStore::counted_by)).
-    /// Returns `None` if the holder has no object for `row`.
-    /// The caller may hold the lease files' turn. Take only the entries' read lock for
-    /// one lookup and leave the count unchanged (see [`Objects`] for lock order).
+    /// The load counter of `row`'s object, or `None` if none is held; a host that files leases
+    /// hands this reader to [`MemoryStore::counted_by`](crate::store::MemoryStore::counted_by).
     pub fn count_of(&self, row: WorkerId) -> Option<Arc<dyn HostCount>> {
         let held = self.held.read();
         let laid = held.objects.get(&row);

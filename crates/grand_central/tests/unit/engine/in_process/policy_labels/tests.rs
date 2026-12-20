@@ -8,11 +8,8 @@ enum Build {
     #[default]
     Labelled,
     Refused,
-    /// Same spec content as at startup, with the requested generation.
     Unchanged,
-    /// One generation behind the request so the engine refuses the apply.
     Stale,
-    /// Change both settings the host reads in one load.
     Worded,
 }
 
@@ -20,7 +17,6 @@ enum Build {
 struct Noted {
     build: Mutex<Build>,
     calls: Mutex<Vec<String>>,
-    /// The number of the document the host's lent state stands under.
     under: Mutex<Option<u64>>,
 }
 
@@ -29,7 +25,6 @@ impl Noted {
         *self.build.lock() = build;
     }
 
-    /// The calls noted since the last read.
     fn told(&self) -> Vec<String> {
         std::mem::take(&mut *self.calls.lock())
     }
@@ -138,7 +133,6 @@ fn the_first_registration_decides_and_the_last_worker_takes_the_label_away() {
     assert_eq!(generation(&engine), 4);
 }
 
-/// Preset names match after lowercasing with all underscores present or all omitted.
 #[test]
 fn a_registration_that_names_no_policy_decides_and_builds_nothing() {
     let (engine, labels) = started();
@@ -163,7 +157,6 @@ fn a_registration_that_names_no_policy_decides_and_builds_nothing() {
     }
 }
 
-/// The refused label stays out of later builds while the model remains decided.
 #[test]
 fn a_refused_label_fails_alone_and_stays_decided() {
     let (engine, labels) = started();
@@ -183,7 +176,6 @@ fn a_refused_label_fails_alone_and_stays_decided() {
     assert_eq!(generation(&engine), 2);
 }
 
-/// An unchanged spec skips apply but the label still counts in the next build.
 #[test]
 fn a_spec_that_says_what_stands_is_not_put_in_force() {
     let (engine, labels) = started();
@@ -199,7 +191,6 @@ fn a_spec_that_says_what_stands_is_not_put_in_force() {
     assert_eq!(labels.host().told(), [both, "before 2", "applied 2 of 2"]);
 }
 
-/// If the engine refuses an apply, `stale` gets the refusal and the exact return of `before_apply`.
 #[test]
 fn a_refused_apply_hands_the_host_back_what_it_followed() {
     let (engine, labels) = started();
@@ -219,7 +210,6 @@ fn a_refused_apply_hands_the_host_back_what_it_followed() {
     assert_eq!(labels.host().told(), [""; 0]);
 }
 
-/// For single requests under settings, match the standing preset or fall back to the settings' own.
 #[test]
 fn a_label_names_what_places_its_model() {
     let (engine, labels) = started();
@@ -238,7 +228,6 @@ fn a_label_names_what_places_its_model() {
     assert!(!places("m-b", "random", true));
 }
 
-/// Applying the spec with or without the label updates both settings through the engine.
 #[test]
 fn a_change_of_labels_turns_the_two_words_a_host_reads_by_one_load() {
     let (engine, labels) = started();

@@ -1,9 +1,5 @@
-//! The takeovers the loop counts: a take of a record another
-//! replica wrote, once, by whether this replica's standby was synced.
-
 use super::*;
 
-/// Waits for `taker` to hold the lease, then for five steps more.
 fn taken(stood: &mut watch::Receiver<ElectionObservation>, taker: &str) -> [u64; 2] {
     until("the take", || stood.borrow().holder == taker);
     looks(stood, 5);

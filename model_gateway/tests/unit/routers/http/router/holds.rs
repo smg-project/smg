@@ -1,13 +1,6 @@
-//! The route drops the load guard after reading a whole reply. A stream keeps the guard
-//! until the client drops the body. In the hold tests the router must report the first
-//! chat's end by the time the client finishes reading its reply.
-//!
-//! The local engine has no load channel. Only the router's end report frees the first
-//! send under the one-send limit. The held chat gets its turn at the next upkeep.
-//! The waits and the engine's one-second upkeep use the runtime clock.
-//!
-//! In the prefill tests a worker below its token ceiling takes the next chat regardless
-//! of size. A limit on the request itself can hold a chat by its own token count.
+//! The route drops the load guard after reading a whole reply. A stream keeps the guard until the
+//! client drops the body. In the hold tests the router must report the first chat's end by the time
+//! the client finishes reading its reply.
 
 use std::{
     cell::Cell,
@@ -45,7 +38,6 @@ const CHUNK: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a
 
 const DONE: &str = "data: [DONE]\n\n";
 
-/// The worker holds whole replies. Streams send the head and first chunk at once, then wait.
 /// The token tests rely on `notify_one` releasing the oldest waiting reply first.
 #[expect(
     clippy::disallowed_methods,
@@ -100,12 +92,10 @@ async fn sent(router: &Router, request: ChatCompletionRequest) -> Response {
     answer.await
 }
 
-/// Returns the response with its body unread.
 pub(super) async fn chat(router: &Router, streamed: bool) -> Response {
     sent(router, asking("hello", streamed)).await
 }
 
-/// Usage and ceiling are in sends or tokens left to prefill, depending on the load limit.
 pub(super) fn line(router: &Router) -> Vec<(f64, f64)> {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut lines = Vec::new();
@@ -194,7 +184,6 @@ async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
     a_held_chat_passes_at_the_end_of_the_chat_ahead(true).await;
 }
 
-/// With retries disabled, `pure_forward` leaves the request body unread.
 pub(super) fn streamed_chat() -> Request {
     streamed(&asking("hello", false))
 }
@@ -243,7 +232,6 @@ fn limited(router: &Router) -> (u64, u64) {
     )
 }
 
-/// Keep the same local recorder across polls to capture the future's metrics.
 pub(super) async fn with_rows<T>(series: &str, work: impl Future<Output = T>) -> (T, Vec<String>) {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let mut work = std::pin::pin!(work);
@@ -257,7 +245,6 @@ pub(super) async fn with_rows<T>(series: &str, work: impl Future<Output = T>) ->
     (output, rows.map(str::to_owned).collect())
 }
 
-/// An answer's status, code and body, and its `Retry-After` in seconds.
 async fn told(answer: Response) -> ((StatusCode, String, Bytes), u64) {
     let code = extract_error_code_from_response(&answer).to_owned();
     let retry_after = answer.headers().get(RETRY_AFTER).expect("a retry hint");
@@ -305,7 +292,6 @@ pub(super) fn counted_alike(on_streamed: &[String], on_buffered: &[String], buff
     assert_eq!(router_rows.len(), 3, "no other router row: {router_rows:?}");
 }
 
-/// Each path counts one shed plus one `full` for a full queue or one `refused` for a rate limit.
 async fn refused_alike_on_both_paths(
     router: &Router,
     decided: fn(&Router) -> (u64, u64),
@@ -315,7 +301,6 @@ async fn refused_alike_on_both_paths(
     let streamed = async {
         let streamed =
             router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
-        // Follow the server's buffered fallback so a second decision would count.
         match streamed.await {
             Ok(answer) => (answer, false),
             Err(_) => (chat(router, false).await, true),
@@ -336,7 +321,6 @@ async fn refused_alike_on_both_paths(
     );
     let (buffered, second_hint) = told(buffered).await;
     assert_eq!(streamed, buffered, "one refusal's answer on both paths");
-    // A limit's hint shrinks as its budget refills between the two chats.
     assert!(
         0 < second_hint && second_hint <= first_hint,
         "{first_hint}, {second_hint}"
@@ -393,7 +377,6 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
     assert_eq!(served.expect("a streamed answer").status(), StatusCode::OK);
     let refused =
         refused_alike_on_both_paths(&router, limited, placement::POLICY_RATE_LIMIT_CODE).await;
-    // A served and a refused streamed chat count under one model label.
     let requests = "smg_router_requests_total{";
     assert_eq!(rows_of(&refused, requests), rows_of(&on_served, requests));
 }
@@ -415,10 +398,7 @@ pub(super) fn place_ahead(router: &Router) -> placement::Placed {
         .expect("the load limit has room")
 }
 
-/// Start with only `m` registered. The unsent placement fills its send limit.
 /// Pause time so `other` registers before the ticket expires, making the model ambiguous.
-/// If the body names `m`, the typed route must return the timeout without a second ticket
-/// or wait. If it names `other`, discard the refusal and place the chat there.
 async fn handed_back_by_a_second_model(
     router: &Router,
     other_url: &str,
@@ -510,8 +490,6 @@ async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
     );
 }
 
-/// If the body names `m`, use its original verdict even if its worker left.
-/// Count a carried overload shed only when answering that refusal for `m`.
 #[tokio::test(start_paused = true)]
 async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answered() {
     let (url, taken, let_go) = holding_worker().await;
@@ -598,16 +576,11 @@ pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
     worker.models(vec![ModelCard::new(model)]).build()
 }
 
-/// Before any prefix credit, the engine estimates one token per four bytes of routing text.
 fn size(request: &ChatCompletionRequest) -> u32 {
     let stated = request.routing_text().len();
     u32::try_from(stated).expect("a short text") / TEXT_BYTES_PER_TOKEN
 }
 
-/// As in `holding_on`, let the engine read the registry before the first send.
-/// Without holders, size and send both count the whole prompt. With `cache_aware`,
-/// the gateway's trees of sent prompts identify holders. Sizing discounts the longest
-/// held prefix. The send discounts only the prefix held by the selected worker.
 async fn sized_on(router: &Router, capacity: u32, holders: bool) {
     let (mut written, profile) = if holders {
         let preset = PolicySpec::preset("cache_aware").expect("a stock preset");
@@ -644,6 +617,8 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         engine_under(workers, &document)
     };
     policies.set_engine(engine);
+    // Yield so the engine reads the registry before dispatch; a worker's join clears sends
+    // counted before it.
     tokio::task::yield_now().await;
 }
 
@@ -654,14 +629,11 @@ async fn read_whole(router: &Router, request: ChatCompletionRequest) {
     read.expect("the answer to its end");
 }
 
-/// Arrays follow send order. Prompt sizes and per-worker capacity are in tokens.
 struct Chats {
     texts: [String; 3],
     whole: [u32; 3],
-    /// Tokens charged per send under the prefix rules in `sized_on`.
     counted: [u32; 3],
     capacity: u32,
-    /// Whether the case's profile names the holders of a prompt.
     holders: bool,
 }
 
@@ -677,8 +649,6 @@ impl Chats {
         }
     }
 
-    /// Only the second prompt gets credit for a prefix held by the worker (three quarters).
-    /// Its last quarter and the whole first prompt together fill the limit.
     fn held() -> Self {
         let head = "a".repeat(24_000);
         let ends = ["a".repeat(8_000), "b".repeat(8_000)];
@@ -765,6 +735,7 @@ async fn a_line_of_the_tokens_left_counts_a_streamed_chat_less_its_held_part() {
     a_line_of_the_tokens_left_holds_a_chat_until_they_fall(true, Chats::held()).await;
 }
 
+#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded test server and proxy; ended when the test completes"
@@ -957,11 +928,13 @@ async fn http_dead_worker_case(max_retries: u32) {
     drop(address);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_http_chat_released_by_dead_worker_goes_to_survivor_without_retries() {
     http_dead_worker_case(1).await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_http_chat_released_by_dead_worker_skips_dead_worker_on_first_attempt() {
     http_dead_worker_case(5).await;
@@ -1011,7 +984,58 @@ async fn http_application_500_does_not_veto_worker_and_200_clears_unreachable() 
     );
 }
 
-/// These tests require a controller build.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+#[tokio::test]
+async fn consecutive_truncated_http_200_responses_trip_circuit_breaker() {
+    use smg_worker::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::routers::common::test_support::fast_retry_config;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut req = [0u8; 4096];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"ch")
+                .await;
+            drop(socket);
+        }
+    });
+
+    let url = format!("http://{addr}");
+    let worker = BasicWorkerBuilder::new(&url)
+        .worker_type(WorkerType::Regular)
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..CircuitBreakerConfig::default()
+        })
+        .health_config(no_health_check())
+        .build();
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    router.retry_config = fast_retry_config(1);
+    let worker = router.worker_registry.get_by_url(&url).expect("worker");
+
+    let first = sent(&router, asking("cut-1", false)).await;
+    assert_eq!(first.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let second = sent(&router, asking("cut-2", false)).await;
+    assert_eq!(second.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "response head must not erase closed breaker failure streak"
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::net::SocketAddr;
@@ -1029,10 +1053,8 @@ mod under_controller {
         server::http_client_builder,
     };
 
-    /// Allow time for another task to run on a busy machine.
     const WITHIN: Duration = Duration::from_secs(20);
 
-    /// Use the model registered with the controller and leave the response body unread.
     async fn chat_of_the_model(router: &Router, streamed: bool) -> Response {
         let written = json!({
             "model": MODEL,
@@ -1060,14 +1082,12 @@ mod under_controller {
             }
         }
 
-        /// Compare counts from the same read of the controller's metrics.
         async fn read(&self) -> String {
             let page = self.client.get(&self.url).send().await;
             let page = page.expect("the admin listener answers").text().await;
             page.expect("the page's text")
         }
 
-        /// Usage is a fraction of the ceiling. The held count measures waiting tickets.
         async fn line_and_held(&self) -> (Vec<f64>, Vec<f64>) {
             let page = self.read().await;
             let rows = |family: &str| -> Vec<f64> {
@@ -1097,10 +1117,6 @@ mod under_controller {
         }
     }
 
-    /// With this pushed spec the controller decides both chats. A gateway ticket can
-    /// keep the first ask pending past the initial wait. Each lease here ends only when
-    /// the controller receives the gateway's end message. If the first send still
-    /// counted, the wait for the second chat at the worker would time out.
     async fn a_chat_its_controller_holds_passes_at_the_end_of_the_chat_ahead(streamed: bool) {
         let spec = holding_spec(60_000, false);
         let pushed = spec.digest().expect("the spec's digest");
@@ -1174,9 +1190,6 @@ mod under_controller {
 
     const CANARIED: &str = "auth:canaried";
 
-    /// The controller skips the shadow for canary chats. For other chats, late answers
-    /// count too, so the shadow count ranges from controller placements to total requests
-    /// in that group. With one worker the twin and live profiles must agree.
     fn shadowed(canaried: bool) -> PolicySpec {
         let in_turn = || json!({ "filter": ["healthy"], "pick": "round-robin" });
         let mut tenants = json!({});
@@ -1201,7 +1214,6 @@ mod under_controller {
         serde_json::from_value(spec).expect("a policy spec")
     }
 
-    /// The gateway must be running the controller's pushed spec before the first chat.
     async fn chatting_under(served: &Served, spec: &PolicySpec) -> (Arc<AppContext>, Router) {
         let paths = ["/v1/chat/completions"];
         let (url, _hits) = fixed_status_upstream(&paths, StatusCode::OK).await;
@@ -1219,8 +1231,6 @@ mod under_controller {
         under.expect("the registry's cell is set").link.stands()
     }
 
-    /// The selection metric's `controller` policy identifies who placed the chat.
-    /// Keep the recorder active across polls as in `with_rows`.
     async fn chat_by(router: &Router, tenant: &str) -> (StatusCode, bool) {
         let written = json!({
             "model": MODEL,
@@ -1252,8 +1262,6 @@ mod under_controller {
         (status, by_controller)
     }
 
-    /// Pause after local placement. The controller's answer may have come late or the
-    /// link may have lacked credit for the ask.
     async fn chat_once(router: &Router, tenant: &str, asked: &mut u64) -> bool {
         let (status, answered) = chat_by(router, tenant).await;
         *asked += 1;
@@ -1264,7 +1272,6 @@ mod under_controller {
         answered
     }
 
-    /// For non-canary chats the returned count bounds shadow decisions (see `shadowed`).
     async fn chats_until_answered(
         router: &Router,
         wanted: u64,
@@ -1320,7 +1327,6 @@ mod under_controller {
         under_a_controller(&text, case).await;
     }
 
-    /// The shadow count checks whether the route sent the caller's tenant (see `shadowed`).
     #[tokio::test]
     async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_http_chats() {
         const ANSWERED: u64 = 4;

@@ -1,5 +1,3 @@
-//! Reusable open-addressed sets for constant-time `WorkerId` exclusion checks.
-
 #[cfg(test)]
 use std::cell::Cell;
 
@@ -15,10 +13,8 @@ pub(crate) fn id_set_fill_count() -> usize {
     FILLS.with(Cell::get)
 }
 
-/// Slice length above which full passes index `tried` or `excluded` once.
 pub(crate) const TRIED_LINEAR_LIMIT: usize = 4;
 
-/// Minimum kept rows for staged `NotTried` filtering to pay for indexing.
 pub(crate) const NOT_TRIED_INDEX_MIN_KEPT: usize = 8;
 
 #[inline(always)]
@@ -107,7 +103,6 @@ pub(crate) enum Lookup<'a> {
     Scan(&'a [WorkerId]),
 }
 
-/// Borrowed exclusion tables for one filtering pass.
 #[derive(Clone, Copy)]
 pub(crate) enum IdSets<'a> {
     One(&'a IdSet),

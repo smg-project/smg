@@ -7,15 +7,13 @@ use crate::tenant::{
     is_canonical_serving_tenant_key, is_header_tenant_key, TenantKey, MAX_TENANT_ID_LEN,
 };
 
-/// Per-class YAML settings. [`ClassRuntimeConfig`] converts seconds to durations once.
+/// The scheduler settings of one priority class, as the YAML file gives them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassConfig {
     /// Minimum slots when all reservations fit. On runtime shortfalls the scheduler scales
     /// reservations proportionally, leaving shared space in a nonempty pool.
     pub reserved_floor: u16,
-    /// Request `max(reserved_floor, ceil(reserved_per_slot × capacity))` as capacity changes.
-    /// Must be finite and nonnegative. Omitted shares default to zero (floor only).
     #[serde(default)]
     pub reserved_per_slot: f64,
     pub queue_size: u32,
@@ -24,13 +22,11 @@ pub struct ClassConfig {
     /// To prevent starvation, a head waiter outside `System` may bypass normal priority once
     /// its queue wait exceeds this threshold in seconds.
     pub starvation_threshold_secs: u64,
-    /// Allow preemption of lower classes before their first byte. Defaults to true for
-    /// `System` and `Interactive`, false for `Default` and `Bulk`.
     pub can_preempt: bool,
 }
 
 impl ClassConfig {
-    /// Used for each class without a YAML override.
+    /// Returns the built-in settings of `class`, used when the YAML file does not override it.
     pub fn default_for(class: Class) -> Self {
         match class {
             Class::System => Self {
@@ -69,7 +65,8 @@ impl ClassConfig {
     }
 }
 
-/// Admission and dispatch settings. The slot pool holds reservations and each queue holds its limit.
+/// The queue timeout, starvation threshold and preemption right of one class, as admission and
+/// dispatch use them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClassRuntimeConfig {
     pub queue_timeout: Duration,
@@ -87,16 +84,15 @@ impl ClassRuntimeConfig {
     }
 }
 
-/// `TenantPolicyResolver` returns a whole `TenantPolicy` so adding fields need not change
-/// its lookup signature.
+/// A tenant's scheduler policy: the highest priority class its requests may take.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantPolicyConfig {
     pub max_class: Class,
 }
 
-/// Optional `--priority-scheduler-config` file. Missing maps default to empty, even for
-/// an empty document. Reject unknown fields by name so typos cannot silently disable policies.
+/// The contents of the optional `--priority-scheduler-config` file: class overrides and tenant
+/// policies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrioritySchedulerYaml {
@@ -106,7 +102,7 @@ pub struct PrioritySchedulerYaml {
     pub tenant_policies: HashMap<String, TenantPolicyConfig>,
 }
 
-/// Field checks exclude live capacity. [`super::PriorityScheduler::new`] checks initial fit.
+/// Why the scheduler settings are invalid, judged from the settings alone.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum SettingsValidationError {
     #[error("class {class:?}: queue_timeout_secs must be > 0")]
@@ -125,12 +121,10 @@ pub enum SettingsValidationError {
     UnreachableTenantKeys { keys: Vec<String> },
 }
 
-/// Fixed at startup. The scheduler tracks live capacity separately via `WorkerCapacity`.
+/// The priority scheduler's settings, fixed at startup.
 #[derive(Debug, Clone)]
 pub struct SchedulerSettings {
-    /// When disabled, the gateway uses legacy concurrency limits without building a scheduler.
     pub enabled: bool,
-    /// Tenant policy applied when a tenant is not in `tenant_policies`.
     pub default_max_class: Class,
     /// All four classes, indexed by `class as usize`.
     classes: [ClassConfig; 4],
@@ -146,8 +140,8 @@ impl SchedulerSettings {
         &self.classes[class as usize]
     }
 
-    /// YAML replaces per-class defaults. Only CLI flags supply `enabled`, `default_max_class`
-    /// and `tenant_metric_top_n`. Without router config, valid header keys are accepted.
+    /// Builds the settings, each class in the YAML replacing that class's defaults; errors on an
+    /// invalid class setting or a tenant key no request can match.
     pub fn from_cli_and_yaml(
         enabled: bool,
         default_max_class: Class,

@@ -1,15 +1,7 @@
-//! How a pass reads what the candidates hold: the host's affinity column, or the rows the host
-//! named in its place. A pass walks named rows with a forward cursor; a read of one row alone
-//! searches them.
-//!
-//! The types read here are the view's ([`super::view`]); this module writes three of their methods:
-//! [`AffinityRows::walk`], [`RequestFacts::feed`] and [`RequestFacts::affinity_at`].
-
 use super::view::{AffinityFacts, AffinityHolder, AffinityRows, RequestFacts};
 
-/// A forward cursor over a list the host keeps ascending by row, for a pass that asks its rows
-/// in order: a read is a compare and each entry is passed once. A row before the cursor
-/// restarts it by a search.
+/// A forward cursor over a list the host keeps ascending by row; a row before the cursor restarts
+/// it by a search.
 #[derive(Debug)]
 pub(crate) struct Walk<'a, T> {
     list: &'a [T],
@@ -26,7 +18,6 @@ impl<'a, T: Copy> Walk<'a, T> {
         }
     }
 
-    /// The entry of row `index`, if the list names it; `row` reads an entry's row.
     #[inline]
     pub(crate) fn find(&mut self, index: u32, row: impl Fn(&T) -> u32) -> Option<T> {
         // `at` is the first entry at or past the last row asked.
@@ -44,7 +35,6 @@ impl<'a, T: Copy> Walk<'a, T> {
         None
     }
 
-    /// Where the entries at or past row `index` start, found by a search.
     #[cold]
     #[inline(never)]
     fn behind(&self, index: u32, row: &impl Fn(&T) -> u32) -> usize {
@@ -52,12 +42,10 @@ impl<'a, T: Copy> Walk<'a, T> {
     }
 }
 
-/// One pass's reads of the rows a host named, in the pass's own order.
 #[derive(Debug)]
 pub(crate) struct NamedWalk<'a>(Walk<'a, AffinityHolder>);
 
 impl NamedWalk<'_> {
-    /// Row `index`'s entry, as [`AffinityRows::entry`] reads it.
     #[inline]
     pub(crate) fn entry(&mut self, index: u32) -> AffinityFacts {
         self.0
@@ -65,14 +53,12 @@ impl NamedWalk<'_> {
             .map_or_else(AffinityFacts::default, AffinityHolder::facts)
     }
 
-    /// Whether row `index` is named, as [`AffinityRows::names`] answers.
     #[inline]
     pub(crate) fn names(&mut self, index: u32) -> bool {
         self.0.find(index, |holder| holder.row).is_some()
     }
 }
 
-/// What a pass reads of what the candidates hold, taken once by [`RequestFacts::feed`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Feed<'a> {
     Column(&'a [AffinityFacts]),
@@ -80,7 +66,6 @@ pub(crate) enum Feed<'a> {
 }
 
 impl Feed<'_> {
-    /// Nobody holds anything: an empty column, or no holder named.
     pub(crate) fn is_empty(self) -> bool {
         match self {
             Self::Column(column) => column.is_empty(),
@@ -88,8 +73,6 @@ impl Feed<'_> {
         }
     }
 
-    /// The mean in flight the engine set behind a draw ([`AffinityRows::mean_in_flight`]): the
-    /// rows named carry it, a column carries none.
     pub(crate) fn drawn_mean(self) -> Option<f32> {
         match self {
             Self::Column(_) => None,
@@ -97,8 +80,6 @@ impl Feed<'_> {
         }
     }
 
-    /// Row `index`'s entry: a column's own (an index past the end panics), or a named row's
-    /// ([`AffinityRows::entry`]).
     #[inline]
     pub(crate) fn entry(self, index: u32) -> AffinityFacts {
         match self {
@@ -107,9 +88,8 @@ impl Feed<'_> {
         }
     }
 
-    /// Row `index`'s entry behind a decision: a row past a column holds nothing, as a row no host
-    /// named. For what is stated of a pick only: it orders nothing, and the decision may have
-    /// read no entry of that row. A pass reads [`Self::entry`].
+    /// A row past a column holds nothing; for what is stated of a pick only, as the decision may
+    /// have read no entry of that row.
     #[inline]
     pub(crate) fn entry_or_default(self, index: u32) -> AffinityFacts {
         match self {
@@ -118,8 +98,6 @@ impl Feed<'_> {
         }
     }
 
-    /// Row `index`'s entry: through the pass's own `reads` where the pool is read whole, by a
-    /// search behind a draw (`DRAWN`), where rows come in the draw's order and no cursor is kept.
     #[inline(always)]
     pub(crate) fn read<const DRAWN: bool>(
         self,
@@ -144,7 +122,6 @@ impl<'a> Feed<'a> {
     }
 }
 
-/// What one pass reads of what the candidates hold: see [`Feed::reads`].
 #[derive(Debug)]
 pub(crate) enum Reads<'a> {
     Column(&'a [AffinityFacts]),
@@ -152,7 +129,6 @@ pub(crate) enum Reads<'a> {
 }
 
 impl Reads<'_> {
-    /// Row `index`'s entry, as [`Feed::entry`] reads it.
     #[inline]
     pub(crate) fn entry(&mut self, index: u32) -> AffinityFacts {
         match self {
@@ -163,7 +139,6 @@ impl Reads<'_> {
 }
 
 impl<'a> AffinityRows<'a> {
-    /// One pass's cursor over the rows.
     #[inline]
     pub(crate) fn walk(self) -> NamedWalk<'a> {
         NamedWalk(Walk::new(self.holders))
@@ -171,7 +146,6 @@ impl<'a> AffinityRows<'a> {
 }
 
 impl<'a> RequestFacts<'a> {
-    /// What the candidates hold: the named rows where they answer, else the column.
     pub(crate) fn feed(&self) -> Feed<'a> {
         match self.named_alone() {
             Some(named) => Feed::Named(named),
@@ -179,14 +153,8 @@ impl<'a> RequestFacts<'a> {
         }
     }
 
-    /// The affinity facts of the candidate at `index` of the slice the decision is made over.
-    ///
-    /// An empty column reads as nothing held for every candidate. Any other column's read is
-    /// the candidate's own entry; an index past its end is a host's mistake and fails as an
-    /// index past the candidates does, never as a default. Where the host named rows in the
-    /// column's place ([`AffinityRows`]), a named row reads what the host said it holds and
-    /// every other row nothing held. Each read tests the feed and its bound: a pass over a
-    /// pool takes the column once ([`RequestFacts::affinity`]) instead.
+    /// An index past a non-empty column's end is a host's mistake and fails, never reading as a
+    /// default.
     pub fn affinity_at(&self, index: u32) -> AffinityFacts {
         let feed = self.feed();
         if feed.is_empty() {

@@ -1,7 +1,3 @@
-//! Reading the transformers recordings in `tests/fixtures/hf/`, written by
-//! `scripts/generate_hf_fixtures.py`. Shared by the replay test and the
-//! crate's unit tests.
-
 #![allow(
     clippy::allow_attributes,
     clippy::expect_used,
@@ -21,11 +17,6 @@ use std::{
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
-/// The directory of bellwether's shape patterns in the tree `BELLWETHER_FIXTURES` names: what
-/// Python's `regex` module says about the patterns public response templates write, which
-/// `bellwether patterns` records and `bellwether unpack` writes as `patterns/` beside the models'
-/// sets. None, with the reason printed, when the variable is not set or the pinned commit does not
-/// hold them yet: a test that needs them returns then, and the run says so.
 pub fn patterns() -> Option<PathBuf> {
     let Some(root) = std::env::var_os("BELLWETHER_FIXTURES").map(PathBuf::from) else {
         eprintln!(
@@ -45,8 +36,6 @@ pub fn patterns() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// The fixture directory: `RESPONSE_TEMPLATE_HF_FIXTURES` for local extra
-/// cases, else the committed recordings.
 pub fn fixtures_dir() -> PathBuf {
     match std::env::var_os("RESPONSE_TEMPLATE_HF_FIXTURES") {
         Some(dir) => PathBuf::from(dir),
@@ -54,7 +43,6 @@ pub fn fixtures_dir() -> PathBuf {
     }
 }
 
-/// The rows of `<name>.jsonl`, or of `<name>-0.jsonl`, `<name>-1.jsonl`, ... in order.
 pub fn read_jsonl(dir: &Path, name: &str) -> Vec<Value> {
     let entries = fs::read_dir(dir)
         .unwrap()
@@ -71,9 +59,8 @@ pub fn read_jsonl(dir: &Path, name: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Of the file names `entries`, `<name>.jsonl` and the shards `<name>-<k>.jsonl`
-/// in order. A gap in the shard numbers panics: a shard left out of a commit
-/// would otherwise drop its rows, and every later shard's, unnoticed.
+/// A gap in the shard numbers panics: a shard left out of a commit would otherwise drop its rows
+/// unnoticed.
 pub fn jsonl_files(name: &str, entries: impl IntoIterator<Item = String>) -> Vec<String> {
     let (mut single, mut shards) = (None, Vec::new());
     for entry in entries {
@@ -103,7 +90,6 @@ pub fn read_json(dir: &Path, name: &str) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// Python's `float.hex()`.
 pub fn float_hex(f: f64) -> String {
     let bits = f.to_bits();
     let sign = if bits >> 63 == 1 { "-" } else { "" };
@@ -121,7 +107,6 @@ pub fn float_hex(f: f64) -> String {
     format!("{sign}0x{lead}.{mantissa:013x}p{exp_sign}{}", exp.abs())
 }
 
-/// The inverse of `float.hex()` for the forms it writes.
 pub fn float_from_hex(s: &str) -> f64 {
     let (negative, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
@@ -147,7 +132,6 @@ pub fn float_from_hex(s: &str) -> f64 {
     }
 }
 
-/// Decode a fixture value: `{"$float": hex}` is a float, `{"$dict": [[k, v], ...]}` a dict.
 pub fn untag(v: &Value) -> Value {
     match v {
         Value::Array(items) => Value::Array(items.iter().map(untag).collect()),
@@ -170,7 +154,6 @@ pub fn untag(v: &Value) -> Value {
     }
 }
 
-/// Encode a value as the fixtures do (the inverse of [`untag`]).
 pub fn tag(v: &Value) -> Value {
     match v {
         Value::Number(n) if n.is_f64() => {
@@ -218,8 +201,6 @@ fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Python's `json.dumps(v, ensure_ascii=False, separators=(",", ":"))` of a
-/// tagged value (so no floats).
 pub fn canonical(v: &Value) -> String {
     let mut out = String::new();
     write_canonical(&mut out, v);
@@ -262,7 +243,6 @@ fn write_canonical(out: &mut String, v: &Value) {
 
 const DIGEST_LETTERS: &[u8; 16] = b"ghjkmnpqrstvwxyz";
 
-/// The first 8 bytes of SHA-256, one letter per nibble.
 pub fn digest_text(text: &str) -> String {
     let hash = Sha256::digest(text.as_bytes());
     hash[..8]
@@ -277,7 +257,6 @@ pub fn digest_text(text: &str) -> String {
         .collect()
 }
 
-/// The digest of a list of traces (each canonical JSON on its own line).
 pub fn digest_traces(traces: &[Value]) -> String {
     let mut text = String::new();
     for t in traces {
@@ -287,8 +266,6 @@ pub fn digest_traces(traces: &[Value]) -> String {
     digest_text(&text)
 }
 
-/// Chunk lengths in characters for a feeds spec: "whole", "chars", "step:K",
-/// or lengths separated by spaces.
 pub fn chunk_lengths(text: &str, spec: &str) -> Vec<usize> {
     let n = text.chars().count();
     if spec == "whole" {
@@ -306,7 +283,6 @@ pub fn chunk_lengths(text: &str, spec: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Split `text` into chunks of the given lengths in characters.
 pub fn split_chars<'a>(text: &'a str, lengths: &[usize]) -> Vec<&'a str> {
     let bounds: Vec<usize> = text
         .char_indices()
@@ -323,7 +299,6 @@ pub fn split_chars<'a>(text: &'a str, lengths: &[usize]) -> Vec<&'a str> {
     out
 }
 
-/// Byte offset of character index `i`.
 pub fn byte_offset(text: &str, i: usize) -> usize {
     text.char_indices()
         .map(|(b, _)| b)
@@ -331,7 +306,6 @@ pub fn byte_offset(text: &str, i: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-/// Character index of byte offset `b`.
 pub fn char_index(text: &str, b: usize) -> usize {
     text[..b].chars().count()
 }

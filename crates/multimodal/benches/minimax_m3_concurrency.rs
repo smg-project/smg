@@ -1,9 +1,6 @@
-//! Closed-loop CPU request benchmark, emitting one JSON record per measured arm.
-//! Run with SMG_M3_CONCURRENCY_BENCH=1 SMG_MM_THREADS=4 cargo bench
-//! -p llm-multimodal --bench minimax_m3_concurrency.
-//! Admission latency includes blocking-pool queueing, but excludes waiting for a concurrency slot.
-//! Set SMG_M3_BENCH_CASE to run only 1080p, 4k, mixed or rgba1080p.
-//! This is not HTTP latency or an open-loop overload test.
+//! Closed-loop CPU request benchmark; admission latency includes blocking-pool queueing but
+//! excludes waiting for a concurrency slot. Run: `SMG_M3_CONCURRENCY_BENCH=1 SMG_MM_THREADS=4 cargo
+//! bench -p llm-multimodal --bench minimax_m3_concurrency`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -30,7 +27,6 @@ struct Fixture {
     grids: [[i64; 3]; 2],
 }
 
-/// Encode deterministic fixtures outside all timed regions.
 fn fixture(w: u32, h: u32, cap: u32, grids: [[i64; 3]; 2], alpha: bool) -> Fixture {
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
@@ -60,7 +56,6 @@ fn fixture(w: u32, h: u32, cap: u32, grids: [[i64; 3]; 2], alpha: bool) -> Fixtu
     }
 }
 
-/// Execute fresh fetch/decode/resize/tensor requests with bounded admission.
 async fn run(
     connector: &Arc<MediaConnector>,
     processor: &Arc<MiniMaxM3VisionProcessor>,
@@ -122,7 +117,6 @@ async fn run(
         .await
 }
 
-/// Install the TLS provider before constructing the benchmark connector.
 #[expect(
     clippy::disallowed_methods,
     reason = "benchmark client installs TLS provider first"
@@ -134,7 +128,6 @@ fn connector() -> Arc<MediaConnector> {
     )
 }
 
-/// Alternate arm order across three rounds; retain every admitted request latency.
 #[expect(
     clippy::print_stdout,
     reason = "benchmark emits machine-readable measurements"
