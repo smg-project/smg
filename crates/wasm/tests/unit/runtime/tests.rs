@@ -211,6 +211,15 @@ fn middleware_component(
             (core module $guest
                 (memory (export "memory") 1)
                 (global $next (mut i32) (i32.const 1024))
+                (func $spin
+                    (local $n i64)
+                    (local.set $n (i64.const 5000000000))
+                    (loop $again
+                        (i32.store (i32.const 512) (i32.wrap_i64 (local.get $n)))
+                        (br_if $again
+                            (i64.gt_u
+                                (local.tee $n (i64.sub (local.get $n) (i64.const 1)))
+                                (i64.const 0)))))
                 (func $start
                     {start_body})
                 (start $start)
@@ -319,7 +328,7 @@ async fn infinite_loop_in_on_request_reports_timeout() {
     let runtime = single_worker_runtime(50);
     let wasm = Arc::new(middleware_component(
         "",
-        "(loop $spin (br $spin)) (i32.const 0)",
+        "(call $spin) (i32.const 0)",
         "(i32.const 0)",
     ));
 
@@ -331,7 +340,7 @@ async fn infinite_loop_in_on_request_reports_timeout() {
             sample_request(),
         )
         .await
-        .expect_err("an infinite loop must not succeed");
+        .expect_err("a long-running loop must time out");
 
     assert!(
         matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(50))),
@@ -346,7 +355,7 @@ async fn infinite_loop_in_on_response_reports_timeout() {
     let wasm = Arc::new(middleware_component(
         "",
         "(i32.const 0)",
-        "(loop $spin (br $spin)) (i32.const 0)",
+        "(call $spin) (i32.const 0)",
     ));
 
     let err = runtime
@@ -357,7 +366,7 @@ async fn infinite_loop_in_on_response_reports_timeout() {
             sample_response(),
         )
         .await
-        .expect_err("an infinite loop must not succeed");
+        .expect_err("a long-running loop must time out");
 
     assert!(
         matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(50))),
@@ -370,7 +379,7 @@ async fn infinite_loop_in_on_response_reports_timeout() {
 async fn infinite_loop_in_start_reports_timeout() {
     let runtime = single_worker_runtime(50);
     let wasm = Arc::new(middleware_component(
-        "(loop $spin (br $spin))",
+        "(call $spin)",
         "(i32.const 0)",
         "(i32.const 0)",
     ));
@@ -383,7 +392,7 @@ async fn infinite_loop_in_start_reports_timeout() {
             sample_request(),
         )
         .await
-        .expect_err("an infinite loop in start must not succeed");
+        .expect_err("a long-running start must time out");
 
     assert!(
         matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(50))),
@@ -442,8 +451,11 @@ async fn explicit_middleware_trap_reports_call_failed() {
         .expect_err("an unreachable trap must fail");
 
     assert!(
-        matches!(err, WasmError::Runtime(WasmRuntimeError::CallFailed(_))),
-        "expected CallFailed, got {err:?} ({err})"
+        matches!(
+            err,
+            WasmError::Runtime(WasmRuntimeError::CallFailed(ref msg)) if msg.contains("unreachable")
+        ),
+        "expected CallFailed naming unreachable, got {err:?} ({err})"
     );
 }
 
@@ -469,9 +481,10 @@ async fn explicit_start_trap_reports_instance_create_failed() {
     assert!(
         matches!(
             err,
-            WasmError::Runtime(WasmRuntimeError::InstanceCreateFailed(_))
+            WasmError::Runtime(WasmRuntimeError::InstanceCreateFailed(ref msg))
+                if msg.contains("unreachable")
         ),
-        "expected InstanceCreateFailed, got {err:?} ({err})"
+        "expected InstanceCreateFailed naming unreachable, got {err:?} ({err})"
     );
 }
 
@@ -480,7 +493,7 @@ async fn worker_serves_normal_call_after_timeout() {
     let runtime = single_worker_runtime(200);
     let slow = Arc::new(middleware_component(
         "",
-        "(loop $spin (br $spin)) (i32.const 0)",
+        "(call $spin) (i32.const 0)",
         "(i32.const 0)",
     ));
     let fast = Arc::new(middleware_component("", "(i32.const 0)", "(i32.const 0)"));
@@ -493,7 +506,7 @@ async fn worker_serves_normal_call_after_timeout() {
             sample_request(),
         )
         .await
-        .expect_err("the infinite loop must time out");
+        .expect_err("the long-running loop must time out");
     assert!(
         matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(200))),
         "expected Timeout(200), got {err:?} ({err})"

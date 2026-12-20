@@ -122,10 +122,10 @@ fn map_wasm_error(
     fallback: fn(String) -> WasmRuntimeError,
 ) -> WasmError {
     // Wasmtime uses Trap::Interrupt for epoch-based interruptions.
-    if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
-        WasmError::from(WasmRuntimeError::Timeout(timeout_ms))
-    } else {
-        WasmError::from(fallback(e.to_string()))
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => WasmError::from(WasmRuntimeError::Timeout(timeout_ms)),
+        Some(trap) => WasmError::from(fallback(format!("{trap}: {e}"))),
+        None => WasmError::from(fallback(e.to_string())),
     }
 }
 
