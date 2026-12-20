@@ -1,5 +1,6 @@
 //! Allocation calls of what a request reads of the registry and of the
-//! worker it is sent to, by the count of workers registered under its model.
+//! worker it is sent to, by the count of workers registered under its model,
+//! and of one scrape for each series it renders.
 
 #![cfg(feature = "test-util")]
 #![expect(
@@ -11,15 +12,29 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    collections::HashMap,
     hint::black_box,
     sync::Arc,
+    time::Instant,
 };
 
+use metrics_exporter_prometheus::{
+    DistributionBuilder, Matcher, PrometheusBuilder, PrometheusHandle,
+};
+use metrics_util::parse_quantiles;
 use smg_worker::{
     identity::basic::Worker,
     load::inflight::WorkerLoadGuard,
-    metrics::{handles, series},
+    metrics::{
+        handles,
+        series::{self, WorkerSeries, WorkerSeriesRecorder},
+        writers::{
+            describe_series, registered_engine_role, Metrics, KV_EVENT_APPLY_SECONDS,
+            KV_EVENT_LAG_SECONDS,
+        },
+    },
     test_support::{ready_worker, BasicWorkerBuilder, WorkerRegistry},
+    worker::{SchedulerLoadSnapshot, WorkerType},
 };
 
 thread_local! {
@@ -195,5 +210,171 @@ fn an_endpoint_url_is_joined_in_one_allocation() {
         let calls = calls_of(|| endpoint = worker.endpoint_url(black_box("/generate")));
         assert_eq!(endpoint, ENDPOINT, "{}", worker.url());
         assert_eq!(calls, 1, "the allocation calls of {}", worker.url());
+    }
+}
+
+/// The counts of workers a scrape is counted at, and the most allocation calls one scrape at each
+/// may make.
+const SCRAPE_WORKERS: [usize; 3] = [8, 64, 512];
+const SCRAPE_CALLS: [usize; 3] = [537, 2_927, 21_410];
+
+/// A copy of the buckets the gateway's `start_prometheus` gives the KV-event apply and lag
+/// histograms, the only bucketed families [`write_series_of_a_worker`] writes.
+const KV_EVENT_APPLY_BUCKETS: &[f64] = &[
+    0.000_000_5,
+    0.000_001,
+    0.000_002,
+    0.000_004,
+    0.000_008,
+    0.000_016,
+    0.000_032,
+    0.000_064,
+    0.000_128,
+    0.000_256,
+    0.000_512,
+    0.001_024,
+    0.002_048,
+    0.004_096,
+    0.008_192,
+    0.016_384,
+    0.065_536,
+    0.262_144,
+];
+const KV_EVENT_LAG_BUCKETS: &[f64] = &[
+    0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+    5.0, 10.0, 30.0, 60.0,
+];
+
+/// A worker's request, health, breaker, KV-event and engine-load series.
+fn write_series_of_a_worker(worker: &Arc<dyn Worker>) {
+    let url = worker.url();
+    Metrics::init_worker_requests(url, MODEL);
+    Metrics::record_worker_request(worker.as_ref());
+    drop(WorkerLoadGuard::with_key(Arc::clone(worker), None));
+    Metrics::set_worker_health(url, true);
+    Metrics::set_worker_http2(url, true);
+    Metrics::set_worker_cb_state(url, 0);
+    Metrics::init_worker_cb_transition(url, "closed", "open");
+    Metrics::init_worker_cb_health_readmissions(url);
+    Metrics::init_kv_event_series(url);
+    Metrics::record_kv_event_lag(url, 0.003);
+    Metrics::record_kv_event_apply(url, 0.000_01);
+    Metrics::set_kv_index_blocks(url, 128);
+    let load = SchedulerLoadSnapshot {
+        num_running_reqs: 3,
+        num_waiting_reqs: 1,
+        token_usage: 0.25,
+        gen_throughput: 900.0,
+        ..SchedulerLoadSnapshot::default()
+    };
+    let role = registered_engine_role(WorkerType::Regular);
+    Metrics::record_engine_rank_load(worker.as_ref(), MODEL, role, &load);
+}
+
+/// The body `/metrics` builds with no engine in process: the exporter's text, then the store's.
+fn scrape(handle: &PrometheusHandle) -> String {
+    let mut body = handle.render();
+    series::render_into(&mut body);
+    body
+}
+
+/// Series in an exposition text: a counter's or gauge's sample, a histogram's or summary's count.
+fn series_in(text: &str) -> usize {
+    let mut kind = "";
+    let mut series = 0;
+    for line in text.lines() {
+        if let Some(family) = line.strip_prefix("# TYPE ") {
+            kind = family.rsplit(' ').next().unwrap_or_default();
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let name = line.split(['{', ' ']).next().unwrap_or_default();
+            if !matches!(kind, "histogram" | "summary") || name.ends_with("_count") {
+                series += 1;
+            }
+        }
+    }
+    series
+}
+
+/// Run alone (`--ignored --nocapture --exact`): it installs the process's store and recorder.
+#[test]
+#[ignore = "a measure: it installs the store and recorder the reads case starts without"]
+fn allocation_calls_of_a_scrape_by_the_count_of_workers() {
+    // The store as `start_prometheus` installs it for these series' families; a served gateway
+    // keeps its histograms.
+    let buckets = HashMap::from([
+        (
+            Matcher::Full(KV_EVENT_APPLY_SECONDS.to_owned()),
+            KV_EVENT_APPLY_BUCKETS.to_vec(),
+        ),
+        (
+            Matcher::Full(KV_EVENT_LAG_SECONDS.to_owned()),
+            KV_EVENT_LAG_BUCKETS.to_vec(),
+        ),
+    ]);
+    let mut builder = PrometheusBuilder::new();
+    for (matcher, bounds) in &buckets {
+        builder = builder
+            .set_buckets_for_metric(matcher.clone(), bounds)
+            .expect("the bounds are not empty");
+    }
+    let recorder = builder.build_recorder();
+    let handle = recorder.handle();
+    let store = Arc::new(WorkerSeries::new(DistributionBuilder::new(
+        parse_quantiles(&[0.0, 0.5, 0.9, 0.95, 0.99, 0.999, 1.0]),
+        None,
+        None,
+        None,
+        Some(buckets),
+        None,
+    )));
+    series::install(Arc::clone(&store));
+    metrics::set_global_recorder(WorkerSeriesRecorder::new(recorder, store))
+        .expect("no recorder is installed yet");
+    handles::recorder_installed();
+    describe_series();
+    assert!(
+        series::keep_histograms(),
+        "the store keeps the bucketed families"
+    );
+
+    let registry = WorkerRegistry::new();
+    let mut workers = Vec::new();
+    for (count, pinned) in SCRAPE_WORKERS.into_iter().zip(SCRAPE_CALLS) {
+        while workers.len() < count {
+            let index = workers.len();
+            let url = format!("http://10.0.{}.{}:8000", index / 250, index % 250 + 1);
+            let worker = ready_worker(&url, MODEL);
+            assert!(
+                registry.register(Arc::clone(&worker)).is_some(),
+                "{url} registers"
+            );
+            write_series_of_a_worker(&worker);
+            workers.push(worker);
+        }
+        // Two scrapes go uncounted: the second at 8 workers allocates more than the later ones.
+        drop(scrape(&handle));
+        let series = series_in(&scrape(&handle));
+        let mut counted = Vec::new();
+        for lag in [0.002, 0.004] {
+            for worker in &workers {
+                Metrics::record_kv_event_lag(worker.url(), lag);
+            }
+            let start = Instant::now();
+            let calls = calls_of(|| scrape(&handle));
+            counted.push((calls, start.elapsed()));
+        }
+        let ((calls, elapsed), (again, _)) = (counted[0], counted[1]);
+        let exporter_calls = calls_of(|| handle.render());
+        eprintln!(
+            "scrape: {count} workers, {series} series, {calls} allocation calls \
+             ({exporter_calls} the exporter's text), {:.3} a series, {:.0} ns a series",
+            calls as f64 / series as f64,
+            elapsed.as_nanos() as f64 / series as f64,
+        );
+        assert_eq!(again, calls, "two scrapes at {count} workers");
+        assert!(
+            calls <= pinned,
+            "one scrape at {count} workers: more than {pinned} calls"
+        );
     }
 }
