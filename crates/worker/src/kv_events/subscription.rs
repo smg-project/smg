@@ -439,9 +439,10 @@ impl Rounds {
                     ),
                     Role::Loads => info!(
                         worker_url = %Endpoint::redacted_str(sub.worker_url),
-                        "Backend does not implement SubscribeKvEvents, \
-                         disabling the load stream for this worker; its load \
-                         stays polled"
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "Backend does not serve SubscribeKvEvents load records, \
+                         disabling the load stream for this worker"
                     ),
                 }
                 Some(Round::Unsupported)

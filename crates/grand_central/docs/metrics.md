@@ -665,6 +665,18 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A controller counts `client` too for each ticket of a gateway that it lets go, and of one whose `Hello` says that it holds nothing.
 
+- Under a controller a ticket's longest wait runs on its gateway's clock.
+  Where that wait runs out, the gateway gives the ticket up as expired, and the controller counts `waited`.
+
+- A wait that runs out with no session open is said at the gateway's next session.
+  Where that session's `Hello` says that the gateway holds nothing, the controller drops the ticket at that word and counts `client`.
+
+- A release that a session took and then lost with its connection is not sent again.
+  The controller then ends that ticket by its own rules, and counts `client` where the gateway's next `Hello` says that it holds nothing.
+
+- The controller counts `client` for a ticket that its gateway gives up for any other cause, and at that gateway's shutdown too.
+  A gateway of an earlier release names no wait that ran out, so its controller counts `client` there too.
+
 - An admission whose queues state a `starvation_threshold_ms` writes a sixth end, `aged`.
   It is a taken-up turn that came to its ticket starved, whether or not another ticket waited ahead of it.
   It counts in the place of `turn`.
@@ -901,6 +913,7 @@ The engine writes it with the admissions' families, under any spec.
 - A held request that its host ends counts nothing here either: its wait ran out, or its hold closed while it waited.
   Grand Central answers no refusal there.
   `smg_policy_admission_tickets_total` counts the ticket's end, as `waited` or as `closed`.
+  A controller counts a gateway's close as `client`.
 
 - A shadow profile's decision counts nothing: no request is refused by it.
 
