@@ -559,10 +559,10 @@ async fn an_unflushed_push_omitted_by_a_partial_poll_carries_its_exclusion() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replaying_a_push_preserves_the_engines_wedged_veto() {
+async fn a_poll_preserves_the_engines_wedged_veto() {
     let now = time::Instant::now().into_std();
     let later = now + Duration::from_millis(1);
-    for (answered_rank, asked, wedged) in [(0, now, true), (1, now, true), (1, later, false)] {
+    for (answered_rank, asked, replayed) in [(0, now, true), (1, now, true), (1, later, false)] {
         let (registry, monitor) = build_monitor();
         let worker = overload_member("http://engine:8000", Some(1));
         registry.register(Arc::clone(&worker)).expect("registered");
@@ -574,16 +574,45 @@ async fn replaying_a_push_preserves_the_engines_wedged_veto() {
         let members = std::slice::from_ref(&worker);
         let poll = open_poll(&monitor, members, asked, Some(answer_of(answered_rank, 2)));
         finish_poll(&monitor, poll).await;
-        assert_eq!(worker.stall_reason(), wedged.then_some(StallReason::Wedged));
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(worker.runtime_state().unwrap().engine_stalled());
         let snapshot = monitor.load_snapshot();
         let report = snapshot.get(worker.url()).expect("rank 1");
-        assert_eq!(rows(report), vec![(1, if wedged { 7 } else { 2 })]);
-        if wedged {
+        assert_eq!(rows(report), vec![(1, if replayed { 7 } else { 2 })]);
+        if replayed {
             assert_pushed(report);
         }
         monitor.flush_pushed();
         assert!(Arc::ptr_eq(&monitor.load_snapshot(), &snapshot));
+        record.engine_silence = Some(Duration::ZERO);
+        monitor.apply_pushed_load(&worker, 1, &record, later + Duration::from_millis(1));
+        assert_eq!(worker.stall_reason(), None);
+        assert!(!worker.runtime_state().unwrap().engine_stalled());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_preserves_the_engines_wedged_veto_with_a_fresh_tracked_dispatch() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let worker = overload_member("http://engine:8000", Some(1));
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let mut record = pushed(7);
+    record.engine_silence = Some(Duration::from_secs(5));
+    record.reports_every_step = true;
+    monitor.apply_pushed_load(&worker, 1, &record, now);
+    assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+    worker.increment_load();
+    worker.runtime_state().unwrap().note_tracked_started();
+    let members = std::slice::from_ref(&worker);
+    let poll = open_poll(&monitor, members, later, Some(answer_of(1, 2)));
+    finish_poll(&monitor, poll).await;
+    assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+    assert!(worker.runtime_state().unwrap().engine_stalled());
+    liveness::on_token_progress_at(&worker, liveness::now_ms());
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!worker.runtime_state().unwrap().engine_stalled());
 }
 
 #[tokio::test(start_paused = true)]

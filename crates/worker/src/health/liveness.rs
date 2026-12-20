@@ -721,6 +721,24 @@ pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, n
     }
 }
 
+#[derive(Clone, Copy)]
+struct EngineSilence {
+    silence: Option<Duration>,
+    reports_steps: bool,
+    prefill_pending: Option<u64>,
+}
+
+pub(crate) fn on_load_poll(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>, waiting: i64) {
+    let (_, wedge, _) = thresholds();
+    on_load_report_on(worker, state, waiting, None, wedge);
+}
+
+#[cfg(test)]
+fn on_load_poll_with(worker: &Arc<dyn Worker>, waiting: i64, wedge: Duration) {
+    let state = worker.runtime_state();
+    on_load_report_on(worker, state.as_deref(), waiting, None, wedge);
+}
+
 pub(crate) fn on_load_report(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
@@ -730,15 +748,12 @@ pub(crate) fn on_load_report(
     engine_prefill_pending: Option<u64>,
 ) {
     let (_, wedge, _) = thresholds();
-    on_load_report_on(
-        worker,
-        state,
-        waiting,
-        engine_silence,
-        engine_reports_steps,
-        engine_prefill_pending,
-        wedge,
-    );
+    let engine = EngineSilence {
+        silence: engine_silence,
+        reports_steps: engine_reports_steps,
+        prefill_pending: engine_prefill_pending,
+    };
+    on_load_report_on(worker, state, waiting, Some(engine), wedge);
 }
 
 #[cfg(test)]
@@ -751,24 +766,19 @@ fn on_load_report_with(
     wedge: Duration,
 ) {
     let state = worker.runtime_state();
-    on_load_report_on(
-        worker,
-        state.as_deref(),
-        waiting,
-        engine_silence,
-        engine_reports_steps,
-        engine_prefill_pending,
-        wedge,
-    );
+    let engine = EngineSilence {
+        silence: engine_silence,
+        reports_steps: engine_reports_steps,
+        prefill_pending: engine_prefill_pending,
+    };
+    on_load_report_on(worker, state.as_deref(), waiting, Some(engine), wedge);
 }
 
 fn on_load_report_on(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
     waiting: i64,
-    engine_silence: Option<Duration>,
-    engine_reports_steps: bool,
-    engine_prefill_pending: Option<u64>,
+    engine: Option<EngineSilence>,
     wedge: Duration,
 ) {
     let previous = state.map_or(0, |state| state.swap_waiting_reqs(waiting));
@@ -781,32 +791,39 @@ fn on_load_report_on(
         cold_shape_grace(state, 0)
     };
     let bound = wedge_bound_given(state, wedge, grace);
-    // Nor does the prefill allowance lift one: a long prompt reaching a vetoed worker stretches the
-    // servicer's pending figure and must not read as the engine producing.
-    let allowance = if standing {
-        Some(wedge)
-    } else {
-        silence_allowance(state, wedge, engine_prefill_pending, engine_reports_steps)
+    let (engine_reports_stall, engine_is_stalled) = match engine {
+        Some(engine) => {
+            // Nor does the prefill allowance lift one: a long prompt reaching a vetoed worker
+            // stretches the servicer's pending figure and must not read as the engine producing.
+            let allowance = if standing {
+                Some(wedge)
+            } else {
+                silence_allowance(state, wedge, engine.prefill_pending, engine.reports_steps)
+            };
+            let stalled = engine_stalled(
+                engine.silence,
+                engine.reports_steps,
+                wedge,
+                allowance,
+                grace,
+            );
+            if let Some(state) = state {
+                state.note_engine_stall(stalled);
+            }
+            (stalled, stalled)
+        }
+        None => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
-    let engine_stalled = engine_stalled(
-        engine_silence,
-        engine_reports_steps,
-        wedge,
-        allowance,
-        grace,
-    );
-    if let Some(state) = state {
-        state.note_engine_stall(engine_stalled);
-    }
     match stall_reason_of(worker, state) {
         Some(StallReason::Wedged) => {
             // A clock that restarted with this gateway's first dispatch is not progress while the
             // engine still reports silence.
-            if !engine_stalled
+            if !engine_is_stalled
                 && state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age) < wedge
             {
                 set(worker, state, None, "progress");
-            } else if !engine_stalled
+            } else if engine.is_some()
+                && !engine_is_stalled
                 && (state.map_or(0, WorkerRuntime::tracked_load) == 0
                     || state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age) < bound)
             {
@@ -815,7 +832,7 @@ fn on_load_report_on(
         }
         Some(StallReason::Unreachable) => {}
         None => {
-            if engine_stalled {
+            if engine_reports_stall {
                 set(
                     worker,
                     state,
@@ -940,6 +957,7 @@ fn set(
         None => {
             info!(worker_url = %worker.redacted_url(), cause, "Worker re-admitted by liveness");
             if let Some(state) = state {
+                state.note_engine_stall(false);
                 state.note_admitted();
             }
             if let Some(previous) = previous {
@@ -3108,5 +3126,70 @@ mod tests {
             "test",
         );
         assert!(!w.runtime_state().unwrap().engine_stalled());
+    }
+
+    #[test]
+    fn a_load_poll_preserves_an_engine_reported_wedge_and_still_detects_a_waiting_queue() {
+        let w = worker();
+        on_load_report_with(
+            &w,
+            0,
+            Some(Duration::from_secs(4)),
+            true,
+            None,
+            DEFAULT_WEDGE,
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(w.runtime_state().unwrap().engine_stalled());
+
+        on_load_poll_with(&w, 0, DEFAULT_WEDGE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "a poll carries no engine silence signal when tracked_load is 0"
+        );
+        assert!(w.runtime_state().unwrap().engine_stalled());
+        sweep_with(&w, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "sweep must not drain while engine_stalled stands"
+        );
+
+        tracked_pile(&w, 1);
+        on_load_poll_with(&w, 0, DEFAULT_WEDGE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "a fresh dispatch is not progress while engine_stalled stands"
+        );
+        assert!(w.runtime_state().unwrap().engine_stalled());
+
+        on_token_progress(&w);
+        assert!(w.stall_reason().is_none());
+        assert!(!w.runtime_state().unwrap().engine_stalled());
+
+        let wedge = Duration::from_millis(5);
+        let queued = worker();
+        tracked_pile(&queued, 1);
+        thread::sleep(Duration::from_millis(10));
+        on_load_poll_with(&queued, 4, wedge);
+        assert_eq!(
+            queued.stall_reason(),
+            Some(StallReason::Wedged),
+            "a poll still arms wedged_by_queue"
+        );
+        assert!(!queued.runtime_state().unwrap().engine_stalled());
+        queued
+            .runtime_state()
+            .unwrap()
+            .note_prefill_started(128 * 1_152, true);
+        assert!(wedge_bound(queued.runtime_state().as_deref(), wedge) > Duration::from_secs(10));
+        on_load_poll_with(&queued, 4, wedge);
+        assert_eq!(
+            queued.stall_reason(),
+            Some(StallReason::Wedged),
+            "a poll never lifts a pile veto as engine output resumed"
+        );
     }
 }
