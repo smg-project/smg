@@ -176,9 +176,10 @@ CHECKS: dict[str, Check] = {
             "An H100 node with an open state alert disappeared from 8-GPU discovery (for example "
             "it now exposes fewer than 8 GPUs or was replaced). Its open issues are held open "
             "because the monitor cannot confirm they cleared.",
-            "Check `kubectl get node <node>` and its GPU capacity. Issues are grouped by check: "
-            "if the node was removed or replaced, close a `ci-node-health` issue only once every "
-            "node listed in it is resolved or retired.",
+            "Check `kubectl get node <node>` and its GPU capacity. If the node was removed or "
+            "replaced, close the held issues named in the Detail column (not this gap issue) "
+            "only once every node listed in each held issue is resolved or retired; this gap "
+            "issue then closes on its own.",
         ),
         Check(
             "node_cordoned",
@@ -1002,15 +1003,25 @@ FLEET_QUERIES: dict[str, str] = {
 }
 
 
-def fleet_rows(prom: Prom, nodes: set[str]) -> list[dict]:
-    """One summary row per H100 node; missing metrics stay None."""
+def _query_fleet_samples(prom: Prom) -> dict[str, list[dict]]:
+    """Run every fleet-summary query and retain raw result vectors until node filtering."""
+    return {column: prom.query(promql) for column, promql in FLEET_QUERIES.items()}
+
+
+def _build_fleet_rows(raw: dict[str, list[dict]], nodes: set[str]) -> list[dict]:
+    """One summary row per node in ``nodes``; missing metrics stay None."""
     rows = {node: {"node": node, **{k: None for k in FLEET_QUERIES}} for node in sorted(nodes)}
-    for column, promql in FLEET_QUERIES.items():
-        for sample in prom.query(promql):
+    for column, samples in raw.items():
+        for sample in samples:
             node = node_of(sample["metric"])
             if node in rows:
                 rows[node][column] = float(sample["value"][1])
     return list(rows.values())
+
+
+def fleet_rows(prom: Prom, nodes: set[str]) -> list[dict]:
+    """One summary row per H100 node; missing metrics stay None."""
+    return _build_fleet_rows(_query_fleet_samples(prom), nodes)
 
 
 def _cell(value: float | None, fmt: str = "{:.0f}") -> str:
@@ -1122,10 +1133,16 @@ def main(argv: list[str] | None = None) -> int:
 
     discovered_nodes: set[str] | None = None
     raw_prom: list[tuple[PromCheck, list[dict]]] = []
+    raw_fleet: dict[str, list[dict]] | None = None
     prom_ok = True
     try:
         discovered_nodes = h100_nodes(prom)
         raw_prom = _query_prom_samples(prom)
+        try:
+            raw_fleet = _query_fleet_samples(prom)
+        except PromError as exc:
+            prom_ok = False
+            print(f"::error::fleet summary failed: {exc}")
     except PromError as exc:
         prom_ok = False
         discovered_nodes = None
@@ -1149,11 +1166,8 @@ def main(argv: list[str] | None = None) -> int:
         query_nodes = discovered_nodes | open_prom_nodes
         prom_res = _filter_prom_findings(raw_prom, query_nodes)
         findings.extend(prom_res)
-        try:
-            rows = fleet_rows(prom, query_nodes)
-        except PromError as exc:
-            prom_ok = False
-            print(f"::error::fleet summary failed: {exc}")
+        if raw_fleet is not None:
+            rows = _build_fleet_rows(raw_fleet, query_nodes)
         live_prom = {(f.check.key, f.scope) for f in prom_res}
         held_by_node: dict[str, set[str]] = {}
         for state in open_states:

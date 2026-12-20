@@ -1050,7 +1050,7 @@ def test_main_empty_node_discovery_reports_blind_and_keeps_open_prom_issues(mod,
 
 
 def test_main_partial_node_discovery_preserves_dropped_node_alerts_and_reports_gap(
-    mod, monkeypatch
+    mod, monkeypatch, capsys
 ):
     ops = []
     monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
@@ -1098,7 +1098,10 @@ def test_main_partial_node_discovery_preserves_dropped_node_alerts_and_reports_g
     assert gap_op.title == "[node-health][WARN] H100 node left 8-GPU discovery: 10.0.98.28"
     assert "gpu_hot, node_cordoned" in gap_op.body
     assert "disk_full" not in gap_op.body
+    assert "held issues named in the Detail column" in gap_op.body
     assert "only once every node listed" in gap_op.body
+    assert "closes on its own" in gap_op.body
+    assert "| 10.0.98.28 |" in capsys.readouterr().out
     cordon_op = by_key[("update", 13, "node_cordoned")]
     assert cordon_op.title == "[node-health][WARN] H100 node cordoned: 10.0.121.183, 10.0.98.28"
     assert cordon_op.body.count("| 10.0.121.183 |") == 1
@@ -1609,7 +1612,14 @@ def test_main_omitted_event_node_does_not_raise_discovery_gap_but_still_tracks_n
     assert rc == 0
 
 
-def test_main_refreshes_issue_states_before_reconciliation_after_mid_run_close(mod, monkeypatch):
+@pytest.mark.parametrize(
+    "close_query",
+    [lambda mod: mod.H100_NODES_QUERY, lambda mod: mod.FLEET_QUERIES["ready"]],
+    ids=["during discovery", "during fleet query"],
+)
+def test_main_refreshes_issue_states_before_reconciliation_after_mid_run_close(
+    mod, monkeypatch, close_query
+):
     ops = []
     monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
@@ -1627,15 +1637,16 @@ def test_main_refreshes_issue_states_before_reconciliation_after_mid_run_close(m
             "issues?state=open": [xid_a],
         }
     )
+    trigger_query = close_query(mod)
 
-    class CloseDuringDiscoveryProm(FakeProm):
+    class CloseDuringPollingProm(FakeProm):
         def query(self, promql: str) -> list[dict]:
-            if promql == mod.H100_NODES_QUERY:
+            if promql == trigger_query:
                 gh.table["issues?state=open"] = []
                 gh.table["issues?state=closed"] = [closed_a]
             return super().query(promql)
 
-    prom = CloseDuringDiscoveryProm(
+    prom = CloseDuringPollingProm(
         {
             mod.H100_NODES_QUERY: [
                 _sample({"node": "10.0.1.1"}, 8),
