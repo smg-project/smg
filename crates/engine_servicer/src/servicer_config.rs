@@ -41,14 +41,9 @@ pub struct ServicerConfig {
     /// `smg-warmup-<ordinal>`, the form of a launcher that draws no nonce.
     /// ASCII letters and digits.
     pub warmup_nonce: Option<String>,
-    /// The TLS of the gRPC listener: with `Some`, it serves only clients
-    /// whose certificate passes the peer rules, and each of them only the
-    /// methods of its rule. `None` serves the plain listener.
-    ///
-    /// The engine's wire (`ipc_base_url`, `handshake_address`) is plain
-    /// text, and so is its KV-event publisher. With `Some` they stay on
-    /// this host: an `ipc://` path or a loopback `tcp://` address, and any
-    /// other is refused.
+    /// With `Some`, the gRPC listener serves only clients whose certificate passes the peer rules,
+    /// each only the methods of its rule. The engine's wire and its KV-event publisher are plain
+    /// text, so they then stay on this host: an `ipc://` path or a loopback `tcp://` address.
     pub tls: Option<ServicerTls>,
 }
 
@@ -138,11 +133,8 @@ impl ServicerConfig {
         }
         if let Some(tls) = &self.tls {
             tls.validate()?;
-            // Under TLS a caller of the gRPC side shows a certificate that
-            // passes. The engine's wire carries the same requests in plain
-            // text, with no check of who connects. So it stays on this
-            // host: an address another host reaches would be a way around
-            // the listener's rules.
+            // The engine's wire carries the same requests in plain text, with no check of who
+            // connects: an address another host reaches would be a way around the listener's rules.
             for (field, address) in [
                 ("ipc_base_url", &self.ipc_base_url),
                 ("handshake_address", &self.handshake_address),
@@ -158,19 +150,10 @@ impl ServicerConfig {
         Ok(())
     }
 
-    /// [`Self::validate`], with the engine's KV-event publisher as the
-    /// launcher configured it. Every servicer runs this before it binds.
-    ///
-    /// Under TLS the publisher stays on this host, as the engine's wire
-    /// does. Its events carry the token ids of cached prompts in plain
-    /// text, to any subscriber: an address another host reaches would hand
-    /// them to a peer the listener's rules never saw. And it is an address
-    /// the engine binds ([`OneAddress`]): the servicer would relay nothing
-    /// from any other, and no error would say so. Nor is it an `ipc://`
-    /// path for several data-parallel ranks, which reaches the first rank
-    /// alone ([`Publisher::ranks`]). Nor an IPv6 address for a publisher
-    /// that binds none ([`Publisher::binds_ipv6`]). Nor `localhost`: the
-    /// publisher binds the address, and a bind may resolve no name.
+    /// [`Self::validate`], with the engine's KV-event publisher as the launcher configured it.
+    /// Under TLS the publisher stays on this host: its events carry the token ids of cached prompts
+    /// in plain text, to any subscriber. And its address is one the engine binds ([`OneAddress`]),
+    /// or the servicer would relay nothing and no error would say so.
     pub(crate) fn validate_with_publisher(
         &self,
         publisher: &Publisher<'_>,
@@ -183,61 +166,40 @@ impl ServicerConfig {
     }
 }
 
-/// An engine's KV-event publisher, as its launcher configured it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Publisher<'a> {
-    /// Where the publisher sends its events: empty when events are off.
+    /// Empty when events are off.
     pub(crate) endpoint: &'a str,
-    /// Where it answers a request for past events: empty when it answers
-    /// none. Every engine binds this one, whatever it names.
+    /// Where it answers a request for past events; empty when it answers none. Every engine binds
+    /// this one.
     pub(crate) replay_endpoint: &'a str,
-    /// How many data-parallel ranks the engine runs. Each has a publisher
-    /// of its own, laid out from the two addresses: a `tcp://` address
-    /// gives rank `r` the port `r` after its own. An `ipc://` path has no
-    /// such layout here. vLLM and TokenSpeed refuse a rank past the first
-    /// on one, SGLang gives it a path of its own, and the servicer's relay
-    /// reads the first rank's path for every rank.
+    /// How many data-parallel ranks the engine runs, each with a publisher of its own: a `tcp://`
+    /// address gives rank `r` the port `r` after its own. An `ipc://` path has no such layout here,
+    /// and the servicer's relay reads the first rank's path for every rank.
     pub(crate) ranks: u32,
-    /// What the engine does with a `tcp://` `endpoint` of one address.
     pub(crate) one_address: OneAddress,
-    /// Whether the publisher binds an IPv6 address it is given. vLLM's and
-    /// SGLang's turn no IPv6 on for one (`ZMQ_IPV6`): the bind of
-    /// `tcp://[::1]:5557` fails, and the engine does not start.
+    /// vLLM's and SGLang's turn no IPv6 on (`ZMQ_IPV6`): the bind of `tcp://[::1]:5557` fails, and
+    /// the engine does not start.
     pub(crate) binds_ipv6: bool,
 }
 
-/// What an engine's publisher does with a `tcp://` `endpoint` that names one
-/// address, such as `tcp://127.0.0.1:5557`.
-///
-/// The publishers bind an `ipc://` path and an address of every interface
-/// (`tcp://*:5557`). To an address of one host they connect: the rule is
-/// for a subscriber that binds there. The servicer's relay binds nothing.
-/// It connects too, so nothing listens, and no event flows. Without TLS the
-/// address of every interface is there to use. Under TLS it is refused, and
-/// a loopback address is the one `tcp://` address left.
+/// What an engine's publisher does with a `tcp://` `endpoint` that names one address. The
+/// publishers bind an `ipc://` path and an address of every interface; to an address of one host
+/// they connect, as the servicer's relay does: nothing listens, and no event flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OneAddress {
     /// The engine binds it, or its rule is not known here.
     Binds,
-    /// The engine connects to it: vLLM and TokenSpeed. One whose publisher
-    /// binds IPv6 binds an address with `::` in it all the same
-    /// ([`Publisher::binds_ipv6`]). The name is the engine's, as a refusal
-    /// says it.
+    /// vLLM and TokenSpeed connect to it; one whose publisher binds IPv6 binds an address with `::`
+    /// in it all the same. The name is the engine's, as a refusal says it.
     Connects(&'static str),
-    /// SGLang. It connects, unless its `--kv-events-config` says
-    /// `"bind": true` on a release that reads the flag (0.5.23 and later).
-    /// `"bind": false` has such a release connect to every endpoint, an
-    /// `ipc://` path too, which it binds when left to itself. `told` is
-    /// what this launch says, on such a release: `None` where it says
-    /// nothing, or the release reads no flag.
+    /// SGLang connects, unless its `--kv-events-config` says `"bind": true` on a release that reads
+    /// the flag (0.5.23 and later); `"bind": false` has it connect to an `ipc://` path too. `told`
+    /// is what this launch says: `None` where it says nothing, or the release reads no flag.
     BindsWhenTold { told: Option<bool> },
 }
 
 impl Publisher<'_> {
-    /// The check of a servicer under TLS. The refusal starts with the name
-    /// of its field, and names the addresses that work for the ranks the
-    /// engine runs: an address that the next launch would refuse is no
-    /// answer.
     fn under_tls(&self) -> Result<(), String> {
         const ON_THIS_HOST: &str = "ipc://<path> or a loopback tcp:// address";
         const LOOPBACK: &str = "a loopback tcp:// address";
@@ -245,11 +207,8 @@ impl Publisher<'_> {
         const NEXT_PORT: &str = "use a loopback tcp:// address: each rank takes the next port";
         const NO_EVENTS: &str = "leave --kv-events-config out to serve without KV events";
         const IPV6_LOOPBACK: &str = "tcp://[::1]:<port>";
-        // What the refusals of `endpoint` name: the addresses that work for
-        // one rank, and for several, where an `ipc://` path is refused
-        // below. A publisher that binds IPv6 binds the loopback address of
-        // IPv6 for the `::` in it, and gives each rank the next port there:
-        // TokenSpeed's. vLLM's binds no IPv6, and has none for several.
+        // A publisher that binds IPv6 (TokenSpeed's) binds the loopback address of IPv6 for the
+        // `::` in it and gives each rank the next port there; vLLM's has none for several.
         let (bound, bound_for_ranks) = match self.one_address {
             OneAddress::Binds => (ON_THIS_HOST, Some(LOOPBACK)),
             OneAddress::Connects(_) if self.binds_ipv6 => {
@@ -262,8 +221,6 @@ impl Publisher<'_> {
             ),
         };
         let ranks = self.ranks;
-        // The refusal of an address by `reason`, with what works in its
-        // place: `one` for one rank, `several` for more.
         let refusal = |field: &str, one: &str, several: Option<&str>, reason: &str| {
             if ranks < 2 {
                 return format!("{field} must be {one} {UNDER_TLS}: {reason}");
@@ -299,13 +256,13 @@ impl Publisher<'_> {
                 ));
             }
         }
-        // Told not to bind, SGLang connects to its endpoint whatever that
-        // names. The servicer's relay connects too, so nothing listens.
+        // Told not to bind, SGLang connects to its endpoint whatever that names. The servicer's
+        // relay connects too, so nothing listens.
         if self.one_address == (OneAddress::BindsWhenTold { told: Some(false) })
             && !self.endpoint.is_empty()
         {
-            // An `ipc://` path is refused below for several ranks: the
-            // address left for them is the one SGLang is told to bind.
+            // An `ipc://` path is refused below for several ranks: the address left for them is the
+            // one SGLang is told to bind.
             let instead = if ranks < 2 {
                 "leave \"bind\" out for an ipc:// path, or say \"bind\": true".to_string()
             } else {
@@ -326,9 +283,8 @@ impl Publisher<'_> {
             OneAddress::Connects(engine) => engine,
             OneAddress::BindsWhenTold { .. } => "SGLang",
         };
-        // The loopback address of IPv6 stays on this host, and a publisher
-        // that turns no IPv6 on binds nothing there: the engine would end
-        // at that bind.
+        // A publisher that turns no IPv6 on binds nothing at the loopback address of IPv6: the
+        // engine would end at that bind.
         if !self.binds_ipv6 {
             for (field, address, one, several) in addresses {
                 if names_an_ipv6_host(address) {
@@ -345,8 +301,8 @@ impl Publisher<'_> {
                 }
             }
         }
-        // The rule of a publisher that binds IPv6 binds an address with
-        // `::` in it, which `tcp://[::1]:5557` has.
+        // The rule of a publisher that binds IPv6 binds an address with `::` in it, which
+        // `tcp://[::1]:5557` has.
         let bound_by_its_form =
             !self.endpoint.starts_with("tcp://") || self.endpoint.contains("::");
         let connects = match self.one_address {
@@ -376,11 +332,9 @@ impl Publisher<'_> {
                 ),
             ));
         }
-        // A publisher binds its replay address whatever that names, and
-        // the `endpoint` that came this far. A bind may resolve no host
-        // name: libzmq 4.3.4 and older resolve none, and end the bind of
-        // `tcp://localhost:5557` in "No such device". The engine would end
-        // there, after it loaded the model, and its error names no flag.
+        // A publisher binds its replay address, and the `endpoint` that came this far. A bind may
+        // resolve no host name: libzmq 4.3.4 and older end the bind of `tcp://localhost:5557` in
+        // "No such device", after the engine loaded the model.
         for (field, address, one, several) in addresses {
             if names_localhost(address) {
                 return Err(refusal(
@@ -403,8 +357,6 @@ impl Publisher<'_> {
         if self.ranks < 2 {
             return Ok(());
         }
-        // What is left on this host for several ranks. Without TLS an
-        // address of every interface serves them, as before.
         let endpoint_instead = match self.one_address {
             OneAddress::Binds => NEXT_PORT,
             OneAddress::Connects(_) if self.binds_ipv6 => {
@@ -433,8 +385,6 @@ impl Publisher<'_> {
     }
 }
 
-/// Whether a `tcp://` address names its host by an IPv6 address, as
-/// `tcp://[::1]:5557` does.
 fn names_an_ipv6_host(address: &str) -> bool {
     address.strip_prefix("tcp://").is_some_and(|authority| {
         authority
@@ -443,8 +393,6 @@ fn names_an_ipv6_host(address: &str) -> bool {
     })
 }
 
-/// Whether an engine address is one this host alone reaches: an `ipc://`
-/// path, or a `tcp://` address on the loopback interface.
 fn stays_on_this_host(address: &str) -> bool {
     match tcp_host(address) {
         Some(host) => host == LOCALHOST || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
@@ -452,19 +400,13 @@ fn stays_on_this_host(address: &str) -> bool {
     }
 }
 
-/// The name of this host's loopback interface. It stays on this host
-/// ([`stays_on_this_host`]), and is no address for a publisher to bind
-/// ([`names_localhost`]).
 const LOCALHOST: &str = "localhost";
 
-/// Whether a `tcp://` address names its host as `localhost`, where an IP
-/// address such as `127.0.0.1` would stand.
 fn names_localhost(address: &str) -> bool {
     tcp_host(address) == Some(LOCALHOST)
 }
 
-/// The host of a `tcp://` address, without the brackets of an IPv6
-/// address. `None` for an address of another transport.
+/// Without the brackets of an IPv6 address; `None` for an address of another transport.
 fn tcp_host(address: &str) -> Option<&str> {
     let authority = address.strip_prefix("tcp://")?;
     let host = authority

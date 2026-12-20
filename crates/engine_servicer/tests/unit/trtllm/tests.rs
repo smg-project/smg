@@ -987,9 +987,6 @@ async fn beam_search_and_an_unenforceable_constraint_are_refused_before_the_engi
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Under TLS a KV-event publisher another host reaches is refused before
-/// the servicer reads a file or binds
-/// (`ServicerConfig::validate_with_publisher`).
 #[test]
 fn a_publisher_another_host_reaches_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();

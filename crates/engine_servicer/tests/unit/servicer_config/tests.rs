@@ -178,9 +178,6 @@ fn tcp_ipc_base_url_validates_host_port_and_matches_handshake() {
     }
 }
 
-/// Under TLS the engine's KV-event publisher stays on the servicer's host
-/// too: its events carry the token ids of cached prompts in plain text, to
-/// any subscriber. Without TLS such an address is taken, as before.
 #[test]
 fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
     let mut config =
@@ -227,7 +224,6 @@ fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
         }
     }
 
-    // The configuration's own checks run with it.
     let mut no_engines = config.clone();
     no_engines.engine_count = 0;
     assert!(matches!(
@@ -235,15 +231,12 @@ fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
         Err(ServicerError::InvalidConfig(message)) if message == "engine_count must be positive"
     ));
 
-    // With no TLS a publisher on every interface serves subscribers on
-    // other hosts.
     config.tls = None;
     config
         .validate_with_publisher(&bound("tcp://*:5557", "tcp://*:5558"))
         .unwrap();
 }
 
-/// A publisher whose engine binds whatever its `endpoint` names.
 fn bound<'a>(endpoint: &'a str, replay_endpoint: &'a str) -> Publisher<'a> {
     Publisher {
         endpoint,
@@ -254,8 +247,6 @@ fn bound<'a>(endpoint: &'a str, replay_endpoint: &'a str) -> Publisher<'a> {
     }
 }
 
-/// Whether the publisher of the engine `one_address` is of binds an IPv6
-/// address, as the engine's servicer says it: vLLM's and SGLang's do not.
 fn binds_ipv6(one_address: OneAddress) -> bool {
     !matches!(
         one_address,
@@ -263,13 +254,6 @@ fn binds_ipv6(one_address: OneAddress) -> bool {
     )
 }
 
-/// With several data-parallel ranks each rank has a publisher of its own.
-/// On an `ipc://` path the servicer reaches the first rank's alone: vLLM
-/// and TokenSpeed refuse a later rank there, SGLang moves it to a path the
-/// relay does not read. Under TLS, where an `ipc://` path is what the
-/// other refusals name, such a path is refused for several ranks, and the
-/// refusal says what is left for the engine. One rank keeps its path.
-/// Without TLS nothing changes.
 #[test]
 fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
     const SAID: &str = "cannot be an ipc:// path when the servicer serves under TLS with 2 \
@@ -296,7 +280,6 @@ fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
     for (endpoint, replay_endpoint, ranks, one_address) in [
         ("ipc:///tmp/kv.sock", "ipc:///tmp/kv-replay.sock", 1, vllm),
         ("", "", 2, vllm),
-        // A rank takes the port after its predecessor's.
         ("tcp://127.0.0.1:5557", "tcp://127.0.0.1:5567", 2, told),
         ("tcp://127.0.0.1:5557", "", 4, OneAddress::Binds),
     ] {
@@ -348,11 +331,6 @@ fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
     check(&config, "ipc:///tmp/kv.sock", "", 2, vllm).unwrap();
 }
 
-/// A refusal names the addresses that work, and with several
-/// data-parallel ranks an `ipc://` path is not one: the launch after it
-/// would be refused for the path. So the refusal of an address for several
-/// ranks names what is left for them. vLLM has nothing left, and is told
-/// to serve without KV events at the first refusal.
 #[test]
 fn a_refusal_under_tls_names_what_works_for_several_ranks() {
     const PLAIN_TEXT: &str = "the publisher sends the token ids of cached prompts in plain text";
@@ -432,7 +410,6 @@ fn a_refusal_under_tls_names_what_works_for_several_ranks() {
                  servicer serves under TLS with 2 data-parallel ranks: {PLAIN_TEXT}"
             ),
         ),
-        // One rank is told of the path, as before.
         (
             "tcp://*:5557",
             "",
@@ -458,11 +435,6 @@ fn a_refusal_under_tls_names_what_works_for_several_ranks() {
     }
 }
 
-/// TokenSpeed's publisher binds an address with `::` in it, and gives each
-/// rank the port after its predecessor's. Under TLS the loopback address of
-/// IPv6 serves its several ranks: it passes, and every refusal of another
-/// address for them names it. Nothing tells such a launch to serve without
-/// KV events. vLLM's publisher binds no IPv6, and has no address left.
 #[test]
 fn a_refusal_under_tls_names_the_ipv6_loopback_for_several_ranks_of_tokenspeed() {
     const UNDER_TLS: &str = "when the servicer serves under TLS with 2 data-parallel ranks";
@@ -516,7 +488,6 @@ fn a_refusal_under_tls_names_the_ipv6_loopback_for_several_ranks_of_tokenspeed()
         }
     }
 
-    // vLLM's publisher would not bind that address.
     match check("tcp://[::1]:5557", "", OneAddress::Connects("vLLM")) {
         Err(ServicerError::InvalidConfig(message)) => assert!(
             message.starts_with(&format!(
@@ -529,13 +500,6 @@ fn a_refusal_under_tls_names_the_ipv6_loopback_for_several_ranks_of_tokenspeed()
     }
 }
 
-/// The loopback address of IPv6 stays on this host, so it passes the rule
-/// that keeps the publisher there. vLLM's and SGLang's publishers turn no
-/// IPv6 on for an address they are given: the bind fails, and the engine
-/// ends there. Under TLS such an address is refused for them, as the
-/// `endpoint` and as the `replay_endpoint`, with what works in its place.
-/// A publisher that binds IPv6 keeps the address, and without TLS nothing
-/// changes.
 #[test]
 fn a_servicer_under_tls_refuses_an_ipv6_address_a_publisher_does_not_bind() {
     const NO_IPV6: &str = "publisher turns no IPv6 on for an address it is given, and would \
@@ -616,8 +580,6 @@ fn a_servicer_under_tls_refuses_an_ipv6_address_a_publisher_does_not_bind() {
         }
     }
 
-    // The address of IPv4 passes for them, and a publisher that binds IPv6
-    // keeps the address of IPv6.
     check(
         &config,
         "tcp://127.0.0.1:5557",
@@ -640,13 +602,6 @@ fn a_servicer_under_tls_refuses_an_ipv6_address_a_publisher_does_not_bind() {
     check(&config, "tcp://[::1]:5557", "tcp://[::1]:5558", 1, vllm).unwrap();
 }
 
-/// SGLang 0.5.23 and later connect to their `endpoint` whatever it names
-/// when `--kv-events-config` says `"bind": false`: an `ipc://` path too,
-/// which they bind when left to themselves. The servicer's relay connects
-/// as well, so no event would flow. Under TLS every `endpoint` is refused
-/// with that word, and the refusal says what to write instead. A launch
-/// with no publisher has nothing to refuse, an address another host
-/// reaches is refused by that first, and without TLS nothing changes.
 #[test]
 fn a_servicer_under_tls_refuses_a_publisher_sglang_is_told_not_to_bind() {
     const SAID: &str = "kv_events_endpoint cannot go with \"bind\": false when the servicer \
@@ -680,7 +635,6 @@ fn a_servicer_under_tls_refuses_a_publisher_sglang_is_told_not_to_bind() {
             other => panic!("{endpoint}: {other:?}"),
         }
     }
-    // The same path passes where the launch says nothing: SGLang binds it.
     check(
         &config,
         "ipc:///tmp/kv-events.sock",
@@ -688,8 +642,6 @@ fn a_servicer_under_tls_refuses_a_publisher_sglang_is_told_not_to_bind() {
         OneAddress::BindsWhenTold { told: None },
     )
     .unwrap();
-    // No publisher, and a replay address alone, which SGLang binds
-    // whatever it is told.
     check(&config, "", "", told_not).unwrap();
     check(&config, "", "ipc:///tmp/kv-replay.sock", told_not).unwrap();
 
@@ -705,11 +657,6 @@ fn a_servicer_under_tls_refuses_a_publisher_sglang_is_told_not_to_bind() {
     check(&config, "ipc:///tmp/kv-events.sock", "", told_not).unwrap();
 }
 
-/// Told not to bind with several ranks, SGLang is not sent to an `ipc://`
-/// path: that reaches the first rank alone, and the next launch would be
-/// refused for it. The refusal names the one address left, a loopback
-/// `tcp://` address SGLang is told to bind, and a launch that follows it
-/// passes.
 #[test]
 fn a_publisher_told_not_to_bind_is_told_what_works_for_several_ranks() {
     const SAID: &str = "kv_events_endpoint cannot go with \"bind\": false when the servicer \
@@ -739,8 +686,6 @@ fn a_publisher_told_not_to_bind_is_told_what_works_for_several_ranks() {
             other => panic!("{endpoint}: {other:?}"),
         }
     }
-    // What the refusal names passes. What the refusal for one rank names
-    // does not: the path, with "bind" left out or true.
     check("tcp://127.0.0.1:5557", Some(true)).unwrap();
     for told in [None, Some(true)] {
         assert!(
@@ -750,14 +695,6 @@ fn a_publisher_told_not_to_bind_is_told_what_works_for_several_ranks() {
     }
 }
 
-/// An engine's publisher connects to a `tcp://` address of one host, and
-/// binds nothing there. The servicer's relay connects too, so no event
-/// would flow, and nothing would say so. Under TLS such an `endpoint` is
-/// refused, and the refusal names what works: for vLLM an `ipc://` path,
-/// for TokenSpeed that or the loopback address of IPv6, which it binds,
-/// for SGLang the path or a loopback address it is told to bind.
-/// The replay address is bound whatever it names. Without TLS nothing
-/// changes.
 #[test]
 fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to() {
     const PLAIN_TEXT: &str = "the publisher sends the token ids of cached prompts in plain text";
@@ -784,8 +721,6 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
         ("", "", vllm),
         ("ipc:///tmp/kv-events.sock", "", vllm),
         ("ipc:///tmp/kv-events.sock", "tcp://127.0.0.1:5558", vllm),
-        // The rule of a publisher that binds IPv6 binds an address with
-        // `::` in it.
         ("tcp://[::1]:5557", "", OneAddress::Connects("TokenSpeed")),
         ("ipc:///tmp/kv-events.sock", "", not_told),
         ("tcp://127.0.0.1:5557", "tcp://127.0.0.1:5558", told),
@@ -823,8 +758,6 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
                  reach the servicer"
             ),
         ),
-        // An address another host reaches is refused by that, and the
-        // refusal names what works for the engine.
         (
             "tcp://*:5557",
             vllm,
@@ -852,14 +785,6 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
     check(&config, "tcp://127.0.0.1:5557", "", vllm).unwrap();
 }
 
-/// A publisher binds its replay address, and its `endpoint` where the
-/// engine binds one. A bind may resolve no host name: libzmq 4.3.4 and
-/// older resolve none. An engine given `tcp://localhost:5557` there would
-/// end at its publisher's bind, after it loaded the model, with an error
-/// that names no flag. Under TLS, where a loopback address is the one
-/// `tcp://` address left, the name is refused for such an address, and the
-/// refusal says how to write it. An engine that only connects to its
-/// `endpoint` is told that first. Without TLS nothing changes.
 #[test]
 fn a_servicer_under_tls_refuses_localhost_for_an_address_a_publisher_binds() {
     const NO_NAME: &str = "publisher binds this address, and a bind may resolve no host name \
@@ -886,7 +811,6 @@ fn a_servicer_under_tls_refuses_localhost_for_an_address_a_publisher_binds() {
     };
 
     for (endpoint, replay_endpoint, ranks, one_address, said) in [
-        // SGLang, told to bind its endpoint.
         (
             "tcp://localhost:5557",
             "",
@@ -907,7 +831,6 @@ fn a_servicer_under_tls_refuses_localhost_for_an_address_a_publisher_binds() {
                  {UNDER_TLS} with 2 data-parallel ranks: SGLang's {NO_NAME}"
             ),
         ),
-        // The replay address, which every engine binds.
         (
             "ipc:///tmp/kv-events.sock",
             "tcp://localhost:5558",
@@ -926,7 +849,6 @@ fn a_servicer_under_tls_refuses_localhost_for_an_address_a_publisher_binds() {
                 "kv_events_replay_endpoint must be {ON_THIS_HOST} {UNDER_TLS}: SGLang's {NO_NAME}"
             ),
         ),
-        // A publisher that binds IPv6 has two loopback addresses.
         (
             "",
             "tcp://localhost:5558",
@@ -954,7 +876,6 @@ fn a_servicer_under_tls_refuses_localhost_for_an_address_a_publisher_binds() {
         }
     }
 
-    // vLLM connects to such an endpoint, and is told so.
     match check(&config, "tcp://localhost:5557", "", 1, vllm) {
         Err(ServicerError::InvalidConfig(message)) => assert!(
             message.contains("vLLM's publisher connects to a tcp:// address of one host"),
@@ -963,7 +884,6 @@ fn a_servicer_under_tls_refuses_localhost_for_an_address_a_publisher_binds() {
         other => panic!("vLLM at localhost: {other:?}"),
     }
 
-    // The address itself passes.
     check(
         &config,
         "tcp://127.0.0.1:5557",
@@ -985,10 +905,6 @@ fn a_servicer_under_tls_refuses_localhost_for_an_address_a_publisher_binds() {
     .unwrap();
 }
 
-/// Under TLS the engine's wire stays on the servicer's host: it carries the
-/// requests in plain text, and an address another host reaches would be a
-/// way around the listener's rules. Without TLS such an address is taken,
-/// as before.
 #[test]
 fn a_servicer_under_tls_keeps_the_engines_wire_on_its_host() {
     use smg_peer_tls::PeerTlsFiles;
@@ -1055,7 +971,6 @@ fn a_servicer_under_tls_keeps_the_engines_wire_on_its_host() {
         }
     }
 
-    // With no TLS the same address serves engines on other hosts.
     ServicerConfig::new(
         "127.0.0.1:0",
         "tcp://10.0.0.5:13345",

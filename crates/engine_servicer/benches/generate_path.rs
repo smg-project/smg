@@ -23,13 +23,6 @@
 //! the wire: the same closed loop over that wire's servicer, proto and mock
 //! engine, so a change to what the four share is read on each of them.
 //!
-//! `GENERATE_PATH_TLS=on` puts the gRPC listener under TLS, with the client
-//! dialing it under the files of a test authority and the method list
-//! holding the one method of the loop: the same closed loop over a
-//! connection that seals and opens every frame, so the two runs of one
-//! build, in turn, read what TLS costs a request and a token. Its rows end
-//! in `_tls`.
-//!
 //! Run: `cargo bench -p engine-servicer --bench generate_path`.
 #![allow(
     clippy::expect_used,
@@ -131,8 +124,6 @@ impl Wire {
         }
     }
 
-    /// The full name of the wire's streamed generation, as a method list
-    /// holds it.
     fn generate_method(self) -> &'static str {
         match self {
             Self::Vllm => "/vllm.grpc.engine.VllmEngine/Generate",
@@ -193,9 +184,8 @@ fn tls_on() -> bool {
     std::env::var("GENERATE_PATH_TLS").is_ok_and(|value| value == "on")
 }
 
-/// The two sides of the bed under TLS: a router and an engine of one test
-/// authority, each with its files, and the client's connections as the
-/// rules list them.
+/// `GENERATE_PATH_TLS=on` puts the gRPC listener under TLS, the client dialing under a test
+/// authority's files and the method list holding the loop's one method. Its rows end in `_tls`.
 struct TlsBed {
     pair: Pair,
     live: Arc<Mutex<Vec<Live>>>,
@@ -209,7 +199,6 @@ impl TlsBed {
         }
     }
 
-    /// The listener's setting: the router may call the wire's generation.
     fn listener(&self, wire: Wire) -> ServicerTls {
         ServicerTls::new(
             self.pair.listener_files.files(),
@@ -217,8 +206,7 @@ impl TlsBed {
         )
     }
 
-    /// The plain bed's channel, with the router's handshake under each of
-    /// its connections: TCP without Nagle, as the channel dials on its own.
+    /// TCP without Nagle, as the channel dials on its own.
     async fn channel(&self, address: String) -> Channel {
         let connector = self.pair.connector(&[ENGINE]);
         let live = Arc::clone(&self.live);

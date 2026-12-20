@@ -1,11 +1,5 @@
-//! A servicer under TLS over a mock engine: a real listener to dial, with
-//! no engine to run.
-//!
-//! The vLLM servicer serves its gRPC listener under the files and the method
-//! lists given, and a mock engine behind it answers every generation with
-//! `--tokens` tokens, one per step. It is for a test that needs the far end
-//! of a TLS dial as a deployment has it: of a gateway's `grpcs://` workers,
-//! of a set of certificates and lists, of a method list.
+//! A servicer under TLS over a mock engine: a real listener to dial, with no engine to run. The
+//! mock answers every generation with `--tokens` tokens, one per step.
 //!
 //! ```text
 //! cargo run -p engine-servicer --example tls_servicer -- \
@@ -15,14 +9,8 @@
 //!     --caller spiffe://cluster/router=/vllm.grpc.engine.VllmEngine/Generate,/vllm.grpc.engine.VllmEngine/GetModelInfo
 //! ```
 //!
-//! `--roots` and `--caller` repeat. A caller is a name and the methods it
-//! may call, by their full names, after `=` and between commas; a name alone
-//! connects and calls nothing. `--model` names the model the servicer
-//! reports (`org/model` without it), `--tokens` the tokens of a generation
-//! (16), `--step-ms` the time between two steps of the engine (10).
-//!
-//! It prints `listening on <ip:port>` once the engine is ready, and serves
-//! until the process is ended.
+//! `--roots` and `--caller` repeat. A caller is a name and the methods it may call, by their full
+//! names. Prints `listening on <ip:port>` once the engine is ready.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, time::Duration};
@@ -43,7 +31,6 @@ use engine_zmq_client::{
 };
 use tokio::sync::mpsc;
 
-/// What the command line asks for.
 struct Args {
     bind: String,
     files: PeerTlsFiles,
@@ -109,9 +96,6 @@ fn caller(value: &str) -> CallerRule {
     CallerRule::new(name, methods.split(',').filter(|method| !method.is_empty()))
 }
 
-/// The mock engine's side: every request joins the running set, and each
-/// step sends the next token of every running request, with a `length`
-/// finish on a request's last. An abort takes its requests off the set.
 async fn answer(engine: MockEngine, tokens: u32, step: Duration) {
     let (mut input, mut output) = engine.split();
     let (inbound, mut arrived) = mpsc::unbounded_channel();
@@ -214,7 +198,6 @@ async fn run(args: Args) -> Result<(), String> {
         .await
         .map_err(|error| format!("the mock engine's handshake: {error}"))?;
     while !server.engine_ready() {
-        // A link that failed never comes ready.
         if let Some(error) = server.last_error().map_err(|error| error.to_string())? {
             return Err(format!("the engine's link: {error}"));
         }

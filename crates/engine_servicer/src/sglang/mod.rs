@@ -76,13 +76,10 @@ pub struct SglangModelInfo {
     pub kv_events_topic: String,
 }
 
-/// What this launch told SGLang's publisher to do with its endpoint,
-/// whatever the endpoint names: to bind it (`"bind": true` in
-/// `--kv-events-config`), or to connect to it (`"bind": false`), on a
-/// release that reads the flag. The launcher knows both, and writes the
-/// word as `kv_events_publisher_binds` into its `server_args`. An earlier
-/// release drops the flag, and a launch that says nothing has none: the
-/// launcher writes nothing then, which leaves the publisher's own rule.
+/// What this launch told SGLang's publisher to do with its endpoint, on a release that reads the
+/// flag: to bind it or to connect to it. The launcher writes the word as
+/// `kv_events_publisher_binds` into its `server_args`, and nothing where the publisher's own rule
+/// stands.
 fn publisher_told(model: &SglangModelInfo) -> Option<bool> {
     let args: serde_json::Value = serde_json::from_str(&model.server_args_json).unwrap_or_default();
     args.get("kv_events_publisher_binds")
@@ -310,9 +307,8 @@ impl SglangServicerServer {
                 "managed workers cannot install legacy media dispatch or processing".into(),
             ));
         }
-        // A managed pool's media reaches its workers through the encoder
-        // server, whose listener has no TLS: half of a request's path under
-        // TLS would read as all of it.
+        // A managed pool's media reaches its workers through the encoder server, whose listener has
+        // no TLS: half of a request's path under TLS would read as all of it.
         if config.servicer.tls.is_some() {
             return Err(ServicerError::InvalidConfig(
                 "managed workers cannot serve under TLS: the managed encoder's listener has none"
@@ -365,9 +361,8 @@ impl SglangServicerServer {
                 "native media processing cannot be combined with encode disaggregation",
             ));
         }
-        // A language-side worker sends each request's media references on
-        // to the encoders, in plain text and with no check of who answers:
-        // half of a request's path under TLS would read as all of it.
+        // A language-side worker sends each request's media references on to the encoders in plain
+        // text: half of a request's path under TLS would read as all of it.
         if config.encode_dispatcher.is_some() && config.servicer.tls.is_some() {
             return Err(invalid(
                 "a language-only worker cannot serve under TLS: its encode dispatch sends \

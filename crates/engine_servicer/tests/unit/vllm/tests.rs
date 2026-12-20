@@ -625,9 +625,6 @@ fn start_rejects_malformed_config() {
     }
 }
 
-/// Under TLS a KV-event publisher another host reaches is refused before
-/// the servicer reads a file or binds
-/// (`ServicerConfig::validate_with_publisher`).
 #[test]
 fn a_publisher_another_host_reaches_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();
@@ -644,9 +641,6 @@ fn a_publisher_another_host_reaches_is_refused_under_tls() {
     );
 }
 
-/// Under TLS an `ipc://` path is refused as the publisher's when the
-/// launcher runs several data-parallel ranks: the servicer would reach the
-/// first rank's publisher alone (`Publisher::ranks`).
 #[test]
 fn one_ipc_publisher_path_for_several_ranks_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();
@@ -668,9 +662,6 @@ fn one_ipc_publisher_path_for_several_ranks_is_refused_under_tls() {
     );
 }
 
-/// Under TLS a `tcp://` address of one host is refused as the publisher's:
-/// vLLM's publisher connects to it and binds nothing, so the servicer
-/// would relay no event (`OneAddress`).
 #[test]
 fn a_publisher_address_the_engine_only_connects_to_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();
@@ -687,9 +678,6 @@ fn a_publisher_address_the_engine_only_connects_to_is_refused_under_tls() {
     );
 }
 
-/// Under TLS the loopback address of IPv6 is refused as the publisher's:
-/// vLLM's publisher turns no IPv6 on for an address it is given, and the
-/// engine would end at the bind (`Publisher::binds_ipv6`).
 #[test]
 fn an_ipv6_publisher_address_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();

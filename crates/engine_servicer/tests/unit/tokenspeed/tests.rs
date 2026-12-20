@@ -378,9 +378,6 @@ async fn the_startup_ceiling_bounds_a_start_the_launcher_keeps_reporting_alive()
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// Under TLS a KV-event publisher another host reaches is refused before
-/// the servicer reads a file or binds
-/// (`ServicerConfig::validate_with_publisher`).
 #[test]
 fn a_publisher_another_host_reaches_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();
@@ -399,9 +396,6 @@ fn a_publisher_another_host_reaches_is_refused_under_tls() {
     );
 }
 
-/// Under TLS a `tcp://` address of one host is refused as the publisher's:
-/// TokenSpeed's publisher connects to it and binds nothing, so the servicer
-/// would relay no event (`OneAddress`).
 #[test]
 fn a_publisher_address_the_engine_only_connects_to_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();

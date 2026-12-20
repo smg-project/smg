@@ -44,9 +44,8 @@ pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
     }
 }
 
-/// Sets TCP_NODELAY on a connection the gRPC listener accepted. tonic sets
-/// it only on listeners it owns; on ours Nagle would coalesce per-token
-/// frames into bursts whenever a connection is lightly loaded.
+/// tonic sets TCP_NODELAY only on listeners it owns; on ours Nagle would coalesce per-token frames
+/// into bursts whenever a connection is lightly loaded.
 pub(crate) fn set_nodelay(stream: &tokio::net::TcpStream) {
     if let Err(error) = stream.set_nodelay(true) {
         warn!(%error, "could not set TCP_NODELAY on an accepted connection");
@@ -446,8 +445,7 @@ impl Server {
         );
         let kv_relay = shared.kv_relay();
         let silence = config.silence_bounds();
-        // The files are read before the listener binds: a servicer whose
-        // TLS files do not read does not start.
+        // Read before the listener binds: a servicer whose TLS files do not read does not start.
         let tls = config.tls.as_ref().map(TlsListener::load).transpose()?;
         let ServicerConfig {
             bind_address,
@@ -519,9 +517,6 @@ impl Server {
                             );
                         serve_with_grace(graceful, shutdown).await
                     }
-                    // Under TLS every connection passes the peer rules at its
-                    // handshake, and every call the method list of its client.
-                    // The files are watched until the server ends.
                     Some(tls) => {
                         let _watch = tls.watch();
                         let graceful = builder
@@ -529,9 +524,8 @@ impl Server {
                             .add_routes(routes)
                             .add_service(HealthServer::new(health))
                             .serve_with_incoming_shutdown(tls.incoming(listener), stop_accepting);
-                        // Boxed: the server's future holds the accepted
-                        // connections' type inline, and under TLS it is a
-                        // large one. It is made once, at the start.
+                        // Boxed: the server's future holds the accepted connections' type inline,
+                        // and under TLS it is a large one.
                         Box::pin(serve_with_grace(graceful, shutdown)).await
                     }
                 };

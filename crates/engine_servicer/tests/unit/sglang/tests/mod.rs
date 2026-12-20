@@ -4466,9 +4466,6 @@ fn managed_test_config(role: &str) -> ManagedConfig {
     }
 }
 
-/// Under TLS a KV-event publisher another host reaches is refused before
-/// the servicer reads a file or binds
-/// (`ServicerConfig::validate_with_publisher`).
 #[test]
 fn a_publisher_another_host_reaches_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();
@@ -4487,9 +4484,6 @@ fn a_publisher_another_host_reaches_is_refused_under_tls() {
     );
 }
 
-/// Under TLS an `ipc://` path is refused as the publisher's when the
-/// launcher runs several data-parallel ranks: the servicer would reach the
-/// first rank's publisher alone (`Publisher::ranks`).
 #[test]
 fn one_ipc_publisher_path_for_several_ranks_is_refused_under_tls() {
     let dir = tempfile::tempdir().unwrap();
@@ -4511,14 +4505,6 @@ fn one_ipc_publisher_path_for_several_ranks_is_refused_under_tls() {
     );
 }
 
-/// Under TLS a `tcp://` address of one host is refused as the publisher's,
-/// unless the launcher wrote that SGLang binds it
-/// (`kv_events_publisher_binds`: `"bind": true` on a release that reads
-/// the flag). Without that word SGLang's publisher connects to the address
-/// and binds nothing, so the servicer would relay no event. With the
-/// launcher's word that SGLang is told not to bind (`"bind": false`), the
-/// publisher connects to every endpoint, and an `ipc://` path is refused
-/// as well.
 #[test]
 fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
     const LOOPBACK: &str = "tcp://127.0.0.1:5557";
@@ -4546,8 +4532,6 @@ fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
         reason.contains("SGLang's publisher connects to a tcp:// address of one host"),
         "{reason}"
     );
-    // Told to bind, SGLang binds no address of IPv6 all the same: its
-    // publisher turns none on.
     let reason = start("tcp://[::1]:5557", Some(true));
     assert!(
         reason.contains("SGLang's publisher turns no IPv6 on for an address it is given"),
@@ -4560,9 +4544,7 @@ fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
             "{endpoint}: {reason}"
         );
     }
-    // Told to bind, the address passes, and so does a path the launch says
-    // nothing of: the start fails later, at the TLS files this test has
-    // none of.
+    // The start fails later, at the TLS files this test has none of.
     for (endpoint, binds) in [(LOOPBACK, Some(true)), ("ipc:///tmp/kv-events.sock", None)] {
         let reason = start(endpoint, binds);
         assert!(
@@ -4572,9 +4554,6 @@ fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
     }
 }
 
-/// A language-side worker sends each request's media references on to the
-/// encoders in plain text: its servicer refuses a TLS setting by that
-/// reason, before it reads a file or binds.
 #[test]
 fn a_language_only_worker_refuses_tls() {
     let dir = tempfile::tempdir().unwrap();
@@ -4591,9 +4570,6 @@ fn a_language_only_worker_refuses_tls() {
     );
 }
 
-/// A managed pool's media comes through the encoder server, whose listener
-/// has no TLS: the pool's servicer refuses a TLS setting by that reason,
-/// before it reads a file or binds.
 #[test]
 fn a_managed_pool_refuses_tls() {
     let dir = tempfile::tempdir().unwrap();
