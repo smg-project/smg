@@ -344,11 +344,11 @@ impl Receipts {
     }
 
     /// Counts unmatched receipts for `worker` accepted by `keep_receipt` whose every
-    /// candidate send at or after `after` satisfies `pred`.
+    /// candidate send accepted by `include_send` satisfies `pred`.
     pub(crate) fn count_unmatched_where(
         &self,
         worker: &str,
-        after: usize,
+        include_send: impl Fn(usize, &Sent) -> bool,
         mut keep_receipt: impl FnMut(&Receipt) -> bool,
         pred: impl Fn(usize) -> bool,
     ) -> u64 {
@@ -359,7 +359,7 @@ impl Receipts {
         let (mut http_ok, mut eff_ok, mut wire_ok) =
             (HashMap::new(), HashMap::new(), HashMap::new());
         for (idx, entry) in self.sent.iter().enumerate() {
-            if idx < after {
+            if !include_send(idx, entry) {
                 continue;
             }
             let ok = pred(idx);
@@ -449,15 +449,11 @@ struct OwnerMaps<'a> {
 fn each_http_key<'a>(entry: &'a Sent, mut f: impl FnMut(&'a str)) {
     f(entry.id.as_str());
     if !is_acceptable_inbound_id(&entry.id) {
-        let trimmed = Some(entry.id.trim_matches([' ', '\t']))
-            .filter(|t| *t != entry.id && is_acceptable_inbound_id(t));
-        if let Some(t) = trimmed {
-            f(t);
-        }
-        if let Some(echoed) = entry.echoed_id.as_deref() {
-            if Some(echoed) != trimmed {
-                f(echoed);
-            }
+        let trimmed = entry.id.trim_matches([' ', '\t']);
+        if trimmed != entry.id && is_acceptable_inbound_id(trimmed) {
+            f(trimmed);
+        } else if let Some(echoed) = entry.echoed_id.as_deref() {
+            f(echoed);
         }
     }
 }
@@ -610,16 +606,16 @@ fn classify_ambiguity(
         if by_sent[idx].is_some() {
             continue;
         }
+        let mut http_note = None;
+        each_http_key(entry, |k| {
+            if http_note.is_none() {
+                http_note = ambiguous_http_keys.get(k);
+            }
+        });
         let note_idx = ambiguous_sent_keys
             .get(entry.id.as_str())
             .or_else(|| ambiguous_effective_keys.get(entry.effective_id()))
-            .or_else(|| ambiguous_http_keys.get(entry.id.as_str()))
-            .or_else(|| {
-                (!is_acceptable_inbound_id(&entry.id))
-                    .then_some(entry.echoed_id.as_deref())
-                    .flatten()
-                    .and_then(|echoed| ambiguous_http_keys.get(echoed))
-            })
+            .or(http_note)
             .or_else(|| {
                 entry
                     .wire_key()

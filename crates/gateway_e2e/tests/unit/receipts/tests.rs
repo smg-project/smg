@@ -495,3 +495,49 @@ fn direct_untrimmed_http_send_does_not_collide_with_open_gateway_body_rid() {
     );
     assert_eq!(receipts.attempts(&direct), 1);
 }
+
+#[test]
+fn trimmed_http_header_collision_flags_ambiguity_on_both_owners() {
+    let mut receipts = Receipts::default();
+    let s1 = receipts.issue("s1", 0, None, false, Some(" dup"), None);
+    receipts.rebind("s1", 0, "c1");
+    let s2 = receipts.issue("s2", 0, None, false, Some("  dup"), None);
+    receipts.rebind("s2", 0, "c2");
+    receipts.ingest([
+        receipt("a", 1, 100, "", Some("dup")),
+        receipt("a", 2, 200, "", Some("dup")),
+    ]);
+    assert!(
+        receipts.ambiguity(&s1).is_some(),
+        "first owner of shared trimmed HTTP key `dup` must carry an ambiguity note"
+    );
+    assert!(
+        receipts.ambiguity(&s2).is_some(),
+        "second owner of shared trimmed HTTP key `dup` must carry an ambiguity note"
+    );
+}
+
+#[test]
+fn differing_custom_header_echo_does_not_collide_with_valid_trimmed_http_header() {
+    let mut receipts = Receipts::default();
+    let s1 = receipts.issue("s1", 0, None, false, Some(" alpha"), None);
+    receipts.rebind("s1", 0, "beta");
+    let s2 = receipts.issue("s2", 0, None, false, Some(" beta"), None);
+    receipts.rebind("s2", 0, "alpha");
+    receipts.ingest([
+        receipt("a", 1, 100, "", Some("alpha")),
+        receipt("a", 2, 200, "", Some("beta")),
+    ]);
+    assert_eq!(
+        receipts.ambiguity(&s1),
+        None,
+        "custom-header echo `beta` must not pollute HTTP key map when trimmed `alpha` is valid"
+    );
+    assert_eq!(
+        receipts.ambiguity(&s2),
+        None,
+        "custom-header echo `alpha` must not pollute HTTP key map when trimmed `beta` is valid"
+    );
+    assert_eq!(receipts.attempts(&s1), 1);
+    assert_eq!(receipts.attempts(&s2), 1);
+}

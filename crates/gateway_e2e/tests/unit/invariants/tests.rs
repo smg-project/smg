@@ -4796,7 +4796,7 @@ fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
     let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
     let seen = Seen {
         receipts,
-        replaced_at: [("a".to_string(), 1)].into(),
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
         stopped_gateways: vec![script::StoppedGateway {
             name: "gateway".to_string(),
             step: 3,
@@ -4835,7 +4835,7 @@ fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
     ]);
     let seen_live = Seen {
         receipts: with_survivor,
-        replaced_at: [("a".to_string(), 1)].into(),
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
         stopped_gateways: vec![script::StoppedGateway {
             name: "gateway".to_string(),
             step: 3,
@@ -4888,9 +4888,11 @@ fn terminated_open_send_before_worker_replace_does_not_block_credit() {
     assert_eq!(receipts.unmatched.len(), 2);
 
     let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    let ended_before = [("before".to_string(), vec![Some(Duration::from_millis(10))])];
     let seen = Seen {
         receipts: receipts.clone(),
-        replaced_at: [("a".to_string(), 1)].into(),
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        open_ended: ended_before.clone().into(),
         stopped_gateways: vec![
             script::StoppedGateway {
                 name: "g1".to_string(),
@@ -4914,11 +4916,12 @@ fn terminated_open_send_before_worker_replace_does_not_block_credit() {
         "open send terminated by gateway restart before worker replace must not block post-replace credit"
     );
 
-    // Open pre-replace send whose gateway stopped AFTER worker replace (e.g. an open send
-    // that finished before `replace: a`) must ALSO be excluded so it cannot block credit for r1.
+    // Open pre-replace send that completed before `replace: a` (even if its gateway stopped later)
+    // is recorded in `open_ended` at or before `replace_at` and must also be excluded.
     let seen_after = Seen {
         receipts,
-        replaced_at: [("a".to_string(), 1)].into(),
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        open_ended: ended_before.into(),
         stopped_gateways: vec![
             script::StoppedGateway {
                 name: "g1".to_string(),
@@ -4939,6 +4942,57 @@ fn terminated_open_send_before_worker_replace_does_not_block_credit() {
     };
     assert!(
         !placed_since_registration(&seen_after, bed.worker("a").unwrap(), 2),
-        "every send before worker replace must be excluded from post-replace credit candidates"
+        "open send completed at or before worker replace must be excluded from post-replace credit candidates"
     );
+}
+
+#[test]
+fn in_flight_pre_replace_open_send_still_blocks_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    receipts.issue("before", 0, None, true, Some("dup"), None);
+    receipts.set_via("before", 0, Some("g1"));
+    receipts.issue("after", 0, None, false, Some("dup"), None);
+    receipts.set_via("after", 0, Some("g2"));
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: "dup-11111111-2222-3333-4444-555555555555".to_string(),
+            x_request_id: None,
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 300,
+            request_id: "dup-66666666-7777-8888-9999-aaaaaaaaaaaa".to_string(),
+            x_request_id: None,
+        },
+    ]);
+    let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    for open_end in [None, Some(Duration::from_millis(30))] {
+        let seen = Seen {
+            receipts: receipts.clone(),
+            replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+            open_ended: [("before".to_string(), vec![open_end])].into(),
+            stopped_gateways: vec![script::StoppedGateway {
+                name: "g2".to_string(),
+                step: 3,
+                sent_end: 2,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            }],
+            ..Seen::default()
+        };
+        assert!(
+            placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+            "in-flight pre-replace open send (ended {open_end:?}) must stay a candidate so g2 cannot absorb both receipts"
+        );
+    }
 }
