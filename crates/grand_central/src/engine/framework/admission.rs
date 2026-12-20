@@ -2784,6 +2784,7 @@ impl Admitted {
             Update::Sweep => (true, None, None, true),
         };
         if whole {
+            let listed_ids = self.listed.load();
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
@@ -2796,7 +2797,17 @@ impl Admitted {
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
-                    known.load_limits.staff(pool, stand, unasked);
+                    let carried_encoders = pool == LoadLimits::ENCODERS
+                        && stand.is_none()
+                        && workers.iter().any(|(key, held)| {
+                            listed_ids.contains(&key.0)
+                                && held.of.iter().any(|m| {
+                                    m.since.stands_in(&known.load_limits, LoadLimits::ENCODERS)
+                                })
+                        });
+                    if !carried_encoders {
+                        known.load_limits.staff(pool, stand, unasked);
+                    }
                 }
             }
             let at_of = |load_limits: &Arc<LoadLimits>| {
@@ -2817,7 +2828,13 @@ impl Admitted {
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
                     let at = at_of(&member.load_limits);
-                    at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
+                    at.is_some_and(|at| {
+                        if known[at].lists[member.pool].is_empty() {
+                            listed_ids.contains(&key.0)
+                        } else {
+                            standing.contains(&(at, member.pool, *key))
+                        }
+                    })
                 };
                 let leave = held.leaving(stands);
                 if !named.contains(&held.object()) {
@@ -3174,18 +3191,29 @@ impl Admitted {
     /// scanning the snapshot for every listed worker.
     fn unlisted(&self, change: &crate::tracking::Membership<'_>) {
         use crate::tracking::Membership;
+        let pool_unlisted = |member: &Member, known: &[Known]| {
+            known.iter().any(|k| {
+                Arc::ptr_eq(&k.load_limits, &member.load_limits)
+                    && k.lists[member.pool]
+                        .iter()
+                        .all(|(list, _)| list.strong_count() == 0)
+            })
+        };
         match change {
             Membership::Removed(gone) | Membership::Replaced { old: gone, .. } => {
                 if !self.listed.load().contains(gone) {
                     return;
                 }
-                let _kept = self.kept.lock();
+                let mut kept = self.kept.lock();
                 let listed = self.listed.load_full();
                 if listed.contains(gone) {
                     let mut left = FxHashSet::clone(&listed);
                     left.remove(gone);
                     self.listed.store(Arc::new(left));
                 }
+                self.departed(&mut kept, |key, member, known| {
+                    key.0 == *gone && pool_unlisted(member, known)
+                });
             }
             Membership::Snapshot(ids) => {
                 if self.listed.load().is_empty() {
@@ -3194,17 +3222,91 @@ impl Admitted {
                 let mut sorted: Vec<u64> = ids.iter().map(|id| id.0).collect();
                 sorted.sort_unstable();
                 let stays = |id: &WorkerId| sorted.binary_search(&id.0).is_ok();
-                let _kept = self.kept.lock();
+                if self.listed.load().iter().all(stays) {
+                    return;
+                }
+                let mut kept = self.kept.lock();
                 let listed = self.listed.load_full();
                 if !listed.iter().all(stays) {
                     let left: FxHashSet<WorkerId> = listed.iter().copied().filter(stays).collect();
                     self.listed.store(Arc::new(left));
                 }
+                self.departed(&mut kept, |key, member, known| {
+                    !stays(&key.0) && pool_unlisted(member, known)
+                });
             }
-            Membership::Added(_)
-            | Membership::Relabelled(_)
-            | Membership::Resized(_)
-            | Membership::Left { .. } => {}
+            Membership::Left { id, models } => {
+                if models.is_empty() || !self.listed.load().contains(id) {
+                    return;
+                }
+                let mut kept = self.kept.lock();
+                self.departed(&mut kept, |key, member, known| {
+                    key.0 == *id
+                        && known.iter().any(|k| {
+                            Arc::ptr_eq(&k.load_limits, &member.load_limits)
+                                && models.iter().any(|m| *m == *k.model)
+                        })
+                });
+            }
+            Membership::Added(_) | Membership::Relabelled(_) | Membership::Resized(_) => {}
+        }
+    }
+
+    fn departed(&self, kept: &mut Kept, drop_member: impl Fn(Key, &Member, &[Known]) -> bool) {
+        let Kept {
+            known,
+            workers,
+            by_url,
+            expiries,
+            ..
+        } = kept;
+        let mut left = Vec::new();
+        let mut removed = Vec::new();
+        for (&key, held) in workers.iter_mut() {
+            let gone = held.leaving(|member| !drop_member(key, member, known));
+            if !gone.is_empty() {
+                left.extend(gone);
+                if !held.in_a_pool() {
+                    removed.push(key);
+                }
+            }
+        }
+        if left.is_empty() {
+            return;
+        }
+        let mut detached = Vec::with_capacity(removed.len());
+        for key in removed {
+            if let Some(held) = workers.remove(&key) {
+                update_expiry(expiries, key, held.valid_through, u64::MAX);
+                detached.push((key, held));
+            }
+        }
+        for member in left {
+            member.since.gone();
+        }
+        let mut senders = Senders::default();
+        for (key, held) in workers.iter() {
+            senders.extend(held.senders(*key));
+        }
+        self.senders.store(Arc::new(senders));
+        self.valid_through
+            .store(next_live_expiry(workers, expiries), Release);
+        for known in known.iter() {
+            if known.load_limits.members[LoadLimits::ENCODERS].load(Relaxed) > 1
+                && !workers.values().any(|held| {
+                    held.of
+                        .iter()
+                        .any(|m| m.since.stands_in(&known.load_limits, LoadLimits::ENCODERS))
+                })
+            {
+                known
+                    .load_limits
+                    .staff(LoadLimits::ENCODERS, Some(0), false);
+            }
+        }
+        self.latched(known);
+        for (key, held) in detached {
+            unindex_url(by_url, held.worker.url(), key);
         }
     }
 

@@ -160,17 +160,13 @@ impl LoadLimits {
     }
 
     /// Whether no list of a pool the load limits read stands, said once: the
-    /// host dropped the list that was asked, and no request was judged
-    /// over the next one yet. So it is where no request asked the load limits
-    /// at all: a ticket that waits across a pushed document stands on
-    /// the later document's load limits, which no request was judged over.
-    /// Such a pool's load limits count no worker, and a request alone asks a
-    /// list. The word is taken at its read, and the next whole pass of
-    /// the load limits says it again while it holds: the file of tickets gives
-    /// one ticket its turn by it, whose request has the list asked.
+    /// host dropped the list that was asked, and no request was judged over
+    /// the next one yet (or a pushed document was never asked). Between two
+    /// lists the pool keeps counting staying workers while a request alone
+    /// asks the next list. Consumed on read and re-set at each whole pass so
+    /// the ticket file grants one ticket a turn to ask the next list.
     ///
-    /// The word is a pair's two pools': a load limit of the encoders
-    /// counts no sends, so their pool says it to nobody.
+    /// Applies to the pair's two pools alone: an encoder limit counts no sends.
     pub(crate) fn unlisted(&self) -> bool {
         let mut said = false;
         for (pool, members) in self.members.iter().enumerate() {
