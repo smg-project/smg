@@ -101,7 +101,6 @@ impl Progress {
         Some(BinaryMetadataValue::from_bytes(&report))
     }
 
-    /// Finish old refunds and decisions, including those still about to file a lease.
     pub(crate) fn can_install(&mut self, store: &MemoryStore, log: &Log) -> bool {
         let led = store.led();
         if led <= self.drained_term {
@@ -117,7 +116,6 @@ impl Progress {
         true
     }
 
-    /// Whether every limit of `spec` holds an installed copy under `term`, or `spec` limits none.
     pub(crate) fn complete(&self, term: u64, spec: &AppliedSpec) -> bool {
         if (self.term, self.generation) == (term, spec.generation()) {
             self.copies.iter().all(|copy| *copy == Received::Installed)
@@ -126,8 +124,7 @@ impl Progress {
         }
     }
 
-    /// The spending once a policy lands, which ends a leader's word that it owes no copies of the
-    /// one before.
+    /// Landing ends a leader's word that it owes no copies of the policy before.
     pub(crate) fn landed(&self) -> Self {
         let mut after = self.clone();
         if after.copies.is_empty() {
@@ -143,7 +140,6 @@ impl Progress {
         true
     }
 
-    /// A live copy checked against the standing policy in `world`; it lands by [`Checked::land`].
     pub(crate) fn check<'w>(
         &self,
         copy: &RateLimitCopy,
@@ -215,7 +211,6 @@ impl Progress {
     }
 }
 
-/// A live copy that passed [`Progress::check`], with the spending it leaves once it lands.
 pub(crate) struct Checked<'w> {
     after: Progress,
     generation: u64,
@@ -230,8 +225,7 @@ impl Checked<'_> {
         &self.after
     }
 
-    /// Journals the copy and installs its counts, a pointer's none; `progress` takes the spending
-    /// after it. False where the place did not land.
+    /// False where the place did not land.
     pub(crate) fn land(self, progress: &mut Progress, adopting: &AdoptionGuard<'_>) -> bool {
         let Self {
             after,

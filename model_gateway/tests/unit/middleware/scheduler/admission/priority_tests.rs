@@ -1,5 +1,3 @@
-//! The class admission resolves a request to, and the count of a request
-//! that the policy spec put out.
 use std::sync::Arc;
 
 use smg_external_router::metrics::BoundedLabels;
@@ -9,9 +7,6 @@ use crate::middleware::scheduler::{
     PriorityScheduler, SchedulerSettings, StaticTenantPolicyResolver,
 };
 
-/// Admission resolves a request to the class its priority header names,
-/// to `default` where it carries none or a word that names no class, under
-/// the tenant's highest class: no header lifts a request over that clamp.
 #[test]
 fn admission_resolves_the_headers_class_under_the_tenants_highest() {
     let settings = SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, None).unwrap();
@@ -45,13 +40,6 @@ fn admission_resolves_the_headers_class_under_the_tenants_highest() {
     }
 }
 
-/// The 503 of a request that an arrival of the policy spec put out counts
-/// as `preempted` in the scheduler's admit bucket. With the priority
-/// scheduler on, a request of the default class is admitted, and its
-/// handler answers what the placement's watch answers for a request that
-/// was put out: the 503 that bears `X-SMG-Preempted`. The admission layer
-/// reads that header: it counts the request once under `preempted`, and
-/// not under `admitted`.
 #[test]
 fn a_request_the_policy_spec_put_out_counts_as_preempted_in_the_admit_bucket() {
     use std::num::NonZeroU16;

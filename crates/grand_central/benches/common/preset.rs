@@ -1,10 +1,3 @@
-//! The row every preset's decision is timed by: the preset's own decision
-//! over the synthetic fleet at 8, 64 and 512 candidates, with a fresh seed
-//! an iteration so the drawing pickers draw. One body for two binaries: the
-//! `decision` bench times every preset but `bucket` by it and the `bucket`
-//! bench times that one, so a preset's row is built alike wherever it
-//! stands.
-
 use std::hint::black_box;
 
 use criterion::{measurement::WallTime, BenchmarkGroup, BenchmarkId};
@@ -12,10 +5,8 @@ use smg_grand_central::engine::{Constraints, PoolFacts, RequestFacts, Scratch};
 
 use crate::common::{build_view, engine_of, fleet};
 
-/// The candidates a row decides over.
 pub const SIZES: [usize; 3] = [8, 64, 512];
 
-/// `engine/decide/<preset>/<n>` at each of [`SIZES`], in `group`.
 pub fn rows(group: &mut BenchmarkGroup<'_, WallTime>, preset: &str) {
     let engine = engine_of(preset);
     for &n in &SIZES {
@@ -26,7 +17,6 @@ pub fn rows(group: &mut BenchmarkGroup<'_, WallTime>, preset: &str) {
         let mut pool = PoolFacts::default();
         pool.pool_size = n as u32;
         pool.generation = 1;
-        // Every row of the bench's fleet reports a rate.
         pool.reported = true;
         let cx = Constraints::default();
         group.bench_with_input(BenchmarkId::new(preset, n), &n, |b, _| {

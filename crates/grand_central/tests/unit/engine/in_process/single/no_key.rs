@@ -1,6 +1,3 @@
-//! When the maker rules out a key, `manual` can use the calling thread's random draws.
-//! Its full pass for unkeyed requests draws among survivors using the decision seed.
-
 use super::*;
 
 pub(super) struct Says<'a> {
@@ -95,8 +92,6 @@ fn a_request_with_no_key_is_decided_by_one_pick_with_none_made() {
     assert!(picked.iter().all(|&picks| picks > 0), "{picked:?}");
 }
 
-/// With one worker in eight unready, a single draw would miss about 64 times in 512.
-/// The shortcut allows up to eight draws before falling back to the full pass.
 #[test]
 fn a_draw_that_lands_on_a_worker_not_ready_is_made_again() {
     let engine = preset("manual");
@@ -124,7 +119,6 @@ fn a_draw_that_lands_on_a_worker_not_ready_is_made_again() {
     assert!(ready.clone().all(|(_, &picks)| picks > 0), "{picked:?}");
 }
 
-/// One ready worker in 64 makes fallback likely while still allowing a direct pick.
 #[test]
 fn draws_that_all_miss_leave_the_request_to_the_whole_pass() {
     let engine = preset("manual");
@@ -223,8 +217,6 @@ fn a_request_that_states_a_key_stays_its_rules() {
     );
 }
 
-/// `min_load` and `min_group` read all survivors, as does `manual` with `delegate` or no rule.
-/// A shadow, missing health filter or picker bypassing assignment also blocks this shortcut.
 #[test]
 fn no_other_place_of_such_a_picker_asks_the_maker() {
     let told = RulePlaced::Told;
@@ -272,7 +264,6 @@ fn no_other_place_of_such_a_picker_asks_the_maker() {
     }
 }
 
-/// A picker on another binding requires a lease here. The stages hear events even under `Untold`.
 #[test]
 fn a_request_with_no_key_is_told_to_the_stages_under_either_word_of_its_rule() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
@@ -314,7 +305,6 @@ fn a_request_with_no_key_is_told_to_the_stages_under_either_word_of_its_rule() {
     }
 }
 
-/// A prebuilt request reports key presence from its facts regardless of the spec.
 #[test]
 fn a_request_stated_ahead_says_whether_it_states_a_key() {
     let document = manual(Assignment::Random, RulePlaced::Told);

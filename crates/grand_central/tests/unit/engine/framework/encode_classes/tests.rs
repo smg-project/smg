@@ -1,5 +1,3 @@
-//! The handoff rule compares opaque names for equality.
-
 use super::{hands_to, DecodeClasses, EncodeClasses, EncodeMember, EncoderClasses};
 use crate::{
     engine::EncoderFacts,
@@ -7,7 +5,6 @@ use crate::{
 };
 
 impl EncoderClasses {
-    /// Word counts for open and member classes, respectively.
     pub(in crate::engine::framework) fn widths(&self) -> [usize; 2] {
         [self.open.words.len(), self.member.words.len()]
     }
@@ -18,7 +15,6 @@ impl EncoderClasses {
 }
 
 impl DecodeClasses {
-    /// Word counts for registered and vision classes, respectively.
     pub(in crate::engine::framework) fn widths(&self) -> [usize; 2] {
         [self.registered.words.len(), self.vision.words.len()]
     }
@@ -114,7 +110,6 @@ fn an_encoder_and_a_prefill_that_state_one_end_are_one_class() {
     assert_eq!(classes.form(1), EncodeHandoff::Push);
 }
 
-/// Match the gateway's offers for the recorded two-connector fleet.
 #[test]
 fn under_a_push_the_connector_tells_two_classes_apart() {
     let classes = derive(
@@ -142,7 +137,6 @@ fn under_a_push_an_encoder_states_the_producer_role_and_a_prefill_the_consumer_r
     assert_eq!(classes.encoders(), [0, 1]);
     assert_eq!(classes.prefills(), [1, 0]);
     assert_eq!(classes.list(1), [1]);
-    // A worker with both roles can serve either side.
     let both = || pusher("rt-a", "c1").consumer();
     let classes = derive(&[both()], &[both()]);
     assert_eq!(classes.encoders(), [1]);
@@ -179,7 +173,6 @@ fn a_rendezvous_is_the_runtime_alone() {
 
 #[test]
 fn a_worker_that_states_no_form_has_no_end() {
-    // A role on a connector says nothing of the form.
     let roles = || silent("rt-a").producer().consumer().on("c1");
     let classes = derive(
         &[silent("rt-a"), roles(), meeter("rt-a")],
@@ -206,7 +199,6 @@ fn a_worker_of_an_unknown_runtime_has_no_end() {
 fn with_no_encoder_that_states_an_end_there_is_no_class_and_no_table() {
     let encoders = [silent("rt-a"), taker("rt-a", "c1")];
     let prefills = [taker("rt-a", "c1"), meeter("rt-a")];
-    // Nothing can name a class, so the prefills are not read.
     let mut read = 0;
     let unread = members(&prefills).into_iter().inspect(|_| read += 1);
     let classes = EncodeClasses::derive(members(&encoders), unread);
@@ -214,7 +206,6 @@ fn with_no_encoder_that_states_an_end_there_is_no_class_and_no_table() {
     assert_eq!(classes, EncodeClasses::default());
     assert_eq!((classes.classes(), classes.bytes()), (0, 0));
     assert!(classes.encoders().is_empty() && classes.prefills().is_empty());
-    // The empty value names class 0 at every place.
     assert_eq!(classes.prefill_class(0), 0);
     assert_eq!(classes.prefill_class(1), 0);
     assert_eq!(derive(&[], &prefills), EncodeClasses::default());
@@ -227,7 +218,6 @@ fn one_end_on_two_runtimes_is_two_classes() {
         &[meeter("rt-b"), meeter("rt-a"), meeter("rt-c")],
     );
     assert_eq!(classes.encoders(), [1, 2]);
-    // A prefill of a runtime no encoder is of names no class.
     assert_eq!(classes.prefills(), [2, 1, 0]);
 }
 
@@ -345,7 +335,6 @@ fn the_classes_hold_exactly_the_handoffs_the_rule_makes_worker_by_worker() {
     // Per known runtime and side, 64 rendezvous offers, 8 per named push connector
     // and 16 per nonempty prepared input contract.
     assert_eq!(handoffs, 2 * (64 * 64 + 2 * 8 * 8 + 2 * 16 * 16));
-    // Each classed encoder must appear exactly once, in input order within its class.
     let mut listed = 0;
     for class in 1..=classes.classes() {
         let list = classes.list(class);
@@ -363,7 +352,6 @@ fn the_classes_hold_exactly_the_handoffs_the_rule_makes_worker_by_worker() {
     assert!(firsts.is_sorted());
 }
 
-/// Prepared inputs require the same known runtime and identical nonempty contract text.
 #[test]
 fn under_a_prepared_input_the_contract_tells_two_classes_apart() {
     let classes = derive(
@@ -386,7 +374,6 @@ fn under_a_prepared_input_the_contract_tells_two_classes_apart() {
     assert_eq!(classes.prefills(), [1, 2, 0, 0, 0]);
     assert_eq!(classes.list(2), [1, 2]);
     assert_eq!(classes.form(1), EncodeHandoff::PreparedInput);
-    // The roles of a push are not read: a prepared input states none.
     let (encoder, prefill) = (preparer("rt-a", "t1"), preparer("rt-a", "t1"));
     assert!(hands_to(&encoder.member(), &prefill.member()));
     assert!(!hands_to(
@@ -401,7 +388,6 @@ fn under_a_prepared_input_the_contract_tells_two_classes_apart() {
         references: false,
     };
     assert_eq!(facts, [stated]);
-    // The store trims contracts and treats blanks as absent, as for connectors.
     let mut written = offer.clone();
     written.contract = Some("  t1\t".to_owned());
     assert_eq!(written.normalized(), offer);
@@ -410,8 +396,6 @@ fn under_a_prepared_input_the_contract_tells_two_classes_apart() {
     assert_eq!(blank.normalized().contract, None);
 }
 
-/// A push without a producer role, an extra offer or an empty table gives class zero.
-/// Handoff and reference support still come from the encoder's offer.
 #[test]
 fn an_encoders_facts_are_its_class_and_what_its_offer_states() {
     let mut reads = meeter("rt-b");

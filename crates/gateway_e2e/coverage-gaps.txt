@@ -1,4 +1,8 @@
 admissions.{}.load_limits.{encode}
+admissions.{}.rate_limits[].tenants.{}.cached_tokens_per_minute
+admissions.{}.rate_limits[].tenants.{}.input_tokens_per_minute
+admissions.{}.rate_limits[].tenants.{}.output_tokens_per_minute
+admissions.{}.rate_limits[].tenants.{}.uncached_tokens_per_minute
 bindings[].canary.profile.{encode}
 bindings[].plan = epd
 bindings[].profile.{encode}
@@ -7,10 +11,7 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.score[] = session-affinity
 profiles.{}.score[].bucket.weight
-profiles.{}.score[].session-affinity
-profiles.{}.score[].session-affinity.weight
 sessions.{}.sides
 sessions.{}.sides[] = decode
 sessions.{}.sides[] = prefill

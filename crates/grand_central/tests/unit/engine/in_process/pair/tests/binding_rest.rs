@@ -1,14 +1,8 @@
-//! A pair whose profiles read no counts can rest beside another model's scoring binding.
-//! At rest, writing rows reads no worker objects. While all workers publish availability,
-//! the ring without a load bound and the bucket preset can rest here. A veto must reach
-//! the next decision through the process's published state.
-
 use super::*;
 use crate::document::spec::{
     BoundedLoadParams, BucketParams, ConsistentHashParams, ProfileNames, ScoreStage, ShadowSpec,
 };
 
-/// Sort the second binding's profiles after the first's to preserve the first pair's trace.
 pub(super) fn beside(mine: &str, other: &str) -> PolicySpec {
     let pair = |preset| PolicySpec::pair_presets(preset, preset).expect("the pair presets");
     let (mut document, second) = (pair(mine), pair(other));
@@ -27,7 +21,6 @@ pub(super) fn beside(mine: &str, other: &str) -> PolicySpec {
     document
 }
 
-/// In-flight totals for this thread's last pair decision, zero on a side read at rest.
 pub(super) fn counts_read() -> [u32; 2] {
     BUFFERS.with_borrow(|buffers| {
         let read = |rows: &[Candidate]| rows.iter().map(|row| row.in_flight).sum();
@@ -35,8 +28,6 @@ pub(super) fn counts_read() -> [u32; 2] {
     })
 }
 
-/// One in-flight request per side distinguishes rest from a read of every worker object
-/// by the scoring binding.
 #[test]
 fn a_pair_beside_a_binding_that_scores_is_decided_at_rest_as_alone() {
     let alone = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -65,7 +56,6 @@ fn a_pair_beside_a_binding_that_scores_is_decided_at_rest_as_alone() {
     }
 }
 
-/// A pair runs no encode stages, so encode scoring alone need not prevent rest.
 #[test]
 fn a_pair_under_an_encode_side_that_scores_is_decided_at_rest() {
     let side = "round_robin";
@@ -88,7 +78,6 @@ fn a_pair_under_an_encode_side_that_scores_is_decided_at_rest() {
     }
 }
 
-/// The preset ring has no load bound.
 pub(super) fn ring_pair(bound: Option<BoundedLoadParams>) -> PolicySpec {
     let pair = PolicySpec::pair_presets("consistent_hashing", "consistent_hashing");
     let mut document = pair.expect("the pair presets");
@@ -114,8 +103,6 @@ pub(super) fn decision_of(host: &Host, stated: RequestFacts<'_>) -> Decision {
     host.decide_stated(&OPEN, (stated, None), open, [None, None], unmasked)
 }
 
-/// A bound above every count here forces a full read without changing the picks, including
-/// the draw for a request without a key.
 #[test]
 fn a_pair_under_the_ring_with_no_load_bound_is_decided_at_rest() {
     let slack = BoundedLoadParams {
@@ -154,7 +141,6 @@ fn a_pair_under_the_ring_with_no_load_bound_is_decided_at_rest() {
     }
 }
 
-/// A veto moves each affected side to its next worker on the ring until lifted.
 #[test]
 fn a_ring_pair_leaves_a_vetoed_owner_at_its_next_decision() {
     let host = host_of(ring_pair(None), 4, 4);
@@ -186,7 +172,6 @@ fn bucket_pair(params: &BucketParams) -> PolicySpec {
     document
 }
 
-/// The decode shadow forces a read of every worker object without placing the request.
 fn read_whole(mut document: PolicySpec) -> PolicySpec {
     let twin = PolicySpec::preset("least_load").expect("a built-in preset");
     let twin = twin.profiles["least_load"].clone();
@@ -196,8 +181,6 @@ fn read_whole(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// Use leases so each decision books tokens for later picks. Disjoint lists keep decode
-/// bookings off the prefills.
 #[test]
 fn a_bucket_pair_at_rest_is_led_as_its_twin_read_whole_through_a_spill_and_a_cut() {
     // Here only an unbooked worker can receive a spill. The cut is due after one second.
@@ -236,16 +219,12 @@ fn a_bucket_pair_at_rest_is_led_as_its_twin_read_whole_through_a_spill_and_a_cut
     // request books its owner, leaving three idle workers for spills.
     let spilled = [led(400, 0), led(400, 600), led(400, 600), led(400, 600)];
     assert_eq!(spilled, [0, 1, 2, 3], "a spill to each idle worker");
-    // Once all four have bookings, each size goes to its owner.
     let split = [led(100, 600), led(3_000, 600), led(400, 600)];
     assert_eq!(split, [0, 2, 0], "the even split");
-    // At the interval boundary, the first decision cuts new ranges from the window's sizes.
-    // No worker is idle, so the change of owner for 400 tokens cannot be a spill.
     let cut = [led(100, 1_000), led(400, 1_000), led(3_000, 1_000)];
     assert_eq!(cut, [0, 1, 2], "the cut");
 }
 
-/// Decode rows tie under the preset, so the seed decides among them regardless of bookings.
 #[test]
 fn a_pair_under_the_bucket_preset_is_decided_whole_at_rest() {
     for (tokens, owner) in [(40, 0), (1_500, 1), (2_500, 2), (4_000, 3), (9_000, 3)] {
@@ -275,11 +254,8 @@ fn a_pair_under_the_bucket_preset_is_decided_whole_at_rest() {
     }
 }
 
-/// Here a veto moves the prefill to the nearest listed worker below its owner. Until the
-/// veto lifts, the lists cannot stand and each decision reads every worker object.
 #[test]
 fn a_bucket_pair_leaves_a_vetoed_owner_at_its_next_decision() {
-    // No booking here reaches the spill threshold.
     let params = BucketParams {
         abs_threshold: Some(u32::MAX),
         ..BucketParams::default()

@@ -7,10 +7,8 @@ use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::{tokenspeed_proto, vllm_proto as vllm};
 use tracing::{debug, warn};
 
-/// Append new single-token stop IDs once in first-seen order so the engine can stop early.
-/// Existing entries, including duplicates, stay intact. The flat list matches any one ID,
-/// so adding pieces of a multi-token stop could end generation too soon.
-/// Empty or unencodable strings add no IDs. Without a tokenizer no IDs are added.
+/// The flat list matches any one ID, so adding pieces of a multi-token stop could end generation
+/// too soon.
 pub fn encode_single_token_stops(
     stops: &[String],
     stop_token_ids: &mut Vec<u32>,
@@ -30,7 +28,6 @@ pub fn encode_single_token_stops(
         .iter()
         .filter(|stop| !stop.is_empty())
         .filter_map(|stop| {
-            // Encode the literal stop without BOS/EOS wrapping.
             match tokenizer.encode(stop, false) {
                 Ok(encoding) => match encoding.token_ids() {
                     [id] => Some(*id),
@@ -55,8 +52,6 @@ pub fn encode_single_token_stops(
     append_new_ids(stop_token_ids, single_token_ids);
 }
 
-/// A bounded scan avoids hashing and allocation for small lists. Building a set once
-/// for larger lists keeps total work linear in both lists.
 const SCAN_UP_TO: usize = 16;
 
 fn append_new_ids<T: Copy + Eq + Hash>(ids: &mut Vec<T>, new_ids: impl IntoIterator<Item = T>) {
@@ -85,8 +80,8 @@ pub fn take_tokenspeed_string_stops(
     stops
 }
 
-/// Remove and return all stop strings for the caller to match, or an empty list if absent.
-/// [`encode_single_token_stops`] adds eligible IDs to the request.
+/// Remove and return the stop strings for the caller to match, adding each single-token stop's id
+/// to `stop_token_ids`.
 pub fn take_vllm_string_stops(
     params: &mut vllm::SamplingParams,
     tokenizer: Option<&Arc<dyn Tokenizer>>,

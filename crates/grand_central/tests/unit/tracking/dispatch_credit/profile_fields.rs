@@ -1,7 +1,3 @@
-//! Cases of a profile's two fields of the dispatch credit: a zero limit or
-//! delay and one with no reader refused at the field, a document with no
-//! reader, and the canonical form with and without them.
-
 use super::*;
 
 #[test]

@@ -1,5 +1,4 @@
-//! Cross-thread `F32_SHELF` reuse pins for audio processors in their own
-//! process so no concurrent `--lib` test can race the process-wide shelf.
+//! Runs in its own process so no concurrent `--lib` test can race the process-wide `F32_SHELF`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,7 +15,6 @@ use llm_multimodal::{
 use ndarray::{ArrayD, IxDyn};
 use serde_json::json;
 
-/// Serializes the tests inside this binary on the process-wide `F32_SHELF`.
 static SHELF_GUARD: Mutex<()> = Mutex::new(());
 
 fn clear_shelf() {
@@ -24,8 +22,6 @@ fn clear_shelf() {
     buffer_pool::trim_if_quiet();
 }
 
-/// Plants a `NaN`-filled `Vec<f32>` of `elem_len` on `F32_SHELF` from a fresh
-/// consumer thread using only public APIs, returning its allocation address.
 fn plant_poisoned_on_shelf(elem_len: usize) -> usize {
     std::thread::spawn(move || {
         let dirty = vec![f32::NAN; elem_len];
@@ -59,7 +55,6 @@ fn nemotron_processor() -> NemotronTranscribeAudioProcessor {
     .unwrap()
 }
 
-/// Pins Parakeet cross-thread poisoned-shelf reuse and shorter-clip truncation.
 #[test]
 fn parakeet_cross_thread_poisoned_shelf_and_shorter_clip_match_fresh() {
     let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -113,7 +108,6 @@ fn parakeet_cross_thread_poisoned_shelf_and_shorter_clip_match_fresh() {
         .collect();
     assert_eq!(bits1, fresh_30);
 
-    // Gateway wire drop on a separate worker returns the buffer to F32_SHELF.
     std::thread::spawn(move || {
         let wire = out1
             .encoder_input
@@ -124,7 +118,6 @@ fn parakeet_cross_thread_poisoned_shelf_and_shorter_clip_match_fresh() {
     .join()
     .unwrap();
 
-    // Shorter 22 s clip reuses the 30 s shelf buffer and truncates to its length.
     let (bits2, ptr2) = std::thread::spawn(move || {
         let proc = ParakeetAudioProcessor::default();
         let out = proc.preprocess(std::slice::from_ref(&clip_22)).unwrap();
@@ -147,7 +140,6 @@ fn parakeet_cross_thread_poisoned_shelf_and_shorter_clip_match_fresh() {
     clear_shelf();
 }
 
-/// Pins Nemotron cross-thread poisoned-shelf reuse and right-padded batches.
 #[test]
 fn nemotron_transcribe_cross_thread_poisoned_shelf_and_padded_batch_match_fresh() {
     let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -231,7 +223,6 @@ fn nemotron_transcribe_cross_thread_poisoned_shelf_and_padded_batch_match_fresh(
     assert_eq!(ptr2, dirty_ptr, "must reuse wire-dropped buffer via shelf");
     assert_eq!(bits2, fresh_single);
 
-    // Poison shelf at batch size and verify right-padded tail zeros overwrite NaN.
     let batch_ptr = plant_poisoned_on_shelf(fresh_batch.len());
     let (bits_b, ptr_b) = std::thread::spawn(move || {
         let proc = nemotron_processor();
