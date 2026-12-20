@@ -45,6 +45,12 @@ pub(super) fn slots_for(needed: usize) -> usize {
 /// an eager split; concurrent writers share the bump pointer and can still exhaust those chunks.
 pub(super) const SPLIT_BUMP_LIMIT: u64 = ((WORD_DIR - 3) * WORD_CHUNK) as u64;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableAlloc {
+    Required,
+    Optional,
+}
+
 /// An allocation never crosses a chunk, so any array is one slice.
 pub(super) struct WordArena {
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
@@ -227,7 +233,7 @@ impl WordArena {
     }
 
     #[inline(always)]
-    fn take_table(&self, slots: usize) -> Option<u32> {
+    fn take_table(&self, slots: usize, mode: TableAlloc) -> Option<u32> {
         let class = table_class(slots);
         if let Some(table) = self
             .free_tables
@@ -238,17 +244,25 @@ impl WordArena {
         if let Some(table) = self.bump(2 + 2 * slots) {
             return Some(table);
         }
-        self.free_tables.take_unmasked(class)
+        if mode == TableAlloc::Required {
+            self.free_tables.take_unmasked(class)
+        } else {
+            None
+        }
     }
 
-    pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
-        let table = self.take_table(slots)?;
+    fn alloc_table_with(&self, slots: usize, mode: TableAlloc) -> Option<u32> {
+        let table = self.take_table(slots, mode)?;
         for word in self.words(table + 2, 2 * slots) {
             word.store(0, Ordering::Relaxed);
         }
         self.word(table + 1).store(0, Ordering::Relaxed);
         self.word(table).store(slots as u64, Ordering::Release);
         Some(table)
+    }
+
+    pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
+        self.alloc_table_with(slots, TableAlloc::Required)
     }
 
     pub(super) fn free_table(&self, table: u32) {
@@ -457,7 +471,7 @@ impl WordArena {
 
     /// For the largest table, whose tombstones no growth will ever take.
     pub(super) fn table_compacted(&self, table: u32) -> Option<u32> {
-        let compacted = self.alloc_table(self.table_slots(table))?;
+        let compacted = self.alloc_table_with(self.table_slots(table), TableAlloc::Optional)?;
         for (head, run, generation) in self.table_entries(table) {
             self.table_put(compacted, head, run, generation);
         }
@@ -465,10 +479,18 @@ impl WordArena {
     }
 
     pub(super) fn table_from(&self, entries: &[(u64, u32, u32)]) -> Option<u32> {
+        self.table_from_with(entries, TableAlloc::Required)
+    }
+
+    pub(super) fn table_from_optional(&self, entries: &[(u64, u32, u32)]) -> Option<u32> {
+        self.table_from_with(entries, TableAlloc::Optional)
+    }
+
+    fn table_from_with(&self, entries: &[(u64, u32, u32)], mode: TableAlloc) -> Option<u32> {
         if entries.is_empty() {
             return Some(NONE);
         }
-        let table = self.table_for(entries.len())?;
+        let table = self.table_for_with(entries.len(), mode)?;
         for &(key, run, generation) in entries {
             self.table_put(table, key, run, generation);
         }
@@ -476,7 +498,11 @@ impl WordArena {
     }
 
     pub(super) fn table_for(&self, entries: usize) -> Option<u32> {
-        self.alloc_table(slots_for(entries + 1).min(self.largest_table_slots()))
+        self.table_for_with(entries, TableAlloc::Required)
+    }
+
+    fn table_for_with(&self, entries: usize, mode: TableAlloc) -> Option<u32> {
+        self.alloc_table_with(slots_for(entries + 1).min(self.largest_table_slots()), mode)
     }
 
     pub(super) fn table_dead(&self, table: u32) -> usize {
@@ -593,7 +619,7 @@ impl WordArena {
     // by release after the record. Same word count as a child table, so the two share free lists.
 
     pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
-        let table = self.take_table(slots)?;
+        let table = self.take_table(slots, TableAlloc::Required)?;
         self.word(table + 1).store(0, Ordering::Relaxed);
         self.word(table).store(slots as u64, Ordering::Release);
         Some(table)

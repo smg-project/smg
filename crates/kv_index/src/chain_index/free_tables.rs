@@ -1,9 +1,12 @@
-//! Free lists for child and forwarding tables with a class bitmask and zero-loss splitting of
+//! Free lists for child and forwarding tables with a donor-class bitmask and zero-loss splitting of
 //! larger freed tables into smaller classes.
 
 use super::*;
 
 const _: () = assert!(MIN_TABLE_SLOTS == 2);
+
+/// Smallest class (`8` slots, `18` words) that can be carved for a smaller class.
+const FIRST_DONOR_CLASS: usize = 2;
 
 /// Largest table class that fits in one arena chunk (`2 + 2 * slots <= WORD_CHUNK`).
 const MAX_TABLE_CLASS: usize =
@@ -25,12 +28,14 @@ fn first_splittable(class: usize) -> usize {
     class + 1 + usize::from(class < 2)
 }
 
-/// Per-class table free lists paired with a bitmask of classes that may be non-empty.
+/// Per-class table free lists paired with a bitmask of splittable donor classes (`>= 2`).
 pub(super) struct FreeTables {
     lists: Vec<SegQueue<u32>>,
     bits: AtomicU32,
     #[cfg(test)]
     splits: AtomicUsize,
+    #[cfg(test)]
+    clears: AtomicUsize,
 }
 
 impl FreeTables {
@@ -40,6 +45,8 @@ impl FreeTables {
             bits: AtomicU32::new(0),
             #[cfg(test)]
             splits: AtomicUsize::new(0),
+            #[cfg(test)]
+            clears: AtomicUsize::new(0),
         }
     }
 
@@ -53,22 +60,24 @@ impl FreeTables {
 
     pub(super) fn push(&self, class: usize, table: u32) {
         self.lists[class].push(table);
-        let bit = 1u32 << class;
-        // SeqCst after the push's tail CAS: a racing `clear_empty_bit` sees the push or we see its
-        // clear.
-        if self.bits.load(Ordering::SeqCst) & bit == 0 {
-            self.bits.fetch_or(bit, Ordering::SeqCst);
+        if class >= FIRST_DONOR_CLASS {
+            let bit = 1u32 << class;
+            // SeqCst after the push's tail CAS: a racing `clear_empty_bit` sees the push or we see
+            // its clear.
+            if self.bits.load(Ordering::SeqCst) & bit == 0 {
+                self.bits.fetch_or(bit, Ordering::SeqCst);
+            }
         }
     }
 
-    /// Take a freed table of `class`, else carve one from a larger freed table when `allow_split`.
+    /// Take an exact freed table unmasked, else carve a larger donor when `allow_split`.
     #[inline(always)]
     pub(super) fn take(&self, class: usize, allow_split: impl FnOnce() -> bool) -> Option<u32> {
+        if let Some(table) = WordArena::freed(&self.lists[class]) {
+            return Some(table);
+        }
         let bits = self.bits.load(Ordering::Relaxed);
         if bits & (1u32 << class) != 0 {
-            if let Some(table) = WordArena::freed(&self.lists[class]) {
-                return Some(table);
-            }
             self.clear_empty_bit(class);
         }
         let first_big = first_splittable(class);
@@ -98,6 +107,8 @@ impl FreeTables {
     #[cold]
     #[inline(never)]
     fn clear_empty_bit(&self, class: usize) {
+        #[cfg(test)]
+        self.clears.fetch_add(1, Ordering::Relaxed);
         let bit = 1u32 << class;
         self.bits.fetch_and(!bit, Ordering::SeqCst);
         if !self.lists[class].is_empty() {
@@ -143,12 +154,16 @@ impl FreeTables {
             while w <= rem && can_tile(rem - w) {
                 // Pushed after popping `base`, so `WordArena::freed`'s fence chain holds transitively.
                 self.lists[k].push(pos as u32);
-                pushed_bits |= 1u32 << k;
+                if k >= FIRST_DONOR_CLASS {
+                    pushed_bits |= 1u32 << k;
+                }
                 pos += w;
                 rem -= w;
             }
         }
-        self.bits.fetch_or(pushed_bits, Ordering::SeqCst);
+        if pushed_bits != 0 {
+            self.bits.fetch_or(pushed_bits, Ordering::SeqCst);
+        }
         base
     }
 
@@ -165,5 +180,10 @@ impl FreeTables {
     #[cfg(test)]
     pub(super) fn splits(&self) -> usize {
         self.splits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clears(&self) -> usize {
+        self.clears.load(Ordering::Relaxed)
     }
 }

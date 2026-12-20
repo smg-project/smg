@@ -766,7 +766,10 @@ impl ChainIndex {
         } else if self.arena.table_dead(table) > self.arena.table_slots(table) / 2 {
             run.begin_update();
             run.wait_inflight();
-            if let Some(fresh) = self.arena.table_from(&self.arena.table_entries(table)) {
+            if let Some(fresh) = self
+                .arena
+                .table_from_optional(&self.arena.table_entries(table))
+            {
                 run.children.store(fresh, Ordering::Relaxed);
                 run.end_update();
                 self.arena.free_table(table);

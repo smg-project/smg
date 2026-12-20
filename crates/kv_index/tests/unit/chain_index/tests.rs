@@ -3098,8 +3098,8 @@ fn splitting_a_freed_table_covers_every_word_exactly_once_for_every_class_pair()
     }
 }
 
-/// Remainder pieces pushed by splitting a larger freed table set their own class bits in the
-/// bitmask and are handed back by `alloc_table` for each piece's class without bumping.
+/// Remainder pieces pushed by splitting a larger freed table set their donor class bits (`>= 2`)
+/// and are handed back by `alloc_table` for each piece's class without bumping.
 #[test]
 fn split_remainders_mark_their_own_classes_and_reallocate_without_bumping() {
     let words_of = |class: usize| 2 + 2 * (MIN_TABLE_SLOTS << class);
@@ -3121,15 +3121,16 @@ fn split_remainders_mark_their_own_classes_and_reallocate_without_bumping() {
         let mut counts = [0usize; 9];
         for (class, list) in arena.free_tables.lists().iter().enumerate().take(big) {
             counts[class] = list.len();
-            if counts[class] > 0 {
+            if class >= 2 && counts[class] > 0 {
                 expected_bits |= 1u32 << class;
             }
         }
         assert_eq!(
             arena.free_tables.bits(),
             expected_bits,
-            "bitmask after splitting ({wanted}, {big}) must mark only big and pushed classes"
+            "bitmask after splitting ({wanted}, {big}) must mark only big and pushed donor classes"
         );
+        assert_eq!(arena.free_tables.bits() & 0b11, 0);
 
         let mut spans = vec![(got as usize, got as usize + words_of(wanted))];
         for class in (0..big).rev() {
@@ -3264,17 +3265,23 @@ fn concurrent_readers_and_writers_stay_exact_while_splitting_freed_tables() {
     };
 
     let index = Arc::new(ChainIndex::with_max_workers(16));
+    let w_big = index.intern_worker("big").expect("w_big");
+    let w_small = index.intern_worker("small").expect("w_small");
     let done = Arc::new(AtomicBool::new(false));
     let seeded = Arc::new(Barrier::new(2));
-    let queries: Arc<Vec<Vec<ContentHash>>> = Arc::new(
-        (0..32u64)
-            .map(|s| (0..4).map(|p| content(1000 + s, p)).collect())
+    let queries: Arc<Vec<(Vec<ContentHash>, u32, u32)>> = Arc::new(
+        std::iter::once(((0..4).map(|p| content(1000, p)).collect(), w_big, 1))
+            .chain((1..32u64).map(|s| ((0..4).map(|p| content(1000 + s, p)).collect(), w_small, 4)))
             .chain((1..32u64).map(|s| {
-                vec![
-                    content(1000 + s, 0),
-                    content(50_000 + s, 1),
-                    content(50_000 + s, 2),
-                ]
+                (
+                    vec![
+                        content(1000 + s, 0),
+                        content(50_000 + s, 1),
+                        content(50_000 + s, 2),
+                    ],
+                    w_small,
+                    3,
+                )
             }))
             .collect(),
     );
@@ -3286,21 +3293,27 @@ fn concurrent_readers_and_writers_stay_exact_while_splitting_freed_tables() {
         let mut kept = Vec::with_capacity(8);
         let every = [u64::MAX; 16];
         while !reader_done.load(MemOrder::Relaxed) {
-            for q in reader_queries.iter() {
+            for (q, allowed_worker, max_score) in reader_queries.iter() {
                 let res = reader_index.find_matches(q, false);
-                for &score in res.scores.values() {
-                    assert!(score <= q.len() as u32, "reader overstated score: {score}");
+                for (&worker, &score) in &res.scores {
+                    assert_eq!(worker, *allowed_worker, "reader hit impossible worker");
+                    assert!(
+                        (1..=*max_score).contains(&score),
+                        "reader overstated score: {score} > {max_score}"
+                    );
                 }
                 reader_index.deepest_into(q, |c| c.0, &every, 8, |u| u - 1, &mut kept);
-                for &(_, score) in &kept {
-                    assert!(score <= q.len() as u32, "deepest overstated score: {score}");
+                for &(worker, score) in &kept {
+                    assert_eq!(worker, *allowed_worker, "deepest hit impossible worker");
+                    assert!(
+                        (1..=*max_score).contains(&score),
+                        "deepest overstated score: {score} > {max_score}"
+                    );
                 }
             }
         }
     });
 
-    let w_big = index.intern_worker("big").expect("w_big");
-    let w_small = index.intern_worker("small").expect("w_small");
     let idx_a = Arc::clone(&index);
     let idx_b = Arc::clone(&index);
     let seeded_big = Arc::clone(&seeded);
@@ -3377,7 +3390,7 @@ fn concurrent_readers_and_writers_stay_exact_while_splitting_freed_tables() {
     expected_blocks.extend(ref_small.blocks());
     assert_eq!(index.debug_blocks(), expected_blocks);
 
-    for q in queries.iter() {
+    for (q, _, _) in queries.iter() {
         let mut expected: Vec<(u32, u32)> = ref_big
             .find_matches(q)
             .into_iter()
@@ -3400,9 +3413,16 @@ fn free_tables_respects_max_table_class_and_bitmask_fast_path() {
     assert_eq!(ft.take(max_class + 1, || true), Some(100));
 
     let ft = free_tables::FreeTables::new();
+    ft.push(0, 11);
+    ft.push(1, 22);
+    assert_eq!(ft.bits(), 0);
+    assert_eq!(ft.take(0, || true), Some(11));
+    assert_eq!(ft.take(1, || true), Some(22));
+
+    let ft = free_tables::FreeTables::new();
     ft.lists()[2].push(42);
-    assert_eq!(ft.take(2, || true), None);
-    assert_eq!(ft.lists()[2].pop(), Some(42));
+    assert_eq!(ft.take(0, || true), None);
+    assert_eq!(ft.take(2, || true), Some(42));
 
     let ft = free_tables::FreeTables::new();
     ft.push(max_class, 200);
@@ -3416,17 +3436,26 @@ fn free_tables_respects_max_table_class_and_bitmask_fast_path() {
 #[test]
 fn free_tables_clears_stale_empty_bits_on_take_and_split() {
     let ft = free_tables::FreeTables::new();
+    assert_eq!(ft.clears(), 0);
+    assert_eq!(ft.take(0, || true), None);
+    assert_eq!(ft.clears(), 0);
+
     ft.push(2, 10);
     ft.push(3, 20);
     assert_eq!(ft.bits(), (1u32 << 2) | (1u32 << 3));
     assert_eq!(ft.take(3, || true), Some(20));
     assert_eq!(ft.take(3, || true), None);
     assert_eq!(ft.bits(), 1u32 << 2);
+    assert_eq!(ft.clears(), 1);
 
     assert_eq!(ft.take(2, || true), Some(10));
     assert_eq!(ft.bits(), 1u32 << 2);
     assert_eq!(ft.take(0, || true), None);
     assert_eq!(ft.bits(), 0);
+    assert_eq!(ft.clears(), 2);
+
+    assert_eq!(ft.take(2, || true), None);
+    assert_eq!(ft.clears(), 2);
 }
 
 #[test]
@@ -3493,7 +3522,7 @@ fn exhaustion_fallback_recovers_freed_tables_with_cleared_bits() {
     let arena = WordArena::new();
     let exact_tbl = arena.alloc_table(8).expect("exact table");
     let exact_fwd = arena.alloc_table(8).expect("exact fwd");
-    let split_tbl = arena.alloc_table(8).expect("split table");
+    let split_tbl = arena.alloc_table(16).expect("split table");
     let split_fwd = arena.alloc_table(8).expect("split fwd");
     arena
         .next
@@ -3506,15 +3535,20 @@ fn exhaustion_fallback_recovers_freed_tables_with_cleared_bits() {
     arena.free_tables.lists()[2].push(exact_fwd);
     assert_eq!(arena.alloc_forwards(8), Some(exact_fwd));
 
-    arena.free_tables.lists()[2].push(split_tbl);
+    arena.free_tables.lists()[3].push(split_tbl);
     assert_eq!(arena.alloc_table(MIN_TABLE_SLOTS), Some(split_tbl));
-    assert_eq!(arena.free_tables.lists()[0].len(), 2);
-    assert_ne!(arena.free_tables.bits() & 1, 0);
-    while arena.free_tables.lists()[0].pop().is_some() {}
+    assert_eq!(arena.free_tables.lists()[2].len(), 1);
+    assert_eq!(arena.free_tables.lists()[1].len(), 1);
+    assert_eq!(arena.free_tables.bits(), 1u32 << 2);
+    while arena.free_tables.lists()[2].pop().is_some() {}
+    while arena.free_tables.lists()[1].pop().is_some() {}
+    assert_eq!(arena.free_tables.take(2, || true), None);
+    assert_eq!(arena.free_tables.bits(), 0);
 
     arena.free_tables.lists()[2].push(split_fwd);
     assert_eq!(arena.alloc_forwards(MIN_TABLE_SLOTS), Some(split_fwd));
     assert_eq!(arena.free_tables.lists()[0].len(), 2);
+    assert_eq!(arena.free_tables.bits(), 0);
 
     let max_class = table_class(arena.largest_table_slots());
     let ft = free_tables::FreeTables::new();
@@ -3528,4 +3562,142 @@ fn exhaustion_fallback_recovers_freed_tables_with_cleared_bits() {
     let expected_rem =
         (2 + 2 * (MIN_TABLE_SLOTS << max_class)) - (2 + 2 * (MIN_TABLE_SLOTS << (max_class - 1)));
     assert_eq!(ft.free_words(), expected_rem);
+}
+
+#[test]
+fn exact_freed_table_is_probed_before_bumping_inside_reserve() {
+    let arena = WordArena::new();
+    let exact_tbl = arena.alloc_table(8).expect("8-slot table");
+    let exact_fwd = arena.alloc_table(8).expect("8-slot fwd");
+    let reserve_pos = (WORD_DIR * WORD_CHUNK - 18) as u64;
+    arena.next.store(reserve_pos, Ordering::Relaxed);
+
+    arena.free_tables.lists()[2].push(exact_tbl);
+    assert_eq!(arena.free_tables.bits(), 0);
+    assert_eq!(arena.alloc_table(8), Some(exact_tbl));
+    assert_eq!(arena.used(), reserve_pos);
+
+    arena.free_tables.lists()[2].push(exact_fwd);
+    assert_eq!(arena.alloc_forwards(8), Some(exact_fwd));
+    assert_eq!(arena.used(), reserve_pos);
+
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("worker");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+    let blocks = blocks_of(&[content(1, 0), content(1, 1)]);
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store leaf");
+    reference
+        .apply_stored(w, &blocks, None)
+        .expect("ref store leaf");
+
+    let spare2 = index.arena.alloc_table(MIN_TABLE_SLOTS).expect("2-slot");
+    for list in index.arena.free_tables.lists() {
+        while list.pop().is_some() {}
+    }
+    index.arena.free_tables.lists()[0].push(spare2);
+    assert_eq!(index.arena.free_tables.bits(), 0);
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 10) as u64, Ordering::Relaxed);
+
+    index.apply_removed(w, &[blocks[0].seq_hash], &mut map);
+    reference.apply_removed(w, &[blocks[0].seq_hash]);
+
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(index.worker_block_count(w), 1);
+    assert!(!map.is_empty());
+}
+
+#[test]
+fn optional_compaction_at_exhaustion_preserves_donor_for_hole_split() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("worker");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+
+    let hole_base = blocks_of(&[content(10, 0), content(10, 1)]);
+    index
+        .apply_stored(w, &hole_base, None, &mut map)
+        .expect("hole base");
+    reference
+        .apply_stored(w, &hole_base, None)
+        .expect("ref hole base");
+    for i in 0..5u64 {
+        let branch = blocks_of(&[content(10, 0), content(100 + i, 1)]);
+        index
+            .apply_stored(w, &branch, None, &mut map)
+            .expect("kept child");
+        reference
+            .apply_stored(w, &branch, None)
+            .expect("ref kept child");
+    }
+
+    let compact_root = blocks_of(&[content(20, 0), content(20, 1)]);
+    index
+        .apply_stored(w, &compact_root, None, &mut map)
+        .expect("compact root");
+    reference
+        .apply_stored(w, &compact_root, None)
+        .expect("ref compact root");
+    let mut compact_children = Vec::new();
+    for i in 0..4u64 {
+        let child = blocks_of(&[content(20, 0), content(200 + i, 1)]);
+        index
+            .apply_stored(w, &child, None, &mut map)
+            .expect("compact child");
+        reference
+            .apply_stored(w, &child, None)
+            .expect("ref compact child");
+        compact_children.push(child[1].seq_hash);
+    }
+
+    let spare2 = index.arena.alloc_table(MIN_TABLE_SLOTS).expect("2-slot");
+    let spare16 = index.arena.alloc_table(16).expect("16-slot");
+    for list in index.arena.free_tables.lists() {
+        while list.pop().is_some() {}
+    }
+    index.arena.free_table(spare2);
+    index.arena.free_table(spare16);
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let splits_before = index.arena.free_tables.splits();
+
+    let batch = [
+        compact_children[0],
+        compact_children[1],
+        compact_children[2],
+        hole_base[0].seq_hash,
+    ];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+
+    assert_eq!(index.arena.free_tables.splits(), splits_before);
+    assert_eq!(index.stats().child_tombstones, 3);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(index.worker_block_count(w), 9);
+    assert!(!map.is_empty());
+
+    let arena = WordArena::new();
+    let tbl2 = arena.alloc_table(MIN_TABLE_SLOTS).expect("2-slot");
+    let free2 = arena.alloc_table(MIN_TABLE_SLOTS).expect("free 2-slot");
+    let donor8 = arena.alloc_table(8).expect("8-slot donor");
+    let donor16 = arena.alloc_table(16).expect("16-slot donor");
+    arena.free_table(free2);
+    arena.free_table(donor8);
+    arena.free_table(donor16);
+    arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+
+    assert_eq!(arena.table_from_optional(&[(1, 1, 1)]), None);
+    assert_eq!(arena.alloc_table(MIN_TABLE_SLOTS), Some(free2));
+    assert_eq!(arena.table_compacted(tbl2), None);
+    assert_eq!(arena.alloc_table(8), Some(donor8));
+    assert_eq!(arena.alloc_table(16), Some(donor16));
 }
