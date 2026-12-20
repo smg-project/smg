@@ -120,7 +120,7 @@ pub struct CreateMessageRequest {
     pub output_format: Option<Box<OutputFormat>>,
 
     /// Additional fields not explicitly defined above (e.g. beta features like
-    /// context_management). Captured and forwarded to backends.
+    /// `context_management`), preserved across JSON serialization.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -390,8 +390,7 @@ impl CreateMessageRequest {
 impl GenerationRequest for CreateMessageRequest {
     fn cache_partition(&self) -> CachePartition<'_> {
         CachePartition {
-            // Engine extensions in the passthrough map, forwarded to the
-            // backend as-is.
+            // Extension keys read from the request's `other` map.
             cache_salt: self.other.get("cache_salt").and_then(Value::as_str),
             extra_key: self.other.get("extra_key").and_then(Value::as_str),
             lora_path: self.other.get("lora_path").and_then(Value::as_str),

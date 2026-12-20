@@ -84,10 +84,10 @@ pub struct InteractionsRequest {
 
     /// The request's other fields (`continuation_token`, `safety_settings`,
     /// `service_tier`, `webhook_config`, `environment`, `labels`,
-    /// `cached_content`, and any the API adds), forwarded to the upstream as
-    /// written, as the Messages request's `other` is. A modeled field takes its
-    /// camelCase spelling as an alias, so that spelling fills the typed field,
-    /// where the gateway's checks read it, and never rides here.
+    /// `cached_content`, and any the API adds), preserved across JSON
+    /// serialization. A modeled field takes its camelCase spelling as an alias,
+    /// so that spelling fills the typed field, where the gateway's checks read
+    /// it, and never rides here.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }

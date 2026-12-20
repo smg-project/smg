@@ -3,7 +3,8 @@
 //! refused here before any rendering, each message naming the field as the public API names it.
 //!
 //! Deliberately not enforced, as documented extensions of this gateway:
-//! - unknown top-level fields and `rid` (forwarded to the engine);
+//! - unknown top-level fields (kept in [`CreateMessageRequest::other`] across JSON
+//!   serialization) and `rid`;
 //! - a `system` role inside `messages` (kept in place for the clients that send one);
 //! - the vendor's model-specific couplings of thinking with `temperature` or a forced
 //!   `tool_choice` (a served model may take both);
