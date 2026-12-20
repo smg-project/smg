@@ -17,9 +17,9 @@ more breaks a dependent's published copy, which would resolve to a patch of it. 
 files that must mirror the gateway's version, and every tracked Cargo.lock outside the root
 that records a workspace crate by path: it must record the crate's manifest version, or a
 ``--locked`` build of it fails (cargo refreshes it, not this check). Issues are listed with
-the bump conventional commits ask for (``feat!:`` or
-``BREAKING CHANGE``: the version's breaking step — major from 1.0 on, minor at
-0.y, patch at 0.0.z; ``feat:``: minor; otherwise patch), stepped past the
+the bump conventional commits ask for (``!`` or ``BREAKING CHANGE``: the
+version's breaking step — major from 1.0 on, minor at 0.y, patch at 0.0.z;
+``feat:``: minor; otherwise patch — taking the highest step), stepped past the
 versions release tags carry, and, on request, applied.
 
 Usage:
@@ -249,17 +249,17 @@ def write_workspace_dep_version(root_toml: str, dep_key: str, old: str, new: str
 # --- the bump conventional commits ask for ------------------------------------
 
 BREAKING_SUBJECT = re.compile(r"^[a-z]+(\([^)]*\))?!:")
-FEAT_SUBJECT = re.compile(r"^feat(\([^)]*\))?:")
+FEAT_SUBJECT = re.compile(r"^feat(\([^)]*\))?!?:")
 
 
 def bump_level(commits: Iterable[tuple[str, str]], version: str) -> str:
-    """Breaking step for ``version`` on a breaking subject or footer, minor on a feat,
-    patch otherwise."""
+    """The highest step conventional commits ask for: ``breaking_level(version)`` on a breaking
+    subject or footer, ``minor`` on a ``feat``, ``patch`` otherwise."""
     level = "patch"
     for subject, body in commits:
         if BREAKING_SUBJECT.search(subject) or "BREAKING CHANGE" in body:
             level = max(level, breaking_level(version), key=LEVELS.index)
-        elif FEAT_SUBJECT.search(subject):
+        if FEAT_SUBJECT.search(subject):
             level = max(level, "minor", key=LEVELS.index)
     return level
 
@@ -500,6 +500,8 @@ class Verdict:
     version: str = ""
     tag_version: str | None = None  # None = not at the tag: a new component
     tagged: dict[str, str] = field(default_factory=dict)  # version -> the release tag carrying it
+    # published versions (newest first) whose wire files differ from HEAD's
+    wire_conflicts: dict[str, str] = field(default_factory=dict)
     carried_by: str | None = None  # the release tag, not the given one, that carries the version
     unbumped: bool = False  # the version is a release tag's, carried there with other code
     level: str | None = None  # the bump asked for when the version was not bumped
@@ -598,6 +600,7 @@ def check(
         if text is not None:
             verdict.tag_version = read_version(kind, text, f"{path} at {tag}")
             break
+    verdict.wire_conflicts = wire_conflicts(repo, tag, component, verdict)
     # The release tag whose copy of the component carries HEAD's version: the given tag, or one
     # another line made (a patch of an older line synced to main, a cut before that patch). The
     # version is bumped only when no tag carries it, or the carrier's code is this code already.
@@ -612,7 +615,7 @@ def check(
         # caret of a version another line published with other wire files: the files are counted
         # against that line's copy, and the bumped path below asks for the step. The comparison
         # tag's own copy is this code, a rename aside, so it is no candidate here.
-        alone = published_inside(repo, tag, component, verdict, own=False)
+        alone = published_inside(verdict, own=False)
         if alone is not None:
             verdict.files_changed = files_changed(repo, tagged[alone], component)
     if verdict.files_changed == 0:
@@ -635,7 +638,7 @@ def check(
             verdict.level = LEVELS[
                 max(LEVELS.index(verdict.level), LEVELS.index(breaking_level(verdict.version)))
             ]
-    elif inside := alone or published_inside(repo, tag, component, verdict):
+    elif inside := alone or published_inside(verdict):
         # Bumped, to a version a published one's caret accepts: a dependent's published copy
         # resolves to it and builds messages that gained a field.
         verdict.wire = True
@@ -653,25 +656,31 @@ def wire_changed(repo: Repo, tag: str, component: Component) -> bool:
     return bool(component.wire) and bool(repo.changed_since(tag, component.wire))
 
 
-def published_inside(
-    repo: Repo, tag: str, component: Component, verdict: Verdict, *, own: bool = True
-) -> str | None:
+def wire_conflicts(repo: Repo, tag: str, component: Component, verdict: Verdict) -> dict[str, str]:
+    """Published versions (newest first) whose wire files differ from HEAD's."""
+    if not component.wire:
+        return {}
+    published = dict(verdict.tagged)
+    if verdict.tag_version is not None:
+        published[verdict.tag_version] = tag
+    return {
+        version: published[version]
+        for version in sorted(
+            published, key=lambda v: version_key(v) or (-1, 0, 0, 0, 0), reverse=True
+        )
+        if wire_changed(repo, published[version], component)
+    }
+
+
+def published_inside(verdict: Verdict, *, own: bool = True) -> str | None:
     """The newest published version whose caret accepts the version written by hand while the
     wire files differ from that version's own: the given tag's, or the version of a tag another
     release line made. A dependent's published copy on that line resolves to the new version.
     With ``own`` false the given tag's version is no candidate."""
-    published = dict(verdict.tagged)
-    if verdict.tag_version is not None:
-        if own:
-            published[verdict.tag_version] = tag
-        else:
-            published.pop(verdict.tag_version, None)
-    for version in sorted(
-        published, key=lambda v: version_key(v) or (-1, 0, 0, 0, 0), reverse=True
-    ):
-        if caret_accepts(version, verdict.version) and wire_changed(
-            repo, published[version], component
-        ):
+    for version in verdict.wire_conflicts:
+        if not own and version == verdict.tag_version:
+            continue
+        if caret_accepts(version, verdict.version):
             return version
     return None
 
@@ -753,14 +762,22 @@ class Plan:
         ]
 
     def proposal(self, verdict: Verdict) -> tuple[str, list[str]]:
-        """The version to write, and the versions stepped past because a release tag carries them."""
+        """The version to write, and the versions stepped past because a release tag carries them
+        or their caret holds other wire files."""
         if self.override and verdict.component.name == GATEWAY:
             return self.override, []
         new, stepped = bumped(verdict.version, verdict.level or "patch"), []
-        while new in verdict.tagged:
-            stepped.append(f"v{new} is {verdict.tagged[new]}'s")
-            new = bumped(new, "patch")
-        return new, stepped
+        while True:
+            if conflict := next((v for v in verdict.wire_conflicts if caret_accepts(v, new)), None):
+                stepped.append(
+                    f"^{conflict} is {verdict.wire_conflicts[conflict]}'s with other wire files"
+                )
+                new = bumped(new, breaking_level(new))
+            elif new in verdict.tagged:
+                stepped.append(f"v{new} is {verdict.tagged[new]}'s")
+                new = bumped(new, "patch")
+            else:
+                return new, stepped
 
     def new_version(self, verdict: Verdict) -> str:
         return self.proposal(verdict)[0]
