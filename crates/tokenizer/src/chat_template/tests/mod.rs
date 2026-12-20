@@ -898,7 +898,12 @@ impl PreparedTools {
     }
 
     fn budget_sized(&self) -> bool {
-        self.budget.exact_once.is_completed()
+        self.budget.exact_limit_opt().is_some()
+    }
+
+    /// Whether any sizing pass ran: the `min_json_len` walk or the exact one.
+    fn budget_touched(&self) -> bool {
+        self.budget.limit.load(Ordering::Relaxed) != 0
     }
 }
 
@@ -975,7 +980,7 @@ fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
         assert_eq!(first, raw, "first render: {tpl}");
         assert_eq!(store_calls() - before1, first_stores, "first render: {tpl}");
         if first_stores == 0 {
-            assert!(!prepared.budget_sized(), "first nested use must not size");
+            assert!(!prepared.budget_touched(), "first nested use must not size");
             assert_eq!(prepared.used_tojson_bytes(), 0);
         }
         let before2 = store_calls();
@@ -1166,7 +1171,7 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     let size_before = BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
     let prepared = PreparedTools::new(big_tools.clone());
     assert!(
-        !prepared.budget_sized(),
+        !prepared.budget_touched(),
         "PreparedTools::new must not size the byte budget eagerly"
     );
     assert_eq!(
@@ -1291,7 +1296,7 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     let mut max_race_tool_keys = 0usize;
     for _ in 0..200 {
         let shared = Arc::new(PreparedTools::new(race_tools.clone()));
-        assert!(!shared.budget_sized());
+        assert!(!shared.budget_touched());
         let barrier = Arc::new(std::sync::Barrier::new(16));
         let sized_total = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -2223,7 +2228,7 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
         )
         .unwrap();
     assert_eq!(size_calls() - sz2, 0);
-    assert!(!prep_tool_only.budget_sized());
+    assert!(!prep_tool_only.budget_touched());
 }
 
 /// Prepared maps match `Value::from_serialize` across key order, duplicates,
@@ -2484,8 +2489,20 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     assert_ne!(raw_utf8, raw_ascii);
     assert!(raw_utf8.contains("resum\u{00E9}_\u{65E5}\u{672C}"));
     assert!(raw_ascii.contains("\\u00e9_\\u65e5\\u672c"));
-    assert_eq!(size_of::<TojsonCache>(), 48);
-    assert_eq!(size_of::<TojsonBudget>(), 48);
+    // `seen` and `sizing` cost 0 B: each struct is as large as its layout
+    // without them, whatever size std's locks have on the target.
+    assert_eq!(
+        size_of::<TojsonCache>(),
+        size_of::<(
+            Mutex<Vec<(TojsonArgs, Value)>>,
+            Arc<TojsonBudget>,
+            CacheKind
+        )>()
+    );
+    assert_eq!(
+        size_of::<TojsonBudget>(),
+        size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize)>()
+    );
 
     // First nested use only marks `seen` (0 stores, 0 bytes, unsized).
     let s_mark = store_calls();
@@ -2503,7 +2520,7 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         raw_utf8
     );
     assert_eq!(store_calls() - s_mark, 0);
-    assert!(!prep.budget_sized());
+    assert!(!prep.budget_touched());
     assert_eq!(prep.used_tojson_bytes(), 0);
 
     // Second+ uses store distinct `ensure_ascii` entries; repeat hits with 0 stores.
@@ -2743,6 +2760,33 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         assert_eq!(p.used_tojson_bytes(), p.kept_added_tojson_bytes());
     }
 
+    // 3b. Provisional lower-bound overflow upgrades to exact cap and retries charge:
+    //     `[{"p":{},"n":10000}]` has provisional cap 32 B (< 34 B charge) and exact cap 48 B.
+    let retry_tools = vec![serde_json::json!({"p": {}, "n": 10000})];
+    let retry_prep = PreparedTools::new(retry_tools.clone());
+    let retry_st =
+        ChatTemplateState::new(Some("{{ tools[0].p | tojson(indent=32) }}".into())).unwrap();
+    let retry_params = || ChatTemplateParams {
+        tools: Some(retry_prep.tools()),
+        prepared_tools: Some(&retry_prep),
+        ..Default::default()
+    };
+    let s_r1 = store_calls();
+    assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
+    assert_eq!(store_calls() - s_r1, 0);
+    assert!(!retry_prep.budget_touched());
+    // Second render overflows provisional 32 B, upgrades to exact 48 B, retries, and retains.
+    let s_r2 = store_calls();
+    assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
+    assert_eq!(store_calls() - s_r2, 1);
+    assert!(retry_prep.budget_sized());
+    assert_eq!(retry_prep.kept_added_tojson_bytes(), 34);
+    assert_eq!(retry_prep.used_tojson_bytes(), 34);
+    // Third render hits the retained entry with 0 stores.
+    let s_r3 = store_calls();
+    assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
+    assert_eq!(store_calls() - s_r3, 0);
+
     // 4. 1 MB `parameters` schema: first (request-only) render skips nested
     //    retention and sizing; reused renders stay bounded by `budget - reserve`,
     //    and a follow-up whole-list render is refused while returning exact live output.
@@ -2784,7 +2828,7 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     );
     assert_eq!(big_prep.used_tojson_bytes(), 0);
     assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 0);
-    assert!(!big_prep.budget_sized());
+    assert!(!big_prep.budget_touched());
     for fmt in [
         "tojson",
         "tojson(indent=2)",
@@ -2975,6 +3019,152 @@ fn min_json_len_never_exceeds_compact_json_len_across_generated_values() {
         let min_l = min_json_len(&set);
         let exact_utf8 = compact_json_len(&set);
         assert!(min_l <= exact_utf8, "min={min_l} > utf8={exact_utf8}");
+    }
+}
+
+/// Sixteen threads charging sixteen different nested nodes at their second use
+/// run the `min_json_len` walk exactly once across the shared tool set.
+#[test]
+fn prepared_tools_min_json_len_runs_once_across_16_nodes() {
+    let tools: Vec<serde_json::Value> = (0..16)
+        .map(|i| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": format!("f{i}"),
+                    "description": "x".repeat(4096),
+                    "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
+                }
+            })
+        })
+        .collect();
+    let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+    let states: Vec<_> = (0..16)
+        .map(|i| {
+            ChatTemplateState::new(Some(format!("{{{{ tools[{i}].function | tojson }}}}"))).unwrap()
+        })
+        .collect();
+    for _ in 0..10 {
+        let prep = Arc::new(PreparedTools::new(tools.clone()));
+        for st in &states {
+            let _ = st
+                .apply(
+                    &messages,
+                    ChatTemplateParams {
+                        tools: Some(prep.tools()),
+                        prepared_tools: Some(&prep),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert!(!prep.budget_touched());
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let walks: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|i| {
+                    let prep = Arc::clone(&prep);
+                    let barrier = Arc::clone(&barrier);
+                    let st = &states[i];
+                    let messages = &messages;
+                    scope.spawn(move || {
+                        MIN_SIZE_CALLS.with(|c| c.set(0));
+                        barrier.wait();
+                        let _ = st
+                            .apply(
+                                messages,
+                                ChatTemplateParams {
+                                    tools: Some(prep.tools()),
+                                    prepared_tools: Some(&prep),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        MIN_SIZE_CALLS.with(std::cell::Cell::get)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(
+            walks, 1,
+            "min_json_len walked {walks} times across 16 nodes"
+        );
+        assert!(prep.budget_touched());
+    }
+}
+
+/// Two threads synchronized at one nested node's first use claim the first-use
+/// bypass for exactly one caller so the third render hits the cache.
+#[test]
+fn prepared_tools_nested_first_use_barrier_hits_on_third_render() {
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "solo",
+            "description": "y".repeat(4096),
+            "parameters": {"type": "object"}
+        }
+    })];
+    let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+    let st = ChatTemplateState::new(Some("{{ tools[0].function | tojson }}".into())).unwrap();
+    let expected = st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for _ in 0..40 {
+        let prep = Arc::new(PreparedTools::new(tools.clone()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let prep = Arc::clone(&prep);
+                    let barrier = Arc::clone(&barrier);
+                    let st = &st;
+                    let messages = &messages;
+                    let expected = &expected;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let got = st
+                            .apply(
+                                messages,
+                                ChatTemplateParams {
+                                    tools: Some(prep.tools()),
+                                    prepared_tools: Some(&prep),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(got, *expected);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let s3 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+        let third = st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep.tools()),
+                    prepared_tools: Some(&prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(third, expected);
+        assert_eq!(
+            TOJSON_STORE_CALLS.with(std::cell::Cell::get) - s3,
+            0,
+            "third render must hit after two concurrent first renders"
+        );
     }
 }
 
