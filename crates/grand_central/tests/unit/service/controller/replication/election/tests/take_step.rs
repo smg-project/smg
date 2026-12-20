@@ -613,6 +613,9 @@ async fn transient_renewal_failure_after_fence_expiry_keeps_tickets_and_session_
     .await
     .expect("leader acquires term 1")
     .expect("watch open");
+    until("fence opens for term 1", || {
+        fence.leader_term(Instant::now()) == Some(1)
+    });
 
     let held_row = r#"smg_policy_admission_held{admission="batch"} "#;
     let session_turns = store.with_snapshot(|world| world.front().turned_of(GatewayId(1)));
@@ -653,21 +656,27 @@ async fn transient_renewal_failure_after_fence_expiry_keeps_tickets_and_session_
     .await
     .expect("same-term renewal reopens term 1")
     .expect("watch open");
+    until("fence reopens for term 1", || {
+        fence.leader_term(Instant::now()) == Some(1)
+    });
 
     store.hand(
         &Hand::new(GatewayId(1)),
         lease_id,
         LeaseEvent::Released(None, ReleaseReason::ClientGone),
     );
-    let current_turns = store.with_snapshot(|world| world.front().turned_of(GatewayId(1)));
-    assert!(
-        Arc::ptr_eq(&session_turns, &current_turns),
-        "same-term recovery keeps the live session's Turned list"
-    );
+    timeout(Duration::from_secs(1), session_turns.told())
+        .await
+        .expect("queued ticket notifies the live session's original Turned list");
     assert_eq!(
         session_turns.take_unless(|| false),
         Some(vec![ticket]),
         "queued ticket wakes on the live session's original Turned list"
+    );
+    let current_turns = store.with_snapshot(|world| world.front().turned_of(GatewayId(1)));
+    assert!(
+        Arc::ptr_eq(&session_turns, &current_turns),
+        "same-term recovery keeps the live session's Turned list"
     );
 
     running.stop();
