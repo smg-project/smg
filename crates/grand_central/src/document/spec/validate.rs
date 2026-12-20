@@ -1412,7 +1412,7 @@ fn check_binding_rules(
             let reason = "a rule the document lists under `sessions`";
             return Err(at.bad("sessions", format!("{name:?}"), reason));
         };
-        let routing_key = check_sessions(name, cx.view, cx.index)?;
+        let routing_key = check_sessions(name, cx.view, at)?;
         if sessions.issue_session_id {
             let issued =
                 check_issued_id(sessions, name, cx.index, cx.issues_session_ids, routing_key);

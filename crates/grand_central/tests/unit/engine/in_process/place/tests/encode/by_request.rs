@@ -701,7 +701,7 @@ fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request
     // Request ID, headers, prompts, first key, prefill label and key returned on decode.
     type Case = (
         &'static str,
-        &'static dyn HeaderRead,
+        [&'static dyn HeaderRead; 2],
         [&'static [u32]; 2],
         Option<&'static str>,
         &'static str,
@@ -730,35 +730,64 @@ fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request
             ..asking(three.lists(said), items)
         }
     };
-    let cases: [Case; 5] = [
-        ("long", &BOTH, [LONG, LONG], Some("c-1"), "long", None),
-        ("short", &BOTH, [SHORT, SHORT], Some("c-1"), "prefill", None),
+    let cases: [Case; 6] = [
+        (
+            "long",
+            [&BOTH, &BOTH],
+            [LONG, LONG],
+            Some("c-1"),
+            "long",
+            None,
+        ),
+        (
+            "short",
+            [&BOTH, &BOTH],
+            [SHORT, SHORT],
+            Some("c-1"),
+            "prefill",
+            None,
+        ),
         (
             "other-header",
-            &TALK_ALONE,
+            [&TALK_ALONE, &TALK_ALONE],
             [SHORT, SHORT],
             Some("other-header"),
             "prefill",
             None,
         ),
-        ("cut", &BOTH, [LONG, SHORT], Some("c-1"), "long", None),
         (
-            "keyed-late",
-            &CHAT_ALONE,
+            "cut",
+            [&BOTH, &BOTH],
             [LONG, SHORT],
             Some("c-1"),
             "long",
             None,
         ),
+        (
+            "keyed-late",
+            [&TALK_ALONE, &CHAT_ALONE],
+            [LONG, SHORT],
+            Some("keyed-late"),
+            "long",
+            Some("c-1"),
+        ),
+        (
+            "dropped-header",
+            [&CHAT_ALONE, &TALK_ALONE],
+            [LONG, SHORT],
+            Some("c-1"),
+            "long",
+            Some("dropped-header"),
+        ),
     ];
     for carries in [true, false] {
-        for (id, headers, [first, again], key, binding, later) in cases {
-            let asked = stated(first, headers, id, carries);
+        for (id, [first_h, again_h], [first, again], key, binding, later) in cases {
+            let asked = stated(first, first_h, id, carries);
             let mut placement = engine.place(&asked).expect("a placement");
             let named = (placement.routing_key, placement.profile);
             assert_eq!(named, (key, binding), "{id}, an item: {carries}");
             placement.sent(Side::Prefill);
-            let called = stated(again, headers, id, carries);
+            let called = stated(again, again_h, id, carries);
             let keyed = placement.decode_again_keyed(&called);
             assert_eq!(keyed, Ok(later), "{id}, an item: {carries}");
         }

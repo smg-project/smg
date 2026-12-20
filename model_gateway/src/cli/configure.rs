@@ -1563,14 +1563,22 @@ impl PolicySpecPrint {
                 "the policy spec that this line means is {size} bytes, and `--policy-spec` reads a file of {MAX_DOCUMENT_BYTES} bytes at the most: it holds {entries} entries under `tenants`"
             ));
         }
-        // A document this gateway's check refuses is still the one the flags
-        // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, &config.stage_table(None)) {
-            Ok(_) => PolicySpecPrint::Document(yaml),
-            Err(refusal) => PolicySpecPrint::DocumentRefused {
+        // A document this gateway's check refuses or that leaves a served family
+        // unbound is still the one the flags mean: print it with the refusal.
+        let stages = config.stage_table(None);
+        if let Err(refusal) = config.hosted_policy(&document, &stages) {
+            return PolicySpecPrint::DocumentRefused {
                 document: yaml,
                 refusal: refusal.to_string(),
+            };
+        }
+        match config.left_out(&document, &stages) {
+            Ok(left) if left.is_empty() => PolicySpecPrint::Document(yaml),
+            Ok(left) => PolicySpecPrint::DocumentRefused {
+                document: yaml,
+                refusal: crate::app_context::left_out_line(&left),
             },
+            Err(refusal) => PolicySpecPrint::Refused(refusal.to_string()),
         }
     }
 }

@@ -668,7 +668,11 @@ fn each_frame_states_its_own_bindings_key<K: PartialEq + fmt::Debug>(keys: &[[Op
         panic!("three requests");
     };
     assert!(long[0].is_some() && short[0].is_none());
-    assert!(long[1].is_some() && short[1].is_none());
+    assert_eq!(
+        long[1], long[0],
+        "the decode-again frame states the first frame's key"
+    );
+    assert!(short[1].is_none());
     assert!(cut[0].is_some() && cut[1].is_none());
 }
 

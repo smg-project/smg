@@ -42,10 +42,10 @@ pub(super) fn check_session_rules(
 pub(super) fn check_sessions<'a>(
     name: &str,
     view: &'a ViewSpec,
-    index: usize,
+    at: &At,
 ) -> Result<&'a RoutingKeySpec, SpecError> {
     view.routing_key.as_ref().ok_or_else(|| {
-        At::new(format!("bindings[{index}]")).bad(
+        at.bad(
             "sessions",
             format!("{name:?}"),
             "left out while the spec names no view.routing_key",

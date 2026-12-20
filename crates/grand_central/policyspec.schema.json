@@ -192,7 +192,7 @@
           "uniqueItems": true
         },
         "routing_key": {
-          "description": "Where a request's routing key is read from: one definition for the\nspec, and every binding's requests read their key by it. Absent, a\nsessions rule's own headers are the sources of its binding's\nrequests, and a request under a binding with no rule carries no key.",
+          "description": "Where a request's routing key is read from: one definition for the\nspec, and every binding's requests read their key by it. Absent, no\nrequest carries a key and no binding may name a sessions rule.",
           "anyOf": [
             {
               "$ref": "#/$defs/RoutingKeySpec"

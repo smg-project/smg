@@ -896,6 +896,84 @@ fn the_print_checks_its_document_as_the_gateway_checks_one_it_hosts() {
 }
 
 #[test]
+fn the_print_refuses_a_line_that_leaves_a_family_out() {
+    let mut over = vec!["smg"];
+    over.extend_from_slice(PAIR);
+    over.extend_from_slice(&[
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "x-k0",
+        "x-k1",
+        "x-k2",
+        "x-k3",
+        "x-k4",
+        "x-k5",
+        "x-k6",
+        "x-k7",
+        "--print-policy-spec",
+    ]);
+    let nine = printed(&over);
+    assert!(nine.document().is_some(), "{nine:?}");
+    assert!(
+        nine.refusal().is_some_and(|said| {
+            said.contains("single (")
+                && said.contains("a spec names eight sources of its key at most")
+        }),
+        "{nine:?}"
+    );
+
+    let mut clash = vec!["smg"];
+    clash.extend_from_slice(PAIR);
+    clash.extend_from_slice(&[
+        "--prefill-policy",
+        "prefix_hash",
+        "--decode-policy",
+        "least_load",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "--print-policy-spec",
+    ]);
+    let two_lists = printed(&clash);
+    assert!(two_lists.document().is_some(), "{two_lists:?}");
+    assert!(
+        two_lists.refusal().is_some_and(|said| {
+            said.contains("single (")
+                && said.contains("the two sides read two lists of key sources and a spec names one")
+        }),
+        "{two_lists:?}"
+    );
+
+    let mut fits = vec!["smg"];
+    fits.extend_from_slice(PAIR);
+    fits.extend_from_slice(&[
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "x-k0",
+        "x-k1",
+        "x-k2",
+        "x-k3",
+        "x-k4",
+        "x-k5",
+        "x-k6",
+        "--print-policy-spec",
+    ]);
+    let eight = printed(&fits);
+    assert_eq!(eight.refusal(), None, "{eight:?}");
+    assert_eq!(read_back(&eight).bindings.len(), 2);
+}
+
+#[test]
 fn a_start_takes_a_mixed_pairs_document_over_each_connection_mode() {
     for (prefill, decode, bindings) in [
         ("http://prefill-a:8000", "http://decode-a:8000", 2),

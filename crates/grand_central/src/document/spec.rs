@@ -531,9 +531,8 @@ pub struct ViewSpec {
     #[schemars(extend("uniqueItems" = true))]
     pub engines: Vec<String>,
     /// Where a request's routing key is read from: one definition for the
-    /// spec, and every binding's requests read their key by it. Absent, a
-    /// sessions rule's own headers are the sources of its binding's
-    /// requests, and a request under a binding with no rule carries no key.
+    /// spec, and every binding's requests read their key by it. Absent, no
+    /// request carries a key and no binding may name a sessions rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing_key: Option<RoutingKeySpec>,
 }

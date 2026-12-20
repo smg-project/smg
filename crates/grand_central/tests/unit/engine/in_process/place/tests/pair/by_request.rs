@@ -650,7 +650,7 @@ fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
     // Request ID, headers, both prompts, initial key and binding, then the returned key.
     type Case = (
         &'static str,
-        &'static dyn HeaderRead,
+        [&'static dyn HeaderRead; 2],
         [&'static [u32]; 2],
         Option<&'static str>,
         u32,
@@ -668,36 +668,51 @@ fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
         request.decode_again = true;
         request
     };
-    let cases: [Case; 5] = [
-        ("long", &BOTH, [LONG, LONG], Some("c-1"), 0, None),
-        ("short", &BOTH, [SHORT, SHORT], Some("c-1"), 1, None),
+    let cases: [Case; 6] = [
+        ("long", [&BOTH, &BOTH], [LONG, LONG], Some("c-1"), 0, None),
+        (
+            "short",
+            [&BOTH, &BOTH],
+            [SHORT, SHORT],
+            Some("c-1"),
+            1,
+            None,
+        ),
         (
             "other-header",
-            &TALK_ALONE,
+            [&TALK_ALONE, &TALK_ALONE],
             [SHORT, SHORT],
             Some("other-header"),
             1,
             None,
         ),
-        ("cut", &BOTH, [LONG, SHORT], Some("c-1"), 0, None),
+        ("cut", [&BOTH, &BOTH], [LONG, SHORT], Some("c-1"), 0, None),
         (
             "keyed-late",
-            &CHAT_ALONE,
+            [&TALK_ALONE, &CHAT_ALONE],
+            [LONG, SHORT],
+            Some("keyed-late"),
+            0,
+            Some("c-1"),
+        ),
+        (
+            "dropped-header",
+            [&CHAT_ALONE, &TALK_ALONE],
             [LONG, SHORT],
             Some("c-1"),
             0,
-            None,
+            Some("dropped-header"),
         ),
     ];
-    for (id, headers, [first, again], key, binding, later) in cases {
-        let asked = stated(first, headers, id);
+    for (id, [first_h, again_h], [first, again], key, binding, later) in cases {
+        let asked = stated(first, first_h, id);
         let mut placement = engine.place(&asked).expect("a placement");
         assert_eq!(placement.routing_key, key, "{id}");
         let record = engine.explained(id.as_bytes());
         let record = record.expect("the decision is kept");
         assert_eq!(record.binding, Some(binding), "{id}");
         placement.sent(Side::Prefill);
-        let keyed = placement.decode_again_keyed(&stated(again, headers, id));
+        let keyed = placement.decode_again_keyed(&stated(again, again_h, id));
         assert_eq!(keyed, Ok(later), "{id}");
     }
 }

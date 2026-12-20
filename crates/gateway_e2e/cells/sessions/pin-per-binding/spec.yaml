@@ -1,6 +1,7 @@
 # Two models, each bound with a sessions rule of its own over round-robin
 # among its workers under the load limit of 8 waiting requests. Both models
-# read keys from view.routing_key and keep separate pins per binding.
+# read keys from view.routing_key and keep separate pins per binding; only
+# `second_model` issues session IDs for keyless requests.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id, x-thread-id]
@@ -19,7 +20,8 @@ profiles:
     pick: round-robin
 sessions:
   first_model: {}
-  second_model: {}
+  second_model:
+    issue_session_id: true
 bindings:
   - match: { model: mock-model }
     profile: default

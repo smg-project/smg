@@ -2067,7 +2067,6 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   The request that was issued the id bears no such header: a stage that reads that header in the view sees none on it.
 
 - The id comes back under the first header the binding reads a session's key from that takes 32 bytes.
-  A rule's own headers take them.
 
 - The target's header takes none where the key reads it too: its value names a worker.
   A rule is refused where no header of the key takes the id.

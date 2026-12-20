@@ -1,7 +1,7 @@
-# A lone ring keyed by the sessions rule's header, under bare `best`. Such a
-# ring keeps a session key on its overloaded owner unless the word is written
-# `false`. The bindings do not shed, so they steer when the overload filter
-# vetoes a worker.
+# A lone ring keyed by `view.routing_key` (`x-session-id`), under bare `best`.
+# Such a ring keeps a session key on its overloaded owner unless the word is
+# written `false`. The bindings do not shed, so they steer when the overload
+# filter vetoes a worker.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id, x-ring]
