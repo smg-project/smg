@@ -55,7 +55,7 @@ fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_al
     let snapshot = vec![load(2, 3, 1, 0.5), load(0, 1, 0, 0.25)];
     let (entries, aggregate) = rank_entries(
         snapshot.clone(),
-        1000,
+        |_| 1000,
         3,
         None,
         |load, figures| {
@@ -66,7 +66,7 @@ fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_al
                 false,
             )
         },
-        |rank| (rank, 0, 0, true),
+        |rank, _| (rank, 0, 0, true),
     );
     assert_eq!(
         entries,
@@ -81,9 +81,16 @@ fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_al
         "{}",
         aggregate.avg_usage
     );
-    let (one, _) = rank_entries(snapshot.clone(), 1000, 3, Some(2), |_, f| f.dp_rank, |r| -r);
+    let (one, _) = rank_entries(
+        snapshot.clone(),
+        |_| 1000,
+        3,
+        Some(2),
+        |_, f| f.dp_rank,
+        |r, _| -r,
+    );
     assert_eq!(one, vec![2]);
-    let (silent, _) = rank_entries(snapshot, 1000, 3, Some(1), |_, f| f.dp_rank, |r| -r);
+    let (silent, _) = rank_entries(snapshot, |_| 1000, 3, Some(1), |_, f| f.dp_rank, |r, _| -r);
     assert_eq!(silent, vec![-1]);
 }
 
@@ -139,10 +146,17 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
     let reported = |load: &SchedulerLoadSnapshot, figures: &RankFigures| {
         (
             figures.dp_rank,
-            Some((load.num_running_reqs, figures.waiting)),
+            figures.max_total_num_tokens,
+            Some((load.num_running_reqs, figures.waiting, figures.used_tokens)),
         )
     };
-    let unreported = |rank: i32| (rank, None);
+    let unreported = |rank: i32, max_total_num_tokens: i32| (rank, max_total_num_tokens, None);
+    let capacity = |rank: i32| match rank {
+        0 => 64_000,
+        1 => 96_000,
+        2 => 128_000,
+        _ => 0,
+    };
     for dp_rank in [None, Some(0), Some(1), Some(2), Some(3)] {
         let alone = rank_entry_with_status(
             |index| {
@@ -151,13 +165,14 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
                     .find(|load| u32::try_from(load.dp_rank) == Ok(index))
                     .cloned()
             },
-            1_000,
+            capacity,
             3,
             dp_rank,
             reported,
             unreported,
         );
-        let (entries, _) = rank_entries(snapshot.clone(), 1_000, 3, dp_rank, reported, unreported);
+        let (entries, _) =
+            rank_entries(snapshot.clone(), capacity, 3, dp_rank, reported, unreported);
         assert_eq!(
             alone.map(|(entry, _)| entry),
             entries.first().copied(),
@@ -165,7 +180,7 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
         );
         assert_eq!(
             alone.map(|(_, is_reported)| is_reported),
-            entries.first().map(|(_, figures)| figures.is_some()),
+            entries.first().map(|(_, _, figures)| figures.is_some()),
             "reported status for rank {dp_rank:?}"
         );
     }
@@ -181,8 +196,14 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
         loads: vec![load(1, 1, 0, 0.2)],
         ..Default::default()
     };
-    let (entries, _, verified) =
-        rank_entries_verified(lone_nonzero, 1_000, 1, None, |_, f| f.dp_rank, |r| -r);
+    let (entries, _, verified) = rank_entries_verified(
+        lone_nonzero,
+        |_| 1_000,
+        1,
+        None,
+        |_, f| f.dp_rank,
+        |r, _| -r,
+    );
     assert_eq!(entries, vec![0, 1]);
     assert!(
         !verified,
@@ -197,15 +218,15 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
             .cloned()
     };
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(1), |_, f| f.dp_rank, |r| r),
+        rank_entry_with_status(lookup, |_| 1_000, 2, Some(1), |_, f| f.dp_rank, |r, _| r),
         Some((1, true))
     );
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(0), |_, f| f.dp_rank, |r| r),
+        rank_entry_with_status(lookup, |_| 1_000, 2, Some(0), |_, f| f.dp_rank, |r, _| r),
         Some((0, false))
     );
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(2), |_, f| f.dp_rank, |r| r),
+        rank_entry_with_status(lookup, |_| 1_000, 2, Some(2), |_, f| f.dp_rank, |r, _| r),
         None
     );
 }

@@ -192,19 +192,18 @@ fn the_whole_share_passes_the_whole_room_across_the_upkeeps_pass() {
 }
 
 #[test]
-fn an_ended_send_gives_its_share_back_at_the_next_pass() {
+fn an_ended_send_gives_its_share_back_at_once() {
     let (engine, _list, members) = run(0.25);
     let mut flying = passing(engine, &members);
     assert_eq!(flying.len(), 6, "a quarter of each worker's 12");
     flying.truncate(2);
-    let ahead = passing(engine, &members);
-    assert_eq!(ahead.len(), 0, "an end moves no load limit by itself");
-    swept(engine);
-    assert_eq!(load_limits_of(engine), [(2.0, 24.0, 2)], "two are out");
     // A quarter of a worker's 11 left, less three quarters of its one send
-    // that is out, is two requests.
+    // that is out, is two requests: ending four sends frees those slots at once.
     let more = passing(engine, &members);
     assert_eq!(more.len(), 4, "two more on each worker, no fifth");
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(6.0, 24.0, 2)], "six are out");
+    assert_eq!(passing(engine, &members).len(), 0, "still full after sweep");
     drop((flying, more));
 }
 

@@ -407,8 +407,8 @@ async fn a_put_back_waits_what_its_first_ticket_left_it() {
     let whole = waited.max_wait_micros;
     assert!(whole > 900_000, "its queue's longest wait: {whole}");
 
+    tokio::time::sleep(Duration::from_millis(45)).await;
     drop((first, first_wait));
-    engine.sweep(Instant::now() + Duration::from_millis(40));
     assert_eq!(engine.turn(waited).await, Turn::Now);
     let (third, third_wait) =
         engine.preemptible(|| single_on(engine, &members, 0, -100, Some(waited)));
@@ -2598,13 +2598,12 @@ async fn one_room_went_on(
     waits_on("the pass found no worker with room, and no room owed");
 
     drop(plain.pop());
-    waits_on("an end that nobody put out restates no worker");
-    engine.sweep(Instant::now());
     assert_eq!(
         engine.turn(behind).await,
         Turn::Now,
-        "the pass reads one pair on that pair's worker: it has room"
+        "ending the pair frees its worker and wakes the waiting ticket"
     );
+    engine.sweep(Instant::now());
     assert_eq!(
         held(engine),
         (vec![3.0, 3.0], 1),
@@ -2720,9 +2719,8 @@ async fn a_room_owed_at_a_pairs_prefills_end_is_the_upkeeps_behind_a_pass_or_the
         assert!(room_is_owed(engine), "the room is the upkeep's");
         waits_on("the room is owed still");
         drop(out);
-        waits_on("the release found no listing");
-        engine.sweep(Instant::now());
         let placed = take_first_pair(engine, &sides, tickets);
+        engine.sweep(Instant::now());
         one_room_went_on(engine, &sides, plain, placed, tickets[1]).await;
         drop(wait);
     }

@@ -5486,6 +5486,282 @@ async fn test_profile_all_over_a_mixed_fleet_counts_the_failed() {
 }
 
 #[tokio::test]
+async fn test_profile_all_redacts_credentialed_urls() {
+    let ok_base = spawn_admin_stub(StatusCode::OK).await;
+    let fail_base = spawn_admin_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let ok_addr = ok_base.strip_prefix("http://").unwrap();
+    let fail_addr = fail_base.strip_prefix("http://").unwrap();
+    let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+    let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail@1234#local");
+    let dp_ok_base = format!("http://dpuser:dpsecret@{ok_addr}?token=qdp");
+    let grpc_digit_url = "grpc://pebble@2130706433";
+    let grpc_ranked_base = "grpc://dpfailuser:dpfailsecret@ranked-fail:8000";
+
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker(&ok_url, 1, 1)).unwrap();
+    registry.register(make_worker(&fail_url, 1, 1)).unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(&dp_ok_base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(0, 2)
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            <builder::BasicWorkerBuilder>::new(grpc_digit_url)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            <builder::BasicWorkerBuilder>::new(grpc_ranked_base)
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(1, 2)
+                .build(),
+        ))
+        .unwrap();
+
+    let options = ProfileOptions::default();
+    let expected_ok = {
+        let mut v = vec![
+            format!("http://***@{ok_addr}"),
+            format!("http://***@{ok_addr}@0"),
+        ];
+        v.sort();
+        v
+    };
+    let expected_failed = {
+        let mut v = vec![
+            format!("http://***@{fail_addr}"),
+            "grpc://***@2130706433".to_string(),
+            "grpc://***@ranked-fail:8000@1".to_string(),
+        ];
+        v.sort();
+        v
+    };
+    let secrets = [
+        "oksecret",
+        "qok",
+        "failsecret",
+        "qfail",
+        "@1234",
+        "local",
+        "dpuser",
+        "dpsecret",
+        "qdp",
+        "dpfailuser",
+        "dpfailsecret",
+        "pebble",
+    ];
+
+    for (label, result) in [
+        (
+            "start_profile",
+            WorkerManager::start_profile_all(&registry, &options, None).await,
+        ),
+        (
+            "stop_profile",
+            WorkerManager::stop_profile_all(&registry, None).await,
+        ),
+    ] {
+        assert_eq!(result.total_workers, 5, "{label}");
+        let mut successful = result.successful.clone();
+        successful.sort();
+        assert_eq!(successful, expected_ok, "{label}");
+
+        let mut failed_workers: Vec<String> =
+            result.failed.iter().map(|(w, _)| w.clone()).collect();
+        failed_workers.sort();
+        assert_eq!(failed_workers, expected_failed, "{label}");
+        let ranked_err = result
+            .failed
+            .iter()
+            .find_map(|(w, e)| (w == "grpc://***@ranked-fail:8000@1").then_some(e.as_str()))
+            .expect("ranked gRPC failure");
+        assert!(
+            ranked_err.contains("grpc://***@ranked-fail:8000@1"),
+            "{label}: ranked failure must preserve host and rank: {ranked_err}"
+        );
+        for (worker, err) in &result.failed {
+            for secret in secrets {
+                assert!(
+                    !worker.contains(secret) && !err.contains(secret),
+                    "{label}: leaked `{secret}` in ({worker}, {err})"
+                );
+            }
+        }
+
+        #[cfg(feature = "axum")]
+        {
+            use axum::response::IntoResponse;
+
+            let response = result.into_response();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{label}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+            for secret in secrets {
+                assert!(
+                    !raw_text.contains(secret),
+                    "{label}: 206 body leaked `{secret}`: {raw_text}"
+                );
+            }
+            let body: serde_json::Value = serde_json::from_str(&raw_text).unwrap();
+            let mut body_ok: Vec<String> =
+                serde_json::from_value(body["successful"].clone()).unwrap();
+            body_ok.sort();
+            assert_eq!(body_ok, expected_ok, "{label}");
+            let mut body_failed: Vec<String> = body["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["worker"].as_str().unwrap().to_string())
+                .collect();
+            body_failed.sort();
+            assert_eq!(body_failed, expected_failed, "{label}");
+        }
+    }
+
+    for (label, result) in [
+        (
+            "start_profile filtered",
+            WorkerManager::start_profile_all(&registry, &options, Some(fail_url.as_str())).await,
+        ),
+        (
+            "stop_profile filtered",
+            WorkerManager::stop_profile_all(&registry, Some(fail_url.as_str())).await,
+        ),
+    ] {
+        assert_eq!(result.total_workers, 1, "{label}");
+        assert!(result.successful.is_empty(), "{label}");
+        assert_eq!(result.failed.len(), 1, "{label}");
+        assert_eq!(
+            result.failed[0].0,
+            format!("http://***@{fail_addr}"),
+            "{label}"
+        );
+        for secret in ["failsecret", "qfail", "@1234", "local", "admin"] {
+            assert!(
+                !result.failed[0].0.contains(secret) && !result.failed[0].1.contains(secret),
+                "{label}: leaked `{secret}` in {:?}",
+                result.failed[0]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub servers live for the duration of the test process"
+)]
+async fn test_profile_all_redacts_digit_host_worker_removed_during_fan_out() {
+    let digit_host_url = "http://pebble@2130706433";
+    let options = ProfileOptions::default();
+
+    for is_start in [true, false] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let (removed_tx, removed_rx) = watch::channel::<Option<bool>>(None);
+
+        let digit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let digit_addr = digit_listener.local_addr().unwrap();
+        let rx_start = removed_rx.clone();
+        let rx_stop = removed_rx.clone();
+        let digit_app = axum::Router::new()
+            .route(
+                "/start_profile",
+                axum::routing::post(move || {
+                    let mut rx = rx_start.clone();
+                    async move {
+                        let _ = rx.wait_for(Option::is_some).await;
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/stop_profile",
+                axum::routing::post(move || {
+                    let mut rx = rx_stop.clone();
+                    async move {
+                        let _ = rx.wait_for(Option::is_some).await;
+                        StatusCode::OK
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(digit_listener, digit_app).await.unwrap();
+        });
+        let digit_stub = format!("http://{digit_addr}");
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new(digit_host_url)
+                    .connection_mode(ConnectionMode::Http)
+                    .http_request_base_url(&digit_stub)
+                    .build(),
+            ))
+            .unwrap();
+
+        let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let reg_start = Arc::clone(&registry);
+        let reg_stop = Arc::clone(&registry);
+        let tx_start = removed_tx.clone();
+        let tx_stop = removed_tx;
+        let hook_app = axum::Router::new()
+            .route(
+                "/start_profile",
+                axum::routing::post(move || {
+                    let reg = Arc::clone(&reg_start);
+                    let tx = tx_start.clone();
+                    async move {
+                        let _ = tx.send(Some(reg.remove_by_url(digit_host_url).is_some()));
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            )
+            .route(
+                "/stop_profile",
+                axum::routing::post(move || {
+                    let reg = Arc::clone(&reg_stop);
+                    let tx = tx_stop.clone();
+                    async move {
+                        let _ = tx.send(Some(reg.remove_by_url(digit_host_url).is_some()));
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(hook_listener, hook_app).await.unwrap();
+        });
+        let hook_url = format!("http://{hook_addr}");
+        registry.register(make_worker(&hook_url, 1, 1)).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            if is_start {
+                WorkerManager::start_profile_all(&registry, &options, None).await
+            } else {
+                WorkerManager::stop_profile_all(&registry, None).await
+            }
+        })
+        .await
+        .expect("profile fan-out must not stall");
+        assert_eq!(
+            *removed_rx.borrow(),
+            Some(true),
+            "hook must remove digit-host worker during fan-out"
+        );
+        assert!(registry.get_by_url(digit_host_url).is_none());
+        assert_eq!(result.successful, vec!["http://***@2130706433"]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, hook_url);
+    }
+}
+
+#[tokio::test]
 async fn test_profile_all_url_filter_without_match() {
     let registry = WorkerRegistry::new();
     registry.register(make_worker("http://w:1", 1, 1)).unwrap();

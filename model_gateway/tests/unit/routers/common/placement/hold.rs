@@ -1201,6 +1201,13 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
     let turned = tokio::time::timeout(Duration::from_secs(5), wait).await;
     let hold = turned.expect("the kept request's end opens room");
     let hold = hold.expect("the turn comes");
+    // The turn came at request end; advance virtual time until upkeep updates the scrape gauge.
+    for _ in 0..20 {
+        if lines() == [(1.0, 2.0)] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(
         lines(),
         [(1.0, 2.0)],
