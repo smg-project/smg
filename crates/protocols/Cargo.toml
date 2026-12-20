@@ -50,5 +50,9 @@ name = "entry_check"
 harness = false
 required-features = ["axum"]
 
+[[bench]]
+name = "answer_write"
+harness = false
+
 [lints]
 workspace = true
