@@ -9,29 +9,29 @@ const GATE_REL_EPS: f64 = 1e-9;
 #[derive(Clone, Copy)]
 enum Kind {
     Pct(usize, f64),
-    Mape(usize),
+    MeanAbsPctErr(usize),
     CachedMae,
     ReuseDiff,
     Ne(usize),
     Status,
 }
 
-use Kind::{CachedMae, Mape, Ne, Pct, ReuseDiff, Status};
+use Kind::{CachedMae, MeanAbsPctErr, Ne, Pct, ReuseDiff, Status};
 
 // Indices into `F64_COLS` (0=ttft_ms, 1=latency_ms, 2=itl_mean_ms) and `U32_COLS` (0=prompt, 1=completion, 2=cached).
 const SPECS: &[(&str, &str, Kind)] = &[
     ("ttft_p50_rel_err", "pct", Pct(0, 0.5)),
     ("ttft_p90_rel_err", "pct", Pct(0, 0.9)),
     ("ttft_p99_rel_err", "pct", Pct(0, 0.99)),
-    ("ttft_mape", "pct", Mape(0)),
+    ("ttft_mape", "pct", MeanAbsPctErr(0)),
     ("itl_mean_p50_rel_err", "pct", Pct(2, 0.5)),
     ("itl_mean_p90_rel_err", "pct", Pct(2, 0.9)),
     ("itl_mean_p99_rel_err", "pct", Pct(2, 0.99)),
-    ("itl_mean_mape", "pct", Mape(2)),
+    ("itl_mean_mape", "pct", MeanAbsPctErr(2)),
     ("latency_p50_rel_err", "pct", Pct(1, 0.5)),
     ("latency_p90_rel_err", "pct", Pct(1, 0.9)),
     ("latency_p99_rel_err", "pct", Pct(1, 0.99)),
-    ("latency_mape", "pct", Mape(1)),
+    ("latency_mape", "pct", MeanAbsPctErr(1)),
     ("cached_tokens_mae_share", "ratio", CachedMae),
     ("prefix_reuse_diff", "ratio", ReuseDiff),
     ("prompt_tokens_mismatch", "ratio", Ne(0)),
@@ -355,7 +355,7 @@ fn eval(
                 .zip(percentile(&mut cv, p))
                 .and_then(|(a, b)| rel_err_pct(a, b))
         }
-        Mape(k) => {
+        MeanAbsPctErr(k) => {
             let mut pairs = Vec::new();
             for &(row, r, c) in both_ok {
                 if let (true, Some(a), Some(b)) = (keep(row), r.f64s[k], c.f64s[k]) {
@@ -776,7 +776,7 @@ mod tests {
             0.0,
         );
 
-        // Zero reference timing paired with non-zero candidate yields `na` MAPE and fails `--max`.
+        // Zero reference timing paired with non-zero candidate yields `na` mean absolute pct error and fails `--max`.
         let zr = parse("0,ok,100,10,0,10.0,100.0,0.00\n1,ok,100,10,0,10.0,100.0,5.00\n");
         let zc = parse("0,ok,100,10,0,10.0,100.0,20.00\n1,ok,100,10,0,10.0,100.0,5.00\n");
         let mrep = compare(&zr, &zc, None).expect("mixed zero");

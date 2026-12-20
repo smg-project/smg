@@ -1302,7 +1302,7 @@ fidelity --reference ref-out/ --candidate cand-out/ \
   `itl_mean_p99_rel_err`, `itl_mean_mape`, `latency_p50_rel_err`,
   `latency_p90_rel_err`, `latency_p99_rel_err`, `latency_mape`. Percentile
   relative errors keep their sign, `(cand - ref) / ref * 100` (positive:
-  candidate is slower than reference; negative: faster); MAPE is the mean of
+  candidate is slower than reference; negative: faster); `*_mape` is the mean of
   absolute per-row percentage errors (printing `na` if any row pairs a zero
   reference timing with a non-zero candidate timing).
 - **Cache** (unit `ratio`, over both-ok joined rows): `cached_tokens_mae_share`
