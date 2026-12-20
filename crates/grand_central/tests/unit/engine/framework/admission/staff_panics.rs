@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        mpsc, Arc, Mutex, Weak,
+        Arc, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -733,8 +733,6 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
 struct ReentrantWorkerDrop {
     admitted: &'static Admitted,
     at: Instant,
-    keeper: thread::ThreadId,
-    allow_reenter: Option<Mutex<mpsc::Receiver<()>>>,
     dropped_unlocked: Arc<AtomicBool>,
 }
 
@@ -744,18 +742,10 @@ impl RequestCompletionSink for ReentrantWorkerDrop {
 
 impl Drop for ReentrantWorkerDrop {
     fn drop(&mut self) {
-        let on_keeper = thread::current().id() == self.keeper;
         assert!(
-            !on_keeper || !self.admitted.kept.is_locked(),
-            "worker must not drop on the thread holding kept"
+            !self.admitted.kept.is_locked(),
+            "worker must drop after kept unlocks"
         );
-        if !on_keeper {
-            if let Some(gate) = &self.allow_reenter {
-                if let Ok(gate) = gate.lock() {
-                    let _ = gate.recv();
-                }
-            }
-        }
         let _ = self.admitted.swept(&DecisionClock::new(), self.at);
         self.dropped_unlocked.store(true, SeqCst);
     }
@@ -771,8 +761,6 @@ fn restore_panic_defers_replacement_worker_drop_after_kept_unlocks() {
     stand.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
         admitted: &f.admitted,
         at: f.now + Duration::from_secs(2),
-        keeper: thread::current().id(),
-        allow_reenter: None,
         dropped_unlocked: Arc::clone(&dropped_unlocked),
     })));
 
@@ -803,37 +791,21 @@ fn restore_panic_defers_replacement_worker_drop_after_kept_unlocks() {
     assert!(index_matches_bindings(&f.admitted));
 }
 
-fn assert_restore_does_not_hold_list_while_host_drops_unbound_worker(
+fn assert_restore_defers_sync_dropped_unbound_worker(
     f: &'static PanicFixture,
     list: Arc<[Arc<dyn Worker>]>,
     id: WorkerId,
     target: usize,
-    allow_tx: mpsc::Sender<()>,
     dropped_unlocked: &Arc<AtomicBool>,
 ) {
     let weak_list = Arc::downgrade(&list);
-    let (start_tx, start_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let host = thread::spawn(move || {
-        if start_rx.recv().is_ok() {
-            drop(list);
-        }
-        let _ = done_tx.send(());
-    });
-
     let saw_list_count = Arc::new(AtomicUsize::new(0));
     let saw_count = Arc::clone(&saw_list_count);
-    let start = RefCell::new(Some(start_tx));
-    let weak = Weak::clone(&weak_list);
+    let hold_list = RefCell::new(Some(list));
     let _hook = on_worker_runtime_state(move |w| {
         if matches_target(w, target) {
-            saw_count.store(weak.strong_count(), SeqCst);
-            if let Some(tx) = start.borrow_mut().take() {
-                let _ = tx.send(());
-            }
-            while weak.strong_count() != 0 && done_rx.try_recv().is_err() {
-                thread::yield_now();
-            }
+            saw_count.store(weak_list.strong_count(), SeqCst);
+            drop(hold_list.borrow_mut().take());
         }
     });
 
@@ -841,43 +813,42 @@ fn assert_restore_does_not_hold_list_while_host_drops_unbound_worker(
     assert_eq!(
         saw_list_count.load(SeqCst),
         1,
-        "restoration pass must not upgrade the host list"
+        "restoration pass must drop its list handle before worker callbacks"
     );
     assert_eq!(deferred.faults(), 0);
     assert_eq!(
         deferred.workers.len(),
-        1,
-        "only the replaced worker should be deferred"
+        2,
+        "replaced worker and unbound peer should be deferred"
     );
     assert_eq!(
         f.admitted.kept.lock().workers[&(id, 0)].object() as usize,
         target,
         "sweep must restore the winning worker"
     );
-    let _ = allow_tx.send(());
-    host.join().expect("host drop thread must not panic");
     assert!(
-        dropped_unlocked.load(SeqCst),
-        "unbound worker must drop outside kept and allow reentrant sweep"
+        !dropped_unlocked.load(SeqCst),
+        "unbound worker must wait for DeferredDrops to drop"
     );
     drop(deferred);
+    assert!(
+        dropped_unlocked.load(SeqCst),
+        "unbound worker must drop unlocked and allow reentrant sweep"
+    );
     assert!(index_matches_bindings(&f.admitted));
 }
 
 #[test]
-fn restore_success_does_not_upgrade_list_or_drop_skipped_duplicate_under_kept() {
+fn restore_success_defers_skipped_duplicate_worker_drop_after_kept_unlocks() {
     let f: &'static PanicFixture = Box::leak(Box::new(PanicFixture::new()));
     let a_first = ready_worker("http://drop-dup-a:8000", MODEL);
     let a_second = ready_worker("http://drop-dup-a:8000", MODEL);
     let a_temp = ready_worker("http://drop-dup-a:8000", MODEL);
     let id = worker_id(&*a_first);
-    let (allow_tx, allow_rx) = mpsc::channel();
     let dropped_unlocked = Arc::new(AtomicBool::new(false));
     a_first.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
         admitted: &f.admitted,
         at: f.now + Duration::from_secs(2),
-        keeper: thread::current().id(),
-        allow_reenter: Some(Mutex::new(allow_rx)),
         dropped_unlocked: Arc::clone(&dropped_unlocked),
     })));
 
@@ -890,31 +861,21 @@ fn restore_success_does_not_upgrade_list_or_drop_skipped_duplicate_under_kept() 
     drop((a_first, a_second));
     drop(f.staff(&f.sized_a, &[id], &[Arc::clone(&a_temp)]));
 
-    assert_restore_does_not_hold_list_while_host_drops_unbound_worker(
-        f,
-        dup_list,
-        id,
-        target,
-        allow_tx,
-        &dropped_unlocked,
-    );
+    assert_restore_defers_sync_dropped_unbound_worker(f, dup_list, id, target, &dropped_unlocked);
 }
 
 #[test]
-fn restore_success_does_not_upgrade_list_or_drop_outside_cut_worker_under_kept() {
+fn restore_success_defers_outside_cut_worker_drop_after_kept_unlocks() {
     let f: &'static PanicFixture = Box::leak(Box::new(PanicFixture::new()));
     let outside_cut = ready_worker("http://drop-cut-out:8000", MODEL);
     let in_cut = ready_worker("http://drop-cut-in:8000", MODEL);
     let temp = ready_worker("http://drop-cut-in:8000", MODEL);
     let id_out = worker_id(&*outside_cut);
     let id_in = worker_id(&*in_cut);
-    let (allow_tx, allow_rx) = mpsc::channel();
     let dropped_unlocked = Arc::new(AtomicBool::new(false));
     outside_cut.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
         admitted: &f.admitted,
         at: f.now + Duration::from_secs(2),
-        keeper: thread::current().id(),
-        allow_reenter: Some(Mutex::new(allow_rx)),
         dropped_unlocked: Arc::clone(&dropped_unlocked),
     })));
 
@@ -932,14 +893,170 @@ fn restore_success_does_not_upgrade_list_or_drop_outside_cut_worker_under_kept()
     drop((outside_cut, in_cut));
     drop(f.staff(&f.sized_a, &[id_in], &[Arc::clone(&temp)]));
 
-    assert_restore_does_not_hold_list_while_host_drops_unbound_worker(
+    assert_restore_defers_sync_dropped_unbound_worker(
         f,
         cut_list,
         id_in,
         target,
-        allow_tx,
         &dropped_unlocked,
     );
+}
+
+#[test]
+fn bulk_restore_behind_unrelated_lists_pins_only_affected_list_once() {
+    let f: &'static PanicFixture = Box::leak(Box::new(PanicFixture::new()));
+    let mut unrelated_lists = Vec::new();
+    for i in 0..3 {
+        let out = ready_worker(&format!("http://unrel-out-{i}:8000"), MODEL);
+        let inc = ready_worker(&format!("http://unrel-in-{i}:8000"), MODEL);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&out), Arc::clone(&inc)]);
+        f.admitted.staffed(
+            &f.sized_b,
+            0,
+            (&list, &[worker_id(&*out), worker_id(&*inc)], Some(&[1])),
+            None,
+            &f.clock,
+            f.now,
+        );
+        unrelated_lists.push(list);
+    }
+
+    let outside_cut = ready_worker("http://bulk-out:8000", MODEL);
+    let dup_first = ready_worker("http://bulk-0:8000", MODEL);
+    let w0 = ready_worker("http://bulk-0:8000", MODEL);
+    let w1 = ready_worker("http://bulk-1:8000", MODEL);
+    let w2 = ready_worker("http://bulk-2:8000", MODEL);
+    let w3 = ready_worker("http://bulk-3:8000", MODEL);
+    let ids = [
+        worker_id(&*w0),
+        worker_id(&*w1),
+        worker_id(&*w2),
+        worker_id(&*w3),
+    ];
+    let out_dropped = Arc::new(AtomicBool::new(false));
+    let dup_dropped = Arc::new(AtomicBool::new(false));
+    outside_cut.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
+        admitted: &f.admitted,
+        at: f.now + Duration::from_secs(2),
+        dropped_unlocked: Arc::clone(&out_dropped),
+    })));
+    dup_first.set_completion_sink(Some(Arc::new(ReentrantWorkerDrop {
+        admitted: &f.admitted,
+        at: f.now + Duration::from_secs(2),
+        dropped_unlocked: Arc::clone(&dup_dropped),
+    })));
+
+    let affected_list: Arc<[Arc<dyn Worker>]> = Arc::from([
+        Arc::clone(&outside_cut),
+        Arc::clone(&dup_first),
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+        Arc::clone(&w2),
+        Arc::clone(&w3),
+    ]);
+    let affected_ids = [
+        worker_id(&*outside_cut),
+        ids[0],
+        ids[0],
+        ids[1],
+        ids[2],
+        ids[3],
+    ];
+    f.admitted.staffed(
+        &f.sized_a,
+        0,
+        (&affected_list, &affected_ids, Some(&[1, 2, 3, 4, 5])),
+        None,
+        &f.clock,
+        f.now,
+    );
+    let targets = [object(&w0), object(&w1), object(&w2), object(&w3)];
+    drop((outside_cut, dup_first, w0, w1, w2, w3));
+
+    let temps: Vec<_> = (0..4)
+        .map(|i| ready_worker(&format!("http://bulk-temp-{i}:8000"), MODEL))
+        .collect();
+    drop(f.staff(&f.sized_a, &ids, &temps));
+    drop(temps);
+
+    let weak_list = Arc::downgrade(&affected_list);
+    let saw_list_count = Arc::new(AtomicUsize::new(0));
+    let saw_count = Arc::clone(&saw_list_count);
+    let hold_list = RefCell::new(Some(affected_list));
+    let trigger = targets[0] as usize;
+    let _hook = on_worker_runtime_state(move |w| {
+        if matches_target(w, trigger) {
+            saw_count.store(weak_list.strong_count(), SeqCst);
+            drop(hold_list.borrow_mut().take());
+        }
+    });
+
+    let joiner = ready_worker("http://bulk-joiner:8000", MODEL);
+    let join_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&joiner)]);
+    let mut deferred = DeferredDrops::default();
+    f.admitted.staffed_into(
+        &f.sized_b,
+        0,
+        (&join_list, &[worker_id(&*joiner)], None, true),
+        None,
+        (&f.clock, f.now + Duration::from_secs(1)),
+        &mut deferred,
+    );
+
+    assert_eq!(
+        saw_list_count.load(SeqCst),
+        1,
+        "affected list must be dropped before restoration callbacks run"
+    );
+    assert_eq!(deferred.faults(), 0);
+    assert_eq!(
+        deferred.workers.len(),
+        6,
+        "expected 4 replaced temps plus 2 unbound peers pinned once (none from unrelated lists)"
+    );
+    {
+        let kept = f.admitted.kept.lock();
+        for (id, target) in ids.into_iter().zip(targets) {
+            assert_eq!(kept.workers[&(id, 0)].object(), target);
+        }
+    }
+    assert!(!out_dropped.load(SeqCst) && !dup_dropped.load(SeqCst));
+    drop(deferred);
+    assert!(out_dropped.load(SeqCst) && dup_dropped.load(SeqCst));
+    assert!(index_matches_bindings(&f.admitted));
+    drop(unrelated_lists);
+}
+
+#[test]
+fn bulk_restore_prefers_first_surviving_list_in_order() {
+    let f = PanicFixture::new();
+    let w0_first = ready_worker("http://order-0-first:8000", MODEL);
+    let w0_second = ready_worker("http://order-0-second:8000", MODEL);
+    let w1_second = ready_worker("http://order-1-second:8000", MODEL);
+    let t0 = ready_worker("http://order-0-temp:8000", MODEL);
+    let t1 = ready_worker("http://order-1-temp:8000", MODEL);
+    let id0 = worker_id(&*w0_first);
+    let id1 = worker_id(&*w1_second);
+
+    let _first_list = f.staff(&f.sized_a, &[id0], &[Arc::clone(&w0_first)]);
+    let _second_list = f.staff(
+        &f.sized_a,
+        &[id0, id1],
+        &[Arc::clone(&w0_second), Arc::clone(&w1_second)],
+    );
+    drop(f.staff(&f.sized_a, &[id0, id1], &[t0, t1]));
+
+    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(deferred.faults(), 0);
+    let kept = f.admitted.kept.lock();
+    assert!(
+        kept.workers[&(id0, 0)].holds(&w0_first),
+        "earlier surviving list must win when multiple affected lists name a key"
+    );
+    assert!(kept.workers[&(id1, 0)].holds(&w1_second));
+    drop(kept);
+    drop(deferred);
+    assert!(index_matches_bindings(&f.admitted));
 }
 
 #[test]

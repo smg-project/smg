@@ -39,25 +39,12 @@ use crate::{
 };
 
 /// Records caught restoration faults before releasing deferred drops unlocked, even on unwind.
-pub(super) struct FaultGuard<'a> {
-    engine: &'a InProcess,
-    drops: admission::DeferredDrops,
-    recorded: bool,
-}
+pub(super) struct FaultGuard<'a>(Option<&'a InProcess>, admission::DeferredDrops);
 
-impl<'a> FaultGuard<'a> {
-    fn new(engine: &'a InProcess) -> Self {
-        Self {
-            engine,
-            drops: admission::DeferredDrops::default(),
-            recorded: false,
-        }
-    }
-
+impl FaultGuard<'_> {
     fn record(&mut self) {
-        if !self.recorded {
-            self.recorded = true;
-            self.engine.note_upkeep(self.drops.faults());
+        if let Some(engine) = self.0.take() {
+            engine.note_upkeep(self.1.faults());
         }
     }
 }
@@ -159,11 +146,11 @@ impl PoolMembers {
         loads: Option<&LoadSnapshot>,
         now: Instant,
     ) -> Option<&(Box<str>, LoadLimitsWord)> {
-        let mut guard = FaultGuard::new(own.object);
+        let mut guard = FaultGuard(Some(own.object), Default::default());
         let mut reopened = false;
         let mut find = || {
             let (found, woke) =
-                self.load_limits_found(own, (model, phase), pool, loads, now, &mut guard.drops);
+                self.load_limits_found(own, (model, phase), pool, loads, now, &mut guard.1);
             reopened = woke;
             // An empty list may return before the lookup, so its answer is not kept.
             if !self.workers.is_empty() {
@@ -973,11 +960,11 @@ impl InProcess {
     }
 
     pub(super) fn admitted_swept(&self, now: Instant) -> FaultGuard<'_> {
-        let mut guard = FaultGuard::new(self);
+        let mut guard = FaultGuard(Some(self), Default::default());
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.swept_into(&self.clock, now, &mut guard.drops);
+            admitted.swept_into(&self.clock, now, &mut guard.1);
             guard.record();
         }
         guard
