@@ -371,7 +371,6 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
             .expect("admission")
             .scheduler = None;
     }
-    document.view.max_report_age_ms = Some(15_000);
     document
 }
 

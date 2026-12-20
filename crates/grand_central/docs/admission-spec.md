@@ -48,9 +48,7 @@ A limit with a `sent.` metric also controls the queue, even if it reads a report
 With only reports or signals, omit `scheduler`.
 
 For example, a `single` limit of 3 on `load.queued` steers requests away from workers with three queued requests.
-Set `view.max_report_age_ms` to bound the age of the report.
 A failed HTTP poll keeps the last sample.
-If that sample exceeds the age bound, the worker fails the limit.
 A withdrawn sample adds no queue capacity, and no limit that reads a report vetoes the worker until it reports again.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
@@ -120,8 +118,6 @@ Each writes only the words that it needs: [the policy spec](policy-spec.md#admis
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -155,8 +151,6 @@ Higher bands skip the queue and still use the worker verdict.
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   prefill:
     filter: [healthy, not-overloaded, not-tried]
