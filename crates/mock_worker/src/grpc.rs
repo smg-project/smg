@@ -2166,11 +2166,8 @@ impl RankLoadSource {
             record.prefill_pending_tokens = Some(pending_u32(&rank.prefill_pending));
         }
         record.dp_rank_count = Some(self.dp_rank_count);
-        record.dp_rank_mask = match self.dp_rank_count {
-            1..=63 => Some((1_u64 << self.dp_rank_count) - 1),
-            64 => Some(u64::MAX),
-            _ => None,
-        };
+        record.dp_rank_mask =
+            smg_grpc_client::engine_load::dp_rank_mask(self.dp_rank_count as usize);
         Some(LoadSample {
             record,
             values: fields.values.unwrap_or_else(|| Arc::clone(&self.values)),

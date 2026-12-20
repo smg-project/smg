@@ -193,7 +193,7 @@ def load_record_lookup(engine, *, trackers=None):
         if load is None:
             return None
         record = engine_load_from(load, queued_token_work=queued_token_work)
-        stamp_dp_ranks(record, ranks, mask=rank_mask)
+        stamp_dp_ranks(record, ranks, rank_mask)
         return record
 
     return lookup

@@ -44,6 +44,7 @@ from smg_grpc_servicer.health_probe import await_probe
 from smg_grpc_servicer.load_record import (
     LoadSource,
     SnapshotLoadSource,
+    dp_rank_mask,
     stamp_dp_ranks,
     stream_load_records,
 )
@@ -1158,7 +1159,8 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         that raises is the recorder's to report."""
         record = load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
         if record is not None:
-            stamp_dp_ranks(record, range(max(1, self._rank_count())))
+            ranks = range(max(1, self._rank_count()))
+            stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
 
     def _load_source(self) -> LoadSource:

@@ -719,6 +719,41 @@ def test_dp_rank_mask_bounds_and_load_changed():
     )
     assert zero.HasField("dp_rank_mask") and zero.dp_rank_mask == 0
 
-    load_record.stamp_dp_ranks(b, range(65))
+    load_record.stamp_dp_ranks(b, range(65), load_record.dp_rank_mask(range(65)))
     assert b.dp_rank_count == 65
     assert not b.HasField("dp_rank_mask")
+
+
+def test_older_proto_without_dp_rank_mask_stamps_count_and_checks_load_changed():
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+    if "dp_rank_mask" not in common_pb2.EngineLoad.DESCRIPTOR.fields_by_name:
+        pytest.skip("smg_grpc_proto predates EngineLoad.dp_rank_mask")
+
+    file = descriptor_pb2.FileDescriptorProto.FromString(common_pb2.DESCRIPTOR.serialized_pb)
+    (engine_load,) = (m for m in file.message_type if m.name == "EngineLoad")
+    (field,) = (f for f in engine_load.field if f.name == "dp_rank_mask")
+    removed_oneof = field.oneof_index if field.HasField("oneof_index") else None
+    engine_load.field.remove(field)
+    if removed_oneof is not None:
+        del engine_load.oneof_decl[removed_oneof]
+        for other in engine_load.field:
+            if other.HasField("oneof_index") and other.oneof_index > removed_oneof:
+                other.oneof_index -= 1
+    pool = descriptor_pool.DescriptorPool()
+    for dep in common_pb2.DESCRIPTOR.dependencies:
+        pool.AddSerializedFile(dep.serialized_pb)
+    pool.AddSerializedFile(file.SerializeToString())
+    older_cls = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName(common_pb2.EngineLoad.DESCRIPTOR.full_name)
+    )
+
+    first = older_cls()
+    second = older_cls()
+    assert "dp_rank_mask" not in first.DESCRIPTOR.fields_by_name
+    load_record.stamp_dp_ranks(first, range(4), load_record.dp_rank_mask(range(4)))
+    load_record.stamp_dp_ranks(second, range(4), load_record.dp_rank_mask(range(4)))
+    assert first.dp_rank_count == 4
+    assert not load_record.load_changed(first, second)
+    load_record.stamp_dp_ranks(second, range(2), load_record.dp_rank_mask(range(2)))
+    assert load_record.load_changed(first, second)

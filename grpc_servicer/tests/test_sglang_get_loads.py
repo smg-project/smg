@@ -185,6 +185,8 @@ class TestLoadRecord:
                 assert got == expected
         wide = loads_mod.load_record_lookup([first], dp_rank_count=65)(0)
         assert wide is not None
+        if "dp_rank_count" in wide.DESCRIPTOR.fields_by_name:
+            assert wide.dp_rank_count == 65
         if "dp_rank_mask" in wide.DESCRIPTOR.fields_by_name:
             assert not wide.HasField("dp_rank_mask")
         empty = loads_mod.load_record_lookup([])

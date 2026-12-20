@@ -155,7 +155,7 @@ impl LoadRecord for common::EngineLoad {
     }
 
     #[inline]
-    fn dp_rank_mask(&self) -> Option<u64> {
+    fn managed_rank_mask(&self) -> Option<u64> {
         self.dp_rank_mask
     }
 }
@@ -405,10 +405,7 @@ mod tests {
         };
         let wire = stated.encode_to_vec();
         let decoded = common::EngineLoad::decode(wire.as_slice()).unwrap();
-        assert_eq!(
-            LoadRecord::dp_rank_mask(&decoded),
-            Some((1 << 4) | (1 << 5))
-        );
+        assert_eq!(decoded.managed_rank_mask(), Some((1 << 4) | (1 << 5)));
 
         let zero = common::EngineLoad {
             dp_rank_mask: Some(0),
@@ -417,10 +414,10 @@ mod tests {
         let zero_wire = zero.encode_to_vec();
         assert_eq!(zero_wire, [0xe0, 0x01, 0x00]);
         let decoded_zero = common::EngineLoad::decode(zero_wire.as_slice()).unwrap();
-        assert_eq!(LoadRecord::dp_rank_mask(&decoded_zero), Some(0));
+        assert_eq!(decoded_zero.managed_rank_mask(), Some(0));
 
         let older = common::EngineLoad::decode([].as_slice()).unwrap();
-        assert_eq!(LoadRecord::dp_rank_mask(&older), None);
-        assert_eq!(Unstated.dp_rank_mask(), None);
+        assert_eq!(older.managed_rank_mask(), None);
+        assert_eq!(Unstated.managed_rank_mask(), None);
     }
 }

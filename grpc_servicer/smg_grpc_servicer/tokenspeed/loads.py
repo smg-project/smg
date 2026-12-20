@@ -154,7 +154,7 @@ def load_record_lookup(
         )
         record = engine_load_from(load, queued_token_work=False)
         if ranks is not None:
-            stamp_dp_ranks(record, ranks, mask=rank_mask)
+            stamp_dp_ranks(record, ranks, rank_mask)
         return record
 
     return lookup

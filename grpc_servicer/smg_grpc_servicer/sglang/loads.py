@@ -200,7 +200,7 @@ def load_record_lookup(
             return None
         record = engine_load_from(convert_loads_to_protobuf(chosen), queued_token_work=True)
         if ranks is not None:
-            stamp_dp_ranks(record, ranks, mask=rank_mask)
+            stamp_dp_ranks(record, ranks, rank_mask)
         return record
 
     return lookup

@@ -287,6 +287,7 @@ async def test_load_tick_reads_sglang_snapshots_once_across_all_ranks():
         "grpc": grpc,
         "resolved_server_args": lambda args: args,
         "dp_rank_count": transport.dp_rank_count,
+        "dp_rank_mask": load_record_mod.dp_rank_mask,
         "stamp_dp_ranks": load_record_mod.stamp_dp_ranks,
         "stream_load_records": load_record_mod.stream_load_records,
         "load_record": sglang_loads.load_record,

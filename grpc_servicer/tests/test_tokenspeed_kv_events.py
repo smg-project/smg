@@ -685,6 +685,7 @@ async def test_load_tick_reads_tokenspeed_fresh_snapshots_once_across_all_ranks(
         "grpc": grpc,
         "EngineConfigView": EngineConfigView,
         "dp_rank_count": ts_kv_events.dp_rank_count,
+        "dp_rank_mask": load_record_mod.dp_rank_mask,
         "stamp_dp_ranks": load_record_mod.stamp_dp_ranks,
         "stream_load_records": load_record_mod.stream_load_records,
         "load_record": ts_loads.load_record,

@@ -44,6 +44,7 @@ from smg_grpc_servicer.kv_relay import Engine, relay
 from smg_grpc_servicer.load_record import (
     LoadSource,
     SnapshotLoadSource,
+    dp_rank_mask,
     engine_load_from,
     stamp_dp_ranks,
     stream_load_records,
@@ -1225,7 +1226,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         if not response.loads:
             return None
         record = engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
-        stamp_dp_ranks(record, ranks)
+        stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
 
     def _load_snapshot(self) -> LoadSource:

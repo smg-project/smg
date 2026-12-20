@@ -45,6 +45,7 @@ from smg_grpc_servicer.health_probe import await_probe
 from smg_grpc_servicer.load_record import (
     LoadSource,
     SnapshotLoadSource,
+    dp_rank_mask,
     stamp_dp_ranks,
     stream_load_records,
 )
@@ -965,9 +966,8 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
             max_running_requests=running_window(self.async_llm.server_args),
         )
         if record is not None:
-            stamp_dp_ranks(
-                record, range(max(1, int(self._config.server_args.attention_dp_size or 1)))
-            )
+            ranks = range(max(1, int(self._config.server_args.attention_dp_size or 1)))
+            stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
 
     def _load_source(self) -> LoadSource:

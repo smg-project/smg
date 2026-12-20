@@ -460,6 +460,22 @@ fn unroutable_endpoint_kind(
     }
 }
 
+/// Routing rank ID of a connected engine from its handshake identity.
+pub(crate) fn engine_rank(engine: &engine_zmq_client::transport::ConnectedEngine) -> i32 {
+    let rank = engine
+        .engine_id
+        .engine_index()
+        .unwrap_or(engine.ready_response.data_parallel_rank);
+    i32::try_from(rank).unwrap_or(i32::MAX)
+}
+
+/// Bitmask of managed global DP ranks reported by connected engines at handshake.
+pub(crate) fn engine_rank_mask(
+    engines: &[engine_zmq_client::transport::ConnectedEngine],
+) -> Option<u64> {
+    smg_grpc_client::engine_load::dp_rank_mask_of(engines.iter().map(engine_rank))
+}
+
 /// Each engine reports its own already-offset endpoint and topic, so port offsetting is skipped and
 /// each [`RankSource`] keeps its own `topic` filter.
 pub(crate) fn sources_from_engines(
@@ -474,11 +490,7 @@ pub(crate) fn sources_from_engines(
         if !cfg.enable_kv_cache_events || cfg.publisher != "zmq" || cfg.endpoint.is_empty() {
             continue;
         }
-        let rank_u32 = engine
-            .engine_id
-            .engine_index()
-            .unwrap_or(engine.ready_response.data_parallel_rank);
-        let rank = i32::try_from(rank_u32).unwrap_or(i32::MAX);
+        let rank = engine_rank(engine);
         let replay = cfg
             .replay_endpoint
             .as_deref()
@@ -668,6 +680,20 @@ pub(crate) trait RankLoads: Send + Sync {
     fn engine_link(&self) -> &EngineLink;
 
     fn rank_count(&self) -> usize;
+
+    /// Bitmask of managed global DP ranks (`0 <= r < 64`), or `None` when none
+    /// or any rank exceeds 63.
+    fn rank_mask(&self) -> Option<u64> {
+        match self
+            .engine_link()
+            .client
+            .get()
+            .map(ZmqEngineClient::engines)
+        {
+            Some(engines) if !engines.is_empty() => engine_rank_mask(engines),
+            _ => smg_grpc_client::engine_load::dp_rank_mask(self.rank_count()),
+        }
+    }
 }
 
 /// Leaves `waiting_uncached_tokens` to `queued`, the queued token-work each wire puts on its
@@ -688,14 +714,6 @@ where
 /// wire.
 pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
-fn dp_rank_mask(count: usize) -> Option<u64> {
-    match count {
-        1..=63 => Some((1_u64 << count) - 1),
-        64 => Some(u64::MAX),
-        _ => None,
-    }
-}
-
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
         let state = self.0.upgrade()?;
@@ -712,7 +730,7 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             // gateway never certifies it as verified active KV.
             Some(0)
         };
-        record.dp_rank_mask = dp_rank_mask(count);
+        record.dp_rank_mask = state.rank_mask();
         Some(record)
     }
 

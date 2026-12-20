@@ -180,9 +180,6 @@ def _active(record: common_pb2.EngineLoad) -> float:
     return record.token_usage
 
 
-_UNSET = object()
-
-
 def dp_rank_mask(ranks: Iterable[int]) -> int | None:
     """Bitmask of managed global DP ranks (0 <= r < 64), or ``None`` if empty or past 63."""
     mask = 0
@@ -193,19 +190,17 @@ def dp_rank_mask(ranks: Iterable[int]) -> int | None:
     return mask or None
 
 
-def stamp_dp_ranks(
-    record: common_pb2.EngineLoad, ranks: Sequence[int], *, mask: int | None | object = _UNSET
-) -> None:
-    """Stamp ``dp_rank_count`` and ``dp_rank_mask`` when the proto carries them."""
+def stamp_dp_ranks(record: common_pb2.EngineLoad, ranks: Sequence[int], mask: int | None) -> None:
+    """Stamp ``dp_rank_count`` and ``dp_rank_mask`` (``mask``, :func:`dp_rank_mask`
+    over ``ranks``) when the proto carries them."""
     fields = record.DESCRIPTOR.fields_by_name
     if "dp_rank_count" in fields:
         record.dp_rank_count = len(ranks)
     if "dp_rank_mask" in fields:
-        resolved = dp_rank_mask(ranks) if mask is _UNSET else mask
-        if isinstance(resolved, int) and not isinstance(resolved, bool):
-            record.dp_rank_mask = resolved
-        elif record.HasField("dp_rank_mask"):
+        if mask is None:
             record.ClearField("dp_rank_mask")
+        else:
+            record.dp_rank_mask = mask
 
 
 def _dp_rank_count(record: common_pb2.EngineLoad) -> int | None:
