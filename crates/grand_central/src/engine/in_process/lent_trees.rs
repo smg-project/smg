@@ -617,12 +617,34 @@ impl<H: TreeHost> LentTrees<H> {
         });
     }
 
+    /// Removes each address in `addresses` from every lent token tree, string tree and placement
+    /// map.
+    pub fn forget_workers<S: AsRef<str>>(&self, addresses: &[S]) {
+        if addresses.is_empty() {
+            return;
+        }
+        let tenants: Vec<TenantId> = addresses
+            .iter()
+            .map(|address| TenantId::from(address.as_ref()))
+            .collect();
+        self.purge_stores(false, &tenants);
+    }
+
     /// A worker is taken out even where one stands at the address again: its cache may not have
     /// outlived the one that left.
     fn forget_the_removed(&self, left: &Left) {
         if let Some(events) = left.unheard() {
             self.host.says(TreeWord::Unheard { events });
         }
+        let tenants: Vec<TenantId> = left
+            .addresses
+            .iter()
+            .map(|address| TenantId::from(address.as_str()))
+            .collect();
+        self.purge_stores(left.unheard > 0, &tenants);
+    }
+
+    fn purge_stores(&self, empty: bool, tenants: &[TenantId]) {
         // The stores are copied out and the lock let go first: a purge walks a
         // tree up to three times a worker, and a table's build asks under this lock.
         let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
@@ -632,16 +654,20 @@ impl<H: TreeHost> LentTrees<H> {
                 .flat_map(|(trees, sides)| each_map(trees, sides))
         };
         for tree in maps().flat_map(ModelTrees::token_trees) {
-            left.purge(
-                || tree.evict_tenant_by_size(0),
-                |worker| tree.remove_tenant_all(worker),
-            );
+            if empty {
+                tree.evict_tenant_by_size(0);
+            }
+            for worker in tenants {
+                tree.remove_tenant_all(worker);
+            }
         }
         for tree in maps().flat_map(ModelTrees::string_trees) {
-            left.purge(
-                || tree.evict_tenant_by_size(0),
-                |worker| tree.remove_tenant_all(worker),
-            );
+            if empty {
+                tree.evict_tenant_by_size(0);
+            }
+            for worker in tenants {
+                tree.remove_tenant_all(worker);
+            }
         }
         let maps: Vec<Arc<ModelPlacements>> = self
             .placements
@@ -650,12 +676,12 @@ impl<H: TreeHost> LentTrees<H> {
             .map(|store| Arc::clone(&store.maps))
             .collect();
         for maps in &maps {
-            left.purge(
-                || {
-                    self.host.sweep(maps, Duration::ZERO, Instant::now());
-                },
-                |worker| maps.remove_worker(worker),
-            );
+            if empty {
+                self.host.sweep(maps, Duration::ZERO, Instant::now());
+            }
+            for worker in tenants {
+                maps.remove_worker(worker);
+            }
         }
     }
 }
@@ -685,17 +711,6 @@ impl Left {
 
     fn asks_for_a_purge(&self) -> bool {
         self.unheard > 0 || !self.addresses.is_empty()
-    }
-
-    fn purge(&self, empty: impl FnOnce(), forget: impl Fn(&TenantId)) {
-        if self.unheard > 0 {
-            // This call may run beside the size pass's own: the second of the two to take a worker
-            // out of a node debits nothing.
-            empty();
-        }
-        for address in &self.addresses {
-            forget(&TenantId::from(address.as_str()));
-        }
     }
 }
 

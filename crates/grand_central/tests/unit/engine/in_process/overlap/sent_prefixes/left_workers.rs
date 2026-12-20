@@ -140,3 +140,52 @@ fn a_removal_waits_for_no_decider_of_another_model() {
     assert!(ended, "the removal waited for a reader of another model");
     assert!(bed.holders(&asked, NOW).is_empty(), "the placement is gone");
 }
+
+#[test]
+fn forget_workers_purges_only_named_workers_and_stops_in_flight_writes() {
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let shared = prompt(1_000, 4);
+    let ok_only = prompt(2_000, 4);
+    let fail_only = prompt(3_000, 4);
+
+    bed.decide(&request(&shared, 7, NOW), Some(0));
+    bed.decide(&request(&shared, 7, NOW), Some(1));
+    bed.decide(&request(&ok_only, 7, NOW), Some(0));
+    bed.decide(&request(&fail_only, 7, NOW), Some(1));
+
+    let leaves_before = bed.affinity.leaves();
+    bed.affinity.forget_workers(&[]);
+    assert_eq!(bed.affinity.leaves(), leaves_before);
+    assert_eq!(bed.holders(&shared, NOW), [(0, 0, 4), (1, 0, 4)]);
+
+    bed.affinity.forget_workers(&[bed.ids[0]]);
+    assert_eq!(bed.affinity.leaves(), leaves_before + 1);
+    assert_eq!(bed.holders(&shared, NOW), [(1, 0, 4)]);
+    assert!(bed.holders(&ok_only, NOW).is_empty());
+    assert_eq!(bed.holders(&fail_only, NOW), [(1, 0, 4)]);
+
+    let stale = prompt(4_000, 4);
+    let leaves = bed.affinity.leaves();
+    bed.affinity.forget_workers(&[bed.ids[2]]);
+    let decision = decide_behind(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&stale, 7, NOW),
+        |_| None,
+        || None,
+        |_| true,
+        || None,
+        Instant::now,
+        leaves,
+        picked(2, bed.ids[2]),
+    );
+    assert!(decision.pick().is_some());
+    assert!(bed.holders(&stale, NOW).is_empty());
+
+    bed.decide(&request(&ok_only, 7, NOW), Some(0));
+    assert_eq!(bed.holders(&ok_only, NOW), [(0, 0, 4)]);
+}

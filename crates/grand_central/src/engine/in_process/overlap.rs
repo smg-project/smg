@@ -328,9 +328,17 @@ impl Affinity {
     /// Makes every record forget `worker`: call when it leaves the pool, is replaced, or joins with
     /// no leave told before.
     pub fn forget(&self, worker: WorkerId) {
+        self.forget_workers(std::slice::from_ref(&worker));
+    }
+
+    /// Makes every record forget each worker in `workers`.
+    pub fn forget_workers(&self, workers: &[WorkerId]) {
+        if workers.is_empty() {
+            return;
+        }
         self.leaves.fetch_add(1, Ordering::Relaxed);
         for record in self.records.lock().values() {
-            record.forget(worker);
+            record.forget_many(workers);
         }
     }
 
@@ -616,15 +624,21 @@ impl PrefixRecord {
     /// Counts the leave even where the record holds no place for `worker`, under the guard that
     /// reads or clears the place, so no read pairs the new count with the old place.
     fn forget(&self, worker: WorkerId) {
+        self.forget_many(std::slice::from_ref(&worker));
+    }
+
+    fn forget_many(&self, workers: &[WorkerId]) {
         let held = self.predictor.read();
-        if !held.holds(worker) {
+        if !workers.iter().any(|&worker| held.holds(worker)) {
             self.left.fetch_add(1, Ordering::Release);
             return;
         }
         drop(held);
         let mut predictor = self.predictor.write();
         self.left.fetch_add(1, Ordering::Release);
-        predictor.forget(worker);
+        for &worker in workers {
+            predictor.forget(worker);
+        }
         self.sweeping.store(true, Ordering::Relaxed);
     }
 

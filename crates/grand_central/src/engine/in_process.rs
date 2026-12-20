@@ -753,6 +753,19 @@ impl InProcess {
         &self.affinity
     }
 
+    /// Clears sent-prefix records for `addresses` (keyed by [`WorkerId::from_address`]) without
+    /// altering membership; use [`Affinity::forget_workers`] for custom worker IDs.
+    pub fn forget_prefixes<S: AsRef<str>>(&self, addresses: &[S]) {
+        if addresses.is_empty() {
+            return;
+        }
+        let ids: Vec<WorkerId> = addresses
+            .iter()
+            .map(|address| WorkerId::from_address(address.as_ref()))
+            .collect();
+        self.affinity.forget_workers(&ids);
+    }
+
     /// At a reused address call this before [`Self::joined`] or the serving worker will appear
     /// gone.
     pub fn forget(&self, address: &str) {
