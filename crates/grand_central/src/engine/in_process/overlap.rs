@@ -500,6 +500,9 @@ impl Affinity {
             } else {
                 let gone = records.remove(model);
                 self.count_gone(gone.iter());
+                if let Some(old) = &gone {
+                    old.left.fetch_add(1, Ordering::Release);
+                }
                 let left = self.left_past.load(Ordering::Relaxed);
                 let flushes = Arc::clone(&self.flushes);
                 let record = Arc::new(PrefixRecord::new(bound(size), left, flushes, boundaries));
@@ -672,6 +675,8 @@ impl PrefixRecord {
         }
     }
 
+    /// `left` is read again after the flush map: `forget` and `keep` raise it before they clear
+    /// the map, so a read that sees the map cleared or refilled also sees the raise.
     #[inline(always)]
     fn stands(&self, target: WorkerId, (left, flush): (u64, u64)) -> bool {
         self.left.load(Ordering::Relaxed) == left
@@ -2138,6 +2143,14 @@ impl WaitingWrite {
             .is_some_and(|stamp| now.wrapping_sub(stamp) <= within)
     }
 
+    fn newer_than(&self, stamp: Option<u32>) -> bool {
+        let (Some(kept), Some(incoming)) = (self.stamp, stamp) else {
+            return false;
+        };
+        let ahead = kept.wrapping_sub(incoming) & ((1 << 31) - 1);
+        ahead != 0 && ahead <= Reader::LONGEST
+    }
+
     fn leave_out(&self) {
         if self.record.stands(self.target, (self.left, self.flush)) {
             self.record.left_out.fetch_add(1, Ordering::Relaxed);
@@ -2183,6 +2196,7 @@ impl Waiting {
         keys: &[u64],
         target: WorkerId,
         epochs: (u64, u64),
+        stamp: Option<u32>,
     ) -> Option<usize> {
         let found = self.writes.iter().enumerate().find(|(_, write)| {
             let last = write.keys.last();
@@ -2191,7 +2205,7 @@ impl Waiting {
         });
         let (at, kept) = found?;
         let kept_live = record.stands(kept.target, (kept.left, kept.flush));
-        if kept_live && !record.stands(target, epochs) {
+        if kept_live && (!record.stands(target, epochs) || kept.newer_than(stamp)) {
             return None;
         }
         let write = self.writes.remove(at);
@@ -2288,7 +2302,7 @@ fn write_behind<S: Stamp>(
 ) {
     let Buffers { keys, waiting, .. } = buffers;
     let epochs = (read.left, read.flush);
-    let waited = waiting.take_leading(record, keys, target, epochs);
+    let waited = waiting.take_leading(record, keys, target, epochs, stamp.stated());
     let named = if held && !read.waits {
         read.blocks as usize
     } else {
@@ -2628,6 +2642,7 @@ pub(super) fn decide_behind<'p, 'h>(
         token_key,
         text_key,
         |target| {
+            // Re-read leaves after flush_stands; see PrefixRecord::stands.
             !refused.get()
                 && affinity.leaves_match(leaves.0)
                 && sends_to(target)

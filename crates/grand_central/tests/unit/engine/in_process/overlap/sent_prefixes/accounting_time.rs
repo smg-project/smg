@@ -243,3 +243,73 @@ fn a_model_whose_index_holds_no_block_reads_no_accounting_time() {
     assert_eq!(table.reader, Reader::EVENTS);
     assert!(!table.named_by_record());
 }
+
+#[test]
+fn older_timed_write_does_not_discard_newer_queued_stamp_across_unrelated_flush() {
+    use crate::document::spec::ScoreSpec;
+
+    let asked = prompt(1_000, 4);
+    let nobody = [(0, 0); 3];
+    let spec = paired_as(|mut document| {
+        for profile in document.profiles.values_mut() {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    prefix.accounting_ttl_ms = Some(200);
+                }
+            }
+        }
+        document
+    });
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let other = hashes_of(&prompt(9_000, 1));
+    store(&index, 0, &other);
+    store(&index, 1, &other);
+    let bed = Bed::new(affinity, spec, 3);
+
+    let first_facts = request(&asked, 7, NOW);
+    let (first_filled, first_read) = bed.column(&first_facts, Phase::Prefill);
+    let first_read = first_read.expect("the record speaks for a prefill");
+
+    bed.affinity.forget_prefixes(&[bed.ids[2]]);
+
+    let second_facts = request(&asked, 7, NOW + 100 * MS);
+    let record = {
+        let records = bed.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("the model's record"))
+    };
+    {
+        let (second_filled, second_read) = bed.column(&second_facts, Phase::Prefill);
+        let second_read = second_read.expect("the record speaks for a prefill");
+        let _reader = record.predictor.read();
+        record_by_column(
+            &bed.pool,
+            Phase::Prefill,
+            &second_facts,
+            second_read,
+            &second_filled,
+            bed.ids[1],
+        );
+    }
+    assert!(record.predictor.read().is_empty(), "newer write waits");
+
+    record_by_column(
+        &bed.pool,
+        Phase::Prefill,
+        &first_facts,
+        first_read,
+        &first_filled,
+        bed.ids[1],
+    );
+
+    let side = |now: u64| held(&bed.column(&request(&asked, 7, now), Phase::Prefill).0);
+    let sent = [(0, 0), (0, 4), (0, 0)];
+    assert_eq!(
+        side(NOW + 201 * MS),
+        sent,
+        "newer queued stamp must survive past older write's 200 ms TTL"
+    );
+    assert_eq!(side(NOW + 300 * MS), sent);
+    assert_eq!(side(NOW + 301 * MS), nobody);
+    assert_eq!(bed.affinity.left_out(), 0);
+}

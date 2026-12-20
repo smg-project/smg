@@ -448,3 +448,41 @@ fn membership_change_reclaims_obsolete_flush_epochs_and_does_not_revive_flushed_
     bed.affinity.keep(&bed.ids);
     assert!(bed.affinity.flushes.by_worker.load().is_none());
 }
+
+#[test]
+fn rekeying_invalidates_replaced_record_before_membership_clears_flush_epochs() {
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let asked = prompt(1_000, 4);
+    let trigger = prompt(2_000, 4);
+    assert!(bed.holders(&asked, NOW).is_empty());
+    let old = {
+        let records = bed.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("the model's record"))
+    };
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&asked, 7, NOW), Some(0));
+                });
+                bed.affinity.forget_prefixes(&[bed.ids[0]]);
+                let moved = [2 * BLOCK, 4 * BLOCK];
+                let _new = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+                bed.affinity.forget(bed.ids[1]);
+
+                assert!(
+                    bed.holders(&asked, NOW).is_empty(),
+                    "clearing flush epochs must not revive flushed queued write on replaced record"
+                );
+                bed.decide(&request(&trigger, 7, NOW), Some(3));
+            })
+            .join()
+            .expect("worker thread");
+    });
+    assert!(
+        !old.predictor.read().holds(bed.ids[0]),
+        "flushed queued write must not commit into replaced record"
+    );
+}
