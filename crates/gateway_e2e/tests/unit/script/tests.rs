@@ -880,8 +880,8 @@ async fn late_echoed_id_collision_on_non_held_listed_open_sends_fails_run() {
 shows: Late echoed ID collision on listed non-held sends fails correlation.
 workers: [{ name: a, wire: grpc }]
 script:
-  - send: { as: s1, open: true, headers: { x-request-id: ' shared' }, ends: [{ status: 504 }] }
-  - send: { as: s2, open: true, headers: { x-request-id: '  shared' }, ends: [{ status: 504 }] }
+  - send: { as: s1, open: true, headers: { x-request-id: orig-1 }, ends: [{ status: 504 }] }
+  - send: { as: s2, open: true, headers: { x-request-id: orig-2 }, ends: [{ status: 504 }] }
   - send: { as: probe }
 expect:
   - answers: { of: probe, status: 429, attempts: 0 }
@@ -891,7 +891,8 @@ expect:
     let client = http::client().unwrap();
     let err = format!("{:#}", run(&cell, &mut bed, &client).await.unwrap_err());
     assert!(
-        err.contains("cannot match ended open request") && err.contains("shared"),
+        err.contains("cannot match ended open request")
+            && err.contains("effective request id `shared` is shared by 2 requests"),
         "{err}"
     );
 }
