@@ -24,7 +24,6 @@ mod collector;
 #[tokio::test]
 #[serial]
 async fn test_grpc_trace_context_injection() {
-    // Start a collector for possible exports even if another test already enabled OTEL.
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (_collector, port) = start_collector(shutdown_rx)
         .await
@@ -153,7 +152,6 @@ impl TokenSpeedAnswers for MetadataStub {
     reason = "test stub; the server lives for the test"
 )]
 async fn spawn_metadata_stub(stub: MetadataStub) -> u16 {
-    // Bind before spawning so callers can connect immediately without racing another port user.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("a port for the metadata stub");
@@ -168,7 +166,6 @@ async fn spawn_metadata_stub(stub: MetadataStub) -> u16 {
     port
 }
 
-/// A generate call under the upstream span must carry its W3C context so the engine can trace it.
 #[tokio::test]
 #[serial]
 async fn engine_calls_carry_the_current_span_trace_context() {

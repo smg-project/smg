@@ -1,10 +1,9 @@
-//! The index sink: the KV event port over each model's [`KvIndex`]. It keeps each
-//! worker's stream state (the admission cursor of each rank over the worker's index
-//! state), found by the row's id on every call and gone when the worker is removed.
-
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use dashmap::DashMap;
@@ -13,64 +12,57 @@ use parking_lot::Mutex;
 use rustc_hash::FxBuildHasher;
 use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch};
 use smg_worker::{
+    identity::endpoint::Endpoint,
     kv_events::apply::{store_width, WorkerIndexCounters, WorkerIndexState},
     metrics::writers::Metrics,
 };
-use tracing::{debug, info};
+use tracing::{debug, error, info, warn};
 
 use super::{
-    admission::{self, WorkerStreamState},
+    admission::{self, RankTarget, WorkerStreamState},
     port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
     KvBlockSize, KvEventMonitor,
 };
-use crate::policies::kv_index::index_backend::KvIndex;
+use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
 
-/// The sink's name for one worker's row: made at [`IndexSink::open`] and given back by
-/// the collector on every call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RowId(u64);
 
-/// What the sink keeps for one worker: where its blocks go, and the state of its stream.
+enum EngineRow {
+    Pending(Vec<(String, Option<usize>)>),
+    Open(RowId),
+}
+
 struct Row {
     index: Arc<KvIndex>,
-    /// The worker's id in `index`.
     worker_id: u32,
     worker_url: String,
+    engine_key: Option<String>,
     model_id: String,
-    /// Locked for the length of one call. One task feeds a row, so the lock
-    /// is never waited on.
     state: Mutex<WorkerStreamState>,
 }
 
-/// The sink of every events subscription of one monitor.
 pub(crate) struct IndexSink {
-    /// The rows by id, read on every call; the ids are the sink's own counter, so the map
-    /// takes the cheap hasher.
     rows: DashMap<RowId, Arc<Row>, FxBuildHasher>,
+    engine_rows: Mutex<HashMap<String, EngineRow>>,
     next_row: AtomicU64,
-    /// The monitor's block sizes by model, which a stored block confirms.
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
 }
 
-/// A row for the length of one subscription, and the sink its collector feeds. The
-/// collector holds the row and hands it to the job that says the worker left, so a task
-/// aborted while that job is pending takes nothing from under it. Dropped without
-/// [`KvEventSink::removed`] (the task panicked, or was aborted ahead of that job), it
-/// takes the row's state with it and leaves the worker's blocks in the index.
+/// Dropped without [`KvEventSink::removed`] (task panicked or aborted), it takes the row's state
+/// with it and leaves the worker's blocks in the index.
 pub(crate) struct OpenRow {
     sink: Arc<IndexSink>,
     id: RowId,
 }
 
 impl OpenRow {
-    /// The row as its collector holds it, with the row's id.
     pub(crate) fn into_feed(self) -> (Arc<Self>, RowId) {
         let id = self.id;
         (Arc::new(self), id)
     }
 }
 
-/// Every call goes to the sink the row stands in.
 impl KvEventSink for OpenRow {
     type Batch = KvEventBatch;
     type Id = RowId;
@@ -106,16 +98,14 @@ impl KvEventSink for OpenRow {
 
 impl Drop for OpenRow {
     fn drop(&mut self) {
-        self.sink.rows.remove(&self.id);
+        if let Some((_, row)) = self.sink.rows.remove(&self.id) {
+            self.sink
+                .clear_engine_row(row.engine_key.as_deref(), self.id);
+        }
     }
 }
 
 impl KvEventMonitor {
-    /// Learn the model's block size from the stored blocks of a batch. The first stored
-    /// block replaces a provisional size (a `WorkerSpec` seed), as the event stream carries
-    /// the backend's page size; after that a block only raises it, so a smaller partial
-    /// entry never lowers the size of record (see [`KvBlockSize`]). `CacheAwarePolicy`
-    /// chunks request tokens by it for overlap scoring.
     pub(super) fn learn_block_size(
         block_sizes: &DashMap<String, KvBlockSize>,
         model_id: &str,
@@ -129,8 +119,6 @@ impl KvEventMonitor {
             else {
                 continue;
             };
-            // The common case, a block of the size of record, costs one shared read; the
-            // write lock is taken only to change the size.
             if block_sizes
                 .get(model_id)
                 .is_some_and(|size| size.from_events && tokens <= size.tokens)
@@ -166,40 +154,214 @@ impl IndexSink {
     pub(super) fn new(block_sizes: Arc<DashMap<String, KvBlockSize>>) -> Self {
         Self {
             rows: DashMap::with_hasher(FxBuildHasher),
+            engine_rows: Mutex::new(HashMap::new()),
             next_row: AtomicU64::new(0),
             block_sizes,
         }
     }
 
-    /// Intern the worker in its model's `index` and open a row with nothing in it: no
-    /// cursor, no block. `rank` is the rank the worker stands for, `None` for its whole
-    /// engine.
+    pub(super) fn prepare_engine(&self, engine_key: &str) {
+        self.engine_rows
+            .lock()
+            .insert(engine_key.to_string(), EngineRow::Pending(Vec::new()));
+    }
+
+    fn clear_engine_row(&self, engine_key: Option<&str>, id: RowId) {
+        let Some(engine_key) = engine_key else { return };
+        let mut engine_rows = self.engine_rows.lock();
+        if matches!(engine_rows.get(engine_key), Some(EngineRow::Open(open)) if *open == id) {
+            engine_rows.remove(engine_key);
+        }
+    }
+
+    fn take_pending(&self, engine_key: &str) -> Vec<(String, Option<usize>)> {
+        let mut engine_rows = self.engine_rows.lock();
+        if matches!(engine_rows.get(engine_key), Some(EngineRow::Pending(_))) {
+            if let Some(EngineRow::Pending(members)) = engine_rows.remove(engine_key) {
+                return members;
+            }
+        }
+        Vec::new()
+    }
+
     pub(super) fn open(
         self: &Arc<Self>,
         index: Arc<KvIndex>,
         model_id: &str,
+        engine_key: &str,
         worker_url: &str,
         rank: Option<usize>,
+        shared: bool,
     ) -> Result<OpenRow, WorkerIdExhausted> {
-        let worker_id = index.intern_worker(worker_url)?;
+        let worker_id = match index.intern_worker(worker_url) {
+            Ok(id) => id,
+            Err(error) => {
+                for (url, _) in self.take_pending(engine_key) {
+                    warn!(worker_url = %Endpoint::redacted_str(&url), engine = %Endpoint::redacted_str(engine_key), %error, "Dropping queued KV-event member: carrier intern failed");
+                    Metrics::record_kv_event_subscription_failure(&url, "intern_failed");
+                }
+                return Err(error);
+            }
+        };
+        let mut state = WorkerStreamState::of_rank(rank);
+        if let Some(dp_rank) = state.rank.filter(|_| shared) {
+            state.targets = Some(HashMap::from([(
+                dp_rank,
+                RankTarget {
+                    worker_id,
+                    worker_url: worker_url.to_string(),
+                    index: WorkerIndexState::default(),
+                },
+            )]));
+        }
+        let is_shared = state.targets.is_some();
         let id = RowId(self.next_row.fetch_add(1, Ordering::Relaxed));
-        self.rows.insert(
-            id,
-            Arc::new(Row {
-                index,
-                worker_id,
-                worker_url: worker_url.to_string(),
-                model_id: model_id.to_string(),
-                state: Mutex::new(WorkerStreamState::of_rank(rank)),
-            }),
-        );
+        let row = Arc::new(Row {
+            index,
+            worker_id,
+            worker_url: worker_url.to_string(),
+            engine_key: is_shared.then(|| engine_key.to_string()),
+            model_id: model_id.to_string(),
+            state: Mutex::new(state),
+        });
+        let mut replaced = Vec::new();
+        if is_shared {
+            // Hold row.state across publishing Open(id) so a concurrent remove_member waits.
+            let mut state = row.state.lock();
+            self.rows.insert(id, Arc::clone(&row));
+            if let Some(EngineRow::Pending(members)) = self
+                .engine_rows
+                .lock()
+                .insert(engine_key.to_string(), EngineRow::Open(id))
+            {
+                for (url, member_rank) in members {
+                    if let (_, Some(old)) = Self::attach_target(&row, &mut state, &url, member_rank)
+                    {
+                        replaced.push(old);
+                    }
+                }
+            }
+        } else {
+            self.rows.insert(id, Arc::clone(&row));
+            self.take_pending(engine_key);
+        }
+        for old in replaced {
+            Self::purge_worker(&row.index, old.worker_id, &old.worker_url, old.index);
+        }
         Ok(OpenRow {
             sink: Arc::clone(self),
             id,
         })
     }
 
-    /// The row under `id`, held past the map's own lock.
+    fn attach_target(
+        row: &Row,
+        state: &mut WorkerStreamState,
+        worker_url: &str,
+        rank: Option<usize>,
+    ) -> (bool, Option<RankTarget>) {
+        let Some(dp_rank) = rank.and_then(|r| i32::try_from(r).ok()) else {
+            warn!(worker_url = %Endpoint::redacted_str(worker_url), ?rank, "Ignoring KV-event member: missing DP rank");
+            return (false, None);
+        };
+        let Some(targets) = &mut state.targets else {
+            return (false, None);
+        };
+        if targets
+            .get(&dp_rank)
+            .is_some_and(|e| e.worker_url == worker_url)
+        {
+            return (false, None);
+        }
+        let Ok(worker_id) = row.index.intern_worker(worker_url).inspect_err(|error| {
+            error!(worker_url = %Endpoint::redacted_str(worker_url), %error, "Failed to intern KV-event member");
+            Metrics::record_kv_event_subscription_failure(worker_url, "intern_failed");
+        }) else {
+            return (false, None);
+        };
+        let seen = state.ranks.contains_key(&dp_rank);
+        let old = targets.insert(
+            dp_rank,
+            RankTarget {
+                worker_id,
+                worker_url: worker_url.to_string(),
+                index: WorkerIndexState::default(),
+            },
+        );
+        (seen, old)
+    }
+
+    /// Returns `true` if batches for this rank already arrived on the open stream before it joined.
+    pub(super) fn enroll_member(
+        &self,
+        engine_key: &str,
+        worker_url: &str,
+        rank: Option<usize>,
+    ) -> bool {
+        let open_id = match self.engine_rows.lock().get_mut(engine_key) {
+            Some(EngineRow::Pending(members)) => {
+                if !members.iter().any(|(url, _)| url == worker_url) {
+                    members.push((worker_url.to_string(), rank));
+                }
+                return false;
+            }
+            Some(EngineRow::Open(id)) => Some(*id),
+            None => None,
+        };
+        let Some(row) = open_id.and_then(|id| self.row(id)) else {
+            warn!(engine = %Endpoint::redacted_str(engine_key), worker_url = %Endpoint::redacted_str(worker_url), "Cannot attach KV-event member: engine row unavailable");
+            return false;
+        };
+        let (resync, replaced) = Self::attach_target(&row, &mut row.state.lock(), worker_url, rank);
+        if let Some(old) = replaced {
+            Self::purge_worker(&row.index, old.worker_id, &old.worker_url, old.index);
+        }
+        resync
+    }
+
+    pub(super) fn remove_member(&self, engine_key: &str, worker_url: &str) {
+        let open_id = match self.engine_rows.lock().get_mut(engine_key) {
+            Some(EngineRow::Pending(members)) => {
+                members.retain(|(url, _)| url != worker_url);
+                return;
+            }
+            Some(EngineRow::Open(id)) => *id,
+            None => return,
+        };
+        let Some(row) = self.row(open_id) else {
+            return;
+        };
+        let removed = {
+            let WorkerStreamState { ranks, targets, .. } = &mut *row.state.lock();
+            targets.as_mut().and_then(|targets| {
+                let rank = targets
+                    .iter()
+                    .find_map(|(&r, t)| (t.worker_url == worker_url).then_some(r))?;
+                if let Some(cursor) = ranks.get_mut(&rank) {
+                    cursor.clear_pending_replay();
+                }
+                targets.remove(&rank)
+            })
+        };
+        if let Some(t) = removed {
+            Self::purge_worker(&row.index, t.worker_id, &t.worker_url, t.index);
+        }
+    }
+
+    fn purge_worker(
+        index: &KvIndex,
+        worker_id: u32,
+        worker_url: &str,
+        state: WorkerIndexState<WorkerBlocks>,
+    ) {
+        if state.counters != WorkerIndexCounters::default() {
+            debug!(worker_id, counters = ?state.counters, "KV events the index did not take as is");
+        }
+        index.remove_worker(worker_id, state.blocks);
+        Metrics::set_kv_index_blocks(worker_url, 0);
+        Metrics::set_kv_event_degraded_ranks(worker_url, 0);
+    }
+
     fn row(&self, id: RowId) -> Option<Arc<Row>> {
         self.rows.get(&id).map(|row| Arc::clone(row.value()))
     }
@@ -209,8 +371,6 @@ impl KvEventSink for IndexSink {
     type Batch = KvEventBatch;
     type Id = RowId;
 
-    /// `rank` is not read: the batch names its own rank, or none, and the row's cursors
-    /// are keyed by that.
     fn admit(
         &self,
         id: RowId,
@@ -222,8 +382,6 @@ impl KvEventSink for IndexSink {
             return BatchOutcome::Skipped;
         };
         let mut state = row.state.lock();
-        // The admission calls this once the cursor took the batch, before it is applied:
-        // a stored block of it confirms the model's block size there.
         let mut taken = false;
         let mut on_taken = |batch: &KvEventBatch| {
             taken = true;
@@ -255,9 +413,8 @@ impl KvEventSink for IndexSink {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         if reason == ResyncReason::Snapshot {
-            // A snapshot's start, announced ahead of its first chunk, changes nothing:
-            // this sink reads it in that chunk's own batch, where it clears the worker
-            // and counts the resync.
+            // A snapshot's start changes nothing here: its first chunk's own batch clears the
+            // worker and counts the resync.
             return;
         }
         let Some(row) = self.row(id) else {
@@ -265,14 +422,18 @@ impl KvEventSink for IndexSink {
         };
         let mut state = row.state.lock();
         if let (Some(asked), Some(mine)) = (rank, state.rank) {
-            if i32::from(asked) != mine {
+            let asked = i32::from(asked);
+            if state
+                .targets
+                .as_ref()
+                .map_or(asked != mine, |t| !t.contains_key(&asked))
+            {
                 return;
             }
         }
         if reason == ResyncReason::SnapshotAbandoned {
-            // The snapshot stream cannot be trusted: the cursors start over, so the next
-            // subscription asks from zero, and the blocks stay until the next snapshot's
-            // first chunk clears them. No resync is counted for it.
+            // The cursors start over so the next subscription asks from zero; the blocks stay until
+            // the next snapshot's first chunk clears them, and no resync is counted.
             state.abandon_snapshot();
             return;
         }
@@ -302,19 +463,15 @@ impl KvEventSink for IndexSink {
         let Some((_, row)) = self.rows.remove(&id) else {
             return;
         };
+        self.clear_engine_row(row.engine_key.as_deref(), id);
         let state = std::mem::take(&mut *row.state.lock());
-        let WorkerIndexState {
-            blocks, counters, ..
-        } = state.index;
-        if counters != WorkerIndexCounters::default() {
-            debug!(
-                worker_id = row.worker_id,
-                ?counters,
-                "KV events the index did not take as is"
-            );
+        if let Some(targets) = state.targets {
+            for t in targets.into_values() {
+                Self::purge_worker(&row.index, t.worker_id, &t.worker_url, t.index);
+            }
+        } else {
+            Self::purge_worker(&row.index, row.worker_id, &row.worker_url, state.index);
         }
-        row.index.remove_worker(row.worker_id, blocks);
-        Metrics::set_kv_index_blocks(&row.worker_url, 0);
     }
 
     fn block_size(&self, model: &str) -> Option<u32> {
@@ -323,8 +480,6 @@ impl KvEventSink for IndexSink {
             .and_then(|size| u32::try_from(size.tokens).ok())
     }
 
-    /// A registration's size stands only where none is known: the first stored block
-    /// replaces it, and it never replaces a size the events named.
     fn set_block_size(&self, model: &str, size: u32) {
         let known = self
             .block_sizes

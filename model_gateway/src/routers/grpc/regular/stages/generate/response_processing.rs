@@ -1,5 +1,3 @@
-//! Generate response processing stage: Handles both streaming and non-streaming responses
-
 use std::{sync::Arc, time::Instant};
 
 use axum::response::Response;
@@ -17,9 +15,6 @@ use crate::{
 
 const FUNCTION: &str = "GenerateResponseProcessingStage::process";
 
-/// Generate response processing stage
-///
-/// Extracts generate-specific response processing logic from the old unified ResponseProcessingStage.
 pub(crate) struct GenerateResponseProcessingStage {
     processor: processor::ResponseProcessor,
     streaming_processor: Arc<streaming::StreamingProcessor>,
@@ -38,9 +33,6 @@ impl GenerateResponseProcessingStage {
 }
 
 impl GenerateResponseProcessingStage {
-    /// The stage's work. The chat+generate dispatcher calls this directly, so
-    /// the stage's future lives inline in the dispatcher's: one box per stage
-    /// call, not a second one for a boxed trait method.
     pub(crate) async fn process_result(
         &self,
         ctx: &mut DispatchContext,
@@ -62,7 +54,6 @@ impl GenerateResponseProcessingStage {
         if is_streaming {
             let reservation = RateLimitCell::stream_reservation(ctx.rate_limit_cell.as_deref());
 
-            // Streaming: Use StreamingProcessor and return SSE response
             let source = StreamSource::new(
                 ctx.workers.as_ref(),
                 &dispatch,
@@ -85,9 +76,6 @@ impl GenerateResponseProcessingStage {
             return Ok(Some(response));
         }
 
-        // Non-streaming: Delegate to ResponseProcessor
-        let request_logprobs = generate_request.return_logprob;
-
         let stop_decoder = stage_output(ctx.response.stop_decoder.as_mut(), FUNCTION)?;
 
         let result_array = self
@@ -96,13 +84,12 @@ impl GenerateResponseProcessingStage {
                 execution_result,
                 dispatch,
                 stop_decoder,
-                request_logprobs,
+                Some(&generate_request),
                 start_time,
                 metrics_labels::ENDPOINT_GENERATE,
             )
             .await?;
 
-        // Store the final response
         ctx.response.final_response = Some(FinalResponse::Generate(result_array));
 
         Ok(None)

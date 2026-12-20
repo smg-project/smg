@@ -14,11 +14,8 @@ use crate::routers::{
 };
 
 const MODEL: &str = "vision-model";
-/// The regular pipeline's pool, where the test fleets' workers are.
 const REGULAR: &[RoutingPool] = &[RoutingPool::GrpcPipelineRegular];
 
-/// The rule the frames of a request to `model_id` decode under, as the walk
-/// over the wire pools `pools` resolves it.
 fn transparency_over(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -43,7 +40,6 @@ fn worker_of(url: &str, worker_type: WorkerType, runtime: RuntimeType) -> Arc<dy
     )
 }
 
-/// One engine family per test: what each loader does with alpha.
 #[test]
 fn a_vllm_fleet_composites_over_white() {
     let registry = registry_with(vec![
@@ -110,9 +106,6 @@ fn a_mixed_or_empty_fleet_keeps_the_frame_as_decoded() {
     );
 }
 
-/// Regular workers of one family next to prefill and decode workers of
-/// another: the whole model's workers disagree, the pools a mode's request
-/// can reach do not.
 fn fleet_with_every_role() -> WorkerRegistry {
     registry_with(vec![
         worker_of(
@@ -138,10 +131,6 @@ fn fleet_with_every_role() -> WorkerRegistry {
     ])
 }
 
-/// The policy is resolved over the pools a mode's request can reach, as
-/// the wire dtype is: the regular pipeline sees its regular workers, a
-/// disaggregated one its prefill and decode pools; only a mode whose own
-/// pools disagree, or an empty one, keeps the frame as decoded.
 #[test]
 fn the_policy_is_resolved_over_the_pools_a_modes_request_can_reach() {
     let registry = fleet_with_every_role();
@@ -188,9 +177,7 @@ fn the_policy_is_resolved_over_the_pools_a_modes_request_can_reach() {
     );
 }
 
-/// The resolver's cost per request over the four-worker fleet, next to
-/// the whole-model walk it replaces; a timing, not a check:
-/// `cargo test --release -p smg --lib -- resolution_cost --ignored --nocapture`.
+/// Run: `cargo test --release -p smg --lib -- resolution_cost --ignored --nocapture`.
 #[test]
 #[ignore = "timing; run in release with --nocapture"]
 #[expect(clippy::print_stderr, reason = "a timing, read from the test output")]
@@ -222,7 +209,6 @@ fn resolution_cost_over_pools_and_over_the_model() {
     );
 }
 
-/// A processor that takes the image as decoded (`keeps_alpha`), or not.
 struct Probe {
     keeps_alpha: bool,
 }
@@ -257,7 +243,6 @@ const POLICIES: [TransparencyPolicy; 3] = [
     TransparencyPolicy::KeepAlpha,
 ];
 
-/// One per policy: a processor that keeps alpha overrides the fleet's rule.
 #[test]
 fn a_processor_that_keeps_alpha_decodes_as_stored_under_every_fleet() {
     for engine in POLICIES {

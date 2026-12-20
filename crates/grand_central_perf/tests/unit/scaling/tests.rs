@@ -81,7 +81,6 @@ fn a_spread_is_said_of_two_figures_or_more() {
 
 #[test]
 fn a_repeat_with_a_count_of_zero_or_less_or_not_finite_gives_no_ratio() {
-    // A cell each: its 64 and its 512 figure, and its ratio if the pair counts.
     let cases: &[(&str, [f64; 2], Option<&str>)] = &[
         ("counted", [1000.0, 8000.0], Some("1.0000")),
         ("zero-at-64", [0.0, 8000.0], None),
@@ -146,7 +145,7 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
     let (growth, table) = (Growth::builtin().unwrap(), Table::current().unwrap());
     assert_eq!(growth.flat_under, Some(1.02));
     assert_eq!(growth.per_candidate_under, Some(1.02));
-    assert_eq!(growth.allow.len(), 11);
+    assert_eq!(growth.allow.len(), 13);
     for cell in &growth.full_pass {
         assert!(
             table.cell(cell).is_some(),
@@ -165,11 +164,17 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
             entry.cell
         );
     }
-    for flat_cell in ["ticket", "scheduler-pass", "rate-limit-refused"] {
+    for flat_cell in [
+        "pick-best",
+        "ticket",
+        "scheduler-pass",
+        "rate-limit-refused",
+    ] {
         assert!(
-            growth
-                .allow_for(flat_cell, "valgrind_instructions_per_decision")
-                .is_none(),
+            !growth.full_pass.iter().any(|cell| cell == flat_cell)
+                && growth
+                    .allow_for(flat_cell, "valgrind_instructions_per_decision")
+                    .is_none(),
             "{flat_cell} must stay covered by the growth gate"
         );
     }
@@ -185,6 +190,22 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
             .allow_for(cell, "valgrind_instructions_per_decision")
             .unwrap();
         assert_eq!(allow.issue, "#12016", "{cell}");
+    }
+    let held = growth.allow_for("cache-aware-held", "valgrind_instructions_per_decision");
+    assert_eq!(held.map(|allow| allow.issue.as_str()), Some("#13260"));
+    for flat_cell in [
+        "pick-best-sample",
+        "compose-least-load-sample",
+        "cache-aware",
+        "cache-aware-no-holder",
+    ] {
+        assert!(
+            !growth.full_pass.iter().any(|cell| cell == flat_cell)
+                && growth
+                    .allow_for(flat_cell, "valgrind_instructions_per_decision")
+                    .is_none(),
+            "{flat_cell} must stay covered by the flat growth gate"
+        );
     }
 }
 
@@ -286,11 +307,11 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
             &[250_000.0, 250_000.0],
         ),
         (
-            "canary-half/64/valgrind_instructions_per_decision",
+            "pair/64/valgrind_instructions_per_decision",
             &[3_890.0, 3_890.0],
         ),
         (
-            "canary-half/512/valgrind_instructions_per_decision",
+            "pair/512/valgrind_instructions_per_decision",
             &[5_915.0, 5_915.0],
         ),
     ];
@@ -303,8 +324,8 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
     assert_eq!(by_cell("scheduler-pass").verdict, GrowthVerdict::Over);
     assert_eq!(by_cell("all-overloaded").verdict, GrowthVerdict::Within);
     assert_eq!(by_cell("pick-best").verdict, GrowthVerdict::Over);
-    assert_eq!(by_cell("canary-half").verdict, GrowthVerdict::Allowed);
-    assert_eq!(by_cell("canary-half").allowed.as_deref(), Some("#11831"));
+    assert_eq!(by_cell("pair").verdict, GrowthVerdict::Allowed);
+    assert_eq!(by_cell("pair").allowed.as_deref(), Some("#11332"));
 
     let md = growth_markdown(&rows);
     assert!(md.starts_with("### Growth gate: FAIL"), "{md}");
@@ -313,7 +334,9 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
         "{md}"
     );
     assert!(
-        md.contains("| canary-half | flat | 3,890.0 | 5,915.0 | 1.5206 | 0.0000 | <= 1.02 | allowed (#11831) |"),
+        md.contains(
+            "| pair | flat | 3,890.0 | 5,915.0 | 1.5206 | 0.0000 | <= 1.02 | allowed (#11332) |"
+        ),
         "{md}"
     );
     assert!(
@@ -403,11 +426,11 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
             &[3_070.914_025, 3_070.914_025],
         ),
         (
-            "pick-best/64/valgrind_instructions_per_decision",
+            "filter-healthy/64/valgrind_instructions_per_decision",
             &[3_010.7, 3_010.7],
         ),
         (
-            "pick-best/512/valgrind_instructions_per_decision",
+            "filter-healthy/512/valgrind_instructions_per_decision",
             &[24_567.312, 24_567.312],
         ),
         (
@@ -441,7 +464,7 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
     let verdict = |cell: &str| rows.iter().find(|row| row.cell == cell).unwrap().verdict;
     assert_eq!(verdict("plain"), GrowthVerdict::Within);
     assert_eq!(verdict("admitted"), GrowthVerdict::Over);
-    assert_eq!(verdict("pick-best"), GrowthVerdict::Within);
+    assert_eq!(verdict("filter-healthy"), GrowthVerdict::Within);
     assert_eq!(verdict("all-overloaded"), GrowthVerdict::Over);
     assert_eq!(verdict("plugins-1"), GrowthVerdict::Within);
     assert_eq!(verdict("plugins-4"), GrowthVerdict::Over);

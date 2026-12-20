@@ -1,32 +1,16 @@
-//! The pushed load record (`common::EngineLoad`, on `KvEventBatch.load`)
-//! against the engines' `GetLoads` shapes: what a servicer fills from its
-//! engine's per-rank report. What the gateway reads back into its per-rank
-//! snapshot is the worker crate's conversion, beside both of its types; the
-//! cases here hold the fixed fields together so those figures agree under
-//! pushes and polls.
-//!
-//! The routing core (running and waiting requests, the queued token-work,
-//! KV usage, generation rate, the admission window) rides every record; the
-//! telemetry (cache hit rate, used and total tokens, and SGLang's memory,
-//! queue, speculative, LoRA and disaggregation sections, which TokenSpeed
-//! shares for memory and queues and vLLM has none of) is filled when the
-//! engine reports it and left unset otherwise. `waiting_uncached_tokens` is
-//! the servicer's to set: whether the figure is an estimate for one rank or
-//! the engine's own is a per-servicer rule.
+//! The pushed load record (`common::EngineLoad`, on `KvEventBatch.load`) against the engines'
+//! `GetLoads` shapes. `waiting_uncached_tokens` is the servicer's to set, per its own rule.
 
 use crate::{common_proto as common, sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto};
 
-/// The sections a `GetLoads` poll asks for. The optional sections beyond
-/// `core` (the disaggregation, queue and memory figures) are dropped by the
-/// engines that do not report them, so asking for every one is always safe
-/// and the routing core every reader needs is unaffected.
+/// Engines drop the optional sections beyond `core` that they do not report, so asking for every
+/// one is safe.
 pub const LOAD_SECTIONS: [&str; 4] = ["core", "disagg", "queues", "memory"];
 
 fn unsigned(value: i32) -> u32 {
     u32::try_from(value).unwrap_or(0)
 }
 
-/// The record's core from the figures every engine reports.
 fn core(
     running: i32,
     waiting: i32,
@@ -44,10 +28,7 @@ fn core(
     }
 }
 
-/// vLLM's report: the core, the cache hit rate and the token counts; no
-/// sections on its wire.
 impl From<&vllm_proto::SchedulerLoad> for common::EngineLoad {
-    /// Preserve optional input capacity when converting a poll to a pushed record.
     fn from(load: &vllm_proto::SchedulerLoad) -> Self {
         Self {
             values: load.values.clone(),
@@ -67,7 +48,6 @@ impl From<&vllm_proto::SchedulerLoad> for common::EngineLoad {
     }
 }
 
-/// The TensorRT-LLM service's report: the same shape as vLLM's, no sections.
 impl From<&trtllm_proto::SchedulerLoad> for common::EngineLoad {
     fn from(load: &trtllm_proto::SchedulerLoad) -> Self {
         Self {
@@ -86,13 +66,12 @@ impl From<&trtllm_proto::SchedulerLoad> for common::EngineLoad {
     }
 }
 
-/// SGLang's report: the core, the cache hit rate, the token counts and
-/// every optional section it carries.
 impl From<&sglang_proto::SchedulerLoad> for common::EngineLoad {
     fn from(load: &sglang_proto::SchedulerLoad) -> Self {
         Self {
             values: load.values.clone(),
             prefill_throughput: load.prefill_throughput,
+            active_token_usage: load.active_token_usage,
             cache_hit_rate: Some(load.cache_hit_rate),
             num_used_tokens: Some(load.num_used_tokens),
             max_total_num_tokens: Some(load.max_total_num_tokens),
@@ -143,8 +122,6 @@ impl From<&sglang_proto::SchedulerLoad> for common::EngineLoad {
     }
 }
 
-/// TokenSpeed's report: the core, the cache hit rate, the token counts, and
-/// the memory and queue sections.
 impl From<&tokenspeed_proto::SchedulerLoad> for common::EngineLoad {
     fn from(load: &tokenspeed_proto::SchedulerLoad) -> Self {
         Self {
@@ -182,8 +159,7 @@ impl From<&tokenspeed_proto::SchedulerLoad> for common::EngineLoad {
     }
 }
 
-/// Telemetry fields of the record cleared: what an event batch carries
-/// between heartbeats.
+/// Telemetry fields of the record cleared: what an event batch carries between heartbeats.
 pub fn core_only(record: &mut common::EngineLoad) {
     record.cache_hit_rate = None;
     record.num_used_tokens = None;
@@ -240,7 +216,6 @@ mod tests {
         }
     }
 
-    /// Each wire preserves the distinction between a placeholder and a legacy idle rank.
     #[test]
     fn every_engine_preserves_the_polled_placeholder_marker() {
         macro_rules! check {
@@ -266,8 +241,6 @@ mod tests {
         check!(vllm_proto);
     }
 
-    /// Every engine's poll carries the measured input capacity the same way
-    /// into the record and back to the snapshot, present or absent.
     #[test]
     fn every_engine_carries_the_measured_input_capacity_alike() {
         for rate in [Some(4_321.0), None] {
@@ -311,10 +284,6 @@ mod tests {
         }
     }
 
-    /// A rank's named values are one list on its polled answer and on its
-    /// pushed record: under the record's field number on every wire, and
-    /// read alike from either, each entry with its unit and its own age.
-    /// An answer with no list states no value.
     #[test]
     fn a_ranks_named_values_read_alike_from_its_poll_and_from_its_pushed_record() {
         let stated = vec![
@@ -361,10 +330,6 @@ mod tests {
         wire!(vllm_proto);
     }
 
-    /// A polled list is read whole, and the bounds a report holds it to keep
-    /// what a pushed record of the same entries keeps, so what leaves the
-    /// polled list is counted as what the record's read leaves out is. The
-    /// bound list holds no more room than the record's.
     #[test]
     fn a_polled_list_past_the_bounds_keeps_what_its_pushed_record_keeps() {
         let mut stated: Vec<_> = (0..70)
@@ -397,7 +362,6 @@ mod tests {
         wire!(vllm_proto);
     }
 
-    /// Polling and core-only push records preserve optional input capacity.
     #[test]
     fn prefill_capacity_survives_poll_push_and_core_only_and_clears_when_absent() {
         for rate in [Some(1234.0), None] {
@@ -416,10 +380,40 @@ mod tests {
         }
     }
 
-    /// A SGLang rank with every section set, as the Python servicer reports
-    /// one. `utilization`, `num_total_reqs` and the queued token-work are
-    /// what the record derives (KV usage, the sum, the servicer's own), so
-    /// the poll's values are set to those for the comparison.
+    #[test]
+    fn sglang_idle_override_survives_both_wires() {
+        for active in [None, Some(0.0)] {
+            let mut wire = sglang_proto::SchedulerLoad {
+                token_usage: 0.95,
+                ..Default::default()
+            }
+            .encode_to_vec();
+            if let Some(value) = active {
+                // Field 19, fixed64. Old producers omit this field.
+                wire.extend_from_slice(&[0x99, 0x01]);
+                wire.extend_from_slice(&f64::to_le_bytes(value));
+            }
+            let load = sglang_proto::SchedulerLoad::decode(wire.as_slice()).unwrap();
+            let polled = SchedulerLoadSnapshot::from(load.clone());
+            let mut record = common::EngineLoad::from(&load);
+            core_only(&mut record);
+            let pushed = SchedulerLoadSnapshot::from(&record);
+            assert_eq!(
+                [polled.active_token_usage, pushed.active_token_usage],
+                [active; 2]
+            );
+            for row in [polled, pushed] {
+                assert_eq!(row.token_usage, 0.95);
+                assert_eq!(
+                    row.active_token_usage.unwrap_or(row.token_usage),
+                    active.unwrap_or(0.95)
+                );
+            }
+        }
+    }
+
+    /// `utilization`, `num_total_reqs` and the queued token-work are set to what the record derives
+    /// (KV usage, the sum, the servicer's own) for the comparison.
     fn sglang_rank() -> sglang_proto::SchedulerLoad {
         sglang_proto::SchedulerLoad {
             is_placeholder: false,
@@ -430,6 +424,7 @@ mod tests {
             num_used_tokens: 12_000,
             max_total_num_tokens: 64_000,
             token_usage: 0.1875,
+            active_token_usage: None,
             gen_throughput: 1_500.5,
             cache_hit_rate: 0.42,
             utilization: 0.1875,
@@ -541,7 +536,6 @@ mod tests {
         );
     }
 
-    /// Legacy vLLM loads without measured capacity remain identical on both wires.
     #[test]
     fn a_vllm_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = vllm_proto::SchedulerLoad {
@@ -574,8 +568,6 @@ mod tests {
         );
     }
 
-    /// A TensorRT-LLM rank reads the same on both wires, the measured
-    /// capacity included.
     #[test]
     fn a_trtllm_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = trtllm_proto::SchedulerLoad {
@@ -605,9 +597,6 @@ mod tests {
         );
     }
 
-    /// Absent telemetry is absent, not zero: a core-only record converts
-    /// with the type's defaults for the caller to merge, never with a
-    /// section it did not carry.
     #[test]
     fn a_core_only_record_carries_no_sections() {
         let mut record = common::EngineLoad::from(&sglang_rank());
@@ -622,9 +611,6 @@ mod tests {
         );
     }
 
-    /// Under the worker's reader each telemetry section a record carries is
-    /// its own flag, a record cut to its core carries none, and the age and
-    /// the liveness figures are the wire's fields.
     #[test]
     fn a_record_reads_as_the_load_report_reads_it() {
         let only = |set: fn(&mut common::EngineLoad)| {

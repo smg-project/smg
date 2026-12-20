@@ -1,9 +1,3 @@
-//! What the crate's capture tests drive a request through:
-//! - workers at a test's chosen address, and a worker source over them;
-//! - the shared HTTP client, and an address nothing answers at;
-//! - a provider's answer, a stub that sends it whole or cut short, and a body read back as text;
-//! - the counting allocator every unit test of the crate runs under (the allocation pins read it).
-
 use std::{
     fmt,
     net::{Ipv4Addr, SocketAddr},
@@ -34,15 +28,12 @@ use crate::{
 /// connection, and every line written on the way must show the address as [`MASKED_WORKER_URL`].
 pub(crate) const CREDENTIALED_WORKER_URL: &str = "https://user:secret@127.0.0.1:1";
 
-/// [`CREDENTIALED_WORKER_URL`] as a log line or message shows it.
 pub(crate) const MASKED_WORKER_URL: &str = "https://***@127.0.0.1:1";
 
-/// The tests' HTTP client; installs the process TLS crypto provider first.
 pub(crate) fn http_client() -> reqwest::Client {
     http_client_with_deadline(Duration::from_secs(5))
 }
 
-/// The same client with the test's own deadline.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -55,7 +46,6 @@ pub(crate) fn http_client_with_deadline(deadline: Duration) -> reqwest::Client {
         .expect("a client")
 }
 
-/// A provider's answer: `status`, the content type when one is given, and `body`.
 pub(crate) fn upstream(
     status: u16,
     content_type: Option<&str>,
@@ -68,7 +58,6 @@ pub(crate) fn upstream(
     reqwest::Response::from(builder.body(body.into()).expect("a response"))
 }
 
-/// The whole body of `response`, as text.
 pub(crate) async fn text_of(response: Response) -> String {
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
@@ -76,8 +65,6 @@ pub(crate) async fn text_of(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).expect("utf-8")
 }
 
-/// A provider stub at its own address. Every request is answered with `status` and `body`; with
-/// `cut_short`, the head declares one byte more than the stub sends, so the body read fails.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -109,7 +96,6 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
     addr
 }
 
-/// A worker at one address, serving model `m`, with no API key of its own.
 pub(crate) struct StubWorker {
     url: String,
     redacted: String,
@@ -118,12 +104,10 @@ pub(crate) struct StubWorker {
 }
 
 impl StubWorker {
-    /// A healthy worker at `url`.
     pub(crate) fn at(url: &str) -> Arc<dyn ExternalWorker> {
         Self::with_client(url, http_client())
     }
 
-    /// A healthy worker at `url` backed by a specific `reqwest::Client`.
     pub(crate) fn with_client(url: &str, client: reqwest::Client) -> Arc<dyn ExternalWorker> {
         Arc::new(Self {
             url: url.to_string(),
@@ -133,7 +117,6 @@ impl StubWorker {
         })
     }
 
-    /// A worker at `url` whose health check has failed.
     #[cfg_attr(
         not(feature = "openai"),
         expect(dead_code, reason = "read by the health answers' tests alone")
@@ -193,7 +176,6 @@ impl ExternalWorker for StubWorker {
     }
 }
 
-/// A worker source over a fixed set of workers; it selects none of them.
 #[cfg_attr(
     not(any(feature = "anthropic", feature = "openai", feature = "gemini")),
     expect(
@@ -229,14 +211,6 @@ impl WorkerSource for StubWorkers {
     }
 }
 
-/// A loopback address nothing answers at, refused while this value lives (the shape of the gRPC
-/// client's `channel::testing::RefusedEndpoint`).
-///
-/// The socket is bound and never listening, so the port stays taken and no other test's
-/// `bind("127.0.0.1:0")` draws it. (A dropped listener would give the port back to a neighbouring
-/// test's stub.) Linux refuses every connection to it at once. macOS drops the SYN of a port
-/// bound and not listening, so a connect there fails only at its timeout.
-/// Keep the value in a named binding: a `_` pattern or a temporary drops it.
 #[must_use = "the address is refused only while this value lives"]
 pub(crate) struct RefusedAddress {
     _reservation: TcpSocket,
@@ -244,7 +218,6 @@ pub(crate) struct RefusedAddress {
 }
 
 impl RefusedAddress {
-    /// Reserve a loopback port of the system's choice and refuse it.
     pub(crate) fn reserve() -> Self {
         let socket = TcpSocket::new_v4().expect("a TCP socket");
         socket
@@ -257,12 +230,10 @@ impl RefusedAddress {
         }
     }
 
-    /// The address, `127.0.0.1:<port>`.
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// The port alone, for a URL built around it.
     pub(crate) fn port(&self) -> u16 {
         self.addr.port()
     }
@@ -274,7 +245,6 @@ mod tests {
 
     use super::RefusedAddress;
 
-    /// No other bind takes the port while the value lives.
     #[test]
     fn the_address_keeps_its_port() {
         let refused = RefusedAddress::reserve();
@@ -283,8 +253,6 @@ mod tests {
         assert_eq!(refused.addr().port(), refused.port());
     }
 
-    /// A connection to the address is refused at once. Linux only: macOS drops
-    /// the SYN, and the connect runs into its timeout.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_address_refuses_connections() {
@@ -295,8 +263,6 @@ mod tests {
     }
 }
 
-/// The system allocator with a per-thread count of allocation and reallocation calls, for the
-/// allocation pins. Test builds only.
 pub(crate) mod counting_alloc {
     #![expect(
         unsafe_code,
@@ -309,18 +275,14 @@ pub(crate) mod counting_alloc {
     };
 
     thread_local! {
-        /// Allocation and reallocation calls this thread made.
         static CALLS: Cell<usize> = const { Cell::new(0) };
-        /// Bytes this thread requested, the growth of a reallocation once.
         static BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Allocation and reallocation calls this thread made so far.
     pub(crate) fn calls() -> usize {
         CALLS.with(Cell::get)
     }
 
-    /// Bytes this thread requested so far (a reallocation's growth counts once).
     pub(crate) fn bytes() -> usize {
         BYTES.with(Cell::get)
     }
@@ -354,8 +316,6 @@ pub(crate) mod counting_alloc {
     #[global_allocator]
     static GLOBAL: Counting = Counting;
 
-    /// The count moves by one per allocation and per reallocation, not per free; the bytes by
-    /// what was requested, a reallocation's growth once.
     #[test]
     fn the_count_follows_this_threads_allocation_calls() {
         let before = calls();

@@ -1,9 +1,3 @@
-//! When the host lends the index even while empty, the table can see the first block arrive
-//! or the last leave. The next lookup refreshes it within the same second unless another
-//! refresh is in progress. In tree mode, classic `select_worker_scanned` takes at most one
-//! cache-aware path. For token IDs past the KV pressure check it uses the event index alone
-//! if nonempty and its token tree otherwise. Only the event path runs classic warm-up.
-
 use super::*;
 
 #[test]
@@ -21,7 +15,6 @@ fn a_models_first_block_decides_the_next_request_by_the_index() {
     assert_eq!(by_index.tree, None, "no tree's match under the index");
 }
 
-/// An index-only pick must leave the tree's previous placement intact.
 #[test]
 fn the_last_blocks_leaving_returns_the_next_request_to_the_tree() {
     let (affinity, index, _tree) = lending_whenever();
@@ -36,7 +29,6 @@ fn the_last_blocks_leaving_returns_the_next_request_to_the_tree() {
     assert!(in_tree.tree.is_some(), "a tree's match");
 }
 
-/// With a hash index and no event blocks, sent prefixes can name any worker on the list.
 #[test]
 fn an_index_that_holds_no_block_is_read_as_no_index() {
     #[derive(Default)]
@@ -97,11 +89,8 @@ fn an_index_that_holds_no_block_is_read_as_no_index() {
     assert_eq!(empty.lookups.load(Ordering::Relaxed), 0, "no lookup made");
 }
 
-/// During the refresh, another decision uses the previous table for the duration of one read
-/// without waiting.
 #[test]
 fn a_decision_that_meets_a_table_being_read_decides_by_the_one_that_stands() {
-    /// Run `met` once when the refresh asks the host for its index.
     struct Meets {
         index: Arc<ChainIndex>,
         tree: Arc<TokenTree>,
@@ -151,8 +140,6 @@ fn a_decision_that_meets_a_table_being_read_decides_by_the_one_that_stands() {
     assert!(met.tree.is_some(), "inside the tree");
 }
 
-/// In tree mode, a sent-prefix reader with no stage reading event holders gets no fallback
-/// to the index if the host supplies no key or lends no tree.
 #[test]
 fn a_reader_of_sent_prefixes_alone_is_decided_in_the_token_tree_beside_an_index() {
     let (affinity, index, _tree) = lending_whenever();
@@ -186,13 +173,10 @@ fn a_reader_of_sent_prefixes_alone_is_decided_in_the_token_tree_beside_an_index(
     assert_eq!(by_index.tree, None, "no tree's match under the index");
 }
 
-/// A tree-only reader gets no warming row even without a key or lent tree. A warming row
-/// would turn every tree hit into a warm-up miss because tree holders carry no index blocks.
 #[test]
 fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
     use crate::document::spec::{AffinitySource, ScoreSpec};
 
-    // Take every miss for a warming worker and divert no hit.
     let spec = |alone: bool| {
         let stage = WarmupSliceParams {
             weight: 8.0,
@@ -250,7 +234,6 @@ fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
     assert_eq!(placed(&alone), 0, "the worker the tree names");
     let unnamed = alone.decide(&request(&hashes, 7, NOW), None);
     assert_eq!(unnamed, Some(Named::default()));
-    // The index still holds worker 0's prompt even though this host lends no tree.
     let (unlent, _, held) = hosted(true);
     store(&held.expect("the host's index"), 0, &hashes_of(&hashes));
     let bare = Bed::new(unlent, spec(true), 2);
@@ -268,8 +251,6 @@ fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
     assert_eq!(placed(&events), 0, "the index's holder is a hit");
 }
 
-/// In tree mode a scorer, filter or picker can require event holders even beside a predictor-only
-/// prefix stage. Only scorers determine `reads_sent_alone_for`.
 #[test]
 fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sent_prefixes() {
     use crate::{
@@ -282,7 +263,6 @@ fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sen
         stages::{lifecycle::Lifecycle, registry::StageRegistry},
     };
 
-    /// Without the lookup, a filter that kept only holders would reject every worker.
     #[derive(Debug)]
     struct ReadsHolders;
     fn declared() -> Needs {
@@ -359,8 +339,6 @@ fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sen
     assert_eq!(by_index.tree, None, "no tree's match under the index");
 }
 
-/// In tree mode with no event blocks, these single requests with named rows bypass the record.
-/// A host must lend trees for the holders that classic tree routing finds in its own trees.
 #[test]
 fn a_host_that_lends_no_tree_is_named_no_holder_for_a_single_request() {
     let (affinity, _, _) = hosted(true);
@@ -376,8 +354,6 @@ fn a_host_that_lends_no_tree_is_named_no_holder_for_a_single_request() {
     assert_eq!(record.predictor.read().len(), 0, "nothing is written");
 }
 
-/// The decision gets the unchanged request without querying the host. When no binding reads
-/// affinity, the list keeps no table.
 #[test]
 fn a_profile_that_reads_no_affinity_is_named_no_row() {
     let (affinity, host, _) = hosted(true);

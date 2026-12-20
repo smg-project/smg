@@ -1,9 +1,5 @@
-//! Rule "admitted work never passes a rate limit in any window": checked once
-//! per cell from the rate-limit counters over the script's span and from every
-//! sliding window of routed answers' monotonic `[sent_at, ended_at]` intervals.
-
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     time::Duration,
 };
@@ -13,8 +9,9 @@ use serde_json::Value;
 
 use super::{bound_admissions, counted, CHAT};
 use crate::{
-    cell::{Cell, Loaded, SendStep, Step},
+    cell::{request_id_headers, Cell, Kill, Loaded, SendStep, Step},
     metrics::{self, Sample},
+    receipts::{is_acceptable_inbound_id, REQUEST_ID_HEADER},
     script::{send::request_body, Seen, SpecEdit},
 };
 
@@ -23,15 +20,6 @@ const HTTP_RATE_LIMIT: &str = "smg_http_rate_limit_total";
 const HOSTS: &str = "smg_policy_hosts";
 const DEFAULT_TENANT_HEADER: &str = "x-smg-tenant-id";
 const OWN_REQUEST_ID_HEADER: &str = "x-smg-request-id";
-/// Matches the default `request_id_headers` in `model_gateway/src/server.rs`.
-const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
-    "x-request-id",
-    "x-correlation-id",
-    "x-trace-id",
-    "request-id",
-];
-/// Matches `MAX_INBOUND_REQUEST_ID_LEN` in `model_gateway/src/middleware/request_id.rs`.
-const MAX_INBOUND_REQUEST_ID_LEN: usize = 128;
 const MINUTE_SECS: f64 = 60.0;
 /// Matches `SLACK` in `crates/grand_central/src/engine/framework/limits/mod.rs`.
 const LIMIT_SLACK: f64 = 1.0 + 4096.0 * f64::EPSILON;
@@ -40,14 +28,23 @@ struct TenantConfig<'a> {
     header: Option<&'a str>,
     restates_request_id: bool,
     request_id_headers: Vec<String>,
+    sent_ids: HashMap<(&'a str, u32), &'a str>,
 }
 
 impl<'a> TenantConfig<'a> {
-    fn new(args: &'a [String], spec: &Value) -> Self {
+    fn new(args: &'a [String], spec: &Value, seen: &'a Seen) -> Self {
+        let sent_ids = seen
+            .receipts
+            .sent
+            .iter()
+            .filter(|sent| sent.to.is_none())
+            .map(|sent| ((sent.send.as_str(), sent.number), sent.id.as_str()))
+            .collect();
         Self {
             header: trusted_tenant_header(args),
             restates_request_id: spec_restates_request_id(spec),
             request_id_headers: request_id_headers(args),
+            sent_ids,
         }
     }
 }
@@ -145,7 +142,6 @@ struct WindowExcess {
     window: Duration,
 }
 
-/// Maximum requests a policy token bucket can admit inside `window_secs`.
 pub(crate) fn max_admitted(rpm: u64, share: f64, burst_s: u64, window_secs: f64) -> u64 {
     let whole = (rpm as f64) * share * LIMIT_SLACK;
     let bucket = if burst_s >= 60 {
@@ -163,9 +159,6 @@ fn max_admitted_gateway(capacity: u64, rate_per_sec: u64, window_secs: f64) -> u
         .floor() as u64
 }
 
-/// Checks policy and gateway request rate limits for a loaded cell, using the
-/// startup spec for standalone request-ID restatement and per-edit intervals
-/// across any accepted `spec` steps.
 pub(crate) fn check_loaded(
     cell: &Loaded,
     seen: &Seen,
@@ -194,8 +187,6 @@ pub(crate) fn check_loaded(
     )
 }
 
-/// Checks policy and gateway request rate limits against the metrics page(s)
-/// and every sliding window of routed answers for a single spec.
 #[cfg(test)]
 pub(crate) fn check(
     cell: &Cell,
@@ -243,7 +234,7 @@ fn check_with_specs(
         })
         .collect();
     let gw_limit = gateway_rate_limit(&cell.gateway.args);
-    let tenant_cfg = TenantConfig::new(&cell.gateway.args, initial_spec);
+    let tenant_cfg = TenantConfig::new(&cell.gateway.args, initial_spec, seen);
     if accepted_edits.is_empty() {
         let policy_limits = policy_rate_limits(initial_spec);
         if policy_limits.is_empty() && gw_limit.is_none() {
@@ -251,7 +242,9 @@ fn check_with_specs(
         }
         let all_steps = 0..cell.script.len();
         let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
-        let (combined, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
+        let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
+        let routed = |steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill);
+        let by_process: Vec<_> = steps_by_process(cell).into_iter().map(routed).collect();
         for limit in &policy_limits {
             check_policy_limit(
                 limit,
@@ -259,7 +252,7 @@ fn check_with_specs(
                 window,
                 controller,
                 &traffic,
-                &combined,
+                &by_process,
                 &by_gateway,
                 &mut findings,
             );
@@ -611,7 +604,6 @@ fn check_unchanged_run(
     run_end: usize,
     findings: &mut Vec<String>,
 ) {
-    // Check cross-edit counter deltas over every spanning sub-range of the unchanged run.
     for l in run_start..run_end {
         for r in (l + 1)..=run_end {
             let Some(passed) = passed_delta(intervals, limit, l, r) else {
@@ -738,8 +730,8 @@ fn check_pooled_windows(
 
 fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
     /// Matches the four kind amounts of `AdmissionRateLimit::amounts` in
-    /// `crates/grand_central/src/document/spec.rs`: stating any one makes
-    /// `Limit::with_kinds` set the `by_kind` that `Limit::succeed` compares.
+    /// `crates/grand_central/src/document/spec.rs`: stating any one makes `Limit::with_kinds` set
+    /// the `by_kind` that `Limit::succeed` compares.
     const KIND_FIELDS: [&str; 4] = [
         "output_tokens_per_minute",
         "uncached_tokens_per_minute",
@@ -852,7 +844,7 @@ fn check_policy_limit(
     window: Duration,
     controller: Option<(&str, &[Sample])>,
     traffic: &ScriptTraffic,
-    combined: &Routed,
+    by_process: &[(Routed, BTreeMap<String, Routed>)],
     by_gateway: &BTreeMap<String, Routed>,
     findings: &mut Vec<String>,
 ) {
@@ -912,11 +904,21 @@ fn check_policy_limit(
             }
             if limit.all_bindings {
                 if all_gw_zero {
-                    check_policy_windows(limit, None, ctl_page, 1.0, combined, "", findings);
-                } else if reported_zero_admissions(ctl_page, limit) {
+                    // Each process decided what was sent under it; only the last has left a page.
+                    for (back, (routed, _)) in by_process[1..].iter().rev().enumerate() {
+                        let page = if back == 0 { ctl_page } else { &[] };
+                        check_policy_windows(limit, None, page, 1.0, routed, "", findings);
+                    }
+                }
+                // With no controller a gateway decides alone, as under one that passed none.
+                let alone = !all_gw_zero
+                    && by_process.len() == 2
+                    && reported_zero_admissions(ctl_page, limit);
+                let own = if alone { by_gateway } else { &by_process[0].1 };
+                if !own.is_empty() {
                     for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
                         if let Some(share) = gw_share {
-                            let routed = by_gateway.get(gw_name).unwrap_or(&empty);
+                            let routed = own.get(gw_name).unwrap_or(&empty);
                             check_policy_windows(
                                 limit, None, gw_page, share, routed, &prefix, findings,
                             );
@@ -956,6 +958,23 @@ fn check_policy_limit(
             }
         }
     }
+}
+
+fn steps_by_process(cell: &Cell) -> Vec<Vec<usize>> {
+    let (leader, mut by, mut under) = (cell.leader(), vec![Vec::new(); 2], 1);
+    for (index, step) in cell.script.iter().enumerate() {
+        match step {
+            Step::Kill(Kill::Process(name)) if leader == Some(name.as_str()) => under = 0,
+            Step::Restart(name) if leader == Some(name.as_str()) => {
+                by.push(Vec::new());
+                under = by.len() - 1;
+            }
+            Step::Pause(name) if leader == Some(name.as_str()) => under = 0,
+            Step::Resume(name) if leader == Some(name.as_str()) => under = by.len() - 1,
+            _ => by[under].push(index),
+        }
+    }
+    by
 }
 
 fn push_unique(findings: &mut Vec<String>, message: String) {
@@ -1256,7 +1275,7 @@ fn script_traffic(
 
 fn routed_intervals(
     cell: &Cell,
-    steps: Range<usize>,
+    steps: impl IntoIterator<Item = usize>,
     seen: &Seen,
     tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
@@ -1302,6 +1321,8 @@ enum EffectiveHeader {
     Value(String),
     /// Ephemeral `127.0.0.1:<port>` added by HTTP/1 `Host` for gateway `via`.
     DefaultHost(String),
+    /// Unique `x-request-id` injected by `script::send` when `Seen.receipts` was not populated.
+    GeneratedRequestId(usize, u32),
 }
 
 fn request_tenant(
@@ -1316,7 +1337,8 @@ fn request_tenant(
         return "ip".to_string();
     };
     let first_id = cfg.request_id_headers.iter().find_map(|name| {
-        effective_header(send, name, via, number, fill).map(|value| (name.as_str(), value))
+        effective_header(send, step_index, name, via, number, &cfg.sent_ids, fill)
+            .map(|value| (name.as_str(), value))
     });
     if header.eq_ignore_ascii_case(OWN_REQUEST_ID_HEADER) && cfg.restates_request_id {
         return inbound_id_tenant(first_id.map(|(_, value)| value), step_index, number);
@@ -1324,8 +1346,9 @@ fn request_tenant(
     if let Some((_, value)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
         return inbound_id_tenant(Some(value), step_index, number);
     }
-    match effective_header(send, header, via, number, fill) {
+    match effective_header(send, step_index, header, via, number, &cfg.sent_ids, fill) {
         Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
+        Some(EffectiveHeader::GeneratedRequestId(step, num)) => format!("generated:{step}:{num}"),
         // Mirrors `extract_trusted_tenant_id` in `model_gateway/src/middleware/tenant_resolution.rs`:
         // non-ASCII values fail `HeaderValue::to_str()` and fall back to IP.
         Some(EffectiveHeader::Value(value)) => HeaderValue::from_bytes(value.as_bytes())
@@ -1342,6 +1365,7 @@ fn request_tenant(
 fn inbound_id_tenant(value: Option<EffectiveHeader>, step_index: usize, number: u32) -> String {
     match value {
         Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
+        Some(EffectiveHeader::GeneratedRequestId(step, num)) => format!("generated:{step}:{num}"),
         Some(EffectiveHeader::Value(value)) if is_acceptable_inbound_id(&value) => {
             format!("header:{value}")
         }
@@ -1349,13 +1373,13 @@ fn inbound_id_tenant(value: Option<EffectiveHeader>, step_index: usize, number: 
     }
 }
 
-/// Resolves the HTTP/1 header value the gateway observes, including defaults
-/// added by `script::send`, `reqwest` and `hyper`, with HTTP/1 OWS stripped.
 fn effective_header(
     send: &SendStep,
+    step_index: usize,
     header: &str,
     via: Option<&str>,
     number: u32,
+    sent_ids: &HashMap<(&str, u32), &str>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> Option<EffectiveHeader> {
     if header.eq_ignore_ascii_case("content-length")
@@ -1366,6 +1390,12 @@ fn effective_header(
     if let Some(raw) = header_raw(send, header) {
         let filled = fill(raw, number);
         return Some(EffectiveHeader::Value(trim_http_ows(&filled).to_string()));
+    }
+    if header.eq_ignore_ascii_case(REQUEST_ID_HEADER) {
+        return Some(match sent_ids.get(&(send.name.as_str(), number)) {
+            Some(&id) => EffectiveHeader::Value(trim_http_ows(id).to_string()),
+            None => EffectiveHeader::GeneratedRequestId(step_index, number),
+        });
     }
     if header.eq_ignore_ascii_case("content-type") {
         return Some(EffectiveHeader::Value("application/json".to_string()));
@@ -1406,39 +1436,6 @@ fn spec_restates_request_id(spec: &Value) -> bool {
         .flatten()
         .filter_map(|binding| binding["sessions"].as_str())
         .any(|name| spec["sessions"][name]["issue_session_id"].as_bool() == Some(true))
-}
-
-/// Matches `is_acceptable_inbound_id` in `model_gateway/src/middleware/request_id.rs`.
-fn is_acceptable_inbound_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_INBOUND_REQUEST_ID_LEN
-        && value.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
-}
-
-fn request_id_headers(args: &[String]) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut iter = args.iter().peekable();
-    while let Some(arg) = iter.next() {
-        if arg == "--request-id-headers" {
-            while let Some(next) = iter.peek() {
-                if next.starts_with('-') {
-                    break;
-                }
-                found.push((*next).clone());
-                iter.next();
-            }
-        } else if let Some(rest) = arg.strip_prefix("--request-id-headers=") {
-            found.push(rest.to_string());
-        }
-    }
-    if found.is_empty() {
-        DEFAULT_REQUEST_ID_HEADERS
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect()
-    } else {
-        found
-    }
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

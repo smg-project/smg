@@ -93,7 +93,6 @@ fn gateway_config(protection: bool, waiting: Option<usize>, token: Option<f64>) 
     }
 }
 
-/// The gateway defaults enable protection on both signals.
 #[test]
 fn protection_is_on_by_default_on_both_signals() {
     let thresholds = RouterConfig::default().worker_overload_thresholds();
@@ -108,8 +107,6 @@ fn protection_is_on_by_default_on_both_signals() {
     assert!(!RouterConfig::default().worker_overload_shed);
 }
 
-/// Explicit thresholds replace the defaults; disabling protection switches
-/// both signals off whatever the thresholds say.
 #[test]
 fn explicit_thresholds_replace_the_defaults_and_disabling_wins() {
     let thresholds = |config: RouterConfig| config.worker_overload_thresholds().unwrap_or_default();
@@ -130,10 +127,6 @@ fn explicit_thresholds_replace_the_defaults_and_disabling_wins() {
     assert_eq!(off, Some(OverloadThresholds::default()));
 }
 
-/// Where Grand Central decides, the gateway builds its workers with no
-/// threshold, with a supplied document or with the flags' own: the
-/// document's load limits judge overload. With the option off the workers
-/// carry the flags' thresholds.
 #[test]
 fn under_grand_central_the_workers_carry_no_threshold() {
     let under = |grand_central: bool, supplied: bool| RouterConfig {
@@ -164,7 +157,6 @@ fn under_grand_central_the_workers_carry_no_threshold() {
     );
 }
 
-/// Each liveness budget comes from its own field.
 #[test]
 fn each_liveness_budget_reads_its_own_field() {
     let config = RouterConfig {
@@ -193,7 +185,6 @@ fn each_liveness_budget_reads_its_own_field() {
     );
 }
 
-/// Each setting of the worker-directed clients comes from its own field.
 #[test]
 fn each_http_client_setting_reads_its_own_field() {
     let config = RouterConfig {
@@ -238,7 +229,6 @@ fn entry_lives_exactly_as_long_as_worker_handles() {
         "last worker drop releases the entry"
     );
 
-    // The dead entry cannot be upgraded, so the next get rebuilds.
     let rebuilt = cache
         .get(&HttpPoolConfig::default(), false)
         .expect("client");

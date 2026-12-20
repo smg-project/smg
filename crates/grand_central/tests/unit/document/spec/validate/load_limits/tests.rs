@@ -1,5 +1,3 @@
-//! `Admitted::holds()` reports whether any admission keeps bookings. Only `enforce` holds requests.
-
 use serde_json::{json, Value};
 
 use super::SECOND_TALLY;
@@ -11,7 +9,6 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
-/// The scheduler defaults to `count-only`.
 fn admitting(mut document: PolicySpec, load_limits: Value) -> PolicySpec {
     let written = json!({
         "load_limits": load_limits,
@@ -39,7 +36,6 @@ fn single() -> PolicySpec {
     PolicySpec::preset("round_robin").expect("a built-in preset")
 }
 
-/// The limit applies per worker.
 fn sends() -> Value {
     json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] })
 }
@@ -57,7 +53,6 @@ fn lacks(document: &PolicySpec) -> (String, &'static str) {
     }
 }
 
-/// A worker's report can clear sends to it. Counting sent tokens also requires the prompt size.
 #[test]
 fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read() {
     let mut plain = single();
@@ -76,7 +71,6 @@ fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read(
     assert!(sized.needs().loads && sized.needs().prompt_size);
 }
 
-/// Unbound admissions still undergo shape checks but require no host support for `enforce`.
 #[test]
 fn an_admission_that_no_binding_names_is_off_and_builds_nothing() {
     let mut unnamed = admitting(single(), sends());
@@ -107,7 +101,6 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
 
-/// These `epd` limits apply to the prefill and decode workers just as in `pd-pair`.
 #[test]
 fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
@@ -128,7 +121,6 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     let admitted = held.engine().admitted().expect("an admission is on");
     assert!(admitted.has_load_limits() && admitted.holds());
 
-    // On every plan, a bound `enforce` scheduler requires a host that can hold requests.
     let Err(refused) = validated(&enforce) else {
         panic!("a host that holds no request takes `enforce`");
     };
@@ -153,10 +145,8 @@ fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
     assert!(taken.needs().loads, "a load limit reads the reports");
 }
 
-/// Reports supply the limits' signals. No stage here reads signals, so no extra cells are needed.
 #[test]
 fn a_load_limit_that_names_a_signal_is_built() {
-    // Even with a signal-only limit, the scheduler needs a limit with a `sent.` metric.
     let declare = |mut document: PolicySpec| {
         let held = SignalSpec {
             unit: "tokens".into(),
@@ -190,7 +180,6 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
     });
-    // Encode limits only gate on reports. Load limits have no count of encoder sends.
     let three_sided = admitting(presets.expect("presets"), sides);
     assert_eq!(
         lacks(&three_sided),
@@ -200,8 +189,7 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         )
     );
 
-    // Both modes count local sends in full against the host's share of the capacity left
-    // after reported load. Applying a fixed share below 1 requires a booking even in `count-only`.
+    // Applying a fixed share below 1 requires a booking even in `count-only`.
     let mut shared = on.clone();
     for admission in shared.admissions.values_mut() {
         admission.share = 0.5;
@@ -214,16 +202,13 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     assert!(books(&shared), "count-only at a share under 1");
     assert!(!books(&on), "count-only at the whole share");
 
-    // Load limits count only workers matching the binding's labels.
     let mut labelled = on;
     labelled.view.labels = vec!["tier=gold".to_owned()];
     labelled.bindings[0].labels = vec!["tier=gold".to_owned()];
     let built = validated(&labelled).expect("in this build");
     assert!(built.engine().admitted().is_some());
 
-    // Bindings of one scheduled admission share the first binding's send count per side.
     // Even across models, `sent_ttl_ms` and `sent_report_delay_ms` must match on shared sides.
-    // A profile can set either only if one of its stages reads the count.
     let presets = PolicySpec::preset("least_load").expect("a built-in preset");
     let mut two = admitting(presets, sends());
     let mut slow = two.profiles["least_load"].clone();
@@ -250,7 +235,6 @@ fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
     document
 }
 
-/// Rate limits alone need no reports or priority. The share scales each budget here.
 #[test]
 fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
@@ -282,7 +266,6 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
         "half of eight requests a minute"
     );
 
-    // The default key is the tenant: its host states each request's.
     let tokens = json!([{ "tokens_per_minute": 1000 }]);
     let catalog = StageRegistry::builtin().stating_tenants();
     let sized = AppliedSpec::validate_in(&limiting(single(), tokens, 1.0), &catalog, &[]);
@@ -297,7 +280,6 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
         "a limit by tenant reads each request's tenant"
     );
 
-    // Rate limits count no sends, so even `untold` picks need no separate send count here.
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
     let mut kept = limiting(single(), requests, 1.0);
     let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
@@ -315,10 +297,8 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     );
 }
 
-/// Apply `burst_s` after adding token kinds, whose buckets start at the full 60-second default.
 #[test]
 fn a_limit_is_built_with_its_documents_seconds_of_burst() {
-    // At half share, each second of burst covers five requests or five one-token charges here.
     let rows = [
         (json!({ "requests_per_minute": 600, "burst_s": 2 }), 0, 10),
         (json!({ "requests_per_minute": 600, "burst_s": 60 }), 0, 300),
@@ -342,7 +322,6 @@ fn a_limit_is_built_with_its_documents_seconds_of_burst() {
     }
 }
 
-/// Under `epd`, an encode request's rate charge is due at its first decision, as for a pair.
 #[test]
 fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
     let mut both = admitting(single(), sends());
@@ -370,11 +349,8 @@ fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
     assert!(admitted.is_some_and(|admitted| admitted.has_limits() && !admitted.has_load_limits()));
 }
 
-/// A pick hidden from the profile by an `untold` rule may be sent after the spec drops that rule.
 #[test]
 fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
-    // Add the `untold` count to the side's count. Keep one per pool, TTL and report delay
-    // even without the rule. It counts whole prompts because no stage supplied a cache estimate.
     let keeps = |mut document: PolicySpec, binding: usize| {
         let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
         document.view.headers = vec!["x-session-id".to_owned()];
@@ -412,13 +388,11 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
     assert_eq!(own_counts(&keeps(pair, 0)), 2, "one count a pool");
 }
 
-/// The admission's first binding sets the `single` or `prefill` floor via that side's profile.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
-    // For `sent.uncached_tokens`, estimate the remainder for requests and subtract the
-    // worker's cached tokens for sends. Apply the `mean_prefill_tokens` floor (default 1,024)
-    // to both, then cap at the prompt size.
+    // Apply the `mean_prefill_tokens` floor (default 1,024) to requests and sends, then cap at the
+    // prompt size.
     let left = || json!({ "single": [{ "limit": 4000, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let load_limits_of = |applied: &AppliedSpec| {
         let admitted = applied.engine().admitted();
@@ -462,7 +436,6 @@ fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
     assert!(!whole.engine().credits_a_remainder());
 }
 
-/// On decode, `sent.uncached_tokens` shares the `sent.tokens` count because decode does no prefill.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {
@@ -503,4 +476,155 @@ fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {
     let load_limits = load_limits_of(&both);
     assert!(load_limits.sized());
     assert_eq!(load_limits.left(4_096, 4_096), 2_048, "the prefills' floor");
+}
+
+#[test]
+fn sent_settings_are_accepted_when_only_a_bound_load_limit_reads_sends() {
+    let least_requests: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": [
+                    "healthy",
+                    "not-overloaded",
+                    { "has-room": { "used": { "candidate.in_flight": 1 }, "capacity_per_worker": 4 } }
+                ],
+                "score": ["least-requests"],
+                "pick": "best",
+                "sent_report_delay_ms": 50
+            }
+        },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 4,
+                        "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
+                    }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 16, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "gate" }]
+    }))
+    .expect("a well-formed document");
+    let built = validated(&least_requests).expect("bound load limit reads sent.requests");
+    assert_eq!(built.engine().sent_credits.len(), 1);
+    assert_eq!(
+        built.engine().sent_credits[0].settings.report_delay_ms,
+        Some(50)
+    );
+
+    for (metric, ttl, delay) in [
+        ("sent.requests", Some(5_000), None),
+        ("sent.tokens", None, Some(25)),
+        ("sent.uncached_tokens", Some(5_000), Some(25)),
+    ] {
+        let mut doc = admitting(
+            single(),
+            json!({ "single": [{ "limit": 4000, "metrics": [{ "name": metric }] }] }),
+        );
+        let profile = doc.profiles.get_mut("round_robin").expect("the profile");
+        profile.sent_ttl_ms = ttl;
+        profile.sent_report_delay_ms = delay;
+        let built = validated(&doc).unwrap_or_else(|err| panic!("{metric}: {err}"));
+        assert_eq!(built.engine().sent_credits.len(), 1, "{metric}");
+        assert_eq!(
+            built.engine().sent_credits[0].settings.ttl_ms,
+            ttl,
+            "{metric}"
+        );
+        assert_eq!(
+            built.engine().sent_credits[0].settings.report_delay_ms,
+            delay,
+            "{metric}"
+        );
+    }
+
+    let pair: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p": { "pick": "round-robin", "sent_report_delay_ms": 40 },
+            "d": { "pick": "round-robin" }
+        },
+        "bindings": [{ "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" } }]
+    }))
+    .expect("a well-formed document");
+    let prefill_sends =
+        json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
+    let built = validated(&admitting(pair, prefill_sends)).expect("prefill load limit reads sends");
+    assert_eq!(
+        built.engine().sent_credits[0].settings.report_delay_ms,
+        Some(40)
+    );
+}
+
+#[test]
+fn sent_settings_are_still_refused_when_no_stage_or_bound_load_limit_reads_sends() {
+    let refused_path = |doc: &PolicySpec| match validated(doc) {
+        Err(SpecError::BadField { path, .. }) => path,
+        Err(other) => panic!("expected BadField, got {other:?}"),
+        Ok(_) => panic!("expected refusal"),
+    };
+
+    let mut reports_only = single();
+    reports_only.generation = 1;
+    reports_only
+        .profiles
+        .get_mut("round_robin")
+        .expect("the profile")
+        .sent_report_delay_ms = Some(50);
+    let gate: Admission = serde_json::from_value(json!({
+        "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "load.running" }] }] }
+    }))
+    .expect("a well-formed admission");
+    reports_only.admissions.insert("gate".to_owned(), gate);
+    reports_only.bindings[0].admission = Some("gate".to_owned());
+    assert_eq!(
+        refused_path(&reports_only),
+        "profiles.round_robin.sent_report_delay_ms"
+    );
+
+    let mut in_flight = admitting(
+        single(),
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }] }),
+    );
+    in_flight
+        .profiles
+        .get_mut("round_robin")
+        .expect("the profile")
+        .sent_report_delay_ms = Some(50);
+    assert_eq!(
+        refused_path(&in_flight),
+        "profiles.round_robin.sent_report_delay_ms"
+    );
+
+    let mut unbound = admitting(single(), sends());
+    unbound.bindings[0].admission = None;
+    unbound
+        .profiles
+        .get_mut("round_robin")
+        .expect("the profile")
+        .sent_ttl_ms = Some(5_000);
+    assert_eq!(refused_path(&unbound), "profiles.round_robin.sent_ttl_ms");
+
+    let pair: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p": { "pick": "round-robin" },
+            "d": { "pick": "round-robin", "sent_report_delay_ms": 40 }
+        },
+        "bindings": [{ "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" } }]
+    }))
+    .expect("a well-formed document");
+    let prefill_sends =
+        json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
+    assert_eq!(
+        refused_path(&admitting(pair, prefill_sends)),
+        "profiles.d.sent_report_delay_ms"
+    );
 }

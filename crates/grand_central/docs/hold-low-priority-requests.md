@@ -619,9 +619,9 @@ Under a controller, the controller pushes a changed spec, and no gateway restart
 
 Three things skew the `count-only` counts:
 
-- `share` is the part of each worker's ceiling that one gateway may use, and [Several gateways](#several-gateways) explains it.
+- `share` is one gateway's part of each worker's ceiling: see [Several gateways](#several-gateways).
   At the whole `share`, requests that arrive together each find the same workers with capacity, so `would-hold` reads low under a burst.
-  Without a mesh or router selector, `auto` reads the whole.
+  A controller judges at the whole; so does `auto` with no controller, mesh or `--router-selector`.
 - No request waits under `count-only`, so a request that finds a worker with capacity counts as `passed`.
   Under `enforce` it would wait behind a request already held for its model.
 - Work that `enforce` would have held stays on the workers, and keeps them overloaded for longer.
@@ -662,7 +662,8 @@ Under `enforce` they work with a hold like this:
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
 | The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
-| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | It stays, after the hold: a request whose turn has come waits for a prefill slot like any other. |
+| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
+| The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
 A gateway alone refuses a spec whose `enforce` schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
 That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
@@ -670,7 +671,16 @@ Under a controller a scheduler's cap counts for all the gateways, so no gateway 
 Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
 It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
 
-A request whose turn has come can wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
+Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
+It refuses them under a controller too, where the gateway states `--policy-spec`.
+In the spec, write the cap as a load limit of the `prefill` role on `sent.requests`, and the wait as a queue of that admission's scheduler.
+
+That load limit is not a strict cap on the requests in flight.
+`sent.requests` counts a send until its request ends or its worker's report states it, so more requests than the limit can prefill on one worker at once.
+[Load limits](#load-limits) shows how a `load.` name beside it counts the work a report states.
+Where the cap must be strict, keep the three flags and state no `--policy-spec`.
+
+Under a controller with no `--policy-spec`, a request whose turn has come can still wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
 That limit is off unless its flag is above zero, and it counts the requests in flight on each prefill worker.
 
 ## Several gateways
@@ -681,8 +691,11 @@ With no controller, each gateway keeps its own hold and its own view of the work
 Under `auto` a gateway with a mesh or a router selector under Kubernetes discovery (`--router-selector`) takes one part in as many as there are gateways.
 It counts the Ready pods under its selector, or without one its mesh's members once per address.
 Gateways outside the selector that share the workers are not counted: there, write `share` as a number.
-Any other gateway takes the whole: set its `share` to one over the number of gateways, or together they can take a worker to that many times its ceiling.
-The scheduler's cap then bounds each gateway, not all of them together.
+
+Any other gateway with no controller takes the whole.
+Set its `share` to one over the number of gateways, or together they can take a worker to that many times its ceiling.
+
+With no controller, the scheduler's cap bounds each gateway, not all of them together: `share` parts each worker's ceiling, never the cap.
 
 With `share` under 1 a gateway keeps to its part of each worker.
 It counts its own requests on a worker divided by the share, beside the work of others that the worker's report states.
@@ -755,7 +768,7 @@ It writes one warning for each worker that states no running window under `limit
 | Requests end sooner than reports come. | Sends can outlast requests when the host reports no end or the profile sets `sent_ttl_ms`. For HTTP workers, shorten `--load-monitor-interval`. |
 | A load limit adds `load.running` to `sent.requests`, and requests end sooner than reports come. | `load.running` still counts requests that ended since its report, beside `sent.requests` for those in flight: about twice the requests in service, more as load falls. Find the limit under `count-only`. |
 | A load limit's ratio reads over 1. | Under `count-only`, the default, no request waits: each is placed and counted. Under `enforce` only the bands that a queue takes are checked: every other request is sent and counted. |
-| A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag, where a stage reads the tally. |
+| A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag. |
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests wait needlessly. |
 | One worker fills while others have capacity. | A load limit says whether a request waits, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
 | Requests for higher queues keep arriving, and the lowest band never gets its turn. | The queue's `timeout_ms` bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's queue lets the queue's first request go ahead. |

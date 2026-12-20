@@ -1,5 +1,3 @@
-//! A host's own policy stages through the context built at startup.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::http::{HeaderMap, HeaderValue};
@@ -38,13 +36,9 @@ const WORKERS: [&str; 3] = [
     "http://worker-2.invalid:8000",
     "http://worker-3.invalid:8000",
 ];
-/// The one worker the host's stage keeps.
 const KEPT: &str = WORKERS[1];
-/// The host's stage, as its table and its document name it.
 const STAGE: &str = "keeps-one";
 
-/// A host's own stage: of a request's candidates it keeps the worker at
-/// [`KEPT`] alone.
 #[derive(Debug)]
 struct KeepsOne;
 
@@ -58,7 +52,6 @@ impl Filter for KeepsOne {
     }
 }
 
-/// The table of a host: the stock stages and its own.
 fn host_stages() -> StageRegistry {
     let mut stages = StageRegistry::builtin();
     stages
@@ -67,9 +60,6 @@ fn host_stages() -> StageRegistry {
     stages
 }
 
-/// A gateway that runs Grand Central under a supplied document. Its
-/// one profile filters by the host's stage and picks at random among the
-/// workers the stage kept.
 fn configuration() -> RouterConfig {
     let document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -84,8 +74,6 @@ fn configuration() -> RouterConfig {
     }
 }
 
-/// The start of a gateway of `config` over what `host` added, where the
-/// start is refused: the words it ends with.
 async fn refusal(config: RouterConfig, host: Extensions) -> String {
     build_app_context(&ServerConfig::minimal(config), host)
         .await
@@ -109,10 +97,6 @@ fn register_workers(app: &AppContext) {
     }
 }
 
-/// A host registers a stage of its own and its document names it. The
-/// gateway starts, and the engine it started runs the host's stage: every
-/// request lands on the one worker that stage keeps, where a random pick
-/// over the three workers would spread them.
 #[tokio::test]
 async fn a_hosts_stage_named_by_its_document_places_the_gateways_requests() {
     let host = Extensions::new().policy_stages(host_stages());
@@ -136,9 +120,6 @@ async fn a_hosts_stage_named_by_its_document_places_the_gateways_requests() {
     }
 }
 
-/// The same document on a gateway whose host added no table. The stock
-/// table does not hold the stage, and the start ends by the stage's name in
-/// the validator's own words.
 #[tokio::test]
 async fn the_stock_table_refuses_a_document_that_names_a_hosts_stage() {
     let config = configuration();
@@ -151,8 +132,6 @@ async fn the_stock_table_refuses_a_document_that_names_a_hosts_stage() {
     assert!(ended.contains(&format!("{STAGE:?}")), "{ended}");
 }
 
-/// The rank option of the classic policies has no place in a document.
-/// Beside a supplied document the start refuses it by its name.
 #[tokio::test]
 async fn the_rank_option_beside_a_supplied_document_is_refused_by_name() {
     let config = RouterConfig {
@@ -167,9 +146,6 @@ async fn the_rank_option_beside_a_supplied_document_is_refused_by_name() {
     );
 }
 
-/// A refused document ends the start before the gateway reads its storage
-/// hook or opens a store. The hook's file is missing here too, and the
-/// start ends in the document's words.
 #[tokio::test]
 async fn a_refused_document_ends_the_start_ahead_of_the_stores() {
     let dir = tempdir().expect("a temporary directory");
@@ -178,7 +154,6 @@ async fn a_refused_document_ends_the_start_ahead_of_the_stores() {
         storage_hook_wasm_path: Some(hook.to_str().expect("a UTF-8 path").to_owned()),
         ..configuration()
     };
-    // The same configuration under the host's table reaches the hook.
     let host = Extensions::new().policy_stages(host_stages());
     let at_the_hook = refusal(config.clone(), host).await;
     assert!(
@@ -189,11 +164,8 @@ async fn a_refused_document_ends_the_start_ahead_of_the_stores() {
     assert!(ended.starts_with("Grand Central: "), "{ended}");
 }
 
-/// The tenant a spec of these cases matches by, and a request's meta of it.
 const TENANT: &str = "auth:acme";
 
-/// A gateway that runs Grand Central under a supplied spec whose first
-/// binding matches by `matcher`, with its priority scheduler on or off.
 fn matching(matcher: serde_json::Value, scheduler: bool) -> RouterConfig {
     let mut document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -216,7 +188,6 @@ fn matching(matcher: serde_json::Value, scheduler: bool) -> RouterConfig {
     }
 }
 
-/// The two tables a gateway starts over: the stock one, and a host's own.
 fn tables() -> [Extensions; 2] {
     [
         Extensions::new(),
@@ -224,17 +195,12 @@ fn tables() -> [Extensions; 2] {
     ]
 }
 
-/// What the registry of a started gateway states of a request of [`TENANT`].
 fn stated_by(app: &AppContext) -> Stated {
     let meta = RouteRequestMeta::new(TenantKey::new(TENANT));
     let callers = app.policy_registry.callers();
     callers.states(Stated::nothing(), Some(&meta))
 }
 
-/// The gateway's catalog says it states a request's tenant. The start
-/// takes a spec that matches by one, over the stock table and over a
-/// host's own, and the engine it starts is told the tenant of a request
-/// and no band.
 #[tokio::test]
 async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
     for host in tables() {
@@ -248,13 +214,6 @@ async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
     }
 }
 
-/// The gateway starts with a routing key in the view and a sessions rule
-/// and shadow on the long prompts' binding. It accepts the spec over
-/// both the stock table and a host's own. The first binding's shadow is
-/// counted once per long prompt and never for a short one. The start
-/// also takes a target source, read under a profile of the plain hash
-/// ring. A prompt of either size goes to the worker its number counts.
-/// A number past the workers places a long prompt nowhere.
 #[tokio::test]
 async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
     const KEY: &str = "x-smg-routing-key";
@@ -329,7 +288,6 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         { "header": "x-smg-target-worker", "target": true },
     ]);
     for host in tables() {
-        // The number holds a request whose profile is the plain hash ring.
         let ring = serde_json::json!({ "score": ["consistent-hash"], "pick": "best" });
         let config = keyed(named.clone(), ring);
         let app = build_app_context(&ServerConfig::minimal(config), host)
@@ -337,7 +295,6 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
             .expect("the gateway reads the view's target source");
         register_workers(&app);
         let tokens = [7_u32; 8];
-        // The worker a prompt that names `number` goes to, by its address.
         let placed = |prompt: &[u32], number: &'static str| {
             let mut headers = HeaderMap::new();
             headers.insert("x-smg-target-worker", HeaderValue::from_static(number));
@@ -375,17 +332,6 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
     }
 }
 
-/// The gateway lends the engine its hash ring, and the start takes a spec
-/// that holds a profile that reads the ring by a prompt's heads beside a
-/// match on the request, over the stock table and over a host's own. A
-/// long prompt is the ring's binding's: on the model's filled ring it
-/// keeps one worker, placed again and again. A short prompt is the other
-/// binding's, whose random pick spreads it over the workers. A second
-/// profile that reads a ring stands where a request can reach it: the
-/// case of two rules, below, holds one on each of two bindings. One that
-/// no binding of the spec names, where no binding lets a request name its
-/// profile, ends the start by that profile's path, in the validator's
-/// words.
 #[tokio::test]
 async fn the_start_takes_one_ring_profile_beside_a_match() {
     let ringed = |rings: &[&str]| {
@@ -417,8 +363,7 @@ async fn the_start_takes_one_ring_profile_beside_a_match() {
             .await
             .expect("the gateway lends its ring");
         register_workers(&app);
-        // A model's ring follows a registration by one fill of the task
-        // that keeps the rings: until then a head reaches no worker.
+        // The ring is filled once after a registration; until then a head reaches no worker.
         let filled = async {
             while !app
                 .policy_registry
@@ -465,15 +410,6 @@ async fn the_start_takes_one_ring_profile_beside_a_match() {
     }
 }
 
-/// The gateway lends the engine its hash ring and says the sum of the
-/// placing calls, whose requests state a canary profile's own places. So
-/// the start takes a canary profile that reads the ring behind a binding's
-/// own profile that reads none, over the stock table and over a host's
-/// own. The canary takes the requests that carry a header, and places a
-/// prompt by its heads: on the model's filled ring such a request keeps
-/// one worker, placed again and again. A request without the header is
-/// the binding's own profile's, whose random pick spreads it over the
-/// workers.
 #[tokio::test]
 async fn the_start_takes_a_canary_profile_with_a_ring_place_of_its_own() {
     const BY: &str = "x-canary";
@@ -505,8 +441,6 @@ async fn the_start_takes_a_canary_profile_with_a_ring_place_of_its_own() {
             .await
             .expect("the gateway's requests state a canary profile's places");
         register_workers(&app);
-        // A model's ring follows a registration by one fill of the task
-        // that keeps the rings: until then a head reaches no worker.
         let filled = async {
             while !app
                 .policy_registry
@@ -548,16 +482,6 @@ async fn the_start_takes_a_canary_profile_with_a_ring_place_of_its_own() {
     }
 }
 
-/// The gateway lends the engine its hash ring and says the sum of the
-/// placing calls, whose requests state the places of the profile that
-/// decides them. So the start takes two profiles that read the ring by two
-/// rules for one model's requests beside a match on the request, over the
-/// stock table and over a host's own. A long prompt is `ring`'s, which
-/// cuts it at 256 tokens, and a short one is `near`'s, which cuts it at
-/// 16. On the model's filled ring each is placed by its own profile's
-/// head. Short prompts that share their first sixteen tokens keep one
-/// worker, whatever follows those. Long prompts that share no more than
-/// those sixteen spread over the workers.
 #[tokio::test]
 async fn the_start_takes_two_ring_rules_for_one_model_beside_a_match() {
     let document: PolicySpec = serde_json::from_value(serde_json::json!({
@@ -589,8 +513,6 @@ async fn the_start_takes_two_ring_rules_for_one_model_beside_a_match() {
             .await
             .expect("the gateway's requests state the deciding profile's places");
         register_workers(&app);
-        // A model's ring follows a registration by one fill of the task
-        // that keeps the rings: until then a head reaches no worker.
         let filled = async {
             while !app
                 .policy_registry
@@ -601,8 +523,6 @@ async fn the_start_takes_two_ring_rules_for_one_model_beside_a_match() {
         };
         let filled = tokio::time::timeout(Duration::from_secs(10), filled).await;
         assert!(filled.is_ok(), "the rings follow the registration");
-        // Where a prompt of `len` tokens goes: its first sixteen are the
-        // same in every prompt, and `tail` fills the rest.
         let placed = |tail: u32, len: usize| {
             let mut prompt = vec![7_u32; 16];
             prompt.resize(len, tail);
@@ -635,22 +555,8 @@ async fn the_start_takes_two_ring_rules_for_one_model_beside_a_match() {
     }
 }
 
-/// The gateway says the sum of the placing calls, which take the estimate
-/// of each request's uncached tokens themselves. So the start takes a spec
-/// whose binding matches by that estimate, over the stock table and over a
-/// host's own, and the engine it starts reads the estimate off the monitor
-/// of the workers' cache events. While no worker holds a block a prompt is
-/// estimated whole: the first binding's shadow is counted once for a
-/// prompt at its bound, and never for a shorter one. Once a worker's
-/// events store a prompt's first block, the estimate is what lies past
-/// that block. The start takes the field beside a binding that lets a
-/// request name its profile too, and a request that names one is placed
-/// under the binding its estimate names: a prompt at the bound is the
-/// first binding's, whose shadow counts it, and a shorter one is the last
-/// binding's, which takes its name.
 #[tokio::test]
 async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
-    /// The index's block size in tokens, and the first binding's bound.
     const BLOCK: usize = 16;
     const BOUND: usize = 2 * BLOCK;
     let estimating = |named: bool| {
@@ -682,7 +588,6 @@ async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
             ..RouterConfig::default()
         }
     };
-    // Three blocks of tokens.
     let tokens: Vec<u32> = (0..48).collect();
     for host in tables() {
         let app = build_app_context(&ServerConfig::minimal(estimating(false)), host)
@@ -697,8 +602,6 @@ async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
         monitor.set_index(MODEL, Arc::clone(&index));
         monitor.set_block_size(MODEL, BLOCK);
         register_workers(&app);
-        // The count of the first binding's shadow behind a placement of
-        // `prompt`.
         let shadowed = |prompt: &[u32]| {
             let inputs = PlacementInputs {
                 tokens: Some(prompt),
@@ -722,11 +625,8 @@ async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
             });
             counted
         };
-        // No worker holds a block: a prompt is estimated whole.
         assert_eq!(shadowed(&tokens[..BOUND]), 1);
         assert_eq!(shadowed(&tokens[..BOUND - 1]), 1);
-        // A worker's events store the prompt's first block: a prompt is
-        // estimated at what lies past that block.
         let held = KvBlock {
             block_hash: 1,
             token_ids: tokens[..BLOCK].to_vec(),
@@ -750,11 +650,6 @@ async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
         assert_eq!(shadowed(&tokens), 2);
         assert_eq!(shadowed(&tokens[..BOUND + BLOCK - 1]), 2);
     }
-    // The last binding lets a request name its profile. No worker holds a
-    // block, so a prompt is estimated whole: one at the bound is the first
-    // binding's, and a shorter one names its profile under the last. The
-    // name is of a profile that no binding shadows: a shadow decides no
-    // live request.
     let mut named = HeaderMap::new();
     named.insert(PROFILE_HEADER.clone(), HeaderValue::from_static("turns"));
     for host in tables() {
@@ -790,9 +685,6 @@ async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
     }
 }
 
-/// Over either table and with the scheduler on or off, the engine reads
-/// a request's priority header. Only the request in the positive band
-/// has a binding, and the gateway states priority zero for both.
 #[tokio::test]
 async fn the_start_takes_a_band_match_with_the_scheduler_on_or_off() {
     let mut system = HeaderMap::new();
@@ -833,12 +725,8 @@ async fn the_start_takes_a_band_match_with_the_scheduler_on_or_off() {
     }
 }
 
-/// The name of the one admission of these cases' specs.
 const ADMISSION: &str = "low";
 
-/// An admission under `count-only`, with one load limit of four sends a
-/// worker. It holds the bands under zero. It is on where a binding names
-/// it, and off where none does.
 fn admission() -> Admission {
     let admission = serde_json::json!({
         "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
@@ -850,10 +738,6 @@ fn admission() -> Admission {
     serde_json::from_value(admission).expect("an admission")
 }
 
-/// A gateway under a supplied spec whose first binding matches by
-/// `matcher` and which lists one admission: on where `named`, since that
-/// binding names it, and off where no binding does. Its priority
-/// scheduler is off, and its settings name `file`, which does not exist.
 fn admitting(named: bool, matcher: serde_json::Value, file: &str) -> RouterConfig {
     let mut config = matching(matcher, false);
     let document = config.policy_spec.as_mut().expect("a supplied spec");
@@ -867,10 +751,6 @@ fn admitting(named: bool, matcher: serde_json::Value, file: &str) -> RouterConfi
     config
 }
 
-/// A spec may list admissions that no binding names: they are off. The
-/// start takes it, and the engine decides as under the same spec with no
-/// such section: every request lands on the one worker the host's stage
-/// keeps, under both.
 #[tokio::test]
 async fn the_start_takes_admissions_that_are_off_and_decides_as_without_them() {
     let landed = |config: RouterConfig| async move {
@@ -911,9 +791,6 @@ async fn the_start_takes_admissions_that_are_off_and_decides_as_without_them() {
     assert_eq!(landed(listing).await, without);
 }
 
-/// The engine starts under the supplied spec even when the disabled
-/// scheduler's file is missing. A priority match, a named load admission
-/// and an admission left off all keep the spec's own rules.
 #[tokio::test]
 async fn the_start_takes_a_supplied_priority_match_or_admission_without_the_schedulers_file() {
     let folder = tempdir().expect("a folder");
@@ -936,8 +813,6 @@ async fn the_start_takes_a_supplied_priority_match_or_admission_without_the_sche
     }
 }
 
-/// A supplied admission of rate limits alone also starts with the
-/// scheduler's file missing. The gateway states priority zero.
 #[tokio::test]
 async fn the_start_takes_a_supplied_rate_limit_without_the_schedulers_file() {
     let folder = tempdir().expect("a folder");

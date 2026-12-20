@@ -1,10 +1,3 @@
-//! Connection mode detection step.
-//!
-//! Determines whether a worker communicates via HTTP or gRPC, and for HTTP
-//! which version the host speaks to it.
-//! This step only answers "HTTP or gRPC?"; which runtime the worker runs is
-//! the runtime detection's question.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -34,19 +27,12 @@ use crate::{
     worker::{EngineDial, WorkerSpec},
 };
 
-/// Detect the transport and HTTP version. Runtime detection comes later.
-/// Probe a bare address in parallel, preferring HTTP, unless a key is configured.
-/// Then probe gRPC first without the key. A gRPC answer requires an explicit
-/// `grpc://` URL or keyless registration if the host withholds its own key.
-/// Send the key over HTTP only after a keyless probe succeeds on that version.
+/// For a bare address with a key, probe gRPC first without the key, and send the key over HTTP only
+/// after a keyless probe succeeds on that version.
 pub struct DetectConnectionModeStep;
 
-/// How the HTTP probe picks the version the host speaks to a worker.
 enum HttpVersionPolicy {
-    /// `http_pool.http2` was declared, or negotiation does not apply.
     Fixed(bool),
-    /// `upstream_http2` on a cleartext URL: probe HTTP/2 prior knowledge and
-    /// HTTP/1.1 in parallel and prefer HTTP/2.
     Negotiate,
 }
 
@@ -61,9 +47,6 @@ impl HttpVersionPolicy {
     }
 }
 
-/// A reachable HTTP worker: the version it answered, the hot-reloadable cache
-/// slot to keep, any SNI-origin dial base URL paired with an IP-pinned TLS
-/// client, and any live `InferencePool` TLS policy guard.
 struct HttpProbe {
     http2: bool,
     slot: Arc<LazyHttpClient>,
@@ -71,21 +54,16 @@ struct HttpProbe {
     policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
-/// The refusal of a keyed address that names no transport and has a query or a fragment.
 const KEYED_ADDRESS_NEEDS_TRANSPORT: &str = "an address with an API key and a query \
      or fragment must name its transport (http://, https://, or grpc://).";
 
-/// Who the HTTP probe may send the key to.
 #[derive(Clone, Copy)]
 enum KeyTo {
-    /// Any worker that answers: the address names HTTP, or there is no key.
     Any,
-    /// Only a worker an HTTP server answered for without the key, on the same HTTP version:
-    /// the address names no transport.
+    /// Only a worker an HTTP server answered for without the key, on the same HTTP version.
     HttpAnswerer,
 }
 
-/// One health probe on `client`, the key sent only as `key_to` allows.
 async fn reach_http(
     url: &str,
     timeout: u64,
@@ -173,7 +151,6 @@ fn record_http<H: WorkflowHost>(
     context.data.pool_tls_policy_guard = probe.policy_guard;
 }
 
-/// One health probe of the gRPC engine, the key sent only to an explicit `grpc://` URL.
 async fn reach_grpc<H: WorkflowHost>(
     host: &H,
     config: &WorkerSpec,
@@ -209,8 +186,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         let config = &context.data.config;
 
         let url = config.url.clone();
-        // The address as the step's lines and messages write it: a secret in
-        // its userinfo masked.
         let shown = Endpoint::redacted_str(&url);
         debug!(
             "Detecting connection mode for {shown} (timeout: {:?}s, max_attempts: {})",
@@ -243,9 +218,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                 ConnectionMode::Grpc => reach_grpc(host.as_ref(), config, timeout)
                     .await
                     .map(|guard| context.data.pool_tls_policy_guard = guard),
-                // The host binds the ZMQ sockets and the engine dials in, so there is
-                // no endpoint to probe before binding; an explicit ipc:// URL is
-                // taken as reachable.
+                // The host binds the ZMQ sockets and the engine dials in, so there is no endpoint
+                // to probe; an explicit ipc:// URL is taken as reachable.
                 ConnectionMode::Zmq => Ok(()),
             };
 

@@ -1,9 +1,3 @@
-//! `continue_final_message` on the Jinja renderer: the conversation is
-//! rendered with its final message and cut right after that message's text,
-//! as transformers' `apply_chat_template(continue_final_message=True)` does.
-//! The expected strings are what transformers 5.17 renders for the same
-//! templates and messages.
-
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, fs};
@@ -16,8 +10,6 @@ mod tests {
     use serde_json::{json, Value};
     use tempfile::TempDir;
 
-    /// An assistant turn opens with a recipient header the generation prompt
-    /// does not carry.
     const HEADER: &str = r"
 {%- for m in messages -%}
 {%- if m.role == 'assistant' -%}
@@ -28,8 +20,6 @@ mod tests {
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|turn|>assistant' -}}{%- endif -%}";
 
-    /// The generation prompt opens an empty thought block unless thinking is on,
-    /// which no rendered turn has; turns trim their content.
     const THOUGHT: &str = r"
 {%- for m in messages -%}
 {{- '<|turn|>' + m.role + '\n' + (m.content | trim) + '<|end|>\n' -}}
@@ -39,7 +29,6 @@ mod tests {
 {%- if not enable_thinking -%}{{- '<think></think>\n' -}}{%- endif -%}
 {%- endif -%}";
 
-    /// An assistant turn renders its reasoning ahead of the content.
     const REASONING: &str = r"
 {%- for m in messages -%}
 {%- if m.role == 'assistant' -%}
@@ -50,14 +39,12 @@ mod tests {
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
 
-    /// An assistant turn is the generation prompt followed by the content.
     const PLAIN: &str = r"
 {%- for m in messages -%}
 {{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
 
-    /// Content is a string or a list of parts.
     const PARTS: &str = r"
 {%- for m in messages -%}
 {{- '<|' + m.role + '|>' -}}
@@ -68,14 +55,12 @@ mod tests {
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}";
 
-    /// Assistant turns are never rendered; only the generation prompt opens one.
     const NO_ASSISTANT_TURNS: &str = r"
 {%- for m in messages -%}
 {%- if m.role != 'assistant' -%}{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}{%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
 
-    /// Assistant turns render only the text after their reasoning.
     const ANSWER_ONLY: &str = r"
 {%- for m in messages -%}
 {%- set content = m.content.split('</think>')[-1] if m.role == 'assistant' else m.content -%}
@@ -105,13 +90,11 @@ mod tests {
         render(template, messages, false, true, None).unwrap()
     }
 
-    /// A user turn, then `assistant` as the message to continue.
     fn chat(mut assistant: Value) -> Vec<Value> {
         assistant["role"] = json!("assistant");
         vec![json!({"role": "user", "content": "Hi"}), assistant]
     }
 
-    /// The other messages with a generation prompt, then the message's text.
     fn prompt_then_text(template: &str, messages: &[Value], text: &str) -> String {
         let (_, head) = messages.split_last().unwrap();
         render(template, head, true, false, None).unwrap() + text
@@ -123,7 +106,6 @@ mod tests {
             continue_final(HEADER, &chat(json!({"content": "The weather"}))),
             "<|turn|>user<|body|>Hi<|end|><|turn|>assistant<|to|>user<|body|>The weather"
         );
-        // Text the template keeps as written is continued as written.
         assert_eq!(
             continue_final(HEADER, &chat(json!({"content": "Cafe\u{301} 날씨 😀 "}))),
             "<|turn|>user<|body|>Hi<|end|><|turn|>assistant<|to|>user<|body|>Cafe\u{301} 날씨 😀 "
@@ -138,9 +120,8 @@ mod tests {
             render(THOUGHT, &messages, false, true, Some(&thinking_off)).unwrap(),
             "<|turn|>user\nHi<|end|>\n<|turn|>assistant\nThe weather"
         );
-        // A template that trims the content also trims the marker's space, so
-        // the trailing whitespace goes too; with no text that reaches back into
-        // the turn header.
+        // A template that trims the content also trims the marker's space, so the trailing
+        // whitespace goes too.
         assert_eq!(
             continue_final(THOUGHT, &chat(json!({"content": "The weather is "}))),
             "<|turn|>user\nHi<|end|>\n<|turn|>assistant\nThe weather is"
@@ -168,8 +149,6 @@ mod tests {
             continue_final(PLAIN, &messages),
             prompt_then_text(PLAIN, &messages, "The weather")
         );
-        // The cut is at the last marker, so text repeated earlier in the chat or
-        // the marker's own words in the message do not move it.
         let repeated = vec![
             json!({"role": "user", "content": "The weather"}),
             json!({"role": "assistant", "content": "The weather"}),
@@ -198,8 +177,6 @@ mod tests {
         );
     }
 
-    /// Where transformers raises (the text never reaches the prompt, or there is no text to
-    /// continue) the text follows the generation prompt.
     #[test]
     fn appends_after_the_generation_prompt_where_transformers_raises() {
         let prefill = chat(json!({"content": "language English"}));
@@ -228,8 +205,6 @@ mod tests {
         assert!(both.is_err());
     }
 
-    /// A message with reasoning that the template cannot continue is refused (transformers raises
-    /// for each) rather than continued without it, since only the text can follow the prompt.
     #[test]
     fn refuses_to_drop_the_reasoning_where_only_the_text_could_follow() {
         for (template, assistant) in [
@@ -254,7 +229,6 @@ mod tests {
                 "{rendered:?}"
             );
         }
-        // An empty reasoning has nothing to lose: the text follows the generation prompt.
         let messages = chat(json!({"content": "language English", "reasoning_content": ""}));
         assert_eq!(
             continue_final(NO_ASSISTANT_TURNS, &messages),
@@ -262,8 +236,6 @@ mod tests {
         );
     }
 
-    /// The prompt is cut only at the final message's own marker, right after its text; an earlier
-    /// message with the marker's words and that text does not move the cut.
     #[test]
     fn an_earlier_message_does_not_take_the_cut() {
         let quoting = |user: &str, assistant: &str| {
@@ -274,15 +246,11 @@ mod tests {
         };
         let user = "Say language English CONTINUE_FINAL_MESSAGE_TAG_ or language English \
                     CONTINUE_FINAL_MESSAGE_TAG back";
-        // Where the template leaves the final message out or changes its text, the text follows
-        // the generation prompt; transformers cuts inside the earlier message or after the changed
-        // text.
         let messages = quoting(user, "language English");
         assert_eq!(
             continue_final(NO_ASSISTANT_TURNS, &messages),
             prompt_then_text(NO_ASSISTANT_TURNS, &messages, "language English")
         );
-        // A template that renders the turn still continues it.
         assert_eq!(
             continue_final(HEADER, &messages),
             format!("<|turn|>user<|body|>{user}<|end|><|turn|>assistant<|to|>user<|body|>language English")
@@ -298,8 +266,6 @@ mod tests {
         );
     }
 
-    /// A tokenizer with a Jinja template declares native continuation, continues through it when
-    /// asked, and says whether it did; where the template cannot, the text follows the prompt.
     #[test]
     fn a_jinja_tokenizer_continues_through_its_template() {
         let dir = TempDir::new().unwrap();

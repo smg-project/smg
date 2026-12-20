@@ -563,6 +563,9 @@ That costs one call of the rule for each prefill and for each decode, ahead of t
 The stock `bucket` answers `true` too, and it orders a prefill's rows alone.
 A stock picker that draws two workers is the exception: under it no scorer holds a pair, and the rule is asked of the pick.
 
+The engine build reads that hint per phase through `Scorer::orders_by_its_rows_at`, which defaults to `orders_by_its_rows() && orders_at(phase)`.
+A plugin's scorer answers as its fallback does, at the phases the fallback orders, and an adapter over a `Box<dyn Scorer>` forwards both `orders_by_its_rows` and `orders_by_its_rows_at`.
+
 These methods may move behind one `hints()` value before the first release.
 [`best` with a sample](stages.md#best-with-a-sample) lists the stock scorers that work on a draw.
 
@@ -627,7 +630,7 @@ It reads its parameters there, and it can ask three things more.
 - A factory of any of the three `_with` calls can call `build.dispatch_credit()`.
   The tally holds the host's sends to each row that still count, as the rules below say.
 
-- A profile may set `sent_ttl_ms` or `sent_report_delay_ms` only where one of its stages asks for the tally.
+- A profile may set `sent_ttl_ms` or `sent_report_delay_ms` only where one of its stages or a bound admission load limit reads the tally.
   Otherwise the validator refuses the field.
 
 - The stage reads a row's `CreditedDispatches { requests, tokens, unsized_requests, estimated_tokens }` with `read`.

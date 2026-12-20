@@ -1,24 +1,3 @@
-//! The WebAssembly plugin host's cost per decision: a profile whose filter,
-//! scorer and picker are one plugin, over the record and the packed world,
-//! at 8, 64 and 512 candidates, on a kept instance, on a kept instance with
-//! the affinity column fed (both worlds' fills then read each row's entry
-//! of it) and without an instance (every decision instantiates); a decision
-//! at 64 candidates whose request carries a prompt's block hashes, for a row
-//! that declares them and for one that does not; the
-//! fuel-exhaustion latency of a guest that spins; one lifecycle event; and
-//! the same profile out of built-in stages as the floor. Ids:
-//! `policy_wasm/decide/<world>/<n>`,
-//! `policy_wasm/prompt/<declared|undeclared>/<world>/<hashes>`,
-//! `policy_wasm/decide_held/<world>/<n>`,
-//! `policy_wasm/decide_fresh/<world>/<n>`, `policy_wasm/fuel_exhausted/<n>`,
-//! `policy_wasm/observe/<world>`, `policy_wasm/unheard/<world>` (an event of a
-//! kind the row does not list), `policy_wasm/decide_named/<world>/<n>` (the
-//! decision made as a named decider), `policy_wasm/membership/told/<world>`
-//! (the host's telling of one change over a list of 64 members),
-//! `policy_wasm/membership/heard/<world>`
-//! (a decision whose instance hears one change first) and
-//! `policy_wasm/native/<n>`. The guests are the test guests, assembled at
-//! bench start.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a guest that fails to load is a bug the tests catch"
@@ -60,14 +39,12 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// A frame of 10 ms per stage call: wide enough that no honest call meets it.
 const FRAME_MICROS: u32 = 10_000;
 
 fn plugin(runtime: &Arc<Runtime>, name: &str, component: Vec<u8>, config: Vec<u8>) -> Arc<Plugin> {
     Plugin::load(runtime, row(name, component, config)).expect("the guest loads")
 }
 
-/// The row of a bench's plugin.
 fn row(name: &str, component: Vec<u8>, config: Vec<u8>) -> PluginSpec {
     let mut spec = PluginSpec::new(name, component);
     spec.config = config;
@@ -75,7 +52,6 @@ fn row(name: &str, component: Vec<u8>, config: Vec<u8>) -> PluginSpec {
     // A cool-down of zero: an opening then ends at its own instant, so the
     // breaker bypasses no measured decision, whatever opened it.
     spec.breaker.cooldown_micros = 0;
-    // Every kind of event, as the `observe` cells tell one.
     spec.observes = EventSet::ALL;
     spec.metrics = vec![
         "observed".into(),
@@ -88,7 +64,6 @@ fn row(name: &str, component: Vec<u8>, config: Vec<u8>) -> PluginSpec {
     spec
 }
 
-/// One profile whose three stages are the plugin's.
 fn plugin_engine(plugin: &Arc<Plugin>) -> Engine {
     let bound = plugin.bind();
     let filters: Vec<Box<dyn smg_grand_central::engine::Filter>> =
@@ -103,7 +78,6 @@ fn plugin_engine(plugin: &Arc<Plugin>) -> Engine {
     engine_of(profile)
 }
 
-/// The same shape out of built-in stages.
 fn native_engine() -> Engine {
     let mut profile = Profile::of("native".into(), Box::new(Best));
     profile.filters = vec![Box::new(Healthy)];
@@ -138,13 +112,6 @@ fn worlds() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// What a decide group checks once its cells are measured: the guest
-/// answered what it was asked. It asserts what no event of the host can make
-/// false: no trap, no invalid answer, no decline. A call past its frame and a
-/// stage that finds the decision's budget spent fall back, and a thread the
-/// host held leaves either behind, so they are bounded and said, not refused:
-/// one, and one in a thousand of the answered calls. More is a bench whose
-/// cells timed the fallback.
 #[expect(clippy::print_stderr, reason = "a bench says what its cells left out")]
 fn answered(world: &str, plugin: &Plugin) {
     let stats = plugin.stats();
@@ -200,8 +167,6 @@ fn decide(c: &mut Criterion) {
     group.finish();
 }
 
-/// The kept-instance decision with the affinity column fed: each world's
-/// fill reads a row and the row's entry of the column.
 fn decide_held(c: &mut Criterion) {
     let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("a runtime"));
     let mut group = c.benchmark_group("policy_wasm/decide_held");
@@ -301,11 +266,9 @@ fn decide_fresh(c: &mut Criterion) {
 fn fuel_exhausted(c: &mut Criterion) {
     let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("a runtime"));
     let mut group = c.benchmark_group("policy_wasm/fuel_exhausted");
-    // A 100 microsecond frame, so the spin ends at 100 microseconds of fuel;
-    // a cool-down of zero keeps the breaker from bypassing the guest after
-    // its threshold (every iteration is a failure by design). Each exhaustion
-    // drops the instance, so an iteration pays one instantiation as well:
-    // `decide_fresh` prices that part.
+    // A cool-down of zero keeps the breaker from bypassing the guest after its threshold, since
+    // every iteration is a failure. Each exhaustion drops the instance, so an iteration also pays
+    // one instantiation.
     let mut spec = PluginSpec::new("spin", guest::record_guest());
     spec.config = vec![guest::mode::SPIN_IN_SCORE];
     spec.budget_micros = 100;
@@ -339,9 +302,6 @@ fn fuel_exhausted(c: &mut Criterion) {
     group.finish();
 }
 
-/// One decision at 64 candidates whose request carries a prompt's block
-/// hashes, 256 and the range's 8,190, for a row that declares them and for
-/// one that does not: the view of the second holds none of them.
 fn prompt(c: &mut Criterion) {
     const CANDIDATES: usize = 64;
     let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("a runtime"));
@@ -361,7 +321,7 @@ fn prompt(c: &mut Criterion) {
             let plugin = Plugin::load(&runtime, row).expect("the guest loads");
             let engine = plugin_engine(&plugin);
             let mut scratch = Scratch::new();
-            for carried in [256, hashes.len()] {
+            for carried in [4_096, hashes.len()] {
                 let id = BenchmarkId::new(format!("{declares}/{world}"), carried);
                 group.bench_function(id, |b| {
                     let mut seed = 0u64;
@@ -401,8 +361,6 @@ fn observe(c: &mut Criterion) {
     group.finish();
 }
 
-/// One lifecycle event of a kind the plugin's row does not list: no call is
-/// made.
 fn unheard(c: &mut Criterion) {
     let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("a runtime"));
     let mut group = c.benchmark_group("policy_wasm/unheard");
@@ -447,9 +405,6 @@ fn native(c: &mut Criterion) {
     group.finish();
 }
 
-/// The kept-instance decision at 64 candidates made as a named decider: the
-/// decider's instance is brought to the thread at the decision's first open
-/// and given back at its last close.
 fn decide_named(c: &mut Criterion) {
     let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("a runtime"));
     let mut group = c.benchmark_group("policy_wasm/decide_named");
@@ -490,18 +445,10 @@ fn decide_named(c: &mut Criterion) {
     group.finish();
 }
 
-/// The membership feed of a plugin whose row lists the kind, over the pool
-/// of 64 the decisions read, told first as one snapshot. `told`: the host
-/// tells one change, a worker that comes or goes, which is folded into the
-/// feed's list of 64 and kept; no guest call is made. `heard`: one change is
-/// told and a decision at 64 candidates is made, whose instance hears the
-/// change first, in one `observe` call.
 fn membership(c: &mut Criterion) {
     let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("a runtime"));
     let mut group = c.benchmark_group("policy_wasm/membership");
     let n = 64;
-    // A worker the pool does not hold: its coming and its going each read
-    // the feed's whole list.
     let other = WorkerId(u64::MAX);
     let (comes, goes) = (Membership::Added(other), Membership::Removed(other));
     for (world, component) in worlds() {

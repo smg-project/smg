@@ -1,6 +1,5 @@
-//! When enabled on protected routes, run after tenant resolution so the clamp sees
-//! `RouteRequestMeta` and before the handler so it can watch the permit's preemption token
-//! in request extensions.
+//! Run after tenant resolution so the clamp sees `RouteRequestMeta`, and before the handler so it
+//! can watch the permit's preemption token.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -10,7 +9,7 @@ use std::sync::{
 use axum::{
     body::Body,
     extract::State,
-    http::Request,
+    http::{Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -39,11 +38,9 @@ fn next_registry_id() -> RequestId {
 struct ResolvedPriority {
     effective: Class,
     requested: Class,
-    /// Header carried a non-empty value that didn't name a known class.
     unknown: bool,
 }
 
-/// Clamp the requested class to the tenant's `max_class` to prevent self-promotion.
 fn resolve_priority(
     req: &Request<Body>,
     state: &SchedulerState,
@@ -98,10 +95,9 @@ pub async fn priority_admission_middleware(
         );
     }
 
-    // Check rate before taking a slot. Count rejections in `smg_http_rate_limit_total`
-    // without also counting a scheduler rejection.
     if let Some(bucket) = &state.rate_limiter {
         if bucket.try_take(1.0).is_err() {
+            // Counted as a rate-limit refusal only, not as a scheduler rejection.
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
             return SchedulerError::QueueFull.into_response();
         }
@@ -116,12 +112,10 @@ pub async fn priority_admission_middleware(
     match state.scheduler.admit(class, request_id, cancel).await {
         AdmitOutcome::Admitted(permit) => {
             req.extensions_mut().insert(permit.cancel_token());
-            // Exclude the separately timed queue wait from the wait before worker selection.
             restamp_accepted_at(req.extensions_mut());
             let mut response = next.run(req).await;
-            // `PreemptionGuard` tags a pre-response 503. Preemption after 200 headers but before
-            // the first byte truncates the body and can't add the tag, so an untagged 200 counts
-            // as admitted. Use the preemptor's `smg_scheduler_preemption_total` for actual counts.
+            // Preemption after 200 headers but before the first byte cannot add the tag, so an
+            // untagged 200 counts as admitted.
             let outcome = if response.headers().contains_key(HEADER_X_SMG_PREEMPTED) {
                 sched_metrics::outcome::PREEMPTED
             } else {
@@ -156,10 +150,12 @@ pub async fn priority_admission_middleware(
 /// The edge normally marks TTFT on the first data frame and holds the slot until body end or
 /// drop. Release here for a local preemption 503 so the edge won't truncate it like a preempted
 /// 200, even if the Messages layer rebuilds the body and keeps the extensions. A relayed header
-/// alone must leave the permit on the body. Before the first frame, only local preemption can
-/// make the handle ineligible.
+/// on any other status keeps the permit on the body, so a preempted 200 is still cut. Before the
+/// first frame, only local preemption can make the handle ineligible.
 fn carry_permit(response: &mut Response, permit: SchedulerPermit) {
-    if response.headers().contains_key(HEADER_X_SMG_PREEMPTED) && !permit.handle().is_preemptible()
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE
+        && response.headers().contains_key(HEADER_X_SMG_PREEMPTED)
+        && !permit.is_preemptible()
     {
         drop(permit);
         return;

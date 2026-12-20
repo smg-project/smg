@@ -1,6 +1,5 @@
-//! The first batch after a reconnect empties the rank only below the cursor; at it and past it the
-//! old blocks stay. A restarted servicer's relay past the cursor reads here as a resume: its batch
-//! carries no incarnation for the tables to tell its life by.
+//! With no replay asked, the first batch after a reconnect empties the rank only below the cursor.
+//! A restarted servicer's batch carries no incarnation, so it reads as a resume.
 
 use std::collections::BTreeMap;
 
@@ -8,7 +7,6 @@ use smg_worker::kv_events::port::BatchOutcome;
 
 use super::{batch, chain, held, publishing, stored, Drive, Kept, MODEL};
 
-/// Batches 1 to 3 store blocks 1 to 3; after a reconnect, batch `seq` stores block `10 * seq`.
 fn after_a_reconnect(seq: u64, outcome: BatchOutcome, keeps_old_blocks: bool) {
     let store = Kept::new();
     let id = publishing(&store, "w", 0);

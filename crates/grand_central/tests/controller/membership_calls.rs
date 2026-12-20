@@ -1,9 +1,3 @@
-//! The generated client exercises membership calls against two controller processes
-//! sharing a lease file and an in-process controller for direct store comparisons.
-//!
-//! These tests use stated identities. Registration requires a principal and a
-//! control listener configured to accept it. The service's health status indicates
-//! whether the listener serves it.
 #![expect(
     clippy::expect_used,
     reason = "the case's helpers run inside the test; a failure there is the test's failure"
@@ -95,7 +89,6 @@ async fn word(addr: SocketAddr) -> ServingStatus {
         .status()
 }
 
-/// Health publication can lag the election. On timeout, return the last status.
 async fn word_within(addr: SocketAddr, wanted: ServingStatus, bound: Duration) -> ServingStatus {
     let started = Instant::now();
     loop {
@@ -107,7 +100,6 @@ async fn word_within(addr: SocketAddr, wanted: ServingStatus, bound: Duration) -
     }
 }
 
-/// A mock gRPC engine of one rank, served until the returned sender drops.
 async fn mock_engine() -> (SocketAddr, oneshot::Sender<()>) {
     let listener = TcpListener::bind(loopback()).await.expect("a port");
     let addr = listener.local_addr().expect("its address");
@@ -135,7 +127,6 @@ async fn mock_engine() -> (SocketAddr, oneshot::Sender<()>) {
     (addr, stop)
 }
 
-/// The phantom workers stay pending without a successful health check.
 fn spec(url: &str) -> proto::WorkerSpec {
     let mut worker_spec = proto::WorkerSpec::default();
     url.clone_into(&mut worker_spec.url);
@@ -148,7 +139,6 @@ fn spec(url: &str) -> proto::WorkerSpec {
     worker_spec
 }
 
-/// The same with its checks off: ready from its registration.
 fn unchecked(url: &str) -> proto::WorkerSpec {
     let mut worker_spec = spec(url);
     worker_spec.health_policy = Some({
@@ -176,7 +166,6 @@ fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
     .expect("an answer that carries a row")
 }
 
-/// Include any labels in `name` exactly as they appear in the scrape.
 fn counter(scrape: &str, name: &str) -> Option<u64> {
     scrape
         .lines()
@@ -264,7 +253,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         rows.push(row);
     }
 
-    // A status change advances the membership epoch but leaves the row revision intact.
     let engine_url = format!("http://{engine}");
     let mut with_port = unchecked(&engine_url);
     with_port.pairing = Some({
@@ -289,7 +277,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         Some(8_998)
     );
 
-    // An equal upsert writes no row. Relabelling keeps the incarnation. Replacement takes the next.
     let again = operator
         .register_worker(stated(ask(spec(&phantom(1)), Mode::Add)))
         .await
@@ -336,7 +323,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     );
     assert_ne!(new.id, rows[1].id);
 
-    // A patch must carry the revision its caller read.
     let mut patch = proto::PatchWorkerRequest::default();
     patch.worker_id = rows[2].id;
     patch.labels = [("lane".to_owned(), "b".to_owned())].into();
@@ -359,7 +345,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         (Code::FailedPrecondition, "the row is at revision 2")
     );
 
-    // A registration the store cannot hold whole is refused by its path.
     let mut wide = spec(&phantom(9));
     wide.dp_size = 65;
     let refused = operator
@@ -373,7 +358,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         refused.message()
     );
 
-    // Reject the URL up front if the resulting row would exceed the client's frame limit.
     let long = spec(&format!("grpc://{}", "u".repeat(1_400_000)));
     let refused = operator
         .register_worker(stated(ask(long, Mode::Add)))
@@ -633,7 +617,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
             rows.iter().map(|row| row.status).collect::<Vec<_>>(),
             [WorkerStatus::Pending, WorkerStatus::Ready]
         );
-        // For a new row, omitted demand facts are absent on the wire and zeroed in the store.
         assert_eq!(told.each_ref().map(|told| told.demand_facts), [None, block]);
         let held = |row: &WorkerRow| {
             let held = row.facts.demand_facts;
@@ -642,10 +625,8 @@ async fn the_store_holds_the_rows_the_door_answered() {
         };
         assert_eq!(held(&rows[0]), (0, (false, false), 0, 0));
         assert_eq!(held(&rows[1]), (7, (true, false), 32_768, 3));
-        // If a new row omits vision, its `supports_vision` label can override the default of true.
         assert_eq!(told.each_ref().map(|told| told.vision), [true, false]);
         assert_eq!([rows[0].facts.vision, rows[1].facts.vision], [true, false]);
-        // For this worker, omitting the encode offer leaves it absent in the reply.
         assert_eq!(
             told.each_ref().map(|told| told.encode.clone()),
             [None, offer]
@@ -656,7 +637,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
         };
         assert_eq!(end(&rows[0]), (false, None));
         assert_eq!(end(&rows[1]), (true, Some("connector-a".to_owned())));
-        // New registrations default to priority zero and no drain window.
         let numbers = told
             .each_ref()
             .map(|told| (told.priority, told.drain_settle_secs));
@@ -734,6 +714,125 @@ async fn a_control_listener_its_operator_did_not_name_takes_no_registration() {
             word_within(control, ServingStatus::Serving, Duration::from_secs(1)).await,
             ServingStatus::NotServing
         );
+
+        stop.send(()).expect("the serve still runs");
+    };
+    let (served, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(serve, case)
+    }))
+    .await
+    .expect("the case and the drain end within 120 s");
+    served.expect("a clean drain");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_worker_is_ready_after_its_first_passing_check() {
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    for name in ["gateway", "control"] {
+        controller
+            .identity_as_told(name)
+            .expect("a listener of the configuration");
+    }
+    let addresses = controller.addresses();
+    let (store, workers) = (controller.store(), controller.workers());
+    let mut readiness = controller.readiness();
+    let (engine, _engine_stop) = mock_engine().await;
+    let engine_url = format!("grpc://{engine}");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let case = async {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
+            Ok(Some(State::Leader)),
+            "the lone replica leads within 30 s"
+        );
+        let control = addresses.of(Scope::Control).expect("the control listener");
+        let gateways = addresses.of(Scope::Gateway).expect("the gateway listener");
+        assert_eq!(
+            word_within(control, ServingStatus::Serving, Duration::from_secs(10)).await,
+            ServingStatus::Serving
+        );
+
+        let mut gateway = client(gateways).await;
+        let mut watch = gateway
+            .watch_workers(stated(proto::WatchWorkersRequest::default()))
+            .await
+            .expect("the watch opens")
+            .into_inner();
+        let initial = tokio::time::timeout(Duration::from_secs(5), watch.message())
+            .await
+            .expect("initial snapshot within 5 s")
+            .expect("stream ok")
+            .expect("initial event");
+        assert!(matches!(initial.event, Some(Event::Snapshot(_))));
+
+        let mut operator = client(control).await;
+        let told = operator
+            .register_worker(stated(ask(spec(&engine_url), Mode::Add)))
+            .await
+            .expect("registered")
+            .into_inner();
+        let row = row_of(&told);
+        let policy = row.health_policy.expect("default health policy");
+        assert!(!policy.disabled);
+        assert_eq!(policy.check_interval_ms, 60_000);
+        assert_eq!(policy.success_threshold, 2);
+        assert_eq!(row.status, proto::WorkerStatus::Pending as i32);
+
+        // Wait far less than the 60 s probe interval for the single initial check to ready it.
+        let became_ready = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = watch.message().await.expect("watch ok") {
+                if let Some(Event::Status(changed)) = event.event {
+                    if changed.worker_id == row.id
+                        && changed.new == proto::WorkerStatus::Ready as i32
+                    {
+                        return changed;
+                    }
+                }
+            }
+            panic!("watch closed before worker became ready");
+        })
+        .await
+        .expect("registered worker did not become ready after its first passing check within 5 s");
+        assert_eq!(became_ready.old, proto::WorkerStatus::Pending as i32);
+        assert_eq!(
+            workers.read_row_under(&engine_url).map(|r| r.status),
+            Some(WorkerStatus::Ready)
+        );
+        let cut = workers.checkpoint(&store);
+        assert_eq!(
+            cut.rows
+                .iter()
+                .find(|r| r.facts.key == engine_url)
+                .map(|r| r.status),
+            Some(WorkerStatus::Ready)
+        );
+
+        let (status, scrape) = http_get(addresses.admin, "/metrics")
+            .await
+            .expect("admin metrics");
+        assert_eq!(status, 200);
+        assert_eq!(
+            counter(
+                &scrape,
+                "smg_worker_health_checks_total{worker_type=\"regular\",result=\"success\"}"
+            ),
+            Some(1),
+            "ready after one passing health check"
+        );
+
+        let mut removal = proto::DeregisterWorkerRequest::default();
+        removal.worker_id = row.id;
+        removal.revision = row.revision;
+        removal.drain = false;
+        operator
+            .deregister_worker(stated(removal))
+            .await
+            .expect("deregistered");
+        assert_eq!(workers.read_row_under(&engine_url), None);
 
         stop.send(()).expect("the serve still runs");
     };
