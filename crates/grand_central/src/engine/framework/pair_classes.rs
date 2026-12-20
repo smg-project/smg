@@ -15,12 +15,14 @@ pub struct PartnerClasses {
 }
 
 impl PartnerClasses {
+    /// List each partner's decode index once, in ascending order.
     /// Run once per membership change, never per request: this allocates and the work grows with
     /// the number of pairs.
     pub fn number<'p>(decodes: usize, partners: impl IntoIterator<Item = &'p [u32]>) -> Self {
         Self::number_first(decodes, partners.into_iter().map(|list| (list, &[][..])))
     }
 
+    /// Each first-partner list must be ascending too, as it is binary searched.
     pub fn number_first<'p>(
         decodes: usize,
         partners: impl IntoIterator<Item = (&'p [u32], &'p [u32])>,
@@ -159,21 +161,26 @@ impl PartnerClasses {
         self.one_pair && self.prefills.len() >= prefills && self.decodes.len() >= decodes
     }
 
+    /// Each prefill's class, in the prefill list's order.
     #[must_use]
     pub fn prefills(&self) -> &[u32] {
         &self.prefills
     }
 
+    /// Each decode's class, in the decode list's order.
     #[must_use]
     pub fn decodes(&self) -> &[u32] {
         &self.decodes
     }
 
+    /// The table for [`PairPools::table`](super::PairPools::table).
     #[must_use]
     pub fn table(&self) -> PairTable<'_> {
         PairTable::new(&self.ends, &self.listed)
     }
 
+    /// Supplies [`PairPools::first`](super::PairPools::first), with no entries if no partner goes
+    /// first.
     #[must_use]
     pub fn first(&self) -> FirstPartners<'_> {
         FirstPartners::new(&self.first_ends, &self.first_listed)
@@ -189,6 +196,8 @@ impl PartnerClasses {
         partner != 0 && self.table().of(class).contains(&partner)
     }
 
+    /// Whether the workers at these list indices pair as first partners ([`Self::first`]);
+    /// out-of-bounds indices return `false`.
     #[must_use]
     pub fn pairs_first(&self, prefill: usize, decode: usize) -> bool {
         let (Some(&class), Some(&partner)) = (self.prefills.get(prefill), self.decodes.get(decode))

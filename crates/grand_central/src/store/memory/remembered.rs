@@ -98,8 +98,9 @@ impl Remembered {
         tables.leases.insert(key, Box::new(kept));
     }
 
-    /// A kept lease whose side still reads dispatched, while no lease stands on file, is never
-    /// taken: the dispatch that names it forgets it and files nothing.
+    /// Checks no side's state: the caller never takes a kept lease whose side still reads
+    /// dispatched while no lease stands on file, but forgets it and files nothing
+    /// (`Leases::filed_again`).
     pub(super) fn take(&mut self, key: &Key) -> Option<Kept> {
         let tables = self.0.as_mut()?;
         let kept = tables.leases.remove(key)?;

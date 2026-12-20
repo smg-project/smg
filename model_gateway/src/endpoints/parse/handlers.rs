@@ -97,6 +97,8 @@ fn error_response(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+/// Reads the tool calls out of a model's output text with the named parser; the rest of the text
+/// comes back as `remaining_text`.
 pub fn parse_function_call(req: &ParseFunctionCallRequest) -> Response {
     let table = match table_for(&req.tool_call_parser, &req.text, true) {
         Ok(table) => table,
@@ -138,6 +140,8 @@ pub fn parse_function_call(req: &ParseFunctionCallRequest) -> Response {
     }
 }
 
+/// Splits a model's output text into reasoning and normal text with the named parser; tool calls
+/// stay in the normal text.
 pub fn parse_reasoning(req: &SeparateReasoningRequest) -> Response {
     let table = match table_for(&req.reasoning_parser, &req.text, false) {
         Ok(table) => table,

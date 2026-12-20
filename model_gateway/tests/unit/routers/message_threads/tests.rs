@@ -1474,6 +1474,7 @@ async fn a_turn_past_the_retention_ends_the_thread() {
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
 }
 
+/// 120 turns: past the store's default chain depth of 100.
 #[tokio::test]
 async fn a_long_thread_is_read_back_whole() {
     let threads = MessageThreads::new();

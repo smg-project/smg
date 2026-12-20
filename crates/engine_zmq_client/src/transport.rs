@@ -1,10 +1,7 @@
 // Ported from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): transport.rs.
 //
-// The frontend (SMG) BINDS all sockets; engines CONNECT in. Scoped to a single
-// shared transport with no DP coordinator (coordinator lands with DP>1). The
-// reference's `expect`/`panic`/`hex`/`thiserror-ext`/`enum-as-inner` are
-// replaced with std/error-handled equivalents to satisfy `clippy -D warnings`.
+// The frontend (SMG) BINDS all sockets; engines CONNECT in.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,6 +34,7 @@ use crate::{
 /// Single-frame sentinel Python `EngineCoreProc` emits on the output socket when the engine dies.
 pub const ENGINE_CORE_DEAD_SENTINEL: &[u8] = b"ENGINE_CORE_DEAD";
 
+/// Opaque routing identity of one engine on the frontend transport.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EngineId(Bytes);
 
@@ -51,10 +49,12 @@ impl Debug for EngineId {
 }
 
 impl EngineId {
+    /// The engine id as a ZMQ frame.
     pub fn to_frame(&self) -> Bytes {
         self.0.clone()
     }
 
+    /// Consume into the underlying ZMQ frame.
     pub fn into_frame(self) -> Bytes {
         self.0
     }
@@ -107,12 +107,14 @@ impl TryFrom<EngineId> for PeerIdentity {
     }
 }
 
+/// Per-engine handshake result collected while bootstrapping one shared transport.
 #[derive(Clone, Debug)]
 pub struct ConnectedEngine {
     pub engine_id: EngineId,
     pub ready_response: EngineCoreReadyResponse,
 }
 
+/// The connected shared transport plus all registered engines after a successful startup handshake.
 pub struct ConnectedTransport {
     pub input_address: String,
     pub output_address: String,
@@ -157,6 +159,7 @@ fn unexpected_handshake(message: impl Into<String>) -> Error {
     }
 }
 
+/// How many engines a handshake awaits on its sockets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineCount {
     Exactly(usize),
@@ -171,6 +174,7 @@ impl From<usize> for EngineCount {
     }
 }
 
+/// Engine count and optional leader-owned values delivered to every engine in `INIT`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandshakeConfig {
     pub engine_count: EngineCount,
@@ -191,6 +195,8 @@ fn declared_count(message: &ReadyMessage) -> usize {
     message.engine_count.unwrap_or(1).max(1)
 }
 
+/// Connect to one or more engines through the startup handshake protocol, returning the shared
+/// data-plane transport plus the registered engines.
 pub async fn connect_handshake(
     handshake_address: &str,
     config: impl Into<HandshakeConfig>,
@@ -451,6 +457,8 @@ async fn wait_for_input_registrations(
         .collect()
 }
 
+/// Check every connected engine's declared positional layouts against what `P`'s encoders fill; a
+/// mismatch is an error naming the engine, the struct and the field.
 pub fn check_engine_layouts<P: EngineProtocol>(transport: &ConnectedTransport) -> Result<()> {
     for engine in &transport.engines {
         if let Err(error) = P::check_layouts(&engine.ready_response) {
@@ -466,6 +474,7 @@ pub fn check_engine_layouts<P: EngineProtocol>(transport: &ConnectedTransport) -
     Ok(())
 }
 
+/// Send an encoded request to one engine over the shared input ROUTER socket.
 pub async fn send_message(
     input_send: &mut RouterSendHalf,
     engine_id: &EngineId,
@@ -493,6 +502,8 @@ pub async fn send_message(
     Ok(())
 }
 
+/// Receive engine outputs from the shared PULL socket, decode them with the engine's protocol `P`,
+/// and forward them on `tx`.
 pub async fn run_output_loop<P: EngineProtocol>(
     output_socket: PullSocket,
     tx: mpsc::Sender<Result<EngineBatch<P::Output>>>,

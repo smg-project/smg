@@ -5,20 +5,27 @@ use std::{cell::RefCell, future::Future, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
+/// One pick's class, as `smg_selection_decisions_total` labels it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PickClass {
     pub selection: &'static str,
     pub outcome: &'static str,
 }
 
+/// No worker the decision read holds a prefix of the request.
 pub const MISS: &str = "miss";
+/// The pick holds the deepest prefix the decision read.
 pub const DEEPEST_HOLDER: &str = "deepest_holder";
+/// The pick holds a shorter prefix than the deepest the decision read.
 pub const SHALLOWER_HOLDER: &str = "shallower_holder";
+/// The pick holds no prefix of the request, as the decision read every holder.
 pub const NON_HOLDER: &str = "non_holder";
 /// The pick is not among the deepest holders gathered and its own depth was not read: it may hold
 /// a shorter prefix, none, or as deep a one where the gather sampled many tied holders.
 pub const NOT_DEEPEST: &str = "not_deepest";
 
+/// The outcome label of a pick that holds `held` of the request's prefix, where `deepest` is the
+/// longest prefix any worker the decision read holds, in the unit of `held`.
 pub fn outcome(held: f64, deepest: f64, every_holder_read: bool) -> &'static str {
     if deepest <= 0.0 {
         MISS

@@ -29,6 +29,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::DiscoveryConfig;
 
+/// Configuration for Kubernetes router-peer discovery.
 #[derive(Debug, Clone)]
 pub struct MeshDiscoveryConfig {
     /// `None` = all namespaces.
@@ -49,6 +50,8 @@ impl Default for MeshDiscoveryConfig {
 }
 
 impl MeshDiscoveryConfig {
+    /// Returns the router-discovery settings of a Kubernetes discovery config, or `None` when the
+    /// discovery is not Kubernetes or names no router selector.
     pub fn from_discovery(discovery: &DiscoveryConfig) -> Option<Self> {
         let DiscoveryConfig::Kubernetes(kubernetes) = discovery else {
             return None;
@@ -61,6 +64,8 @@ impl MeshDiscoveryConfig {
         .filter(Self::is_enabled)
     }
 
+    /// Returns whether a router selector is set; without one no router Pod can be told from other
+    /// Pods.
     pub fn is_enabled(&self) -> bool {
         !self.router_selector.is_empty()
     }
@@ -754,6 +759,8 @@ pub async fn start_mesh_discovery(
     start_mesh_discovery_on(inferred, config, members, default_mesh_port, hosts)
 }
 
+/// Spawns the router-discovery watch on the client configuration `inferred`; `config` must name a
+/// router selector.
 pub fn start_mesh_discovery_on(
     inferred: kube::Config,
     config: MeshDiscoveryConfig,

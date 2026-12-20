@@ -3,6 +3,7 @@ use super::{
     *,
 };
 
+/// Eight workers: one is missed about once in 1e14 runs at 256 draws, once in 640 at 64.
 const ROUNDS: u32 = 256;
 
 const ASSIGNMENTS: [Assignment; 4] = [

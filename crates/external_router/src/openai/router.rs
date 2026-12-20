@@ -44,8 +44,6 @@ use crate::{
 
 const WEBRTC_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
-/// Checks the worker's per-model provider, then the model name heuristic, then the default
-/// provider.
 pub(super) fn resolve_provider(
     registry: &ProviderRegistry,
     worker: &dyn ExternalWorker,

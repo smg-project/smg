@@ -950,6 +950,7 @@ async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
                     router.select_pd_pair_with_admission(MODEL, inputs, None, stated, || None);
                 match selected.await.map(drop).map_err(|failure| *failure) {
                     Err(PdSelectionFailure::QueueFull) => {
+                        // Decided here without an answer, it meets the full queue without awaiting.
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     Err(PdSelectionFailure::QueueTimeout) => panic!("a refused pair waited"),

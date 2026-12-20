@@ -1,5 +1,4 @@
-//! Opt-in (`#[ignore]`) like the Postgres ones, since they need a real server. Run with
-//! DATA_CONNECTOR_TEST_REDIS_URL set, e.g. redis://127.0.0.1:6379/0, and `-- --ignored`. Run:
+//! Opt-in (`#[ignore]`) like the Postgres ones, since they need a real server. Run:
 //! `DATA_CONNECTOR_TEST_REDIS_URL=redis://127.0.0.1:6379/0 cargo test -p data-connector --test
 //! redis_integration -- --ignored`.
 

@@ -524,7 +524,6 @@ fn an_applys_time_under_the_stores_locks_measured() {
     let mut generation = 0_u64;
     for profiles in [1_usize, 8, 32] {
         for changed in [false, true] {
-            // Six spans a round, in nanoseconds.
             let mut spans: [Vec<u128>; 6] = Default::default();
             // One round more than is kept: the first of a kind follows
             // another kind's last.

@@ -27,10 +27,13 @@ pub struct UsageSettlement {
     pub reasoning_tokens: u32,
 }
 
+/// Reserves and settles a request's rate-limit charge: one reservation per logical request,
+/// retries included.
 #[async_trait]
 pub trait RateLimitBackend: Send + Sync {
     async fn reserve(&self, request: ReserveRequest<'_>) -> ReserveOutcome;
 
+    /// Settle the reservation from final, authoritative usage.
     async fn settle_success(&self, request_charge_id: Uuid, usage: UsageSettlement);
 
     /// After admission, keep the input debit on terminal failure or success without reported usage.

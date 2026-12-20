@@ -88,6 +88,7 @@ const TABLES: [(&str, &str); 2] = [("muse_spark", "<atem:invoke"), ("gpt_oss", "
 
 const NAMES: [&str; 2] = ["", "lookup_the_current_weather_in_a_city "];
 
+/// Their bytes must pass the tables' header hold cap (`HOLD_CAP_BYTES`), or the cap decides none.
 const OPENERS: usize = 1024;
 
 const BOUND: usize = 64;

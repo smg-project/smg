@@ -462,6 +462,7 @@ async fn served(mut serving: impl Future<Output = ()> + Unpin, times: usize) {
 
 struct Lines {
     written: Logged,
+    /// A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
     _beside: Dispatch,
     _kept: DefaultGuard,
 }

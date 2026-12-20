@@ -7,6 +7,7 @@ use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
+/// The state of a realtime WebSocket session or WebRTC call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
     Pending,
@@ -14,6 +15,7 @@ pub enum ConnectionState {
     Disconnected,
 }
 
+/// A tracked realtime connection (WebSocket session or WebRTC call).
 #[derive(Debug, Clone)]
 pub struct ConnectionEntry {
     pub id: String,
@@ -24,6 +26,7 @@ pub struct ConnectionEntry {
     pub cancel_token: CancellationToken,
 }
 
+/// The realtime WebSocket sessions and WebRTC calls the gateway tracks, by id.
 #[derive(Debug)]
 pub struct RealtimeRegistry {
     sessions: ConnectionMap,
@@ -189,6 +192,7 @@ impl RealtimeRegistry {
         token
     }
 
+    /// The number of tracked realtime WebSocket sessions.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
     }

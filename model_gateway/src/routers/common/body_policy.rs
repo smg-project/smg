@@ -1,3 +1,4 @@
+/// How a router family treats request bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyPolicy {
     ForwardCapable,

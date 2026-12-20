@@ -20,6 +20,8 @@ use crate::{
     },
 };
 
+/// The TensorRT-LLM engine protocol: drives [`TrtllmGenerateReqInput`]s over the shared ZMQ
+/// transport and decodes the shim's slim outputs back.
 pub struct TrtllmProtocol;
 
 impl EngineProtocol for TrtllmProtocol {

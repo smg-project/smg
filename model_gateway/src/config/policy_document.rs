@@ -70,7 +70,8 @@ impl RouterConfig {
     }
 
     /// Read once at start, so an edit of the scheduler's file takes a restart; `None` where they
-    /// cannot be read, and the spec in force then takes no cap.
+    /// cannot be read: the spec built from the routing settings then takes no cap, and a supplied
+    /// spec keeps its own `tenants`.
     pub(crate) fn scheduler_caps(&self) -> Option<SchedulerSettings> {
         if self.policy_spec.is_some() {
             // Only the comparison with a printed spec uses these settings: read as the spec built
@@ -114,6 +115,8 @@ impl RouterConfig {
         document
     }
 
+    /// The policy document of this configuration plus a policy for each model in `labels`, which
+    /// maps a model's exact id to the preset its workers' `policy` label names.
     pub fn policy_document_with_labels(
         &self,
         labels: &BTreeMap<String, String>,
@@ -123,6 +126,7 @@ impl RouterConfig {
         Ok(self.capped(document))
     }
 
+    /// The policy document this gateway runs.
     pub fn policy_document_in_force(&self) -> Result<PolicySpec, RoutingSettingsError> {
         let caps = self.scheduler_caps();
         self.policy_document_in_force_over(&self.stage_table(None), caps.as_ref())
@@ -214,6 +218,8 @@ impl RouterConfig {
         }
     }
 
+    /// `own` (or the stock table) with the gateway's ring lending, call placement, label holding
+    /// and session ids; [`Self::stage_table`] also adds the gateway's callers and judge.
     pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
         own.unwrap_or_else(StageRegistry::builtin)
             .lending_rings()
@@ -222,6 +228,8 @@ impl RouterConfig {
             .issuing_session_ids()
     }
 
+    /// Check a document over this table, the one the start plans over: [`Self::hosted_stages`]
+    /// lacks the gateway's callers and judge.
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
@@ -261,6 +269,8 @@ impl RouterConfig {
         named.and_then(MeshDiscoveryConfig::from_discovery)
     }
 
+    /// Validates `document` over `stages` into the form an engine is built from, with the tenant
+    /// header kept out of the policy's view of a request.
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,

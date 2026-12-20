@@ -8,24 +8,39 @@ use tracing::info;
 use crate::identity::basic::Worker;
 use crate::worker::{OverloadUpdate, WorkerLoadResponse};
 
+/// Default KV token-usage ceiling (mean across DP ranks).
 pub const DEFAULT_TOKEN_USAGE_CEILING: f64 = 0.8;
 
+/// Default waiting-requests ceiling (summed across DP ranks).
 pub const DEFAULT_WAITING_REQUESTS: usize = 8;
 
+/// Decision-log branch: every worker selection could have used is overloaded, so the request is
+/// shed immediately instead of queued.
 pub const BRANCH_ALL_OVERLOADED_SHED: &str = "all_overloaded_shed";
 
+/// Decision-log branch: the chosen worker crossed the threshold between selection and dispatch;
+/// others may be idle.
 pub const BRANCH_OVERLOADED_AT_DISPATCH: &str = "overloaded_at_dispatch";
 
+/// Decision-log branch: every ready candidate is vetoed and shedding is off, so the request goes to
+/// an overloaded worker instead of being refused.
 pub const BRANCH_ALL_OVERLOADED_FALLBACK: &str = "all_overloaded_fallback";
 
+/// Decision-log branch: every ready candidate is vetoed and none can take the overload fallback, so
+/// the request goes to a worker the liveness tracker vetoed.
 pub const BRANCH_ALL_STALLED_FALLBACK: &str = "all_stalled_fallback";
 
+/// Decision-log branch: the decode worker of a prefill/decode pair could not admit the request
+/// within its running window, so the request is shed.
 pub const BRANCH_PD_ADMISSION_SHED: &str = "pd_admission_shed";
 
+/// Shed detected while assembling the candidate pool.
 pub const STAGE_SELECTION: &str = "selection";
 
+/// Shed detected by the dispatch-time re-check of the chosen worker.
 pub const STAGE_DISPATCH: &str = "dispatch";
 
+/// Shed detected by the PD admission gate, between selection and the paired dispatch.
 pub const STAGE_PD_ADMISSION: &str = "pd_admission";
 
 /// Both fields unset disables the feature: the flag is never written.
@@ -70,10 +85,13 @@ pub fn log_overload_edge(
 }
 
 impl OverloadThresholds {
+    /// Whether any signal is configured.
     pub const fn is_enabled(&self) -> bool {
         self.waiting_requests.is_some() || self.token_usage.is_some()
     }
 
+    /// Per-worker effective thresholds: each signal takes the worker's spec override, else the
+    /// gateway value.
     pub fn resolve(overrides: &OverloadUpdate, gateway: Self) -> Self {
         Self {
             waiting_requests: overrides.waiting_requests.or(gateway.waiting_requests),

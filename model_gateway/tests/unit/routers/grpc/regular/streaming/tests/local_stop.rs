@@ -1,5 +1,5 @@
-//! A stop the gateway fires itself ends the client's stream; if the engine did not see it, the next
-//! engine message decides: a Complete is read to its end, a chunk means the request is released
+//! A stop the gateway fires itself ends the client's stream; the next engine message decides the
+//! engine's request: a Complete is read to its end, a chunk means the request is released
 //! un-marked (abort path).
 
 use std::{
@@ -92,6 +92,8 @@ fn usage(events: &[Value]) -> Value {
         .expect("the usage chunk")
 }
 
+/// The tail behind the gate comes only once the returned sender sends or drops: a read past the
+/// stop waits on it, so hold the sender until the read has ended.
 async fn stream_past_a_local_stop() -> (oneshot::Sender<()>, ProtoStream, JoinHandle<()>) {
     let (gate_tx, gate) = oneshot::channel::<()>();
     let ahead = ["ab", "cSTOPd", "zzzz"].map(|text| {

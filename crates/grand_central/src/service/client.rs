@@ -60,6 +60,7 @@ pub(crate) fn reads_names(protocol: u32) -> bool {
 
 type Stub = GrandCentralClient<InterceptedService<Channel, Principal>>;
 
+/// Why a call of the client failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -118,6 +119,7 @@ impl From<Status> for Error {
     }
 }
 
+/// Why [`Link::veto`] took no veto.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum VetoRefused {
@@ -365,6 +367,7 @@ async fn dial_leader(
     Ok((stub, leader.term, leader.protocol_max))
 }
 
+/// What the controller answered one ask.
 #[derive(Clone, Debug, PartialEq)]
 #[expect(
     clippy::exhaustive_enums,
@@ -561,6 +564,8 @@ fn fit(request: &mut DecideRequest) -> Result<usize, Error> {
     }
 }
 
+/// A watch of the controller's workers, open on either client's channel ([`Client::watch_workers`],
+/// [`Link::watch_workers`]).
 #[derive(Debug)]
 pub struct Watch {
     events: Streaming<WorkerEvent>,
@@ -579,12 +584,13 @@ impl Watch {
     }
 
     /// This wait holds no bound of the client's; a silent peer ends it through the channel's
-    /// keepalive ([`KEEPALIVE`]).
+    /// keepalive ([`KEEPALIVE`]), which an endpoint handed to [`Client::connect_with`] must set.
     pub async fn next(&mut self) -> Result<Option<WorkerEvent>, Error> {
         Ok(self.events.message().await?)
     }
 }
 
+/// One gateway's side of the protocol over one channel.
 #[derive(Debug)]
 pub struct Client {
     gateway_id: String,
@@ -598,11 +604,15 @@ pub struct Client {
 }
 
 impl Client {
+    /// Dials `address`, a URI such as `http://127.0.0.1:30100`, in the clear, as the gateway
+    /// `gateway_id`: [`Client::connect_with`] over a plain endpoint.
     pub async fn connect(address: &str, gateway_id: &str) -> Result<Self, Error> {
         let endpoint = kept_alive(plain(address.to_owned())?);
         Self::connect_with(endpoint, gateway_id).await
     }
 
+    /// Dials `endpoint` as the gateway `gateway_id`, takes the term floor from the replica's
+    /// `Leader` answer and opens the gateway's session.
     pub async fn connect_with(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
         Self::connect_within(endpoint, gateway_id, ANSWER_WAIT).await
     }
@@ -634,6 +644,7 @@ impl Client {
         })
     }
 
+    /// Asks the replica who leads, within the client's bound.
     pub async fn leader(&mut self) -> Result<LeaderInfo, Error> {
         let info = ask_leader(&mut self.stub, self.wait).await?;
         if info.term < self.floor {
@@ -646,14 +657,20 @@ impl Client {
         Ok(info)
     }
 
+    /// Reports a request this gateway sent to a worker: one `Dispatched` frame on the session,
+    /// numbered after the last and stating the term floor.
     pub async fn dispatched(&mut self, report: Dispatched) -> Result<(), Error> {
         self.report(gateway_frame::Frame::Dispatched(report)).await
     }
 
+    /// Reports how a request ended on a worker: one `Completed` frame, sent as
+    /// [`Client::dispatched`] sends its own.
     pub async fn completed(&mut self, report: Completed) -> Result<(), Error> {
         self.report(gateway_frame::Frame::Completed(report)).await
     }
 
+    /// Gives a lease or a ticket up: one `Released` frame, sent as [`Client::dispatched`] sends its
+    /// own.
     pub async fn released(&mut self, report: Released) -> Result<(), Error> {
         self.report(gateway_frame::Frame::Released(report)).await
     }
@@ -695,27 +712,35 @@ impl Client {
         Watch::open(&mut self.stub, request, self.wait).await
     }
 
+    /// Waits, within the client's bound, for the status the controller ended the session with; once
+    /// read, each later call returns that status again.
     pub async fn session_end(&mut self) -> Result<Status, Error> {
         self.session.end(&mut self.floor, self.wait).await
     }
 
+    /// The welcome that answered the session's hello.
     pub fn welcome(&self) -> &Welcome {
         &self.welcome
     }
 
+    /// The block hashes the client cut from the tails of the asks it sent, each cut to fit its ask
+    /// in a frame ([`Client::decide`]).
     pub fn hashes_cut(&self) -> usize {
         self.cut
     }
 
+    /// The gateway this client speaks as.
     pub fn gateway_id(&self) -> &str {
         &self.gateway_id
     }
 
+    /// The term floor: the highest term an answer named so far.
     pub fn term_floor(&self) -> u64 {
         self.floor
     }
 }
 
+/// The client for a caller that runs no runtime.
 pub mod blocking {
     use std::{future::Future, io};
 
@@ -738,10 +763,12 @@ pub mod blocking {
     }
 
     impl Client {
+        /// [`super::Client::connect`].
         pub fn connect(address: &str, gateway_id: &str) -> Result<Self, Error> {
             Self::driven(super::Client::connect(address, gateway_id))
         }
 
+        /// [`super::Client::connect_with`].
         pub fn connect_with(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
             Self::driven(super::Client::connect_with(endpoint, gateway_id))
         }
@@ -754,30 +781,37 @@ pub mod blocking {
             Ok(Self { inner, runtime })
         }
 
+        /// [`super::Client::leader`].
         pub fn leader(&mut self) -> Result<LeaderInfo, Error> {
             self.runtime.drive(self.inner.leader())
         }
 
+        /// [`super::Client::dispatched`].
         pub fn dispatched(&mut self, report: Dispatched) -> Result<(), Error> {
             self.runtime.drive(self.inner.dispatched(report))
         }
 
+        /// [`super::Client::completed`].
         pub fn completed(&mut self, report: Completed) -> Result<(), Error> {
             self.runtime.drive(self.inner.completed(report))
         }
 
+        /// [`super::Client::released`].
         pub fn released(&mut self, report: Released) -> Result<(), Error> {
             self.runtime.drive(self.inner.released(report))
         }
 
+        /// [`super::Client::session_end`].
         pub fn session_end(&mut self) -> Result<Status, Error> {
             self.runtime.drive(self.inner.session_end())
         }
 
+        /// [`super::Client::decide`].
         pub fn decide(&mut self, request: DecideRequest) -> Result<Answer, Error> {
             self.runtime.drive(self.inner.decide(request))
         }
 
+        /// [`super::Client::watch_workers`].
         pub fn watch_workers(
             &mut self,
             request: super::WatchWorkersRequest,
@@ -785,6 +819,7 @@ pub mod blocking {
             self.runtime.drive(self.inner.watch_workers(request))
         }
 
+        /// [`super::Watch::next`] of a watch this client opened, on the client's runtime.
         pub fn next_of(
             &mut self,
             watch: &mut super::Watch,
@@ -792,18 +827,22 @@ pub mod blocking {
             self.runtime.drive(watch.next())
         }
 
+        /// [`super::Client::welcome`].
         pub fn welcome(&self) -> &Welcome {
             self.inner.welcome()
         }
 
+        /// [`super::Client::hashes_cut`].
         pub fn hashes_cut(&self) -> usize {
             self.inner.hashes_cut()
         }
 
+        /// [`super::Client::gateway_id`].
         pub fn gateway_id(&self) -> &str {
             self.inner.gateway_id()
         }
 
+        /// [`super::Client::term_floor`].
         pub fn term_floor(&self) -> u64 {
             self.inner.term_floor()
         }

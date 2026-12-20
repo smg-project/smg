@@ -45,6 +45,7 @@ fn shed_response(status: StatusCode, code: &'static str, message: &'static str) 
     response
 }
 
+/// The token one request took from the rate-limit bucket, returned to the bucket on drop.
 pub struct TokenPermit {
     token_bucket: Arc<TokenBucket>,
     tokens: f64,
@@ -103,6 +104,8 @@ impl Drop for QueueDepthGuard {
     }
 }
 
+/// The wait queue of the rate-limit bucket: at most `queue_size` requests wait, each for at most
+/// `queue_timeout`.
 pub struct AdmissionQueue {
     slots: Arc<Semaphore>,
     queue_timeout: Duration,
@@ -117,6 +120,8 @@ impl AdmissionQueue {
     }
 }
 
+/// Takes a token from the rate-limit bucket for each request, queueing or shedding the request when
+/// the bucket is empty; with no bucket configured, requests pass through.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Arc<AppState>,

@@ -733,6 +733,7 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
         let now = Instant::now();
         let (said, holders) = holders_of_one_head(&engine, &list, 2, now);
         let (quick, slow) = (holders[0], holders[1]);
+        // The slow holder's queue is shorter, but its KV pressure makes its expected wait longer.
         let reports = || {
             let reports = (0..4_u32).map(|at| {
                 let (queued, kv) = if at == quick {

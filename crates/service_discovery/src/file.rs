@@ -29,6 +29,7 @@ use crate::fs_watch::{settle, DirectoryWatch};
 
 const MANIFEST_VERSION: u64 = 1;
 
+/// File discovery's settings: the manifest path, the check interval and the routing roles.
 #[derive(Debug, Clone)]
 pub struct FileProviderConfig {
     /// The manifest. An absent file is a retryable error, not an empty fleet.
@@ -38,6 +39,7 @@ pub struct FileProviderConfig {
 }
 
 impl FileProviderConfig {
+    /// Fails when `roles` is `None`; the roles decide which worker types a manifest may list.
     pub fn new(
         path: PathBuf,
         check_interval: Duration,
@@ -62,6 +64,8 @@ struct ManifestVersion {
     version: u64,
 }
 
+/// The manifest as the file holds it, and as a host writes its registry out (see
+/// [`export_manifest`]).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -157,8 +161,8 @@ impl ManifestWorker {
             return Err(format!("invalid url: {reason}"));
         }
         let endpoint = Endpoint::parse(&self.url).map_err(|e| format!("invalid url: {e}"))?;
-        // The door again, on the address as kept: rendering drops a path's trailing slashes, and
-        // the door ignores them under `http` and `https` alone.
+        // Checked again on the address as kept: rendering drops a path's trailing slashes, which
+        // the check ignores under `http` and `https` alone.
         let kept = endpoint.render();
         let kept_refusal = (kept != written)
             .then(|| listed_worker_url_refusal(&kept))

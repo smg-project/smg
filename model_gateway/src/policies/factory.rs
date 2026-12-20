@@ -110,6 +110,7 @@ impl PolicyFactory {
         }
     }
 
+    /// A policy with default settings for a case-insensitive `name`, or `None` for an unknown name.
     pub fn create_by_name(name: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
         match name.to_lowercase().as_str() {
             "random" => Some(Arc::new(RandomPolicy::new())),

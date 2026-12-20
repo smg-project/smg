@@ -8,10 +8,12 @@ use tracing::warn;
 
 use crate::error;
 
+/// The most of an upstream error body that is read before it is answered.
 pub const MAX_ERROR_RESPONSE_SIZE: usize = 1024 * 1024;
 
 pub(crate) const ERROR_BODY_TOO_LARGE: &str = "Upstream error response too large";
 
+/// Result of reading a response body with size limit.
 pub enum ReadBodyResult {
     Ok(String),
     TooLarge,
@@ -51,7 +53,6 @@ pub async fn read_response_body_limited(
     }
 }
 
-/// Returns an empty string for a body that cannot be read.
 #[cfg(feature = "openai")]
 pub(crate) async fn error_body_text(resp: reqwest::Response) -> String {
     match read_response_body_limited(resp, MAX_ERROR_RESPONSE_SIZE).await {
@@ -61,6 +62,8 @@ pub(crate) async fn error_body_text(resp: reqwest::Response) -> String {
     }
 }
 
+/// An upstream's error answer once read: its status, its content type, and its body with the
+/// provider's account identifiers removed, or the reason there is none to show.
 #[derive(Debug)]
 pub struct UpstreamError {
     pub status: StatusCode,
@@ -74,6 +77,8 @@ enum Unread {
     Failed,
 }
 
+/// Read an upstream's error answer, its body cleaned for the client, or none when the body passes
+/// [`MAX_ERROR_RESPONSE_SIZE`] or cannot be read.
 pub async fn read_error(resp: reqwest::Response, model: &str) -> UpstreamError {
     let status = resp.status();
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
@@ -135,6 +140,7 @@ pub fn error_response(error: UpstreamError) -> Response {
     }
 }
 
+/// [`read_error`] and [`error_response`] in one step, for a relay with nothing to do in between.
 pub async fn answer_error(resp: reqwest::Response, model: &str) -> Response {
     error_response(read_error(resp, model).await)
 }

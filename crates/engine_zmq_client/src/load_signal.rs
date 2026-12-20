@@ -10,6 +10,7 @@ use tokio::sync::Notify;
 const PARKED: u64 = 1;
 const ONE_WRITE: u64 = 2;
 
+/// Writes that may have moved an engine's load figures, counted, with a wait for the next one.
 #[derive(Clone, Debug, Default)]
 pub struct LoadSignal(Arc<Count>);
 

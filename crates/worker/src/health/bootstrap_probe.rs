@@ -20,8 +20,12 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) const PROBE_PHASE: &str = "probe";
 
+/// The `phase` label when the request path runs the probe, after a decode engine failed a request
+/// without a reason and its prefill partner's port did not accept a connection.
 pub const REQUEST_PHASE: &str = "request";
 
+/// A bootstrap port that did not accept the probe's connection: its host and port, where the port
+/// came from, and the connect error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeadBootstrapPort {
     pub host: String,
@@ -30,6 +34,7 @@ pub struct DeadBootstrapPort {
     pub error: String,
 }
 
+/// Where the port a probe connects to came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapPortSource {
     Registered,
@@ -37,6 +42,7 @@ pub enum BootstrapPortSource {
 }
 
 impl BootstrapPortSource {
+    /// The value of the `bootstrap_port_source` log field.
     pub fn label(self) -> &'static str {
         match self {
             Self::Registered => "registered",
@@ -80,6 +86,8 @@ fn effective_bootstrap_port(worker: &dyn Worker) -> Option<(u16, BootstrapPortSo
     default_applies.then_some((DEFAULT_BOOTSTRAP_PORT, BootstrapPortSource::Default))
 }
 
+/// The bootstrap port the partners of `worker` are handed and where it came from, or `None` when
+/// they are handed none; for a host's tests.
 #[cfg(any(test, feature = "test-util"))]
 pub fn effective_bootstrap_port_for_test(
     worker: &dyn Worker,
@@ -129,6 +137,8 @@ async fn probe_bootstrap_port(host: &str, port: u16, timeout: Duration) -> Resul
     }
 }
 
+/// Probe, in a task of its own off the registration path, the bootstrap port the partners of
+/// `worker` are handed.
 pub fn spawn_bootstrap_port_probe(worker: &dyn Worker) {
     if is_store_prefill_worker(worker) {
         if let Some(port) = worker.bootstrap_port() {

@@ -25,6 +25,7 @@ fn header_id(header: &str, pattern: &Pattern) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
+/// What a call's header says, once the bytes fed after the terminal decide it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Header {
     Pending,
@@ -34,6 +35,7 @@ pub enum Header {
     Failed,
 }
 
+/// The events of one shaped call, from the bytes after its region's terminal.
 #[derive(Clone, Debug)]
 pub struct Assembler {
     index: u32,
@@ -135,6 +137,7 @@ impl Assembler {
         self
     }
 
+    /// Read the next bytes after the terminal into the header, and say what they decide.
     pub fn header(&mut self, bytes: &str) -> Header {
         match &mut self.stage {
             Stage::Header(matcher) => {
@@ -162,6 +165,7 @@ impl Assembler {
         }
     }
 
+    /// No more bytes come: what the bytes read decide.
     pub fn header_end(&mut self) -> Header {
         match &mut self.stage {
             Stage::Header(matcher) => {
@@ -189,6 +193,7 @@ impl Assembler {
         }
     }
 
+    /// What the header read, given back when it did not match.
     pub fn into_header_bytes(self) -> String {
         match self.stage {
             Stage::Header(matcher) => matcher.into_held(),
@@ -272,6 +277,8 @@ impl Assembler {
         held[end..].to_string()
     }
 
+    /// Append the next bytes of the call, after its start, and push the events they complete, a
+    /// parameter's value typed by `declared`.
     pub fn feed<'d>(&mut self, bytes: &'d str, declared: &Declared, out: &mut Events<'d>) {
         let shape = self.shape;
         let Stage::Body(body) = &mut self.stage else {
@@ -296,8 +303,9 @@ impl Assembler {
         }
     }
 
-    /// Returns whether the terminal was taken; when the arguments' own object named the call, its
-    /// close was the call's end, and the trailer and the terminal are the region's.
+    /// Only after [`Self::closes`] said yes for `terminal`, since it finds the trailer. Returns
+    /// whether the terminal was taken; when the arguments' own object named the call, its close
+    /// was the call's end, and the trailer and the terminal are the region's.
     pub fn close(mut self, terminal: &str, declared: &Declared, out: &mut Events) -> bool {
         let Stage::Body(body) = std::mem::replace(&mut self.stage, Stage::Done) else {
             return false;
@@ -317,6 +325,7 @@ impl Assembler {
         true
     }
 
+    /// The stream was cut inside the region: the call ends with what arrived.
     pub fn finish(mut self, declared: &Declared, out: &mut Events) {
         let Stage::Body(body) = std::mem::replace(&mut self.stage, Stage::Done) else {
             return;

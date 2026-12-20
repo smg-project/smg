@@ -18,7 +18,7 @@ const PUT_OUT_ROWS: &str = "smg_policy_admission_preempted_total{";
 
 const HELD: Duration = Duration::from_millis(300);
 
-/// An arrival without a class defaults to band 0.
+/// An arrival without a class defaults to band 0, so it waits in `queues[2]`, which may preempt.
 fn with_the_right(pair: bool) -> PolicySpec {
     let banded = serde_json::to_value(banded_spec(serde_json::json!({})));
     let mut banded = banded.expect("the spec's text");

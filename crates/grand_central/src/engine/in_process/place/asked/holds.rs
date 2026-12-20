@@ -1,6 +1,6 @@
 //! A breaker veto excludes the worker for this host until the window or session ends or the
-//! follower lifts it, so the controller can keep shedding even if the breaker allows an earlier
-//! trial.
+//! follower lifts it, so the controller can keep shedding a request only that worker could serve
+//! even if the breaker allows an earlier trial.
 
 use std::{iter, ptr, sync::Arc, time::Duration};
 

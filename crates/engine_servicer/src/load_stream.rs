@@ -1,5 +1,5 @@
 //! The records-only `SubscribeKvEvents` stream with `loads_only`: each rank's load record, read
-//! when a write bumps the servicer's [`LoadSignal`], not on a timer.
+//! when a write bumps the servicer's [`LoadSignal`] or a heartbeat or time-moved figure is due.
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -55,6 +55,7 @@ impl<S: RankLoads> RankedLoads for LoadFromState<S> {
 }
 
 fn moves_by(record: &common::EngineLoad, now: Instant, load_tick: Duration) -> Option<Instant> {
+    // Whole seconds: the unit `load_changed` compares engine silence in.
     let silence = record
         .engine_silence_ms
         .map(|ms| now + Duration::from_millis(u64::from(1_000 - ms % 1_000)));

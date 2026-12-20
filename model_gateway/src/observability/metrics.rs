@@ -319,6 +319,7 @@ mod handles {
     }
 }
 
+/// A common status code as a static string, or `None` for any other code.
 #[inline]
 pub fn status_code_to_static_str(code: u16) -> Option<&'static str> {
     match code {
@@ -350,6 +351,7 @@ pub(crate) mod http_methods {
     pub const OPTIONS: &str = "OPTIONS";
 }
 
+/// An HTTP method's name as a static string, or `OTHER` for an unrecognized method.
 #[inline]
 pub fn method_to_static_str(method: &str) -> &'static str {
     match method {
@@ -364,6 +366,7 @@ pub fn method_to_static_str(method: &str) -> &'static str {
     }
 }
 
+/// Get status code as Cow - static for common codes, allocated for rare ones.
 #[inline]
 pub fn status_code_to_cow(code: u16) -> Cow<'static, str> {
     match status_code_to_static_str(code) {
@@ -1129,6 +1132,8 @@ pub(super) fn record_policy_fault_activity(engine: &InProcess) {
     }
 }
 
+/// Sets the gauge the classic manual policy moves by increments: sound only because
+/// `PolicyRegistry::for_engine` builds no classic manual policy.
 pub(super) fn record_policy_session_keys(engine: &InProcess) {
     let keys = engine.spec().engine().sessions().len();
     gauge!("smg_manual_policy_cache_entries").set(keys as f64);
@@ -1190,7 +1195,8 @@ pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
 /// The exporter's default summary quantiles; `PrometheusBuilder` keeps its own copy private.
 const DEFAULT_SUMMARY_QUANTILES: &[f64] = &[0.0, 0.5, 0.9, 0.95, 0.99, 0.999, 1.0];
 
-/// TTFT and TPOT keep request-duration buckets for recording rules that depend on `le`.
+/// A histogram whose name no matcher covers renders as a summary. TTFT and TPOT keep
+/// request-duration buckets for recording rules that depend on `le`.
 fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Matcher, Vec<f64>> {
     let duration_matcher = Matcher::Suffix(String::from("duration_seconds"));
     let duration_bucket: Vec<f64> = duration_buckets.unwrap_or_else(|| {
@@ -1284,8 +1290,11 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
 ))]
 pub(crate) mod allocator_stats;
 
+/// The gateway's metric recording functions.
 pub struct Metrics;
 
+/// A gRPC stream aborted at the engine after the gateway's own stop ended every choice for the
+/// client while the engine was still generating.
 pub struct LocalStopAbort<'a> {
     pub router_type: &'static str,
     pub backend_type: &'static str,
@@ -1294,6 +1303,7 @@ pub struct LocalStopAbort<'a> {
     pub tail_tokens: u64,
 }
 
+/// What [`Metrics::record_streaming_metrics`] records for one gRPC answer.
 pub struct StreamingMetricsParams<'a> {
     pub router_type: &'static str,
     pub backend_type: &'static str,
@@ -1382,6 +1392,7 @@ impl Metrics {
     pub fn record_mcp_tool_iteration(model_id: &str) {
         RouterMetrics::record_mcp_tool_iteration(model_id);
     }
+    /// Count an HTTP request by method and path; call it on arrival.
     pub fn record_http_request(method: &'static str, path: &str) {
         let build = || {
             let path_interned = intern_string(path);
@@ -1470,6 +1481,7 @@ impl Metrics {
         });
     }
 
+    /// Count connections closed by the HTTP edge's `header_read` or `idle` timeout.
     pub fn record_http_connection_timeout(timeout: &'static str) {
         counter!(
             "smg_http_connection_timeouts_total",
@@ -1478,6 +1490,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Count connections closed at accept for exceeding the connection limit.
     pub fn record_http_connection_rejected() {
         counter!("smg_http_connections_rejected_total").increment(1);
     }
@@ -1499,6 +1512,7 @@ impl Metrics {
         );
     }
 
+    /// Track a request leaving the admission queue (admitted, rejected, or cancelled).
     pub fn record_admission_queue_exited() {
         handles::with_single(
             &handles::ADMISSION_QUEUE_DEPTH,
@@ -1515,6 +1529,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Count one request per acquired admission permit, regardless of its token count.
     pub fn record_admission_inflight_acquired() {
         handles::with_single(
             &handles::ADMISSION_INFLIGHT,
@@ -1531,12 +1546,14 @@ impl Metrics {
         );
     }
 
+    /// Record one multimodal tensor sent over `path` ("inline"|"shm"|"remote") for `runtime`.
     pub fn record_mm_tensor(runtime: &'static str, path: &'static str, nbytes: usize) {
         counter!("smg_mm_tensors_total", "runtime" => runtime, "path" => path).increment(1);
         counter!("smg_mm_tensor_bytes_total", "runtime" => runtime, "path" => path)
             .increment(nbytes as u64);
     }
 
+    /// Record a SHM tensor write that failed and fell back to inline, for `runtime`.
     pub fn record_mm_shm_write_failure(runtime: &'static str) {
         counter!("smg_mm_shm_write_failures_total", "runtime" => runtime).increment(1);
     }
@@ -1549,12 +1566,14 @@ impl Metrics {
         gauge!("smg_mm_webp_available").set(if available { 1.0 } else { 0.0 });
     }
 
+    /// Call at pixel cache construction so occupancy and evictions appear on the first scrape.
     pub fn init_mm_pixel_cache_series() {
         counter!("smg_mm_pixel_cache_evictions_total").absolute(0);
         gauge!("smg_mm_pixel_cache_bytes").set(0.0);
         gauge!("smg_mm_pixel_cache_entries").set(0.0);
     }
 
+    /// Call at media pipeline construction so in-flight bytes appear on the first scrape.
     pub fn init_mm_inflight_series() {
         gauge!("smg_mm_inflight_bytes").set(0.0);
     }
@@ -1569,6 +1588,7 @@ impl Metrics {
         gauge!("smg_mm_inflight_bytes").decrement(bytes as f64);
     }
 
+    /// Count a model's pixel cache lookup as a hit (preprocessed encoder input reused) or a miss.
     pub fn record_mm_pixel_cache_lookup(model_id: &str, hit: bool) {
         let model = intern_model_label(model_id);
         counter!("smg_mm_pixel_cache_hits_total", "model" => model.clone())
@@ -1576,6 +1596,7 @@ impl Metrics {
         counter!("smg_mm_pixel_cache_misses_total", "model" => model).increment(u64::from(!hit));
     }
 
+    /// A request bypassed pixel cache lookup because its working set is too large.
     pub fn record_mm_pixel_cache_budget_bypass(model_id: &str) {
         counter!(
             "smg_mm_pixel_cache_budget_bypasses_total",
@@ -1584,6 +1605,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Pass evictions needed to meet the budget and the bytes and entries left after insertion.
     pub fn record_mm_pixel_cache_insert(evicted: u64, bytes: usize, entries: usize) {
         counter!("smg_mm_pixel_cache_evictions_total").increment(evicted);
         gauge!("smg_mm_pixel_cache_bytes").set(bytes as f64);
@@ -1601,6 +1623,8 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Count a `store: true` response (`mode` `foreground` or `background`) not stored at `step`:
+    /// `record` when the response write failed, `linking` when its items were left unlinked.
     pub fn record_response_not_stored(mode: &'static str, step: &'static str) {
         counter!(
             "smg_responses_not_stored_total",
@@ -1610,6 +1634,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// For `create` or `continue`, report the turn's outcome.
     pub fn record_message_thread_turn(op: &'static str, outcome: &'static str) {
         counter!(
             "smg_messages_thread_turns_total",
@@ -1619,6 +1644,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Record where a multimodal request's media is processed and why.
     pub fn record_mm_processing(model_id: &str, mode: &'static str, reason: &'static str) {
         let model = intern_model_label(model_id);
         counter!(
@@ -1634,11 +1660,14 @@ impl Metrics {
         intern_model_label(model_id)
     }
 
+    /// Record the seconds a multimodal `stage` took: `config_lookup`, `media_fetch_decode`,
+    /// `preprocess`, `token_expand` or `total`, read from the timing log's clock.
     pub fn record_mm_processing_stage(model_id: &str, stage: &'static str, seconds: f64) {
         let model = intern_model_label(model_id);
         histogram!("smg_mm_processing_seconds", "model" => model, "stage" => stage).record(seconds);
     }
 
+    /// Count each modality present once per generation request before checking limits.
     pub fn record_mm_request_media(
         model_id: &str,
         modality: llm_multimodal::Modality,
@@ -1666,6 +1695,8 @@ impl Metrics {
         }
     }
 
+    /// Record a generation request's image count by source class; call once per request reaching
+    /// media resolution.
     pub fn record_mm_request_images(model_id: &str, source_class: &'static str, images: usize) {
         let build = |model: Arc<str>| {
             histogram!(
@@ -1711,6 +1742,7 @@ impl Metrics {
         }
     }
 
+    /// Record a single-shot resend after a pre-response transport failure.
     pub fn record_upstream_send_retry(router_type: &'static str) {
         counter!(
             "smg_router_upstream_send_retries_total",
@@ -1727,6 +1759,7 @@ impl Metrics {
         handles::with_static(&handles::CONTROLLER_ASKS, (kind, outcome), build, record);
     }
 
+    /// Record one per-request body-path decision with its dominant reason.
     pub fn record_request_body_path(path: &'static str, reason: &'static str) {
         handles::with_static(
             &handles::REQUEST_BODY_PATHS,
@@ -1742,6 +1775,7 @@ impl Metrics {
         );
     }
 
+    /// With retries disabled, measure buffers freed at dispatch by serialized upstream body size.
     pub fn record_request_buffers_released_early(bytes: usize) {
         handles::with_single(
             &handles::REQUEST_BUFFERS_RELEASED_EARLY,
@@ -1766,6 +1800,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Record a [`LocalStopAbort`]; call it at most once per stream.
     pub fn record_local_stop_abort(abort: LocalStopAbort<'_>) {
         let LocalStopAbort {
             router_type,
@@ -1936,6 +1971,7 @@ impl Metrics {
         });
     }
 
+    /// Record the time from prefill dispatch through draining its response.
     pub fn record_pd_prefill_duration(
         backend_type: &'static str,
         model_id: &str,
@@ -1970,6 +2006,8 @@ impl Metrics {
         .record(duration.as_secs_f64());
     }
 
+    /// Record the time from decode dispatch to the first decode token, including engine KV
+    /// transfer and decode scheduling under sequential dispatch.
     pub fn record_pd_decode_ttft(
         backend_type: &'static str,
         model_id: &str,
@@ -2003,6 +2041,7 @@ impl Metrics {
         .record(duration.as_secs_f64());
     }
 
+    /// Record a KV connector mode decision (mooncake/nixl/moriio/store/passthrough).
     pub fn record_pd_kv_connector_mode(mode: &'static str) {
         counter!(
             "smg_pd_kv_connector_mode_total",
@@ -2015,26 +2054,32 @@ impl Metrics {
         counter!("smg_pd_bootstrap_failures_total").increment(1);
     }
 
+    /// Record a PD KV-transfer failure (missing connector params at handoff).
     pub fn record_pd_kv_transfer_failure() {
         counter!("smg_pd_kv_transfer_failures_total").increment(1);
     }
 
+    /// Record a PD dispatch that had to wait for a decode admission slot.
     pub fn record_pd_admission_wait() {
         counter!("smg_pd_admission_waits_total").increment(1);
     }
 
+    /// Track a PD dispatch entering the decode admission wait queue.
     pub fn record_pd_admission_queue_entered() {
         gauge!("smg_pd_admission_queued").increment(1.0);
     }
 
+    /// Track a PD dispatch leaving the decode admission wait queue.
     pub fn record_pd_admission_queue_exited() {
         gauge!("smg_pd_admission_queued").decrement(1.0);
     }
 
+    /// Record time spent waiting in the decode admission queue.
     pub fn record_pd_admission_wait_duration(duration: Duration) {
         histogram!(PD_ADMISSION_WAIT_SECONDS).record(duration.as_secs_f64());
     }
 
+    /// Record a PD dispatch shed because no decode slot freed in time.
     pub fn record_pd_admission_shed() {
         counter!("smg_pd_admission_sheds_total").increment(1);
     }
@@ -2056,6 +2101,7 @@ impl Metrics {
         .set(count as f64);
     }
 
+    /// Set the depth of the Router-wide Prefill admission queue.
     pub fn set_pd_prefill_admission_queued(depth: usize) {
         gauge!("smg_pd_prefill_admission_queued").set(depth as f64);
     }
@@ -2064,6 +2110,7 @@ impl Metrics {
         histogram!("smg_pd_prefill_admission_wait_seconds").record(duration.as_secs_f64());
     }
 
+    /// Record a Prefill admission rejection (queue full or timeout).
     pub fn record_pd_prefill_admission_rejection(reason: &'static str) {
         counter!(
             "smg_pd_prefill_admission_rejections_total",
@@ -2119,6 +2166,8 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Use `selection` for an overloaded pool, `dispatch` for an overloaded pick at dispatch and
+    /// `pd_admission` when the selected decode window could not admit the request in time.
     pub fn record_worker_overload_shed(stage: &'static str) {
         counter!(
             "smg_worker_overload_shed_total",
@@ -2127,6 +2176,7 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Count a request placed after lifting a pool's overload veto.
     pub fn record_worker_overload_fallback(stage: &'static str) {
         counter!(
             "smg_worker_overload_fallback_total",
@@ -2135,6 +2185,8 @@ impl Metrics {
         .increment(1);
     }
 
+    /// When all otherwise routable candidates are vetoed, count least-load fallbacks that cross a
+    /// liveness veto.
     pub fn record_worker_liveness_fallback(stage: &'static str) {
         counter!(
             "smg_worker_liveness_fallback_total",
@@ -2162,6 +2214,7 @@ impl Metrics {
         gauge!("smg_manual_policy_cache_entries").decrement(count as f64);
     }
 
+    /// Record which source supplied the sticky routing key for a keyed request.
     pub fn record_routing_key_source(source: &'static str) {
         handles::with_static(
             &handles::ROUTING_KEY_SOURCES,
@@ -2171,26 +2224,32 @@ impl Metrics {
         );
     }
 
+    /// Set the characters a model's cache-aware string tree holds.
     pub fn set_cache_tree_chars(model_id: &str, chars: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_cache_tree_chars", "model" => model).set(chars as f64);
     }
 
+    /// Set cache-aware token-tree cached tokens for a model.
     pub fn set_cache_tree_tokens(model_id: &str, tokens: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_cache_tree_tokens", "model" => model).set(tokens as f64);
     }
 
+    /// Set cache-aware tree tenant count for a model and tree kind ("string"/"token")
     pub fn set_cache_tree_tenants(model_id: &str, tree: &'static str, count: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_cache_tree_tenants", "model" => model, "tree" => tree).set(count as f64);
     }
 
+    /// Set cache-aware hash-index placement entry count for a model.
     pub fn set_cache_placement_entries(model_id: &str, count: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_cache_placement_entries", "model" => model).set(count as f64);
     }
 
+    /// Record cache-aware policy execution branch for tree-mode routing decisions, under the
+    /// selection policy that decided.
     pub fn record_worker_cache_aware_policy_branch(selection: &'static str, branch: &'static str) {
         handles::with_static(
             &handles::CACHE_AWARE_BRANCHES,
@@ -2206,6 +2265,7 @@ impl Metrics {
         );
     }
 
+    /// Count the class of a prefill or single-worker pick a cache-aware decision made.
     pub fn record_selection_decision(class: PickClass) {
         handles::with_static(
             &handles::SELECTION_DECISIONS,
@@ -2221,6 +2281,8 @@ impl Metrics {
         );
     }
 
+    /// Record a streamed answer's time to first token, under the class of the pick it answered from
+    /// and the model `smg_router_ttft_seconds` files it under.
     pub fn record_selection_first_token(model_id: &str, class: PickClass, ttft: Duration) {
         let build = |model: Arc<str>| {
             histogram!(
@@ -2245,10 +2307,13 @@ impl Metrics {
         });
     }
 
+    /// Count an affinity pick the held prefix's price kept on its holder when the spill gate's
+    /// swing-sized margin alone would have spilled it.
     pub fn record_cache_aware_prefix_margin_held() {
         counter!("smg_cache_aware_prefix_margin_held_total").increment(1);
     }
 
+    /// Count bookings released at reconciliation because the policy never received completion.
     pub fn record_policy_inflight_reconciled(policy: &'static str, released: usize) {
         counter!(
             "smg_policy_inflight_reconciled_total",
@@ -2257,6 +2322,8 @@ impl Metrics {
         .increment(released as u64);
     }
 
+    /// Record a pick's predicted overlap (0..1): the best prefix match in tree mode or the chosen
+    /// worker's share of request blocks in event mode.
     pub fn record_cache_aware_match_ratio(selection: &'static str, ratio: f64) {
         handles::with_static(
             &handles::CACHE_AWARE_MATCH_RATIO,
@@ -2294,6 +2361,7 @@ impl Metrics {
         );
     }
 
+    /// Publish the lines a log writer's queue has dropped so far, by sink.
     pub fn set_log_dropped_lines(sink: &'static str, dropped: usize) {
         gauge!("smg_log_dropped_lines", "sink" => sink).set(dropped as f64);
     }
@@ -2302,6 +2370,8 @@ impl Metrics {
         gauge!("smg_mcp_servers_active").set(count as f64);
     }
 
+    /// Count the usage outcome of a selected HTTP response to a configured `tenant_api_keys`
+    /// tenant, unreported and interrupted outcomes included.
     pub fn record_tenant_usage_outcome(
         tenant_id: &str,
         model_id: &str,
