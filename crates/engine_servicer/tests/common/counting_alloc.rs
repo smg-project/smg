@@ -1,9 +1,3 @@
-//! A counting global allocator for the tests that read how many times a
-//! path allocated, on every thread.
-//! The binary that measures declares it as its allocator
-//! (`#[global_allocator] static GLOBAL: Counting = Counting;`) and reads the
-//! counter it needs.
-
 #![expect(
     unsafe_code,
     reason = "a counting global allocator is the only way to count what a path allocates"
@@ -14,12 +8,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-/// Allocation and reallocation calls on every thread so far: what a path
-/// that crosses threads costs as a whole (a servicer serves on its own
-/// runtime thread; the client and the mock engine run on the test's).
 pub static CALLS_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
-/// Allocation and reallocation calls every thread has made so far.
 pub fn total_calls() -> usize {
     CALLS_TOTAL.load(Ordering::Relaxed)
 }

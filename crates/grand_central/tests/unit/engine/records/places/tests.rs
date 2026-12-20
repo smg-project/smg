@@ -1,8 +1,5 @@
-//! A list's places by id against a binary search of its ids sorted.
-
 use super::*;
 
-/// The next draw of a xorshift stream.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -10,8 +7,6 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
-/// The ids in rising order with their places, or none where two rows carry
-/// one id.
 fn sorted(ids: &[WorkerId]) -> Vec<(WorkerId, u32)> {
     let mut sorted: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
     sorted.sort_unstable();
@@ -30,7 +25,6 @@ fn a_place_read_by_id_is_the_place_a_search_of_the_sorted_ids_finds() {
     for seed in 1..=400u64 {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let len = next(&mut state) % 48;
-        // Half the lists draw ids from a span about their size, so some carry one id twice.
         let span = if seed % 2 == 0 { 2 * len + 1 } else { u64::MAX };
         let ids: Vec<WorkerId> = (0..len)
             .map(|_| WorkerId(next(&mut state) % span))

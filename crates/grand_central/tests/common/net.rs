@@ -1,7 +1,3 @@
-//! What the controller's test binaries share, included
-//! by path so each binary compiles only what it uses: a loopback address, one
-//! HTTP/1.1 GET over a plain socket and the process's resident size.
-
 use std::net::{Ipv4Addr, SocketAddr};
 
 use tokio::{
@@ -9,12 +5,10 @@ use tokio::{
     net::TcpStream,
 };
 
-/// Port `0` on the loopback interface: the bind picks the port.
 pub fn loopback() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
 }
 
-/// One HTTP/1.1 GET over a plain socket: the status code and the body.
 pub async fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect(addr)
         .await
@@ -40,7 +34,6 @@ pub async fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String), Str
     Ok((status, body))
 }
 
-/// The process's resident size in KiB, from `/proc/self/status`.
 pub fn vm_rss_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()

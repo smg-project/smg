@@ -1,13 +1,8 @@
-//! The caller decides which workers pair. [`PartnerClasses`] groups them by partner list.
-
 use rustc_hash::FxHashMap;
 
 use super::{FirstPartners, PairTable};
 
-/// Each side's classes start at `1` in order of first appearance. Class `0` means no partner.
-/// Copy the classes in list order into each worker's
-/// [`Candidate::pair_class`](super::super::view::Candidate::pair_class) and use the matching
-/// [`Self::table`] and [`Self::first`] for the decision.
+/// Each side's classes start at `1` in order of first appearance; class `0` means no partner.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartnerClasses {
     prefills: Box<[u32]>,
@@ -20,25 +15,12 @@ pub struct PartnerClasses {
 }
 
 impl PartnerClasses {
-    /// Supply one list per prefill, in prefill order, with each partner's zero-based decode
-    /// index once, in ascending order. Indices at or above `decodes` name no partner.
-    /// Prefills with identical lists share a class, as do decodes named by the same prefills.
-    /// Every nonzero decode class appears in the table, which passes [`PairTable::validate`].
-    ///
-    /// Run once per membership change, never per request. This allocates memory and
-    /// the work grows with the number of pairs.
+    /// Run once per membership change, never per request: this allocates and the work grows with
+    /// the number of pairs.
     pub fn number<'p>(decodes: usize, partners: impl IntoIterator<Item = &'p [u32]>) -> Self {
         Self::number_first(decodes, partners.into_iter().map(|list| (list, &[][..])))
     }
 
-    /// As in [`Self::number`], with a second ascending list per prefill for first partners.
-    /// Only indices in the partner list count as first partners.
-    ///
-    /// Prefills with partners share a class if both input lists match. Decodes share a
-    /// class when the same prefill classes name them and the same subset names them first.
-    /// First partners thus cover whole decode classes in the table ([`FirstPartners::within`]).
-    /// If every prefill lists all its partners first, none takes precedence and
-    /// [`Self::first`] is empty.
     pub fn number_first<'p>(
         decodes: usize,
         partners: impl IntoIterator<Item = (&'p [u32], &'p [u32])>,
@@ -136,10 +118,8 @@ impl PartnerClasses {
         .with_its_word()
     }
 
-    /// Supply classes in worker order, numbered as in [`Self::number_first`]. Every nonzero
-    /// decode class must occur in the table. Use the [`PairTable::new`] layout for both
-    /// tables. First partners must be whole classes from the corresponding partner list.
-    /// Leave both first-partner slices empty when no pair takes precedence.
+    /// Every nonzero decode class must occur in the table, and first partners must be whole classes
+    /// from the corresponding partner list.
     #[must_use]
     pub(crate) fn derived(
         prefills: Box<[u32]>,
@@ -159,7 +139,6 @@ impl PartnerClasses {
         .with_its_word()
     }
 
-    /// Cache the one-pair test once per membership so requests need no scan for this test.
     fn with_its_word(mut self) -> Self {
         let whole = |classes: &[u32]| {
             let first = classes.first().copied().unwrap_or(0);
@@ -172,35 +151,29 @@ impl PartnerClasses {
         self
     }
 
-    /// Each full list must be nonempty and all its rows must share one nonzero class.
-    /// The two classes must pair without priority. Returns `false` if either requested
-    /// length exceeds its class list because the extra rows have no class.
+    /// Returns `false` if either requested length exceeds its class list, because the extra rows
+    /// have no class.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub(crate) fn one_pair_over(&self, prefills: usize, decodes: usize) -> bool {
         self.one_pair && self.prefills.len() >= prefills && self.decodes.len() >= decodes
     }
 
-    /// Each prefill's class, in the prefill list's order.
     #[must_use]
     pub fn prefills(&self) -> &[u32] {
         &self.prefills
     }
 
-    /// Each decode's class, in the decode list's order.
     #[must_use]
     pub fn decodes(&self) -> &[u32] {
         &self.decodes
     }
 
-    /// The table for [`PairPools::table`](super::PairPools::table).
     #[must_use]
     pub fn table(&self) -> PairTable<'_> {
         PairTable::new(&self.ends, &self.listed)
     }
 
-    /// Supplies [`PairPools::first`](super::PairPools::first), with no entries if no
-    /// partner goes first.
     #[must_use]
     pub fn first(&self) -> FirstPartners<'_> {
         FirstPartners::new(&self.first_ends, &self.first_listed)
@@ -216,8 +189,6 @@ impl PartnerClasses {
         partner != 0 && self.table().of(class).contains(&partner)
     }
 
-    /// Tests list indices against [`Self::first`]. Returns `false` if either index is out of
-    /// bounds or no partner goes first.
     #[must_use]
     pub fn pairs_first(&self, prefill: usize, decode: usize) -> bool {
         let (Some(&class), Some(&partner)) = (self.prefills.get(prefill), self.decodes.get(decode))

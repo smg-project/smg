@@ -8,7 +8,6 @@ use crate::{
     SmgError,
 };
 
-/// Legacy completions API (`/v1/completions`).
 pub struct Completions {
     transport: Transport,
 }
@@ -18,7 +17,6 @@ impl Completions {
         Self { transport }
     }
 
-    /// Create a non-streaming completion.
     pub async fn create(
         &self,
         request: &CompletionRequest,
@@ -34,7 +32,6 @@ impl Completions {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
-    /// Create a streaming completion.
     pub async fn create_stream(
         &self,
         request: &CompletionRequest,

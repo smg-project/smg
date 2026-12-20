@@ -3,10 +3,6 @@ use symphony::{adapt, CallEnd, Event, Events, FinishReason, Text};
 
 use super::{messages, object_inputs};
 
-/// The Symphony reader's collected answer keeps the same contract: the
-/// adapter holds a whole value of any kind as the block's `input` (an
-/// object as it is, `"Paris"` or `[1, 2]` as written, none of them
-/// refused), and the reader leaves every non-object as `{}`.
 #[test]
 fn a_symphony_tool_use_input_is_an_object() {
     for (arguments, expected) in [
