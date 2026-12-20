@@ -2318,16 +2318,95 @@ async fn an_unstored_record_overdue_starts_delete_immediately_and_bounds_delayed
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unstored_record_local_run_supplies_missing_context_without_extending_deadline() {
-    struct OnDrop<F: FnOnce()>(Option<F>);
-    impl<F: FnOnce()> Drop for OnDrop<F> {
-        fn drop(&mut self) {
-            if let Some(f) = self.0.take() {
-                f();
-            }
+async fn an_unstored_record_tightened_to_overdue_during_retry_backoff_runs_zero_ttl_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    let closed = json!({"store": false, "status": "cancelled"});
+    scripted.push_expire_action(ExpireAction::Fail(ResponseStorageError::Unavailable(
+        "blip".to_string(),
+    )));
+    scripted.push_expire_action(ExpireAction::Delay(Duration::from_secs(5)));
+    scripted.fail_deletes(usize::MAX);
+    retire_unstored(&storage, None, "resp_u", &closed, UNSTORED_RETENTION);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(scripted.expire_attempts(), 1);
+    assert!(scripted.expirations().is_empty());
+
+    retire_unstored(&storage, None, "resp_u", &closed, Duration::ZERO);
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert_eq!(scripted.delete_contexts.lock().len(), 1);
+    assert!(scripted.expirations().is_empty());
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        scripted.expirations(),
+        [("resp_u".to_string(), Duration::ZERO)]
+    );
+    assert!(scripted.deadline("resp_u").is_some());
+}
+
+struct OnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
         }
     }
+}
 
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_cancelled_and_dropped_during_settle_still_gets_its_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u").unwrap();
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let run_storage = Arc::clone(&storage);
+    let work_scripted = Arc::clone(&scripted);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the background run task before finishing"
+    )]
+    let run = tokio::spawn(async move {
+        drive(run_storage, None, slot, async move {
+            let on_cancel = Arc::clone(&work_scripted);
+            let _arm = OnDrop(Some(move || on_cancel.fail_reads(usize::MAX)));
+            work_scripted
+                .push_write_action(WriteAction::CommitThenTimeout(Duration::from_secs(120)));
+            let _ = started_tx.send(());
+            finish_as(work_scripted, "completed").await;
+            Ok(())
+        })
+        .await;
+    });
+
+    started_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stored_status(&storage, "resp_u").await, "completed");
+    assert!(scripted.expirations().is_empty());
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(100),
+        cancel_with(&registry, &storage, None, None, "resp_u"),
+    )
+    .await;
+    assert!(dropped.is_err());
+
+    run.await.unwrap();
+    scripted.fail_reads(0);
+    let asked = scripted.expirations();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let deadline = scripted.deadline("resp_u").expect("deadline recorded");
+    tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
+    assert_eq!(stored_status(&storage, "resp_u").await, "completed");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_local_run_supplies_missing_context_without_extending_deadline() {
     let scripted = Arc::new(ScriptedUnstoredStorage::new());
     let storage = queue_unstored(&scripted).await;
     let registry = Arc::new(BackgroundResponses::new(4));

@@ -438,12 +438,12 @@ fn retire_unstored(
         let (storage, id) = (&retiring.storage, &retiring.key.1);
         let mut retire_at = plan_rx.borrow_and_update().retire_at;
         let mut expiry_set_at: Option<tokio::time::Instant> = None;
-        let mut expiry_attempted = true;
+        let mut last_expire_returned = true;
         loop {
             if expiry_set_at.is_none_or(|set_at| retire_at < set_at) {
-                let (at, attempted) = expire_with_retry(storage, id, &mut plan_rx).await;
+                let (at, returned) = expire_with_retry(storage, id, &mut plan_rx).await;
                 retire_at = at;
-                expiry_attempted = attempted;
+                last_expire_returned = returned;
                 expiry_set_at = Some(retire_at);
             }
             tokio::select! {
@@ -459,7 +459,7 @@ fn retire_unstored(
             }
         }
         let delete = delete_with_retry(storage, id, &plan_rx);
-        if expiry_attempted {
+        if last_expire_returned {
             delete.await;
         } else {
             let expire_overdue = expire_overdue_once(storage, id, &plan_rx);
@@ -468,6 +468,8 @@ fn retire_unstored(
     });
 }
 
+/// Returns the deadline worked to and whether the last expire call returned before it (`false`
+/// when overdue before a call ran or `timeout_at` cut the call off at `retire_at`).
 async fn expire_with_retry(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
@@ -479,7 +481,7 @@ async fn expire_with_retry(
         let retire_at = plan.retire_at;
         let now = tokio::time::Instant::now();
         if now >= retire_at {
-            return (retire_at, attempts > 0);
+            return (retire_at, false);
         }
         let left = retire_at.saturating_duration_since(now);
         let expire = async { storage.expire_response(&ResponseId::from(id), left).await };
@@ -489,7 +491,7 @@ async fn expire_with_retry(
                 if changed.is_ok() {
                     continue;
                 }
-                return (retire_at, attempts > 0);
+                return (retire_at, false);
             }
             outcome = tokio::time::timeout_at(
                 retire_at,
@@ -1084,12 +1086,18 @@ async fn cancel_with(
     response_id: &str,
 ) -> Response {
     // Check visibility before touching the registry.
-    let first_seen =
-        match visible_record(storage, request_context.clone(), tenant, response_id).await {
-            Ok(Some(stored)) => stored.raw_response,
-            Ok(None) => return response_not_found(response_id),
-            Err(response) => return response,
-        };
+    match visible_record(storage, request_context.clone(), tenant, response_id).await {
+        Ok(Some(stored)) => {
+            retire_observed(
+                storage,
+                request_context.clone(),
+                response_id,
+                &stored.raw_response,
+            );
+        }
+        Ok(None) => return response_not_found(response_id),
+        Err(response) => return response,
+    }
 
     if let Some(mut finished) = registry.cancel(response_id) {
         let settled = tokio::time::timeout(CANCEL_SETTLE, async {
@@ -1107,7 +1115,6 @@ async fn cancel_with(
             );
         }
     }
-    retire_observed(storage, request_context.clone(), response_id, &first_seen);
 
     let stored = match visible_record(storage, request_context.clone(), tenant, response_id).await {
         Ok(Some(stored)) => stored,
