@@ -1,8 +1,8 @@
 shows: Over gRPC, an epd binding with round-robin on all three sides skips encode for text requests and places image requests across encode, prefill and decode workers in turn.
 
 not_under:
-  - file: not-under-encode-consistent-hash.yaml
-    why: Consistent hashing over identical image payloads pins every encode call to one encoder instead of rotating across both.
+  - file: not-under-encode-passthrough.yaml
+    why: Passthrough pins every image to one encoder instead of rotating across both.
 
 workers:
   - name: e1
@@ -47,6 +47,7 @@ expect:
       of: text
       status: 200
       worker: { d1: 1, d2: 1 }
+      in_turn: true
       attempts: 2
   - answers:
       of: images

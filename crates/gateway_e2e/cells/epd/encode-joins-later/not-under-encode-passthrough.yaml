@@ -1,9 +1,8 @@
-# Consistent hashing keeps identical images on one encoder after the second joins.
+# Passthrough keeps every post-join image on one encoder instead of rotating across both.
 apiVersion: smg.policy/v1
 profiles:
   encode_rr:
-    score: [consistent-hash]
-    pick: best
+    pick: passthrough
   prefill_rr:
     pick: round-robin
   decode_rr:

@@ -843,3 +843,114 @@ fn header_less_seconds_since_reads_elapsed_time_from_a_mark() {
     assert_eq!(zero.len(), 1, "{zero:?}");
     assert!(zero[0].contains("it is at least 1"), "{zero:?}");
 }
+
+#[test]
+fn epd_in_turn_checks_encode_alternation_on_images_and_zero_encodes_on_text() {
+    let epd_cell = "
+shows: EPD turns.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: e2, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: p2, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+  - { name: d2, wire: grpc, role: decode }
+script:
+  - send: { as: text, count: 2 }
+  - send:
+      as: burst
+      count: 6
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+expect:
+  - answers: { of: text, status: 200, in_turn: true }
+  - answers: { of: burst, status: 200, in_turn: true }
+";
+    let cell = crate::cell::parse(epd_cell).unwrap();
+    let run = |text_enc: [&[&str]; 2], img_enc: [&[&str]; 6]| -> Vec<String> {
+        use crate::receipts::{Receipt, Receipts};
+
+        let mut receipts = Receipts::default();
+        let mut records = Vec::new();
+        let mut seq = 0;
+        let mut push_pair = |send: &str, number: u32, p: &str, d: &str, enc: &[&str]| {
+            let id = receipts.issue(send, number, None, false, None, None);
+            for w in [p, d] {
+                seq += 1;
+                records.push(Receipt {
+                    worker: w.to_string(),
+                    role: None,
+                    seq,
+                    arrived_unix_ns: seq,
+                    request_id: id.clone(),
+                    x_request_id: None,
+                });
+            }
+            Answer {
+                id,
+                encodes: enc.iter().map(|s| (*s).to_string()).collect(),
+                ..answer(200, Some(d), 2)
+            }
+        };
+        let text = [("p1", "d1"), ("p2", "d2")]
+            .into_iter()
+            .zip(text_enc)
+            .enumerate()
+            .map(|(i, ((p, d), enc))| push_pair("text", i as u32, p, d, enc))
+            .collect();
+        let burst = [
+            ("p1", "d1"),
+            ("p2", "d2"),
+            ("p1", "d1"),
+            ("p2", "d2"),
+            ("p1", "d1"),
+            ("p2", "d2"),
+        ]
+        .into_iter()
+        .zip(img_enc)
+        .enumerate()
+        .map(|(i, ((p, d), enc))| push_pair("burst", i as u32, p, d, enc))
+        .collect();
+        receipts.ingest(records);
+        let seen = Seen {
+            answers: BTreeMap::from([("text".to_string(), text), ("burst".to_string(), burst)]),
+            receipts,
+            ..Seen::default()
+        };
+        check(&cell, &seen, &|text| text.to_string())
+    };
+
+    let (e1, e2, none): (&[&str], &[&str], &[&str]) = (&["e1"], &["e2"], &[]);
+    assert_eq!(
+        run([none, none], [e1, e2, e1, e2, e1, e2]),
+        Vec::<String>::new()
+    );
+
+    let consecutive = run([none, none], [e1, e1, e1, e2, e2, e2]);
+    assert!(
+        consecutive
+            .iter()
+            .any(|f| f.contains("encode workers did not serve in turn from answer 2")),
+        "{consecutive:?}"
+    );
+
+    let missing = run([none, none], [e1, none, e1, e2, e1, e2]);
+    assert!(
+        missing
+            .iter()
+            .any(|f| f.contains("encode workers did not serve in turn from answer 2")),
+        "{missing:?}"
+    );
+
+    let leaked_text = run([e1, none], [e1, e2, e1, e2, e1, e2]);
+    assert!(
+        leaked_text
+            .iter()
+            .any(|f| f.contains("`text`:") && f.contains("answer 1") && f.contains("encode")),
+        "{leaked_text:?}"
+    );
+}

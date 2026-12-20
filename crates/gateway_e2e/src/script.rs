@@ -69,6 +69,8 @@ pub struct Answer {
     pub headers: BTreeMap<String, String>,
     pub body: String,
     pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encodes: Vec<String>,
     pub took_ms: u64,
     #[serde(skip)]
     pub sent_at: Duration,

@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
-    bed::tests::{add_gateway, hanging_up, idle_admin, serving, with_admin},
+    bed::tests::{
+        add_gateway, bed_of, gateway_of, hanging_up, idle_admin, serving, with_admin, with_role,
+    },
     script::tests::bed,
 };
 
@@ -636,4 +638,70 @@ fn pair_fleet_open_send_waits_for_both_prefill_and_decode_totals() {
     assert!(CountTarget::PairFleet.reached((0, 0), (2, 2), 2));
     assert!(CountTarget::PairFleet.reached((3, 5), (5, 7), 2));
     assert!(!CountTarget::PairFleet.reached((3, 5), (5, 6), 2));
+}
+
+#[tokio::test]
+async fn in_turn_records_per_request_encode_deltas_on_epd_beds() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let e1_count = Arc::new(AtomicU64::new(0));
+    let e2_count = Arc::new(AtomicU64::new(0));
+    let e1_gw = Arc::clone(&e1_count);
+    let e2_gw = Arc::clone(&e2_count);
+    let gw = serving(move |hit| {
+        match hit {
+            0 => {
+                e1_gw.fetch_add(1, Ordering::SeqCst);
+            }
+            1 => {
+                e2_gw.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+        json!({ "ok": true })
+    });
+    let e1_rd = Arc::clone(&e1_count);
+    let e1_admin = serving(
+        move |_| json!({ "workers": [{ "worker": "grpc:7001", "requests": 0, "encodes": e1_rd.load(Ordering::SeqCst) }] }),
+    );
+    let e2_rd = Arc::clone(&e2_count);
+    let e2_admin = serving(
+        move |_| json!({ "workers": [{ "worker": "grpc:7002", "requests": 0, "encodes": e2_rd.load(Ordering::SeqCst) }] }),
+    );
+
+    let mut bed = bed_of(&[
+        ("e1", "grpc://127.0.0.1:7001"),
+        ("e2", "grpc://127.0.0.1:7002"),
+        ("p1", "grpc://127.0.0.1:7003"),
+        ("d1", "grpc://127.0.0.1:7004"),
+    ]);
+    with_role(&mut bed, "e1", Role::Encode);
+    with_role(&mut bed, "e2", Role::Encode);
+    with_role(&mut bed, "p1", Role::Prefill);
+    with_role(&mut bed, "d1", Role::Decode);
+    with_admin(&mut bed, "e1", &e1_admin, "grpc:7001");
+    with_admin(&mut bed, "e2", &e2_admin, "grpc:7002");
+    *gateway_of(&mut bed) = gw;
+
+    let send: SendStep = serde_yaml::from_str("{ as: burst, count: 3 }").unwrap();
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let open_ended = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    run(&send, &mut bed, &client, &mut state).await.unwrap();
+    let got = &seen.answers["burst"];
+    assert_eq!(got[0].encodes, ["e1"]);
+    assert_eq!(got[1].encodes, ["e2"]);
+    assert!(got[2].encodes.is_empty());
 }

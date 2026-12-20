@@ -208,6 +208,7 @@ So no other rule passes answers whose status the cell did not name.
 The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
 For a pair that is the decode worker: `worker`, `one_worker` and `in_turn: false` read the decode side alone, and `received` and `attempts` read both sides.
 `in_turn: true` holds of each side of a pair: the decode workers by that header, and the prefill workers by each request's receipts, the ones `attempts` counts, in the order sent.
+On an EPD bed it also checks encode workers by each sequential request's `encodes` delta: zero encodes on text sends, and one alternating encoder per media request.
 A request with no prefill receipt, or more than one, even two from the same worker, breaks the prefill workers' turns at its own place.
 Those receipts are matched by request ID: `in_turn: true` on a pair is refused for the request IDs that `attempts` refuses, and fails where a request's ID turns out ambiguous in the run.
 An answer that names none, as a refusal the gateway gives itself, counts for no worker.

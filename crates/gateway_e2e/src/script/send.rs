@@ -97,6 +97,8 @@ pub(super) async fn run<'a>(
     } else {
         let mut answers = if send.at_once.together() {
             together(requests, state.started).await
+        } else if bed.workers.iter().any(|w| w.role() == Role::Encode) {
+            in_turn_encodes(requests, bed, client, state.started).await?
         } else {
             in_turn(requests, state.started).await
         };
@@ -377,6 +379,37 @@ async fn in_turn(requests: Vec<(String, RequestBuilder)>, started: Instant) -> V
         answers.push(answer(id, request, started).await);
     }
     answers
+}
+
+async fn in_turn_encodes(
+    requests: Vec<(String, RequestBuilder)>,
+    bed: &Bed,
+    client: &Client,
+    started: Instant,
+) -> Result<Vec<Answer>> {
+    let encoders: Vec<_> = bed
+        .workers
+        .iter()
+        .filter(|w| w.role() == Role::Encode)
+        .collect();
+    let mut prev = Vec::with_capacity(encoders.len());
+    for w in &encoders {
+        prev.push(bed.received(client, w).await?);
+    }
+    let mut answers = Vec::with_capacity(requests.len());
+    for (id, request) in requests {
+        let mut got = answer(id, request, started).await;
+        for (w, before) in encoders.iter().zip(&mut prev) {
+            let now = bed.received(client, w).await?;
+            let delta = now.checked_sub(*before).context("encode count fell")?;
+            *before = now;
+            for _ in 0..delta {
+                got.encodes.push(w.name.clone());
+            }
+        }
+        answers.push(got);
+    }
+    Ok(answers)
 }
 
 async fn together(requests: Vec<(String, RequestBuilder)>, started: Instant) -> Vec<Answer> {

@@ -5,7 +5,7 @@ use std::{
 
 use super::{broken, tally};
 use crate::{
-    cell::{Answers, Bound, EndOrder, HeaderRule, Role, Statuses, Worker},
+    cell::{Answers, Bound, Cell, EndOrder, HeaderRule, Role, Statuses, Step, Worker},
     receipts::Receipts,
     script::{Answer, Seen},
 };
@@ -13,10 +13,11 @@ use crate::{
 pub(super) fn answers(
     want: &Answers,
     got: &[Answer],
-    workers: &[Worker],
+    cell: &Cell,
     seen: &Seen,
     findings: &mut Vec<String>,
 ) {
+    let workers = &cell.workers;
     let of = want.of.as_str();
     match &want.status {
         Statuses::Every(status) => findings.extend(broken(
@@ -100,6 +101,7 @@ pub(super) fn answers(
                 ));
             }
             findings.extend(prefill_out_of_turn(of, got, workers, &seen.receipts));
+            findings.extend(encode_out_of_turn(of, got, cell));
         }
         Some(false) => {
             if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
@@ -308,6 +310,41 @@ fn prefill_out_of_turn(
          prefill receipts of {:?})",
         first.id,
         received(first)
+    ))
+}
+
+fn carries_media(cell: &Cell, of: &str) -> bool {
+    cell.script.iter().any(|s| match s {
+        Step::Send(s) if s.name == of => s.body.as_ref().is_some_and(|b| {
+            b["messages"].as_array().into_iter().flatten().any(|m| {
+                m["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p["type"].as_str().is_some_and(|t| t != "text"))
+            })
+        }),
+        _ => false,
+    })
+}
+
+fn encode_out_of_turn(of: &str, got: &[Answer], cell: &Cell) -> Option<String> {
+    if !cell.workers.iter().any(|w| w.role() == Role::Encode) {
+        return None;
+    }
+    if !carries_media(cell, of) {
+        return broken(of, got, "ran an encode for a text request", |a| {
+            a.came() && !a.encodes.is_empty()
+        });
+    }
+    let served: Vec<_> = got
+        .iter()
+        .map(|a| (a.encodes.len() == 1).then(|| a.encodes[0].as_str()))
+        .collect();
+    let at = out_of_turn(&served)?;
+    Some(format!(
+        "`{of}`: the encode workers did not serve in turn from answer {at} (encodes of {:?})",
+        got[at - 1].encodes
     ))
 }
 

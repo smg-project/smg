@@ -1,11 +1,10 @@
-# Consistent hashing pins every identical image to one encoder instead of rotating across both.
+# Passthrough pins every image to one encoder instead of rotating across both.
 apiVersion: smg.policy/v1
 plans:
   pd-pair: { pairing: lenient, decode: with-prefill }
 profiles:
   encode_rr:
-    score: [consistent-hash]
-    pick: best
+    pick: passthrough
   prefill_rr:
     pick: round-robin
   decode_rr:

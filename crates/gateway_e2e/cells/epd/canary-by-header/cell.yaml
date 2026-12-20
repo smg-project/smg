@@ -4,6 +4,11 @@ not_under:
   - file: not-under-no-encode-canary.yaml
     why: Without the encode canary, both cohorts stay on least-load and every encode call goes to the idle encoder.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: e1
     wire: grpc
@@ -21,12 +26,30 @@ workers:
     role: decode
 
 script:
-  # least-load gives a worker with no report its reporting peer's cost, a tie with e2.
+  # Prime the nonbinding setup load limit so Grand Central counts both encoders (#11676).
+  - send:
+      as: prime
+      count: 2
+      headers: { x-setup: "on" }
+      body:
+        model: mock-model
+        max_tokens: 4
+        messages:
+          - role: user
+            content:
+              - { type: text, text: hello }
+              - type: image_url
+                image_url:
+                  url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
   - until:
-      report_read: { worker: e1, running: 0, waiting: 0 }
-  - state_load: { worker: e2, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup, role: encode }, is: 2 }
+  - state_load: { worker: e2, load: { num_waiting_reqs: 8, num_waiting_uncached_tokens: 80000 } }
+  # 2 - 8/32 = 1.75 holds once Grand Central's engine has ingested e2's pushed queue beside e1's idle report.
   - until:
-      report_read: { worker: e2, waiting: 5 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup",role="encode"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup, role: encode }
+        is: 1.75
   - send:
       as: stable
       count: 4
@@ -57,6 +80,7 @@ script:
                   url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
 
 expect:
+  - answers: { of: prime, status: 200, worker: { d1: 2 }, in_turn: true, attempts: 2 }
   - answers: { of: stable, status: 200, worker: { d1: 4 }, attempts: 2 }
-  - answers: { of: trial, status: 200, worker: { d1: 6 }, attempts: 2 }
-  - received: { e1: 7, e2: 3, p1: 10, d1: 10 }
+  - answers: { of: trial, status: 200, worker: { d1: 6 }, in_turn: true, attempts: 2 }
+  - received: { e1: 8, e2: 4, p1: 12, d1: 12 }

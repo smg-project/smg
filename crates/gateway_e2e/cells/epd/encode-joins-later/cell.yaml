@@ -1,8 +1,8 @@
 shows: An encode worker that joins an epd bed mid-run registers under the encode role with its bootstrap port and shares subsequent image requests in turn.
 
 not_under:
-  - file: not-under-encode-consistent-hash.yaml
-    why: Consistent hashing pins every identical image after the join to one encoder instead of rotating across both.
+  - file: not-under-encode-passthrough.yaml
+    why: Passthrough keeps every post-join image on one encoder instead of rotating across both.
 
 workers:
   - name: e1
@@ -52,7 +52,7 @@ script:
 
 expect:
   - answers: { of: before, status: 200, worker: { d1: 2 }, attempts: 2 }
-  - answers: { of: after, status: 200, worker: { d1: 4 }, attempts: 2 }
+  - answers: { of: after, status: 200, worker: { d1: 4 }, in_turn: true, attempts: 2 }
   - received: { e1: 4, e2: 2, p1: 6, d1: 6 }
   - metric:
       name: smg_worker_pool_size

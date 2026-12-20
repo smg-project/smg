@@ -117,16 +117,12 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
         !workers.iter().any(|worker| worker.role() == Role::Single),
         "`workers` mixes `single` with `prefill`, `decode` or `encode` roles"
     );
-    let has_encode = workers.iter().any(|worker| worker.role() == Role::Encode);
-    if has_encode {
-        ensure!(
-            workers
-                .iter()
-                .filter(|worker| worker.role() == Role::Encode)
-                .all(Worker::speaks_grpc),
-            "`encode` workers require `wire: grpc`"
-        );
-    }
+    ensure!(
+        workers
+            .iter()
+            .all(|w| w.role() != Role::Encode || w.speaks_grpc()),
+        "`encode` workers require `wire: grpc`"
+    );
     let has_prefill = workers.iter().any(|worker| worker.role() == Role::Prefill);
     let has_decode = workers.iter().any(|worker| worker.role() == Role::Decode);
     ensure!(
@@ -143,15 +139,13 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
         prefill_at_start && decode_at_start,
         "disaggregated `workers` must start with at least one `prefill` and at least one `decode` worker"
     );
-    if has_encode {
-        let encode_at_start = workers
-            .iter()
-            .any(|worker| worker.role() == Role::Encode && !worker.starts_later());
-        ensure!(
-            encode_at_start,
-            "disaggregated `workers` with `encode` must start with at least one `encode` worker"
-        );
-    }
+    ensure!(
+        !workers.iter().any(|w| w.role() == Role::Encode)
+            || workers
+                .iter()
+                .any(|w| w.role() == Role::Encode && !w.starts_later()),
+        "disaggregated `workers` with `encode` must start with at least one `encode` worker"
+    );
     if has_controller {
         return Err(not_supported_yet("worker roles under `controller`"));
     }
