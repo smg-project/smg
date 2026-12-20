@@ -32,14 +32,13 @@ pub(crate) fn pick_drawn(
         }
         let rows = &mut rows[..pool.len()];
         let singly = Singly::new(pool, workers, live);
-        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
         let target = engine.pick_drawn(
             profile,
             facts,
             &unsaid,
             &pool.fixed,
             rows,
-            &mut write,
+            |fixed, row| singly.write(fixed, row),
             scratch,
             targets,
         );

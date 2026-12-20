@@ -58,9 +58,13 @@ impl Admitted {
     }
 
     pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
+        let through = self.valid_through.load(Acquire);
+        if through == u64::MAX {
+            return false;
+        }
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
-        if due(self.valid_through.load(Acquire)) {
+        if due(through) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, clock, now);

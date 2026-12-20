@@ -4737,7 +4737,7 @@ fn pick_drawn_written(
     pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
-    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    mut write: impl FnMut(&Candidate, &mut Candidate),
     buf: &mut Buffers,
     targets: &mut Targets,
 ) -> Option<Target> {
@@ -4747,6 +4747,68 @@ fn pick_drawn_written(
     #[cfg(debug_assertions)]
     for (row, fixed) in rows.iter_mut().zip(fixed) {
         *row = unwritten(fixed);
+    }
+    let picker = profile.picker.name();
+    if DRAWS_TWO.contains(&picker) {
+        use std::cmp::Ordering;
+
+        use crate::{policies::power_of_two::score_order, stages::pickers::draw_kept};
+
+        let saved_seed = facts.seed;
+        let (mut draw, cx) = (Draw::new(saved_seed), &Constraints::default());
+        let mut ask = |f: &Candidate| {
+            rows.get_mut(f.position as usize).is_some_and(|r| {
+                write(f, r);
+                tests.map_or_else(
+                    || profile.filters.iter().all(|s| s.keep(facts, r, cx)),
+                    |t| t.keeps(facts, r, cx),
+                )
+            })
+        };
+        let small = fixed.len() < DRAW_FROM;
+        let mut refused = if small { DRAW_BOUND - 1 } else { 0 };
+        let a = draw_kept(&mut draw, fixed, None, &mut ask, &mut refused)?;
+        let b = draw_kept(&mut draw, fixed, Some(a), &mut ask, &mut refused)?;
+        if !small {
+            facts.seed = draw.state();
+        }
+        let (kept, plan) = ([a as u32, b as u32], engine.planned_at(index));
+        let (scores, band) = match plan.scorers.as_slice() {
+            [only] if plan.sole_unit() => {
+                let mut out = [0.0f32; 2];
+                let sb = only.scorer.score(facts, rows, &kept, &mut out);
+                debug_assert!(bandless(only, sb));
+                let c = |v: f32| 0.0 + v.clamp(0.0, 1.0);
+                ([c(out[0]), c(out[1])], TieBand(c(sb.0)))
+            }
+            _ => {
+                buf.reserve_empty(2);
+                buf.kept.extend(kept);
+                let band = buf.combine(plan, facts, rows);
+                ([buf.scores()[0], buf.scores()[1]], band)
+            }
+        };
+        facts.seed = saved_seed;
+        let mut ord = Ordering::Equal;
+        if picker != "power-of-two" {
+            ord = facts.in_flight(&rows[a]).cmp(&facts.in_flight(&rows[b]));
+        }
+        if ord == Ordering::Equal {
+            ord = score_order(&scores, band, 0, 1);
+        }
+        let picked = match ord {
+            Ordering::Less => a,
+            Ordering::Greater => b,
+            Ordering::Equal => {
+                let tie = if small {
+                    draw.below(2)
+                } else {
+                    draw.skip(2).below(2)
+                };
+                [a.min(b), a.max(b)][tie]
+            }
+        };
+        return Some(target_of(&rows[picked]));
     }
     buf.reserve_empty(fixed.len());
     let saved_seed = facts.seed;
@@ -8809,7 +8871,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         fixed: &[Candidate],
         rows: &mut [Candidate],
-        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        write: impl FnMut(&Candidate, &mut Candidate),
         scratch: &mut Scratch,
         targets: &mut Targets,
     ) -> Option<Target> {
