@@ -1783,30 +1783,57 @@ impl ResponseStorage for RedisResponseStorage {
 
         // The record and the output-item keys pointing at it go together;
         // the identifier index tolerates a member whose record is gone.
-        let mut keys = vec![key];
-        keys.extend(self.output_item_keys_of_many(&mut conn, &keys).await?);
+        let mut keys = self
+            .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
+            .await?;
+        keys.push(key);
         let millis = i64::try_from(after.as_millis().max(1)).unwrap_or(i64::MAX);
         let mut pipe = redis::pipe();
         pipe.ignore_errors();
         for key in &keys {
             pipe.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
         }
-        let mut results: Vec<redis::RedisResult<i64>> = pipe
+        let results: Vec<redis::RedisResult<i64>> = pipe
             .query_async(&mut conn)
             .await
             .map_err(ResponseStorageError::from_redis)?;
-        if results.iter().any(|r| r.as_ref().is_err_and(is_noscript)) {
-            EXPIRE_IF_EARLIER
-                .load_async(&mut conn)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
-            results = pipe
-                .query_async(&mut conn)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
+        let mut first_error = None;
+        let mut retry = redis::pipe();
+        retry.ignore_errors();
+        for (key, result) in keys.iter().zip(results) {
+            match result {
+                Ok(_) => {}
+                Err(e) if is_noscript(&e) => {
+                    retry.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
         }
-        for result in results {
-            result.map_err(ResponseStorageError::from_redis)?;
+        if !retry.is_empty() {
+            if let Err(e) = EXPIRE_IF_EARLIER.load_async(&mut conn).await {
+                first_error.get_or_insert(e);
+            } else {
+                match retry
+                    .query_async::<Vec<redis::RedisResult<i64>>>(&mut conn)
+                    .await
+                {
+                    Ok(retried) => {
+                        for result in retried {
+                            if let Err(e) = result {
+                                first_error.get_or_insert(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(ResponseStorageError::from_redis(e));
         }
         Ok(())
     }
