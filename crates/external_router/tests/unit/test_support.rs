@@ -74,6 +74,7 @@ pub(crate) fn http_client_resolving(host: &str, addr: SocketAddr) -> reqwest::Cl
     let _ = default_provider().install_default();
     reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .no_proxy()
         .resolve(host, addr)
         .build()
         .expect("a client")
@@ -169,6 +170,7 @@ pub(crate) struct StubWorker {
     redacted: String,
     api_key: Option<String>,
     default_provider: Option<ProviderType>,
+    model_provider: Option<ProviderType>,
     healthy: bool,
     client: Arc<reqwest::Client>,
 }
@@ -184,6 +186,7 @@ impl StubWorker {
             redacted: worker::redacted_url(url).into_owned(),
             api_key: None,
             default_provider: None,
+            model_provider: None,
             healthy: true,
             client: Arc::new(client),
         })
@@ -199,11 +202,26 @@ impl StubWorker {
         api_key: Option<&str>,
         default_provider: Option<ProviderType>,
     ) -> Arc<dyn ExternalWorker> {
+        Self::with_providers(url, client, api_key, default_provider, None)
+    }
+
+    #[cfg_attr(
+        not(feature = "openai"),
+        expect(dead_code, reason = "read by the OpenAI header-resolution tests alone")
+    )]
+    pub(crate) fn with_providers(
+        url: &str,
+        client: reqwest::Client,
+        api_key: Option<&str>,
+        default_provider: Option<ProviderType>,
+        model_provider: Option<ProviderType>,
+    ) -> Arc<dyn ExternalWorker> {
         Arc::new(Self {
             url: url.to_string(),
             redacted: worker::redacted_url(url).into_owned(),
             api_key: api_key.map(str::to_string),
             default_provider,
+            model_provider,
             healthy: true,
             client: Arc::new(client),
         })
@@ -219,6 +237,7 @@ impl StubWorker {
             redacted: worker::redacted_url(url).into_owned(),
             api_key: None,
             default_provider: None,
+            model_provider: None,
             healthy: false,
             client: Arc::new(http_client()),
         })
@@ -260,7 +279,7 @@ impl ExternalWorker for StubWorker {
     }
 
     fn provider_for_model(&self, _model_id: &str) -> Option<&ProviderType> {
-        None
+        self.model_provider.as_ref()
     }
 
     fn record_outcome(&self, _status_code: u16) {}

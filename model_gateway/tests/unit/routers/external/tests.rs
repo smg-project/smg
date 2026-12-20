@@ -94,18 +94,34 @@ fn a_hold_counts_the_requests_routing_key() {
 
 #[test]
 fn gateway_and_placed_workers_forward_default_provider() {
-    use openai_protocol::worker::WorkerSpec;
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{WorkerModels, WorkerSpec},
+    };
 
     let mut declared_spec = WorkerSpec::new("http://proxy.internal:8000");
     declared_spec.provider = Some(ProviderType::Anthropic);
+    declared_spec.models = WorkerModels::Single(Box::new(
+        ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI),
+    ));
     let declared: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(declared_spec).build());
+    let gateway_worker = GatewayWorker::handle(Arc::clone(&declared));
+    let placed_worker = GatewayWorker::placed(&Placed::from(Arc::clone(&declared)), None);
     assert_eq!(
-        GatewayWorker::handle(Arc::clone(&declared)).default_provider(),
+        gateway_worker.default_provider(),
         Some(&ProviderType::Anthropic)
     );
     assert_eq!(
-        GatewayWorker::placed(&Placed::from(Arc::clone(&declared)), None).default_provider(),
+        gateway_worker.provider_for_model("gpt-4o"),
+        Some(&ProviderType::OpenAI)
+    );
+    assert_eq!(
+        placed_worker.default_provider(),
         Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        placed_worker.provider_for_model("gpt-4o"),
+        Some(&ProviderType::OpenAI)
     );
 
     let plain: Arc<dyn Worker> =

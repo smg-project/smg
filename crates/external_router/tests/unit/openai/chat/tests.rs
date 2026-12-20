@@ -355,6 +355,13 @@ async fn chat_route_uses_default_provider_override_and_falls_back_to_url() {
     let mut caller_x_api_key = HeaderMap::new();
     caller_x_api_key.insert("x-api-key", HeaderValue::from_static("caller-key"));
 
+    let mut conflicting_headers = HeaderMap::new();
+    conflicting_headers.insert("x-api-key", HeaderValue::from_static("caller-x-key"));
+    conflicting_headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer caller-bearer"),
+    );
+
     let cases = [
         (
             proxy_base.as_str(),
@@ -393,6 +400,17 @@ async fn chat_route_uses_default_provider_override_and_falls_back_to_url() {
             vendor_base.as_str(),
             http_client_resolving("api.anthropic.com", addr),
             Some(ProviderType::OpenAI),
+            Some(&conflicting_headers),
+            "openai-key",
+            None,
+            None,
+            None,
+            Some("Bearer caller-bearer"),
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            Some(ProviderType::OpenAI),
             None,
             "openai-key",
             None,
@@ -410,6 +428,17 @@ async fn chat_route_uses_default_provider_override_and_falls_back_to_url() {
             None,
             None,
             Some("Bearer custom-key"),
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            None,
+            Some(&caller_x_api_key),
+            "worker-key",
+            Some("caller-key"),
+            Some("2023-06-01"),
+            None,
+            None,
         ),
         (
             vendor_base.as_str(),
@@ -480,6 +509,88 @@ async fn chat_route_uses_default_provider_override_and_falls_back_to_url() {
             sent.get("authorization").and_then(|v| v.to_str().ok()),
             want_auth,
             "{base} {provider:?}"
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn chat_route_auth_follows_default_provider_not_model_card_provider() {
+    let (addr, recorded, server) =
+        recording_upstream("application/json", r#"{"object":"chat.completion"}"#).await;
+    let base = format!("http://{addr}");
+    let provider_registry = ProviderRegistry::new();
+    let retry_config = RetryConfig {
+        max_retries: 0,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        backoff_multiplier: 1.0,
+        jitter_factor: 0.0,
+    };
+    let tenant = TenantRequestMeta::new(TenantKey::new("t"));
+
+    for (default_provider, model_provider, want_x_api_key, want_version, want_auth) in [
+        (
+            Some(ProviderType::Anthropic),
+            Some(ProviderType::OpenAI),
+            Some("proxy-key"),
+            Some("2023-06-01"),
+            None,
+        ),
+        (
+            Some(ProviderType::OpenAI),
+            Some(ProviderType::Anthropic),
+            None,
+            None,
+            Some("Bearer proxy-key"),
+        ),
+        (
+            None,
+            Some(ProviderType::Anthropic),
+            None,
+            None,
+            Some("Bearer proxy-key"),
+        ),
+    ] {
+        let worker = StubWorker::with_providers(
+            &base,
+            http_client(),
+            Some("proxy-key"),
+            default_provider.clone(),
+            model_provider.clone(),
+        );
+        let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(worker));
+        let deps = ChatRouterContext {
+            workers: &workers,
+            provider_registry: &provider_registry,
+            retry_config: &retry_config,
+        };
+        let response = route_chat(&deps, None, &tenant, chat_request(1), "m").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "default={default_provider:?} model={model_provider:?}"
+        );
+        let sent = recorded
+            .lock()
+            .expect("recorder")
+            .pop()
+            .expect("recorded headers");
+        assert_eq!(
+            sent.get("x-api-key").and_then(|v| v.to_str().ok()),
+            want_x_api_key,
+            "default={default_provider:?} model={model_provider:?}"
+        );
+        assert_eq!(
+            sent.get("anthropic-version").and_then(|v| v.to_str().ok()),
+            want_version,
+            "default={default_provider:?} model={model_provider:?}"
+        );
+        assert_eq!(
+            sent.get("authorization").and_then(|v| v.to_str().ok()),
+            want_auth,
+            "default={default_provider:?} model={model_provider:?}"
         );
     }
 

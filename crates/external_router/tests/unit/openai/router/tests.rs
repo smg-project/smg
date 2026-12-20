@@ -56,3 +56,34 @@ fn resolve_api_provider_falls_back_to_url_when_default_provider_is_none() {
         );
     }
 }
+
+#[test]
+fn resolve_api_provider_ignores_conflicting_model_provider() {
+    let url = "https://proxy.internal/v1/chat/completions";
+    for (default_provider, model_provider, expected) in [
+        (
+            Some(ProviderType::Anthropic),
+            Some(ProviderType::OpenAI),
+            ApiProvider::Anthropic,
+        ),
+        (
+            Some(ProviderType::OpenAI),
+            Some(ProviderType::Anthropic),
+            ApiProvider::OpenAi,
+        ),
+        (None, Some(ProviderType::Anthropic), ApiProvider::Generic),
+    ] {
+        let worker = StubWorker::with_providers(
+            url,
+            http_client(),
+            None,
+            default_provider.clone(),
+            model_provider.clone(),
+        );
+        assert_eq!(
+            resolve_api_provider(worker.as_ref(), url),
+            expected,
+            "default={default_provider:?} model={model_provider:?}"
+        );
+    }
+}
