@@ -3114,7 +3114,7 @@ fn prepared_tools_nested_first_use_barrier_hits_on_third_render() {
             },
         )
         .unwrap();
-    for _ in 0..80 {
+    for _ in 0..1_200 {
         let prep = Arc::new(PreparedTools::new(tools.clone()));
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let worker_stores: usize = std::thread::scope(|scope| {
