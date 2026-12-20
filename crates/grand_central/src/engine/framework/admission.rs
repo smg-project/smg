@@ -1984,6 +1984,8 @@ struct Known {
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
     said: Box<[edges::Said]>,
+    unobservable: Vec<Arc<Since>>,
+    observable: Vec<Arc<Since>>,
 }
 
 #[derive(Debug, Default)]
@@ -1991,6 +1993,7 @@ struct Kept {
     latest: Option<Arc<LoadSnapshot>>,
     last_cursor: LoadCursor,
     known: Vec<Known>,
+    known_by_room: FxHashMap<u64, usize>,
     workers: FxHashMap<Key, Held>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
@@ -2541,12 +2544,16 @@ impl Admitted {
         if of.hold.follows() {
             load_limits.share_among(of.part.load(Relaxed));
         }
+        let idx = kept.known.len();
+        kept.known_by_room.insert(load_limits.number(), idx);
         kept.known.push(Known {
             admission,
             model: model.into(),
             load_limits: Arc::clone(&load_limits),
             lists: Default::default(),
             said: vec![edges::Said::default(); of.rules.len()].into(),
+            unobservable: Vec::new(),
+            observable: Vec::new(),
         });
         Some(load_limits)
     }
@@ -2623,17 +2630,19 @@ impl Admitted {
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
-        let _kept = self.kept.lock();
+        let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        for members in self.senders.load().values() {
-            for since in &**members {
-                if !std::ptr::eq(&*since.load_limits, load_limits) {
-                    continue;
-                }
-                if since.unobservable {
-                    reopened |= since.recheck_unobservable();
-                } else if stale_gen != 0 {
+        if let Some(known) = kept
+            .known_by_room
+            .get(&load_limits.number())
+            .and_then(|&idx| kept.known.get(idx))
+        {
+            for since in &known.unobservable {
+                reopened |= since.recheck_unobservable();
+            }
+            if stale_gen != 0 {
+                for since in &known.observable {
                     reopened |= since.rejudged();
                 }
             }
@@ -2775,6 +2784,7 @@ impl Admitted {
             latest,
             last_cursor,
             known,
+            known_by_room,
             workers,
             by_url,
             expiries,
@@ -2857,9 +2867,23 @@ impl Admitted {
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }
+            for known in known.iter_mut() {
+                known.unobservable.clear();
+                known.observable.clear();
+            }
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
                 senders.extend(held.senders(*key));
+                for member in &held.of {
+                    if let Some(&idx) = known_by_room.get(&member.load_limits.number()) {
+                        let list = if member.unobservable {
+                            &mut known[idx].unobservable
+                        } else {
+                            &mut known[idx].observable
+                        };
+                        list.push(Arc::clone(&member.since));
+                    }
+                }
             }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining

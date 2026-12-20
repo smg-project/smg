@@ -543,6 +543,10 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
             self.spec.room(admission, model, pools)
         }
 
+        fn needs_unobservable_refresh(&self, _room: &Self::Room<'_>) -> bool {
+            true
+        }
+
         fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
             let call = self.calls.get() + 1;
             self.calls.set(call);
