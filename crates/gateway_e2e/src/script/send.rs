@@ -78,22 +78,24 @@ pub(super) async fn run<'a>(
         let started = state.started;
         let cancel = send.cancel.flatten();
         let ends = send.ends.as_ref().and_then(Option::as_deref).unwrap_or(&[]);
-        let pre_dispatch = Arc::new(AtomicU64::new(0));
-        let pre_admission = Arc::new(AtomicU64::new(0));
+        // Low 32 bits count pre-dispatch endings; high 32 bits count pre-admission endings so both
+        // publish in one atomic update before `until_counted` can observe the finish.
+        let skipped = Arc::new(AtomicU64::new(0));
         let to_gateway = send.to.is_none();
         for (number, (_, request)) in requests.into_iter().enumerate() {
             let name = send.name.clone();
             let ended = Arc::clone(state.open_ended);
-            let pre_dispatch = Arc::clone(&pre_dispatch);
-            let pre_admission = Arc::clone(&pre_admission);
+            let skipped = Arc::clone(&skipped);
             let ends = ends.to_vec();
             state.open.spawn(async move {
                 let outcome = held_open(name.clone(), number, request, cancel, ends).await?;
-                if to_gateway && outcome.is_pre_dispatch() {
-                    pre_dispatch.fetch_add(1, Ordering::Release);
-                    if outcome == Outcome::PreAdmission {
-                        pre_admission.fetch_add(1, Ordering::Release);
-                    }
+                let delta = match outcome {
+                    Outcome::Completed => 0,
+                    Outcome::PreDispatchAdmitted => 1,
+                    Outcome::PreAdmission => (1_u64 << 32) | 1,
+                };
+                if to_gateway && delta != 0 {
+                    skipped.fetch_add(delta, Ordering::Release);
                 }
                 let at = started.elapsed();
                 if let Some(slot) = ended
@@ -110,9 +112,9 @@ pub(super) async fn run<'a>(
         // Each request is counted when it arrives, and the step ends when all are; held requests
         // reach a worker when the gateway lets them, so no worker count is read behind them.
         if !send.held {
-            until_counted(bed, client, state.open, target, before, sent, &pre_dispatch).await?;
+            until_counted(bed, client, state.open, target, before, sent, &skipped).await?;
             if to_gateway {
-                let admitted = sent.saturating_sub(pre_admission.load(Ordering::Acquire));
+                let admitted = sent.saturating_sub(skipped.load(Ordering::Acquire) >> 32);
                 state.seen.open_admitted.insert(send.name.clone(), admitted);
             }
         }
@@ -211,7 +213,7 @@ async fn until_counted(
     target: CountTarget<'_>,
     before: (u64, u64),
     sent: u64,
-    pre_dispatch: &AtomicU64,
+    skipped: &AtomicU64,
 ) -> Result<()> {
     let deadline = Instant::now() + COUNT_TIMEOUT;
     let arrived = async {
@@ -221,7 +223,8 @@ async fn until_counted(
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
-            let needed = sent.saturating_sub(pre_dispatch.load(Ordering::Acquire));
+            let pre_dispatch = skipped.load(Ordering::Acquire) & u64::from(u32::MAX);
+            let needed = sent.saturating_sub(pre_dispatch);
             // A count read after the step's time does not end the wait.
             if target.reached(before, count, needed) && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
@@ -233,7 +236,8 @@ async fn until_counted(
     match timeout(COUNT_TIMEOUT, arrived).await {
         Ok(arrived) => arrived,
         Err(_) => {
-            let needed = sent.saturating_sub(pre_dispatch.load(Ordering::Acquire));
+            let pre_dispatch = skipped.load(Ordering::Acquire) & u64::from(u32::MAX);
+            let needed = sent.saturating_sub(pre_dispatch);
             bail!(
                 "within {} s {} did not count the {needed} open requests of the step: a worker counts \
                  generation requests alone, and one that the gateway holds back reaches none",

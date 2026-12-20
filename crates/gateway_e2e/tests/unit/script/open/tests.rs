@@ -823,3 +823,30 @@ async fn send_ends_reports_missing_error_code_distinctly() {
         "`ahead`: open request 1 ended with status 503 Service Unavailable (no `error.code`)"
     );
 }
+
+#[tokio::test]
+async fn send_ends_matches_code_from_header_on_messages_envelope() {
+    let client = http::client().unwrap();
+    let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"held"}}"#;
+    let reply_text = format!(
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: policy_hold_full\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let server = writing(move |_| reply_text.clone());
+    let ends = vec![Ending {
+        status: 429,
+        code: Some("policy_hold_full".to_string()),
+    }];
+    let outcome = held_open(
+        "messages".to_string(),
+        0,
+        client.post(format!("{server}/v1/messages")),
+        None,
+        ends,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::PreDispatchAdmitted);
+}

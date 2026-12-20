@@ -22,7 +22,7 @@ const PRE_ADMISSION_CODES: [&str; 10] = [
     "unknown_url",
     "websocket_tenant_changed",
 ];
-const PRE_DISPATCH_5XX_CODES: [&str; 15] = [
+const PRE_DISPATCH_5XX_CODES: [&str; 13] = [
     "grand_central_decision_failed",
     "model_inventory_unavailable",
     "no_available_workers",
@@ -33,9 +33,7 @@ const PRE_DISPATCH_5XX_CODES: [&str; 15] = [
     "no_prefill_servers",
     "no_routers",
     "no_workers",
-    "policy_hold_full",
-    "policy_hold_timeout",
-    "policy_rate_limit_exceeded",
+    "selection_queue_timeout",
     "tenant_rate_limit_exceeded",
     "worker_overload_protection_shed",
 ];
@@ -45,12 +43,6 @@ pub(super) enum Outcome {
     Completed,
     PreDispatchAdmitted,
     PreAdmission,
-}
-
-impl Outcome {
-    pub(super) fn is_pre_dispatch(self) -> bool {
-        matches!(self, Self::PreDispatchAdmitted | Self::PreAdmission)
-    }
 }
 
 fn is_post_dispatch_4xx(code: &str) -> bool {
@@ -64,11 +56,13 @@ fn is_post_dispatch_4xx(code: &str) -> bool {
                 | "ec_encode_failed"
                 | "encode_dispatch_failed"
                 | "generation_failed"
+                | "invalid_multimodal_request"
                 | "invalid_request"
                 | "pd_rendezvous_failed"
                 | "prepared_input"
                 | "request_body_stalled"
                 | "request_body_timeout"
+                | "sglang_epd_capability"
                 | "start_embedding_failed"
                 | "start_generation_failed"
                 | "unsupported_constraint"
@@ -82,23 +76,24 @@ fn is_pre_dispatch_5xx(code: &str) -> bool {
         || code.ends_with("_not_supported")
 }
 
+/// Only codes the gateway emits before any worker receives the request return a pre-dispatch
+/// outcome; a post-dispatch code here would end `until_counted` while another request is in flight.
 fn classify_ended(status: StatusCode, no_worker: bool, gateway_code: Option<&str>) -> Outcome {
-    if !no_worker {
-        return Outcome::Completed;
-    }
-    let Some(code) = gateway_code else {
+    let Some(code) = gateway_code.filter(|_| no_worker) else {
         return Outcome::Completed;
     };
     if PRE_ADMISSION_CODES.contains(&code) {
         return Outcome::PreAdmission;
     }
-    let status = status.as_u16();
-    let pre_dispatch = match status {
-        400..500 if status != 408 && status != 499 => !is_post_dispatch_4xx(code),
+    let admitted_pre_dispatch = matches!(
+        code,
+        "policy_hold_full" | "policy_hold_timeout" | "policy_rate_limit_exceeded"
+    ) || match status.as_u16() {
+        400..500 if !matches!(status.as_u16(), 408 | 499) => !is_post_dispatch_4xx(code),
         500..600 => is_pre_dispatch_5xx(code),
         _ => false,
     };
-    if pre_dispatch {
+    if admitted_pre_dispatch {
         Outcome::PreDispatchAdmitted
     } else {
         Outcome::Completed
@@ -201,17 +196,18 @@ async fn read_open(
             && !response.headers().contains_key(PREEMPTED);
         let body = read_body(&mut response, &ended, &cut).await?;
         let code = std::str::from_utf8(&body).ok().and_then(error_code);
+        let match_code = code.as_deref().or(header_code.as_deref());
         let matched = candidates().any(|ending| {
             ending
                 .code
                 .as_deref()
-                .is_none_or(|want| code.as_deref() == Some(want))
+                .is_none_or(|want| match_code == Some(want))
         });
         if matched {
             let gateway_code = header_code.as_deref().or(code.as_deref());
             return Ok(classify_ended(status, no_worker, gateway_code));
         }
-        let detail = match code {
+        let detail = match match_code {
             Some(code) => format!("status {status} (code `{code}`)"),
             None => format!("status {status} (no `error.code`)"),
         };
