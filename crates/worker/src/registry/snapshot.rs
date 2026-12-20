@@ -128,35 +128,12 @@ impl InferencePoolCounts {
     }
 }
 
-enum HealthyCount {
-    Live(Arc<PoolRoutingSummary>),
-    Static(usize),
-}
-
-impl HealthyCount {
-    fn of(workers: &Workers, summary: Option<&Arc<PoolRoutingSummary>>) -> Self {
-        match summary {
-            Some(s) => Self::Live(Arc::clone(s)),
-            None => Self::Static(workers.iter().filter(|w| w.is_healthy()).count()),
-        }
-    }
-
-    #[inline]
-    fn get(&self) -> usize {
-        match self {
-            Self::Live(s) => s.healthy_count(),
-            Self::Static(n) => *n,
-        }
-    }
-}
-
 /// A generation's workers sorted into routing pools, with their counts, built whole before any
 /// request reads it.
 pub struct RoutingSnapshot {
     members: Workers,
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
-    healthy_counts: [HealthyCount; RoutingPool::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), Workers>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
     empty: Workers,
@@ -164,8 +141,8 @@ pub struct RoutingSnapshot {
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     self_hosted_http: [Workers; 2],
     self_hosted_http_prefill: Workers,
-    self_hosted_http_regular_healthy: HealthyCount,
-    self_hosted_http_prefill_healthy: HealthyCount,
+    self_hosted_http_regular_summary: Option<Arc<PoolRoutingSummary>>,
+    self_hosted_http_prefill_summary: Option<Arc<PoolRoutingSummary>>,
     scoped_self_hosted_http: FxHashMap<InferencePoolKey, [Workers; 2]>,
     several_models: bool,
 }
@@ -292,25 +269,21 @@ impl Generation for RoutingSnapshot {
                 pool_summaries[i] = PoolRoutingSummary::from_workers(&pools[i]);
             }
         }
-        let healthy_counts =
-            std::array::from_fn(|i| HealthyCount::of(&pools[i], pool_summaries[i].as_ref()));
         let summary_for = |slice: &Workers, whole_pool: RoutingPool| {
             if slice.is_empty() {
                 None
             } else if Arc::ptr_eq(slice, &pools[whole_pool.index()]) {
-                pool_summaries[whole_pool.index()].clone()
+                pool_summaries[whole_pool.index()]
+                    .clone()
+                    .or_else(|| PoolRoutingSummary::from_basic_workers(slice))
             } else {
-                PoolRoutingSummary::from_workers(slice)
+                PoolRoutingSummary::from_basic_workers(slice)
             }
         };
-        let self_hosted_http_regular_healthy = HealthyCount::of(
-            &self_hosted_http[0],
-            summary_for(&self_hosted_http[0], RoutingPool::HttpRegular).as_ref(),
-        );
-        let self_hosted_http_prefill_healthy = HealthyCount::of(
-            &self_hosted_http_prefill,
-            summary_for(&self_hosted_http_prefill, RoutingPool::HttpPrefill).as_ref(),
-        );
+        let self_hosted_http_regular_summary =
+            summary_for(&self_hosted_http[0], RoutingPool::HttpRegular);
+        let self_hosted_http_prefill_summary =
+            summary_for(&self_hosted_http_prefill, RoutingPool::HttpPrefill);
         let on_wire = parts
             .into_iter()
             .map(|((pool, wire), part)| ((pool, wire), part_of(part, &pools[pool.index()])))
@@ -331,7 +304,6 @@ impl Generation for RoutingSnapshot {
             members,
             pools,
             pool_summaries,
-            healthy_counts,
             on_wire,
             ranks,
             empty,
@@ -339,8 +311,8 @@ impl Generation for RoutingSnapshot {
             scoped,
             self_hosted_http,
             self_hosted_http_prefill,
-            self_hosted_http_regular_healthy,
-            self_hosted_http_prefill_healthy,
+            self_hosted_http_regular_summary,
+            self_hosted_http_prefill_summary,
             scoped_self_hosted_http,
             several_models,
         }
@@ -422,16 +394,16 @@ impl RoutingSnapshot {
         &self.self_hosted_http_prefill
     }
 
-    pub fn healthy_count(&self, pool: RoutingPool) -> usize {
-        self.healthy_counts[pool.index()].get()
-    }
-
     pub fn healthy_self_hosted_http_regular(&self) -> usize {
-        self.self_hosted_http_regular_healthy.get()
+        self.self_hosted_http_regular_summary
+            .as_ref()
+            .map_or(0, |s| s.healthy_count())
     }
 
     pub fn healthy_self_hosted_http_prefill(&self) -> usize {
-        self.self_hosted_http_prefill_healthy.get()
+        self.self_hosted_http_prefill_summary
+            .as_ref()
+            .map_or(0, |s| s.healthy_count())
     }
 
     /// Whether the snapshot's workers show more than one model, a worker without a model counting
@@ -1078,7 +1050,10 @@ mod tests {
 
     #[test]
     fn healthy_self_hosted_http_regular_tracks_live_status_and_excludes_external_workers() {
-        use crate::worker::{ProviderType, WorkerSpec, WorkerStatus};
+        use crate::{
+            test_support::without_runtime_state,
+            worker::{ProviderType, WorkerSpec, WorkerStatus},
+        };
 
         let ext: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("https://api.openai.com")
@@ -1106,7 +1081,7 @@ mod tests {
         let ext_and_prefill =
             RoutingSnapshot::of(Arc::from([Arc::clone(&ext), Arc::clone(&prefill)]));
         assert_eq!(ext_and_prefill.healthy_self_hosted_http_regular(), 0);
-        assert_eq!(ext_and_prefill.healthy_count(RoutingPool::HttpPrefill), 1);
+        assert_eq!(ext_and_prefill.healthy_self_hosted_http_prefill(), 1);
 
         let mixed = RoutingSnapshot::of(Arc::from([
             Arc::clone(&ext),
@@ -1114,21 +1089,30 @@ mod tests {
             Arc::clone(&prefill),
         ]));
         assert_eq!(mixed.healthy_self_hosted_http_regular(), 1);
-        assert_eq!(mixed.healthy_count(RoutingPool::HttpRegular), 2);
-        assert_eq!(mixed.healthy_count(RoutingPool::HttpPrefill), 1);
+        assert_eq!(
+            mixed
+                .pool_summary(RoutingPool::HttpRegular)
+                .map_or(0, |s| s.healthy_count()),
+            2
+        );
+        assert_eq!(mixed.healthy_self_hosted_http_prefill(), 1);
 
         assert!(local.set_overloaded(true));
         assert_eq!(mixed.healthy_self_hosted_http_regular(), 1);
 
         local.set_status(WorkerStatus::NotReady);
         assert_eq!(mixed.healthy_self_hosted_http_regular(), 0);
-        assert_eq!(mixed.healthy_count(RoutingPool::HttpRegular), 1);
+        assert_eq!(
+            mixed
+                .pool_summary(RoutingPool::HttpRegular)
+                .map_or(0, |s| s.healthy_count()),
+            1
+        );
 
         local.set_status(WorkerStatus::Ready);
         assert_eq!(mixed.healthy_self_hosted_http_regular(), 1);
 
         prefill.set_status(WorkerStatus::NotReady);
-        assert_eq!(mixed.healthy_count(RoutingPool::HttpPrefill), 0);
         assert_eq!(mixed.healthy_self_hosted_http_prefill(), 0);
 
         let mut provider_prefill_spec = WorkerSpec::new("http://provider-prefill:8000");
@@ -1145,7 +1129,12 @@ mod tests {
             Arc::clone(&provider_prefill),
             Arc::clone(&prefill),
         ]));
-        assert_eq!(prefill_mixed.healthy_count(RoutingPool::HttpPrefill), 2);
+        assert_eq!(
+            prefill_mixed
+                .pool_summary(RoutingPool::HttpPrefill)
+                .map_or(0, |s| s.healthy_count()),
+            2
+        );
         assert_eq!(prefill_mixed.healthy_self_hosted_http_prefill(), 1);
         assert_eq!(
             prefill_mixed
@@ -1157,24 +1146,70 @@ mod tests {
         );
 
         let pure_local = RoutingSnapshot::of(Arc::from([Arc::clone(&local), Arc::clone(&prefill)]));
-        match &pure_local.self_hosted_http_regular_healthy {
-            HealthyCount::Live(summary) => assert!(Arc::ptr_eq(
-                pure_local
-                    .pool_summary(RoutingPool::HttpRegular)
-                    .expect("http regular summary"),
-                summary
-            )),
-            HealthyCount::Static(_) => panic!("expected live summary"),
-        }
-        match &pure_local.self_hosted_http_prefill_healthy {
-            HealthyCount::Live(summary) => assert!(Arc::ptr_eq(
-                pure_local
-                    .pool_summary(RoutingPool::HttpPrefill)
-                    .expect("http prefill summary"),
-                summary
-            )),
-            HealthyCount::Static(_) => panic!("expected live summary"),
-        }
+        assert!(Arc::ptr_eq(
+            pure_local
+                .pool_summary(RoutingPool::HttpRegular)
+                .expect("http regular summary"),
+            pure_local
+                .self_hosted_http_regular_summary
+                .as_ref()
+                .expect("self-hosted regular summary")
+        ));
+        assert!(Arc::ptr_eq(
+            pure_local
+                .pool_summary(RoutingPool::HttpPrefill)
+                .expect("http prefill summary"),
+            pure_local
+                .self_hosted_http_prefill_summary
+                .as_ref()
+                .expect("self-hosted prefill summary")
+        ));
+
+        let custom_other = without_runtime_state(Arc::new(
+            BasicWorkerBuilder::new("http://custom-local:8001")
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build(),
+        ));
+        let with_custom =
+            RoutingSnapshot::of(Arc::from([Arc::clone(&local), Arc::clone(&custom_other)]));
+        assert!(with_custom.pool_summary(RoutingPool::HttpRegular).is_none());
+        assert_eq!(with_custom.healthy_self_hosted_http_regular(), 1);
+        local.set_status(WorkerStatus::NotReady);
+        assert_eq!(with_custom.healthy_self_hosted_http_regular(), 0);
+        local.set_status(WorkerStatus::Ready);
+        assert_eq!(with_custom.healthy_self_hosted_http_regular(), 1);
+
+        let reg = WorkerRegistry::<RoutingSnapshot>::new();
+        let custom_id = reg
+            .register(Arc::clone(&custom_other))
+            .expect("register custom");
+        assert_eq!(reg.custom_healthy_self_hosted_http_regular(), 1);
+        reg.transition_status(&custom_id, WorkerStatus::NotReady);
+        assert_eq!(reg.custom_healthy_self_hosted_http_regular(), 0);
+        reg.transition_status(&custom_id, WorkerStatus::Ready);
+        assert_eq!(reg.custom_healthy_self_hosted_http_regular(), 1);
+        let replacement_basic: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://custom-local:8001")
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        assert!(reg.replace(&custom_id, replacement_basic));
+        assert_eq!(reg.custom_healthy_self_hosted_http_regular(), 0);
+        let custom_back = without_runtime_state(Arc::new(
+            BasicWorkerBuilder::new("http://custom-local:8001")
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build(),
+        ));
+        assert!(reg.replace(&custom_id, custom_back));
+        assert_eq!(reg.custom_healthy_self_hosted_http_regular(), 1);
+        reg.remove(&custom_id).expect("remove custom");
+        assert_eq!(reg.custom_healthy_self_hosted_http_regular(), 0);
     }
 
     #[test]
@@ -1214,13 +1249,13 @@ mod tests {
         assert_eq!(pre_summary.healthy_count(), 0);
         assert_eq!(snap.healthy_self_hosted_http_regular(), 1);
         assert_eq!(snap.healthy_self_hosted_http_prefill(), 0);
-        assert_eq!(snap.healthy_count(RoutingPool::HttpRegular), 1);
-        assert_eq!(snap.healthy_count(RoutingPool::HttpPrefill), 0);
 
         drop(guard_local);
         drop(guard_prefill);
-        assert_eq!(reg_summary.try_snapshot().expect("settled").healthy(), 1);
-        assert_eq!(pre_summary.try_snapshot().expect("settled").healthy(), 0);
+        assert!(reg_summary.try_snapshot().is_some());
+        assert!(pre_summary.try_snapshot().is_some());
+        assert_eq!(reg_summary.healthy_count(), 1);
+        assert_eq!(pre_summary.healthy_count(), 0);
 
         local.set_status(WorkerStatus::NotReady);
         prefill.set_status(WorkerStatus::Ready);

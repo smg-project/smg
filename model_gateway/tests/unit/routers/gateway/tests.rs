@@ -2132,3 +2132,108 @@ async fn the_info_routes_skip_provider_marked_prefill_workers() {
     assert_eq!(provider_hits.load(Ordering::SeqCst), 0);
     server.abort();
 }
+
+#[tokio::test]
+async fn the_info_routes_track_custom_worker_readiness_transitions() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let gateway = info_gateway();
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    let raw_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://custom-prefill:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let custom_prefill = without_runtime_state(raw_prefill);
+    let prefill_id = gateway
+        .worker_registry
+        .register(Arc::clone(&custom_prefill))
+        .expect("register custom prefill");
+    register_worker_in(
+        &gateway,
+        "http://local-regular:8000",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        WorkerStatus::Ready,
+    );
+
+    assert_eq!(
+        gateway
+            .worker_registry
+            .transition_status(&prefill_id, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+
+    let empty = || Request::new(Body::empty());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            http_answer(),
+            "server info after custom prefill becomes NotReady, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            http_answer(),
+            "model info after custom prefill becomes NotReady, call {call}"
+        );
+    }
+
+    let raw_regular: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://custom-regular:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::NotReady)
+            .build(),
+    );
+    let custom_regular = without_runtime_state(raw_regular);
+    let gw_pd = info_gateway();
+    gw_pd.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    let reg_id = gw_pd
+        .worker_registry
+        .register(Arc::clone(&custom_regular))
+        .expect("register custom regular");
+    let raw_p2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://custom-prefill-2:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    gw_pd
+        .worker_registry
+        .register(without_runtime_state(raw_p2))
+        .expect("register ready custom prefill");
+    assert_eq!(
+        gw_pd
+            .worker_registry
+            .transition_status(&reg_id, WorkerStatus::Ready),
+        Some((WorkerStatus::NotReady, WorkerStatus::Ready))
+    );
+    assert_eq!(
+        gw_pd
+            .worker_registry
+            .transition_status(&reg_id, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+    let pd = (StatusCode::OK, "pd".to_string());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gw_pd.get_server_info(empty()).await).await,
+            pd,
+            "server info after custom regular flips Ready->NotReady, call {call}"
+        );
+        assert_eq!(
+            answered_by(gw_pd.get_model_info(empty()).await).await,
+            pd,
+            "model info after custom regular flips Ready->NotReady, call {call}"
+        );
+    }
+}

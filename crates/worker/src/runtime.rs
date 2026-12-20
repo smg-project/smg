@@ -199,7 +199,6 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
 pub struct PoolRoutingSnapshot {
     len: usize,
     counts: [usize; 4],
-    healthy: usize,
 }
 
 impl PoolRoutingSnapshot {
@@ -207,12 +206,6 @@ impl PoolRoutingSnapshot {
     #[inline]
     pub const fn count(self, state: PublishedRouting) -> usize {
         self.counts[state as usize]
-    }
-
-    /// Number of pool members with status `Ready` at the snapshot instant.
-    #[inline]
-    pub const fn healthy(self) -> usize {
-        self.healthy
     }
 
     /// Whether every member is [`PublishedRouting::Available`] (true if empty).
@@ -300,23 +293,40 @@ impl PoolRoutingSummary {
     /// Returns `None` for empty lists or lists containing any custom `Worker`; while a runtime's
     /// summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
-        fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
-            let object: &dyn Any = &**worker;
-            object.downcast_ref::<BasicWorker>()
-        }
-        if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
+        if workers.is_empty() || !workers.iter().all(|w| Self::basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len());
+        Self::from_basic_workers(workers)
+    }
+
+    /// Summary over the [`BasicWorker`] members of `workers` alone (`None` when there are none),
+    /// so custom wrappers in the same pool do not freeze live counts for the rest of the pool.
+    pub fn from_basic_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
+        let count = workers
+            .iter()
+            .filter(|w| Self::basic_of(w).is_some())
+            .count();
+        if count == 0 {
+            return None;
+        }
+        let summary = Self::new_empty(count);
         let mut initial = [0usize; 4];
         for worker in workers {
-            let runtime = basic_of(worker)?.runtime.load();
+            let Some(basic) = Self::basic_of(worker) else {
+                continue;
+            };
+            let runtime = basic.runtime.load();
             if let Some(state) = runtime.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
             }
         }
         summary.finish_initial(initial);
         Some(summary)
+    }
+
+    fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
+        let object: &dyn Any = &**worker;
+        object.downcast_ref::<BasicWorker>()
     }
 
     /// [`Self::from_workers`] of each of the `N` parts that `part_of` puts a worker's type in. A
@@ -378,7 +388,6 @@ impl PoolRoutingSummary {
                     .counts
                     .each_ref()
                     .map(|c| c.load(Ordering::Relaxed)),
-                healthy: pools[i].healthy.load(Ordering::Relaxed),
             };
             summary_hook(i as u8);
         }

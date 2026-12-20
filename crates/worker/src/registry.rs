@@ -396,6 +396,9 @@ pub struct WorkerRegistry<G> {
     /// Per-scope external readiness epochs with an in-flight writer count in the low 20 bits.
     external_readiness_generation: Box<[AtomicU64; READINESS_SLOTS]>,
 
+    /// Live `Ready` counts for non-`BasicWorker` self-hosted HTTP workers: `[regular, prefill]`.
+    custom_self_hosted_healthy: [AtomicUsize; 2],
+
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
     retry_overrides_allowing: AtomicUsize,
@@ -465,6 +468,7 @@ impl<G: Generation> WorkerRegistry<G> {
             overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
             external_readiness_generation: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            custom_self_hosted_healthy: [AtomicUsize::new(0), AtomicUsize::new(0)],
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
@@ -797,6 +801,30 @@ impl<G: Generation> WorkerRegistry<G> {
             .try_fold(0u64, |sum, p| Some(sum.wrapping_add(load(p)?)))
     }
 
+    /// Healthy non-`BasicWorker` self-hosted HTTP regular workers currently registered.
+    pub fn custom_healthy_self_hosted_http_regular(&self) -> usize {
+        self.custom_self_hosted_healthy[0].load(Ordering::Acquire)
+    }
+
+    /// Healthy non-`BasicWorker` self-hosted HTTP prefill workers currently registered.
+    pub fn custom_healthy_self_hosted_http_prefill(&self) -> usize {
+        self.custom_self_hosted_healthy[1].load(Ordering::Acquire)
+    }
+
+    fn adjust_custom_healthy(&self, worker: &dyn Worker, was_ready: bool, now_ready: bool) {
+        if was_ready == now_ready {
+            return;
+        }
+        let Some(slot) = custom_self_hosted_http_slot(worker) else {
+            return;
+        };
+        if now_ready {
+            self.custom_self_hosted_healthy[slot].fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.custom_self_hosted_healthy[slot].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     /// Every status write to a registered worker goes through here, or the external readiness
     /// token misses a `Ready` edge.
     fn set_worker_status(
@@ -805,6 +833,9 @@ impl<G: Generation> WorkerRegistry<G> {
         predecessor: Option<&dyn Worker>,
         new_status: WorkerStatus,
     ) {
+        let was_custom_ready = predecessor.is_none()
+            && custom_self_hosted_http_slot(worker).is_some()
+            && worker.status() == WorkerStatus::Ready;
         let _guard = ((worker.status() == WorkerStatus::Ready)
             != (new_status == WorkerStatus::Ready))
             .then(|| {
@@ -837,6 +868,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 ReadinessTransitionGuard(&self.external_readiness_generation, touched, len)
             });
         worker.set_status(new_status);
+        if predecessor.is_none() {
+            self.adjust_custom_healthy(worker, was_custom_ready, new_status == WorkerStatus::Ready);
+        }
     }
 
     pub(crate) fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -1635,6 +1669,8 @@ impl<G: Generation> WorkerRegistry<G> {
         // Release the verdict while `old_worker` is still the current handle and before the swap,
         // or a flag carried onto a different model set leaks its counter.
         let entering = Some(Arc::clone(&new_worker));
+        let old_was_ready = custom_self_hosted_http_slot(old_worker.as_ref()).is_some()
+            && old_worker.status() == WorkerStatus::Ready;
         let intended_status = new_worker.status();
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
@@ -1698,6 +1734,14 @@ impl<G: Generation> WorkerRegistry<G> {
         self.note_entering(&mut update, new_worker.as_ref(), left.is_some());
 
         Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
+        self.adjust_custom_healthy(old_worker.as_ref(), old_was_ready, false);
+        if custom_self_hosted_http_slot(new_worker.as_ref()).is_some() {
+            self.adjust_custom_healthy(
+                new_worker.as_ref(),
+                false,
+                new_worker.status() == WorkerStatus::Ready,
+            );
+        }
         self.pool_sizes
             .replaced(old_worker.as_ref(), new_worker.as_ref());
 
@@ -2448,6 +2492,9 @@ impl<G: Generation> WorkerRegistry<G> {
         Metrics::worker_registered(worker.url());
         worker.publish_series();
         worker.republish_state();
+        if custom_self_hosted_http_slot(worker.as_ref()).is_some() {
+            self.adjust_custom_healthy(worker.as_ref(), false, worker.is_healthy());
+        }
         self.pool_sizes.entered(worker.as_ref());
 
         Metrics::init_worker_requests(worker.url(), worker.model_id());
@@ -3034,6 +3081,23 @@ impl<G: Generation> WorkerRegistry<G> {
 impl<G: Generation> Default for WorkerRegistry<G> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn custom_self_hosted_http_slot(worker: &dyn Worker) -> Option<usize> {
+    use crate::identity::basic::BasicWorker;
+
+    if worker.as_any().downcast_ref::<BasicWorker>().is_some() {
+        return None;
+    }
+    let spec = &worker.metadata().spec;
+    if *worker.connection_mode() != ConnectionMode::Http || spec.is_external_provider() {
+        return None;
+    }
+    match *worker.worker_type() {
+        WorkerType::Regular => Some(0),
+        WorkerType::Prefill => Some(1),
+        _ => None,
     }
 }
 
