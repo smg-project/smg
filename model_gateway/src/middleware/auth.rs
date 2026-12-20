@@ -1,11 +1,5 @@
-//! SHA-256 makes similar bearer tokens yield unrelated lookup keys. That prevents byte-by-byte
-//! inference of the raw token from lookup timing even without a constant-time comparison.
-//!
-//! Behind [`auth_middleware`], a matched gateway key identifies the caller and must never reach
-//! an upstream as the caller's credential. HTTP and PD routers and external providers use the
-//! caller's header if present, otherwise the upstream's configured key, if any. Public GET
-//! proxies for model info, server info and health bypass this middleware. They forward the
-//! caller's header and add no credentials of their own.
+//! SHA-256 makes similar bearer tokens yield unrelated lookup keys, preventing inference of the raw
+//! token from lookup timing without a constant-time comparison.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,27 +26,28 @@ use crate::{
     tenant::{authenticated_tenant_key_from_sha256, DataPlaneCaller, TenantIdentity, TenantKey},
 };
 
-/// Only keys from `tenant_api_keys` carry a configured tenant ID alongside the canonical key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthKeyEntry {
     tenant_key: TenantKey,
     named_tenant_id: Option<Arc<str>>,
 }
 
-/// Axum clones the shared map handle per request at constant cost. Key file reloads swap
-/// in a whole map built the same way as at startup.
+/// The API keys the data plane accepts, each mapped to its caller identity; clones share one key
+/// map.
 #[derive(Clone)]
 pub struct AuthConfig {
     keys: Arc<ArcSwap<HashMap<[u8; 32], AuthKeyEntry>>>,
 }
 
 impl AuthConfig {
-    /// A shared key gives callers one hash-derived identity. See [`Self::with_tenant_keys`].
+    /// Accepts `api_key`, if any, as the one shared key, whose callers share an identity derived
+    /// from its hash.
     pub fn new(api_key: Option<String>) -> Self {
         Self::with_tenant_keys(api_key, &[])
     }
 
-    /// Each tenant key adds an `auth:<tenant_id>` identity alongside the optional shared key.
+    /// Accepts the optional shared key and each tenant key, whose callers get the identity
+    /// `auth:<tenant_id>`.
     pub fn with_tenant_keys(
         api_key: Option<String>,
         tenant_api_keys: &[TenantApiKeyEntry],
@@ -116,7 +111,6 @@ impl AuthConfig {
         !self.keys.load().is_empty()
     }
 
-    /// Resolve the bearer against the current key map without consuming it.
     pub(crate) fn require_tenant(&self, headers: &HeaderMap) -> Result<TenantKey, Response> {
         let hash = bearer_hash(headers);
         let keys = self.keys.load();
@@ -145,16 +139,14 @@ fn hash_key(key: &str) -> [u8; 32] {
     Sha256::digest(key.as_bytes()).into()
 }
 
-/// The access log and config view use the first 16 SHA-256 hex digits to avoid exposing the key.
+/// Returns the first 16 hex digits of the key's SHA-256, which name the key without exposing it.
 pub fn key_fingerprint(key: &str) -> String {
     fingerprint_of(&hash_key(key))
 }
 
-/// [`key_fingerprint`] of a key already hashed.
 pub(crate) fn fingerprint_of(key_hash: &[u8; 32]) -> String {
     let mut id = String::with_capacity(16);
     for byte in &key_hash[..8] {
-        // Writing into a String cannot fail.
         let _ = write!(id, "{byte:02x}");
     }
     id
@@ -163,17 +155,15 @@ pub(crate) fn fingerprint_of(key_hash: &[u8; 32]) -> String {
 /// SDKs may repeat the gateway key in `x-api-key` (Messages) or `x-goog-api-key` (Gemini).
 const PROVIDER_KEY_HEADERS: [&str; 2] = ["x-api-key", "x-goog-api-key"];
 
-/// With keys configured, reject missing or unknown bearers. On success, remove `Authorization`
-/// and store [`DataPlaneCaller`] in request extensions. Remove a provider header in full if
-/// any trimmed text value matches a gateway key. Otherwise the caller's provider key stays.
+/// On success, remove `Authorization` and store [`DataPlaneCaller`]; remove a provider header in
+/// full if any trimmed value matches a gateway key, which must never reach an upstream.
 pub async fn auth_middleware(
     State(auth_config): State<AuthConfig>,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    // Use one map for authentication and header removal. Drop the guard before the inner call.
-    // Holding a fast load slot across a stream can force later loads on this thread to use
-    // the shared reference count, even for other `ArcSwap` instances.
+    // Drop the guard before the inner call: holding a fast load slot can force later loads on this
+    // thread onto the shared reference count, even for other `ArcSwap` instances.
     let keys = auth_config.keys.load();
     if !keys.is_empty() {
         let token_hash = bearer_hash(request.headers());
@@ -216,7 +206,7 @@ pub async fn auth_middleware(
     next.run(request).await
 }
 
-/// Always return 401 for routes that must stay closed even with no keys configured.
+/// Answers `401` to every request, for routes that must stay closed even with no keys configured.
 pub async fn deny_all_middleware(request: Request<Body>, _next: Next) -> Response {
     let token_presented = request
         .headers()
@@ -227,12 +217,9 @@ pub async fn deny_all_middleware(request: Request<Body>, _next: Next) -> Respons
     unauthorized(token_presented)
 }
 
-/// Distinguishes a serving-plane 401 from an upstream provider's 401.
 #[derive(Clone)]
 pub(crate) struct ServingAuthRejected;
 
-/// Send the RFC 6750 challenge, adding `invalid_token` only for a presented, rejected bearer.
-/// The OpenAI error body gives SDK clients a message to display.
 fn unauthorized(token_presented: bool) -> Response {
     let (challenge, message) = if token_presented {
         (

@@ -1,28 +1,5 @@
-//! MiniMax M2: reasoning between `<think>` and `</think>`, the calls of one turn between
-//! `<minimax:tool_call>` and `</minimax:tool_call>`, each call between `<invoke name="…">` and
-//! `</invoke>` as `<parameter name="…">` tags whose key is the attribute and whose value the
-//! request's tools type, everything else content. Recorded as `minimax-m2` (MiniMaxAI/MiniMax-M2)
-//! and `minimax-m2.7` (MiniMaxAI/MiniMax-M2.7), whose templates write the same turn:
-//!
-//! ```text
-//! The user asks about Paris.
-//! </think>
-//!
-//!
-//! <minimax:tool_call>
-//! <invoke name="get_weather">
-//! <parameter name="city">Paris</parameter>
-//! </invoke>
-//! </minimax:tool_call>
-//! ```
-//!
-//! MiniMax M3 writes its arguments as an XML tree under its own markers ([`minimax_m3()`]);
-//! MiniCPM5 writes this syntax with its own tags and no block ([`minicpm5()`]).
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
-//!
-//! [`minimax_m3()`]: super::minimax_m3()
-//! [`minicpm5()`]: super::minicpm5()
+//! MiniMax M2: reasoning between `<think>` and `</think>`, calls between `<minimax:tool_call>` and
+//! `</minimax:tool_call>`, each an `<invoke name="…">` of `<parameter name="…">` tags.
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::attributed,
@@ -86,11 +63,8 @@ mod tests {
         }])
     }
 
-    /// The generation prompt's tail: the turn opened, and its thought on its own line.
     const PROMPT: &str = "]~b]ai\n<think>\n";
 
-    /// An output as the template renders a turn: the thought closed, no content, one invoke with a
-    /// string in a block, each tag on its own line.
     const OUTPUT: &str = concat!(
         "The user asks about Paris.\n</think>\n\n\n<minimax:tool_call>\n",
         "<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n",
@@ -105,8 +79,7 @@ mod tests {
     fn a_rendered_turn_gives_its_thought_and_its_call_typed_by_the_tool_and_every_byte() {
         let events = run(PROMPT, &[OUTPUT]);
         assert_eq!(bytes(&events), OUTPUT);
-        // The prompt opened the thought; the template's newline before `</think>` is the model's,
-        // so it is reasoning text; the markers are wrappers.
+        // The template's newline before `</think>` is the model's, so it is reasoning text.
         assert_eq!(
             events[..4],
             [
@@ -117,8 +90,6 @@ mod tests {
             ]
         );
         assert_eq!(reasoning(&events), "The user asks about Paris.\n");
-        // The newlines between the thought and the block are the template's spacing, dropped
-        // when the block's opener came; the block's own are wrapping.
         assert_eq!(content(&events), "");
         assert_eq!(
             events[5..8],
@@ -173,7 +144,6 @@ mod tests {
             arguments_of(&events, 0),
             r#"{"city": "Paris", "days": 3, "metric": true, "options": {"a": 1}}"#
         );
-        // The string's bytes come as they arrive: `Par` then `is`.
         let pieces = [
             "\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n",
             "<parameter name=\"city\">Par",
@@ -209,7 +179,6 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 1, .. })
         ));
-        // The model's own end of output there closes the string and the object, and says so.
         let stopped = run(PROMPT, &pieces);
         assert_eq!(bytes(&stopped), pieces.concat());
         assert_eq!(arguments_of(&stopped, 0), r#"{"city": "Par"}"#);
@@ -219,11 +188,6 @@ mod tests {
         )));
     }
 
-    /// Every invoke's end says who ended it, as under any table: the model's closing tag
-    /// closes the invoke; its own stop finds one open, the string closed for it as a repair;
-    /// the token limit cuts one; prose where the invoke has parameter tags is refused inside
-    /// an invoke the model closed; an invoke the output ended inside before its name closed is
-    /// refused whole, with no end.
     #[test]
     fn an_invokes_end_says_who_ended_it() {
         let read = |output: &str, finish: EngineFinish| {

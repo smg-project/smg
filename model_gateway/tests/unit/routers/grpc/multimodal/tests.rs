@@ -21,7 +21,6 @@ async fn status_and_error(response: Response) -> (u16, serde_json::Value) {
     (status, json_of(response).await)
 }
 
-/// A hub config fetch stays retryable because the next request resolves the checkpoint again.
 #[tokio::test]
 async fn a_processor_config_the_hub_failed_to_serve_answers_a_502_without_the_cause() {
     let failed = anyhow::Error::from(HubFetchError {
@@ -53,7 +52,6 @@ async fn a_processor_config_the_hub_failed_to_serve_answers_a_502_without_the_ca
     assert!(config_unavailable_response(&anyhow::anyhow!("decode failed")).is_none());
 }
 
-/// The engine cannot place an item over its encoder budget, hence the distinct error code.
 #[tokio::test]
 async fn an_item_over_the_engines_budget_answers_under_its_own_code() {
     let over = anyhow::Error::new(ItemOverEncoderBudget {
@@ -98,8 +96,6 @@ fn a_processing_failure_names_its_cause() {
     );
 }
 
-/// Show the connector verdict once, falling back to the tracker's own text without stage frames.
-/// Keep the full chain for logs and, if neither error is present, for the client.
 #[test]
 fn a_processing_failures_message_leaves_the_stage_frames_to_the_log() {
     let undecodable =
@@ -199,8 +195,6 @@ async fn a_pipeline_failure_is_answered_by_the_connectors_verdict() {
         .await
         .expect_err("the task panicked");
     let died = anyhow::Error::new(died).context("Preprocessing task panicked");
-    // Fetch timeouts and origin 5xx responses can be transient. An origin 404 and an
-    // unresolvable host are request errors under the same `media_fetch_failed` code.
     let cases = [
         (
             finalize(MediaConnectorError::Timeout {
@@ -344,7 +338,6 @@ async fn a_video_part_without_a_decoder_is_the_media_stages_refusal() {
     );
 }
 
-/// A retry on any worker would hit the same media host. The request's 400 is terminal by status.
 #[test]
 fn a_media_hosts_failure_is_terminal_for_the_retry_layer() {
     use crate::routers::common::retry::is_retryable_response;
@@ -370,7 +363,6 @@ fn a_media_hosts_failure_is_terminal_for_the_retry_layer() {
     assert!(!is_retryable_response(&response));
 }
 
-/// Install the recorder before reporting so both gauges reach `/metrics` under every policy.
 #[test]
 fn the_decoder_availability_gauges_land_in_the_installed_recorder() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -388,12 +380,11 @@ fn the_decoder_availability_gauges_land_in_the_installed_recorder() {
     assert!(reads("smg_mm_webp_available", webp), "{rendered}");
 }
 
-/// Only logging runs once. An early report may set gauges on the no-op recorder.
 #[test]
 fn a_second_report_still_sets_the_gauges_on_the_recorder_in_force() {
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    // Another test may already have consumed the process-wide `OnceLock`.
+    // Consume the process-wide `OnceLock` here, unless another test already has.
     report_jpeg_decoder();
 
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -411,7 +402,6 @@ fn a_second_report_still_sets_the_gauges_on_the_recorder_in_force() {
     }
 }
 
-/// The processing stage needs an explicit verdict to log a request media fault at WARN.
 #[test]
 fn only_an_explicit_verdict_makes_a_failure_the_requests_media() {
     let refused = anyhow::Error::new(MediaConnectorError::InvalidUrl("x".to_string()))
@@ -435,7 +425,6 @@ fn only_an_explicit_verdict_makes_a_failure_the_requests_media() {
     )));
 }
 
-/// When a trim under test was called, in seconds of the paused clock.
 type TrimCalls = Arc<Mutex<Vec<u64>>>;
 
 fn noting(calls: &TrimCalls, start: tokio::time::Instant) -> impl Fn() -> usize {
@@ -451,7 +440,6 @@ async fn two_starts_in_one_process_trim_a_period_apart() {
     static HELD: AtomicBool = AtomicBool::new(false);
     let calls = TrimCalls::default();
     let start = tokio::time::Instant::now();
-    // Offset the starts so the two sets of ticks interleave.
     let first = trim_on_a_period(&HELD, noting(&calls, start));
     let second = async {
         tokio::time::sleep(Duration::from_secs(10)).await;

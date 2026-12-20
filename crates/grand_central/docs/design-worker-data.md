@@ -36,6 +36,9 @@ The gateway's `G` holds the model's workers and its lists by role and protocol (
 The controller's `G` holds its lists by role alone, with the workers of every protocol in one list.
 
 The controller's holder lends each role's list with its cell (section 5.2) and with what its rows state of each worker (`Objects::lent`).
+It stages row facts on the writer thread so `Members::of` cuts each model generation before publication; `Objects::lent` is O(1), while stray writes and the fleet generation fall back lazily.
+Each cell carries its role's routing summary, which the worker crate builds with the generation (`PoolRoutingSummary::by_worker_type`): no request builds one.
+A list that leaves a member out is lent with no summary, and the engine asks its workers.
 
 Beside a pair's two lists it hands their pair classes (`Objects::pair_classes`): each worker's class by its place in the list as lent, under the store's own pairing rule over what the rows state.
 On a wire that carries one runtime's request, a pair with a worker whose runtime is unknown goes behind every other pair: the rule states a prefill's partners in those other pairs as its first partners.
@@ -137,7 +140,7 @@ Otherwise it asks for the load records alone, and opens no stream where its load
 A controller asks a worker for its cache events where the worker's registration asks for them, or, for a worker its own discovery found, where the document in force reads cache events for the worker's first model: its record states that at the find, and again behind each document applied later.
 Otherwise it asks for the load records alone, on every replica: its load monitor wants the loads of every worker the replica dials.
 It asks for an engine's cache events on one stream: a data-parallel engine's rank 0 streams every rank's events.
-For each rank above 0 it opens a stream of load records alone, and takes that rank's records from it.
+For the ranks above 0 it opens one stream of load records alone, and each rank takes its own records from it.
 
 The collector hands the load records to the load monitor and the cache events to the index of cache events (section 4.5).
 Only a worker dialed over gRPC has such a stream; the monitor polls the others.

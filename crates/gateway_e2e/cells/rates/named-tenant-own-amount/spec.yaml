@@ -1,0 +1,23 @@
+# One limit by tenant, enforced: 2 requests a minute for each tenant,
+# and 5 for the tenant `gold`, which the limit names. A refusal says
+# whose rate it follows by its Retry-After: 12 seconds a request for
+# `gold`, 30 for any other tenant. A tenant the header names has the id
+# `header:<value>`.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - requests_per_minute: 2
+        mode: enforce
+        tenants:
+          "header:gold":
+            requests_per_minute: 5
+tenants:
+  "header:gold": {}
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

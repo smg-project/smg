@@ -1,7 +1,3 @@
-//! ResponseProcessing step (non-streaming).
-//!
-//! Terminal step: returns `StepResult::Response` directly.
-
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -14,10 +10,6 @@ use crate::{
     json_utils::is_missing_or_empty,
 };
 
-/// Finalize the non-streaming response and return it to the client.
-///
-/// This step produces the terminal HTTP `Response` via `StepResult::Response`.
-/// The driver returns it directly.
 pub(crate) async fn response_processing(ctx: &mut RequestContext) -> Result<StepResult, Response> {
     let Some(mut response_json) = ctx.processing.upstream_response.take() else {
         return Err((StatusCode::BAD_GATEWAY, "no upstream response received").into_response());
@@ -29,14 +21,12 @@ pub(crate) async fn response_processing(ctx: &mut RequestContext) -> Result<Step
     patch_response_metadata(&mut response_json, ctx);
 
     // TODO (Phase 3): Persist interaction to interaction_storage if store is true.
-    // TODO (Phase 3): Generate interaction ID when upstream doesn't provide one (store=false).
 
     Ok(StepResult::Response(
         (StatusCode::OK, Json(response_json)).into_response(),
     ))
 }
 
-/// Patch response JSON with metadata from the original request.
 fn patch_response_metadata(response_json: &mut Value, ctx: &RequestContext) {
     let Some(obj) = response_json.as_object_mut() else {
         return;
@@ -44,7 +34,6 @@ fn patch_response_metadata(response_json: &mut Value, ctx: &RequestContext) {
 
     let req = &ctx.input.original_request;
 
-    // Ensure the response includes the model or agent from the original request.
     if let Some(agent) = &req.agent {
         obj.insert("agent".to_string(), Value::String(agent.clone()));
     } else if let Some(model) = ctx.input.model_id.as_deref().or(req.model.as_deref()) {
@@ -56,7 +45,6 @@ fn patch_response_metadata(response_json: &mut Value, ctx: &RequestContext) {
         obj.insert("store".to_string(), Value::Bool(req.store));
     }
 
-    // Set previous_interaction_id if missing
     if let Some(prev_id) = &req.previous_interaction_id {
         if is_missing_or_empty(obj.get("previous_interaction_id")) {
             obj.insert(

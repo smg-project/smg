@@ -1,7 +1,5 @@
-//! Structured control plane events for security monitoring and compliance.
-//! One switch controls both events on `smg::audit`. `control_plane_audit` records admission
-//! or refusal before the handler. For methods other than GET and HEAD, see
-//! [`AuditLogger::log_outcome`] for the mutation result.
+//! Structured control plane events on `smg::audit`; `control_plane_audit` records admission or
+//! refusal before the handler, and [`AuditLogger::log_outcome`] the mutation result.
 
 use axum::response::Response;
 use chrono::{DateTime, Utc};
@@ -11,10 +9,8 @@ use tracing::{info, span, Level};
 
 use crate::config::Role;
 
-/// Limit input characters to guard against log flooding.
 const MAX_SANITIZED_LENGTH: usize = 1024;
 
-/// Escape control characters to prevent log injection.
 fn sanitize_for_log(input: &str) -> String {
     let mut result = String::with_capacity(input.len().min(MAX_SANITIZED_LENGTH));
 
@@ -41,11 +37,8 @@ fn sanitize_for_log(input: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AuditOutcome {
-    /// Admitted request or successful mutation.
     Success,
-    /// Authentication or authorization failure.
     Denied,
-    /// Mutation failure. See [`AuditLogger::log_outcome`].
     Failed,
 }
 
@@ -84,11 +77,9 @@ pub struct AuditEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
 
-    /// Request ID for correlation
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
 
-    /// Additional details or error message
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
 }
