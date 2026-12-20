@@ -140,6 +140,18 @@ fn each_record_contributes_its_own_label_set() {
             "?|result",
         ),
         (
+            r##"counter!("requests", "result" => result);
+                let metric = "requests";
+                let _ = writeln!(page, "# TYPE {metric} counter");"##,
+            "?|result",
+        ),
+        (
+            r##"counter!("requests");
+                { let name = "requests"; }
+                let _ = writeln!(page, "# TYPE {name} counter");"##,
+            "-",
+        ),
+        (
             r#"counter!("requests", "worker" => w);
                let publish = |name, labels| {
                    recorder.register_counter(&Key::from_parts(name, labels), &meta)
@@ -213,9 +225,15 @@ fn registrations_keep_the_kind_and_the_name_after_a_rename() {
                emit(NEW)",
             "new recorded=counter labels=?",
         ),
+        (
+            r##"let name = NEW;
+                let help = "Latency";
+                let _ = writeln!(page, "# HELP {name} {help}\n# TYPE {name} histogram");"##,
+            "new histogram labels=?",
+        ),
     ] {
         let code = format!(r#"describe_gauge!("old", "help"); const NEW: &str = "new"; {record}"#);
-        let families = families_in_sources(&[(PathBuf::new(), code)]);
+        let families = families_in_sources(&[(PathBuf::new(), without_comments(&code))]);
         let rows: Vec<_> = families
             .iter()
             .map(|(name, family)| family.line(name))
@@ -386,13 +404,30 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
         }
     }
     let hand_written = Regex::new(
-        r#"\bFamily\s*\{\s*name:\s*"([a-z][a-z0-9_]*)",\s*kind:\s*"(counter|gauge|histogram)""#,
+        r#"\bFamily\s*\{\s*name:\s*"([a-z][a-z0-9_]*)",\s*kind:\s*"(counter|gauge|histogram|summary)""#,
     )
     .expect("a valid pattern");
-    for (_, code) in sources {
-        for found in hand_written.captures_iter(code) {
+    let typed_page = Regex::new(r"# TYPE\s+(\w+)\s+(counter|gauge|histogram|summary)\b")
+        .expect("a valid pattern");
+    let binding = Regex::new(r"\blet\s+(\w+)\s*=").expect("a valid pattern");
+    for (file, (_, code)) in sources.iter().enumerate() {
+        let declarations = hand_written.captures_iter(code).map(|found| {
             let (_, [name, kind]) = found.extract();
-            let family = families.entry(name.to_owned()).or_default();
+            (name.to_owned(), kind)
+        });
+        let headers = typed_page.captures_iter(code).filter_map(|found| {
+            let (_, [variable, kind]) = found.extract();
+            let before = &code[..found.get(0)?.start()];
+            let block = before.rsplit(['{', '}']).next()?;
+            let bound = binding
+                .captures_iter(block)
+                .filter(|m| &m[1] == variable)
+                .last()?;
+            let name = resolve(file, &block[bound.get(0)?.end()..])?;
+            Some((name, kind))
+        });
+        for (name, kind) in declarations.chain(headers) {
+            let family = families.entry(name).or_default();
             family.types.insert(kind.to_owned());
             family.record(Some(kind), "?".to_owned());
         }

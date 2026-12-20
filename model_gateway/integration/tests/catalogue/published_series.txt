@@ -17,7 +17,7 @@ smg_allocator_allocated_bytes gauge labels=-
 smg_allocator_metadata_bytes gauge labels=-
 smg_allocator_prof_dumps_total counter labels=outcome
 smg_allocator_resident_bytes gauge labels=-
-smg_cache_aware_match_ratio histogram labels=selection buckets=0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1
+smg_cache_aware_match_ratio histogram labels=?|selection buckets=0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1
 smg_cache_aware_policy_branch_total counter labels=branch,selection
 smg_cache_aware_prefix_margin_held_total counter labels=-
 smg_cache_placement_entries gauge labels=model
@@ -52,6 +52,7 @@ smg_grand_central_decide_busy_total counter labels=?
 smg_grand_central_decide_candidates_undialed_total counter labels=-
 smg_grand_central_decide_hashes_cut_total counter labels=-
 smg_grand_central_decide_no_decision_total counter labels=?
+smg_grand_central_decide_seconds histogram labels=?
 smg_grand_central_election_step_failures_total counter labels=?
 smg_grand_central_hello_leases_total counter labels=?
 smg_grand_central_hello_pins_total counter labels=?
