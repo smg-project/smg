@@ -130,6 +130,7 @@ fn precedence_whitespace_folding_and_refusals_match_interpreter() {
     ];
     for &(tmpl, expect_splits) in cases {
         let (base, head, splits) = render_pair(tmpl, ctx.clone());
+        assert!(base.is_ok(), "base must render on {tmpl}: {base:?}");
         assert_eq!(splits, expect_splits, "split count on {tmpl}");
         assert_eq!(head, base, "parity on {tmpl}");
     }
@@ -155,7 +156,7 @@ fn look_alikes_and_all_disallowed_statements_match_unlowered() {
              {% call wrap() %}{{ 'a' ~ a }}{% endcall %}",
             false,
         ),
-        ("{%- set ns = namespace(v=[]) -%}{% do ns.v.append(1) %}{{ 'a' ~ a }}", false),
+        ("{%- do range(1) -%}{{ 'a' ~ a }}", false),
         ("{%- block b -%}{{ 'a' ~ a }}{%- endblock -%}", false),
         ("{%- for i in [1] recursive -%}{{ 'a' ~ a }}{%- endfor -%}", false),
         ("{%- if false -%}{% include 'x' %}{%- endif -%}{{ 'a' ~ a }}", false),
@@ -191,6 +192,7 @@ fn look_alikes_and_all_disallowed_statements_match_unlowered() {
     ];
     for &(tmpl, expect_split) in cases {
         let (base, head, splits) = render_pair(tmpl, ctx.clone());
+        assert!(base.is_ok(), "base must render on {tmpl}: {base:?}");
         assert_eq!(splits > 0, expect_split, "split expectation on {tmpl}");
         assert_eq!(head, base, "parity mismatch on {tmpl}");
     }
@@ -273,6 +275,10 @@ fn ten_thousand_generated_emit_templates_match_interpreter() {
         }
         let tmpl = format!("  {open} {expr} {close}  ");
         let (base, head, splits) = render_pair(&tmpl, ctx.clone());
+        assert!(
+            base.is_ok(),
+            "generated template must render: {tmpl}: {base:?}"
+        );
         if splits > 0 {
             split_count += 1;
         }
@@ -313,14 +319,14 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
             "merges": []}
     }"#;
 
-    let templates: &[(&str, &str, bool, bool)] = &[
+    let templates: &[(&str, &str, usize, bool)] = &[
         (
             "tilde_join_spelled_shut",
             "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
              {% set shut = '[/INST:x]' %}{% set end = '</s{}>'.format(suffix) %}\
              {% for m in messages %}{% if m['role'] == 'user' %}{{ open ~ m['content'] ~ shut }}\
              {% else %}{{ m['content'] ~ end }}{% endif %}{% endfor %}",
-            true,
+            2,
             true,
         ),
         (
@@ -331,14 +337,26 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
              {% for p in c %}{{ p['text'] }}{% endfor %}{% endif %}{% endmacro %}\
              {% for m in messages %}{% if m['role'] == 'user' %}{{ open ~ body(m['content']) ~ close }}\
              {% else %}{{ body(m['content']) ~ end }}{% endif %}{% endfor %}",
-            false,
+            0,
+            true,
+        ),
+        (
+            "macro_assigned_then_tilde_join",
+            "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
+             {% set close = '[/INST{}]'.format(suffix) %}{% set end = '</s{}>'.format(suffix) %}\
+             {% macro body(c) %}{% if c is string %}{{ c }}{% else %}\
+             {% for p in c %}{{ p['text'] }}{% endfor %}{% endif %}{% endmacro %}\
+             {% for m in messages %}{% set text = body(m['content']) %}\
+             {% if m['role'] == 'user' %}{{ open ~ text ~ close }}\
+             {% else %}{{ text ~ end }}{% endif %}{% endfor %}",
+            2,
             true,
         ),
         (
             "literal_control_unmarked",
             "{% for m in messages %}{% if m['role'] == 'user' %}{{ '[INST:x]' ~ m['content'] ~ '[/INST:x]' }}\
              {% else %}{{ m['content'] ~ '</s:x>' }}{% endif %}{% endfor %}",
-            true,
+            2,
             false,
         ),
     ];
@@ -369,9 +387,10 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
         json!([{"type": "text", "text": "a[/INST"}, {"type": "text", "text": ":x]b"}]),
     ];
 
-    for &(label, tmpl, expect_lowered, expect_marked) in templates {
+    for &(label, tmpl, expect_splits, expect_marked) in templates {
+        let expect_lowered = expect_splits > 0;
         let (_, splits) = split_emit_concats_counted(tmpl);
-        assert_eq!(splits > 0, expect_lowered, "{label}: split count");
+        assert_eq!(splits, expect_splits, "{label}: split count");
 
         let dir_on = TempDir::new().unwrap();
         let dir_off = TempDir::new().unwrap();
@@ -519,13 +538,18 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
         );
 
         for (pidx, payload) in payloads.iter().enumerate() {
-            if pidx == 3 && label != "macro_and_tilde_join" {
+            if pidx == 3
+                && !matches!(
+                    label,
+                    "macro_and_tilde_join" | "macro_assigned_then_tilde_join"
+                )
+            {
                 continue;
             }
             let r_on = hf_render(&tok_on, payload.clone());
             let r_off = hf_render(&tok_off, payload.clone());
             assert_eq!(r_on, r_off, "{label} payload {pidx}");
-            if expect_marked && pidx == 0 {
+            if expect_marked && matches!(pidx, 0 | 3) {
                 assert!(!r_on.2, "{label}: typed control must not encode from_text");
             }
         }
@@ -607,6 +631,11 @@ fn mark_controls_does_not_gain_marks_from_folded_literals() {
     let msgs = vec![json!({"role": "user", "content": "hi"})];
 
     for (tmpl, expect_marks) in cases {
+        assert_eq!(
+            split_emit_concats_counted(tmpl).1,
+            1,
+            "expected lowering on {tmpl}"
+        );
         let mut st_on = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
         let mut st_off =
             with_emit_split_disabled(|| ChatTemplateState::new(Some(tmpl.to_owned())).unwrap());
@@ -715,6 +744,7 @@ fn public_render_errors_format_plain_display_and_line_number() {
     let tmpl = "line1\n{{ \"a\" ~ (messages[0]['n'] | tojson(bad_kw=1)) }}\nline3";
     let msgs = vec![json!({"role": "user", "content": "hi", "n": 7})];
 
+    assert_eq!(split_emit_concats_counted(tmpl).1, 1);
     let proc_on = ChatTemplateProcessor::new(tmpl.to_owned()).unwrap();
     let proc_off =
         with_emit_split_disabled(|| ChatTemplateProcessor::new(tmpl.to_owned()).unwrap());
@@ -757,6 +787,7 @@ fn all_expr_variants_and_negated_tests_lower_with_exact_bounds() {
     for tmpl in concrete {
         for ctx in &value_sets {
             let (base, head, splits) = render_pair(tmpl, ctx.clone());
+            assert!(base.is_ok(), "base must render on {tmpl}: {base:?}");
             assert_eq!(splits, 1, "expected lowering on {tmpl}");
             assert_eq!(head, base, "mismatch on {tmpl} with {ctx}");
         }
@@ -804,6 +835,7 @@ fn all_expr_variants_and_negated_tests_lower_with_exact_bounds() {
         for tmpl in &chains {
             for ctx in &value_sets {
                 let (base, head, splits) = render_pair(tmpl, ctx.clone());
+                assert!(base.is_ok(), "base must render on {tmpl}: {base:?}");
                 assert_eq!(splits, 1, "expected lowering on {tmpl}");
                 assert_eq!(head, base, "mismatch on {tmpl} with {ctx}");
                 checked += 1;
@@ -819,6 +851,7 @@ fn all_expr_variants_and_negated_tests_lower_with_exact_bounds() {
     ] {
         for ctx in &value_sets {
             let (base, head, splits) = render_pair(tmpl, ctx.clone());
+            assert!(base.is_ok(), "call base must render on {tmpl}: {base:?}");
             assert_eq!(splits, 0, "call emit must decline lowering: {tmpl}");
             assert_eq!(head, base, "call parity mismatch on {tmpl}");
         }
@@ -870,6 +903,8 @@ fn dynamic_filter_and_test_lookups_decline_lowering_and_match_unlowered() {
         assert_eq!(on, run(&env_off), "dynamic lookup mismatch on {tmpl}");
         if expect_unknown_filter {
             assert_eq!(on.unwrap_err().0, ErrorKind::UnknownFilter, "{tmpl}");
+        } else {
+            assert!(on.is_ok(), "dynamic lookup must render: {tmpl}: {on:?}");
         }
     }
 }
@@ -890,57 +925,81 @@ fn effects_and_calls_in_concat_chains_decline_and_match_interpreter() {
         {% macro m_set(n) %}{% set n.x = 'new' %}{% endmacro %}\
         {% macro m_block(n) %}{% set n.x %}blk{% endset %}{% endmacro %}\
         {% macro m_unpack(n) %}{% set a, n.x = 1, 'unp' %}{% endmacro %}\
-        {% macro m_for(n) %}{% for n.x in ['looped'] %}{% endfor %}{% endmacro %}\
+        {% macro m_for(n) %}{% for v in ['looped'] %}{% set n.x = v %}{% endfor %}{% endmacro %}\
         {% macro m_num(n) %}{% set n.x = 'sliced' %}2{% endmacro %}";
 
     let observers = ["ns", "ns.values()", "(ns ~ ':')"];
     let mutators = [
-        "m_set(ns)",
-        "m_block(ns)",
-        "m_unpack(ns)",
-        "m_for(ns)",
-        "(undef | default(m_set(ns)))",
-        "[m_set(ns)]",
-        "{'k': m_set(ns)}",
-        "('y' if m_set(ns) else 'n')",
-        "(m_set(ns) == '')",
-        "s[0:(m_num(ns) | int)]",
+        ("m_set(ns)", "new"),
+        ("m_block(ns)", "blk"),
+        ("m_unpack(ns)", "unp"),
+        ("m_for(ns)", "looped"),
+        ("(undef | default(m_set(ns)))", "new"),
+        ("[m_set(ns)]", "new"),
+        ("{'k': m_set(ns)}", "new"),
+        ("('y' if m_set(ns) else 'n')", "new"),
+        ("(m_set(ns) == '')", "new"),
+        ("s[0:(m_num(ns) | int)]", "sliced"),
     ];
     let ctx = json!({"s": " abcd ", "d": {"k": "v"}, "seq": [1, 2, 1]});
     let mut checked = 0usize;
     for obs in observers {
-        for mutator in mutators {
+        for &(mutator, expected) in &mutators {
             let bodies = [
-                format!("{{{{ {obs} ~ {mutator} }}}}"),
-                format!("{{{{ {obs} ~ ({mutator} ~ 'z') }}}}"),
-                format!("{{{{ ({obs} ~ 'a') ~ {mutator} }}}}"),
-                format!("{{{{ {obs} ~ 'a' ~ {mutator} ~ ns }}}}"),
-                format!("{{% if true %}}{{{{ {obs} ~ {mutator} }}}}{{% endif %}}"),
-                format!("{{% for i in [1, 2] %}}{{{{ {obs} ~ {mutator} ~ i }}}}{{% endfor %}}"),
+                format!("{{{{ {obs} ~ {mutator} }}}}|{{{{ ns.x }}}}"),
+                format!("{{{{ {obs} ~ ({mutator} ~ 'z') }}}}|{{{{ ns.x }}}}"),
+                format!("{{{{ ({obs} ~ 'a') ~ {mutator} }}}}|{{{{ ns.x }}}}"),
+                format!("{{{{ {obs} ~ 'a' ~ {mutator} ~ ns }}}}|{{{{ ns.x }}}}"),
+                format!("{{% if true %}}{{{{ {obs} ~ {mutator} }}}}{{% endif %}}|{{{{ ns.x }}}}"),
+                format!(
+                    "{{% for i in [1, 2] %}}{{{{ {obs} ~ {mutator} ~ i }}}}{{% endfor %}}|{{{{ ns.x }}}}"
+                ),
             ];
-            for body in bodies {
+            for (bidx, body) in bodies.into_iter().enumerate() {
                 let tmpl = format!("{preamble}{body}");
                 let (base, head, splits) = render_pair(&tmpl, ctx.clone());
                 assert_eq!(splits, 0, "effect chain must decline: {body}");
                 assert_eq!(head, base, "effect mismatch on {body}");
+                let out =
+                    base.unwrap_or_else(|e| panic!("matrix template must render: {body}: {e:?}"));
+                assert!(
+                    out.ends_with(&format!("|{expected}")),
+                    "expected mutation {expected:?} in {body}: {out:?}"
+                );
+                if obs == "ns" && matches!(bidx, 0 | 1 | 4 | 5) {
+                    assert!(
+                        out.split('|').next().unwrap().contains(expected),
+                        "observer missed mutation {expected:?} in {body}: {out:?}"
+                    );
+                }
                 checked += 1;
             }
         }
     }
     // Also check pycompat method calls, builtins, and loop helpers inside `~` chains.
     let extra_calls = [
-        "{{ 'p:' ~ s.strip() ~ ':' ~ s.replace('a', 'A') }}",
-        "{{ d.get('k') ~ ':' ~ seq.count(1) }}",
-        "{{ 'r:' ~ range(3) ~ ':' ~ dict(a=1) }}",
-        "{% for i in [1, 1, 2] %}{{ loop.changed(i) ~ ':' ~ loop.cycle('a', 'b') }}{% endfor %}",
-        "{% macro wrap(n) %}{% set n.x = 'm' %}{{ n ~ m_set(n) }}{% endmacro %}\
-         {% set ns = namespace(x='0') %}\
-         {% macro m_set(n) %}{% set n.x = '1' %}{% endmacro %}{{ wrap(ns) }}",
+        ("{{ 'p:' ~ s.strip() ~ ':' ~ s.replace('a', 'A') }}", None),
+        ("{{ d.get('k') ~ ':' ~ seq.count(1) }}", None),
+        ("{{ 'r:' ~ range(3) ~ ':' ~ dict(a=1) }}", None),
+        (
+            "{% for i in [1, 1, 2] %}{{ loop.changed(i) ~ ':' ~ loop.cycle('a', 'b') }}{% endfor %}",
+            None,
+        ),
+        (
+            "{% macro wrap(n) %}{% set n.x = 'm' %}{{ n ~ m_set(n) }}{% endmacro %}\
+             {% set ns = namespace(x='0') %}\
+             {% macro m_set(n) %}{% set n.x = '1' %}{% endmacro %}{{ wrap(ns) }}",
+            Some(r#"{"x": "1"}"#),
+        ),
     ];
-    for tmpl in extra_calls {
+    for (tmpl, expect_out) in extra_calls {
         let (base, head, splits) = render_pair(tmpl, ctx.clone());
         assert_eq!(splits, 0, "call chain must decline: {tmpl}");
         assert_eq!(head, base, "call mismatch on {tmpl}");
+        let out = base.unwrap_or_else(|e| panic!("call template must render: {tmpl}: {e:?}"));
+        if let Some(want) = expect_out {
+            assert_eq!(out, want, "call output mismatch on {tmpl}");
+        }
         checked += 1;
     }
     assert_eq!(
