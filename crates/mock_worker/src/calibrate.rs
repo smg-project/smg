@@ -395,7 +395,7 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
         && cfg.kv_capacity_tokens != Some(0);
     ensure!(valid, "positive lengths, repeats, kv_capacity_tokens");
     let seed = cfg.seed.unwrap_or_else(fresh_seed);
-    let _ = writeln!(log, "seed={seed:#x}");
+    let _ = writeln!(log, "seed={seed}");
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let client = http_client(timeout)?;
     let url = format!("{}/v1/chat/completions", cfg.endpoint.trim_end_matches('/'));
@@ -626,19 +626,28 @@ mod tests {
             .is_err());
         }
 
-        assert!(feed(&[
+        let token = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n";
+        let err = feed(&[
+            token,
+            "\n",
             "data: {\"error\":{\"message\":\"boom\"}}\n",
             "\n",
             "data: [DONE]\n",
             "\n",
         ])
-        .is_err());
-        assert!(feed(&["data: {not-json\n", "\n", "data: [DONE]\n", "\n"]).is_err());
-        assert!(feed(&[
-            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n",
-            "\n"
+        .unwrap_err();
+        assert!(err.to_string().contains("stream error"), "{err:#}");
+        let err = feed(&[
+            token,
+            "\n",
+            "data: {not-json\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
         ])
-        .is_err());
+        .unwrap_err();
+        assert!(err.to_string().contains("malformed SSE JSON"), "{err:#}");
+        assert!(feed(&[token, "\n"]).is_err());
     }
 
     #[tokio::test]
