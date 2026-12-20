@@ -510,7 +510,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let opener = &host;
             let (task_slots, key) = (&slots, &slot_key);
             let (task_freed, task_stopped) = (&freed_places, &stopped);
-            let on_panic = Arc::clone(&roster);
             let mut shutdown_rx = shutdown_rx;
             let result = std::panic::AssertUnwindSafe(async move {
                 let mut next_ticket = ticket;
@@ -532,10 +531,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         match opener.open_stream(ticket, &worker, &loop_model_id) {
                             KvEventOpen::Feed(opened) => feed = Some(opened),
                             KvEventOpen::LoadsOnly => refused = Some(freed),
-                            KvEventOpen::Skip => {
-                                liveness::retire_stream_stalls(roster.load().all());
-                                return;
-                            }
+                            KvEventOpen::Skip => return,
                         }
                     }
                     let rounds = Rounds::subscription_loop(
@@ -576,9 +572,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                                 _ = &mut shutdown_rx => None,
                                 opened = place => Some(opened),
                             };
-                        }
-                        if matches!(opened, Some(None)) {
-                            liveness::retire_stream_stalls(roster.load().all());
                         }
                         feed = opened.flatten();
                         if feed.is_none() {
@@ -628,9 +621,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                      no longer feeds routing"
                 );
                 Metrics::record_kv_event_subscription_failure(writer.url(), "panic");
-                liveness::retire_stream_stalls(on_panic.load().all());
             }
-            drop(on_panic);
             if let Some(slots) = slots.upgrade() {
                 let start = Start {
                     slots: &slots,
@@ -727,7 +718,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
     async fn lift_turn(start: &Start<'_, H>, key: &str, id: u64) {
         let mut handles = start.slots.lock().await;
         match handles.get_mut(key) {
-            Some(Slot::Active(sub)) if sub.id == id => sub.ended = true,
+            Some(Slot::Active(sub)) if sub.id == id => {
+                sub.ended = true;
+                liveness::retire_stream_stalls(Self::roster(&handles, start, key).all());
+            }
             _ => Self::lift_reservation(&mut handles, start, key, id),
         }
     }
@@ -894,19 +888,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             handles.leave(&key, url);
             let settled = Self::settle(&mut handles, &self.start(), &key, true);
+            liveness::retire_engine_stall(worker, "load stream disabled");
             (key, settled)
         };
         if matches!(settled, Settled::Stop(_)) {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
         }
         self.finish_removal(&key, settled).await;
-        let handles = self.worker_handles.lock().await;
-        let active = handles
-            .key_of(url)
-            .is_some_and(|k| handles.holds(k, worker));
-        if !active && Self::still_held(&self.start(), worker) {
-            liveness::retire_engine_stall(worker, "load stream disabled");
-        }
     }
 
     fn begin_removal(
@@ -3244,6 +3232,139 @@ mod tests {
             "a panicked stream task must not leave an idle worker wedged"
         );
         assert!(!rt.engine_stalled());
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceling_on_worker_added_without_stream_still_retires_engine_wedge() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::{health::liveness, identity::basic::StallReason};
+
+        struct BlockingSink {
+            entered: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
+            release: parking_lot::Mutex<Option<std_mpsc::Receiver<()>>>,
+        }
+
+        impl KvEventSink for BlockingSink {
+            type Batch = KvEventBatch;
+            type Id = ();
+
+            fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                BatchOutcome::Skipped
+            }
+
+            fn reconnected(&self, (): ()) {}
+
+            fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+            fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+                None
+            }
+
+            fn removed(&self, (): ()) {
+                if let Some(tx) = self.entered.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        struct BlockingHost {
+            opened: Arc<AtomicBool>,
+            sink: Arc<BlockingSink>,
+        }
+
+        impl KvEventHost for BlockingHost {
+            type Sink = BlockingSink;
+            type Ticket = ();
+
+            fn enroll(&self, _worker: &Arc<dyn Worker>, _model: &str) {}
+
+            fn open(
+                &self,
+                _ticket: (),
+                _worker: &Arc<dyn Worker>,
+                _model: &str,
+            ) -> Option<KvEventFeed<BlockingSink>> {
+                self.opened.store(true, Ordering::Release);
+                Some((Arc::clone(&self.sink), ()))
+            }
+        }
+
+        let url = "grpc://cancel-no-stream.invalid:9000";
+        let opened = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let host = Arc::new(BlockingHost {
+            opened: Arc::clone(&opened),
+            sink: Arc::new(BlockingSink {
+                entered: parking_lot::Mutex::new(Some(entered_tx)),
+                release: parking_lot::Mutex::new(Some(release_rx)),
+            }),
+        });
+        let collector = Arc::new(KvEventCollector::new(host));
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+
+        let first = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&first)).expect("registered");
+        collector
+            .on_worker_added(&first, SubscriptionKind::Events)
+            .await;
+        wait_until("first stream opened", || opened.load(Ordering::Acquire)).await;
+
+        let rt = first.runtime_state().expect("runtime");
+        liveness::on_load_report(
+            &first,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(first.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        let second = unconnected_grpc_worker_at(url);
+        registry.register_or_replace(Arc::clone(&second));
+        assert_eq!(second.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        tokio::select! {
+            () = collector.on_worker_added_without_stream(&second) => {
+                panic!("teardown should stay blocked in BlockingSink::removed");
+            }
+            res = entered_rx => {
+                res.expect("teardown entered BlockingSink::removed");
+            }
+        }
+
+        let _ = release_tx.send(());
+        for _ in 0..200 {
+            if collector.slot_ids(url).await == (None, None) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(collector.slot_ids(url).await, (None, None));
+        assert_eq!(
+            second.stall_reason(),
+            None,
+            "canceling on_worker_added_without_stream must not leave an idle engine wedge"
+        );
+        assert!(
+            !rt.engine_stalled(),
+            "canceling on_worker_added_without_stream must clear engine_stalled"
+        );
         collector.stop().await;
     }
 }

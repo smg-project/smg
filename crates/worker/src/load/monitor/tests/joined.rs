@@ -655,7 +655,7 @@ async fn a_grpc_to_http_replacement_retires_the_predecessors_engine_wedge() {
         &same_grpc.runtime_state().unwrap(),
         &http.runtime_state().unwrap(),
     ));
-    monitor.apply_pushed_load(&same_grpc, 1, &record, later);
+    monitor.apply_pushed_load(&grpc, 1, &record, later);
     let members = std::slice::from_ref(&http);
     let poll = open_poll(&monitor, members, later, Some(answer_of(1, 2)));
     finish_poll(&monitor, poll).await;
@@ -667,6 +667,32 @@ async fn a_grpc_to_http_replacement_retires_the_predecessors_engine_wedge() {
     );
     assert_eq!(http.stall_reason(), None);
     assert!(!http.runtime_state().unwrap().engine_stalled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeating_upsert_of_the_same_worker_keeps_liveness_reports_active() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let worker = overload_member("grpc://engine:8000", Some(1));
+    registry.register_or_replace(Arc::clone(&worker));
+    registry.register_or_replace(Arc::clone(&worker));
+
+    let mut record = pushed(7);
+    record.engine_silence = Some(Duration::from_secs(5));
+    record.reports_every_step = true;
+    monitor.apply_pushed_load(&worker, 1, &record, now);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Wedged),
+        "re-upserting the current Arc must not suppress load liveness reports"
+    );
+    assert!(worker.runtime_state().unwrap().engine_stalled());
+
+    record.engine_silence = Some(Duration::ZERO);
+    monitor.apply_pushed_load(&worker, 1, &record, later);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!worker.runtime_state().unwrap().engine_stalled());
 }
 
 #[tokio::test(start_paused = true)]

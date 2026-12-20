@@ -1707,7 +1707,9 @@ impl<G: Generation> WorkerRegistry<G> {
 
         new_worker.publish_series();
 
-        old_worker.abort_background_tasks();
+        if !Arc::ptr_eq(&old_worker, &new_worker) {
+            old_worker.abort_background_tasks();
+        }
         if *new_worker.connection_mode() == ConnectionMode::Http
             || matches!(status_policy, ReplacementStatus::StartAnew { .. })
             || new_worker.connection_mode() != old_worker.connection_mode()

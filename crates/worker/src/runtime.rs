@@ -658,6 +658,9 @@ pub struct WorkerRuntime {
     overloaded: AtomicBool,
     /// Liveness veto, a [`StallReason`] as `u8` (0 = none).
     stall: AtomicU8,
+    /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
+    /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
+    /// outside `publish_lock` and `prefill`.
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open

@@ -1284,3 +1284,228 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
     .await;
     collector.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rank_joining_panicking_shared_stream_starts_a_new_stream_and_retires_stalls() {
+    use std::sync::mpsc as std_mpsc;
+
+    #[derive(Clone, Debug)]
+    struct PanicFirstEngine {
+        inner: FedEngine,
+        panic_next: Arc<AtomicBool>,
+        connects: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EngineConnector for PanicFirstEngine {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                !self.panic_next.swap(false, Ordering::SeqCst),
+                "simulated shared load stream panic"
+            );
+            Ok(Arc::new(self.inner.clone()))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Ok(Arc::new(self.inner.clone()))
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let base = "grpc://shared-panic-join.invalid:9000";
+    let inner = FedEngine::default();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connector = Arc::new(PanicFirstEngine {
+        inner: inner.clone(),
+        panic_next: Arc::new(AtomicBool::new(true)),
+        connects: Arc::clone(&connects),
+    });
+    let make_rank = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+                .dp_config(rank, 2)
+                .build(),
+        )
+    };
+
+    let collector = new_collector();
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+    let rank0 = make_rank(0);
+    let rank1 = make_rank(1);
+    registry.register(Arc::clone(&rank0)).expect("registered");
+    registry.register(Arc::clone(&rank1)).expect("registered");
+
+    let rt0 = rank0.runtime_state().expect("runtime");
+    let rt1 = rank1.runtime_state().expect("runtime");
+    for (w, rt) in [(&rank0, &rt0), (&rank1, &rt1)] {
+        liveness::on_load_report(
+            w,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+    }
+
+    let (locked_tx, locked_rx) = std_mpsc::channel();
+    let (release_tx, release_rx) = std_mpsc::channel();
+    let lock_rt = Arc::clone(&rt0);
+    let lock_thread = std::thread::spawn(move || {
+        let _guard = lock_rt.liveness_lock();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("liveness lock acquired");
+
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Loads)
+        .await;
+    wait_until("first connect panicked", || {
+        connects.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while Instant::now() < deadline && collector.worker_handles.try_lock().is_ok() {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let mut add = std::pin::pin!(collector.on_worker_added(&rank1, SubscriptionKind::Loads));
+    let joined_early = tokio::time::timeout(Duration::from_millis(50), &mut add)
+        .await
+        .is_ok();
+    let _ = release_tx.send(());
+    lock_thread.join().expect("lock thread finished");
+    if !joined_early {
+        tokio::time::timeout(Duration::from_secs(5), add)
+            .await
+            .expect("rank1 add completes once panic lifts");
+    }
+
+    assert!(
+        !joined_early,
+        "a rank must not join a panicked shared stream's dead roster"
+    );
+    wait_until("a fresh shared stream opens for rank1", || {
+        inner.open() == 1
+    })
+    .await;
+    assert_eq!(connects.load(Ordering::SeqCst), 2);
+    assert_eq!(rank0.stall_reason(), None);
+    assert!(!rt0.engine_stalled());
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_shared_stream_retires_every_joined_rank() {
+    #[derive(Clone, Debug)]
+    struct SignaledPanicEngine {
+        entered: Arc<AtomicBool>,
+        panic_now: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl EngineConnector for SignaledPanicEngine {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.entered.store(true, Ordering::Release);
+            self.panic_now.notified().await;
+            panic!("simulated multi-rank shared load stream panic");
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let base = "grpc://shared-panic-all.invalid:9000";
+    let entered = Arc::new(AtomicBool::new(false));
+    let panic_now = Arc::new(tokio::sync::Notify::new());
+    let connector = Arc::new(SignaledPanicEngine {
+        entered: Arc::clone(&entered),
+        panic_now: Arc::clone(&panic_now),
+    });
+    let make_rank = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+                .dp_config(rank, 2)
+                .build(),
+        )
+    };
+
+    let collector = new_collector();
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+    let rank0 = make_rank(0);
+    let rank1 = make_rank(1);
+    registry.register(Arc::clone(&rank0)).expect("registered");
+    registry.register(Arc::clone(&rank1)).expect("registered");
+
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Loads)
+        .await;
+    wait_until("shared stream entered connect", || {
+        entered.load(Ordering::Acquire)
+    })
+    .await;
+    collector
+        .on_worker_added(&rank1, SubscriptionKind::Loads)
+        .await;
+
+    let rt0 = rank0.runtime_state().expect("runtime");
+    let rt1 = rank1.runtime_state().expect("runtime");
+    for (w, rt) in [(&rank0, &rt0), (&rank1, &rt1)] {
+        liveness::on_load_report(
+            w,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+    }
+
+    panic_now.notify_one();
+    for _ in 0..200 {
+        if collector.task_ended(rank0.url()).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(collector.task_ended(rank0.url()).await);
+    assert_eq!(rank0.stall_reason(), None);
+    assert!(!rt0.engine_stalled());
+    assert_eq!(rank1.stall_reason(), None);
+    assert!(!rt1.engine_stalled());
+    collector.stop().await;
+}
