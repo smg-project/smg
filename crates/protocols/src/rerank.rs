@@ -17,10 +17,6 @@ fn current_timestamp() -> i64 {
         .as_secs() as i64
 }
 
-// ============================================================================
-// Rerank API
-// ============================================================================
-
 /// A request to the rerank route: the query, the documents to rank against it,
 /// the model, how many of the best to return and whether to return the
 /// documents' text.
@@ -51,7 +47,6 @@ pub struct RerankRequest {
     #[serde(default = "default_true")]
     pub return_documents: bool,
 
-    // Engine-specific extensions
     /// Request ID for tracking; absent from the body when unset, so the
     /// forwarded bytes carry no `rid` key to strip.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,10 +80,6 @@ impl super::validated::Normalizable for RerankRequest {
     // Use default no-op normalization
 }
 
-// ============================================================================
-// Validation Functions
-// ============================================================================
-
 /// Validates that the query is not empty
 fn validate_query(query: &str) -> Result<(), validator::ValidationError> {
     if query.trim().is_empty() {
@@ -113,7 +104,6 @@ fn validate_documents(documents: &[String]) -> Result<(), validator::ValidationE
     reason = "validator crate requires Result return type"
 )]
 fn validate_rerank_request(req: &RerankRequest) -> Result<(), validator::ValidationError> {
-    // Validate top_k if specified
     if let Some(k) = req.top_k {
         if k > req.documents.len() {
             tracing::warn!(

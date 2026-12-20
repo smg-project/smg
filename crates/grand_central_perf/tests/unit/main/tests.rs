@@ -36,7 +36,6 @@ fn a_run_takes_its_lists_by_commas() {
     assert_eq!(cmd.counts, [2000, 6000]);
     assert_eq!(cmd.counters, Counters::Off);
     assert_eq!(cmd.cores.as_deref(), Some("2-5"));
-    // A run that names no repeats takes its gate file's.
     assert_eq!(cmd.repeats, None);
     assert_eq!(run_of(&["--repeats", "5"]).repeats, Some(5));
     let counted = run_of(&[
@@ -93,13 +92,11 @@ fn a_report_gives_a_finished_runs_code_again() {
         ..CellRecord::default()
     };
     assert_eq!(report(std::slice::from_ref(&sound)), 0);
-    // A run that failed by a cell's warning fails again where it is printed again.
     let warned = CellRecord {
         warnings: vec!["the long run ended before its memory was read".to_string()],
         ..sound
     };
     assert_eq!(report(std::slice::from_ref(&warned)), 2);
-    // A folder that takes no `results.txt` still gives the pages and the run's code.
     let lines = dir.path().join(RESULT_LINES_FILE);
     fs::remove_file(&lines).unwrap();
     fs::create_dir(&lines).unwrap();
@@ -134,7 +131,6 @@ fn a_run_refuses_lengths_and_sizes_that_cannot_count() {
     assert!(refused(&["--counted-repeats", "0"]));
     // A metric no table is made for would never fail the run.
     assert!(refused(&["--fail-on", "allocations_per_decision"]));
-    // One length, or two the wrong way round, is refused before a folder is opened.
     for switch in ["--counts", "--counted-counts"] {
         for counts in ["2000", "6000,2000", "2000,2000", "0,2000", "1,2,3"] {
             let error = run_settings(&run_of(&[switch, counts])).unwrap_err();

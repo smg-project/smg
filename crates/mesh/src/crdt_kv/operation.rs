@@ -51,17 +51,13 @@ impl Operation {
     }
 }
 
-/// A remote merge reports one change per key whose observable value changed.
-/// `value` matches the post-merge `get(key)` result for subscribers, with `Some`
-/// for live bytes and `None` for a tombstone.
+/// `value` matches the post-merge `get(key)`: `Some` for live bytes, `None` for a tombstone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrdtChange {
     pub key: String,
     pub value: Option<Vec<u8>>,
 }
 
-/// Each engine maintains a log for its namespace and supplies its own operation ID
-/// collision policy and per-key fold. Appending alone does no compaction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationLog {
     operations: Vec<Operation>,
@@ -88,11 +84,8 @@ impl OperationLog {
         &self.operations
     }
 
-    /// Call only on local writes after compacting the log. Truncating during a remote
-    /// merge could prevent this node from relaying live keys it learned from peers.
-    /// If the compacted log exceeds `AUTO_COMPACT_THRESHOLD`, drop the oldest entries
-    /// until 75% of that limit remains. Only an out-of-spec key count justifies risking
-    /// convergence for dropped keys to bound memory. Returns the number dropped, possibly zero.
+    /// Call only on local writes after compacting; truncating during a remote merge could stop this
+    /// node relaying keys learned from peers. Returns the number dropped.
     pub(super) fn truncate_oldest_over_threshold(&mut self) -> usize {
         if self.operations.len() <= Self::AUTO_COMPACT_THRESHOLD {
             return 0;
@@ -107,12 +100,10 @@ impl OperationLog {
         self.operations.retain(keep);
     }
 
-    /// Serialize to bincode bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Box<bincode::ErrorKind>> {
         bincode::serialize(self)
     }
 
-    /// Deserialize from bincode bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<bincode::ErrorKind>> {
         bincode::deserialize(bytes)
     }
@@ -125,8 +116,6 @@ impl OperationLog {
         self.operations.is_empty()
     }
 
-    /// Keep the winners selected by `fold` per key in `(timestamp, replica_id)` order.
-    /// Sorting in place groups keys without allocating a `String` per operation.
     pub(super) fn compact_by_key<F>(&mut self, fold: F)
     where
         F: Fn(&[Operation]) -> Option<Operation>,
