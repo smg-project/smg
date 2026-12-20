@@ -307,6 +307,19 @@ fn unchecked_worker_stated(engine: &Engine, status: WorkerStatus) -> Arc<dyn Wor
     )
 }
 
+/// An update of a worker whose health checks are off, as the registry makes
+/// it: `updated` is laid in the place of `replaced` and stated ready under
+/// the worker's lock. One `Replaced` event says it, the worker ready in it.
+fn update(
+    registry: &WorkerRegistry,
+    id: &WorkerId,
+    replaced: &Arc<dyn Worker>,
+    updated: &Arc<dyn Worker>,
+) {
+    let revision = replaced.revision();
+    assert!(registry.replace_claiming_local(id, Arc::clone(updated), revision));
+}
+
 /// Starts the watch that takes out a worker stated ready while refused
 /// ([`keep_refused_out`]), as [`super::follow`] does. The rules live for as
 /// long as the sender returned does.
@@ -621,8 +634,7 @@ async fn a_worker_laid_in_the_place_of_one_that_waits_is_asked_in_its_stead() {
 
     // The update.
     let updated = unchecked_worker_stated(&engine, WorkerStatus::Ready);
-    assert!(registry.replace(&id, Arc::clone(&updated)));
-    registry.transition_status(&id, WorkerStatus::Ready);
+    update(&registry, &id, &worker, &updated);
     drop(worker);
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(updated.status(), WorkerStatus::Ready, "nothing refuses it");
@@ -683,8 +695,7 @@ async fn an_answer_over_a_replaced_workers_connection_ends_no_veto_of_the_one_th
     its_engine.admit();
     its_engine.refuse_the_gateway(true);
     let updated = unchecked_worker_stated(&its_engine, WorkerStatus::Ready);
-    assert!(registry.replace(&id, Arc::clone(&updated)));
-    registry.transition_status(&id, WorkerStatus::Ready);
+    update(&registry, &id, &worker, &updated);
     assert_eq!(
         updated.stall_reason(),
         Some(StallReason::Unreachable),
@@ -857,8 +868,7 @@ async fn a_refused_worker_an_update_states_ready_is_taken_out_again() {
     assert_eq!(worker.status(), WorkerStatus::NotReady);
 
     let updated = unchecked_worker_stated(&engine, WorkerStatus::Ready);
-    assert!(registry.replace(&id, Arc::clone(&updated)));
-    registry.transition_status(&id, WorkerStatus::Ready);
+    update(&registry, &id, &worker, &updated);
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(
         updated.status(),
