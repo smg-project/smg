@@ -2167,14 +2167,11 @@ impl<'a> McpRequestContext<'a> {
                 )));
             }
         };
-        {
-            let mut tools = self.dynamic_tools.write();
-            tools.retain(|name, _| name.server_key() != config.name);
-            for entry in entries {
-                tools.insert(entry.qualified_name.clone(), entry);
-            }
+        let mut tools = self.dynamic_tools.write();
+        tools.retain(|name, _| name.server_key() != config.name);
+        for entry in entries {
+            tools.insert(entry.qualified_name.clone(), entry);
         }
-
         self.dynamic_clients
             .write()
             .insert(config.name.clone(), Arc::new(client));

@@ -26,6 +26,17 @@ fn create_test_tool(name: &str) -> McpTool {
         Arc::new(serde_json::Map::new()),
     )
 }
+
+fn streamable(name: &str, url: &str) -> McpServerConfig {
+    McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: url.to_string(),
+            token: None,
+            headers: HashMap::new(),
+        },
+        ..sse_server(name, url)
+    }
+}
 #[test]
 fn tools_are_listed_in_the_servers_listing_order() {
     let orchestrator = McpOrchestrator::new_test();
@@ -412,15 +423,7 @@ async fn request_context_add_dynamic_server_registers_tools_and_client() {
         TenantContext::new("tenant-1"),
         ApprovalMode::PolicyOnly,
     );
-    let config = McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: server.url.clone(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server("dyn-late", &server.url)
-    };
-    ctx.add_dynamic_server(&config)
+    ctx.add_dynamic_server(&streamable("dyn-late", &server.url))
         .await
         .expect("adding dynamic server succeeds");
 
@@ -2843,17 +2846,9 @@ async fn request_context_add_dynamic_server_propagates_list_tools_error_and_does
         TenantContext::new("tenant-1"),
         ApprovalMode::PolicyOnly,
     );
-    let config = McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: server.url.clone(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server("dyn-failing", &server.url)
-    };
 
     let err = ctx
-        .add_dynamic_server(&config)
+        .add_dynamic_server(&streamable("dyn-failing", &server.url))
         .await
         .expect_err("failed tools/list must propagate an error");
     assert!(
@@ -2890,16 +2885,8 @@ async fn request_context_add_dynamic_server_allows_empty_tool_list() {
         TenantContext::new("tenant-1"),
         ApprovalMode::PolicyOnly,
     );
-    let config = McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: server.url.clone(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server("dyn-empty", &server.url)
-    };
 
-    ctx.add_dynamic_server(&config)
+    ctx.add_dynamic_server(&streamable("dyn-empty", &server.url))
         .await
         .expect("empty tools/list must succeed");
     assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-empty".to_string()]);
@@ -2929,14 +2916,6 @@ async fn request_context_add_dynamic_server_replaces_stale_tools_when_reregister
         TenantContext::new("tenant-1"),
         ApprovalMode::PolicyOnly,
     );
-    let streamable = |name: &str, url: &str| McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: url.to_string(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server(name, url)
-    };
     ctx.add_dynamic_server(&streamable("dyn-rereg", &with_tools.url))
         .await
         .expect("initial registration succeeds");
@@ -2983,14 +2962,6 @@ async fn request_context_add_dynamic_server_preserves_existing_tools_and_client_
         TenantContext::new("tenant-1"),
         ApprovalMode::PolicyOnly,
     );
-    let streamable = |name: &str, url: &str| McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: url.to_string(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server(name, url)
-    };
     ctx.add_dynamic_server(&streamable("dyn-rereg", &with_tools.url))
         .await
         .expect("initial registration succeeds");
@@ -3025,4 +2996,44 @@ async fn request_context_add_dynamic_server_preserves_existing_tools_and_client_
         vec![("dyn-rereg".to_string(), "lookup".to_string())]
     );
     assert_eq!(failing.deletes.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_context_add_dynamic_server_holds_tools_lock_across_client_insert() {
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let orchestrator = McpOrchestrator::new_test();
+    let ctx = orchestrator.create_request_context(
+        "req-lock-order",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let config = streamable("dyn-lock", &server.url);
+
+    let mut held_across_client_lock = false;
+    let clients_guard = ctx.dynamic_clients.write();
+    let handle = tokio::runtime::Handle::current();
+    let result = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| handle.block_on(ctx.add_dynamic_server(&config)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(tools) = ctx.dynamic_tools.try_read() {
+                if !tools.is_empty() {
+                    break;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+                held_across_client_lock = ctx.dynamic_tools.try_read().is_none();
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(clients_guard);
+        waiter.join().unwrap()
+    });
+    result.expect("adding dynamic server succeeds");
+    assert!(
+        held_across_client_lock,
+        "dynamic_tools lock was released before dynamic_clients was updated"
+    );
+    assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-lock".to_string()]);
 }
