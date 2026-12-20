@@ -76,6 +76,7 @@ use crate::{
 };
 
 mod breaker_defaults;
+mod followed_overload;
 mod heard_cache_events;
 mod limit_count_only;
 mod limit_trued_up;

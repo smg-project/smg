@@ -127,6 +127,7 @@ impl<G: Generation> Objects<G> {
     )]
     pub(crate) fn watch_from(&self, store: &MemoryStore, mut cut: StoreCheckpoint) -> bool {
         let _turn = self.turn.lock();
+        self.follow_overload();
         for row in &mut cut.rows {
             self.keep_admitted(row);
         }

@@ -14,7 +14,7 @@ use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
-    document::{AppliedSpec, Needs, PolicySpec},
+    document::{AppliedSpec, Needs, OverloadSwitch, PolicySpec},
     engine::{Engine, InProcess, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
@@ -816,6 +816,7 @@ impl PolicyRegistry {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let shed = RouterConfig::shed_word_of(&document);
+        let overload_on = spec.overload_switch() != OverloadSwitch::Off;
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
         // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
@@ -832,7 +833,17 @@ impl PolicyRegistry {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
             false
         });
+        if !overload_on {
+            if let Some(under) = self.controller() {
+                under.state_overload_switch(false);
+            }
+        }
         workers.set_overload_shed(shed);
+        if overload_on {
+            if let Some(under) = self.controller() {
+                under.state_overload_switch(true);
+            }
+        }
         // The retirement comes last: it can wait for a store's timer and walks each tree it
         // empties, while requests read the answers stored above.
         if let Some(owner) = trees.get() {

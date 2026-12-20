@@ -1622,3 +1622,143 @@ fn a_holders_store_keeps_no_row_behind_a_build_a_cut_and_a_change() {
         no_row(name, &follower);
     }
 }
+
+#[test]
+fn a_watch_propagates_published_overload_and_keeps_a_controller_standbys_objects_clear() {
+    use smg_worker::health::overload::OverloadThresholds;
+
+    use crate::store::Overload;
+
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let own = Overload {
+        waiting_requests: Some(4),
+        kv_usage_permille: Some(800),
+    };
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    leader.upsert(WorkerFacts {
+        key: B.to_owned(),
+        engine: B.to_owned(),
+        overload: own,
+        ..facts(1, "gold")
+    });
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    for row in &mut cut.rows {
+        row.status = WorkerStatus::Ready;
+        row.overloaded = true;
+    }
+    let a = cut
+        .rows
+        .iter()
+        .find(|r| r.facts.key == A)
+        .expect("row A")
+        .id;
+    let b = cut
+        .rows
+        .iter()
+        .find(|r| r.facts.key == B)
+        .expect("row B")
+        .id;
+
+    let standby_reg = Arc::new(WorkerRegistry::<Members>::new());
+    let standby = Objects::new(Arc::clone(&standby_reg)).with_overload_thresholds(defaults);
+    let standby_store = MemoryStore::new();
+    assert!(standby.restore_from(&standby_store, cut.clone()));
+    assert_eq!(
+        standby_store.told().health(a),
+        Some((WorkerStatus::Ready, true))
+    );
+    assert!(!standby.object_of(a).expect("standby A").is_overloaded());
+    assert!(!standby.object_of(b).expect("standby B").is_overloaded());
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    assert!(objects.watch_from(store, cut));
+    let obj_a = objects.object_of(a).expect("watched A");
+    let obj_b = objects.object_of(b).expect("watched B");
+    assert!(
+        obj_a.is_overloaded(),
+        "snapshot sets default-judged overload"
+    );
+    assert!(
+        obj_b.is_overloaded(),
+        "snapshot sets own-threshold overload"
+    );
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 2);
+
+    assert_eq!(objects.state_overload_switch(store, false, &|| false), 0);
+    assert!(Arc::ptr_eq(&obj_a, &objects.object_of(a).expect("kept A")));
+    assert!(
+        !obj_a.is_overloaded(),
+        "switch off clears default-judged row"
+    );
+    assert!(obj_b.is_overloaded(), "switch off keeps own-threshold row");
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+    assert_eq!(store.told().health(a), Some((WorkerStatus::Ready, true)));
+
+    let raise_a = MembershipChange::StatusChanged {
+        id: a,
+        from: WorkerStatus::Ready,
+        to: WorkerStatus::Ready,
+        overloaded: true,
+    };
+    assert!(hand(&watcher, 1, raise_a, None));
+    assert!(!obj_a.is_overloaded(), "switch off suppresses default veto");
+
+    assert_eq!(objects.state_overload_switch(store, true, &|| false), 0);
+    assert!(obj_a.is_overloaded(), "switch on restores stored veto");
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 2);
+
+    let clear_a = MembershipChange::StatusChanged {
+        id: a,
+        from: WorkerStatus::Ready,
+        to: WorkerStatus::Ready,
+        overloaded: false,
+    };
+    assert!(hand(&watcher, 1, clear_a, None));
+    assert!(!obj_a.is_overloaded(), "clear status lowers watched veto");
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    let mut relabel_b = objects.told_row(store, b).expect("row B");
+    relabel_b
+        .facts
+        .labels
+        .insert("tier".to_owned(), "iron".to_owned());
+    relabel_b.revision += 1;
+    let relabel = MembershipChange::Relabelled { id: b };
+    assert!(hand(&watcher, 1, relabel, Some(relabel_b)));
+    let next_b = objects.object_of(b).expect("relabelled B");
+    assert!(!Arc::ptr_eq(&obj_b, &next_b));
+    assert!(next_b.is_overloaded(), "relabel carries published overload");
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    let mut replaced_b = WorkerRow {
+        id: crate::store::identity(B, 2),
+        facts: WorkerFacts {
+            key: B.to_owned(),
+            engine: B.to_owned(),
+            overload: own,
+            ..facts(2, "iron")
+        },
+        status: WorkerStatus::Ready,
+        overloaded: false,
+        revision: 1,
+        admitted_at: Instant::now(),
+        maker: crate::store::Registrant::Control,
+    };
+    let next_id = replaced_b.id;
+    let replace = MembershipChange::Replaced {
+        old: b,
+        new: next_id,
+    };
+    replaced_b.overloaded = false;
+    assert!(hand(&watcher, 1, replace, Some(replaced_b)));
+    assert!(!objects
+        .object_of(next_id)
+        .expect("replaced B")
+        .is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 0);
+}

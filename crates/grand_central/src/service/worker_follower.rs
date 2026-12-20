@@ -242,6 +242,15 @@ fn spawned(
 pub struct UnderController<G> {
     pub link: Link,
     pub objects: Arc<Objects<G>>,
+    store: Arc<MemoryStore>,
+}
+
+impl<G: Generation> UnderController<G> {
+    /// Apply the pushed document's `overload.enabled` switch to followed worker objects.
+    pub fn state_overload_switch(&self, on: bool) {
+        self.objects
+            .state_overload_switch(&self.store, on, &|| false);
+    }
 }
 
 /// Where a host's requests find what they ask their controller through ([`UnderController`]), until
@@ -279,6 +288,7 @@ impl Drop for Cells {
 /// on that link's channel, a store as the controller's watch tells it.
 pub struct LinkKeeper {
     link: Link,
+    store: Arc<MemoryStore>,
     task: JoinHandle<()>,
     stop: oneshot::Sender<()>,
     first_snapshot: watch::Receiver<bool>,
@@ -295,6 +305,7 @@ impl LinkKeeper {
         objects: Arc<Objects<G>>,
         after_event: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        objects.follow_overload();
         let link = Link::idle();
         link.state_breaker_settings(objects.breaker_settings());
         if let Some(engine) = settings.engine {
@@ -303,9 +314,11 @@ impl LinkKeeper {
         }
         let (progress, first_snapshot) = watch::channel(false);
         let kept = link.clone();
+        let kept_store = Arc::clone(&store);
         let (task, stop) = spawned(run(settings, kept, store, objects, after_event, progress));
         Self {
             link,
+            store: kept_store,
             task,
             stop,
             first_snapshot,
@@ -347,7 +360,12 @@ impl LinkKeeper {
         objects: Arc<Objects<G>>,
     ) -> UnderControllerCell<G> {
         let link = self.link.clone();
-        let under = Arc::new(UnderController { link, objects });
+        let store = Arc::clone(&self.store);
+        let under = Arc::new(UnderController {
+            link,
+            objects,
+            store,
+        });
         let cell = UnderControllerCell(Arc::new(RwLock::new(Some(under))));
         let held = cell.clone();
         self.cells.0.push(Box::new(move || {

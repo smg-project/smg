@@ -170,6 +170,7 @@ impl Hearing {
         let (objects, call, _) = owner(&store);
         let link = Link::idle();
         let (progress, first_snapshot) = watch::channel(false);
+        let kept_store = Arc::clone(&store);
         let run = run(settings, link.clone(), store, objects, call, progress);
         let (task, stop) = spawned(ClockHeld {
             run: Box::pin(run),
@@ -179,6 +180,7 @@ impl Hearing {
         });
         LinkKeeper {
             link,
+            store: kept_store,
             task,
             stop,
             first_snapshot,
