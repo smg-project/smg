@@ -783,6 +783,78 @@ def test_a_non_batch_payload_is_an_error():
         kv_relay.decode_batch(msgspec.msgpack.encode({"not": "a batch"}))
 
 
+def test_wide_token_stores_forward_leading_u32_prefix_and_drop_wide_tail():
+    pad = 750_437_259_385_834_976
+    u32_max = (1 << 32) - 1
+    payload = _batch(
+        [
+            _store(
+                [10, 11, 12],
+                [1, 2, 3, u32_max, u32_max + 1, pad, 7, 8, 9, 10, 11, 12],
+                parent_block_hash=9,
+                cache_salt="tenant-a",
+                session_id="req-mm",
+            ),
+            _store([20, 21], [1, pad, 3, 4, 5, 6, 7, 8]),
+            _store([30], [1, -2, 3, 4]),
+            _store([31], [1, pad, "bad", 4]),
+            _store([32], [pad, [1, 2]]),
+            _store(
+                [40, 41],
+                [[1, 2], [2, 3], [3, 4], [4, 5], [5, pad], [pad, 7], [7, 8], [8, 9]],
+            ),
+            _store([42], [[1, 2], [2, 3], [3, 4], [4, pad]]),
+            _store([50, 50], [1, 2, 3, 4, 5, pad, 7, 8]),
+            _store([51], [1, 2, 3, 4, 5, pad]),
+        ]
+    )
+    batches, counts = _normalize([payload])
+    events = batches[0].events
+    assert len(events) == 2
+    first = events[0].stored
+    assert first.parent_block_hash == 9
+    assert first.cache_salt == "tenant-a"
+    assert first.session_id == "req-mm"
+    assert [(b.block_hash, list(b.token_ids)) for b in first.blocks] == [(10, [1, 2, 3, u32_max])]
+    second = events[1].stored
+    assert [(b.block_hash, list(b.token_ids)) for b in second.blocks] == [(40, [1, 2, 3, 4])]
+    assert counts.forwarded_stored == 2
+    assert counts.bigram_stores == 1
+    assert counts.dropped == {
+        "wide_token": 4,
+        "malformed": 3,
+        "self_referencing_hashes": 1,
+        "unaligned_blocks": 1,
+    }
+    assert kv_relay.parse_event(_store([33], [1, 1 << 64, 3, 4])).kind == "malformed"
+
+
+def test_wide_token_prefix_verifies_sglang_hash_and_counts_duplicate_prefix():
+    pad = 750_437_259_385_834_976
+    prefix_hash = kv_relay.sglang_chain([1, 2, 3, 4], 4)[0][1]
+    normalizer = kv_relay.Normalizer(hash_check="sglang")
+    batch = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([prefix_hash, 101], [1, 2, 3, 4, pad, pad, pad, pad]),
+                    _store([prefix_hash, 102], [1, 2, 3, 4, pad + 1, pad + 1, pad + 1, pad + 1]),
+                    _store([201], [9, 10, 11, 12], parent_block_hash=101),
+                ]
+            )
+        ),
+        1,
+    )
+    assert len(batch.events) == 3
+    assert [b.block_hash for b in batch.events[0].stored.blocks] == [prefix_hash]
+    assert [b.block_hash for b in batch.events[1].stored.blocks] == [prefix_hash]
+    assert normalizer.counts.duplicate_stores == 1
+    assert normalizer.counts.hash_checked == 2
+    assert normalizer.counts.hash_mismatch == 0
+    assert normalizer.counts.hash_unverifiable == 1
+    assert normalizer.counts.dropped == {"wide_token": 2}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

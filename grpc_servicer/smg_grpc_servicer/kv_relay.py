@@ -65,7 +65,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -211,13 +211,13 @@ def _tokens(value: object) -> tuple[list[int], list[int] | None] | None:
     pairs = 0
     for cell in value:
         if isinstance(cell, int) and not isinstance(cell, bool):
-            if not 0 <= cell < 2**32:
+            if not 0 <= cell < 2**64:
                 return None
             ids.append(cell)
         elif (
             isinstance(cell, (list, tuple))
             and len(cell) == 2
-            and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**32 for t in cell)
+            and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**64 for t in cell)
         ):
             ids.append(cell[0])
             words.extend(cell)
@@ -602,6 +602,23 @@ class Normalizer:
                 self._drop("self_referencing_hashes", event_id)
                 return None
             seen.add(block_hash)
+
+        words = event.bigram_words if event.bigram_words is not None else event.token_ids
+        step = 2 if event.bigram_words is not None else 1
+        wide = next((i // step for i, w in enumerate(words) if w >= 2**32), None)
+        if wide is not None:
+            keep = wide // width
+            self._drop("wide_token", event_id)
+            if keep == 0:
+                return None
+            event = replace(
+                event,
+                block_hashes=event.block_hashes[:keep],
+                token_ids=event.token_ids[: keep * width],
+                bigram_words=event.bigram_words[: keep * 2 * width]
+                if event.bigram_words is not None
+                else None,
+            )
 
         lora_name = event.lora_name or None
         cache_salt = (event.cache_salt or None) or _salt_from_extra_keys(
