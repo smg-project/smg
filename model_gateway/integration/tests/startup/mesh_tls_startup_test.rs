@@ -879,8 +879,8 @@ fn unusable_mesh_tls_material_refuses_the_start() {
 fn a_gateway_joins_through_its_second_peer_url_when_the_first_is_dead() {
     let certs = TestCertificates::generate().expect("test certificates");
     let probe = certs.node_identity("probe").expect("probe identity");
-    // Reserve under `serial` to avoid taking another launch's port. Keep it bound without
-    // listening so even our gateways cannot reuse it.
+    // Reserve under `serial` to avoid taking another launch's port. Keep it held so even
+    // our gateways cannot reuse it.
     let dead = {
         let _serial = serial();
         RefusedAddress::reserve()

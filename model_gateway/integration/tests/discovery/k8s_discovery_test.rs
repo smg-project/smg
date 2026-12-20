@@ -700,8 +700,7 @@ async fn failed_registration_retries_until_engine_appears() {
         "no worker may exist while the engine is unreachable"
     );
 
-    // Engine comes up on the annotated port, on the held socket itself: a
-    // later pass must register it.
+    // Engine comes up on the annotated port: a later pass must register it.
     let mut engine = MockWorker::new(MockWorkerConfig {
         port,
         worker_type: WorkerType::Regular,

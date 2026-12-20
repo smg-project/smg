@@ -312,11 +312,18 @@ mod tests {
         );
     }
 
-    /// Refused before each listener, answered while one is up, refused after the last.
+    /// Held after a listener, refused before each and after the last, answered while one is up.
     #[tokio::test]
     async fn the_address_is_refused_between_its_listeners() {
         let refused = RefusedAddress::reserve();
         let addr = refused.addr();
+        // Before any dial is answered: an answered dial's TIME_WAIT refuses this bind on its own.
+        drop(refused.listen());
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(addr)
+            .expect_err("the port is held");
+        assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         for life in 0..2 {
             let error = tokio::net::TcpStream::connect(addr)
                 .await
@@ -337,13 +344,6 @@ mod tests {
             .await
             .expect_err("nothing listens there");
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-        // A listener that answered no dial leaves nothing behind it: only the value holds the port.
-        drop(refused.listen());
-        let taken = TcpSocket::new_v4()
-            .expect("a TCP socket")
-            .bind(addr)
-            .expect_err("the port is held");
-        assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
     }
 
     /// A copy of a closed listener, as a child process holds until its exec, is waited out.

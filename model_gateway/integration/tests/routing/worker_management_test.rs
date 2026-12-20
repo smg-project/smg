@@ -1057,8 +1057,7 @@ mod pending_registration_tests {
         }
         assert!(retrying, "the registration's probe waits out its interval");
 
-        // The engine comes up on that port, on the held socket itself, in
-        // time for the next attempt.
+        // The engine comes up on that port in time for the next attempt.
         let mut mock = MockWorker::new(MockWorkerConfig {
             port,
             worker_type: WorkerType::Regular,
