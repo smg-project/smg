@@ -558,6 +558,18 @@ fn tool_choice_direct_deserialize_covers_strings_objects_fallbacks_and_refusals(
         let err = serde_json::from_str::<ToolChoice>(malformed).unwrap_err();
         assert!(err.is_syntax(), "{malformed}: {err}");
     }
+
+    for overflow_in_ref in [
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"f"},"x":1e400}]},"mode":"auto","tools":[]}"#,
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[["function",{"name":"f"},1e400]]},"mode":"auto","tools":[]}"#,
+    ] {
+        let err = serde_json::from_str::<ToolChoice>(overflow_in_ref).unwrap_err();
+        assert!(err.is_syntax(), "{overflow_in_ref}: {err}");
+        assert!(
+            err.to_string().contains("number out of range"),
+            "{overflow_in_ref}: {err}"
+        );
+    }
 }
 
 #[test]

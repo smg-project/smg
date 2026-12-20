@@ -1298,7 +1298,7 @@ pub enum ToolChoiceValue {
 /// contract's nested object, `{"type": "allowed_tools", "allowed_tools":
 /// {"mode": ..., "tools": [{"type": "function", "function": {"name": ...}}]}}`,
 /// read and written in that shape; the flat spelling this route read before
-/// it read the contract's is still accepted (the `wire` module).
+/// it read the contract's is still accepted (by `tool_choice_de` and `wire`).
 #[derive(Debug, Clone)]
 pub enum ToolChoice {
     Value(ToolChoiceValue),
@@ -1395,9 +1395,9 @@ impl ToolChoice {
     }
 }
 
-/// The wire spellings of a chat [`ToolChoice`](super::ToolChoice). The read
-/// enum is named as the public type so serde's refusal of an unknown shape
-/// names the field's type, not a helper.
+/// The wire spellings of a chat [`ToolChoice`](super::ToolChoice): feeds
+/// `schemars::JsonSchema` and the test oracle, while `tool_choice_de`
+/// performs runtime reads and emits `UNTAGGED_ERR` on unknown shapes.
 mod wire {
     use serde::{Deserialize, Serialize};
 
@@ -1406,6 +1406,8 @@ mod wire {
     /// The shapes read: the three words; the named function; the contract's
     /// allowed-tools object; the flat allowed-tools object this route read
     /// before it read the contract's.
+    // Feeds JSON Schema and the test parity oracle; runtime reads go through
+    // `tool_choice_de`.
     #[derive(Deserialize, schemars::JsonSchema)]
     #[serde(untagged)]
     pub(super) enum ToolChoice {
@@ -1969,6 +1971,8 @@ fn deserialize_parameters<'de, D: Deserializer<'de>>(
     Ok((!value.is_null()).then_some(value))
 }
 
+// `Deserialize` is hand-written in `FunctionVisitor` below; field
+// `#[serde(...)]` attributes here apply only to `Serialize` and `JsonSchema`.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Function {
@@ -4364,5 +4368,44 @@ mod tests {
         assert_eq!(json_type_name(&json!("x")), "a string");
         assert_eq!(json_type_name(&json!([])), "an array");
         assert_eq!(json_type_name(&json!({})), "an object");
+    }
+
+    /// Pins `tool_choice_de::deserialize` against `wire::ToolChoice::deserialize`
+    /// so schema/oracle variants and runtime reads cannot drift apart.
+    #[test]
+    fn tool_choice_direct_reader_matches_wire_oracle() {
+        let cases = [
+            r#""auto""#,
+            r#""none""#,
+            r#""required""#,
+            r#""\u0061uto""#,
+            r#"{"auto":null}"#,
+            r#"{"required":null}"#,
+            r#"{"none":null}"#,
+            r#"{"\u0061uto":null}"#,
+            r#"{"type":"function","function":{"name":"lookup"}}"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"a"}},{"type":"function","name":"b"}]}}"#,
+            r#"{"type":"allowed_tools","mode":"required","tools":[{"type":"function","function":{"name":"a"}}]}"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":["f","g"]}}"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":123},"mode":"auto","tools":[]}"#,
+            r#"{"auto":null,"extra":1}"#,
+            r#"{"type":"function","function":{"name":"a","name":"b"}}"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":0,"function":{"name":"f"}}]}}"#,
+            r#"{"type":"function","function":{"name":"f"},"zz":"\udc00"}"#,
+            "123",
+        ];
+        for body in cases {
+            let direct = serde_json::from_str::<ToolChoice>(body);
+            let oracle = serde_json::from_str::<wire::ToolChoice>(body).map(ToolChoice::from);
+            match (direct, oracle) {
+                (Ok(d), Ok(o)) => assert_eq!(
+                    serde_json::to_value(&d).unwrap(),
+                    serde_json::to_value(&o).unwrap(),
+                    "{body}"
+                ),
+                (Err(d), Err(o)) => assert_eq!(d.is_syntax(), o.is_syntax(), "{body}: {d} vs {o}"),
+                (d, o) => panic!("mismatch on {body}: direct={d:?} oracle={o:?}"),
+            }
+        }
     }
 }
