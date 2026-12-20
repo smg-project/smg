@@ -1077,7 +1077,7 @@ impl Engine {
             pick.targets.pair_under(
                 &target_of(prefill),
                 decode,
-                Placing::Stages,
+                Placing::Stages as u8,
                 canary.is_some(),
             );
             return decision;
