@@ -38,7 +38,7 @@ use crate::{
     document::spec::QueueOrder,
     engine::{
         framework::admission::{
-            booked::Measure,
+            booked::{Measure, WakeRooms},
             put_out::{Carried, PutOut},
             BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
         },
@@ -3040,15 +3040,16 @@ impl Tickets {
         self.seek_all(deferred, now);
     }
 
-    /// Wakes each room's order against its published capacity after `revalidate` runs under the
-    /// file lock and appends newly reopened rooms. Unlike [`Self::wake_one`], it avoids
-    /// `Admitted::kept` and full-fleet refreshes.
+    /// Wakes each verified room's order against its published capacity after `revalidate` runs
+    /// under the file lock and appends newly reopened rooms. Rooms with unverified unobservable
+    /// capacity are withheld and marked stale so the next refresh wakes them.
+    /// Unlike [`Self::wake_one`], it avoids `Admitted::kept` and full-fleet refreshes.
     pub(crate) fn wake_rooms(
         &self,
-        mut rooms: Vec<Arc<LoadLimits>>,
+        mut rooms: WakeRooms,
         lent: u64,
         now: Instant,
-        revalidate: impl FnOnce(&mut Vec<Arc<LoadLimits>>),
+        revalidate: impl FnOnce(&mut WakeRooms),
     ) {
         #[cfg(test)]
         tests::run_at_the_wake_one();
@@ -3058,8 +3059,16 @@ impl Tickets {
                 return;
             }
             revalidate(&mut rooms);
+            let mut ready = Vec::new();
+            for room in std::mem::take(&mut rooms.rooms) {
+                if rooms.verified(&room) {
+                    ready.push(room);
+                } else {
+                    room.mark_unobservable_stale();
+                }
+            }
             let mut deferred = Vec::new();
-            for room in rooms {
+            for room in ready {
                 let ages = room.entries().ages();
                 file.wake(room.name(), room.model(), &room, ages, lent, now);
                 if let Some(id) = file.deferred_for(room.name(), room.model(), &room, lent, now) {

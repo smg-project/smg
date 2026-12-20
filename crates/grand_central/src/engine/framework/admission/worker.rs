@@ -659,15 +659,15 @@ impl Since {
     #[inline(never)]
     pub(super) fn judge_added(&self, woke: &Cell<bool>) -> bool {
         if self.unobservable {
-            return self.stabilize_with(false, Some(woke));
+            return self.stabilize_with(false, Some(woke)).1;
         }
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
-            if newly_set != 0 && self.load.live_worker.is_some() {
-                return self.stabilize_with(false, Some(woke));
+            if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
+                return self.stabilize_with(false, Some(woke)).1;
             }
         }
-        false
+        true
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -699,20 +699,21 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
-        self.stabilize_with(notify_resized, None)
+        self.stabilize_with(notify_resized, None).0
     }
 
     #[cold]
     #[inline(never)]
-    fn stabilize_with(&self, notify_resized: bool, local_wake: Option<&Cell<bool>>) -> bool {
+    fn stabilize_with(&self, mut notify: bool, local_wake: Option<&Cell<bool>>) -> (bool, bool) {
         let mut pending = PendingFree::new(&self.load_limits, self.pool, local_wake);
         let mut net_cleared = 0u64;
-        let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
+        let mut deferred = false;
         loop {
             let step = self.rejudged_step(notify, &mut pending);
             notify = false;
             if step.deferred {
+                deferred = true;
                 break;
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
@@ -734,9 +735,9 @@ impl Since {
                 Some(woke) => woke.set(true),
                 None => self.load_limits.owe(),
             }
-            return true;
+            return (true, !deferred);
         }
-        false
+        (false, !deferred)
     }
 
     fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {

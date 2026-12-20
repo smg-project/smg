@@ -747,11 +747,11 @@ impl LoadLimits {
     }
 
     fn unobservable_joined(&self) {
-        self.unobservable_in_flight.fetch_add(1, Release);
+        self.unobservable_in_flight.fetch_add(1, SeqCst);
     }
 
     fn unobservable_left(&self) {
-        self.unobservable_in_flight.fetch_sub(1, Release);
+        self.unobservable_in_flight.fetch_sub(1, SeqCst);
     }
 
     pub(crate) const fn sized(&self) -> bool {

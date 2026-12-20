@@ -718,8 +718,7 @@ async fn a_replicated_prefill_batch_guard_leaves_global_owes_clear_and_does_not_
     runner.join().expect("runner thread finishes");
 }
 
-#[tokio::test]
-async fn a_replicated_prefill_batch_guard_wakes_second_room_reopened_during_locked_revalidation() {
+fn two_room_engine() -> &'static InProcess {
     let spec: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -772,20 +771,28 @@ async fn a_replicated_prefill_batch_guard_wakes_second_room_reopened_during_lock
         ]
     }))
     .expect("two-admission spec");
-    let engine = counting_hosted(&spec);
+    counting_hosted(&spec)
+}
+
+fn shared_two_room_sides() -> (Arc<dyn Worker>, Sides, Sides) {
     let observed = side("prefill", WorkerType::Prefill, 1);
     let prefill = without_runtime_state(Arc::clone(&observed[0]));
     let prefills: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
     let decodes = side("decode", WorkerType::Decode, 1);
-    let make_sides = || Sides {
+    let make = || Sides {
         published: [
             PublishedList::new(Arc::clone(&prefills)),
             PublishedList::new(Arc::clone(&decodes)),
         ],
         classes: PartnerClasses::number(1, [&[0_u32][..]]),
     };
-    let sides_a = make_sides();
-    let sides_b = make_sides();
+    (prefill, make(), make())
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_wakes_second_room_reopened_during_locked_revalidation() {
+    let engine = two_room_engine();
+    let (prefill, sides_a, sides_b) = shared_two_room_sides();
     let req_a = || PlaceRequest {
         model: "model-a",
         ..sides_a.request(false)
@@ -910,4 +917,216 @@ async fn a_replicated_prefill_batch_guard_keeps_ticket_pending_on_worker_load_pa
         "healthy restate wakes the ticket once Worker::load recovers"
     );
     drop((replica, setup.primary, setup.decode));
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_defers_room_with_unverified_second_unobservable_worker() {
+    let engine = two_room_engine();
+    let observed = side("prefill", WorkerType::Prefill, 2);
+    let shared = without_runtime_state(Arc::clone(&observed[0]));
+    let second = without_runtime_state(Arc::clone(&observed[1]));
+    let decodes = side("decode", WorkerType::Decode, 1);
+    let sides_a = Sides {
+        published: [
+            PublishedList::new(Arc::from([Arc::clone(&shared)])),
+            PublishedList::new(Arc::clone(&decodes)),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let sides_b = Sides {
+        published: [
+            PublishedList::new(Arc::from([Arc::clone(&shared), Arc::clone(&second)])),
+            PublishedList::new(decodes),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..], &[0_u32][..]]),
+    };
+    let req_a = || PlaceRequest {
+        model: "model-a",
+        ..sides_a.request(false)
+    };
+    let req_b = || PlaceRequest {
+        model: "model-b",
+        ..sides_b.request(false)
+    };
+
+    drop(engine.place(&req_b()).expect("staffs low_cap"));
+    let placement = engine.place(&req_a()).expect("staffs high_cap");
+    let placed = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+    let (worker, unsent, _) = placed.prefill.unsent();
+    let mut unsent = unsent.expect("owed");
+    let ahead = unsent.ahead(worker, None);
+    let primary = unsent.sent(ahead);
+    let classic1 = WorkerLoadGuard::with_key(Arc::clone(&shared), None);
+    let classic2 = WorkerLoadGuard::with_key(Arc::clone(&shared), None);
+    let classic3 = Arc::new(Mutex::new(Some(WorkerLoadGuard::with_key(
+        Arc::clone(&shared),
+        None,
+    ))));
+    let w2_g1 = WorkerLoadGuard::with_key(Arc::clone(&second), None);
+    let w2_g2 = WorkerLoadGuard::with_key(Arc::clone(&second), None);
+    let w2_temp = WorkerLoadGuard::with_key(Arc::clone(&second), None);
+    assert_eq!(shared.load(), 4);
+    assert_eq!(second.load(), 3);
+
+    let Err(Unplaced::Held(ticket_a)) = engine.place(&req_a()) else {
+        panic!("model-a must hold at 4/4");
+    };
+    let Err(Unplaced::Held(ticket_b1)) = engine.place(&req_b()) else {
+        panic!("first model-b request must hold at 4/3 and 3/3");
+    };
+    let Err(Unplaced::Held(ticket_b2)) = engine.place(&req_b()) else {
+        panic!("second model-b request must hold");
+    };
+    let mut turn_a = pin!(engine.turn(ticket_a));
+    let mut turn_b1 = pin!(engine.turn(ticket_b1));
+    let mut turn_b2 = pin!(engine.turn(ticket_b2));
+    let (woke_a, waker_a) = recording_waker();
+    let (_, waker_b1) = recording_waker();
+    let (woke_b2, waker_b2) = recording_waker();
+    let mut cx_a = Context::from_waker(&waker_a);
+    let mut cx_b1 = Context::from_waker(&waker_b1);
+    let mut cx_b2 = Context::from_waker(&waker_b2);
+    assert!(turn_a.as_mut().poll(&mut cx_a).is_pending());
+    assert!(turn_b1.as_mut().poll(&mut cx_b1).is_pending());
+    assert!(turn_b2.as_mut().poll(&mut cx_b2).is_pending());
+
+    drop(w2_temp);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        turn_b1.as_mut().poll(&mut cx_b1),
+        Poll::Ready(Turn::Now),
+        "second worker at 2/3 grants one outstanding turn"
+    );
+    assert!(turn_b2.as_mut().poll(&mut cx_b2).is_pending());
+
+    drop((classic1, classic2));
+    let classic3_hook = Arc::clone(&classic3);
+    let w2_fill: Arc<Mutex<Option<WorkerLoadGuard>>> = Arc::new(Mutex::new(None));
+    let w2_fill_hook = Arc::clone(&w2_fill);
+    let second_hook = Arc::clone(&second);
+    at_the_wake_one(move || {
+        let _ = classic3_hook.lock().take();
+        *w2_fill_hook.lock() = Some(WorkerLoadGuard::with_key(second_hook, None));
+    });
+    let replica = RequestEnd::kept_by_replica_of(&primary);
+    assert!(classic3.lock().is_none());
+    assert!(w2_fill.lock().is_some());
+    assert_eq!(shared.load(), 2);
+    assert_eq!(second.load(), 3);
+    assert!(
+        woke_a.0.load(Ordering::SeqCst)
+            && turn_a.as_mut().poll(&mut cx_a) == Poll::Ready(Turn::Now),
+        "single-worker high_cap still wakes immediately"
+    );
+    assert!(
+        !woke_b2.0.load(Ordering::SeqCst) && turn_b2.as_mut().poll(&mut cx_b2).is_pending(),
+        "low_cap with an unverified second worker must not grant a second turn while one is out"
+    );
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission on");
+    assert!(!admitted.takes_owed());
+
+    engine.sweep(Instant::now());
+    assert!(
+        turn_b2.as_mut().poll(&mut cx_b2).is_pending(),
+        "sweep observes second worker at 3/3 and keeps ticket_b2 pending while turn_b1 is out"
+    );
+    let _ = w2_fill.lock().take();
+    engine.sweep(Instant::now());
+    assert_eq!(
+        turn_b2.as_mut().poll(&mut cx_b2),
+        Poll::Ready(Turn::Now),
+        "once second worker drops to 2/3, sweep refreshes low_cap and wakes ticket_b2"
+    );
+    drop((w2_g1, w2_g2, replica, primary, placed.decode));
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_withholds_unvalidated_room_on_locked_revalidation_unwind()
+{
+    let setup = reopen_setup();
+    let mut turn = pin!(setup.engine.turn(setup.ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let faults_before = setup.engine.unheard();
+    let race_guard: Arc<Mutex<Option<WorkerLoadGuard>>> = Arc::new(Mutex::new(None));
+    let race_hook = Arc::clone(&race_guard);
+    let prefill_hook = Arc::clone(&setup.prefill);
+    at_the_wake_one(move || {
+        *race_hook.lock() = Some(WorkerLoadGuard::with_key(prefill_hook, None));
+        at_the_in_flight_read(|| panic!("unwind during locked revalidation"));
+    });
+    let replica = RequestEnd::kept_by_replica_of(&setup.primary);
+    assert_eq!(setup.engine.unheard(), faults_before + 1);
+    assert_eq!(setup.prefill.load(), 3);
+    assert!(
+        !woke.0.load(Ordering::SeqCst) && turn.as_mut().poll(&mut cx).is_pending(),
+        "locked revalidation unwind must withhold unvalidated room instead of failing open at 3/3"
+    );
+    let _ = race_guard.lock().take();
+    setup.engine.sweep(Instant::now());
+    assert_eq!(
+        turn.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "stale mark clears on sweep once load drops below limit"
+    );
+    drop((replica, setup.primary, setup.decode));
+
+    let engine = two_room_engine();
+    let (prefill, sides_a, sides_b) = shared_two_room_sides();
+    let req_a = || PlaceRequest {
+        model: "model-a",
+        ..sides_a.request(false)
+    };
+    let req_b = || PlaceRequest {
+        model: "model-b",
+        ..sides_b.request(false)
+    };
+    drop(engine.place(&req_b()).expect("staffs low_cap"));
+    let placement = engine.place(&req_a()).expect("staffs high_cap");
+    let placed = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+    let (worker, unsent, _) = placed.prefill.unsent();
+    let mut unsent = unsent.expect("owed");
+    let ahead = unsent.ahead(worker, None);
+    let primary = unsent.sent(ahead);
+    let g1 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
+    let g2 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
+    let g3 = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
+    let Err(Unplaced::Held(ticket_a)) = engine.place(&req_a()) else {
+        panic!("model-a must hold at 4/4");
+    };
+    let Err(Unplaced::Held(ticket_b)) = engine.place(&req_b()) else {
+        panic!("model-b must hold at 4/3");
+    };
+    let mut turn_a = pin!(engine.turn(ticket_a));
+    let mut turn_b = pin!(engine.turn(ticket_b));
+    let (_, waker_a) = recording_waker();
+    let (_, waker_b) = recording_waker();
+    let mut cx_a = Context::from_waker(&waker_a);
+    let mut cx_b = Context::from_waker(&waker_b);
+    assert!(turn_a.as_mut().poll(&mut cx_a).is_pending());
+    assert!(turn_b.as_mut().poll(&mut cx_b).is_pending());
+
+    drop((g1, g2, g3));
+    let faults_before = engine.unheard();
+    at_the_wake_one(|| {
+        at_the_in_flight_read(|| panic!("unwind one room during locked revalidation"));
+    });
+    let replica = RequestEnd::kept_by_replica_of(&primary);
+    assert_eq!(engine.unheard(), faults_before + 1);
+    let a_ready = turn_a.as_mut().poll(&mut cx_a) == Poll::Ready(Turn::Now);
+    let b_ready = turn_b.as_mut().poll(&mut cx_b) == Poll::Ready(Turn::Now);
+    assert!(
+        a_ready ^ b_ready,
+        "unvalidated room must be withheld while sibling room with clean revalidation wakes (a={a_ready}, b={b_ready})"
+    );
+    engine.sweep(Instant::now());
+    assert!(
+        (a_ready || turn_a.as_mut().poll(&mut cx_a) == Poll::Ready(Turn::Now))
+            && (b_ready || turn_b.as_mut().poll(&mut cx_b) == Poll::Ready(Turn::Now)),
+        "withheld room recovers on sweep"
+    );
+    drop((replica, primary, placed.decode));
 }

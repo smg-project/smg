@@ -14,7 +14,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 #[cfg(feature = "controller")]
@@ -1419,54 +1419,28 @@ impl Admitted {
         (guard, None, reopened)
     }
 
-    /// Records every room whose revalidation cleared an overload mark without touching global
-    /// `Admitted::owes`, including rooms whose `PendingFree` flushed during an unwind.
+    /// Revalidates indexed memberships for `worker` without locking `Admitted::kept` or setting
+    /// global `Admitted::owes`, appending reopened rooms (including unwind flushes) and recording
+    /// cleanly validated unobservable memberships when `unobservable_only` is set.
     pub(crate) fn judge_in_flight_at(
         &self,
         worker: (WorkerId, u16),
-        reopened: &mut Vec<Arc<LoadLimits>>,
-    ) {
-        self.judge_in_flight_members(worker, false, reopened);
-    }
-
-    /// Revalidates indexed unobservable memberships for `worker` without taking `Admitted::kept`
-    /// or touching global `Admitted::owes`, appending any newly reopened room to `reopened`.
-    pub(crate) fn revalidate_unobservable_at(
-        &self,
-        worker: (WorkerId, u16),
-        reopened: &mut Vec<Arc<LoadLimits>>,
-    ) {
-        self.judge_in_flight_members(worker, true, reopened);
-    }
-
-    fn judge_in_flight_members(
-        &self,
-        worker: (WorkerId, u16),
         unobservable_only: bool,
-        reopened: &mut Vec<Arc<LoadLimits>>,
+        wake: &mut WakeRooms,
+        mut catch: impl FnMut(&mut dyn FnMut() -> bool) -> Option<bool>,
     ) {
-        struct Record<'a> {
-            woke: &'a Cell<bool>,
-            room: &'a Arc<LoadLimits>,
-            reopened: &'a mut Vec<Arc<LoadLimits>>,
-        }
-        impl Drop for Record<'_> {
-            fn drop(&mut self) {
-                if self.woke.get() && !self.reopened.iter().any(|r| Arc::ptr_eq(r, self.room)) {
-                    self.reopened.push(Arc::clone(self.room));
-                }
-            }
-        }
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
                 if since.load.live_worker.is_some() && (!unobservable_only || since.unobservable) {
                     let woke = Cell::new(false);
-                    let _record = Record {
-                        woke: &woke,
-                        room: &since.load_limits,
-                        reopened,
-                    };
-                    let _ = since.judge_added(&woke);
+                    let ok = catch(&mut || since.judge_added(&woke));
+                    let id = since.load_limits.number();
+                    if woke.get() && wake.seen.insert(id) {
+                        wake.rooms.push(Arc::clone(&since.load_limits));
+                    }
+                    if unobservable_only && ok == Some(true) && wake.seen.contains(&id) {
+                        wake.verified.insert(id, Arc::clone(since));
+                    }
                 }
             }
         }
@@ -1525,6 +1499,25 @@ impl Admitted {
             return None;
         }
         self.load_limits(admission, model)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WakeRooms {
+    pub(crate) rooms: Vec<Arc<LoadLimits>>,
+    seen: FxHashSet<u64>,
+    verified: FxHashMap<u64, Arc<Since>>,
+}
+
+impl WakeRooms {
+    pub(crate) fn verified(&self, room: &LoadLimits) -> bool {
+        let unobs = room.unobservable_in_flight.load(SeqCst);
+        unobs == 0
+            || (unobs == 1
+                && self
+                    .verified
+                    .get(&room.number())
+                    .is_some_and(|since| since.memberships.load(SeqCst) != 0))
     }
 }
 
