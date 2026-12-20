@@ -2376,7 +2376,7 @@ fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
         .arena
         .next
         .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
-    for list in &index.arena.free_tables {
+    for list in index.arena.free_tables.lists() {
         while list.pop().is_some() {}
     }
 }
@@ -2623,4 +2623,402 @@ fn a_removal_over_two_runs_forgets_the_worker_whichever_run_it_reads_first() {
             assert!(map.is_empty(), "{case}");
         }
     }
+}
+
+/// Every pair `(wanted, big)` of table classes the arena can hold tiles `big` cleanly when the
+/// remainder is tileable (returned table plus pushed pieces cover `[base, base + total)` exactly
+/// once, with even offsets and zero words lost) and leaves `big` untouched when it is not.
+#[test]
+fn splitting_a_freed_table_covers_every_word_exactly_once_for_every_class_pair() {
+    let words_of = |class: usize| 2 + 2 * (MIN_TABLE_SLOTS << class);
+    let tileable = |rem: usize| rem == 0 || rem == 6 || rem == 10 || rem == 12 || rem >= 16;
+    let probe = WordArena::new();
+    let max_class = table_class(probe.largest_table_slots());
+    drop(probe);
+
+    for big in 1..=max_class {
+        let arena = WordArena::new();
+        let big_slots = MIN_TABLE_SLOTS << big;
+        let base = arena.alloc_table(big_slots).expect("big table");
+        let total = words_of(big);
+
+        for wanted in 0..big {
+            arena.word(base).store(big_slots as u64, Ordering::Release);
+            arena.free_table(base);
+            let used_before = arena.used();
+            let wanted_slots = MIN_TABLE_SLOTS << wanted;
+            let got = arena.alloc_table(wanted_slots).expect("allocated table");
+            let rem = total - words_of(wanted);
+
+            if !tileable(rem) {
+                assert_ne!(
+                    got, base,
+                    "untileable pair ({wanted}, {big}) must not split base"
+                );
+                assert!(
+                    arena.used() > used_before,
+                    "untileable pair ({wanted}, {big}) must bump fresh words"
+                );
+                assert_eq!(
+                    arena.free_tables.lists()[big].pop(),
+                    Some(base),
+                    "untileable pair ({wanted}, {big}) must leave base on free_tables[{big}]"
+                );
+                assert_eq!(arena.free_words(), 0);
+                continue;
+            }
+
+            assert_eq!(
+                got, base,
+                "tileable pair ({wanted}, {big}) should carve from base"
+            );
+            assert_eq!(
+                arena.used(),
+                used_before,
+                "tileable pair ({wanted}, {big}) should not bump fresh words"
+            );
+            assert_eq!(arena.table_slots(got), wanted_slots);
+
+            let mut spans = vec![(got as usize, got as usize + words_of(wanted))];
+            for (class, list) in arena
+                .free_tables
+                .lists()
+                .iter()
+                .enumerate()
+                .take(max_class + 1)
+            {
+                while let Some(pos) = list.pop() {
+                    assert_eq!(
+                        (pos as usize - base as usize) % 2,
+                        0,
+                        "piece at {pos} for ({wanted}, {big}) must sit at an even offset"
+                    );
+                    spans.push((pos as usize, pos as usize + words_of(class)));
+                }
+            }
+            spans.sort_unstable();
+            assert_eq!(spans[0].0, base as usize, "coverage starts at base");
+            for pair in spans.windows(2) {
+                assert_eq!(
+                    pair[0].1, pair[1].0,
+                    "pieces must cover ({wanted}, {big}) without gaps or overlap: {spans:?}"
+                );
+            }
+            assert_eq!(
+                spans.last().expect("at least returned table").1,
+                base as usize + total,
+                "coverage ends at base + total for ({wanted}, {big})"
+            );
+            assert_eq!(arena.free_words(), 0);
+        }
+    }
+}
+
+/// Remainder pieces pushed by splitting a larger freed table set their own class bits in the
+/// bitmask and are handed back by `alloc_table` for each piece's class without bumping.
+#[test]
+fn split_remainders_mark_their_own_classes_and_reallocate_without_bumping() {
+    let words_of = |class: usize| 2 + 2 * (MIN_TABLE_SLOTS << class);
+
+    for (wanted, big) in [(0, 2), (0, 3), (0, 6), (0, 7), (1, 7), (2, 7), (3, 8)] {
+        let arena = WordArena::new();
+        let big_slots = MIN_TABLE_SLOTS << big;
+        let total = words_of(big);
+        let base = arena.alloc_table(big_slots).expect("big table");
+        arena.free_table(base);
+        let used_before = arena.used();
+
+        let wanted_slots = MIN_TABLE_SLOTS << wanted;
+        let got = arena.alloc_table(wanted_slots).expect("carved table");
+        assert_eq!(got, base);
+        assert_eq!(arena.used(), used_before);
+
+        let mut expected_bits = 1u32 << big;
+        let mut counts = [0usize; 9];
+        for (class, list) in arena.free_tables.lists().iter().enumerate().take(big) {
+            counts[class] = list.len();
+            if counts[class] > 0 {
+                expected_bits |= 1u32 << class;
+            }
+        }
+        assert_eq!(
+            arena.free_tables.bits(),
+            expected_bits,
+            "bitmask after splitting ({wanted}, {big}) must mark only big and pushed classes"
+        );
+
+        let mut spans = vec![(got as usize, got as usize + words_of(wanted))];
+        for class in (0..big).rev() {
+            let slots = MIN_TABLE_SLOTS << class;
+            for _ in 0..counts[class] {
+                let piece = arena.alloc_table(slots).expect("remainder piece");
+                assert_eq!(
+                    arena.used(),
+                    used_before,
+                    "remainder class {class} of ({wanted}, {big}) must not bump"
+                );
+                assert_eq!(arena.table_slots(piece), slots);
+                spans.push((piece as usize, piece as usize + words_of(class)));
+            }
+        }
+        spans.sort_unstable();
+        assert_eq!(spans[0].0, base as usize);
+        for pair in spans.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+        assert_eq!(
+            spans.last().expect("at least one span").1,
+            base as usize + total
+        );
+        assert_eq!(arena.free_words(), 0);
+    }
+}
+
+/// A forwarding table shares `free_tables` with child tables: it carves a freed larger table
+/// without bumping, resets its header count to zero, and leaves stale probes within the old span.
+#[test]
+fn a_forwarding_table_carves_a_freed_larger_table_and_preserves_readers() {
+    let arena = WordArena::new();
+    let big = arena.alloc_table(256).expect("big child table");
+    arena.table_put(big, 0x1111, 100, 1);
+    arena.table_put(big, 0x2222, 101, 2);
+    arena.free_table(big);
+    let used_before = arena.used();
+
+    let fwd = arena.alloc_forwards(MIN_TABLE_SLOTS).expect("fwd table");
+    assert_eq!(
+        fwd, big,
+        "alloc_forwards should carve the freed 256-slot table"
+    );
+    assert_eq!(arena.used(), used_before, "no fresh words bumped");
+    assert_eq!(arena.forwards_shape(fwd), (MIN_TABLE_SLOTS, 0));
+    assert_eq!(arena.forwards_find(fwd, 0), None);
+
+    assert!(arena.forwards_push(fwd, 4, 200, 3));
+    assert!(arena.forwards_push(fwd, 2, 201, 4));
+    assert!(!arena.forwards_push(fwd, 1, 202, 5));
+    assert_eq!(
+        arena.forwards_find(fwd, 5),
+        Some((
+            BlockRef {
+                run: 200,
+                offset: 1
+            },
+            3
+        ))
+    );
+    assert_eq!(
+        arena.forwards_find(fwd, 3),
+        Some((
+            BlockRef {
+                run: 201,
+                offset: 1
+            },
+            4
+        ))
+    );
+
+    // Taking a remainder piece as a child table keeps stale probes on `big` bounded
+    // to `MIN_TABLE_SLOTS` slots (never past the original 256-slot span).
+    let child_piece = arena.alloc_table(MIN_TABLE_SLOTS).expect("piece child");
+    assert_ne!(child_piece, fwd);
+    assert_eq!(arena.used(), used_before);
+    arena.table_put(child_piece, 0x3333, 300, 5);
+    assert_eq!(arena.table_slots(big), MIN_TABLE_SLOTS);
+    assert!(arena.forwards_shape(big).1 <= MIN_TABLE_SLOTS);
+    assert_eq!(arena.table_find(big, 0x1111), None);
+}
+
+/// Splitting a freed table sitting in the top chunk below 2^32 words must not wrap `u32` offsets.
+#[test]
+fn splitting_at_high_word_addresses_does_not_wrap_u32() {
+    let arena = WordArena::new();
+    let high_chunk_start = ((WORD_DIR - 1) * WORD_CHUNK) as u64;
+    arena.next.store(high_chunk_start, Ordering::Relaxed);
+
+    let big = arena.alloc_table(256).expect("high 256-slot table");
+    assert_eq!(big as u64, high_chunk_start);
+    let total = 2 + 2 * 256;
+    arena.free_table(big);
+    let used_before = arena.used();
+
+    let small = arena.alloc_table(MIN_TABLE_SLOTS).expect("split from high");
+    assert_eq!(small, big);
+    assert_eq!(arena.used(), used_before);
+
+    let mut covered = 2 + 2 * MIN_TABLE_SLOTS;
+    let max_class = table_class(arena.largest_table_slots());
+    for (class, list) in arena
+        .free_tables
+        .lists()
+        .iter()
+        .enumerate()
+        .take(max_class + 1)
+    {
+        while let Some(pos) = list.pop() {
+            assert!(
+                pos > big && (pos as usize) < big as usize + total,
+                "piece {pos} outside [{big}, {})",
+                big as usize + total
+            );
+            covered += 2 + 2 * (MIN_TABLE_SLOTS << class);
+        }
+    }
+    assert_eq!(covered, total);
+}
+
+/// Concurrent writers growing, freeing, and splitting child/forwarding tables alongside lock-free
+/// readers end in the reference indexer's exact state and never let a reader overstate a score.
+#[test]
+fn concurrent_readers_and_writers_stay_exact_while_splitting_freed_tables() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as MemOrder},
+        Arc,
+    };
+
+    let index = Arc::new(ChainIndex::with_max_workers(16));
+    let done = Arc::new(AtomicBool::new(false));
+    let queries: Arc<Vec<Vec<ContentHash>>> = Arc::new(
+        (0..32u64)
+            .map(|s| (0..4).map(|p| content(1000 + s, p)).collect())
+            .collect(),
+    );
+
+    let reader_index = Arc::clone(&index);
+    let reader_done = Arc::clone(&done);
+    let reader_queries = Arc::clone(&queries);
+    let reader = std::thread::spawn(move || {
+        let mut kept = Vec::with_capacity(8);
+        let every = [u64::MAX; 16];
+        while !reader_done.load(MemOrder::Relaxed) {
+            for q in reader_queries.iter() {
+                let res = reader_index.find_matches(q, false);
+                for &score in res.scores.values() {
+                    assert!(score <= q.len() as u32, "reader overstated score: {score}");
+                }
+                reader_index.deepest_into(q, |c| c.0, &every, 8, |u| u - 1, &mut kept);
+                for &(_, score) in &kept {
+                    assert!(score <= q.len() as u32, "deepest overstated score: {score}");
+                }
+            }
+        }
+    });
+
+    // Two writer threads: one grows and frees large child tables on a shared prefix (putting
+    // larger tables onto `free_tables`); the other allocates 2-slot child/forwarding tables.
+    let w_big = index.intern_worker("big").expect("w_big");
+    let w_small = index.intern_worker("small").expect("w_small");
+    let idx_a = Arc::clone(&index);
+    let idx_b = Arc::clone(&index);
+
+    let t_big = std::thread::spawn(move || {
+        let mut map = ChainBlockMap::default();
+        let mut ref_idx = ReferenceIndexer::new();
+        let base_head = content(1000, 0);
+        for round in 0..4u64 {
+            let mut tails = Vec::new();
+            for branch in 0..40u64 {
+                let chain = vec![
+                    base_head,
+                    content(20_000 + round * 100 + branch, 1),
+                    content(20_000 + round * 100 + branch, 2),
+                ];
+                let blocks = blocks_of(&chain);
+                idx_a
+                    .apply_stored(w_big, &blocks, None, &mut map)
+                    .expect("big store");
+                ref_idx
+                    .apply_stored(w_big, &blocks, None)
+                    .expect("ref big store");
+                tails.push(blocks[1].seq_hash);
+                tails.push(blocks[2].seq_hash);
+            }
+            idx_a.apply_removed(w_big, &tails, &mut map);
+            ref_idx.apply_removed(w_big, &tails);
+        }
+        ref_idx
+    });
+
+    let t_small = std::thread::spawn(move || {
+        let mut map = ChainBlockMap::default();
+        let mut ref_idx = ReferenceIndexer::new();
+        for s in 1..32u64 {
+            let c1: Vec<ContentHash> = (0..4).map(|p| content(1000 + s, p)).collect();
+            let c2 = vec![c1[0], content(50_000 + s, 1), content(50_000 + s, 2)];
+            let b1 = blocks_of(&c1);
+            let b2 = blocks_of(&c2);
+            idx_b
+                .apply_stored(w_small, &b1, None, &mut map)
+                .expect("small store 1");
+            ref_idx
+                .apply_stored(w_small, &b1, None)
+                .expect("ref small store 1");
+            idx_b
+                .apply_stored(w_small, &b2, None, &mut map)
+                .expect("small store 2");
+            ref_idx
+                .apply_stored(w_small, &b2, None)
+                .expect("ref small store 2");
+            // Mid-run hole triggers a forwarding table allocation that can carve freed tables.
+            idx_b.apply_removed(w_small, &[b1[1].seq_hash], &mut map);
+            ref_idx.apply_removed(w_small, &[b1[1].seq_hash]);
+        }
+        ref_idx
+    });
+
+    let ref_big = t_big.join().expect("big writer");
+    let ref_small = t_small.join().expect("small writer");
+    done.store(true, MemOrder::Relaxed);
+    reader.join().expect("reader");
+
+    for q in queries.iter() {
+        let mut expected: Vec<(u32, u32)> = ref_big
+            .find_matches(q)
+            .into_iter()
+            .chain(ref_small.find_matches(q))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(scores(&index, q), expected);
+    }
+}
+
+#[test]
+fn free_tables_respects_max_table_class_and_bitmask_fast_path() {
+    let max_class = table_class(WordArena::new().largest_table_slots());
+    assert!(max_class + 1 < TABLE_CLASSES);
+
+    let ft = free_tables::FreeTables::new();
+    ft.push(max_class + 1, 100);
+    assert_eq!(ft.take(0), None);
+    assert_eq!(ft.take(max_class), None);
+    assert_eq!(ft.take(max_class + 1), Some(100));
+
+    let ft = free_tables::FreeTables::new();
+    ft.lists()[2].push(42);
+    assert_eq!(ft.take(2), None);
+    assert_eq!(ft.lists()[2].pop(), Some(42));
+
+    let ft = free_tables::FreeTables::new();
+    ft.push(max_class, 200);
+    assert_eq!(ft.bits(), 1u32 << max_class);
+    assert_eq!(ft.take(max_class - 1), Some(200));
+    let expected_rem =
+        (2 + 2 * (MIN_TABLE_SLOTS << max_class)) - (2 + 2 * (MIN_TABLE_SLOTS << (max_class - 1)));
+    assert_eq!(ft.free_words(), expected_rem);
+}
+
+#[test]
+fn free_tables_clears_stale_empty_bits_on_take_and_split() {
+    let ft = free_tables::FreeTables::new();
+    ft.push(2, 10);
+    ft.push(3, 20);
+    assert_eq!(ft.bits(), (1u32 << 2) | (1u32 << 3));
+    assert_eq!(ft.take(3), Some(20));
+    assert_eq!(ft.take(3), None);
+    assert_eq!(ft.bits(), 1u32 << 2);
+
+    assert_eq!(ft.take(2), Some(10));
+    assert_eq!(ft.bits(), 1u32 << 2);
+    assert_eq!(ft.take(0), None);
+    assert_eq!(ft.bits(), 0);
 }

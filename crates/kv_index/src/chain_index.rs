@@ -94,6 +94,7 @@ use crate::{
 };
 
 mod arena;
+mod free_tables;
 mod slab;
 #[cfg(test)]
 #[path = "../tests/unit/chain_index/tests.rs"]

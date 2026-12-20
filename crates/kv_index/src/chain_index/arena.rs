@@ -49,7 +49,7 @@ pub(super) struct WordArena {
     /// paths ask first (`largest_table_slots`, `array_fits`). Tests lower it to reach the caps.
     pub(super) cap_words: usize,
     pub(super) free_arrays: Vec<SegQueue<u32>>,
-    pub(super) free_tables: Vec<SegQueue<u32>>,
+    pub(super) free_tables: free_tables::FreeTables,
     pub(super) free_partials: Vec<SegQueue<u32>>,
     #[cfg(test)]
     pub(super) take_probes: AtomicUsize,
@@ -64,7 +64,7 @@ impl WordArena {
             next: AtomicU64::new(1),
             cap_words: WORD_CHUNK,
             free_arrays: (0..ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
-            free_tables: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
+            free_tables: free_tables::FreeTables::new(),
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             #[cfg(test)]
             take_probes: AtomicUsize::new(0),
@@ -162,12 +162,7 @@ impl WordArena {
             .enumerate()
             .map(|(class, list)| list.len() * (class_capacity(class) + 2))
             .sum();
-        let tables: usize = self
-            .free_tables
-            .iter()
-            .enumerate()
-            .map(|(class, list)| list.len() * (2 + 2 * (MIN_TABLE_SLOTS << class)))
-            .sum();
+        let tables = self.free_tables.free_words();
         let partials: usize = self
             .free_partials
             .iter()
@@ -228,8 +223,7 @@ impl WordArena {
     }
 
     pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
-        let class = table_class(slots);
-        let table = match Self::freed(&self.free_tables[class]) {
+        let table = match self.free_tables.take(table_class(slots)) {
             Some(table) => table,
             None => self.bump(2 + 2 * slots)?,
         };
@@ -246,7 +240,7 @@ impl WordArena {
             return;
         }
         let slots = self.table_slots(table);
-        self.free_tables[table_class(slots)].push(table);
+        self.free_tables.push(table_class(slots), table);
     }
 
     #[inline]
@@ -583,8 +577,7 @@ impl WordArena {
     // by release after the record. Same word count as a child table, so the two share free lists.
 
     pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
-        let class = table_class(slots);
-        let table = match Self::freed(&self.free_tables[class]) {
+        let table = match self.free_tables.take(table_class(slots)) {
             Some(table) => table,
             None => self.bump(2 + 2 * slots)?,
         };
