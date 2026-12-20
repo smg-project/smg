@@ -43,7 +43,10 @@ pub trait PoolRows {
 impl Engine {
     #[inline]
     pub(crate) fn may_key(&self, facts: &RequestFacts<'_>) -> bool {
-        self.keyed[slot(facts.phase)] && (facts.ring_key() != 0 || !facts.ring_positions.is_empty())
+        self.keyed[slot(facts.phase)]
+            && (!facts.session_key.is_none()
+                || !facts.ring_positions.is_empty()
+                || facts.client_key != 0)
     }
 
     /// Call the full decision on `None`, or directly if any worker is non-regular: a partial read
@@ -54,16 +57,15 @@ impl Engine {
         rows: &R,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
-        self.decide_keyed_among(facts, rows, cx, (None, || {}), true, || false)
+        self.decide_keyed_among(facts, rows, cx, || None, true, || false)
     }
 
-    #[inline(never)]
-    pub(crate) fn decide_keyed_among<R: PoolRows>(
+    pub(crate) fn decide_keyed_among<'a, R: PoolRows>(
         &self,
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
-        (own_ring, prime): (Option<&Ring>, impl FnOnce()),
+        own_ring: impl FnOnce() -> Option<&'a Ring>,
         regular: bool,
         first_alone: impl FnOnce() -> bool,
     ) -> Option<Decision> {
@@ -125,22 +127,30 @@ impl Engine {
             {
                 return None;
             }
-            match own_ring {
-                Some(ring) => Some(ring),
-                None => {
-                    prime();
-                    return None;
-                }
-            }
+            Some(own_ring()?)
         } else {
             None
         };
         let kept =
             marks.keyed() && regular && vetoed::keeps_its_key(binding, *placing, *vetoed, facts);
-        if first_alone() {
-            self.walk_ring::<R, true>((index, profile), facts, rows, cx, ring, kept)
-        } else {
-            self.walk_ring::<R, false>((index, profile), facts, rows, cx, ring, kept)
+        match (ring, first_alone()) {
+            (None, true) => {
+                self.walk_ring::<R, true, false>((index, profile), facts, rows, cx, None, kept)
+            }
+            (None, false) => {
+                self.walk_ring::<R, false, false>((index, profile), facts, rows, cx, None, kept)
+            }
+            (Some(ring), true) => {
+                self.walk_ring::<R, true, true>((index, profile), facts, rows, cx, Some(ring), kept)
+            }
+            (Some(ring), false) => self.walk_ring::<R, false, true>(
+                (index, profile),
+                facts,
+                rows,
+                cx,
+                Some(ring),
+                kept,
+            ),
         }
     }
 
@@ -208,7 +218,7 @@ impl Engine {
         }))
     }
 
-    fn walk_ring<R: PoolRows, const FIRST: bool>(
+    fn walk_ring<R: PoolRows, const FIRST: bool, const OWN: bool>(
         &self,
         (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
@@ -258,8 +268,15 @@ impl Engine {
         };
         let place_of = |id| rows.place_of(id);
         let most = if FIRST { 1 } else { MAX_TARGETS };
-        let handed = stage.own_by_place_in(facts, ring, rows.len(), most, &place_of, &mut keep);
+        let handed = if OWN {
+            stage.own_by_place_in(facts, ring, rows.len(), most, &place_of, &mut keep)
+        } else {
+            stage.own_by_place_most(facts, rows.len(), most, &place_of, &mut keep)
+        };
         if FIRST && kept && handed == 1 && !stands.get() {
+            if OWN {
+                return None;
+            }
             let (len, first) = (rows.len() as u32, first_place.get());
             for step in 1..len.min(BESIDE + 1) {
                 keep((first + step) % len);

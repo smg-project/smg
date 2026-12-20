@@ -29,6 +29,12 @@ use crate::{
     Draw,
 };
 
+#[cfg(test)]
+thread_local! {
+    static TEST_VNODE_PROBES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TEST_FENCE_PROBES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 mod lent_ring;
 
 pub use lent_ring::LentRing;
@@ -98,6 +104,7 @@ pub struct Ring {
     buckets: Vec<u32>,
     bucket_shift: u8,
     fence: RetiredWorkers,
+    snapshot: Option<(FxHashSet<WorkerId>, Instant)>,
     shown: Vec<(u32, u8)>,
     shown_epoch: u64,
     shown_by: Vec<u32>,
@@ -262,6 +269,29 @@ impl Ring {
         self.add_many(fresh)
     }
 
+    fn snapshot_live(&self, now: Instant) -> Option<&FxHashSet<WorkerId>> {
+        self.snapshot
+            .as_ref()
+            .filter(|(_, at)| {
+                now.saturating_duration_since(*at) < crate::stages::RETIRED_WORKER_TTL
+            })
+            .map(|(live, _)| live)
+    }
+
+    fn learn_guarded(
+        &mut self,
+        members: impl IntoIterator<Item = (WorkerId, u32)>,
+        now: Instant,
+    ) -> usize {
+        self.fence.expire(now);
+        let (fence, snap) = (&self.fence, self.snapshot_live(now));
+        let fresh: Vec<_> = members
+            .into_iter()
+            .filter(|&(id, _)| !fence.holds(id) && snap.is_none_or(|live| live.contains(&id)))
+            .collect();
+        self.add_many(fresh)
+    }
+
     /// [`Ring::learn`] the rows of pool `pool` and, unless `epoch` is older than the last shown,
     /// note whether a walk may find them: they came in id order (`ordered`) and each is a member.
     pub fn show(
@@ -327,17 +357,17 @@ impl Ring {
         (&self.shown_by, self.shown_many)
     }
 
-    fn has_retired_member(&self, list: &Ring, now: Instant) -> bool {
-        if self.fence.is_empty() {
-            return false;
-        }
-        if list.len() <= self.fence.len() {
-            list.members
-                .iter()
-                .any(|&id| self.fence.is_retired(id, now))
-        } else {
-            self.fence.any_retired(now, |id| list.contains(id))
-        }
+    fn has_live_guard(&self, now: Instant) -> bool {
+        self.fence.has_live(now) || self.snapshot_live(now).is_some()
+    }
+
+    fn blocks_member(&self, id: WorkerId, now: Instant) -> bool {
+        #[cfg(test)]
+        TEST_FENCE_PROBES.with(|c| c.set(c.get() + 1));
+        self.fence.is_retired(id, now)
+            || self
+                .snapshot_live(now)
+                .is_some_and(|live| !live.contains(&id))
     }
 
     fn shown_flags(&self, epoch: u64, pool: u32) -> Option<u8> {
@@ -369,6 +399,9 @@ impl Ring {
     /// Lift the fence on `id`: the feed named it as a member again.
     pub fn admit(&mut self, id: WorkerId) {
         self.fence.admit(id);
+        if let Some((live, _)) = &mut self.snapshot {
+            live.insert(id);
+        }
         self.forget_shown();
     }
 
@@ -376,6 +409,9 @@ impl Ring {
     /// remove it from the ring; `false` when it was not a member.
     pub fn remove(&mut self, id: WorkerId, now: Instant) -> bool {
         self.fence.retire(id, now);
+        if let Some((live, _)) = &mut self.snapshot {
+            live.remove(&id);
+        }
         self.forget_shown();
         let Some(gone) = self.index.remove(&id) else {
             return false;
@@ -498,6 +534,7 @@ impl Ring {
         (rows, most): (usize, usize),
         place_of: &dyn Fn(WorkerId) -> Option<u32>,
         keep: &mut dyn FnMut(u32) -> bool,
+        seen: &mut ([WorkerId; MAX_TARGETS + DRAW_BOUND as usize], usize),
     ) -> usize {
         if rows == 0 || self.len() != rows {
             return 0;
@@ -506,14 +543,21 @@ impl Ring {
         let mut met = [FREE; MAX_TARGETS + DRAW_BOUND as usize];
         let (mut asked, mut kept, mut refused) = (0, 0, 0u32);
         for m in self.around(key) {
+            #[cfg(test)]
+            TEST_VNODE_PROBES.with(|c| c.set(c.get() + 1));
             if met[..asked].contains(&m) {
                 continue;
             }
-            let Some(place) = self.member_id(m).and_then(place_of) else {
+            let Some(id) = self.member_id(m) else {
+                continue;
+            };
+            let Some(place) = place_of(id) else {
                 continue;
             };
             met[asked] = m;
+            seen.0[asked] = id;
             asked += 1;
+            seen.1 = asked;
             let ok = keep(place);
             kept += usize::from(ok);
             refused += u32::from(!ok);
@@ -706,6 +750,18 @@ impl ConsistentHash {
 }
 
 impl ConsistentHash {
+    #[cold]
+    #[inline(never)]
+    fn check_fenced(&self, seen: &[WorkerId]) -> bool {
+        let guard = self.ring.read();
+        let now = Instant::now();
+        if !guard.has_live_guard(now) {
+            self.fenced.store(false, AtomicOrdering::Release);
+            return false;
+        }
+        seen.iter().any(|&id| guard.blocks_member(id, now))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the scorer's inputs, with the ring, the slots and the keys still to try"
@@ -923,11 +979,14 @@ impl Lifecycle for ConsistentHash {
                 ring.remove(old, now);
                 ring.admit(new);
             }
-            Membership::Snapshot(ids) => ring.retain_only(ids, now),
+            Membership::Snapshot(ids) => {
+                ring.retain_only(ids, now);
+                ring.snapshot = Some((ids.iter().copied().collect(), now));
+            }
             Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => {}
         }
         self.fenced
-            .store(!ring.fence.is_empty(), AtomicOrdering::Release);
+            .store(ring.has_live_guard(now), AtomicOrdering::Release);
     }
 }
 
@@ -1034,15 +1093,15 @@ impl Scorer for ConsistentHash {
         if key == 0 {
             return 0;
         }
-        if self.fenced.load(AtomicOrdering::Acquire)
-            && self
-                .ring
-                .read()
-                .has_retired_member(list_ring, Instant::now())
+        let mut seen = ([WorkerId(0); MAX_TARGETS + DRAW_BOUND as usize], 0);
+        let handed = list_ring.walk_places(key, (rows, most), place_of, keep, &mut seen);
+        if handed != 0
+            && self.fenced.load(AtomicOrdering::Acquire)
+            && self.check_fenced(&seen.0[..seen.1])
         {
             return 0;
         }
-        list_ring.walk_places(key, (rows, most), place_of, keep)
+        handed
     }
 
     fn own_by_place_most(
@@ -1119,7 +1178,7 @@ impl Scorer for ConsistentHash {
                 drop(ring);
                 {
                     let mut ring = self.ring.write();
-                    ring.learn(
+                    ring.learn_guarded(
                         kept.iter().map(|&k| {
                             let c = &candidates[k as usize];
                             (c.id, c.key)

@@ -1652,45 +1652,48 @@ fn high_bit_pool_number_does_not_alias_an_indexed_pool() {
 }
 
 #[test]
-fn overlapping_pools_skip_foreign_members_without_worker_lookups() {
-    let shared: Vec<(WorkerId, u32)> = (1_000..=2_023u64)
+fn per_list_ring_matches_shared_ring_subset_order_with_bounded_probes() {
+    let shared: Vec<(WorkerId, u32)> = (1_000..=1_127u64)
         .map(|id| (WorkerId(id), id as u32))
         .collect();
     let sole = [(WorkerId(2_024), 2_024u32)];
     let overlap = [(WorkerId(1_000), 1_000u32), (WorkerId(2_024), 2_024u32)];
-    let mut ring_shared = Ring::new();
-    ring_shared.add_many(shared);
+    let mut ring_all = Ring::new();
+    ring_all.add_many(shared.iter().copied().chain(sole));
     let mut ring_sole = Ring::new();
     ring_sole.add_many(sole);
     let mut ring_overlap = Ring::new();
     ring_overlap.add_many(overlap);
 
-    let probes_sole = ring_sole
-        .around(2)
-        .take_while(|&m| ring_sole.member_id(m) != Some(WorkerId(2_024)))
-        .count()
-        + 1;
-    assert_eq!(
-        probes_sole, 1,
-        "total ring probes for pool 3 key 2 must stay O(1) (got {probes_sole})"
-    );
+    let scorer = ConsistentHash::new(None);
+    for id in 50_000..50_256u64 {
+        scorer.on_membership(&Membership::Removed(WorkerId(id)));
+    }
     let lookups = AtomicU32::new(0);
     let place_of = |id: WorkerId| {
         lookups.fetch_add(1, atomic::Ordering::Relaxed);
         (id == WorkerId(2_024)).then_some(0)
     };
+    TEST_VNODE_PROBES.with(|c| c.set(0));
+    TEST_FENCE_PROBES.with(|c| c.set(0));
     let mut picked = Vec::new();
-    let handed = ring_sole.walk_places(2, (1, MAX_TARGETS), &place_of, &mut |place| {
-        picked.push(place);
-        true
-    });
+    let handed = scorer.own_by_place_in(
+        &keyed(2),
+        Some(&ring_sole),
+        1,
+        MAX_TARGETS,
+        &place_of,
+        &mut |place| {
+            picked.push(place);
+            true
+        },
+    );
     assert_eq!(handed, 1);
     assert_eq!(picked, [0]);
-    let count = lookups.swap(0, atomic::Ordering::Relaxed);
-    assert_eq!(
-        count, 1,
-        "disjoint small pool must skip foreign members without worker lookups (got {count})"
-    );
+    assert_eq!(lookups.swap(0, atomic::Ordering::Relaxed), 1);
+    assert_eq!(TEST_VNODE_PROBES.with(|c| c.get()), 1);
+    assert_eq!(TEST_FENCE_PROBES.with(|c| c.get()), 1);
+
     let place_of_overlap = |id: WorkerId| {
         lookups.fetch_add(1, atomic::Ordering::Relaxed);
         match id {
@@ -1699,18 +1702,50 @@ fn overlapping_pools_skip_foreign_members_without_worker_lookups() {
             _ => None,
         }
     };
-    picked.clear();
-    let handed = ring_overlap.walk_places(2, (2, MAX_TARGETS), &place_of_overlap, &mut |place| {
-        picked.push(place);
-        true
-    });
-    assert_eq!(handed, 2);
-    assert_eq!(picked.len(), 2);
-    let overlap_count = lookups.load(atomic::Ordering::Relaxed);
-    assert_eq!(
-        overlap_count, 2,
-        "overlapping pool must look up only its own members (got {overlap_count})"
-    );
+    for key in 1..=64u64 {
+        picked.clear();
+        TEST_VNODE_PROBES.with(|c| c.set(0));
+        TEST_FENCE_PROBES.with(|c| c.set(0));
+        let handed = scorer.own_by_place_in(
+            &keyed(key),
+            Some(&ring_overlap),
+            2,
+            MAX_TARGETS,
+            &place_of_overlap,
+            &mut |place| {
+                picked.push(place);
+                true
+            },
+        );
+        assert_eq!(handed, 2, "key {key}");
+        assert_eq!(lookups.swap(0, atomic::Ordering::Relaxed), 2, "key {key}");
+        let vnode_probes = TEST_VNODE_PROBES.with(|c| c.get());
+        let fence_probes = TEST_FENCE_PROBES.with(|c| c.get());
+        assert!(
+            vnode_probes > 0 && vnode_probes <= 64,
+            "key {key}: bounded vnode probes on 2-member ring (got {vnode_probes})"
+        );
+        assert_eq!(
+            fence_probes, 2,
+            "key {key}: fence checked only visited rows"
+        );
+        let mut expected = Vec::new();
+        for m in ring_all.around(key) {
+            if let Some(p) = ring_all.member_id(m).and_then(|id| match id {
+                WorkerId(1_000) => Some(0),
+                WorkerId(2_024) => Some(1),
+                _ => None,
+            }) {
+                if !expected.contains(&p) {
+                    expected.push(p);
+                    if expected.len() == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(picked, expected, "key {key}: subset consistency");
+    }
 }
 
 #[test]
@@ -1785,4 +1820,55 @@ fn reusing_a_pool_number_across_epochs_relearns_its_members() {
     );
     let own_ids: Vec<WorkerId> = kept.iter().map(|&i| rows2[i as usize].id).collect();
     assert_eq!(picked, own_ids);
+}
+
+#[test]
+fn unrelated_retirements_bound_fence_probes_and_expired_fences_clear_the_flag() {
+    let mut list_ring = Ring::new();
+    list_ring.add_many((1..=1_024u64).map(|id| (WorkerId(id), id as u32)));
+
+    let live = ConsistentHash::new(None);
+    for id in 10_000..11_024u64 {
+        live.on_membership(&Membership::Removed(WorkerId(id)));
+    }
+    TEST_FENCE_PROBES.with(|c| c.set(0));
+    let handed = live.own_by_place_in(
+        &keyed(1),
+        Some(&list_ring),
+        1_024,
+        MAX_TARGETS,
+        &|id| Some((id.0 - 1) as u32),
+        &mut |_| true,
+    );
+    assert_eq!(handed, MAX_TARGETS);
+    let probes = TEST_FENCE_PROBES.with(|c| c.get());
+    assert_eq!(
+        probes, MAX_TARGETS as u32,
+        "1,024 unrelated live retirements must check only visited members (got {probes})"
+    );
+
+    let scorer = ConsistentHash::new(None);
+    let expired = Instant::now() - RETIRED_WORKER_TTL * 2;
+    {
+        let mut ring = scorer.ring.write();
+        for id in 10_000..11_024u64 {
+            ring.remove(WorkerId(id), expired);
+        }
+    }
+    scorer.fenced.store(true, AtomicOrdering::Release);
+    TEST_FENCE_PROBES.with(|c| c.set(0));
+    let handed = scorer.own_by_place_in(
+        &keyed(1),
+        Some(&list_ring),
+        1_024,
+        MAX_TARGETS,
+        &|id| Some((id.0 - 1) as u32),
+        &mut |_| true,
+    );
+    assert_eq!(handed, MAX_TARGETS);
+    assert!(
+        !scorer.fenced.load(AtomicOrdering::Acquire),
+        "expired fences must clear the fenced flag in O(1) on lookup"
+    );
+    assert_eq!(TEST_FENCE_PROBES.with(|c| c.get()), 0);
 }

@@ -22,14 +22,12 @@ impl RetiredWorkers {
         self.fenced.is_empty()
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.fenced.len()
-    }
-
-    pub(crate) fn any_retired(&self, now: Instant, has: impl Fn(WorkerId) -> bool) -> bool {
-        self.fenced
-            .iter()
-            .any(|(&id, &at)| now.saturating_duration_since(at) < RETIRED_WORKER_TTL && has(id))
+    pub(crate) fn has_live(&self, now: Instant) -> bool {
+        !self.fenced.is_empty()
+            && self
+                .retired
+                .back()
+                .is_some_and(|&(_, at)| now.saturating_duration_since(at) < RETIRED_WORKER_TTL)
     }
 
     /// Whether `id` holds a fence the last [`RetiredWorkers::expire`] left standing.
@@ -45,6 +43,9 @@ impl RetiredWorkers {
 
     pub(crate) fn admit(&mut self, id: WorkerId) {
         self.fenced.remove(&id);
+        if self.fenced.is_empty() {
+            self.retired.clear();
+        }
     }
 
     pub(crate) fn expire(&mut self, now: Instant) {

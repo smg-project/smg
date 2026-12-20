@@ -7,7 +7,7 @@ pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
 
 #[cfg(feature = "in-process")]
-use std::sync::OnceLock;
+use std::sync::{atomic::AtomicBool, OnceLock};
 use std::{
     any::Any,
     cell::{Cell, RefCell},
@@ -644,6 +644,8 @@ pub struct PoolRecords {
     lost: AtomicU64,
     #[cfg(feature = "in-process")]
     ring: OnceLock<Ring>,
+    #[cfg(feature = "in-process")]
+    ring_claimed: AtomicBool,
     no_draw_before: AtomicU64,
     whole_key: u64,
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
@@ -784,6 +786,8 @@ impl PoolRecords {
             lost: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             ring: OnceLock::new(),
+            #[cfg(feature = "in-process")]
+            ring_claimed: AtomicBool::new(false),
             no_draw_before: AtomicU64::new(0),
         }
     }
@@ -913,19 +917,17 @@ impl PoolRecords {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn ring(&self) -> Option<&Ring> {
-        self.ring.get()
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn init_ring(&self) {
-        if self.places.by_id().is_some() {
-            self.ring.get_or_init(|| {
-                let mut ring = Ring::new();
-                ring.add_many(self.fixed.iter().map(|row| (row.id, row.key)));
-                ring
-            });
+    pub(crate) fn ring_or_init(&self) -> Option<&Ring> {
+        if let Some(ring) = self.ring.get() {
+            return Some(ring);
         }
+        if self.places.by_id().is_none() || self.ring_claimed.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let mut ring = Ring::new();
+        ring.add_many(self.fixed.iter().map(|row| (row.id, row.key)));
+        let _ = self.ring.set(ring);
+        self.ring.get()
     }
 
     #[inline]

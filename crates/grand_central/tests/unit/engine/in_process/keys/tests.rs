@@ -1075,3 +1075,50 @@ fn overlapping_in_process_pools_keep_each_lists_own_ring_and_skip_retired_worker
         "live list without the retired worker keeps its on-demand walk"
     );
 }
+
+#[test]
+fn first_unlent_keyed_decision_uses_the_lists_ring_directly_without_building_two_rings() {
+    let engine = preset("consistent_hashing");
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let first = decided(&engine, &keyed(1, &members)).decision;
+    assert!(
+        first.pick().expect("a pick").trace.drew_first(),
+        "first unlent keyed decision must walk the list's ring directly instead of building two rings"
+    );
+    let all: Vec<u32> = (0..8).collect();
+    let mut forced = keyed(1, &members);
+    forced.request.constraints.places = Some(&all);
+    let reference = decided(&engine, &forced).decision;
+    assert!(!reference.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&first), targets(&reference));
+}
+
+#[test]
+fn a_snapshot_omitting_an_excluded_worker_skips_it_on_a_stale_list() {
+    for exclude_during_warm in [true, false] {
+        let engine = preset("consistent_hashing");
+        let list = pool(8);
+        let members = PublishedList::new(Arc::clone(&list));
+        let owner_id =
+            targets(&decided(&preset("consistent_hashing"), &keyed(1, &members)).decision)[0].1;
+        let excluded = [owner_id];
+        let mut warm = keyed(1, &members);
+        if exclude_during_warm {
+            warm.request.constraints.excluded = &excluded;
+        }
+        let _ = decided(&engine, &warm);
+        let stay: Vec<WorkerId> = list
+            .iter()
+            .map(|w| WorkerId::from_address(w.url()))
+            .filter(|&id| id != owner_id)
+            .collect();
+        engine.on_membership(&crate::tracking::Membership::Snapshot(&stay));
+        let after = decided(&engine, &keyed(1, &members)).decision;
+        assert_ne!(
+            targets(&after)[0].1,
+            owner_id,
+            "exclude_during_warm={exclude_during_warm}: snapshot-omitted worker must not be picked"
+        );
+    }
+}
