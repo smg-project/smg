@@ -2790,18 +2790,12 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
     assert!(!all.dp_rank_count_verified);
     assert!(all.loads[0].is_placeholder && !all.loads[1].is_placeholder);
     let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(1))
-            .expect("rank 1 record")
-            .dp_rank_count,
-        Some(2)
-    );
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(0))
-            .expect("rank 0 placeholder")
-            .dp_rank_count,
-        Some(0)
-    );
+    let rank1 = kv_events::LoadSource::load(&source, Some(1)).expect("rank 1 record");
+    assert_eq!(rank1.dp_rank_count, Some(2));
+    assert_eq!(rank1.dp_rank_mask, Some(0b11));
+    let rank0 = kv_events::LoadSource::load(&source, Some(0)).expect("rank 0 placeholder");
+    assert_eq!(rank0.dp_rank_count, Some(0));
+    assert_eq!(rank0.dp_rank_mask, Some(0b11));
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
@@ -4368,4 +4362,54 @@ async fn pushed_load_preserves_prefill_work_while_get_loads_rebases() {
     );
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn tokenspeed_load_mask_uses_logical_dp_ranks_not_zmq_engine_indices() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 2;
+    cfg.model.data_parallel_size = 2;
+    let server = TokenSpeedServicerServer::start(cfg).expect("servicer starts");
+    let ready = |rank: u32| EngineCoreReadyResponse {
+        data_parallel_rank: rank,
+        ..default_ready_response()
+    };
+    let (_first, _second) = tokio::join!(
+        connect_to_frontend(&handshake, EngineId::from_engine_index(4), ready(0)),
+        connect_to_frontend(&handshake, EngineId::from_engine_index(3), ready(1)),
+    );
+    let _first = _first.expect("identity 4 handshake");
+    let _second = _second.expect("identity 3 handshake");
+    wait_until(|| server.engine_ready()).await;
+    let engine = server.state.shared.engine().expect("connected client");
+    assert_eq!(
+        (engine.rank_of_engine(4), engine.rank_of_engine(3)),
+        (Some(0), Some(1))
+    );
+
+    let mut client = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let batch = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("batch in time")
+            .expect("stream ok")
+            .expect("batch item");
+        let load = batch.load.expect("EngineLoad");
+        assert_eq!(load.dp_rank_mask, Some(0b11));
+        seen.push(batch.dp_rank.expect("dp_rank"));
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 1]);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
 }

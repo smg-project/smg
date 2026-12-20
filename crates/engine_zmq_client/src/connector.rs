@@ -3019,6 +3019,11 @@ impl<P: EngineProtocol> RequestStream<P> {
     pub fn engine_index(&self) -> Option<u32> {
         self.engine_id.engine_index()
     }
+
+    /// The ZMQ identity of the engine serving this request.
+    pub fn engine_id(&self) -> &EngineId {
+        &self.engine_id
+    }
 }
 
 impl<P: EngineProtocol> Stream for RequestStream<P> {
