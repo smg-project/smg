@@ -1,5 +1,3 @@
-//! Workflow state management
-
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -10,50 +8,46 @@ use crate::types::{
     WorkflowState, WorkflowStatus,
 };
 
-/// Trait for workflow state persistence.
-///
-/// Implement this trait to provide custom storage backends (e.g., PostgreSQL, Redis).
-/// The default implementation is `InMemoryStore` which keeps state in memory.
+/// Where the engine keeps the state of each workflow instance.
 #[async_trait]
 pub trait StateStore<D: WorkflowData>: Send + Sync + Clone {
-    /// Save workflow state
     async fn save(&self, state: WorkflowState<D>) -> WorkflowResult<()>;
 
-    /// Load workflow state by instance ID
+    /// The state of `instance_id`; errors with `NotFound` when the store has none.
     async fn load(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<WorkflowState<D>>;
 
-    /// Update workflow state using a closure
+    /// Applies `f` to the state of `instance_id` in place; errors with `NotFound` when there is
+    /// none.
     async fn update<F>(&self, instance_id: WorkflowInstanceId, f: F) -> WorkflowResult<()>
     where
         F: FnOnce(&mut WorkflowState<D>) + Send;
 
-    /// Delete workflow state
     async fn delete(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<()>;
 
-    /// List all active workflows (Running or Pending)
+    /// Running or Pending only: `force_cancel_all` cancels each one it returns.
     async fn list_active(&self) -> WorkflowResult<Vec<WorkflowState<D>>>;
 
-    /// List all workflows
     async fn list_all(&self) -> WorkflowResult<Vec<WorkflowState<D>>>;
 
-    /// Check if workflow is cancelled without loading full state
+    /// Whether `instance_id` is cancelled, without copying its state; errors with `NotFound` when
+    /// there is none.
     async fn is_cancelled(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool>;
 
-    /// Clean up old completed/failed/cancelled workflows beyond a time threshold
+    /// Keeps Running, Pending and Paused workflows; removes the others not updated within `ttl`.
     async fn cleanup_old_workflows(&self, ttl: Duration) -> usize;
 
-    /// Get just the workflow context without cloning the entire state
+    /// A copy of the context of `instance_id` without the rest of its state; errors with `NotFound`
+    /// when there is none.
     async fn get_context(
         &self,
         instance_id: WorkflowInstanceId,
     ) -> WorkflowResult<WorkflowContext<D>>;
 
-    /// Clean up a specific workflow immediately if it's in a terminal state
-    /// Returns true if the workflow was removed, false otherwise
+    /// Returns true if the workflow was removed, false otherwise.
     async fn cleanup_if_terminal(&self, instance_id: WorkflowInstanceId) -> bool;
 }
 
-/// In-memory state storage for workflow instances
+/// A [`StateStore`] that keeps the state of every workflow instance in memory.
 #[derive(Clone)]
 pub struct InMemoryStore<D: WorkflowData> {
     states: Arc<RwLock<HashMap<WorkflowInstanceId, WorkflowState<D>>>>,
@@ -66,7 +60,6 @@ impl<D: WorkflowData> InMemoryStore<D> {
         }
     }
 
-    /// Get count of workflows by status
     pub fn count_by_status(&self, status: WorkflowStatus) -> usize {
         self.states
             .read()
@@ -75,7 +68,7 @@ impl<D: WorkflowData> InMemoryStore<D> {
             .count()
     }
 
-    /// Get total count of all workflows
+    /// The number of workflow instances held, whatever their status.
     pub fn count(&self) -> usize {
         self.states.read().len()
     }
@@ -148,7 +141,6 @@ impl<D: WorkflowData> StateStore<D> for InMemoryStore<D> {
         let initial_count = states.len();
 
         states.retain(|_, state| {
-            // Keep active workflows
             if matches!(
                 state.status,
                 WorkflowStatus::Running | WorkflowStatus::Pending | WorkflowStatus::Paused
@@ -156,7 +148,6 @@ impl<D: WorkflowData> StateStore<D> for InMemoryStore<D> {
                 return true;
             }
 
-            // For terminal workflows, check age
             let age = now
                 .signed_duration_since(state.updated_at)
                 .to_std()
@@ -172,8 +163,7 @@ impl<D: WorkflowData> StateStore<D> for InMemoryStore<D> {
                 "Cleaned up old workflow states"
             );
         }
-        // A burst of instances grows the table and nothing else shrinks it:
-        // without this an emptied table keeps the burst's size for good.
+        // A burst of instances grows the table and nothing else shrinks it.
         states.shrink_to_fit();
         removed_count
     }

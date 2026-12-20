@@ -1,10 +1,3 @@
-//! A fleet of eight realistic mock gRPC workers reporting loads the way the
-//! vLLM servicer does: with load polling held off,
-//! their loads still reach the gateway through the KV-event streams, as the
-//! `EngineLoad` record on every batch and as `load_only` heartbeats while
-//! the engines are idle, and land in the same `smg_engine_*` gauges a poll
-//! fills.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -29,8 +22,6 @@ use crate::{
 const MODEL: &str = "mock-model";
 const WORKERS: usize = 8;
 
-/// A realistic mock gRPC worker with prefix caching (so it streams KV events)
-/// and vLLM-like load reports.
 async fn start_realistic_worker() -> u16 {
     serve_mock_worker_with(|port| mock_worker::config::Config {
         host: "127.0.0.1".to_string(),
@@ -68,9 +59,8 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
         ports.push(start_realistic_worker().await);
     }
 
-    // Cache-aware routing (the KV-event subscriptions) with the load poll held
-    // off: the monitor's loops are never started, so every load the gateway
-    // learns came through an event stream.
+    // Cache-aware routing (the KV-event subscriptions) with the load poll held off: the monitor's
+    // loops are never started, so every load the gateway learns came through an event stream.
     let config = RouterConfig::builder()
         .grpc_connection()
         .cache_aware_policy(0.5, 32, 1.1, 60, 1_000_000)
@@ -109,8 +99,6 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
         urls.push(url);
     }
 
-    // Idle engines publish no KV events; their streams still send the load
-    // record as heartbeats within a second or so of the subscription.
     let client = smg::server::http_client_builder()
         .no_proxy()
         .build()
@@ -134,10 +122,8 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
                 })
             })
             .count();
-        // The records come as load_only batches (the engines are idle) that
-        // the gateway counts as such, admitting none into the index. A
-        // worker's first load may reach the gateway by its poll before its
-        // stream's heartbeat, so the batch count is waited for as well.
+        // A worker's load gauge may fill before its stream's first `load_only` heartbeat, so the
+        // batch count is waited for as well.
         let load_only: f64 = body
             .lines()
             .filter(|line| {

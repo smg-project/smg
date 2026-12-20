@@ -17,7 +17,8 @@ pub struct PeriodicTask {
 }
 
 impl PeriodicTask {
-    /// Spawn a background thread that periodically executes a task.
+    /// Spawns a thread that runs `task` every `interval_secs` seconds, the first run one interval
+    /// after the spawn, until the returned task is dropped.
     pub fn spawn<F>(interval_secs: u64, debug_name: &'static str, task: F) -> Self
     where
         F: Fn() + Send + 'static,
@@ -29,11 +30,9 @@ impl PeriodicTask {
             let interval = Duration::from_secs(interval_secs);
 
             loop {
-                // One timed wait per interval. Shutdown stores the flag and unparks (an unpark
-                // before the park leaves a token, so the park returns at once); a spurious
-                // wake-up parks again for the rest of the interval. An interval the clock
-                // cannot reach (the configuration does not bound it) has no deadline: the
-                // thread parks until shutdown and the task never runs.
+                // An unpark before the park leaves a token, so the park returns at once; an
+                // interval the clock cannot reach has no deadline, so the thread parks until
+                // shutdown.
                 let deadline = Instant::now().checked_add(interval);
                 loop {
                     if shutdown_clone.load(Ordering::Acquire) {
@@ -69,12 +68,9 @@ impl Drop for PeriodicTask {
         self.shutdown_flag.store(true, Ordering::Release);
 
         if let Some(handle) = self.handle.take() {
-            // The thread may be parked until its deadline: the unpark ends the wait now.
             handle.thread().unpark();
-            // A task closure that (transitively) owns its own PeriodicTask, e.g. via the last
-            // Arc to the struct storing it, runs this drop on the task's own thread, where a
-            // self-join would deadlock or error. Detach: the flag is set, so the thread exits
-            // once this drop returns.
+            // A task closure that owns its own PeriodicTask runs this drop on the task's thread,
+            // where a self-join would deadlock; detach, as the flag is set.
             if handle.thread().id() == thread::current().id() {
                 debug!(
                     "{} dropped from its own thread; detaching instead of self-joining",
@@ -109,9 +105,6 @@ mod tests {
         assert!(counter.load(Ordering::SeqCst) >= 1);
     }
 
-    /// Drops `task` on a helper thread and waits for the drop under a bound
-    /// far above any host pause: only a wait the shutdown did not wake
-    /// reaches it, and that fails the case by name instead of hanging it.
     fn assert_the_drop_returns(task: PeriodicTask) {
         let (dropped, done) = mpsc::channel();
         thread::spawn(move || {
@@ -122,8 +115,6 @@ mod tests {
             .expect("the drop woke the task's wait");
     }
 
-    /// The drop ends a timed wait instead of waiting it out. The interval is
-    /// a day, which no test run reaches, so the drop returning is the proof.
     #[test]
     fn test_periodic_task_responds_to_shutdown() {
         let task = PeriodicTask::spawn(24 * 60 * 60, "test", || {});
@@ -132,8 +123,6 @@ mod tests {
         assert_the_drop_returns(task);
     }
 
-    /// An interval the clock cannot reach never fires and never panics: the thread has no
-    /// deadline and parks until the drop wakes it, so the drop returning is the proof.
     #[test]
     fn test_periodic_task_with_an_unreachable_interval_parks_until_shutdown() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -149,8 +138,6 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
-    /// A parked thread wakes once per interval (plus once at shutdown). Each wake-up is one
-    /// voluntary context switch in the task thread's own scheduler counters.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_periodic_task_wakes_once_per_interval() {
@@ -162,7 +149,6 @@ mod tests {
         let task_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let task_dir_clone = Arc::clone(&task_dir);
         let _task = PeriodicTask::spawn(1, "test", move || {
-            // /proc/thread-self resolves to the running thread's task directory.
             if let Ok(p) = std::fs::read_link("/proc/thread-self") {
                 *task_dir_clone.lock().unwrap() = Some(Path::new("/proc").join(p));
             }

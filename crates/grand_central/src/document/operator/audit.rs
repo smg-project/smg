@@ -1,7 +1,5 @@
-//! An audit leaves live decisions to the standing spec. In a successful audit, [`composed`]
-//! adds a shadow where a binding's profile or its name differs. Pairs get shadows only on
-//! the sides that differ. Shadow decisions count per binding.
-//! Each audit starts from [`base`] so it replaces any previous audit.
+//! An audit leaves live decisions to the standing spec and adds shadows where a binding's profile
+//! or its name differs.
 
 use std::{
     borrow::Cow,
@@ -46,9 +44,8 @@ fn of_an_audit(shadow: &ShadowSpec) -> bool {
     }
 }
 
-/// A binding shadow under [`AUDIT_PREFIX`] marks an audit. [`PolicySpec::writes_no_audit_profile`]
-/// bars such profile names in operator input. An older store record may contain such a shadow.
-/// It counts as an audit from startup until another spec is enforced. The next audit replaces it.
+/// An older store record may contain a shadow under [`AUDIT_PREFIX`]; it counts as an audit
+/// from startup until another spec is enforced.
 pub(super) fn marked(spec: &PolicySpec) -> bool {
     let mut shadows = spec.bindings.iter().filter_map(|b| b.shadow.as_ref());
     shadows.any(of_an_audit)
@@ -60,7 +57,6 @@ fn names(profile: &ProfileSpec, stage: &str) -> bool {
         || profile.pick.name() == stage
 }
 
-/// Remove audit shadows, all profiles under the audit prefix and any plugins left unused.
 /// Validation rejects unused plugins, so pruning plugins leaves an unaudited spec intact.
 fn base(standing: &PolicySpec) -> PolicySpec {
     let mut base = standing.clone();
@@ -77,8 +73,7 @@ fn base(standing: &PolicySpec) -> PolicySpec {
     base
 }
 
-/// For a spec with one profile and no bindings, match the validator's implicit binding
-/// to every single-worker request.
+/// Matches the validator's implicit binding for a spec with one profile and no bindings.
 fn built(spec: &PolicySpec) -> BindingSpec {
     BindingSpec {
         profile: spec.profiles.keys().next().cloned().map(ProfileNames::One),
@@ -93,9 +88,8 @@ fn bindings(spec: &PolicySpec) -> Cow<'_, [BindingSpec]> {
     Cow::Owned(vec![built(spec)])
 }
 
-/// The controller checks its file against the base with explicit bindings (`written`).
-/// If the base has one profile and only the binding from [`built`], omitting it (`bare`)
-/// yields the same composition, so either digest matches.
+/// If the base has one profile and only the binding from [`built`], omitting it (`bare`) yields the
+/// same composition, so either digest matches.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(any(test, feature = "controller")),
@@ -116,7 +110,6 @@ impl Base {
     }
 }
 
-/// Only a [`marked`] spec has audit base digests ([`Base`]).
 pub(super) fn based(spec: &PolicySpec) -> Result<Option<Base>, SpecError> {
     if !marked(spec) {
         return Ok(None);
@@ -131,11 +124,9 @@ pub(super) fn based(spec: &PolicySpec) -> Result<Option<Base>, SpecError> {
     Ok(Some(Base { written, bare }))
 }
 
-/// The document manager checks generation separately. [`composed`] sets the rules for
-/// shared plugins, profiles and bindings.
+/// The document manager checks generation separately.
 const READ_APART: [&str; 4] = ["generation", "plugins", "profiles", "bindings"];
 
-/// Treat an omitted block as an empty map when locating a differing key.
 fn keyed<'a>(
     block: Option<&'a Value>,
     none: &'a Map<String, Value>,
@@ -147,8 +138,6 @@ fn keyed<'a>(
     }
 }
 
-/// Compare serialized blocks in document order so new blocks must also match unless listed
-/// in [`READ_APART`]. Report the first mismatch by block and, if a key differs, by key.
 fn blocks_alike(stands: &PolicySpec, audited: &PolicySpec) -> Result<(), SpecRejected> {
     let written = |spec: &PolicySpec| match serde_json::to_value(spec) {
         Ok(Value::Object(blocks)) => Ok(blocks),
@@ -186,7 +175,6 @@ fn blocks_alike(stands: &PolicySpec, audited: &PolicySpec) -> Result<(), SpecRej
     Ok(())
 }
 
-/// Report the first differing field outside `profile` by its document name.
 /// An omitted plan means `single`.
 fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
     // Keep this exhaustive so every new field requires an explicit comparison or exclusion.
@@ -238,18 +226,7 @@ fn beside(binding: &BindingSpec) -> impl Iterator<Item = &str> {
     canary.chain(shadow)
 }
 
-/// Both inputs must pass validation. Validate the result on write to catch unsupported shadows.
-/// Bindings share one prefixed copy per shadowed profile name. Add missing plugins it names.
-///
-/// # Errors
-///
-/// [`SpecRejected::Audit`] names the first path that prevents composition with the base.
-/// - A block outside [`READ_APART`] differs or the specs disagree on a shared plugin.
-/// - Binding counts differ or bindings at the same position differ outside `profile`.
-/// - A binding needing an audit shadow already has one of its own, or the encode side changes.
-/// - A new or changed profile in `audited` has no live binding or a canary or shadow names it.
-///   Report the profile by name so the audit cannot silently skip it.
-/// - No binding changes a profile or its name.
+/// Both inputs must pass validation; validate the result on write to catch unsupported shadows.
 pub(super) fn composed(
     standing: &PolicySpec,
     audited: &PolicySpec,
@@ -329,7 +306,6 @@ pub(super) fn composed(
                 return Err(refused(format!("profiles.{name}"), UNRUN));
             }
         }
-        // A name no binding keeps in place can be an override.
         if overrides && !retained.contains(name.as_str()) && !aside.contains(name.as_str()) {
             composed
                 .profiles
@@ -344,12 +320,8 @@ pub(super) fn composed(
     Ok(composed)
 }
 
-/// Only here does the crate serialize a spec as text. The write must read the YAML back
-/// with the same digest and assign the generation again. `number` makes no generation claim.
-///
-/// # Errors
-///
-/// [`SpecRejected::AuditTooLarge`] if the composed YAML exceeds the source document size limit.
+/// The write must read the YAML back with the same digest and assign the generation again; `number`
+/// makes no generation claim.
 pub(super) fn written(
     mut composed: PolicySpec,
     number: u64,

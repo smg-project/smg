@@ -1,5 +1,3 @@
-//! The smg executable against the controller's control and gateway listeners.
-
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},

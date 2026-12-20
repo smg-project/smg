@@ -1,9 +1,3 @@
-//! `--grand-central-ca-cert-path` requires TLS to the controller with a certificate valid for
-//! the address's host under the configured root. Without the flag the gateway dials in clear.
-//!
-//! Before dialing, reject unreadable root files, undecodable PEM blocks and files with no
-//! usable certificate. The root store skips decoded blocks that are not certificates, so a
-//! valid root alongside one still works. Errors must name the flag and path without file contents.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
@@ -28,14 +22,11 @@ use crate::common::test_certs::TestCertificates;
 /// Only the controller knows this worker initially. Its URL is never dialed here.
 const WORKER: &str = "http://127.0.0.1:9";
 
-/// Allow for a busy host when waiting for the worker list.
 const WITHIN: Duration = Duration::from_secs(20);
 
-/// Start gateways that should receive no list first. Once a peer gets the same controller's
-/// list, allow a follower retry before checking the other registries.
+/// One follower retry after a gateway took the list; those that must take none start first.
 const SETTLE: Duration = Duration::from_secs(1);
 
-/// A PEM block that decodes and is no certificate: three zero bytes.
 const NO_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
 /// The controller binds its certificate before gateway startup would install the provider.
@@ -46,7 +37,6 @@ fn tls_provider() {
     });
 }
 
-/// Apply `tls` to all gRPC listeners to match the service's `--tls-cert`.
 fn controller_config(tls: Option<&Tls>) -> Config {
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let listener =
@@ -66,8 +56,6 @@ fn controller_config(tls: Option<&Tls>) -> Config {
     config
 }
 
-/// As in the service, the listener accepts the stated gateway name without a client certificate.
-/// The controller serves one ready worker until `gateways` completes.
 #[expect(
     clippy::expect_used,
     reason = "test helper: the controller of a case binds, serves and stops"
@@ -245,7 +233,6 @@ async fn a_root_whose_one_block_is_no_certificate_refuses_the_start() {
     assert!(!refused.contains("BEGIN CERTIFICATE"), "{refused}");
 }
 
-/// Each dial reads the whole file, so a valid root cannot rescue a truncated block.
 #[tokio::test]
 async fn a_root_with_a_block_cut_short_refuses_the_start() {
     let certs = TestCertificates::generate().expect("an authority");

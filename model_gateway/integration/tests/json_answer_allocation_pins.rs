@@ -1,10 +1,3 @@
-//! What a typed JSON answer allocates, pinned at today's count: the body's
-//! one exact-size allocation beside the response parts' own, so the next
-//! change that hands the body a buffer with spare capacity, sizes a buffer
-//! per answer or writes through a growing writer fails a test rather than
-//! moving the mock bed's allocation count inside its noise. A separate
-//! executable, so it can declare the counting allocator the pin needs.
-
 #![expect(
     clippy::print_stderr,
     reason = "the counts a pin reads are printed for the Numbers table"
@@ -31,7 +24,6 @@ use serde::Serialize;
 use smg::routers::common::json_response;
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -59,14 +51,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// A chat completion's shape, sized like a short answer's response body.
 #[derive(Serialize)]
 struct Completion {
     id: String,
@@ -101,7 +91,6 @@ struct Usage {
     total_tokens: u32,
 }
 
-/// A completion whose body is `sentences` repeats of one sentence long.
 fn completion(sentences: usize) -> Completion {
     Completion {
         id: format!("chatcmpl-{}", "0123456789abcdef".repeat(2)),
@@ -128,8 +117,6 @@ fn completion(sentences: usize) -> Completion {
     }
 }
 
-/// Polls a ready future to completion without a runtime: a response body
-/// built from bytes resolves on its first poll.
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let mut context = Context::from_waker(Waker::noop());
@@ -141,7 +128,6 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-/// The response's content type and body bytes, or the body's own error.
 fn body_of(response: Response) -> Result<(Option<String>, Vec<u8>), axum::Error> {
     let (parts, body) = response.into_parts();
     let content_type = parts
@@ -153,8 +139,6 @@ fn body_of(response: Response) -> Result<(Option<String>, Vec<u8>), axum::Error>
     Ok((content_type, bytes.to_vec()))
 }
 
-/// The allocation calls of the response parts alone: the same content type
-/// around an empty body, which allocates nothing of its own.
 fn parts_allocations() -> usize {
     let (response, calls) = allocations_during(|| {
         (
@@ -177,7 +161,6 @@ fn a_json_answer_allocates_once_for_its_body() {
         expected.len()
     );
 
-    // Warm the thread once: its buffer reaches the body's size.
     drop(json_response(&value));
     parts_allocations();
 
@@ -197,7 +180,6 @@ fn a_json_answer_allocates_once_for_its_body() {
 
 #[test]
 fn a_json_answer_past_the_retained_size_is_exact_and_leaves_the_thread_warm() {
-    // About 90 KiB: past the capacity a thread keeps between answers.
     let large = completion(2_000);
     let expected = serde_json::to_vec(&large).expect("a serializable answer");
     assert!(expected.len() > 64 * 1024, "{} bytes", expected.len());
@@ -205,10 +187,8 @@ fn a_json_answer_past_the_retained_size_is_exact_and_leaves_the_thread_warm() {
     let (_, bytes) = body_of(json_response(&large)).expect("a body built from bytes");
     assert_eq!(bytes, expected, "the same bytes as serde_json writes");
 
-    // The thread's buffer went with the large body (the retention cap): the
-    // next short answer grows a new one, more than the one allocation of a
-    // warm thread, and the one after that is back to one. Without the cap
-    // the large buffer would stay and the first count would be the warm one.
+    // The large body takes the thread's buffer with it (the retention cap), so the next short
+    // answer grows a new buffer and the one after is back to one allocation.
     let short = completion(9);
     let parts = parts_allocations();
     let (response, regrown) = allocations_during(|| json_response(&short));

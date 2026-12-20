@@ -1,9 +1,3 @@
-//! The monitor's own sink of the load port: the receipts of the pushed
-//! records and the poll decision they give, the overload verdict written on
-//! the registry's worker, the cache of rank loads, and the trim of what the
-//! routing side booked. [`WorkerMonitor::new`](super::WorkerMonitor::new)
-//! builds it over the registry and the routing side it is handed.
-
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -28,10 +22,6 @@ pub(super) struct ClassicLoadSink<G> {
     worker_registry: Arc<WorkerRegistry<G>>,
     load_consumer: Arc<dyn LoadConsumer>,
     worker_load_manager: Arc<WorkerLoadManager>,
-    /// When each rank of a worker last pushed a load record, by receipt:
-    /// the tick's poll decision reads it (see [`PollMode`]). Keyed by the
-    /// worker's URL, a string the host registered, and every record looks
-    /// its worker up: it hashes with FxHash.
     pushed_at: Mutex<FxHashMap<String, BTreeMap<i32, Instant>>>,
 }
 
@@ -75,10 +65,8 @@ impl<G: Generation> ClassicLoadSink<G> {
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
-    // A poll reads the rows a push's verdict reads, under either sink. A
-    // report made entirely of pushes has already voted in `record_at`. The
-    // default sink judges it again if the poll took a row out of the rows
-    // that vote read. A writer does not: it would count one push twice.
+    // A report made entirely of pushes already voted in `record_at`; a writer must not judge it
+    // again, as it would count one push twice.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
@@ -127,10 +115,6 @@ impl<G: Generation> ClassicLoadSink<G> {
         log_overload_edge(worker.as_ref(), verdict, &reading, source);
     }
 
-    /// The poll decision for `url` at `now` from the receipt times of its
-    /// pushed records: none on file polls, a record within `interval` on
-    /// every pushing rank suppresses the poll, an older one on any rank
-    /// falls back to it.
     pub(super) fn poll_mode_of(&self, url: &str, now: Instant, interval: Duration) -> PollMode {
         let pushed = self.pushed_at.lock();
         match pushed.get(url) {
@@ -148,13 +132,6 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
-    /// Heartbeats can name only the last active rank. A quiet rank's old
-    /// receipt keeps fallback polls running until that rank pushes again.
-    /// Polls refresh only ranks already on file, since a rank that never
-    /// pushed has no receipt to age. A rank worker holds only its own rank.
-    ///
-    /// Mark pushes since the poll started and omissions from a complete
-    /// listing. The collector checks the version before dropping a row.
     pub(super) fn merge(
         &self,
         url: &str,
@@ -163,18 +140,14 @@ impl<G: Generation> ClassicLoadSink<G> {
         polled_at: Instant,
         ranks: &mut PolledRanks,
     ) {
-        // A rollup from a gateway registered as a worker is keyed by
-        // downstream worker, not by rank: its entries all say rank 0 and
-        // would collapse into one slot (the DP cache applies the same
-        // guard).
+        // A rollup from a gateway registered as a worker is keyed by downstream worker, not by
+        // rank: its entries all say rank 0 and would collapse into one slot.
         if !load.ranks_are_dp_ranks() {
             return;
         }
         let Some(report) = on_file else {
             return;
         };
-        // A backend-wide gauge has no token capacity. A short answer may
-        // feed the rank cache but cannot establish that a rank left.
         let lists_ranks = if load.loads.is_empty() {
             load.dp_rank_count <= 0
         } else {
@@ -194,8 +167,6 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
-    /// A poll from an older term or policy can omit a row that survives.
-    /// Only the final file tells us which receipts can go.
     pub(super) fn retain_receipts(&self, url: &str, report: &WorkerLoadResponse) {
         if let Some(times) = self.pushed_at.lock().get_mut(url) {
             times.retain(|rank, _| {
@@ -207,7 +178,6 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
-    /// Whether a receipt of `rank` stands for `url`, for the cases.
     #[cfg(test)]
     pub(super) fn has_receipt(&self, url: &str, rank: i32) -> bool {
         self.pushed_at
@@ -216,9 +186,6 @@ impl<G: Generation> ClassicLoadSink<G> {
             .is_some_and(|ranks| ranks.contains_key(&rank))
     }
 
-    /// One polled member of an engine's answer: rows are merged, an answer
-    /// without a row retracts unless it counts ranks, and either that or a
-    /// failed fetch clears the default sink's overload veto.
     fn member(&self, member: &PolledMember<'_>, polled_at: Instant, ranks: &mut PolledRanks) {
         let worker = member.worker;
         let url = worker.url();
@@ -242,9 +209,6 @@ impl<G: Generation> ClassicLoadSink<G> {
     }
 }
 
-/// Whether two handles count their requests on one runtime: a same-URL
-/// `replace()` hands the worker that comes the runtime of the handle that
-/// leaves, and a worker registered anew counts on its own.
 fn counts_on_one_runtime(a: &dyn Worker, b: &dyn Worker) -> bool {
     matches!(
         (a.runtime_state(), b.runtime_state()),
@@ -330,21 +294,7 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
     }
 
     fn tick(&self, tick: &GroupTick<'_>) {
-        // The poll is also the reconciliation tick: each policy trims what it
-        // booked on a worker to the requests the router still holds there,
-        // the safety net behind the load guard's completion report. It runs
-        // for every worker, polled or served by its stream, whether or not a
-        // fetch succeeded; the live count is the router's. A handle that
-        // left a URL where another worker counts on its own now is the one
-        // it skips.
         for worker in tick.workers {
-            // What is booked is kept by URL. Where the registry holds
-            // another worker at this URL, the count of the handle that left
-            // need not be that worker's. One registered anew counts on a
-            // runtime of its own and is trimmed at its own tick: the handle
-            // is skipped. A `replace()` hands the worker that comes the
-            // runtime of the handle that leaves: the handle's count is the
-            // live one, and it trims as before.
             if self
                 .worker_registry
                 .get_by_url(worker.url())
@@ -363,32 +313,21 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
 
 impl<G: Generation> ClassicLoadSink<G> {
     fn update_rank_cache(&self, tick: &GroupTick<'_>) {
-        // The DP cache deliberately keeps last-known-good entries so routing
-        // decisions still have a hint to fall back to when the upstream is
-        // briefly unreachable.
+        // The DP cache deliberately keeps last-known-good entries so routing still has a hint when
+        // the upstream is briefly unreachable.
         if tick.reports.is_empty() {
             return;
         }
         let mut group_dp_loads = Vec::new();
         let mut dp_evict: Vec<String> = Vec::new();
         for polled in tick.reports {
-            // The rank counts are laid by URL. A worker the registry no
-            // longer holds at its URL lays none there: its eviction clears
-            // them. A removal can land between this test and
-            // `update_dp_loads` below, since this road holds no lock the
-            // eviction takes: the counts name the worker that laid them, so
-            // the next worker registered at the URL is given no rank by them.
+            // A removal can land between this test and `update_dp_loads`, since no eviction lock is
+            // held; the counts name the worker that laid them.
             if !self.worker_registry.is_current_handle(polled.worker) {
                 continue;
             }
-            // Only feed the DP-rank cache from responses that carry real
-            // absolute per-rank token counts. Ratio-only snapshots,
-            // which would otherwise poison with a fake `{0: 0}`
-            // entry and collapse DP routing onto rank 0.
-            //
-            // A fleet rollup from a gateway worker is keyed by downstream
-            // worker, not by rank, so its repeated `dp_rank: 0` entries
-            // would overwrite each other down to a single bogus rank.
+            // Ratio-only snapshots would poison the DP-rank cache with a fake `{0: 0}` entry and
+            // collapse routing onto rank 0.
             if polled.carries_rank_capacity {
                 group_dp_loads.push((polled.worker, dp_rank_token_loads(polled.report)));
             } else {

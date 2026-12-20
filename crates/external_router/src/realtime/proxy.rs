@@ -1,5 +1,3 @@
-//! Bidirectional WebSocket proxy between client (axum) and upstream (tungstenite).
-
 use std::{borrow::Cow, sync::Arc};
 
 use axum::extract::ws::{Message as AxumMessage, WebSocket};
@@ -18,9 +16,6 @@ use crate::error;
 
 type UpstreamWs = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Reads only the `"type"` field of a realtime event, avoiding a full `ClientEvent` or
-/// `ServerEvent` deserialize on every frame. `Cow` borrows plain strings and allocates only for
-/// JSON escapes (e.g. `\u002E`).
 #[derive(Deserialize)]
 struct EventTypeOnly<'a> {
     #[serde(rename = "type", borrow)]
@@ -28,8 +23,6 @@ struct EventTypeOnly<'a> {
 }
 
 /// Runs a bidirectional WebSocket proxy between a client and upstream.
-///
-/// Returns when either side closes or an error occurs.
 pub async fn run_ws_proxy(
     client_ws: WebSocket,
     upstream_url: &str,
@@ -50,7 +43,7 @@ pub async fn run_ws_proxy(
     .await
 }
 
-/// [`run_ws_proxy`] calling `on_send` on the line that dials the upstream.
+/// [`run_ws_proxy`] that calls `on_send` just before it dials the upstream.
 pub async fn run_ws_proxy_on_send(
     client_ws: WebSocket,
     upstream_url: &str,
@@ -60,7 +53,6 @@ pub async fn run_ws_proxy_on_send(
     cancel_token: CancellationToken,
     on_send: impl FnOnce(),
 ) -> anyhow::Result<()> {
-    // tungstenite adds the WebSocket handshake headers; only app headers are added here.
     // Do not send `OpenAI-Beta: realtime=v1`: the GA Realtime API rejects it with
     // `beta_api_shape_disabled`.
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -69,7 +61,6 @@ pub async fn run_ws_proxy_on_send(
         .headers_mut()
         .insert("Authorization", auth_header.parse()?);
 
-    // Explicit rustls connector: does not depend on a process-level CryptoProvider.
     let connector = get_tls_connector();
 
     on_send();
@@ -138,7 +129,6 @@ pub async fn run_ws_proxy_on_send(
     Ok(())
 }
 
-/// Forward messages from client (axum) to upstream (tungstenite).
 async fn forward_client_to_upstream(
     mut client_stream: SplitStream<WebSocket>,
     mut upstream_sink: SplitSink<UpstreamWs, TungsteniteMessage>,
@@ -195,7 +185,6 @@ async fn forward_client_to_upstream(
     }
 }
 
-/// Forward messages from upstream (tungstenite) to client (axum).
 async fn forward_upstream_to_client(
     mut upstream_stream: SplitStream<UpstreamWs>,
     mut client_sink: SplitSink<WebSocket, AxumMessage>,
@@ -242,10 +231,8 @@ async fn forward_upstream_to_client(
     }
 }
 
-/// The client's copy of an upstream text frame. Only the event type is read. An `error` event
-/// and a transcription failure (same `error` object) go through [`error::sanitize_error_body`],
-/// as the REST relays do, because `error.message` may name the operator's provider organization
-/// and project. Every other frame is passed on as received, not re-serialized.
+/// `error` and transcription-failure events go through [`error::sanitize_error_body`] because
+/// `error.message` may name the operator's provider organization and project.
 fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
     let Ok(ev) = serde_json::from_str::<EventTypeOnly>(text) else {
         return Cow::Borrowed(text);
@@ -280,10 +267,8 @@ fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
     Cow::Borrowed(text)
 }
 
-/// Returns the cached rustls TLS connector for upstream connections.
-///
-/// The `ClientConfig` is built once. It names the `ring` provider explicitly, so it does not
-/// depend on `CryptoProvider::install_default()` having run.
+/// The config names the `ring` provider explicitly, so it does not depend on
+/// `CryptoProvider::install_default()` having run.
 fn get_tls_connector() -> tokio_tungstenite::Connector {
     static TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
 
@@ -293,7 +278,6 @@ fn get_tls_connector() -> tokio_tungstenite::Connector {
         let root_store = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        // INVARIANT: `ring::default_provider()` supports rustls default TLS protocol versions.
         #[expect(
             clippy::expect_used,
             reason = "ring infallibly supports default TLS versions"

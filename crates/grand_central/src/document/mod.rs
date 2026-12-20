@@ -1,26 +1,5 @@
-//! The policy document: its schema and validator, where a request's routing key
-//! comes from, the calls an operator makes on a document in force, and the
-//! document a gateway's routing settings mean.
-//!
-//! A Rust caller outside this crate writes no literal of a record a policy
-//! document states: the records gain fields, and a pattern of one ends with
-//! `..`. No record a document states says so in its own doc, because that doc
-//! is the record's description in the published schema. How such a caller
-//! comes to twenty of them:
-//!
-//! - Ten have no start: [`ResidentWorkParams`], [`LeastCostParams`],
-//!   [`BestParams`], [`BestWithTemperatureParams`], [`HasRoomParams`],
-//!   [`Bounds`], [`HeaderMatch`], [`SessionsSpec`], [`CanarySpec`] and
-//!   [`SignalSpec`]. Code outside this crate builds none: it deserializes
-//!   one, or takes one in a spec the crate made. A [`Bounds`] of a caller's
-//!   own type needs that type's read. A start comes the day a caller needs
-//!   one.
-//! - Eight start from their `Default`, and the caller assigns what it states
-//!   otherwise: [`IndexSpec`], [`BucketParams`], [`CostMargin`], [`Match`],
-//!   [`OverloadSpec`], [`KeySourceSpec`], [`HasCapacityParams`] and
-//!   [`BindingSpec`].
-//! - Two start from a call that takes the one field a document must write:
-//!   [`ProfileSpec::of`] and [`RoutingKeySpec::of`].
+//! The policy document: its schema and validator, routing key sources, operator calls on a document
+//! in force, and what a gateway's routing settings mean.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -51,10 +30,10 @@ pub use spec::{
     PrefixAffinityParams, PrioritySpec, ProfileNames, ProfileSpec, QueueOrder, QueuePreemptible,
     RateLimitBy, Recovery, RefusalSpec, ResidentWorkParams, RoutingKeySpec, RulePlaced, ScoreSpec,
     ScoreStage, SessionsSpec, ShadowSpec, ShedWordDiffers, SignalSpec, SpecError, SpillParams,
-    TenantSpec, Unreported, ViewListPositions, ViewLists, ViewSpec, WarmupSliceParams, Weight,
-    API_VERSION, DENIED_HEADERS, FILTERS, KEY_BYTES, MANUAL_SESSION_HEADER, MAX_ADMISSIONS,
-    MAX_BLOCK_HASHES, MAX_ENGINES, MAX_HEADERS, MAX_LABELS, MAX_SIGNALS, MAX_ZONES,
-    OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS, SCORERS,
+    TenantRateLimit, TenantSpec, Unreported, ViewListPositions, ViewLists, ViewSpec,
+    WarmupSliceParams, Weight, API_VERSION, DENIED_HEADERS, FILTERS, KEY_BYTES,
+    MANUAL_SESSION_HEADER, MAX_ADMISSIONS, MAX_BLOCK_HASHES, MAX_ENGINES, MAX_HEADERS, MAX_LABELS,
+    MAX_SIGNALS, MAX_ZONES, OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS, SCORERS,
 };
 
 type Build<T> = (T, HashDepths, Arc<[SignalColumn]>);

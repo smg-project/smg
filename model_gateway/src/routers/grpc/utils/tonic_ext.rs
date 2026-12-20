@@ -1,5 +1,3 @@
-//! Extension traits for tonic gRPC types.
-
 use axum::response::Response;
 use http::StatusCode;
 use llm_multimodal::MediaErrorCode;
@@ -24,7 +22,6 @@ pub(crate) const CONSTRAINT_FAILED_CODE: &str = "constraint_failed";
 
 pub(crate) const UNSUPPORTED_CONSTRAINT_CODE: &str = "unsupported_constraint";
 
-/// Keep the message generic because the reference can fail for several reasons.
 const MEDIA_FETCH_FAILED_CLIENT: &str =
     "The media could not be fetched from the reference the request gives: check the reference and what it leads to";
 
@@ -32,100 +29,58 @@ const MEDIA_FETCH_FAILED_TRANSIENT: &str =
     "The media could not be fetched from its URL for now: its host did not answer in time or failed; a retry may succeed";
 
 pub(crate) trait TonicStatusExt {
-    /// For [`Self::media_fault`], 400 signals a request fault such as a bad reference and 502
-    /// signals origin trouble that may pass (fetch timeout, 5xx or broken transfer). The
-    /// worker's own media failures carry no media fault and keep their 5xx. Transport failures
-    /// and worker cancellations are gateway failures (502), as is a response over the receive
-    /// bound, where ordinary `OUT_OF_RANGE` maps to 400.
     fn http_status(&self) -> StatusCode;
 
-    /// Carries [`Self::error_reason`] for the router's `error_reason_for_response` metric lookup.
     /// The gateway's `--grpc-request-timeout-secs` timeout overrides the caller's code with a
-    /// terminal 504 (`call_upstream_timeout`) to spare the client a second timeout.
+    /// terminal 504 (`call_upstream_timeout`).
     fn to_http_error(&self, code: &str, msg: String) -> Response;
 
-    /// A failed dial, in-flight transport failure, worker cancellation or keep-alive timeout
-    /// counts as no worker answer.
     fn is_no_answer(&self) -> bool;
 
-    /// A client sees neither the worker address in a dial failure nor credentials a worker echoes.
     fn client_message(&self) -> &str;
 
-    /// The router's `reason` label (`metrics_labels::REASON_*`) distinguishes causes within
-    /// an HTTP class. Keep shared checks in the same order as [`Self::http_status`].
+    /// Keep shared checks in the same order as [`Self::http_status`].
     fn error_reason(&self) -> &'static str;
 
-    /// Prefer a recognized `smg-media-fault` trailer. For compatibility with older workers,
-    /// fall back to a transient fault on `UNAVAILABLE` with the connector's fetch wording.
-    /// Otherwise, a [message size refusal](is_message_size_refusal) counts as a client fault.
     fn media_fault(&self) -> Option<WorkerMediaFault>;
 
-    /// Use the worker's recognized `smg-media-code`, including `invalid_multimodal_request`
-    /// for media rejected as sent. For missing or unknown codes, use `media_too_large` for
-    /// a [message size refusal](is_message_size_refusal) and `media_fetch_failed` otherwise.
     fn media_code(&self) -> MediaErrorCode;
 
-    /// Use the gateway's message for the given fault only when `smg-media-code` says
-    /// `media_fetch_failed` or, without a code, [`names_a_fetch_failure`] matches; the worker's
-    /// fetch details stay in the log. Every other failure keeps the worker's message, unknown
-    /// codes too, even when [`Self::media_code`] defaults to a fetch.
     fn media_message(&self, fault: WorkerMediaFault) -> String;
 
-    /// Return `None` for local policy refusals, failed or refused constraints, media faults
-    /// and responses above the [receive bound](is_receive_bound_refusal). These say nothing
-    /// about worker health. The circuit breaker samples the HTTP status otherwise.
+    /// `None` for local policy refusals, failed or refused constraints, media faults and responses
+    /// above the receive bound, which say nothing about worker health.
     fn breaker_status(&self) -> Option<u16>;
 
-    /// The [sample](Self::breaker_status) and whether the worker answered. Without a sample there
-    /// is no report.
     fn end_status(&self) -> Option<(u16, bool)>;
 
-    /// For the `smg-constraint-failed: engine` trailer, return a terminal 422 under
-    /// [`CONSTRAINT_FAILED_CODE`] with the worker's message. Other statuses return `None`.
-    /// Terminal because a replay on this or another worker of the kind costs another prefill and
-    /// fails the same way.
     fn constraint_failure_response(&self) -> Option<Response>;
 
-    /// For the `smg-constraint-refused: worker` trailer, return a terminal 400 under
-    /// [`UNSUPPORTED_CONSTRAINT_CODE`] with the worker's explanation of which constraint it
-    /// cannot enforce and why. Omit side-specific codes and wording even on a disaggregated pair.
-    /// Skipping retries assumes all workers of that kind refuse it alike. Mixing grammar
-    /// backends for one model can break that assumption. Other statuses return `None`.
     fn constraint_refusal_response(&self) -> Option<Response>;
 }
 
-/// The connector's wording marks connection failures and fetch timeouts from older workers
-/// that omit the fault or code trailer.
 fn names_a_fetch_failure(message: &str) -> bool {
     message.contains("HTTP error while fetching media")
         || (message.contains("media fetch") && message.contains("timed out after"))
 }
 
-/// The four-byte gRPC length prefix limits both the gateway's encoder (e.g. pixel tensors
-/// in `Generate`) and a worker encoding its own hop. Retrying cannot shrink the request.
-/// Recheck tonic 0.14's private `codec::encode::finish_encoding` wording on upgrades.
-/// Tests construct the status by hand to avoid encoding over 4 GiB.
+/// Recheck tonic 0.14's private `codec::encode::finish_encoding` wording on upgrades; tests build
+/// the status by hand to avoid encoding over 4 GiB.
 fn names_the_frame_cap(message: &str) -> bool {
     message.contains("Cannot return body with more than 4GB")
 }
 
-/// The same encoder as [`names_the_frame_cap`] can enforce a lower `max_encoding_message_size`.
-/// This gateway sets no lower limit, but an operator's build may.
+/// This gateway sets no lower `max_encoding_message_size`, but an operator's build may.
 fn names_the_encoding_limit(message: &str) -> bool {
     message.contains("encoded message length too large")
 }
 
-/// grpcio 1.81.1+ uses this server prefix for size refusals before any handler runs.
-/// Recheck the wording on upgrades. `CLIENT:` can describe a response on a worker's own hop.
-/// Skipping retries assumes workers of the same kind agree on `grpc.max_receive_message_length`.
-/// Python servicers default to 256 MiB. TokenSpeed's Python servicer reads
-/// `TOKENSPEED_GRPC_MAX_MESSAGE_BYTES`. Rust generation servers set tonic's limit to `usize::MAX`.
+/// grpcio 1.81.1+ uses this server prefix for size refusals before any handler runs; recheck the
+/// wording on upgrades.
 fn names_a_receive_limit(message: &str) -> bool {
     message.starts_with("SERVER: Received message larger than max")
 }
 
-/// Both encoding and server receive limits apply to the whole request. Even a large
-/// constraint without media can trigger the same `media_too_large` fallback.
 fn is_message_size_refusal(status: &tonic::Status) -> bool {
     match status.code() {
         Code::ResourceExhausted => {
@@ -136,9 +91,8 @@ fn is_message_size_refusal(status: &tonic::Status) -> bool {
     }
 }
 
-/// The gateway can't read an answer over `max_decoding_message_size` (tonic's default if unset).
-/// The request was valid and the worker did nothing wrong. Another worker's answer would
-/// be as large, so do not retry. Recheck tonic 0.14's private `codec::decode` wording on upgrades.
+/// Another worker's answer would be as large, so do not retry; recheck tonic 0.14's private
+/// `codec::decode` wording on upgrades.
 pub(crate) fn is_receive_bound_refusal(status: &tonic::Status) -> bool {
     status.code() == Code::OutOfRange
         && status
@@ -160,9 +114,8 @@ impl TonicStatusExt for tonic::Status {
                 WorkerMediaFault::Transient => StatusCode::BAD_GATEWAY,
             };
         }
-        // Before the code match, so the breaker samples a 502 and the retry layer can try another
-        // worker: tonic can map HTTP/2 faults to apparent rate limits or worker errors and socket
-        // failures to UNKNOWN (see `is_transport_failure`).
+        // Check before the code match: tonic can map HTTP/2 faults to apparent rate limits or
+        // worker errors and socket failures to UNKNOWN (see `is_transport_failure`).
         if is_transport_failure(self) {
             return StatusCode::BAD_GATEWAY;
         }
@@ -174,7 +127,6 @@ impl TonicStatusExt for tonic::Status {
             Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange => {
                 StatusCode::BAD_REQUEST
             }
-            // Liveness also treats CANCELLED as a connection failure (closed link or stream reset).
             Code::Cancelled => StatusCode::BAD_GATEWAY,
             Code::NotFound => StatusCode::NOT_FOUND,
             Code::AlreadyExists | Code::Aborted => StatusCode::CONFLICT,
@@ -314,14 +266,11 @@ impl TonicStatusExt for tonic::Status {
     }
 }
 
-/// `Complete` with finish reason `error` reports engine failure without a specific cause.
-/// ZMQ adapters use the same message to distinguish this from a failed call to the worker.
 pub(crate) fn is_the_engines_own_report(status: &tonic::Status) -> bool {
     status.code() == Code::Internal && status.message() == ENGINE_ERROR_MESSAGE
 }
 
 pub(crate) trait TonicResultExt {
-    /// Sample 200 for success. For errors, see [`TonicStatusExt::breaker_status`].
     fn breaker_status(&self) -> Option<u16>;
 }
 

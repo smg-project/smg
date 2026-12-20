@@ -1,12 +1,3 @@
-//! How a pair is picked: the partners the classes name, a prefill's
-//! capacity and a decode's room, the places and the demands each side is
-//! held to, the ring and the reports a side reads, the ranks a retry
-//! leaves, the places the all-vetoed and the lifted rule keep to, and
-//! what a pair that cannot be picked is shed under. Beside a pair's
-//! first decision, cases here read a later call behind it, a filter's
-//! name, the stamp a list's records carry, and how a side is judged by
-//! its part of a demand.
-
 use super::*;
 
 #[test]
@@ -21,7 +12,6 @@ fn a_stamp_writes_each_records_class_and_its_sides_admission_bit() {
     let gates = Gates(|at| at != 1, |at| at == 1);
     stamp(&mut prefills, &mut decodes, &classes, &gates);
     let class = |rows: &[Candidate]| rows.iter().map(|row| row.pair_class).collect::<Vec<_>>();
-    // The third prefill stands past the classes: it pairs with nobody.
     assert_eq!(class(&prefills), [1, 2, 0]);
     assert_eq!(class(&decodes), [1, 2]);
     let capacity: Vec<bool> = prefills.iter().map(|row| row.has_capacity).collect();
@@ -30,8 +20,6 @@ fn a_stamp_writes_each_records_class_and_its_sides_admission_bit() {
     assert_eq!(room, [false, true]);
 }
 
-/// Two groups that never pair: whichever prefill the rotation lands
-/// on, its decode is one of its own group.
 #[test]
 fn a_pair_is_decided_among_the_partners_the_classes_name() {
     let (spec, _) = hearing();
@@ -50,8 +38,6 @@ fn a_pair_is_decided_among_the_partners_the_classes_name() {
     assert_eq!(seen, [true; 2], "the rotation reaches both prefills");
 }
 
-/// The capacity bit is the host's own read: a full prefill takes no request while another has
-/// room, and a list of full prefills is not a refusal but a request that waits.
 #[test]
 fn a_full_prefill_is_passed_over_and_a_list_of_full_prefills_reads_as_full() {
     let (spec, _) = hearing();
@@ -79,8 +65,6 @@ fn a_full_prefill_is_passed_over_and_a_list_of_full_prefills_reads_as_full() {
     assert!(prefills_full(&decision), "{decision:?}");
 }
 
-/// The room bit is soft: a decode with no room is passed over while another has one. Where none
-/// has, the list stands and the dispatch waits at its pick's gate.
 #[test]
 fn a_decode_with_no_room_is_passed_over_and_stands_where_none_has_one() {
     let (spec, _) = hearing();
@@ -154,8 +138,6 @@ fn a_request_that_states_what_a_pair_is_not_narrowed_by_is_shed_under_that_stage
     assert_eq!(shed_under(&held), declined);
 }
 
-/// A `passthrough` pair takes the first prefill and decode that stand, in the host's order. A veto
-/// reaches its next decision through the published states, with no worker-object read.
 #[test]
 fn a_passthrough_pair_leaves_a_vetoed_first_worker_at_its_next_decision() {
     let document = PolicySpec::pair_presets("passthrough", "passthrough");
@@ -176,8 +158,6 @@ fn a_passthrough_pair_leaves_a_vetoed_first_worker_at_its_next_decision() {
     assert_eq!([pick(), pick()], [(0, 0); 2], "both picks come back");
 }
 
-/// The refusal names the side whose list holds no record, the prefills' first, as the gateway's
-/// own pair selection does (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn one_side_alone_is_no_pair() {
     let (spec, _) = hearing();
@@ -191,8 +171,6 @@ fn one_side_alone_is_no_pair() {
         let (mut prefills, mut decodes) = lists(prefills, decodes);
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
         let decision = decide_over(&spec, &facts(), &prefills, &decodes, &classes);
-        // A pair's first decision over no candidate is emptied by no
-        // stage.
         let Decision::Shed(shed) = &decision else {
             panic!("not shed: {decision:?}");
         };
@@ -201,8 +179,6 @@ fn one_side_alone_is_no_pair() {
     }
 }
 
-/// A decision names each worker by its place in the list its host handed and by its id, and
-/// reads the workers and the host's admission as they stand at the call.
 #[test]
 fn a_pair_is_decided_over_the_hosts_two_lists_as_they_stand_at_the_call() {
     let host = Host::of(2, 3);
@@ -211,18 +187,13 @@ fn a_pair_is_decided_over_the_hosts_two_lists_as_they_stand_at_the_call() {
         seen[host.picked(&host.decide(&OPEN, seed, None)).0] = true;
     }
     assert_eq!(seen, [true; 2], "the rotation reaches both prefills");
-    // A prefill that stopped being ready and a decode with no room: the
-    // next decision reads both where the host keeps them.
     host.prefills[0].set_status(WorkerStatus::NotReady);
     let one_room = Gates(|_| true, |at| at == 2);
     assert_eq!(host.picked(&host.decide(&one_room, 1, None)), (1, 2));
-    // The one prefill left is at its limit: the request waits.
     let full = Gates(|_| false, |_| true);
     assert!(prefills_full(&host.decide(&full, 1, None)));
 }
 
-/// Each side of a pair held to places opens with its own, under the stock document and one whose
-/// profiles list no filter: none outside them is picked; a side with no place kept picks no pair.
 #[test]
 fn a_pair_held_to_places_is_handed_no_other_place_on_either_side() {
     for host in [Host::of(3, 4), Host::unfiltered(3, 4)] {
@@ -266,8 +237,6 @@ fn a_pair_held_to_places_is_handed_no_other_place_on_either_side() {
     }
 }
 
-/// A decode among the decode places is handed only with the prefill it partners, also where a place
-/// stands past its list's end. The classic router does the same (`routers/common/placement.rs`).
 #[test]
 fn a_decode_among_the_places_is_handed_only_with_the_prefill_it_partners() {
     let (spec, _) = hearing();
@@ -302,8 +271,6 @@ fn a_decode_among_the_places_is_handed_only_with_the_prefill_it_partners() {
     }
 }
 
-/// A side's places stand beside what the request states and hold the other side to nothing. The
-/// classic router steps aside from the engines a request tried (`routers/common/placement.rs`).
 #[test]
 fn a_sides_places_stand_beside_the_requests_word_and_hold_the_other_side_to_nothing() {
     let host = Host::of(3, 4);
@@ -348,12 +315,8 @@ fn a_sides_places_stand_beside_the_requests_word_and_hold_the_other_side_to_noth
     assert_eq!(shed_for(&again), (ShedReason::NoEndpoints, "partners"));
 }
 
-/// A pair that states a hard demand is decided over its two lists, each side held to the workers
-/// that meet it and each taking its turn. The classic router does (`routers/common/placement.rs`).
 #[test]
 fn a_pair_that_states_a_demand_is_decided_among_the_workers_of_each_side_that_meet_it() {
-    // The second prefill takes images, and so do the first and the
-    // third decode.
     let host = stating(2, 3, |side, at| FixedFacts {
         vision: if side == 0 { at == 1 } else { at != 1 },
         ..FixedFacts::default()
@@ -371,11 +334,8 @@ fn a_pair_that_states_a_demand_is_decided_among_the_workers_of_each_side_that_me
     );
 }
 
-/// A demand is judged among the places a pair's host states for a side: the side is held to those
-/// whose worker meets it, and a side none of whose places meets it sheds the pair.
 #[test]
 fn a_pairs_demand_is_judged_among_the_places_its_host_states() {
-    // The second and the third worker of each list take images.
     let host = stating(3, 3, |_, at| FixedFacts {
         vision: at != 0,
         ..FixedFacts::default()
@@ -390,8 +350,6 @@ fn a_pairs_demand_is_judged_among_the_places_its_host_states() {
     assert_eq!(shed_of(&blind), (ShedReason::NoEndpoints, "vision"));
 }
 
-/// A request that states both a hard demand and places of its own is declined under the places'
-/// name, whether its sides meet the demand or not: the places' answer comes ahead of the demand's.
 #[test]
 fn a_pair_that_states_a_demand_and_places_of_its_own_is_declined_under_the_places() {
     let pixels = demanding(Demands {
@@ -413,8 +371,6 @@ fn a_pair_that_states_a_demand_and_places_of_its_own_is_declined_under_the_place
     }
 }
 
-/// A request that names its decode by a number beside no decode places is declined under the
-/// number's name, ahead of any hard demand: a demand's cut would state places its host never lent.
 #[test]
 fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
     let numbered = |demands| Constraints {
@@ -426,8 +382,6 @@ fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
         ..Demands::default()
     };
     let declined = ((ShedReason::PolicyDeclined, "target-worker"), None);
-    // No prefill takes images, then every prefill and the second decode
-    // alone, then no worker.
     let fleets: [fn(usize, usize) -> bool; 3] = [
         |side, _| side == 1,
         |side, at| side == 0 || at == 1,
@@ -457,8 +411,6 @@ fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
     }
 }
 
-/// Each side takes the first eligible worker of its own list that the lent ring's walk reaches,
-/// passing the other side's; with none, the value goes by position over the side's eligible ones.
 #[test]
 fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
     let document = PolicySpec::pair_presets("consistent_hashing", "consistent_hashing");
@@ -468,8 +420,6 @@ fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
         let address = |at: &str| format!("grpc://{at}:9000");
         InOrder(workers.split(' ').map(address).collect())
     };
-    // The pair a keyed request is placed on where it stands at
-    // `position` of the ring lent.
     let placed = |ring: &InOrder, position: u64| {
         let [prefill, decode] = &host.lists;
         let classes = every(3, 3);
@@ -499,24 +449,18 @@ fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
         let now = Instant::now();
         host.picked(&lists.decide(&host.engine, None, now, &mut request, None))
     };
-    // The model's one ring holds both lists' workers: each side takes
-    // the first worker of its own list that the walk reaches.
     let model = lent("decode-1 prefill-2 decode-0 prefill-0 prefill-1 decode-2");
     assert_eq!(placed(&model, 0), (2, 1));
     assert_eq!(placed(&model, 3), (0, 2));
     host.prefills[2].set_status(WorkerStatus::NotReady);
     host.decodes[1].set_status(WorkerStatus::NotReady);
     assert_eq!(placed(&model, 0), (0, 0));
-    // A ring that reaches no eligible worker of a side: the value goes
-    // by its position over that side's eligible workers, two here.
     let no_prefill = lent("decode-2 decode-0 prefill-2");
     assert_eq!(placed(&no_prefill, 3), (1, 2));
     let no_decode = lent("prefill-1 decode-1");
     assert_eq!(placed(&no_decode, 4), (1, 0));
 }
 
-/// Under the prefix form each side is placed on the lent ring too, from the first place its caller
-/// states whose owner is within the bound (`model_gateway/src/policies/prefix_hash.rs`).
 #[test]
 fn each_side_of_a_pair_under_the_prefix_form_places_on_the_lent_ring() {
     let document = PolicySpec::pair_presets("prefix_hash", "prefix_hash");
@@ -541,8 +485,6 @@ fn each_side_of_a_pair_under_the_prefix_form_places_on_the_lent_ring() {
     assert_eq!(placed(3), (0, 2));
 }
 
-/// A pair whose two sides read the lent ring by two words places each side from its own places:
-/// the prefill from the request's list, the decode from [`RequestFacts::decode_ring_positions`].
 #[test]
 fn each_side_of_a_pair_of_two_ring_words_places_from_its_own_places() {
     let address = |at: &str| format!("grpc://{at}:9000");
@@ -568,22 +510,16 @@ fn each_side_of_a_pair_of_two_ring_words_places_from_its_own_places() {
         };
         assert_eq!(placed(0, Some(&[3])), (2, 2), "{prefill}, {decode}");
         assert_eq!(placed(3, Some(&[0])), (0, 1), "{prefill}, {decode}");
-        // A decode side stated no list of its own reads the request's one list.
         assert_eq!(placed(0, None), (2, 1), "{prefill}, {decode}");
-        // One stated an empty list is placed by its stage's own ring; the prefill keeps its place.
         assert_eq!(placed(0, Some(&[])).0, 2, "{prefill}, {decode}");
     }
 }
 
-/// The engine's own task, turned once: it takes what stands ready for
-/// it, here the newest snapshot on the channel its host handed.
 async fn turned(engine: &InProcess) {
     let step = Duration::from_millis(1);
     assert!(tokio::time::timeout(step, engine.run()).await.is_err());
 }
 
-/// A pair that scores by load reads its workers' reports in the snapshot its host hands for the
-/// call, as the classic `least_load` does while no decode pool is over its overload thresholds.
 #[test]
 fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
     let (host, classes) = of_presets("least_load", "least_load");
@@ -599,9 +535,6 @@ fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
         unread.iter().flatten().all(|&picks| picks > 0),
         "{unread:?}"
     );
-    // The decode decided again: in its call's snapshot another decode
-    // has the empty queue, and another prefill too. The prefill that
-    // was sent stays the pair's.
     for seed in 0..16 {
         let now = Instant::now();
         let sent = host.asks_by(&classes, (seed, true), Some(queues(2, 1)));
@@ -615,15 +548,12 @@ fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
     }
 }
 
-/// Two pairs decided with no send between them take two decodes: the second reads the first's
-/// decode a request heavier, as the classic policy credits its winner inside the pick.
 #[test]
 fn a_second_pair_decided_ahead_of_the_firsts_decode_send_takes_another_decode() {
     for seed in 0..16 {
         let (host, classes) = of_presets("least_load", "least_load");
         let loads = two_light_decodes();
-        // Both decisions stand behind the snapshot's sample: no report ends
-        // the first one's send.
+        // Past the snapshot's sample, so no report ends a send made here.
         let now = Instant::now() + Duration::from_millis(10);
         let asks = host.asks_by(&classes, (seed, false), Some(Arc::clone(&loads)));
         let first = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
@@ -638,9 +568,6 @@ fn a_second_pair_decided_ahead_of_the_firsts_decode_send_takes_another_decode() 
     }
 }
 
-/// One snapshot of the workers' reports. The third prefill and the second
-/// decode report an empty queue, and the fourth decode one token in its
-/// queue. Every other worker waits on a long queue.
 fn two_light_decodes() -> Arc<LoadSnapshot> {
     let mut loads = reports(2, 1);
     for (url, load) in &mut loads {
@@ -651,15 +578,12 @@ fn two_light_decodes() -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(loads)
 }
 
-/// A decode asked again behind its prefill is counted where that call's issue is told, and its
-/// dispatch adds nothing: the second pair reads that decode a request heavier.
 #[test]
 fn a_decode_call_ahead_of_the_last_calls_send_takes_another_decode() {
     for seed in 0..16 {
         let (host, classes) = of_presets("least_load", "least_load");
         let loads = two_light_decodes();
-        // Every call stands behind the snapshot's sample: no report ends a
-        // send.
+        // Past the snapshot's sample, so no report ends a send made here.
         let now = Instant::now() + Duration::from_millis(10);
         let called = |seed: u64| {
             let asks = host.asks_by(&classes, (seed, true), Some(Arc::clone(&loads)));
@@ -679,8 +603,6 @@ fn a_decode_call_ahead_of_the_last_calls_send_takes_another_decode() {
     }
 }
 
-/// The snapshot reaches a side that scores by load beside a side that reads no report: the
-/// empty-queue decode (round robin prefills) or prefill (round robin decodes) is picked each seed.
 #[test]
 fn a_side_that_scores_by_load_reads_the_reports_beside_a_side_that_reads_none() {
     for (prefill, decode) in [("round_robin", "least_load"), ("least_load", "round_robin")] {
@@ -697,8 +619,6 @@ fn a_side_that_scores_by_load_reads_the_reports_beside_a_side_that_reads_none() 
     }
 }
 
-/// A pair whose request gives no snapshot reads the newest the engine's task keeps, as a single
-/// request does; until the task has read the channel there is none and the picks spread.
 #[tokio::test(start_paused = true)]
 async fn a_pair_whose_request_gives_no_snapshot_reads_the_engines_newest() {
     let (host, classes) = of_presets("least_load", "least_load");
@@ -724,12 +644,9 @@ async fn a_pair_whose_request_gives_no_snapshot_reads_the_engines_newest() {
     turned(&host.engine).await;
     for seed in 0..32 {
         assert_eq!(host.first(&bare(seed, false)), (2, 1), "seed {seed}");
-        // A snapshot the request gives is read in place of the engine's.
         let given = host.asks_by(&classes, (seed, false), Some(queues(0, 3)));
         assert_eq!(host.first(&given), (0, 3), "seed {seed}");
     }
-    // The decode decided again reads what the monitor published since
-    // the first decision, and keeps the prefill that was sent.
     for seed in 0..16 {
         publish(2, 1);
         turned(&host.engine).await;
@@ -757,8 +674,6 @@ async fn a_pair_whose_request_gives_no_snapshot_reads_the_engines_newest() {
     }
 }
 
-/// The entries that issue no lease read the reports as the leasing ones do
-/// ([`InProcess::decide_without_lease`], [`InProcess::decide_decode_without_lease`]).
 #[test]
 fn a_pair_decided_without_a_lease_reads_the_reports_its_host_hands() {
     let (host, classes) = of_presets("least_load", "least_load");
@@ -776,8 +691,6 @@ fn a_pair_decided_without_a_lease_reads_the_reports_its_host_hands() {
     }
 }
 
-/// A pair that exists among the places is found: a prefill is a candidate only where one of its
-/// partners is open for the request, as in the classic router (`routers/common/placement.rs`).
 #[test]
 fn a_prefill_whose_partners_stand_outside_the_decode_places_is_no_candidate() {
     let (spec, _) = hearing();
@@ -800,8 +713,6 @@ fn a_prefill_whose_partners_stand_outside_the_decode_places_is_no_candidate() {
     }
 }
 
-/// What a pair's shed says is said of the prefills the request may take: it names the prefill
-/// side's stage, not the decodes' veto, as the classic router names the prefill role.
 #[test]
 fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() {
     let (spec, _) = hearing();
@@ -830,8 +741,6 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
     }
 }
 
-/// The all-vetoed rule keeps to a side's places: under a binding that steers the pair is the
-/// place's prefill and decode, under one that sheds both cases are refused as saturated.
 #[test]
 fn the_all_vetoed_rule_keeps_to_a_sides_places() {
     use crate::{document::spec::OverloadSpec, engine::decision::LiftedVeto};
@@ -849,8 +758,6 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
     let own: Vec<[u32; 1]> = (0..2).map(|at| [at]).collect();
     let classes = PartnerClasses::number(2, own.iter().map(|one| one.as_slice()));
     let free = Constraints::default();
-    // The two lists as `health` leaves the decodes, decided with the
-    // decode list held to its second place.
     let decide = |spec: &AppliedSpec, health: &dyn Fn(&mut [Candidate])| {
         let (mut prefills, mut decodes) = lists(2, 2);
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
@@ -882,9 +789,6 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
             "first over {first_over}"
         );
     }
-    // Where the place's decode is not ready, a decode outside it that is over its thresholds or
-    // doubted takes nothing: the rule reads the side's places, and both bindings refuse the pair
-    // at the place's own stage.
     for doubted in [false, true] {
         let outside = |decodes: &mut [Candidate]| {
             decodes[0].health.overloaded = !doubted;
@@ -901,8 +805,6 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
     }
 }
 
-/// The lifted rule opens no prefill for a decode outside the decode places, as the classic router
-/// lifts a decode pool only over the workers its rule admits (`routers/common/placement.rs`).
 #[test]
 fn the_lifted_rule_opens_no_prefill_for_a_decode_outside_the_decode_places() {
     use crate::{document::spec::OverloadSpec, engine::decision::LiftedVeto};
@@ -937,8 +839,6 @@ fn the_lifted_rule_opens_no_prefill_for_a_decode_outside_the_decode_places() {
     }
 }
 
-/// A caller held to the decodes it reaches (`decode_places`) is paired by the table of the full
-/// lists: each prefill takes the decodes it partners that its caller reaches, no other.
 #[test]
 fn each_gateway_pairs_its_reachable_decodes_by_the_full_lists_table() {
     let all = [0_u32, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -992,7 +892,6 @@ fn each_gateway_pairs_its_reachable_decodes_by_the_full_lists_table() {
     assert_eq!(partners(0, None), all);
     assert_eq!(partners(1, None), shared);
 
-    // Place 1 is shared. Each other place is local to one gateway.
     let gateway_a = [0, 1, 3, 5, 7];
     let gateway_b = [1, 2, 4, 6, 8];
     for places in [gateway_a, gateway_b] {
@@ -1001,21 +900,16 @@ fn each_gateway_pairs_its_reachable_decodes_by_the_full_lists_table() {
     }
 }
 
-/// A pair's retry takes the other rank of each tried engine out of its side, a side at a time or
-/// both, as the classic router steps each side aside from the tried engines.
 #[test]
 fn a_pairs_retry_leaves_every_rank_of_the_engines_it_tried() {
     use std::collections::BTreeSet;
 
-    // On each side two ranks of one engine, then two of another.
     let (prefills, prefill_engine) = ranked("prefill", WorkerType::Prefill, &[2, 2]);
     let (decodes, decode_engine) = ranked("decode", WorkerType::Decode, &[2, 2]);
     let classes = every(prefills.len(), decodes.len() as u32);
     let tried_prefill = worker_id(prefills[1].as_ref());
     let tried_decode = worker_id(decodes[0].as_ref());
     let host = Host::over(hearing(), prefills, decodes);
-    // The engines a retry's targets stand on, a side each, over the
-    // turns of both lists.
     let landed = |tried: &[WorkerId]| {
         let (mut on_prefills, mut on_decodes) = (BTreeSet::new(), BTreeSet::new());
         for seed in 0..32 {
@@ -1050,9 +944,6 @@ fn a_pairs_retry_leaves_every_rank_of_the_engines_it_tried() {
         "a tried pair moves on both sides"
     );
 
-    // The list such a retry is decided by, in the order a stage reads it:
-    // the tried workers as the host named them, the prefills' other ranks
-    // behind them, and the decodes' behind those.
     let prefill = host.engine.pool_members(&host.prefills);
     let decode = host.engine.pool_members(&host.decodes);
     let tried = [tried_prefill, tried_decode];
@@ -1068,8 +959,6 @@ fn a_pairs_retry_leaves_every_rank_of_the_engines_it_tried() {
     );
 }
 
-/// The places of each list that twelve first decisions of `host` name
-/// for a request that states `cx`, each list held to `places`.
 fn places_named(
     host: &Host,
     cx: Constraints<'_>,
@@ -1082,8 +971,6 @@ fn places_named(
     picks.unzip()
 }
 
-/// A prefill is held to neither the completion's bound nor a constraint's way: it runs the input,
-/// the decode holds the budget ([`Demands::held_by`]). The input's bound holds both sides.
 #[test]
 fn a_pairs_prefill_is_held_to_neither_the_completions_bound_nor_a_constraints_way() {
     // Every worker states a window of 4,096 but the second decode (16,384). The first decode alone
@@ -1109,7 +996,6 @@ fn a_pairs_prefill_is_held_to_neither_the_completions_bound_nor_a_constraints_wa
     });
     let alike = (both, BTreeSet::from([0]));
     assert_eq!(places_named(&host, decided, [None, None]), alike);
-    // The input's bound is every worker's: no prefill holds it.
     let prompt = demanding(Demands {
         input_window: 8_000,
         ..Demands::default()
@@ -1119,21 +1005,13 @@ fn a_pairs_prefill_is_held_to_neither_the_completions_bound_nor_a_constraints_wa
     assert_eq!(shed_of(&decision), narrow);
 }
 
-/// A place no list holds: the mark of a list that no judged side wrote.
 const MARK: u32 = u32::MAX;
 
-/// A side is judged only where its role is held to a part of the demand ([`Demands::held_by`]); a
-/// side not judged keeps its host's places and standing vetoes, and its list stands as it started.
 #[test]
 fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     use crate::engine::decision::LiftedVeto;
 
-    // The frame of one decision: what both lists start as, the prefills' places, and those its
-    // standing vetoes mask and hold.
     type Frame<'a> = (&'a [u32], Option<&'a [u32]>, [&'a [u32]; 2]);
-    // A row of the vetoes' table: the prefills' places, those its vetoes mask and hold, the
-    // prefills that the targets of twelve decisions name, and whether each pair is made past the
-    // mask (`None`: shed, no pair).
     type Row<'a> = (Option<&'a [u32]>, [&'a [u32]; 2], &'a [u32], Option<bool>);
     // The first worker of each side states a window of 4,096 and the second 512: a bound of 1,024
     // is past the second, so a side that bound judges is walked.
@@ -1145,8 +1023,6 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
         },
         ..FixedFacts::default()
     });
-    // One decision under `demands` in a frame, drawn by `seed`, and whether its demand wrote each
-    // side's list, the prefills' then the decodes'.
     let decided = |demands: Demands, seed: u64, (start, places, vetoes): Frame<'_>| {
         let lists = [start.to_vec(), start.to_vec()];
         BUFFERS.with_borrow_mut(|buffers| buffers.meeting = lists);
@@ -1158,8 +1034,6 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
         });
         (decision, written)
     };
-    // The sides one decision's demand judged, then the places twelve
-    // decisions name on each side.
     let judged = |demands: Demands| {
         let (decision, sides) = decided(demands, 0, (&[MARK], None, [&[], &[]]));
         assert!(decision.pick().is_some(), "a pick: {decision:?}");
@@ -1177,13 +1051,11 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     let one = (both, BTreeSet::from([0]));
     let decodes = ([false, true], one);
     assert_eq!(judged(way), decodes, "a way: the decodes");
-    // The second decode's window is under the budget.
     let budget = Demands {
         output_window: 1_024,
         ..none
     };
     assert_eq!(judged(budget), decodes, "a budget: the decodes");
-    // The second worker's window is under the input, on each side.
     let prompt = Demands {
         input_window: 1_024,
         ..none
@@ -1194,8 +1066,6 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
         ([true, true], first),
         "the input: each side"
     );
-    // Under a budget the prefills' list stands as it started and the decodes' is written. A side
-    // that is not judged keeps what its host states, no place too: the pair is shed under no stage.
     let nowhere = (ShedReason::NoEndpoints, "none");
     for start in [&[][..], &[MARK][..], &[MARK, MARK - 1][..]] {
         for places in [None, Some(&[][..]), Some(&[0][..]), Some(&[0, 1][..])] {
@@ -1211,8 +1081,6 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
             }
         }
     }
-    // The side keeps its places and its host's vetoes too, under a budget. A row that names nobody
-    // is shed at the health stage, as the prefills' side.
     let rows: [Row<'_>; 13] = [
         (None, [&[], &[]], &[0, 1], Some(false)),
         (None, [&[0], &[]], &[1], Some(false)),
@@ -1256,8 +1124,6 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     }
 }
 
-/// [`Beside::meeting`] judges a side only where its part of the demand states something: an empty
-/// part hands the side back as stated, a stated one holds it as [`single::held_in`] does.
 #[test]
 fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else() {
     use crate::engine::{demands::References, records::DecisionClock};
@@ -1265,16 +1131,10 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     #[derive(Clone, Copy)]
     enum Kind {
         Bare,
-        // The first worker alone states a runtime, media by reference and
-        // a way to decide, and the others a window of one token.
         Stating,
-        // Every worker takes images and states a way to decide: the first
-        // one way, the others another.
         Seeing,
     }
     type Stated<'a> = (Option<&'a [u32]>, &'a [u32], &'a [u32]);
-    // A frame by hand: a pool, a part, the places a side states, and the
-    // places, the unmet demand and the list it comes back with.
     type ByHand<'a> = (
         &'a PoolRecords,
         Demands,
@@ -1294,7 +1154,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         &[1, 0, MARK],
     ];
     let none = Demands::default();
-    // The stating parts: bounds, vision, media by reference, a runtime, a way to decide.
     let part = |state: fn(&mut Demands)| {
         let mut demands = none;
         state(&mut demands);
@@ -1324,8 +1183,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         bounds,
         unequal,
     ];
-    // One state of a side over a pool's records, under each start of its list: the empty part hands
-    // it back and leaves its list; a stated part holds both as a single request's rule does.
     let told = |records: &PoolRecords, (places, stalled, held): Stated<'_>| {
         for start in starts {
             for unmet in [None, Some(Unmet::Demand(UnmetDemand::Vision))] {
@@ -1353,8 +1210,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                     places,
                     ..Constraints::default()
                 };
-                // The rule's own call starts over the side's list: a list
-                // whose entry answers for every worker is not written.
                 let mut ruled = start.to_vec();
                 let rule = match single::held_in(records, cx, &mut ruled) {
                     Ok(cx) => (cx.places, None),
@@ -1368,7 +1223,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
             }
         }
     };
-    // Four workers, and the pools of the first of them, each of a kind.
     let host = Host::of(4, 1);
     let (spec, _) = hearing();
     let clock = DecisionClock::new();
@@ -1406,8 +1260,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     };
     for pool in 0u32..=3 {
         let every = parts_under(pool);
-        // The places a side states: every part of the pool, all with the first place past it,
-        // two lists with the place behind that one (that place alone, and every place up to it).
         let mut listed = parts_under(pool + 1);
         listed.push(vec![pool + 1]);
         listed.push((0..=pool + 1).collect());
@@ -1423,16 +1275,12 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
             }
         }
     }
-    // A pool of four, under a side that states four places, masks four
-    // and holds four, and under one that states no place.
     let four: &[u32] = &[0, 1, 2, 3];
     for kind in kinds {
         let records = records_of(4, kind);
         told(&records, (None, four, four));
         told(&records, (Some(four), four, four));
     }
-    // By hand, with no mask, no hold and a marked list: what each part keeps, leaves whole or is
-    // named over, per pool.
     let (full, bare) = (records_of(3, Kind::Stating), records_of(3, Kind::Bare));
     let seeing = records_of(3, Kind::Seeing);
     let wire = Some(UnmetDemand::Runtime);
@@ -1470,16 +1318,12 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     }
 }
 
-/// A pair's sides are held to the pipeline a request pins its media by reference to, each by its
-/// own worker. A side whose worker has the other pipeline sheds the pair under `pipeline`.
 #[test]
 fn a_pairs_sides_are_held_to_the_pipeline_a_request_pins_its_references_to() {
     use crate::engine::demands::References;
 
     let piped = (ShedReason::NoEndpoints, "pipeline");
     let sides = [PairSide::Prefill, PairSide::Decode];
-    // Whether each side's worker has its host's pipeline: the prefill,
-    // then the decode.
     for hosts in [[false, false], [false, true], [true, false], [true, true]] {
         let host = stating(1, 1, |side, _| FixedFacts {
             demands: DemandFacts {
@@ -1489,8 +1333,6 @@ fn a_pairs_sides_are_held_to_the_pipeline_a_request_pins_its_references_to() {
             },
             ..FixedFacts::default()
         });
-        // A pin to the caller's pipeline is met by a worker that has its
-        // host's, and a pin to the worker's by one that has its own.
         let pins = [(References::Caller, true), (References::Worker, false)];
         for (references, wanted) in pins {
             let cx = demanding(Demands {
@@ -1499,7 +1341,6 @@ fn a_pairs_sides_are_held_to_the_pipeline_a_request_pins_its_references_to() {
             });
             let decision = host.decide_among(&OPEN, 0, None, cx, [None, None]);
             let told = format!("{hosts:?}, {references:?}");
-            // The first side whose worker has the other pipeline.
             let Some(unmet) = hosts.iter().position(|&has| has != wanted) else {
                 assert!(decision.pick().is_some(), "{told}: {decision:?}");
                 continue;
@@ -1510,12 +1351,8 @@ fn a_pairs_sides_are_held_to_the_pipeline_a_request_pins_its_references_to() {
     }
 }
 
-/// A side the demand leaves nobody sheds the pair with no endpoint under the stage of the demand
-/// that took its last worker, naming that side, the prefills' where both are left nobody.
 #[test]
 fn a_side_a_demand_leaves_nobody_sheds_the_pair_under_that_demands_stage() {
-    // No prefill takes images. Every decode does, and each states a
-    // window of 4,096.
     let host = stating(2, 2, |side, _| FixedFacts {
         vision: side == 1,
         demands: DemandFacts {
@@ -1540,7 +1377,6 @@ fn a_side_a_demand_leaves_nobody_sheds_the_pair_under_that_demands_stage() {
     };
     let narrow = (ShedReason::NoEndpoints, "context-window");
     assert_eq!(shed_under(long), (narrow, Some(PairSide::Decode)));
-    // Both sides are left nobody, each by another demand.
     let each = Demands {
         vision: true,
         ..long
@@ -1548,8 +1384,6 @@ fn a_side_a_demand_leaves_nobody_sheds_the_pair_under_that_demands_stage() {
     assert_eq!(shed_under(each), blind);
 }
 
-/// A `manual` pair under the stock sessions rule, which assigns at random, is drawn among the rows
-/// its filters keep. A veto reaches the next decision through the published states.
 #[test]
 fn a_manual_pair_draws_past_its_vetoed_prefills_at_the_next_decision() {
     let pair = PolicySpec::pair_presets("manual", "manual");
@@ -1575,8 +1409,6 @@ fn a_manual_pair_draws_past_its_vetoed_prefills_at_the_next_decision() {
     assert!(drawn(64..96).len() > 1, "the draws spread again");
 }
 
-/// Four prefills and four decodes under the pair document of the two
-/// presets, every pair open.
 fn of_presets(prefill: &str, decode: &str) -> (Host, PartnerClasses) {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
     document.generation = 3;

@@ -1,8 +1,5 @@
-//! Three requests per nonempty snapshot stay below the fixture's four-request limit per worker.
-
 use super::*;
 
-/// Only `idle` reports zero queued uncached tokens.
 fn reports(idle: usize) -> Arc<LoadSnapshot> {
     let loads = ["w0", "w1", "w2"].iter().enumerate();
     let loads = loads.map(|(at, name)| {
@@ -16,7 +13,6 @@ fn reports(idle: usize) -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(loads.collect())
 }
 
-/// The empty snapshot models loss of leadership. Only the third worker then has no leases.
 #[tokio::test]
 async fn a_decision_reads_the_reports_the_load_monitor_last_published() {
     let mut bed = bed(Some(preset("least_load", 1)), true, (2, 8), []);
@@ -42,7 +38,6 @@ fn resident_reports(idle: usize) -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(loads.collect())
 }
 
-/// `resident-work` retains no report values. In-flight counts alone would pick three workers.
 #[tokio::test]
 async fn a_decision_under_the_resident_work_scorer_reads_the_monitors_reports() {
     let document: PolicySpec = serde_json::from_str(
@@ -67,10 +62,8 @@ async fn a_decision_under_the_resident_work_scorer_reads_the_monitors_reports() 
     }
 }
 
-/// The controller does not run the engine task that feeds stages retaining report values.
 #[tokio::test]
 async fn a_document_with_a_stage_that_keeps_reports_is_given_no_snapshot() {
-    // At this 8-to-1 weight, a snapshot would send all three requests to the empty queue.
     let document: PolicySpec = serde_json::from_str(
         r#"{
               "apiVersion": "smg.policy/v1",
@@ -95,6 +88,7 @@ async fn a_document_with_a_stage_that_keeps_reports_is_given_no_snapshot() {
         .expect("the catalog holds the stage");
     let mut bed = bed(Some(spec), true, (2, 8), []);
     bed.loads.send_replace(reports(0));
+    // At the weight of 8, a snapshot would send all three requests to the empty queue.
     let mut named = Vec::new();
     for id in 1..=3u8 {
         let answer = bed.ask(frame(id, 100 + u64::from(id))).await;

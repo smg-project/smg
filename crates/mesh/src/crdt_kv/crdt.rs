@@ -1,5 +1,3 @@
-//! [`CrdtOrMap`] delegates each registered prefix to a separate namespace engine.
-
 use std::{cmp::Reverse, collections::BTreeMap, sync::Arc, time::Duration};
 
 use parking_lot::RwLock;
@@ -16,8 +14,7 @@ pub const DEFAULT_TOMBSTONE_GRACE: Duration = Duration::from_secs(300);
 
 type EngineTable = Arc<[(String, EngineHandle)]>;
 
-/// Routes each key to its longest matching prefix. Unmatched keys use LWW so callers
-/// that register no prefixes retain the default behavior.
+/// A replicated key-value map that hands each key to the engine of its longest matching prefix.
 #[derive(Clone)]
 pub struct CrdtOrMap {
     /// Keep longer prefixes first so the first match wins for both local and remote operations.
@@ -30,7 +27,6 @@ pub struct CrdtOrMap {
     op_snapshot: OpSnapshotCache,
 }
 
-/// Cached sum of log generations and the corresponding gossip snapshot.
 type OpSnapshotCache = Arc<RwLock<Option<(u64, Arc<OperationLog>)>>>;
 
 impl CrdtOrMap {
@@ -50,8 +46,7 @@ impl CrdtOrMap {
         }
     }
 
-    /// Register each prefix exactly once per map. Like `MeshKV::configure_crdt_prefix`, this
-    /// panics on duplicates because replacing an engine would orphan its data.
+    /// Panics on duplicates because replacing an engine would orphan its data.
     pub(crate) fn register_merge_strategy(&self, prefix: String, strategy: MergeStrategy) {
         let engine: EngineHandle = match strategy {
             MergeStrategy::LastWriterWins => {
@@ -152,7 +147,7 @@ impl CrdtOrMap {
         self.replica_id
     }
 
-    /// Counts metadata entries removed across engines using the default 300-second grace period.
+    /// Removes metadata entries past `DEFAULT_TOMBSTONE_GRACE` in every engine; returns how many.
     pub fn gc_tombstones(&self) -> usize {
         self.gc_tombstones_with_grace(DEFAULT_TOMBSTONE_GRACE)
     }
@@ -173,12 +168,9 @@ impl CrdtOrMap {
         OperationLog::from_operations(ops)
     }
 
-    /// Reuses the same `Arc` across unchanged gossip rounds to avoid cloning full values.
-    /// Each log mutation increases the sum of log generations. A mutation between
-    /// reading that sum and rebuilding can leave the snapshot ahead of its cache key.
-    /// A lookup that sees the higher sum rejects that key and may rebuild the snapshot again.
+    /// A mutation between reading the generation sum and rebuilding can leave the snapshot ahead of
+    /// its cache key; a later lookup then rebuilds again.
     pub fn operation_log_snapshot(&self) -> Arc<OperationLog> {
-        // Avoid allocating `all_engines` just to read counters on each 1 Hz gossip round.
         let engines = self.engines_snapshot();
         let generation: u64 = engines
             .iter()
@@ -195,7 +187,7 @@ impl CrdtOrMap {
         fresh
     }
 
-    /// Combines [`CrdtChange`] records from all engines so callers can notify
+    /// Merges a peer's log into every engine and returns all resulting changes, so callers notify
     /// subscribers once for the whole merge.
     pub fn merge(&self, log: &OperationLog) -> Vec<CrdtChange> {
         debug!(

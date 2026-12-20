@@ -1,37 +1,5 @@
 //! The contract every Symphony parser keeps, checked for every subject over a corpus of its outputs
 //! and every way of chunking them.
-//!
-//! Checked for each subject in [`FORMATS`]:
-//!
-//! - conservation: every byte of the output lands in exactly one event, in order, with `Finish`
-//!   last;
-//! - chunking invariance: what the parser says (content, each reasoning region, dropped and
-//!   malformed text by reason, the calls with their arguments, and the finish with its reason and
-//!   counts) does not depend on how the output was cut into deltas, nor on empty deltas between
-//!   them;
-//! - well-formedness: arguments and an end only for a call that has started and not ended, one
-//!   start per index, reasoning text only inside an open region, exactly one `Finish`, counting the
-//!   calls that started, after every fragment each call's arguments so far a prefix of JSON a
-//!   strict reader accepts, which is what prefix stability promises a client, until a
-//!   `Malformed { InvalidArguments }` event of no bytes says where they stopped being one, from
-//!   which every fragment is the model's bytes as written (`json` equal to `source`), so that
-//!   the call carries exactly what the model wrote, and a call that ended, by its own
-//!   terminal, the region's or the end of the stream, has arguments that are whole JSON unless a
-//!   `Malformed` event came while it was open, so that a client is never handed a cut call as a
-//!   whole one without a word, and a fragment that closes a string the arguments left open
-//!   carries the bytes of the output that closed it, so that no closing quote is made up for a
-//!   value the model never closed, and a fragment that is an empty string carries bytes of the
-//!   output too, so that no value is made up for a member that has none;
-//! - order: calls are numbered from zero as they start, with ids that follow the index;
-//! - the lifecycle: one `Prompt`, deltas, one `End`, and an input out of order is a `Lifecycle`
-//!   error that emits nothing.
-//!
-//! The design's "committed stays committed" is not a separate check: `Events` is append-only and
-//! conservation forbids saying a byte twice, so nothing a parser pushed can be taken back through
-//! the event list. The fifth property, token identity (every token counted once, in the event that
-//! carries its first byte, whatever the cuts), is checked event by event with a synthetic
-//! tokenization of each output. A subject joins the contract with one entry in [`FORMATS`], its
-//! constructor and its corpus.
 
 use openai_protocol::common::{Function, Tool};
 use serde_json::json as value;
@@ -52,10 +20,6 @@ use crate::{
     common::{bytes_of, chunkings, delta, prompt},
 };
 
-/// A subject under test: how to make its parser, the outputs it is checked over, and the registry
-/// table it stands for, when it is one: such a subject builds its parser from `Table::format`, so
-/// the label is what is tested ([`every_registry_table_has_a_subject`] keeps every table of
-/// [`Table::ALL`] in the contract).
 struct Subject {
     name: &'static str,
     new: fn() -> Box<dyn Parser>,
@@ -159,8 +123,6 @@ fn glm() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Glm.format(), keyed_tools()))
 }
 
-/// The GLM table where the stream's stop closes the last call, as when a family's last call ends
-/// with a stop token the stop decoder hides.
 fn glm_closed_at_stop() -> Box<dyn Parser> {
     Box::new(Engine::new(
         formats::glm().closes_at_stop("call"),
@@ -168,9 +130,6 @@ fn glm_closed_at_stop() -> Box<dyn Parser> {
     ))
 }
 
-/// Muse Glimmer's messages, spelled from the response template of `meta-models/Muse-Glimmer-30B`
-/// (its `tokenizer_config.json`): a thought addressed to the model itself, an answer addressed to
-/// the user, and nothing kept outside them. The calls are left out.
 fn muse_messages() -> Box<dyn Parser> {
     Box::new(Engine::new(
         Format::new("muse messages")
@@ -193,10 +152,6 @@ fn muse_messages() -> Box<dyn Parser> {
     ))
 }
 
-/// ERNIE's turn, spelled from transformers v5.18.0's `tests/utils/test_chat_parsing.py`
-/// (`ernie_template`): the thought opens with `(?:^|<think>\s*)`, so a turn that starts with text
-/// starts in it; the answer opens with `<response>\n`, a call with `<tool_call>`, and nothing is
-/// kept outside them.
 fn ernie() -> Box<dyn Parser> {
     Box::new(Engine::new(
         Format::new("ernie")
@@ -226,10 +181,6 @@ fn ernie() -> Box<dyn Parser> {
     ))
 }
 
-/// Gemma 4's turn, spelled from the response template of `google/gemma-4-31B-it` (its
-/// `tokenizer_config.json`): two anchors, a thought, the calls in Gemma's spelling, the content
-/// outside them trimmed stay by stay, and its non-stop close, `<|tool_response>`, a row back into
-/// the content that drops the marker.
 fn gemma4_template() -> Box<dyn Parser> {
     Box::new(Engine::new(
         Format::new("gemma 4 template")
@@ -255,11 +206,6 @@ fn gemma4_template() -> Box<dyn Parser> {
     ))
 }
 
-/// Inkling's messages, spelled from transformers v5.18.0's `tests/utils/test_chat_parsing.py`
-/// (`inkling_template`): each message is a thought, an answer or a call after its own marker, all
-/// of them closed by `<|end_message|>`, and nothing is kept outside them; the thoughts and the
-/// answers repeat, joined with `""`, as the engine's stays follow one another, and not stripped
-/// (no trim row).
 fn inkling_template() -> Box<dyn Parser> {
     Box::new(Engine::new(
         Format::new("inkling template")
@@ -404,7 +350,6 @@ fn plain() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Plain.format(), Declared::default()))
 }
 
-/// A tool of bellwether's common set, by name and parameters.
 fn tool(name: &str, parameters: serde_json::Value) -> Tool {
     Tool {
         tool_type: "function".to_string(),
@@ -418,8 +363,6 @@ fn tool(name: &str, parameters: serde_json::Value) -> Tool {
     }
 }
 
-/// The tools of bellwether's common set, which type the values of the outputs recorded with them
-/// under the tagged, keyed and attributed syntaxes.
 fn recorded_tools() -> Declared {
     Declared::of(&[
         tool(
@@ -514,14 +457,10 @@ fn inkling() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Inkling.format(), Declared::default()))
 }
 
-/// Inkling 2 reads the same messages after the opener: the contract feeds every subject an empty
-/// prompt, which no table reads as an unopened turn, so the outputs are the shapes after
-/// `<|message_model|>`; the turn the model opens itself is the table's own tests' and the corpus's.
 fn inkling2() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Inkling2.format(), Declared::default()))
 }
 
-/// Inkling as a request without tools reads it: the message header content, its markers dropped.
 fn inkling_without_calls() -> Box<dyn Parser> {
     Box::new(Engine::new(
         Table::Inkling.format().without_calls(),
@@ -529,13 +468,10 @@ fn inkling_without_calls() -> Box<dyn Parser> {
     ))
 }
 
-/// Inkling as a JSON answer reads it (`Engine::reads_json_answer`): a marker's spelling inside a
-/// string of the answer is the answer's text, a frame outside the strings a call.
 fn inkling_json_answer() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Inkling.format(), Declared::default()).reads_json_answer())
 }
 
-/// `\w` as these outputs need it: the ASCII letters, digits and `_` their names are written in.
 fn word() -> Class {
     Class::new([('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')], false)
 }
@@ -550,8 +486,6 @@ fn run(class: Class, min: u16, greedy: bool, capture: Option<Slot>) -> Atom {
     }
 }
 
-/// The Qwen3 table with its calls given as data: one JSON object that names the call, right
-/// after the region's marker, as the hand-written JSON syntax reads it.
 fn qwen3_shaped() -> Box<dyn Parser> {
     let shape = shape::intern(CallShape {
         header: Pattern::default(),
@@ -571,10 +505,6 @@ fn qwen3_shaped() -> Box<dyn Parser> {
     ))
 }
 
-/// transformers v5.18.0's `tests/utils/test_chat_parsing.py` (`gpt_oss_template`): Harmony's
-/// analysis and final channels, nothing kept outside them, and the calls the commentary channel
-/// opens: `<|channel|>commentary to=functions.` is the terminal, `(?P<name>\w+).*?<\|message\|>`
-/// the header, the arguments one JSON value, and the stop token `<|call|>` the close.
 fn gpt_oss_template() -> Box<dyn Parser> {
     let shape = shape::intern(CallShape {
         header: Pattern(
@@ -638,17 +568,10 @@ fn ends_at(consume: impl IntoIterator<Item = Atom>, ahead: impl IntoIterator<Ite
     }
 }
 
-/// transformers v5.18.0's `transformers serve` template for Qwen 3.5 (`qwen3_5` in
-/// `src/transformers/cli/serving/utils.py`): a thought, the content outside it stripped, and calls
-/// opened by `<tool_call>` and the header `\s*<function=(?P<name>[^>\n]+)>`, closed by the
-/// trailer `</function>\s*` and `</tool_call>`, their parameters tags with a key and a value up
-/// to `\s*</parameter>`, typed by the request's tools.
 fn qwen3_5_serve_shaped() -> Box<dyn Parser> {
     Box::new(Engine::new(qwen3_5_serve_table(), keyed_tools()))
 }
 
-/// The Qwen 3.5 serve template where the stream's stop closes a call, as the template's reader
-/// closes a region at the end of its text, whatever the trailer.
 fn qwen3_5_serve_closed_at_stop() -> Box<dyn Parser> {
     Box::new(Engine::new(
         qwen3_5_serve_table().closes_at_stop("call"),
@@ -712,9 +635,6 @@ fn qwen3_5_serve_table() -> Format {
         .trims("reasoning")
 }
 
-/// The response template of `meta-models/Muse-Glimmer-30B` (its `tokenizer_config.json`) with its
-/// calls: the terminal `<atem:invoke`, a header that skips other attributes and names the tool, and
-/// parameter tags that do the same for their keys, each value up to `</atem:parameter>`.
 fn muse_shaped() -> Box<dyn Parser> {
     let skip = || run(none_of(">"), 0, false, None);
     let shape = shape::intern(CallShape {
@@ -785,8 +705,6 @@ fn muse_shaped() -> Box<dyn Parser> {
     ))
 }
 
-/// Parameters on abstract tags: a call named by the template, its parameters `<k=KEY>` and a
-/// value that ends at `</k>` or where the next parameter's tag begins.
 fn params_tags() -> Box<dyn Parser> {
     let shape = shape::intern(CallShape {
         header: Pattern::default(),
@@ -826,9 +744,6 @@ fn params_tags() -> Box<dyn Parser> {
     ))
 }
 
-/// Calls given as data on abstract tags: a region between `<c>` and `</c>` beside a thought
-/// between `<t>` and `</t>`, each call named by a `<n=NAME>` header, its arguments one JSON value,
-/// and `</f>` with the whitespace after it as the trailer, which the stream's stop may end too.
 fn shaped_tags() -> Box<dyn Parser> {
     let shape = shape::intern(CallShape {
         header: Pattern(
@@ -1268,9 +1183,6 @@ const FORMATS: &[Subject] = &[
     },
 ];
 
-/// The Qwen 3.5 serve template: a thought, an answer and a call; two calls; a close without the
-/// trailer; a marker with no function; text between parameters; a value that never ends; values
-/// across lines and empty; calls cut in a value, in a tag and in the header; and nothing.
 const QWEN3_5_SERVE_OUTPUTS: &[&str] = &[
     "<think>\nThe user wants the weather.\n</think>\n\nLet me check.\n<tool_call>\n\
      <function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n\
@@ -1292,8 +1204,6 @@ const QWEN3_5_SERVE_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Muse Glimmer's calls: after a thought, with attributes and text between parameters, an invoke
-/// without a name, two calls, a tag whose name runs on, a call cut short, and nothing.
 const MUSE_CALLS_OUTPUTS: &[&str] = &[
     "to=self<|message|>Plan.<|eom|><|start|>assistant<atem:invoke name=\"get_weather\">\
      <atem:parameter name=\"city\">Paris</atem:parameter><atem:parameter name=\"days\">3\
@@ -1308,9 +1218,6 @@ const MUSE_CALLS_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Parameters on abstract tags: values ended by their close and by the next tag, text between
-/// them, a tag that does not match, a key written twice, calls cut in a value and in a tag, a
-/// call the stop closes, and nothing.
 const PARAMS_TAGS_OUTPUTS: &[&str] = &[
     "<c><k=a>1<k=b>2</k></c>",
     "Hi <c>junk<k=a>1</k> mid <k=b>x y</k>tail</c> bye",
@@ -1322,9 +1229,6 @@ const PARAMS_TAGS_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// The gpt-oss test template: a thought and a call the stop closes, a call cut short, a header
-/// that cannot match (no name after the marker) and one the end leaves unfinished, an answer with
-/// text outside it, arguments that are not JSON, text after the arguments, and nothing.
 const GPT_OSS_OUTPUTS: &[&str] = &[
     "<|channel|>analysis<|message|>User asks for the weather.<|end|><|start|>assistant\
      <|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
@@ -1339,10 +1243,6 @@ const GPT_OSS_OUTPUTS: &[&str] = &[
     "<|channel|>commentary to=functions.get_weather<|message|>{\"city\": \"Paris\", \"days\": ,}",
 ];
 
-/// The gpt-oss table: a call under either order of its header and on the analysis channel, a
-/// preamble, the model's own tools under either order, a recipient that is no function, a header
-/// with no channel, a marker that names no tool, a header the end leaves unfinished, a call a
-/// start marker ends, and nothing.
 const GPT_OSS_TABLE_OUTPUTS: &[&str] = &[
     "<|channel|>analysis<|message|>User asks for the weather.<|end|><|start|>assistant\
      <|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
@@ -1362,10 +1262,6 @@ const GPT_OSS_TABLE_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Calls on abstract tags: a call its trailer closes, terminals whose header does not match (in
-/// the content, in a thought, twice in a row), a close the trailer does not end at, a call cut
-/// short, a value the reader refuses before the trailer closes the call, a call the stop closes
-/// after its trailer, a header the end leaves unfinished, and nothing.
 const SHAPED_TAGS_OUTPUTS: &[&str] = &[
     "Sure.<c><n=f>{\"a\": 1}</f>\n</c>Done.",
     "Hi <c><x>bye",
@@ -1379,8 +1275,6 @@ const SHAPED_TAGS_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// MiniMax M3's syntax: the recorded shape with its separators, the tree's shapes, cut streams,
-/// and text where tags should be.
 const M3_OUTPUTS: &[&str] = &[
     "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"write_file\">]<]minimax[>[\
      <path>App.vue]<]minimax[>[</path>]<]minimax[>[<content><template>\n  <div>{{ msg }}</div>\n\
@@ -1399,13 +1293,9 @@ const M3_OUTPUTS: &[&str] = &[
      ]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"g\">]<]minimax[>[</invoke>\n\
      ]<]minimax[>[</tool_call>",
     "</mm:think><tool_call>\n<invoke name=\"get_weather\"><city>Par",
-    // A declared string left open before the tag of a parameter declared beside it, then a
-    // value of the sibling's own; cut, the stream ends right after that tag too.
     "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
      <city>Par]<]minimax[>[<days>3]<]minimax[>[</days>]<]minimax[>[<opts>]<]minimax[>[<unit>C\
      ]<]minimax[>[<city>x]<]minimax[>[</opts>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
-    // The block's close inside a string value: at the top, nested in an object, and with the
-    // start of a tag held before the invoke's own closing tag.
     "</mm:think><tool_call>\n<invoke name=\"get_weather\"><city>Par</tool_call>",
     "</mm:think><tool_call>\n<invoke name=\"get_weather\"><opts><unit>C</tool_call>",
     "</mm:think><tool_call>\n<invoke name=\"get_weather\"><city>Par</ci</invoke>\n</tool_call>",
@@ -1420,16 +1310,12 @@ const M3_OUTPUTS: &[&str] = &[
      </tool_call>",
     "<tool_call>\n<invoke name=\"\"><a>1</a></invoke>\n<invoke name=\"g\"></invoke>\n</tool_call>",
     "<tool_call>\n<invoke name=\"f\" x=\"y\"><a>1</a></invoke>\n</tool_call>",
-    // A closing tag between a block's invokes: one after an invoke's close, one between two
-    // invokes, and one in prose there, which stays the prose's.
     "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
      <city>Paris]<]minimax[>[</city>]<]minimax[>[</invoke>\n]<]minimax[>[</invoke>\n]<]minimax[>[\
      <invoke name=\"get_weather\">]<]minimax[>[<days>3]<]minimax[>[</days>]<]minimax[>[</invoke>\n\
      ]<]minimax[>[</city>]<]minimax[>[</tool_call>",
     "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\nsee</invoke> there\n\
      </tool_call>",
-    // A closing tag between invokes that something ends before its `>`: the separator, the
-    // block's close, and the end of the output.
     "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci]<]minimax[>[\
      <invoke name=\"g\"></invoke>\n</tool_call>",
     "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci</tool_call>",
@@ -1441,12 +1327,6 @@ const M3_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Muse Spark's syntax: a turn of messages after the turn's opener, which the contract's empty
-/// prompt leaves to the output's first state: the thought, an update and a call in their own
-/// messages, every value type, two calls, a header with other attributes, call markup quoted in
-/// the answer, a call cut by its message's end, text outside every message, an output cut
-/// inside a header, and a header that fails behind two openers written inside it (one inside
-/// its name, where no new header stands, and one where a new header does).
 const MUSE_SPARK_OUTPUTS: &[&str] = &[
     " to=self<|message|>The user asks about Paris.<|eom|>\
      <|start|>assistant to=commentary<|message|>Checking.<|eom|>\
@@ -1482,8 +1362,6 @@ const MUSE_SPARK_OUTPUTS: &[&str] = &[
     "unframed text",
 ];
 
-/// The Kimi table: a thought between the older pair and the answer, a call behind such a
-/// thought, the answer alone, a thought cut, text before a thought, and the line's own pair.
 const KIMI_OUTPUTS: &[&str] = &[
     "◁think▷The user greets me.◁/think▷Hello!",
     "◁think▷Need the weather.◁/think▷<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_calls_section_end|>",
@@ -1493,18 +1371,8 @@ const KIMI_OUTPUTS: &[&str] = &[
     "<think>a plan</think>Sure.",
 ];
 
-/// The Kimi K2 table: a thought and a call; two calls; content and a call with no arguments; a
-/// thought and an answer; an answer alone; the closing marker inside a string argument; a call
-/// cut short; the id without `functions.`; an id without its index, which opens no call;
-/// arguments that are not JSON; text after the object; text in the block between the calls; the
-/// block closed with a call open; a thought the end cuts; and nothing. The contract feeds no
-/// prompt, so each entry with a thought opens it itself, as K2 Thinking's template has the model
-/// do.
 const KIMI_K2_OUTPUTS: &[&str] = &[
     "<think>Need the weather.</think><|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_calls_section_end|>",
-    // The forced answers of a live cell (a named function; `required`) in the shape the table's
-    // tag writes after the thought's close: the thought, then the block holding the one call with
-    // the recorded arguments.
     "<think>I need to use the detailed_weather_forecast function with:\n- location: \"London, United Kingdom\"\n- days: 3\n\nLet me make this function call.</think><|tool_calls_section_begin|><|tool_call_begin|>functions.detailed_weather_forecast:0<|tool_call_argument_begin|>{\"location\": \"London, United Kingdom\", \"days\": 3, \"details\": [\"high_low_temperature\", \"humidity\", \"precipitation\"]}<|tool_call_end|><|tool_calls_section_end|>",
     "<think>The user wants the top 5 popular artworks, sorted by popularity. Let me make this function call.</think><|tool_calls_section_begin|><|tool_call_begin|>functions.metropolitan_museum_get_top_artworks:0<|tool_call_argument_begin|>{\"number\": 5, \"sort_by\": \"popularity\"}<|tool_call_end|><|tool_calls_section_end|>",
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>{\"city\": \"Rome\", \"days\": 3}<|tool_call_end|><|tool_calls_section_end|>",
@@ -1513,8 +1381,6 @@ const KIMI_K2_OUTPUTS: &[&str] = &[
     "Hello!",
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.save_note:0<|tool_call_argument_begin|>{\"body\": \"a <|tool_call_end|> b\"}<|tool_call_end|><|tool_calls_section_end|>",
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Par",
-    // A call the end cuts right after the marker that opens its arguments, and one the model closed
-    // with none: neither is handed over as a whole call with an empty string for its arguments.
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|><|tool_call_end|><|tool_calls_section_end|>",
     "<|tool_calls_section_begin|><|tool_call_begin|>get_weather:0<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_calls_section_end|>",
@@ -1523,24 +1389,15 @@ const KIMI_K2_OUTPUTS: &[&str] = &[
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.f:0<|tool_call_argument_begin|>{} trailing<|tool_call_end|><|tool_calls_section_end|>",
     "<|tool_calls_section_begin|>stray<|tool_call_begin|>functions.f:0<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>",
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.f:0<|tool_call_argument_begin|>{}<|tool_calls_section_end|>",
-    // Two calls the model gave one id: the second takes a minted id, under every cut; the same
-    // id inside the whitespace the header allows repeats it too, and an id one digit longer
-    // does not.
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Rome\"}<|tool_call_end|><|tool_calls_section_end|>",
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_call_begin|> functions.get_weather:0 <|tool_call_argument_begin|>{\"city\": \"Rome\"}<|tool_call_end|><|tool_calls_section_end|>",
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_call_begin|>functions.get_weather:10<|tool_call_argument_begin|>{\"city\": \"Rome\"}<|tool_call_end|><|tool_calls_section_end|>",
-    // Arguments that nest and hold text outside ASCII, and a brace inside a string value.
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.save_note:0<|tool_call_argument_begin|>{\"title\": \"計画 🌍\", \"body\": \"a \\\"q\\\" \\\\ b\\nc\", \"tags\": [\"a\", \"b\"], \"meta\": {\"nested\": {\"deep\": [1, 2.5, true, null]}}}<|tool_call_end|><|tool_calls_section_end|>",
     "<|tool_calls_section_begin|><|tool_call_begin|>functions.save_note:0<|tool_call_argument_begin|>{\"title\": \"Braces\", \"body\": \"a } b { c\"}<|tool_call_end|><|tool_calls_section_end|>",
     "<think>unfinished",
     "",
 ];
 
-/// Kimi K3's syntax: the recorded shape, a thought with text, every value type, calls ended every
-/// way the table has, a tag the syntax lacks, a call without its index, and text where tags should
-/// be. The contract feeds no prompt, so each entry opens its thought itself, as the template's
-/// generation prompt does, and the rows that leave the thought are exercised, two of them by a
-/// region opened inside the thought.
 const KIMI_K3_OUTPUTS: &[&str] = &[
     "<|open|>think<|sep|><|close|>think<|sep|>\
      <|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|>\
@@ -1551,7 +1408,6 @@ const KIMI_K3_OUTPUTS: &[&str] = &[
      <|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
     "<|open|>think<|sep|>Janet sells 9 eggs.\nShe makes $18.<|close|>think<|sep|>\
      <|open|>response<|sep|>18<|close|>response<|sep|><|close|>message<|sep|>",
-    // The reply written straight into the prefilled thought and closed by the answer's closer.
     "<|open|>think<|sep|>The answer is 42.<|close|>response<|sep|><|close|>message<|sep|>",
     "<|open|>think<|sep|><|close|>think<|sep|>\
      <|open|>response<|sep|><|close|>response<|sep|>\
@@ -1617,9 +1473,7 @@ const KIMI_K3_OUTPUTS: &[&str] = &[
     "<|open|>think<|sep|>Only a thought.",
     "Plain prose with no marker at all.",
     "",
-    // An object-typed value nested past the JSON reader's bound (32 containers, the arguments
-    // object counted), whole and cut, and one cut right after a `\u` escape short of its
-    // digits: the fuzz campaign's `json-prefix` class on this syntax.
+    // Nested one container past `PartialJson::DEFAULT_MAX_DEPTH`, the arguments object counted.
     "<|open|>think<|sep|><|close|>think<|sep|>\
      <|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|>\
      <|open|>call tool=\"f\" index=\"1\"<|sep|>\
@@ -1643,7 +1497,6 @@ const KIMI_K3_OUTPUTS: &[&str] = &[
      <|open|>argument key=\"o\" type=\"object\"<|sep|>[\"\\u1\"]",
 ];
 
-/// The plain table: prose of every shape, the other families' markers as prose, and nothing.
 const PLAIN_OUTPUTS: &[&str] = &[
     "Janet sells 16 - 3 - 4 = <<16-3-4=9>>9 duck eggs a day.\nShe makes 9 * 2 = $<<9*2=18>>18 \
      every day at the farmer\u{2019}s market.\n#### 18",
@@ -1656,10 +1509,7 @@ const PLAIN_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// A bare JSON list of calls, or prose.
 const XLAM_OUTPUTS: &[&str] = &[
-    // Arguments that are not JSON (an expression where a number should be): the call carries
-    // them as written, and says once that they are no JSON.
     "[{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}}]",
     "[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}, \
      {\"name\": \"get_stock_price\", \"arguments\": {}}]",
@@ -1673,7 +1523,6 @@ const XLAM_OUTPUTS: &[&str] = &[
     "[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\",}}]",
 ];
 
-/// Python calls as Olmo 3 writes them: bare, one per line.
 const OLMO3_OUTPUTS: &[&str] = &[
     "<function_calls>get_weather(city=\"Paris\", days=3, prefs={\"size\": \"large\", \"deep\": \
      [1, 2.5, true, null]})\nget_stock_price()</function_calls>",
@@ -1690,16 +1539,12 @@ const OLMO3_OUTPUTS: &[&str] = &[
     "Hello!",
 ];
 
-/// Python calls as LFM2.5 writes them: a list, single-quoted strings.
 const LFM_OUTPUTS: &[&str] = &[
     "<|tool_call_start|>[get_weather(city='Paris', note='it\\'s fine'), get_stock_price()]\
      <|tool_call_end|>",
-    // A list nested past the JSON reader's bound (32 containers, the arguments object counted),
-    // whole at the call's `)` and cut inside it: the fuzz campaign's `json-prefix` class.
+    // Nested one container past `PartialJson::DEFAULT_MAX_DEPTH`, the arguments object counted.
     "<|tool_call_start|>[get_weather(days=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]])]<|tool_call_end|>",
     "<|tool_call_start|>[get_weather(days=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
-    // A value cut right after a `\u` escape short of its digits, which a strict reader reads
-    // past the text's end: the same class.
     "<|tool_call_start|>[get_weather(days=[\"\\u1\"]",
     "<|tool_call_start|>[get_weather(city='Par",
     "<|tool_call_start|>[get_weather(",
@@ -1718,9 +1563,6 @@ const LFM_OUTPUTS: &[&str] = &[
     "<|tool_call_start|>[]<|tool_call_end|>Nothing to call.",
 ];
 
-/// Python calls as Llama 4 writes them: a list bare in the turn, every value in double quotes,
-/// after the content when the turn has both; the markers the model may put around them; prose
-/// with brackets in it; text after the list; and one cut short.
 const LLAMA4_OUTPUTS: &[&str] = &[
     "[get_weather(city=\"Paris\", days=\"3\"), get_stock_price()]",
     "Let me check.[get_weather(city=\"Paris\", unit=\"celsius\")]",
@@ -1735,12 +1577,7 @@ const LLAMA4_OUTPUTS: &[&str] = &[
     "[get_weather(city=\"Par",
 ];
 
-/// The Mistral list: `[TOOL_CALLS]`, a space or none, the JSON list of calls with their ids, the
-/// content before it; two markers; one cut short; prose with the marker's look; a list that is
-/// not one.
 const MISTRAL_LIST_OUTPUTS: &[&str] = &[
-    // Arguments that are not JSON, with the `id` member after them: the call carries them as
-    // written, says once that they are no JSON, and the `id` stays the object's.
     "[TOOL_CALLS] [{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}, \"id\": \"call00000\"}]",
     "[TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}, \"id\": \"call00000\"}]",
     "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": [1, 2.5, true, null]}}, {\"name\": \"get_stock_price\", \"arguments\": {}}]",
@@ -1753,8 +1590,6 @@ const MISTRAL_LIST_OUTPUTS: &[&str] = &[
     "Hello!",
 ];
 
-/// Mistral's calls: the tool's name, `[ARGS]`, the arguments object alone, one call per opener,
-/// the thought between `[THINK]` and `[/THINK]`.
 const MISTRAL_OUTPUTS: &[&str] = &[
     "[TOOL_CALLS]plot_sine_wave[ARGS]{\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}",
     "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\", \"days\": [1, 2.5, true, null]}",
@@ -1769,13 +1604,10 @@ const MISTRAL_OUTPUTS: &[&str] = &[
     "[THINK]Only a thought.[/THINK]",
     "Hello!",
     "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Pa\nris\"}",
-    // A trailing comma and a value left out, at a call its object's brace closes.
     "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\", }",
     "[TOOL_CALLS]get_weather[ARGS]{\"city\": ,}[TOOL_CALLS]get_stock_price[ARGS]{}",
 ];
 
-/// Command's turn: the thought, the list of calls and the answer, each between its own markers;
-/// an answer with no marker, the list cut, and prose where the list should be.
 const COMMAND_OUTPUTS: &[&str] = &[
     "<|START_THINKING|>The user asks about Paris.<|END_THINKING|><|START_ACTION|>[\n    \
      {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}},\n    \
@@ -1786,8 +1618,6 @@ const COMMAND_OUTPUTS: &[&str] = &[
     "<|START_ACTION|>not a list<|END_ACTION|>",
 ];
 
-/// Llama Nemotron's calls: one JSON list between `<TOOLCALL>` and `</TOOLCALL>`, content before
-/// it, the thought between `<think>` and `</think>`; the list cut, empty, or not a list.
 const LLAMA_NEMOTRON_OUTPUTS: &[&str] = &[
     "<TOOLCALL>[{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}}]</TOOLCALL>",
     "<TOOLCALL>[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": \
@@ -1808,9 +1638,6 @@ const LLAMA_NEMOTRON_OUTPUTS: &[&str] = &[
     "<TOOLCALL>[{\"name\": \"get_weather\"}]</TOOLCALL>",
 ];
 
-/// FunctionGemma's calls: Gemma's spelling between `<start_function_call>` and
-/// `<end_function_call>`, `<escape>` around a string, `None` for a null; cut streams, a member
-/// without a key and one without a value, a block that is no call, and text after the arguments.
 const FUNCTION_GEMMA_OUTPUTS: &[&str] = &[
     "<start_function_call>call:get_weather{city:<escape>Paris<escape>,days:[1,2.5,true,None]}\
      <end_function_call>",
@@ -1828,10 +1655,6 @@ const FUNCTION_GEMMA_OUTPUTS: &[&str] = &[
     "Hello!",
 ];
 
-/// The Ergo table: a thought and a call; an empty thought and two calls with nothing between;
-/// content and a call without its `arguments`; a thought and an answer; an answer alone; text
-/// after a call; the thought's closer with no opener; a call cut short; a thought the end cuts;
-/// and nothing. Each entry with a thought opens it itself.
 const ERGO_OUTPUTS: &[&str] = &[
     "<ctrl1>Need the weather.<ctrl2><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4>",
     "<ctrl1><ctrl2><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}<ctrl4>",
@@ -1845,8 +1668,6 @@ const ERGO_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// The Beam table: a thought and a call; two calls; a call cut short; a thought and an answer; a
-/// call to a tool the request does not declare; a thought the end cuts; and nothing.
 const BEAM_OUTPUTS: &[&str] = &[
     "<|channel|>analysis<|message|>The user asks about Paris.<|end|><|start|>assistant \
      to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\n\
@@ -1865,8 +1686,6 @@ const BEAM_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// The forced call's arguments alone, as the engine writes them under the gateway's schema for a
-/// named function: whole, wrapped in whitespace, cut short, broken, followed by text, blank.
 const FORCED_OUTPUTS: &[&str] = &[
     "{\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}",
     "{\"city\": \"Paris\", \"days\": [1, 2.5, true, null]}",
@@ -1878,15 +1697,11 @@ const FORCED_OUTPUTS: &[&str] = &[
     "   ",
     "[1, 2]",
     "{\"city\": \"Pa\nris\"}",
-    // A trailing comma, a value left out and an escape JSON lacks, at a value the stream's end
-    // closes.
     "{\"city\": \"Paris\", }",
     "{\"city\": \"Paris\", \"days\": ,}",
     "{\"city\": \"Pa\\yris\"}",
 ];
 
-/// Seed-OSS: the tagged syntax under its own markers, a value as Python's repr, and Qwen's
-/// markers as text.
 const SEED_OUTPUTS: &[&str] = &[
     "<seed:think>plan</seed:think>Sure.\n<seed:tool_call>\n<function=get_weather>\n\
      <parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n\
@@ -1910,9 +1725,6 @@ const SEED_OUTPUTS: &[&str] = &[
     "<seed:tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n\
      then\n<function=other>\n</function>\n<function=get_weather>\n<parameter=city>Par\
      </seed:tool_call>",
-    // A forced call as its tag writes it after the thought's close (the template's newline, then
-    // the call), the format rehearsed inside the thought; and the same call an engine's reasoning
-    // gate started inside the thought, marker written twice, the output ending there.
     "<seed:think>the format with <seed:tool_call>\n<function=get_weather>\n<parameter=city>Paris\
      </parameter>\n</function>\n</seed:tool_call>. Then call it.</seed:think>\n<seed:tool_call>\n\
      <function=get_weather>\n<parameter=city>Paris</parameter>\n<parameter=days>3</parameter>\n\
@@ -1922,8 +1734,6 @@ const SEED_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Keyed arguments in Hy4's spelling: the recorded shapes, a cut stream, a call without
-/// arguments, prose where a call should be.
 const HY4_OUTPUTS: &[&str] = &[
     "The user asks.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather\
      <arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris\
@@ -1949,9 +1759,6 @@ const HY4_OUTPUTS: &[&str] = &[
      </tool_calls:opensource>",
 ];
 
-/// Keyed arguments in Hy V3's spelling: the recorded shapes with `<tool_sep>` after the name and
-/// K2-Horizon's newlines, a cut stream, a call without arguments, prose where a call should be,
-/// a name without its separator, text after the separator.
 const HY_V3_OUTPUTS: &[&str] = &[
     "The user asks.</think><tool_calls>\n<tool_call>get_weather<tool_sep>\n<arg_key>city</arg_key>\n\
      <arg_value>Paris</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n\
@@ -1972,7 +1779,6 @@ const HY_V3_OUTPUTS: &[&str] = &[
      <arg_value>Paris</arg_value>\n</tool_call>\n</tool_calls>",
 ];
 
-/// Keyed arguments in Ling's spelling, with its newlines.
 const LING_OUTPUTS: &[&str] = &[
     "</think><tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\
      <arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n\
@@ -1986,20 +1792,16 @@ const LING_OUTPUTS: &[&str] = &[
      \"Paris\"}}\n</tool_call>\n```\n\nThat is all.",
 ];
 
-/// Keyed arguments in GLM's spelling: nothing between the tags, the calls right after the content.
 const GLM_OUTPUTS: &[&str] = &[
     "<think>plan</think>Sure.<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris\
      </arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>get_weather\
      </tool_call>",
     "<think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Par",
     "<think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Par</tool_call>",
-    // A list nested past the JSON reader's bound (32 containers, the arguments object counted),
-    // whole at its closing tag and cut inside it: the fuzz campaign's `json-prefix` class.
+    // Nested one container past `PartialJson::DEFAULT_MAX_DEPTH`, the arguments object counted.
     "<think></think><tool_call>get_weather<arg_key>days</arg_key><arg_value>[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]</arg_value>\
      </tool_call>",
     "<think></think><tool_call>get_weather<arg_key>days</arg_key><arg_value>[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
-    // A value cut right after a `\u` escape short of its digits, which a strict reader reads
-    // past the text's end: the same class.
     "<think></think><tool_call>get_weather<arg_key>days</arg_key><arg_value>[\"\\u1\"]",
     "<think></think><tool_call>get_weather<arg_key>q</arg_key><arg_value>計画 🌍 \"q\" \\ \
      </arg_value></tool_call>",
@@ -2012,8 +1814,6 @@ const GLM_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// GLM's outputs, and last calls whose closing marker a stop token would be: in a string, in an
-/// integer, between two parameters and inside a key.
 const GLM_STOPPED_OUTPUTS: &[&str] = &[
     "<think>plan</think>Sure.<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris\
      </arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>get_weather\
@@ -2027,8 +1827,6 @@ const GLM_STOPPED_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Muse Glimmer's messages: a thought and an answer with the turn's opener written between them,
-/// text outside every message, a message cut short, a marker cut short, and nothing.
 const MUSE_OUTPUTS: &[&str] = &[
     "to=self<|message|>Plan the answer.<|eom|><|start|>assistant to=user<|message|>It is sunny.",
     " junk to=user<|message|>\nHi\n<|eot|> more junk",
@@ -2038,9 +1836,6 @@ const MUSE_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// ERNIE's turns: the transformers tests' outputs without their stop text (a thought then a call,
-/// a thought then an answer, `<think>` at the first byte), an answer or a call at the first byte,
-/// a thought's close at the first byte, a thought cut short, a marker cut short, and nothing.
 const ERNIE_OUTPUTS: &[&str] = &[
     "The user is asking about the weather in Paris today.\n</think>\n\n<tool_call>\n\
      {\"name\": \"get_current_temperature\", \"arguments\": {\"location\": \"Paris\"}}\n\
@@ -2057,10 +1852,6 @@ const ERNIE_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Gemma 4's turns: transformers' streaming fixture for the template, a thought, calls and an
-/// answer with whitespace at every edge, whitespace inside the text, the content's own close
-/// between two stays, Python's whitespace beyond ASCII, a call written inside a thought, a stay
-/// of whitespace only, a cut call, a member without a value, and nothing.
 const GEMMA4_TEMPLATE_OUTPUTS: &[&str] = &[
     "<|channel>thought\nhi<channel|><|tool_call>call:foo{a:1,b:<|\"|>bar<|\"|>}<tool_call|>",
     "<|channel>thought\n The user wants the weather.\n<channel|>\n<|tool_call>call:get_weather{\
@@ -2075,9 +1866,6 @@ const GEMMA4_TEMPLATE_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Inkling's messages: transformers' streaming fixture and multi-message test for the template,
-/// two answers with spaces at their edges, text outside the messages around an author's name, a
-/// call cut short, and nothing.
 const INKLING_TEMPLATE_OUTPUTS: &[&str] = &[
     "<|content_thinking|>Consider the weather.<|end_message|><|message_model|><|content_thinking|> \
      Tokyo, probably.<|end_message|><|message_model|><|content_text|>Checking now.<|end_message|>\
@@ -2090,7 +1878,6 @@ const INKLING_TEMPLATE_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Keyed arguments in IQuest's spelling, with no whitespace.
 const IQUEST_OUTPUTS: &[&str] = &[
     "</think><iquest_tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>\
      <arg_key>days</arg_key><arg_value>3</arg_value></iquest_tool_call><iquest_tool_call>\
@@ -2101,17 +1888,13 @@ const IQUEST_OUTPUTS: &[&str] = &[
      <arg_key>days</arg_key><arg_value>3</arg_value></iquest_tool_call>",
 ];
 
-/// Outputs in DeepSeek's DSML: the recorded shapes, and the cuts and faults the assembler and the
-/// table name.
 const DSML_OUTPUTS: &[&str] = &[
-    // An invoke written outside a block: a call.
     "<｜DSML｜ invoke name=\"add_integers\">\n<｜DSML｜ parameter name=\"a\" string=\"false\">6</｜DSML｜ parameter>\n</｜DSML｜ invoke>",
     "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter \
      name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" \
      string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke \
      name=\"get_stock_price\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
     "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"a\" string=\"true\">par",
-    // The block's close, and the next invoke, inside a string value.
     "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"a\" string=\"true\">par\
      </｜DSML｜ calls>",
     "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"a\" string=\"true\">par\n\
@@ -2138,8 +1921,6 @@ const DSML_OUTPUTS: &[&str] = &[
      </｜DSML｜ calls>",
     "<｜DSML｜ calls>\nprose where an invoke should be\n</｜DSML｜ calls>",
     "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
-    // The recorded shapes with a text preamble: the template's blank line between the text and
-    // the block is the opener's; one call, two calls, and a preamble with a blank line of its own.
     "The user wants detailed information about Apple Inc. stock. Let me call the tool.</think>\
      I'll retrieve detailed stock information for Apple Inc.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke \
      name=\"get_stock_info\">\n<｜DSML｜ parameter name=\"company_name\" string=\"true\">Apple Inc.\
@@ -2155,16 +1936,10 @@ const DSML_OUTPUTS: &[&str] = &[
     "</think>Step by step.\n\n**Step 1**\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n\
      <｜DSML｜ parameter name=\"mols\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n\
      </｜DSML｜ calls>",
-    // A third newline, and a space, before the blank line are content; the blank line a stream cut
-    // in two still leaves with the opener.
     "</think>Sure.\n\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n\
      </｜DSML｜ calls>",
     "</think>Sure. \n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n\
      </｜DSML｜ calls>",
-    // An invoke whose arguments are one JSON object in place of the parameter tags, as one
-    // serving engine's parser reads it: whole, with a parameter's closing tag inside a string, cut
-    // short, with a fault inside it and after it, and with the invoke's close, the next invoke's
-    // opening or the block's close inside a string, which ends the call there.
     "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n{\"city\": \"Paris\", \
      \"days\": 3}\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
     "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">{\"a\": \"x </｜DSML｜ parameter> <｜DSML｜\"}\
@@ -2184,9 +1959,6 @@ const DSML_OUTPUTS: &[&str] = &[
      </｜DSML｜ invoke>\n</｜DSML｜ calls>",
 ];
 
-/// The ZAYA1 table: a thought and a call; two calls; Qwen's own call block, which is text to the
-/// family; a call cut short; an answer alone; a thought and an answer; a thought the end cuts; and
-/// nothing.
 const ZAYA_OUTPUTS: &[&str] = &[
     "<think>\nThe user asks about Paris.\n</think>\n\n<zyphra_tool_call>\n<function=get_weather>\n\
      <parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n\
@@ -2202,9 +1974,6 @@ const ZAYA_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// The Step 5 table: a thought, content and a tagged call; a call inside an unclosed thought;
-/// a parameterless call; a plain answer; a thought and an answer; text after a call; a call cut
-/// short; a thought cut short; and nothing.
 const STEP5_OUTPUTS: &[&str] = &[
     "<think>\nThe user asks about Paris.\n</think>Let me check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>",
     "<think>\nI ask the tool.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
@@ -2217,8 +1986,6 @@ const STEP5_OUTPUTS: &[&str] = &[
     "",
 ];
 
-/// Outputs in the tagged syntax: the recorded shapes, and the cuts and faults the assembler
-/// names.
 const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
     "<think>\n\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n\
      </parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
@@ -2227,7 +1994,6 @@ const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
      </function>\n</tool_call>",
     "<tool_call>\n<function=get_weather>\n<parameter=city>\nTwo\nlines\n</parameter>\n</function>",
     "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar",
-    // The block's close inside a string value, with the template's newline held and without.
     "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar\n</tool_call>",
     "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar</tool_call>Sunny.",
     "<tool_call>\n<function=f<parameter=city>\nx\n</parameter>\n</function>\n</tool_call>",
@@ -2235,12 +2001,8 @@ const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
     "<think>plan</think><tool_call>\n<function=get_weather>\n<parameter=city>\n計画 🌍 \"q\" \\ \n\
      </parameter>\n</function>\n</tool_call>",
-    // Two function blocks in one `<tool_call>` block, as a parallel answer may write them.
     "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n\
      <function=other>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
-    // A forced call as its tag writes it after the thought's close (the template's two newlines,
-    // then the call), the format rehearsed inside the thought; and the same call an engine's
-    // reasoning gate started inside the thought, the output ending there.
     "<think>\nThe format is <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n\
      </parameter>\n</function>\n</tool_call>. Then call it.\n</think>\n\n<tool_call>\n\
      <function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n\
@@ -2249,10 +2011,6 @@ const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
      </parameter>\n</function>\n</tool_call>",
 ];
 
-/// The Ripple table: a thought, content and a call; a call inside a thought the model did not
-/// close; a second thought opener in the thought and a thought closer in the content; a call
-/// without its `arguments`; an answer alone; a thought and an answer; text after a call; a call
-/// cut short; a thought the end cuts; and nothing.
 const RIPPLE_OUTPUTS: &[&str] = &[
     "<think>\nThe user asks about Paris.\n</think>\nLet me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
     "<think>\nI ask the tool.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
@@ -2287,23 +2045,12 @@ const QWEN3_OUTPUTS: &[&str] = &[
     "<think>I could write </think> here but it is text.\n</think>\n\nParis is sunny.",
     "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n x\n</tool_call>",
     "<tool_call>{\"name\": \"f\", \"arguments\": {}}x y</tool_call>",
-    // A call cut by the next call's opener, by its own closing marker and by the end, inside a
-    // string value, a string-valued arguments and an array: no whole value without a word.
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}\n</tool_call>",
     "<tool_call>\n{\"name\": \"ch\", \"arguments\":\"dname\n<tool_call>",
     "<tool_call>{\"name\": \"f\", \"arguments\": {\"a\": \"x</tool_call>",
     "<tool_call>{\"name\": \"f\", \"arguments\": {\"a\": [1, 2</tool_call>done",
-    // Raw control characters inside strings, in a value, a key and after a backslash: escaped
-    // in the fragments, so the whole is JSON a strict reader accepts; between tokens a newline
-    // stays.
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa\nris\", \"days\": 3}}\n</tool_call>",
     "<tool_call>{\"name\": \"f\", \"arguments\": {\"k\u{12}\": \"\\\n\u{1}\",\n\"t\": \"a\tb\"}}</tool_call>",
-    // What the partial parser tolerates and a strict reader refuses, at a call its own marker
-    // closes: a value left out, a trailing comma after a value and after a member, list items left
-    // out, an escape JSON lacks, a `\u` escape short of four hex digits, a bracket of the wrong
-    // kind, whitespace JSON lacks, a number and a word cut short before the close, and a number
-    // and a word the object's own brace cuts short. The fragments stop at the first byte the
-    // reader refuses; the rest, or nothing, is said to be malformed before the end.
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": ,}}\n</tool_call>",
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3, }}\n</tool_call>",
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\",}}\n</tool_call>",
@@ -2316,15 +2063,10 @@ const QWEN3_OUTPUTS: &[&str] = &[
     "<tool_call>{\"name\": \"f\", \"arguments\": {\"flag\": nu}}</tool_call>",
     "<tool_call>{\"name\": \"f\", \"arguments\": 1.}</tool_call>",
     "<tool_call>{\"name\": \"f\", \"arguments\": nu}</tool_call>",
-    // A forced call as its tag writes it after the thought's close (the template's two newlines,
-    // then the call), the format rehearsed inside the thought; and the same call an engine's
-    // reasoning gate started inside the thought, the output ending there.
     "<think>\nThe format is <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>. Then call it.\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}\n</tool_call>",
     "<think>\nThe format is <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
 ];
 
-/// The outputs bellwether's common set records for MiMo-V2.5 (Qwen 3.5's tags, the value between
-/// them), and one cut short.
 const QWEN3_TAGGED_DIRECT_OUTPUTS: &[&str] = &[
     "<think>The user asks about Paris.</think><tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
     "Let me check.<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n<parameter=unit>celsius</parameter>\n</function>\n</tool_call>",
@@ -2338,22 +2080,12 @@ const QWEN3_TAGGED_DIRECT_OUTPUTS: &[&str] = &[
     "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n<function=get_stock_price>\n<parameter=ticker>AAPL</parameter>\n</function>\n</tool_call>",
 ];
 
-/// DeepSeek V4's DSML as its reference encoder renders it (the thought the prompt opens written
-/// here, since the replay starts from an empty prompt): a call after a thought, a call with
-/// numbers, two calls after content, a call after content in thinking and in chat mode with the
-/// blank line before the block, a third newline and a space before it, a thought cut short,
-/// content alone, and two cut short.
 const DEEPSEEK_V4_OUTPUTS: &[&str] = &[
-    // An invoke written outside a block, alone and then written again inside a block (a
-    // recorded draw): a call, and the model's text and two calls.
     "<｜DSML｜invoke name=\"add_integers\">\n<｜DSML｜parameter name=\"a\" string=\"false\">6</｜DSML｜parameter>\n</｜DSML｜invoke>",
     "\n\n:tool\n<｜DSML｜invoke name=\"add_integers\">\n<｜DSML｜parameter name=\"a\" string=\"false\">6</｜DSML｜parameter>\n</｜DSML｜invoke>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"add_integers\">\n<｜DSML｜parameter name=\"a\" string=\"false\">6</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
     "<think>The user asks.</think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Beijing</｜DSML｜parameter>\n<｜DSML｜parameter name=\"unit\" string=\"true\">celsius</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
     "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"add_integers\">\n<｜DSML｜parameter name=\"a\" string=\"false\">17</｜DSML｜parameter>\n<｜DSML｜parameter name=\"b\" string=\"false\">25</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
     "Sure.\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Rome</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
-    // The turns the encoder renders for a call after content, in thinking and in chat mode: the
-    // blank line between the text and the block is the opener's; a third newline, and a space,
-    // before it are content.
     "<think>Say something first.</think>Let me check.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
     "Let me check.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
     "Sure.\n\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
@@ -2362,8 +2094,6 @@ const DEEPSEEK_V4_OUTPUTS: &[&str] = &[
     "Hello!",
     "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Par",
     "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Par</｜DSML｜tool_calls>",
-    // An invoke whose arguments are one JSON object, whole, cut short, with a fault after it, and
-    // with the invoke's close inside a string, which ends the call there.
     "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n{\"location\": \"Paris\"}\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
     "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">{\"location\": \"Par",
     "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">{\"location\": \"Paris\"}</｜DSML｜par",
@@ -2371,21 +2101,12 @@ const DEEPSEEK_V4_OUTPUTS: &[&str] = &[
     "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">{\"location\": \"x </｜DSML｜invoke> y\"}</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
 ];
 
-/// DeepSeek V3.2's DSML as its reference encoder renders it (the thought the prompt opens written
-/// here, since the replay starts from an empty prompt): a call after a thought, a call with a
-/// number and a boolean, two calls after content, an invoke with no parameters, a call after
-/// content in thinking and in chat mode with the blank line before the block, a third newline and
-/// a space before it, a thought cut short, content alone, and one cut short.
 const DEEPSEEK_V3_2_OUTPUTS: &[&str] = &[
-    // An invoke written outside a block: a call.
     "<｜DSML｜invoke name=\"add_integers\">\n<｜DSML｜parameter name=\"a\" string=\"false\">6</｜DSML｜parameter>\n</｜DSML｜invoke>",
     "<think>The user asks.</think>\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Beijing</｜DSML｜parameter>\n<｜DSML｜parameter name=\"unit\" string=\"true\">celsius</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
     "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"add_integers\">\n<｜DSML｜parameter name=\"a\" string=\"false\">17</｜DSML｜parameter>\n<｜DSML｜parameter name=\"b\" string=\"false\">true</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
     "Sure.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Rome</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
     "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"noop\">\n\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
-    // The turns the encoder renders for a call after content, in thinking and in chat mode: the
-    // blank line between the text and the block is the opener's; a third newline, and a space,
-    // before it are content.
     "<think>Say something first.</think>Let me check.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
     "Let me check.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
     "Sure.\n\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"f\">\n\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
@@ -2393,23 +2114,14 @@ const DEEPSEEK_V3_2_OUTPUTS: &[&str] = &[
     "<think>still thinking",
     "Hello!",
     "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Par",
-    // An invoke whose arguments are one JSON object, whole, cut short, with a fault after it, and
-    // with the invoke's close inside a string, which ends the call there.
     "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n{\"location\": \"Paris\"}\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
     "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">{\"location\": \"Par",
     "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">{\"location\": \"Paris\"} more</｜DSML｜invoke>\n</｜DSML｜function_calls>",
     "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">{\"location\": \"x </｜DSML｜invoke> y\"}</｜DSML｜invoke>\n</｜DSML｜function_calls>",
 ];
 
-/// DeepSeek V3.1's calls as its chat template renders them (the thought the prompt opens written
-/// here, since the replay starts from an empty prompt): one call after a thought, three calls in
-/// one block, a call after content, no arguments, nested values, content with a thought, content
-/// alone, and one cut short.
 const DEEPSEEK_V3_1_OUTPUTS: &[&str] = &[
     "<think>The user asks about Paris.</think><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
-    // The forced answers of a live cell (a named function; `required`) in the shape the table's
-    // tag writes: the block holding the one call with the recorded arguments, after a thought in
-    // thinking mode and alone in chat mode.
     "<think>The user wants a three-day forecast for London. I call the function.</think><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>detailed_weather_forecast<｜tool▁sep｜>{\"location\": \"London\", \"days\": 3, \"details\": [\"high_low_temperature\", \"humidity\", \"precipitation\"]}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
     "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>metropolitan_museum_get_top_artworks<｜tool▁sep｜>{\"number\": 5, \"sort_by\": \"popularity\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
     "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Rome\"}<｜tool▁call▁end｜><｜tool▁call▁begin｜>get_stock_price<｜tool▁sep｜>{\"ticker\": \"MSFT\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
@@ -2421,12 +2133,8 @@ const DEEPSEEK_V3_1_OUTPUTS: &[&str] = &[
     "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Par",
 ];
 
-/// DeepSeek V3's calls as its chat template renders them: one call, three calls in one block (a
-/// newline before each after the first), a call after content, no arguments, nested values,
-/// content alone, and one cut short inside the fence.
 const DEEPSEEK_V3_OUTPUTS: &[&str] = &[
     "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
-    // A forced call as the table's tag writes it: the fence's close right after the object.
     "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
     "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}\n```<｜tool▁call▁end｜>\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Rome\"}\n```<｜tool▁call▁end｜>\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_stock_price\n```json\n{\"ticker\": \"MSFT\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
     "Let me check.<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\", \"unit\": \"celsius\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
@@ -2436,7 +2144,6 @@ const DEEPSEEK_V3_OUTPUTS: &[&str] = &[
     "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Par",
 ];
 
-/// Llama 3.1's bare call object, a list of them, content, and one cut short.
 const JSON_OUTPUTS: &[&str] = &[
     "{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}}",
     "{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}",
@@ -2448,9 +2155,6 @@ const JSON_OUTPUTS: &[&str] = &[
     "{\"name\": \"f\", \"arguments\": {}} and then some",
     "{\"name\": \"get_weather\"}",
     "{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\", }}",
-    // Llama 3.1's models write the call behind the template's call token, and parallel calls
-    // with `; ` between the objects (verbatim from a served checkpoint); the token before prose,
-    // a `;` nothing follows, and the token cut short.
     "<|python_tag|>{\"name\": \"get_stock_info\", \"parameters\": {\"company_name\": \"Apple Inc.\", \"detail_level\": \"detailed\", \"market\": \"NASDAQ\"}}",
     "<|python_tag|>{\"name\": \"scientist_info_get_birthdate\", \"parameters\": {\"name\": \"Nikola Tesla\"}}; {\"name\": \"scientist_info_get_famous_discovery\", \"parameters\": {\"name\": \"Nikola Tesla\", \"discovery_order\": \"1\"}}",
     "{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}};{\"name\": \"get_stock_price\", \"parameters\": {\"ticker\": \"AAPL\"}} ;\n {\"name\": \"f\"}",
@@ -2461,8 +2165,6 @@ const JSON_OUTPUTS: &[&str] = &[
     "Sure: <|python_tag|>{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}",
 ];
 
-/// The outputs bellwether's common set records for MiniMax M2 (the thought the prompt opens
-/// written here), and one cut short.
 const MINIMAX_M2_OUTPUTS: &[&str] = &[
     "<think>\nThe user asks about Paris.\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n</invoke>\n</minimax:tool_call>",
     "<think>\n97 is not divisible by 2, 3, 5 or 7.\n</think>\n\nYes, 97 is prime.",
@@ -2473,8 +2175,6 @@ const MINIMAX_M2_OUTPUTS: &[&str] = &[
     "<think>\nplan\n</think>\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Par</minimax:tool_call>",
 ];
 
-/// Step 3's turn as its template spells it (the thought the prompt opens written here): two
-/// calls in the block, the answer alone, a call in the older parser's spelling, and one cut short.
 const STEPTML_OUTPUTS: &[&str] = &[
     "<think>\nThe user asks about Paris.\n</think>\n<｜tool_calls_begin｜>\n<｜tool_call_begin｜>\nfunction<｜tool_sep｜><steptml:invoke name=\"get_weather\"><steptml:parameter name=\"city\">Paris</steptml:parameter><steptml:parameter name=\"unit\">celsius</steptml:parameter></steptml:invoke><｜tool_call_end｜>\n<｜tool_call_begin｜>\nfunction<｜tool_sep｜><steptml:invoke name=\"get_stock_price\"><steptml:parameter name=\"ticker\">AAPL</steptml:parameter></steptml:invoke><｜tool_call_end｜>\n<｜tool_calls_end｜>",
     "<think>\nNo tool is needed.\n</think>\nHello!",
@@ -2482,7 +2182,6 @@ const STEPTML_OUTPUTS: &[&str] = &[
     "<think>\nShort.\n</think>\n<｜tool_calls_begin｜>\n<｜tool_call_begin｜>\nfunction<｜tool_sep｜><steptml:invoke name=\"get_weather\"><steptml:parameter name=\"city\">Par",
 ];
 
-/// The outputs bellwether's common set records for MiniCPM5, and one cut short.
 const MINICPM5_OUTPUTS: &[&str] = &[
     "<think>\nThe user asks about Paris.\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">Paris</param></function>",
     "Let me check.\n<function name=\"get_weather\"><param name=\"city\">Paris</param><param name=\"unit\">celsius</param></function>",
@@ -2492,13 +2191,9 @@ const MINICPM5_OUTPUTS: &[&str] = &[
     "<think>\n97 is not divisible by 2, 3, 5 or 7.\n</think>\n\nYes, 97 is prime.",
     "<function name=\"save_note\"><param name=\"body\"><![CDATA[Line one\nLine two",
     "<function name=\"get_weather\"><param name=\"city\">Par</function>",
-    // A forced call an engine's reasoning gate started inside the thought, the output ending
-    // there (the table's row out of the thought on the opener reads it); the call as its tag
-    // writes it after the close, with the template's two newlines, is the first row.
     "<think>\nThe user asks about Paris: <function name=\"get_weather\"><param name=\"city\">Paris</param></function>",
 ];
 
-/// The outputs bellwether's common set records for dots3, and one cut short.
 const DOTS3_OUTPUTS: &[&str] = &[
     "<think>\nThe user asks about Paris.\n</think>\n\n\n<dots_function_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">\nParis\n</parameter>\n</invoke>\n</dots_function_call>",
     "Let me check.\n<dots_function_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">\nParis\n</parameter>\n<parameter name=\"unit\">\ncelsius\n</parameter>\n</invoke>\n</dots_function_call>",
@@ -2508,17 +2203,10 @@ const DOTS3_OUTPUTS: &[&str] = &[
     "<think>\n97 is not divisible by 2, 3, 5 or 7.\n</think>\n\nYes, 97 is prime.",
     "<dots_function_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">\nPar",
     "<dots_function_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">\nPar\n</dots_function_call>",
-    // A forced call as its tag writes it after the thought's close (the template's two newlines,
-    // then the block, without the newline the template writes before every block, which the first
-    // row has); and the same call an engine's reasoning gate started inside the thought, the
-    // output ending there (the table's row out of the thought on the opener reads it).
     "<think>\nThe user asks about Paris.\n</think>\n\n<dots_function_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">\nParis\n</parameter>\n</invoke>\n</dots_function_call>",
     "<think>\nThe user asks about Paris: <dots_function_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">\nParis\n</parameter>\n</invoke>\n</dots_function_call>",
 ];
 
-/// Keyed arguments in LongCat's spelling: the recorded shapes with GLM 4.6's newlines under the
-/// prefixed tags and the template's newline after each close, a cut stream, a call without
-/// arguments, a null and a list, prose where a tag should be, the plain syntax quoted in content.
 const LONGCAT_OUTPUTS: &[&str] = &[
     "The user asks.</longcat_think>Let me check.<longcat_tool_call>get_weather\n\
      <longcat_arg_key>city</longcat_arg_key>\n<longcat_arg_value>Paris</longcat_arg_value>\n\
@@ -2542,7 +2230,6 @@ const LONGCAT_OUTPUTS: &[&str] = &[
      \n</tool_call>\n```\n\nThat is all.",
 ];
 
-/// The outputs bellwether's common set records for GLM 4.6, and one cut short.
 const GLM4_OUTPUTS: &[&str] = &[
     "\n<think>The user asks about Paris.</think>\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
     "\nLet me check.\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n<arg_key>unit</arg_key>\n<arg_value>celsius</arg_value>\n</tool_call>",
@@ -2552,15 +2239,10 @@ const GLM4_OUTPUTS: &[&str] = &[
     "\nHello!",
     "\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Par",
     "\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Par</tool_call>",
-    // A forced call as its tag writes it after the thought's close (the template's newline, then
-    // the call), the format rehearsed inside the thought; and the same call an engine's reasoning
-    // gate started inside the thought, the output ending there.
     "\n<think>The format is <tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>. Then call it.</think>\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
     "\n<think>The format is <tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
 ];
 
-/// The outputs bellwether's common set records for K2-Horizon (the thought the prompt opens
-/// written here), and one cut short.
 const K2_HORIZON_OUTPUTS: &[&str] = &[
     "<ifm|think>The user asks about Paris.</ifm|think><ifm|tool_calls>\n<ifm|tool_call>get_weather\n<ifm|arg_key>city</ifm|arg_key>\n<ifm|arg_value>Paris</ifm|arg_value>\n</ifm|tool_call>\n</ifm|tool_calls>",
     "<ifm|think>97 is not divisible by 2, 3, 5 or 7.</ifm|think>Yes, 97 is prime.",
@@ -2571,8 +2253,6 @@ const K2_HORIZON_OUTPUTS: &[&str] = &[
     "<ifm|think>plan</ifm|think><ifm|tool_calls>\n<ifm|tool_call>get_weather\n<ifm|arg_key>city</ifm|arg_key>\n<ifm|arg_value>Par</ifm|tool_call>\n</ifm|tool_calls>",
 ];
 
-/// The outputs bellwether's common set records for Gemma 4, one cut short, and the members the
-/// template never writes: cut, without a key, without a value.
 const GEMMA4_OUTPUTS: &[&str] = &[
     "<|channel>thought\nThe user asks about Paris.\n<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
     "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,unit:<|\"|>celsius<|\"|>}<tool_call|>Let me check.",
@@ -2582,30 +2262,23 @@ const GEMMA4_OUTPUTS: &[&str] = &[
     "<|channel>thought\n97 is not divisible by 2, 3, 5 or 7.\n<channel|>Yes, 97 is prime.",
     "Hello!",
     "<|tool_call>call:get_weather{city:<|\"|>Par",
-    // A string the closing marker cuts, alone and nested in a list.
     "<|tool_call>call:get_weather{city:<|\"|>Par<tool_call|>",
     "<|tool_call>call:f{tags:[<|\"|>a<|\"|>,<|\"|>b<tool_call|>",
-    // A member without a key: alone, after a member with a container, and cut by the marker.
     "<|tool_call>call:f{:1,a:2}<tool_call|>",
     "<|tool_call>call:f{a:2,:{x:[<|\"|>y<|\"|>]}}<tool_call|>",
     "<|tool_call>call:f{:<|\"|>te<tool_call|>",
-    // A member cut between its colon and its value, by the closing marker and by the end.
     "<|tool_call>call:get_weather{city:<tool_call|>",
     "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:<tool_call|>",
     "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:",
     "<|tool_call>call:get_weather{tags:[<tool_call|>",
-    // A member without a value, before a comma and before the close, a list item missing before
-    // a comma, and a member without a key around one.
     "<|tool_call>call:get_weather{city:,days:3}<tool_call|>",
     "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days: }<tool_call|>",
     "<|tool_call>call:f{a:{x:},b:[1,,2]}<tool_call|>",
     "<|tool_call>call:f{:{:1},a:<|\"|><|\"|>}<tool_call|>",
-    // Nesting past the prefix parser's bound, closed and cut.
     "<|tool_call>call:get_weather{days:[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}<tool_call|>",
     "<|tool_call>call:get_weather{days:[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
 ];
 
-/// The outputs bellwether's common set records for Inkling, and one cut short.
 const INKLING_OUTPUTS: &[&str] = &[
     "<|content_thinking|>The user asks about Paris.<|end_message|><|message_model|><|content_text|><|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>",
     "<|content_text|>Let me check.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"celsius\"}}<|end_message|>",
@@ -2617,9 +2290,6 @@ const INKLING_OUTPUTS: &[&str] = &[
     "<|content_text|><|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\"}<|end_message|>",
 ];
 
-/// Outputs recorded from requests that declared no tools: a thought and a short answer, a thought
-/// and a longer one, a JSON answer whose grammar wrote the text marker again after the model's
-/// own, the common set's call written without tools, and one cut inside the answer.
 const INKLING_NO_TOOLS_OUTPUTS: &[&str] = &[
     "<|content_thinking|>We need solve math problem. Shop sells pens at 3 for 2 dollars. So price per pen = 2/3 dollars. 18 pens cost 18 * 2/3 = 12 dollars. Alternatively 18/3=6 groups, each 2 dollars => 12. Answer: 12.<|end_message|><|message_model|><|content_text|>12<|end_message|>",
     "<|content_thinking|>The user wants to rewrite \"The meeting was postponed by the manager\" in the active voice.\n\nOriginal: The meeting was postponed by the manager.\n- Subject: The meeting\n- Verb: was postponed (passive)\n- Agent: by the manager\n\nActive voice: The manager postponed the meeting.\n\nThis is straightforward. I should provide the rewritten sentence clearly.<|end_message|><|message_model|><|content_text|>The manager postponed the meeting.<|end_message|>",
@@ -2628,10 +2298,6 @@ const INKLING_NO_TOOLS_OUTPUTS: &[&str] = &[
     "<|content_thinking|>Short.<|end_message|><|message_model|><|content_text|>The answer is cut he",
 ];
 
-/// JSON answers under the engine's JSON-answer option, the family's parsers' own cases: a marker's
-/// spelling in a value and in a key, every spelling as a key and in a value with escapes after a
-/// thought that holds an unmatched quote, a list and a bare string of spellings, a whole call frame
-/// quoted in a value beside a real call, and strings the stream's end leaves open.
 const INKLING_JSON_ANSWER_OUTPUTS: &[&str] = &[
     "<|content_text|>{\"literal\":\"<|content_thinking|>quoted<|end_message|>\"}<|end_message|>",
     "<|content_thinking|>unmatched quote: \"<|end_message|><|message_model|><|content_text|>{\"<|message_model|>\":\"\u{3b1}\\\"<|content_text|>\\\\\u{7d42}\",\"<|end_message|>\":\"<|content_thinking|><|content_model_end_sampling|>\"}<|end_message|><|content_model_end_sampling|>",
@@ -2644,27 +2310,21 @@ const INKLING_JSON_ANSWER_OUTPUTS: &[&str] = &[
      {\"name\":\"get_weather\",\"args\":{\"city\":\"\\\"<|end_message|>\"}}<|end_message|>",
 ];
 
-/// Every subject with each of its outputs.
 fn corpus() -> impl Iterator<Item = (&'static Subject, &'static str)> {
     FORMATS
         .iter()
         .flat_map(|subject| subject.outputs.iter().map(move |text| (subject, *text)))
 }
 
-/// What the parser has said, as the streams a client would assemble.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Said {
     content: String,
-    /// The text of each reasoning region, in order.
     reasoning: Vec<String>,
-    /// Dropped text by reason, each reason's text joined in order.
     dropped: Vec<(DropReason, String)>,
-    /// Malformed text by reason, each reason's text joined in order.
     malformed: Vec<(MalformedReason, String)>,
     calls: Vec<(u32, String, String)>,
     arguments: Vec<(u32, String)>,
     ended: Vec<u32>,
-    /// The finish's reason, call count and reasoning token count.
     finish: Option<(FinishReason, u32, u32)>,
 }
 
@@ -2715,7 +2375,6 @@ impl Said {
     }
 }
 
-/// Append `text` to the entry for `why`, adding the entry when it is the reason's first text.
 fn joined_by<R: Clone + PartialEq>(list: &mut Vec<(R, String)>, why: &R, text: &str) {
     match list.iter_mut().find(|(reason, _)| reason == why) {
         Some((_, joined)) => joined.push_str(text),
@@ -2729,7 +2388,6 @@ fn end() -> Input<'static> {
     }
 }
 
-/// Replay `text` through a new parser of `subject`, cut at `cuts`, ending with `stop`.
 fn replay(
     subject: &Subject,
     text: &str,
@@ -2745,16 +2403,6 @@ fn replay(
     )
 }
 
-/// Whether `text` is a prefix of JSON a strict reader accepts: whole, or cut where the reader asks
-/// for more bytes rather than refusing one it saw, and one the crate's own judge of a JSON prefix
-/// takes too, the judge the fuzz harness applies to every fragment. The strict reader alone is no
-/// oracle: it follows nesting past the bound the crate puts on a call's arguments, and it reads
-/// four bytes of a `\u` escape blindly and asks for more when the text ends under them, so an
-/// escape short of its digits before its string's closing quote (`"\u1"`) passes it, which no
-/// continuation makes JSON. The judge refuses both, the escape from its backslash. The crate's
-/// partial parser is no oracle either: its prefix mode tolerates what JSON lacks (a trailing
-/// comma, a value left out, an escape JSON lacks, the short escape read as unfinished and the
-/// quote as the string's text), which is what a client's reader refuses once the call ends.
 fn strict_json_prefix(text: &str) -> bool {
     let strict = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(_) => true,
@@ -2763,8 +2411,6 @@ fn strict_json_prefix(text: &str) -> bool {
     strict && Prefix::default().feed(text).is_none()
 }
 
-/// Whether `fragment`, appended to the arguments `so_far`, closes a JSON string `so_far` left
-/// open: the quote that ends a value the parser was streaming.
 fn closes_an_open_string(so_far: &str, fragment: &str) -> bool {
     let mut inside = false;
     let mut escaped = false;
@@ -2794,7 +2440,6 @@ fn closes_an_open_string(so_far: &str, fragment: &str) -> bool {
     false
 }
 
-/// What a client relies on in the shape of the stream, checked event by event.
 fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Event]) {
     let name = subject.name;
     // A pythonic call's end is its own `)`, which every template writes before the region's
@@ -2806,17 +2451,11 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
     let mut ended: Vec<u32> = Vec::new();
     let mut arguments: Vec<(u32, String)> = Vec::new();
     let mut malformed_inside: Vec<u32> = Vec::new();
-    // The calls whose arguments stopped being JSON, said by a `Malformed { InvalidArguments }`
-    // event of no bytes while the call was open: from there the fragments are the model's bytes.
     let mut broke: Vec<u32> = Vec::new();
     let mut reasoning_open = false;
     let mut finished = false;
-    // Whether the last event was the word of a call, or a string in it, that the stream's stop
-    // closed (`Malformed { OpenAtTheStop }`, of no bytes), or of a string the call's closing
-    // marker closed (`Malformed { OpenAtTheMarker }`) or the tag of a parameter declared beside
-    // it closed (`Malformed { OpenAtASiblingsTag }`): the fragment right after it may close the
-    // string with no byte of the output behind it, since the model's own end of output, of the
-    // call, or of the value is what closed it, its bytes the call's or the next parameter's.
+    // After a `Malformed` of no bytes (`OpenAtTheStop`, `OpenAtTheMarker`, `OpenAtASiblingsTag`)
+    // the next fragment may close the string with no output byte behind it.
     let mut after_the_stops_word = false;
     for (at, event) in events.iter().enumerate() {
         let place = || format!("{name}: {text:?} cut at {cuts:?}, event {at}: {event:?}");
@@ -2840,13 +2479,6 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                 );
                 assert!(!ended.contains(index), "{}: after the call's end", place());
                 if let Some((_, so_far)) = arguments.iter_mut().find(|(i, _)| i == index) {
-                    // A fragment that closes a string the arguments so far left open carries the
-                    // bytes that closed it, the model's quote, closing tag or token: a closing
-                    // quote with no byte of the output behind it (none, or whitespace alone) is
-                    // one the reader made up for a value the model never closed. The exception
-                    // is a string the model's own end closed (of output, of the call, or of the
-                    // value at a sibling's tag), whose bytes are no byte of the string: the word
-                    // right before the fragment says so.
                     assert!(
                         !closes_an_open_string(so_far, json)
                             || !source.text.trim().is_empty()
@@ -2854,9 +2486,6 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                         "{}: the fragment {json:?} closes an open string with no byte of the output behind it, a made-up closing quote",
                         place()
                     );
-                    // An empty string a fragment writes has bytes of the output behind it, the
-                    // string the model opened and closed at once or the JSON it wrote: one with
-                    // none, or whitespace alone, is made up for a member that has no value.
                     assert!(
                         !(matches!(json.as_ref(), "\"\"" | ", \"\"")
                             && source.text.trim().is_empty()),
@@ -2888,8 +2517,6 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                 );
                 assert!(!ended.contains(index), "{}: a second end", place());
                 ended.push(*index);
-                // A pythonic call that ended without its `)` was cut by the region's marker or
-                // the stream's end: it says so, and nothing closes its object for it.
                 if pythonic && source.text.is_empty() {
                     let so_far = arguments
                         .iter()
@@ -2902,9 +2529,6 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                         place()
                     );
                 }
-                // A call that ended is whole, or the parser said it is not, whether its own
-                // terminal, the region's or the end of the stream ended it: a client that reads
-                // the arguments as JSON relies on one or the other.
                 if !malformed_inside.contains(index) {
                     let so_far = arguments
                         .iter()
@@ -2918,11 +2542,6 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                 }
             }
             Event::Malformed { text, why } => {
-                // The word of a call, or a string in it, that the stream's stop closed, or of a
-                // string the call's closing marker or a sibling parameter's tag closed: the
-                // fragment right after it may close the string with no bytes behind it, and the
-                // call's arguments at its end are whole JSON, which the end checks as for a call
-                // no word was said about.
                 let stops_word = matches!(
                     why,
                     MalformedReason::OpenAtTheStop
@@ -2981,8 +2600,6 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
     assert_eq!(started.len(), ended.len(), "{place}: a call without an end");
 }
 
-/// Every table of the registry is a subject here, so that a new table joins the contract with its
-/// outputs before it reads a model's.
 #[test]
 fn every_registry_table_has_a_subject() {
     for table in Table::ALL {
@@ -3064,7 +2681,6 @@ fn the_event_stream_is_well_formed_under_every_chunking() {
 
 #[test]
 fn calls_are_numbered_from_zero_in_order_with_ids_that_count_from_a_nonce_of_the_engines_own() {
-    // The whole output is enough: chunking invariance above makes every other cut say the same.
     fn starts(events: &[Event]) -> Vec<(u32, String, String)> {
         events
             .iter()
@@ -3080,18 +2696,10 @@ fn calls_are_numbered_from_zero_in_order_with_ids_that_count_from_a_nonce_of_the
         let events = replay(subject, text, &[], false)
             .unwrap_or_else(|e| panic!("{}: {text:?}: {e}", subject.name));
         let calls = starts(&events);
-        // A table whose call header writes the id carries the model's own: not minted, found in
-        // the header's bytes, and the same from another engine over the same output.
         let from_header = subject
             .table
             .is_some_and(|table| table.format().call_id_source() == CallId::Header);
         if from_header {
-            // A call's id is its header's, found in the header's bytes; a header whose id
-            // repeats an earlier call's gets a minted id instead, so the ids stay distinct. The
-            // engine reads the header's id as its text without the ending literal, trimmed; here
-            // the literal is what followed the earlier call's id in its header, so a header
-            // repeats when, past the whitespace the pattern allows, it is that id and that
-            // literal again.
             for (position, (index, id, source)) in calls.iter().enumerate() {
                 assert_eq!(*index as usize, position, "{}: {text:?}", subject.name);
                 let repeated = calls[..position]
@@ -3127,8 +2735,6 @@ fn calls_are_numbered_from_zero_in_order_with_ids_that_count_from_a_nonce_of_the
             distinct.sort();
             distinct.dedup();
             assert_eq!(distinct.len(), calls.len(), "{}: {text:?}", subject.name);
-            // Another engine gives the same ids, the minted fallbacks compared by their shape:
-            // each engine draws its own nonce.
             let shaped = |calls: &[(u32, String, String)]| -> Vec<(u32, String, String)> {
                 calls
                     .iter()
@@ -3161,7 +2767,6 @@ fn calls_are_numbered_from_zero_in_order_with_ids_that_count_from_a_nonce_of_the
                 subject.name
             );
         }
-        // Another engine over the same output is another request: it repeats none of the ids.
         let again = replay(subject, text, &[], false)
             .unwrap_or_else(|e| panic!("{}: {text:?}: {e}", subject.name));
         for ((_, id, _), (_, other, _)) in calls.iter().zip(starts(&again)) {
@@ -3170,7 +2775,6 @@ fn calls_are_numbered_from_zero_in_order_with_ids_that_count_from_a_nonce_of_the
     }
 }
 
-/// One call with nothing in it, as each table's template writes it, by the subject's name.
 const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
     ("qwen3", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>\n"),
     ("qwen2.5", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
@@ -3257,9 +2861,6 @@ const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// A call that takes no arguments reads the same from every family, and the same as one written
-/// with an empty object: its arguments are `{}` under every chunking, whichever syntax the table
-/// reads and whether the syntax writes the empty object or leaves the member out.
 #[test]
 fn a_call_with_nothing_in_it_has_an_empty_object_for_its_arguments_whatever_the_syntax() {
     for (name, text) in CALLS_WITHOUT_ARGUMENTS {
@@ -3282,8 +2883,6 @@ fn a_call_with_nothing_in_it_has_an_empty_object_for_its_arguments_whatever_the_
     }
 }
 
-/// A synthetic tokenization of `text`: token boundaries at character offsets, one to three
-/// characters per token, deterministic in the text.
 fn token_boundaries(text: &str) -> Vec<usize> {
     let chars: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     let mut boundaries = vec![0];
@@ -3303,9 +2902,6 @@ fn token_boundaries(text: &str) -> Vec<usize> {
     boundaries
 }
 
-/// Replay `text` through a new parser of `subject` cut at `cuts`, after the prompt, each delta
-/// carrying the spans of the synthetic tokens it holds, a token cut by a delta boundary continuing
-/// into the next delta, and a byte-less token at the very end, as an end-of-turn token would be.
 fn replay_counted(
     subject: &Subject,
     text: &str,
@@ -3351,7 +2947,6 @@ fn replay_counted(
         )?;
     }
     if text.is_empty() {
-        // No delta carried text, so the byte-less token arrives in an empty one.
         parser.feed(
             Input::Delta {
                 token_ids: &[],
@@ -3390,7 +2985,6 @@ fn tokens_of(event: &Event) -> Option<u32> {
 fn every_token_is_counted_in_the_event_that_carries_its_first_byte_whatever_the_cuts() {
     for (subject, text) in corpus() {
         let boundaries = token_boundaries(text);
-        // Where each synthetic token starts, and the byte-less one at the end.
         let mut starts: Vec<usize> = boundaries[..boundaries.len() - 1].to_vec();
         starts.push(text.len());
         for (_, cuts) in chunkings(text, usize::MAX) {
@@ -3410,7 +3004,6 @@ fn every_token_is_counted_in_the_event_that_carries_its_first_byte_whatever_the_
                     tokens_of(event).unwrap_or_else(|| panic!("{}: uncounted {event:?}", place()));
                 let length = bytes_of(event).len();
                 let expected = match event {
-                    // The byte-less token at the end has no byte to follow it.
                     Event::Dropped {
                         why: DropReason::ControlToken,
                         ..
@@ -3453,7 +3046,6 @@ fn every_token_is_counted_in_the_event_that_carries_its_first_byte_whatever_the_
     }
 }
 
-/// Feed `input`, which is out of order, and check that it is a `Lifecycle` error and emits nothing.
 fn rejected<'d>(parser: &mut dyn Parser, input: Input<'d>, out: &mut Events<'d>, what: &str) {
     let before = out.len();
     assert!(
