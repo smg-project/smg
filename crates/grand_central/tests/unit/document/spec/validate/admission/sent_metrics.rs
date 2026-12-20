@@ -260,5 +260,24 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
         assert!(taken.is_ok(), "a pair's prefill role: {:?}", taken.err());
         let (path, _) = refused_field(&named_single("prefill", 1.0));
         assert_eq!(path, "bindings[0].admission");
+
+        for order in ["first-fit", "best-fit"] {
+            let mut sized = paired.clone();
+            let queue = &mut sized
+                .admissions
+                .get_mut("held")
+                .unwrap()
+                .scheduler
+                .as_mut()
+                .unwrap()
+                .queues[0];
+            queue.order = Some(serde_json::from_value(json!(order)).expect("order"));
+            queue.starvation_threshold_ms = Some(500);
+            assert_eq!(
+                refused_field(&sized),
+                bad("admissions.held.scheduler.queues[0].order", order),
+                "prefill sent.in_flight refuses {order}"
+            );
+        }
     }
 }

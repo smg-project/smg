@@ -424,7 +424,28 @@ fn check_hold(
         return Err(at.bad("size", 0, "a whole number from 1 to 65535"));
     }
     check_refusal(&scheduler.refusal, &at)?;
-    check_queues(scheduler, &at)
+    check_queues(scheduler, &at)?;
+    if admission.load_limits.get(SIDES[1]).is_some_and(|limits| {
+        limits
+            .iter()
+            .flat_map(|limit| &limit.metrics)
+            .any(|metric| metric.name == AdmissionLoadLimit::IN_FLIGHT)
+    }) {
+        for (index, queue) in scheduler.queues.iter().enumerate() {
+            let name = match queue.order {
+                Some(QueueOrder::FirstFit) => "first-fit",
+                Some(QueueOrder::BestFit) => "best-fit",
+                _ => continue,
+            };
+            let path = at.sub(&format!("queues[{index}]"));
+            return Err(path.bad(
+                "order",
+                name,
+                "an order supported with `prefill` `sent.in_flight` (not `first-fit` or `best-fit`)",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn bands_of(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> (i32, i32) {

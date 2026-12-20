@@ -242,6 +242,7 @@ Every other load limit refuses it.
 
 `sent.in_flight` works for the `single` and `prefill` roles under a host that says `counting_worker_load`.
 Every other load limit refuses it.
+On `prefill`, `sent.in_flight` is refused beside `order: first-fit` or `order: best-fit`.
 It counts every load guard this host holds on the worker, across routes, models, bindings and classic placements, rather than only this admission's requests.
 
 A request counts from its pick until its load guard drops: for a pair, the guard of its prefill.

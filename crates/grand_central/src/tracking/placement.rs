@@ -810,6 +810,13 @@ impl Placement<'_> {
         }
     }
 
+    pub(super) fn reads_in_flight(&self) -> bool {
+        self.held
+            .guard()
+            .and_then(|held| held.door())
+            .is_some_and(|door| door.reads_in_flight())
+    }
+
     pub(super) fn in_flight_target(
         &self,
     ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {

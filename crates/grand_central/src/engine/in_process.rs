@@ -897,6 +897,28 @@ impl InProcess {
         Some(GuardHold::new(door, room, listed, worker, rank, lease))
     }
 
+    pub(crate) fn replica_guard_added(
+        door: &'static Self,
+        worker: WorkerId,
+        rank: u16,
+        lease: Option<u64>,
+    ) -> Option<GuardHold> {
+        if door.reads_in_flight.load(Ordering::Acquire) {
+            let document = door.in_force();
+            if let Some(admitted) = document
+                .spec
+                .engine()
+                .admitted()
+                .filter(|admitted| admitted.reads_in_flight())
+            {
+                if admitted.judge_in_flight_at((worker, rank)) {
+                    door.word_caught(|| door.wake_owed(&document));
+                }
+            }
+        }
+        Self::primary_guard_added(door, worker, rank, lease)
+    }
+
     pub(crate) fn in_flight_guard_added(
         door: &'static Self,
         worker: WorkerId,

@@ -17,6 +17,11 @@ pub(crate) fn booked(admitted: &Admitted) -> usize {
     parts
 }
 
+pub(crate) fn with_kept_locked<R>(admitted: &Admitted, f: impl FnOnce() -> R) -> R {
+    let _kept = admitted.kept.lock();
+    f()
+}
+
 pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
     let kept = admitted.kept.lock();
     let mut loads = Vec::new();

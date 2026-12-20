@@ -32,7 +32,6 @@ use crate::{
 pub struct PlacementSide {
     side: Side,
     recheck_in_flight: bool,
-    prefill_door: Option<&'static InProcess>,
     profile: &'static str,
     kept: Kept,
 }
@@ -174,6 +173,13 @@ impl Of {
         }
     }
 
+    fn reads_in_flight(&self) -> bool {
+        match self {
+            Self::Whole(_) => false,
+            Self::Shared(pair) => pair.lock().placement.reads_in_flight(),
+        }
+    }
+
     fn in_flight_target(&self) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
         match self {
             Self::Whole(placement) => placement.in_flight_target(),
@@ -237,7 +243,6 @@ impl Placement<'static> {
             let whole = PlacementSide {
                 side: Side::Single,
                 recheck_in_flight: false,
-                prefill_door: None,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
@@ -271,20 +276,17 @@ impl Placement<'static> {
             let decode = self.decode.take().map(|worker| PlacementSide {
                 side: Side::Decode,
                 recheck_in_flight: false,
-                prefill_door: None,
                 profile: decode_profile,
                 kept: Kept::Own(Of::Whole(Self::alone(worker, decode_profile))),
             });
             let prefill = PlacementSide {
                 side: Side::Prefill,
                 recheck_in_flight: false,
-                prefill_door: None,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
             return (prefill, decode);
         }
-        let prefill_door = self.held.guard().and_then(|held| held.door()).copied();
         let pair = Arc::new(Mutex::new(Pair {
             placement: self,
             held_end: None,
@@ -297,21 +299,18 @@ impl Placement<'static> {
                 PlacementSide {
                     side: Side::Prefill,
                     recheck_in_flight: false,
-                    prefill_door,
                     profile,
                     kept: Kept::Own(Of::Shared(shared)),
                 },
                 Some(PlacementSide {
                     side: Side::Decode,
                     recheck_in_flight: false,
-                    prefill_door: None,
                     profile: decode_profile,
                     kept: Kept::Own(Of::Shared(pair)),
                 }),
             );
         }
-        let mut prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared));
-        prefill.prefill_door = prefill_door;
+        let prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared));
         let decode = PlacementSide::told(Side::Decode, decode_profile, Of::Shared(pair));
         (prefill, Some(decode))
     }
@@ -332,15 +331,19 @@ impl PlacementSide {
         Self {
             side,
             recheck_in_flight: false,
-            prefill_door: None,
             profile,
             kept: Kept::Told(handles),
         }
     }
 
-    #[inline]
     pub(super) fn reads_in_flight(&self) -> bool {
-        self.prefill_door.is_some_and(InProcess::reads_in_flight)
+        if self.side != Side::Prefill {
+            return false;
+        }
+        match &self.kept {
+            Kept::Own(of) => of.reads_in_flight(),
+            Kept::Told(told) => told.lock().of.reads_in_flight(),
+        }
     }
 
     pub(super) fn recheck_in_flight_on_drop(&mut self) {
@@ -522,11 +525,9 @@ impl GuardKept for PlacementSide {
 
 impl Drop for PlacementSide {
     fn drop(&mut self) {
-        let recheck = self.recheck_in_flight;
-        let prefill_live = recheck && self.reads_in_flight();
         match &mut self.kept {
             Kept::Own(Of::Whole(placement)) => {
-                if recheck {
+                if self.recheck_in_flight {
                     if let Some((door, (worker, rank))) = placement.in_flight_unreported_target() {
                         InProcess::in_flight_guard_dropped(door, worker, rank);
                     }
@@ -540,9 +541,12 @@ impl Drop for PlacementSide {
                         let at = Instant::now();
                         pair.ended(self.side, End { at, outcome: None });
                     }
-                    (prefill_live && (!owes || pair.held_end.is_some()))
-                        .then(|| pair.placement.in_flight_target())
-                        .flatten()
+                    (self.side == Side::Prefill
+                        && self.recheck_in_flight
+                        && (!owes || pair.held_end.is_some())
+                        && pair.placement.reads_in_flight())
+                    .then(|| pair.placement.in_flight_target())
+                    .flatten()
                 };
                 if let Some((door, (worker, rank), _)) = target {
                     InProcess::in_flight_guard_dropped(door, worker, rank);
@@ -555,9 +559,13 @@ impl Drop for PlacementSide {
                     if owes {
                         locked.dropped = Some(Instant::now());
                     }
+                    let prefill_live = self.side == Side::Prefill
+                        && self.recheck_in_flight
+                        && locked.of.reads_in_flight();
                     // `Told::drop` rejudges only where it says an end right here: something is owed
                     // and no other handle holds `told`. A prefill can also defer its end for decode.
-                    (prefill_live || (recheck && (!owes || Arc::strong_count(told) > 1)))
+                    (prefill_live
+                        || (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1)))
                         .then(|| locked.of.in_flight_target())
                         .flatten()
                 };
@@ -744,7 +752,7 @@ impl RequestEnd {
         let mut replica = guard.replicate();
         if let Some((door, (worker, rank), lease)) = target {
             let hook: Box<dyn GuardKept> =
-                match InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                match InProcess::replica_guard_added(door, worker, rank, lease) {
                     Some(hold) => Box::new(hold),
                     None => Box::new(InFlightDrop::new(door, worker, rank)),
                 };

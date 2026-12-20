@@ -3,8 +3,10 @@
 use std::{
     future::Future,
     pin::pin,
-    sync::atomic::Ordering,
+    sync::{atomic::Ordering, mpsc},
     task::{Context, Poll, Waker},
+    thread,
+    time::Duration,
 };
 
 use super::{
@@ -12,7 +14,10 @@ use super::{
     put_out::putting_out,
     *,
 };
-use crate::tracking::{Placed, PlacedPair, Placement, RequestEnd, Stated, Unsent};
+use crate::{
+    engine::framework::admission::booked::tests::with_kept_locked,
+    tracking::{Placed, PlacedPair, Placement, RequestEnd, Stated, Unsent},
+};
 
 fn prefill_limit(limit: u32) -> PolicySpec {
     let load_limits = json!({
@@ -374,4 +379,99 @@ async fn a_prefill_split_before_reload_wakes_new_in_flight_ticket_before_decode(
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(pair.decode);
     }
+}
+
+#[tokio::test]
+async fn an_unsent_unobservable_prefill_ahead_wakes_ticket_after_disable_and_reenable() {
+    let gen1 = prefill_limit(1);
+    let mut gen2 = holding(
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("presets"),
+        2,
+        json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] }),
+        8,
+    );
+    gen2.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let mut gen3 = prefill_limit(1);
+    gen3.generation = 3;
+
+    let engine = counting_hosted(&gen1);
+    let observed = side("prefill", WorkerType::Prefill, 1);
+    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
+    let published = [
+        Arc::from([Arc::clone(&prefill)]),
+        side("decode", WorkerType::Decode, 1),
+    ];
+    let sides = Sides {
+        published: published.map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+
+    let placement = engine.place(&sides.request(false)).expect("gen1 room");
+    let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+    let (worker, unsent, _) = pair.prefill.unsent();
+    let mut unsent = unsent.expect("owed");
+
+    engine
+        .apply(counting_validated(&gen2))
+        .expect("gen2 applies");
+    let ahead = unsent.ahead(worker, None);
+    assert_eq!(prefill.load(), 1);
+    drop((unsent, pair.decode));
+
+    engine
+        .apply(counting_validated(&gen3))
+        .expect("gen3 applies");
+    let ticket = held_pair(engine, &sides);
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    drop(ahead);
+    assert_eq!(prefill.load(), 0);
+    assert!(
+        woke.0.load(Ordering::SeqCst),
+        "dropping abandoned unsent ahead guard wakes gen3 ticket"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_updates_without_locking_admitted_kept() {
+    let engine = counting_hosted(&prefill_limit(2));
+    let observed = side("prefill", WorkerType::Prefill, 1);
+    let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
+    let published = [
+        Arc::from([Arc::clone(&prefill)]),
+        side("decode", WorkerType::Decode, 1),
+    ];
+    let sides = Sides {
+        published: published.map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+
+    let placement = engine.place(&sides.request(false)).expect("room");
+    let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+    let (worker, unsent, _) = pair.prefill.unsent();
+    let mut unsent = unsent.expect("owed");
+    let ahead = unsent.ahead(worker, None);
+    let primary = Arc::new(unsent.sent(ahead));
+    assert_eq!(prefill.load(), 1);
+
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission on");
+    let primary_for_thread = Arc::clone(&primary);
+    let (tx, rx) = mpsc::channel();
+    let (outcome, handle) = with_kept_locked(admitted, || {
+        let handle = thread::spawn(move || {
+            let replica = RequestEnd::kept_by_replica_of(&primary_for_thread);
+            let _ = tx.send(replica);
+        });
+        (rx.recv_timeout(Duration::from_millis(500)), handle)
+    });
+    let replica = outcome.expect("replica registration must not lock Admitted::kept");
+    handle.join().expect("replica thread finishes");
+    assert_eq!((read(engine), prefill.load()), (2.0, 2));
+    let _ticket = held_pair(engine, &sides);
+    drop((replica, primary, pair.decode));
 }
