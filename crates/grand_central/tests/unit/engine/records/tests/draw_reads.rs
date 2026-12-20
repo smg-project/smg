@@ -1,9 +1,5 @@
-//! What a draw of two reads of a list's reports: the two it draws.
-
 use super::*;
 
-/// No draw of two reads every report of its list: a decision on a
-/// request's path reads its two workers' reports by key.
 #[test]
 #[ignore = "finding: the draw that pays a list's last look-up converts every report of the list"]
 fn a_draw_of_two_reads_no_report_but_the_two_it_draws() {

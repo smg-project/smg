@@ -1,8 +1,5 @@
-//! A gateway whose link is dialed again: each new session pushes a spec behind its welcome.
-
 use super::*;
 
-/// Identical and renumbered repeats across redials ack without reapplying, and a new spec applies.
 #[tokio::test]
 async fn a_session_dialed_again_costs_no_generation_and_another_spec_goes_in_force() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
