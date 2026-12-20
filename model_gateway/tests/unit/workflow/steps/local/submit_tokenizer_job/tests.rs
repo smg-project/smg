@@ -80,9 +80,6 @@ fn tokenizer_source_reads_the_model_id_only_after_the_flags_and_path_labels() {
     );
 }
 
-/// A local worker's card template stands whether or not its file is on this node, and the
-/// router's stands in where the card names none. An imported worker's card gives way to the
-/// router's where its file is not on this node.
 #[tokio::test]
 async fn a_workers_chat_template_follows_its_card_the_router_and_its_origin() {
     let dir = tempfile::tempdir().unwrap();
@@ -116,7 +113,6 @@ async fn a_workers_chat_template_follows_its_card_the_router_and_its_origin() {
     }
 }
 
-/// A context whose router names `/routers.jinja`, and what reads the jobs submitted to it.
 fn recording() -> (Arc<AppContext>, impl FnMut() -> Option<Job>) {
     let mut config = RouterConfig::builder()
         .round_robin_policy()
@@ -128,7 +124,6 @@ fn recording() -> (Arc<AppContext>, impl FnMut() -> Option<Job>) {
     (app_context, next_job)
 }
 
-/// A gRPC worker of model `m` whose card names a chat template that is not on this node.
 fn worker_naming_an_absent_template(url: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -139,8 +134,6 @@ fn worker_naming_an_absent_template(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A local registration's job names its card's chat template though the file is not on this
-/// node: the router's stands in only where the card names none.
 #[tokio::test]
 async fn a_local_registrations_job_names_its_cards_template_ahead_of_the_routers() {
     let (app_context, mut next_job) = recording();
@@ -168,8 +161,6 @@ async fn a_local_registrations_job_names_its_cards_template_ahead_of_the_routers
     );
 }
 
-/// An imported worker's job names the router's `--chat-template` where its card's file is
-/// not on this node.
 #[tokio::test]
 async fn an_imported_workers_job_names_the_routers_template_where_its_cards_file_is_absent() {
     let (app_context, mut next_job) = recording();
