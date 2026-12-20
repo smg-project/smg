@@ -2,7 +2,7 @@
 //! claims a slot even when different classes compete. Each `u16` lane is indexed by [`Class`],
 //! from low to high bits in `Class::ALL` order.
 
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Class;
 
@@ -49,11 +49,14 @@ fn after_resize(capacity_and_resizes: u64, new_capacity: u16) -> u64 {
     (capacity_and_resizes & !0xFFFF).wrapping_add(1 << 16) | u64::from(new_capacity)
 }
 
+/// Capacity, then the reservations in [`Class::ALL`] order.
+type Limits = (u16, [u16; 4]);
+
 pub struct SlotPool {
     /// Capacity in the low 16 bits, the count of resizes above them.
     capacity_and_resizes: AtomicU64,
     inflight_packed: AtomicU64,
-    reserved: [AtomicU16; 4],
+    reserved_packed: AtomicU64,
 }
 
 impl SlotPool {
@@ -62,7 +65,7 @@ impl SlotPool {
         Self {
             capacity_and_resizes: AtomicU64::new(u64::from(capacity)),
             inflight_packed: AtomicU64::new(0),
-            reserved: reserved.map(AtomicU16::new),
+            reserved_packed: AtomicU64::new(pack(reserved)),
         }
     }
 
@@ -74,25 +77,24 @@ impl SlotPool {
         capacity_of(self.capacity_and_resizes.load(Ordering::Acquire))
     }
 
-    /// Publish reservations first on growth so new slots aren't exposed before higher classes
-    /// can claim their share. On shrink, lower capacity first, so a reader that loads a new
-    /// reservation also sees the resize in `limits`. `slots_available_to` saturates,
-    /// so temporary excess reservations can restrict admissions without creating extra headroom.
+    /// Every state a resize passes through admits no class more than the side before or the
+    /// side after. The reservations change in one store, before the capacity on growth and
+    /// after it on a shrink, so the one state between pairs the smaller capacity with the
+    /// larger side's reservations.
     pub fn resize(&self, new_capacity: u16, new_reserved: [u16; 4]) {
         let current = self.capacity_and_resizes.load(Ordering::Acquire);
         let resized = after_resize(current, new_capacity);
-        if new_capacity > capacity_of(current) {
-            self.store_reserved(new_reserved);
-            self.capacity_and_resizes.store(resized, Ordering::Release);
+        let capacity = (&self.capacity_and_resizes, resized);
+        let reserved = (&self.reserved_packed, pack(new_reserved));
+        let order = if new_capacity > capacity_of(current) {
+            [reserved, capacity]
         } else {
-            self.capacity_and_resizes.store(resized, Ordering::Release);
-            self.store_reserved(new_reserved);
-        }
-    }
-
-    fn store_reserved(&self, new_reserved: [u16; 4]) {
-        for (reserved, new) in self.reserved.iter().zip(new_reserved) {
-            reserved.store(new, Ordering::Release);
+            [capacity, reserved]
+        };
+        for (word, value) in order {
+            word.store(value, Ordering::Release);
+            #[cfg(test)]
+            resize_states::after_store(self);
         }
     }
 
@@ -117,7 +119,7 @@ impl SlotPool {
     }
 
     pub fn reserved(&self, class: Class) -> u16 {
-        self.reserved[class as usize].load(Ordering::Acquire)
+        unpack(self.reserved_packed.load(Ordering::Acquire))[class as usize]
     }
 
     #[deprecated(
@@ -125,17 +127,22 @@ impl SlotPool {
         note = "use `resize`, which orders the capacity and reservation writes"
     )]
     pub fn set_reserved(&self, class: Class, new_reserved: u16) {
-        self.reserved[class as usize].store(new_reserved, Ordering::Release);
+        self.reserved_packed
+            .update(Ordering::AcqRel, Ordering::Acquire, |packed| {
+                let mut reserved = unpack(packed);
+                reserved[class as usize] = new_reserved;
+                pack(reserved)
+            });
     }
 
-    /// Reread when a resize lands between the loads, so capacity from before a shrink never
-    /// meets the shrink's reservations. Acquire keeps the second load of capacity after them.
-    fn limits(&self) -> (u16, [u16; 4]) {
+    /// Return a state the pool was in: the reservations are one word, and a resize between the
+    /// loads forces a reread. Acquire keeps the second load of capacity after the reservations.
+    fn limits(&self) -> Limits {
         loop {
             let before = self.capacity_and_resizes.load(Ordering::Acquire);
             #[cfg(test)]
             between_reads::run(self);
-            let reserved = self.reserved.each_ref().map(|r| r.load(Ordering::Acquire));
+            let reserved = unpack(self.reserved_packed.load(Ordering::Acquire));
             if self.capacity_and_resizes.load(Ordering::Acquire) == before {
                 return (capacity_of(before), reserved);
             }
@@ -222,10 +229,10 @@ impl SlotPool {
 mod between_reads {
     use std::cell::Cell;
 
-    use super::SlotPool;
+    use super::{Limits, SlotPool};
 
     thread_local! {
-        static RESIZE: Cell<Option<(u16, [u16; 4])>> = const { Cell::new(None) };
+        static RESIZE: Cell<Option<Limits>> = const { Cell::new(None) };
     }
 
     pub(super) fn resize_to(new_capacity: u16, new_reserved: [u16; 4]) {
@@ -236,6 +243,33 @@ mod between_reads {
         if let Some((new_capacity, new_reserved)) = RESIZE.take() {
             pool.resize(new_capacity, new_reserved);
         }
+    }
+}
+
+/// Lets a test read the pool, as `limits` does, after each store of a resize.
+#[cfg(test)]
+mod resize_states {
+    use std::cell::Cell;
+
+    use super::{Limits, SlotPool};
+
+    thread_local! {
+        static SEEN: Cell<Option<Vec<Limits>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn start() {
+        SEEN.set(Some(Vec::new()));
+    }
+
+    pub(super) fn after_store(pool: &SlotPool) {
+        if let Some(mut seen) = SEEN.take() {
+            seen.push(pool.limits());
+            SEEN.set(Some(seen));
+        }
+    }
+
+    pub(super) fn finish() -> Vec<Limits> {
+        SEEN.take().unwrap_or_default()
     }
 }
 
