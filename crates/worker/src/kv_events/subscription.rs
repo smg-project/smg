@@ -30,6 +30,7 @@ use crate::{
     runtime::WorkerRuntime,
 };
 
+/// What a worker's stream is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscriptionKind {
     Events,
@@ -37,11 +38,15 @@ pub enum SubscriptionKind {
     Loads,
 }
 
+/// A worker's place in a sink, as a host hands it to the worker's task: the sink, and the worker's
+/// id in it.
 pub type KvEventFeed<S> = (Arc<S>, <S as KvEventSink>::Id);
 
 /// Held weakly: the caller keeps the sink alive for as long as records should reach it, and a
 /// record that finds the sink gone is dropped uncounted.
 pub trait PushedLoadSink: Send + Sync {
+    /// Take the record of `dp_rank` received at `received_at`
+    /// ([`WorkerMonitor::apply_pushed_load`]).
     fn push_load(
         self: Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -910,6 +915,7 @@ impl Rounds {
     }
 }
 
+/// The header facts of a batch, as a sink's cursor reads them.
 pub fn batch_facts(batch: &KvEventBatch) -> BatchFacts {
     BatchFacts {
         sequence: batch.sequence_number,

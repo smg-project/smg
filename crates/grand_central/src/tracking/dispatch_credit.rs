@@ -24,13 +24,14 @@ use crate::{
     },
 };
 
+/// What the deciding host sent a row that no report of the row reflects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CreditedDispatches {
     pub requests: u32,
     pub tokens: u64,
     pub unsized_requests: u32,
-    /// Each send's estimate is its text's bytes over four, none for no text.
+    /// Summed over the sends of no stated size: each its text's bytes over four, none for no text.
     pub estimated_tokens: u64,
 }
 
@@ -43,7 +44,8 @@ pub(crate) struct SentSettings {
 }
 
 /// A profile's count of what its host sent each row since the row's last report; profiles of a
-/// document with equal `SentSettings` read one count.
+/// document with equal `SentSettings` read one count. A send enters at its dispatch, but a pair's
+/// decode where its side's issue is told.
 #[derive(Debug)]
 pub struct DispatchCredit {
     credits: Credits,
@@ -64,8 +66,6 @@ pub struct DispatchCredit {
     heirs: OnceLock<Arc<Heirs>>,
 }
 
-/// A copy's walk and a word handed on hold the one lock: a word is in a copy's read or is handed to
-/// it.
 #[cfg(feature = "in-process")]
 type Heirs = Mutex<Vec<(Weak<DispatchCredit>, u64, Weak<DispatchCredit>)>>;
 
@@ -105,8 +105,6 @@ impl DispatchCredit {
         }
     }
 
-    /// Called once, before a word reaches this count, with a count that follows none: no chain of
-    /// followers grows.
     #[cfg(feature = "in-process")]
     pub(crate) fn follow(&self, leader: &Arc<Self>) {
         let alike = |count: &Self| (count.ttl_micros, count.floor, count.settings.credits_text);
@@ -451,6 +449,7 @@ impl DispatchCredit {
         self.limited
     }
 
+    /// What the host sent `row` that its reports do not yet show, read at the request's clock.
     pub fn read(&self, facts: &RequestFacts<'_>, row: &Candidate) -> CreditedDispatches {
         self.pass(facts).of(row)
     }
@@ -488,6 +487,7 @@ fn released_through(sample: u64, delay: u64, cutoff: u64) -> u64 {
     sample.saturating_sub(delay).max(cutoff)
 }
 
+/// A pass over a profile's send tally at one request's clock.
 pub struct DispatchCreditPass<'a> {
     tally: Guard<Arc<Tally>>,
     cutoff: u64,
@@ -506,7 +506,8 @@ impl DispatchCreditPass<'_> {
         !self.tally.is_empty()
     }
 
-    /// A row without a report has a sample instant of zero.
+    /// The sends since the later of the row's sample, less the count's report delay, and the time
+    /// cutoff.
     #[inline(always)]
     pub fn of(&self, row: &Candidate) -> CreditedDispatches {
         self.tally
@@ -525,6 +526,8 @@ impl DispatchCreditPass<'_> {
             })
     }
 
+    /// The requests of [`Self::of`] and their tokens, stated or estimated: what a document's
+    /// `sent.` terms read.
     #[inline(always)]
     pub fn counts(&self, row: &Candidate) -> DispatchCounts {
         self.tally
@@ -557,7 +560,7 @@ impl DispatchCreditPass<'_> {
 
     /// Calls `each` with the instant and the stated prompt tokens of every send that has an entry
     /// of its own: the sends [`Self::of`] counts, one call a send, but for the older sends a row
-    /// past 8,192 has folded ([`DispatchCredit`]). The instant is the one the count dates the send
+    /// past 8,192 entries has folded. The instant is the one the count dates the send
     /// by: its lease's issue instant plus the time its host reported from decision to dispatch, in
     /// microseconds of the engine's clock. A send of no stated size states no tokens. Sends come
     /// lane by lane, oldest first within a lane: a stage that wants one order sorts.

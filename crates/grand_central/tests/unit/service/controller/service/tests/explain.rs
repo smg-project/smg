@@ -355,8 +355,8 @@ async fn a_frame_is_matched_by_its_band_as_cut_to_its_tenants_highest() {
     }
 }
 
-/// Each rule states no cap: the case ends no request, so under a cap the session's third in-flight
-/// frame would be placed again.
+/// `inflight_cap: 65535` states no cap: the case ends no request, so under a cap the session's
+/// third in-flight frame would be placed again.
 #[tokio::test]
 async fn a_controller_takes_a_sessions_rule_beside_a_match_and_pins_by_the_key_a_frame_states() {
     use std::collections::BTreeSet;

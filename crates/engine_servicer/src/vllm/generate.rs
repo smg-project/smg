@@ -309,6 +309,7 @@ async fn submit(
     let mut choices = Choices::new();
     for sub in subs {
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
+        // The prefill sample comes from the engine's timing, so the probe stays unarmed.
         let load = ChoiceLoad::new(
             rank_of(sub.engine_index()),
             sub.index(),

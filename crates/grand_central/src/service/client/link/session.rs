@@ -803,7 +803,8 @@ impl Shared {
         let protocol = state.welcome.protocol;
         let open = state.open.as_mut().ok_or(DecisionUnavailable::Ended)?;
         // A controller whose protocol reads no demand would decide among the workers the demand
-        // rules out, so it is sent none.
+        // rules out, so it is sent none. Read under the lock the ask is queued under, unlike
+        // `Link::states_later`: the welcome is the frame's session's.
         if !reads_demands(protocol) && states_demand(&request) {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("demands")));
         }

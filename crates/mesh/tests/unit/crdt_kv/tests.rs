@@ -720,8 +720,8 @@ fn test_epoch_max_wins_newer_tombstone_refreshes_tombstone_age() {
     replica.merge(&initial);
     assert!(replica.get(key).is_none(), "key fully tombstoned");
 
-    // Sleep and grace must stay far apart: the grace also bounds the wall-clock time between
-    // merging `newer` and the GC check.
+    // The sleep must exceed the grace, so GC would collect the first tombstone without the
+    // refresh; the grace also bounds the wall-clock time between merging `newer` and the GC check.
     thread::sleep(Duration::from_millis(250));
 
     let mut newer = OperationLog::new();

@@ -418,8 +418,8 @@ pub(crate) fn kept(lists: &Lists) -> ([usize; 3], usize) {
     (room, lists.headers.len())
 }
 
-/// The long document's ring is keyed by the prompt and reads hashes 256 tokens deep, past the three
-/// a case's frame carries.
+/// The `prefix_hash` preset's ring is keyed by the prompt and reads hashes 256 tokens deep, past
+/// the three a case's frame carries.
 pub(crate) fn made<R>(
     frame: &Checked,
     lists: &mut Lists,

@@ -53,14 +53,17 @@ use crate::{
     },
 };
 
-/// A scheduler that declares no layout at all (today's) carries generate and abort only.
+/// A scheduler that declares no layout at all carries generate and abort only.
 pub fn wire_carries_control_calls(layouts: &BTreeMap<String, Vec<String>>) -> bool {
     layouts.contains_key(CONTROL_REPLY_SLIM_TAG)
 }
 
+/// The TokenSpeed engine protocol: drives [`TokenizedGenerateReqInput`] over the shared ZMQ
+/// transport and decodes [`BatchTokenIDOutSlim`](output::BatchTokenIDOutSlim) back.
 pub struct TokenSpeedProtocol;
 
 impl TokenSpeedProtocol {
+    /// Whether this engine declares the request fields needed to send a cache retention identity.
     pub fn supports_cache_session_id(ready: &EngineCoreReadyResponse) -> bool {
         ready
             .positional_layouts

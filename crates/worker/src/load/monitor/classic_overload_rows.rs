@@ -1,5 +1,6 @@
 //! Records the gateway's overload verdict rows; run ignored with CLASSIC_ROWS_OUT and
-//! CLASSIC_ROWS_COMMIT set, and Grand Central replays them. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT set, and Grand Central replays them from
+//! `crates/grand_central/tests/classic/sheets`. Run: `CLASSIC_ROWS_OUT=<dir>
 //! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg-worker --all-features --lib
 //! load::monitor::classic_overload_rows -- --ignored --nocapture`.
 

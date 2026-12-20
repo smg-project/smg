@@ -12,12 +12,16 @@ use super::{
 };
 
 pub const WORKER_REMOVAL_WORKFLOW: &str = "worker_removal";
+/// The id of the step that selects the workers an address names.
 pub const FIND_WORKERS_TO_REMOVE_STEP: &str = "find_workers_to_remove";
+/// The id of the step that drains the selected workers.
 pub const DRAIN_WORKERS_STEP: &str = "drain_workers";
 /// What a host cleans up once a worker has left depends on this step.
 pub const REMOVE_FROM_WORKER_REGISTRY_STEP: &str = "remove_from_worker_registry";
+/// The id of the step that waits out the drained workers' settle window.
 pub const SETTLE_DRAINED_WORKERS_STEP: &str = "settle_drained_workers";
 
+/// The order of a removal a host runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemovalOrder {
     Registry,
@@ -32,7 +36,8 @@ pub enum RemovalOrder {
 pub const SETTLE_STEP_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The named drain must be present at registration and must fill
-/// [`WorkerRemovalWorkflowData::drained_workers`] with the workers it marked.
+/// [`WorkerRemovalWorkflowData::drained_workers`] with the workers it marked. A host hangs its
+/// drain on [`FIND_WORKERS_TO_REMOVE_STEP`] and its removal on [`SETTLE_DRAINED_WORKERS_STEP`].
 pub fn worker_removal_workflow<H: WorkflowHost>(
     order: RemovalOrder,
 ) -> WorkflowDefinition<WorkerRemovalWorkflowData<H>> {

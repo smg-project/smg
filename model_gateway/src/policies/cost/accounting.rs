@@ -73,6 +73,7 @@ impl OptimisticAccounting {
             .unwrap_or_else(|| Arc::from(url))
     }
 
+    /// Book uncached prefill on `url` and predict placement from one chain hash per prompt block.
     pub fn record_dispatch(&self, url: &str, uncached_tokens: u64, prefix_hashes: &[u64]) {
         let now = Instant::now();
         let expires = now + self.ttl;
@@ -139,6 +140,8 @@ impl OptimisticAccounting {
         }
     }
 
+    /// Release the oldest booking on `url`; call it when a request there finishes or produces its
+    /// first token.
     pub fn release(&self, url: &str) {
         let mut state = self.state.lock();
         if let Some(queue) = state.booked.get_mut(url) {
@@ -166,6 +169,7 @@ impl OptimisticAccounting {
         excess
     }
 
+    /// Prefill tokens booked on `url` that have not expired or been released.
     pub fn pending_prefill_tokens(&self, url: &str) -> u64 {
         let now = Instant::now();
         let state = self.state.lock();
@@ -204,6 +208,7 @@ impl OptimisticAccounting {
         Self::drop_predictions(&mut self.state.lock(), url);
     }
 
+    /// Drop every booking and prediction for a worker that left the fleet.
     pub fn forget_worker(&self, url: &str) {
         let mut state = self.state.lock();
         state.booked.remove(url);

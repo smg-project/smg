@@ -363,9 +363,9 @@ pub(super) fn pair_keeping<'m>(
     Ok((word, Some(sized)))
 }
 
-/// The hold takes the ticket behind this read, so a request that hands its ticket back ahead of its
-/// turn may be charged twice; two requests handing one turned ticket back at once both pass
-/// uncharged.
+/// The hold takes the ticket after this step reads it, so a request that hands its ticket back
+/// ahead of its turn may be charged twice; two requests handing one turned ticket back at once
+/// both pass uncharged.
 #[cold]
 #[inline(never)]
 pub(super) fn charge(
@@ -923,8 +923,8 @@ impl InProcess {
         }
     }
 
-    /// Call once ahead of the first request and at each change of the count; the engine states the
-    /// amounts anew at its next upkeep, and until then `auto` reads as a share of 0.
+    /// Call once ahead of the first request and at each change of the count. The engine states the
+    /// amounts anew at its next upkeep; until the one behind the first count, `auto` reads as 0.
     pub fn set_hosts(&self, hosts: NonZeroU32) {
         self.hosts.store(hosts.get(), Release);
     }
@@ -948,14 +948,8 @@ impl InProcess {
         self.hosts.load(Relaxed)
     }
 
-    /// Wakes the orders of tickets where a call of `document` owes it: a
-    /// turn ended at a pick or was given up, or a part came off a worker
-    /// that has room again, while a ticket waited. One test of the
-    /// admissions' word, in line behind each such call
-    /// ([`Admitted::takes_owed`]): under a document whose orders are owed
-    /// nothing it is all a request pays.
-    ///
-    /// [`Admitted::takes_owed`]: crate::engine::framework::admission::Admitted::takes_owed
+    /// Call in line behind each call of `document` that, while a ticket waited, ended a turn at a
+    /// pick, gave one up or took a part off a worker that has room again.
     #[inline(always)]
     pub(super) fn wake_owed(&self, document: &InForce) {
         let admitted = document.spec.engine().admitted();

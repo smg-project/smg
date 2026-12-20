@@ -1179,6 +1179,7 @@ fn the_pass_keeps_the_rows_a_read_of_one_row_at_a_time_keeps() {
     fn held_at_every_count(scores: &[f32]) {
         held::<1>(scores);
         held::<TRACE_TOP>(scores);
+        // Five is `MAX_TARGETS + 1`, the slots of the ranked draw's `best_five`.
         held::<5>(scores);
     }
     let values = [

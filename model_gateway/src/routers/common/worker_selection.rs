@@ -27,6 +27,8 @@ use crate::routers::{
     error, provider_support,
 };
 
+/// Selects a worker for a request from the worker registry, refreshing external model lists on a
+/// miss.
 pub struct WorkerSelector<'a> {
     registry: &'a WorkerRegistry,
 }
@@ -282,6 +284,8 @@ impl<'a> WorkerSelector<'a> {
         })
     }
 
+    /// `router.takes`, not `filter_by_router`, even in a one-provider fleet: the caller's key
+    /// reaches every worker returned and must not reach another provider.
     fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
         self.registry
             .get_routing_workers()

@@ -1586,14 +1586,19 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
     "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 impl PolicySpec {
+    /// Validate the document and build the engine; the needs summary comes with it.
     pub fn validate(&self) -> Result<Engine, SpecError> {
         self.validate_with(&[])
     }
 
+    /// [`PolicySpec::validate`] with the host's own denied header names (the configured tenant
+    /// header) added to the built-in deny-list.
     pub fn validate_with(&self, denied_headers: &[&str]) -> Result<Engine, SpecError> {
         self.validate_in(&STOCK, denied_headers)
     }
 
+    /// [`PolicySpec::validate_with`] over the stages `catalog` holds: the stock build's and the
+    /// ones a host added in code, each named in the document as a built-in is.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,

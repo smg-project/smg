@@ -8,7 +8,7 @@ pub struct RlState {
 }
 
 impl RlState {
-    /// The control plane owns no HTTP client: every call goes through the worker's control client,
+    /// The control plane owns no HTTP client: HTTP control calls use the worker's control client,
     /// with the control deadline applied per request.
     pub fn new(view: Arc<dyn RlWorkerView>, config: RlConfig) -> Self {
         Self { view, config }

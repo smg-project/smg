@@ -6,6 +6,8 @@ use engine_zmq_client::{
 };
 use smg_grpc_client::tokenspeed_proto;
 
+/// The checkpoint facts the Qwen3.5 rule reads: the vision tower's spatial merge size and the image
+/// and video placeholder token ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MropeLayout {
     pub spatial_merge_size: u32,
@@ -23,6 +25,8 @@ pub struct OmniLayout {
     pub seconds_per_chunk: f64,
 }
 
+/// The checkpoint facts a launcher or the engine's handshake ships, each `None` when the checkpoint
+/// has none; [`RuleFamily::rule`] says which a rule needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PositionFacts {
     pub spatial_merge_size: Option<u32>,
@@ -32,6 +36,8 @@ pub struct PositionFacts {
     pub seconds_per_chunk: Option<f64>,
 }
 
+/// The model families whose M-RoPE position table the adapter computes: Qwen3-Omni by architecture,
+/// Qwen3.5 by architecture and model type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleFamily {
     Qwen35,
@@ -47,6 +53,7 @@ const QWEN35_MODEL_TYPES: [&str; 3] = ["qwen3_5", "qwen3_5_moe", "qwen4_exp"];
 const QWEN3_OMNI_ARCHITECTURES: [&str; 1] = ["Qwen3OmniMoeForConditionalGeneration"];
 
 impl RuleFamily {
+    /// The family of a checkpoint's architectures and model type; `None` when no family matches.
     pub fn of(architectures: &[String], model_type: &str) -> Option<Self> {
         let named = |names: &[&str]| {
             architectures
@@ -62,6 +69,8 @@ impl RuleFamily {
         None
     }
 
+    /// The family's rule built from `facts`; `None` when a fact it needs ([`Self::needs`]) is
+    /// missing.
     pub fn rule(self, facts: PositionFacts) -> Option<PositionRule> {
         match self {
             Self::Qwen35 => match (
@@ -97,6 +106,7 @@ impl RuleFamily {
         }
     }
 
+    /// The facts the family's rule cannot run without, by config name, for the refusal.
     pub fn needs(self) -> &'static str {
         match self {
             Self::Qwen35 => "spatial_merge_size, image_token_id, video_token_id",
@@ -108,10 +118,13 @@ impl RuleFamily {
     }
 }
 
+/// Whether the engine uses the Qwen3.5 offsets rule: one of its architectures with one of its model
+/// types.
 pub fn qwen35_lineage(architectures: &[String], model_type: &str) -> bool {
     RuleFamily::of(architectures, model_type) == Some(RuleFamily::Qwen35)
 }
 
+/// A family's rule with the checkpoint facts it reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PositionRule {
     Qwen35(MropeLayout),

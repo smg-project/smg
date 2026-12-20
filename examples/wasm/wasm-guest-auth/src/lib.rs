@@ -1,4 +1,4 @@
-//! WASM Guest Auth Example for Shepherd Model Gateway This example demonstrates API key
+//! WASM Guest Auth Example for Shepherd Model Gateway. This example demonstrates API key
 //! authentication middleware for Shepherd Model Gateway using the WebAssembly Component Model.
 
 wit_bindgen::generate!({

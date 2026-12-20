@@ -20,9 +20,11 @@ pub mod proto {
     tonic::include_proto!("mlx.grpc.engine");
 }
 
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, MlxEngineClient>;
 
+/// gRPC client for MLX engine.
 #[derive(Clone)]
 pub struct MlxEngineClient {
     client: proto::mlx_engine_client::MlxEngineClient<Channel>,
@@ -91,6 +93,8 @@ impl MlxEngineClient {
         Ok(())
     }
 
+    /// Build an MLX generate request from a chat completion request; an error when it asks for
+    /// what MLX does not support, such as `n`, stop strings, a tool constraint or response format.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -149,6 +153,8 @@ impl MlxEngineClient {
         ))
     }
 
+    /// Build an MLX generate request from an Anthropic Messages request; an error when it asks
+    /// for a tool constraint or stop sequences, which MLX does not support.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -174,6 +180,8 @@ impl MlxEngineClient {
         ))
     }
 
+    /// Build an MLX generate request from a native generate request; an error when it asks for what
+    /// MLX does not support, such as `n`, stop strings or a constraint.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"

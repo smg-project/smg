@@ -217,8 +217,8 @@ fn owing_pick<'a>(
     let Some((pick, members)) = pick.map_err(Unplaced::Refused)? else {
         return behind_pick(engine, request, list, began, None, None);
     };
-    // A list sharing no worker with a load limit's pool owes no send and is answered as under no
-    // admission; `placed_owing` does not ask that again.
+    // Where counts of sends serve load limits alone, a list sharing no worker with a load limit's
+    // pool owes no send and is answered as under no admission; `placed_owing` does not ask again.
     if engine.document.first_ask.sends_serve_load_limits && !members.listed(engine) {
         let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
         let label = engine.label_at(pick.profile);
@@ -856,7 +856,7 @@ where
             };
             let (key, sent) = (made.key(), made.sent.get());
             let now = dated.unwrap_or_else(Instant::now);
-            // Only that cell is read: the call lends its misses to the walk.
+            // Of the maker only `made.dated` is read: the call lends its misses to the walk.
             let owes = |rank| {
                 if engine.document.first_ask.owes_sends_unadmitted {
                     owing(engine, request, now, made.dated.micros_at(now), rank)
@@ -970,6 +970,7 @@ fn ruled<'a>(
         if call.admitted.is_none() {
             let held = match spec.turns_for(request.model, request.phase()) {
                 HeldAhead::Yes(rotation) => {
+                    // The hold's time is the request's: the budget counts from ahead of it.
                     call.begin(request);
                     Some(rotation)
                 }

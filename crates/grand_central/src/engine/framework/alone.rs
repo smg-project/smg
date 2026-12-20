@@ -13,6 +13,8 @@ use crate::{
     stages::filters::RowTests,
 };
 
+/// A profile whose whole decision is one pick of its picker ([`Engine::place_for`]), by its place
+/// in the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AloneProfile(pub(crate) u16);
 
@@ -94,6 +96,8 @@ impl SingleTakers {
     }
 }
 
+/// What a document holds for one place a caller builds a policy for: a model and a phase
+/// ([`Engine::place_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Place<'a> {
@@ -105,6 +109,8 @@ pub enum Place<'a> {
     },
 }
 
+/// A place a binding of a document names that asks more of a decision than one pick of its
+/// profile's picker ([`Engine::not_alone`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NotAlone<'a> {
@@ -114,6 +120,8 @@ pub struct NotAlone<'a> {
     pub in_the_way: InTheWay,
 }
 
+/// What keeps a place from a pick its profile's picker makes alone: a stage of the profile or a
+/// filter it lacks, by name, or what the place's binding states beside its profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InTheWay {
@@ -159,8 +167,6 @@ enum OnePick {
     No(InTheWay),
 }
 
-/// The two answers that ask of a key stand first: the short path tells their arm from the rest by
-/// one compare.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AloneAsks {
@@ -168,6 +174,7 @@ pub(crate) enum AloneAsks {
     SessionKeyByPicker,
     RingKey,
     Nothing,
+    /// The whole decision reads only the request's seed and instant: it may run on bare facts.
     Bare,
     Charged,
 }
@@ -182,6 +189,8 @@ struct Named<'a> {
 }
 
 impl Engine {
+    /// What the document holds for the place of `model` and `phase`: no binding, or the profile it
+    /// resolves to and whether one pick of its picker alone (`Picker::pick_alone`) decides it.
     #[must_use]
     pub fn place_for(&self, model: &str, phase: Phase) -> Place<'_> {
         let place = match self.named(model, phase) {
@@ -325,6 +334,8 @@ impl Engine {
         }
     }
 
+    /// The first place, by the document's binding order, that one pick of its profile's picker
+    /// alone does not decide ([`Self::place_for`]); `None` where every place is so decided.
     #[must_use]
     pub fn not_alone(&self) -> Option<NotAlone<'_>> {
         self.places().find_map(|place| {
@@ -628,6 +639,8 @@ impl Engine {
         })
     }
 
+    /// Whether every request of the document is a single request that a host which feeds `fed` has
+    /// decided whole in its own process.
     #[must_use]
     pub fn single_and_fed(&self, fed: Needs) -> bool {
         let single = |entry: &super::Entry| {
@@ -827,8 +840,8 @@ impl Engine {
         false
     }
 
-    /// Such a charge is kept until the lease's end and a pick or draw ahead of a making takes no
-    /// lease, so the placing call does not charge and then pick or draw at that place.
+    /// A charge of tokens is kept until the lease's end and a pick or draw ahead of a making takes
+    /// no lease, so the placing call does not charge and then pick or draw at that place.
     #[cfg(feature = "in-process")]
     fn trues_at(&self, at: u32) -> bool {
         let admitted = self.admitted.as_ref();

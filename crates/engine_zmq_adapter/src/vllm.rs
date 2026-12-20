@@ -81,6 +81,8 @@ fn shape_prompt_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::To
     top
 }
 
+/// Streaming generate output for one vLLM EngineCore sub-request: chunks, then a complete, as
+/// vLLM-proto `GenerateResponse`s tagged with this sub's choice `index`.
 pub struct VllmGenerateStream {
     inner: EngineCoreStream,
     state: StreamState,
@@ -131,14 +133,18 @@ impl VllmGenerateStream {
         self.prefill_sample.take()
     }
 
+    /// The choice `index` stamped on this stream's responses.
     pub fn index(&self) -> u32 {
         self.index
     }
 
+    /// The id the caller submitted this choice's request under.
     pub fn request_id(&self) -> &str {
         self.inner.request_id()
     }
 
+    /// The data-parallel rank this choice's engine request went to; `None` for an engine whose
+    /// identity names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
     }
@@ -479,6 +485,7 @@ pub(crate) fn translate_request(
     )
 }
 
+/// The structured-outputs backend a configured name pins, or `Auto` for a name it does not know.
 pub fn structured_outputs_backend_from_config(name: &str) -> StructuredOutputsBackendConfig {
     let name = name.trim();
     let backend = if name.starts_with("xgrammar") {
@@ -504,8 +511,11 @@ pub(crate) struct TranslatedMedia {
     pub(crate) identity_hashes: Vec<String>,
 }
 
+/// Media the worker has already processed (the servicer's `media_refs` path), as vLLM-encoded
+/// `mm_features` or as per-item batches.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProcessedMedia {
+    /// `mm_features` as vLLM's own `MsgpackEncoder` wrote them, relayed to the engine as is.
     Encoded {
         mm_features: Option<Bytes>,
         /// The encoder's aux buffers in order: tensors over the zero-copy
@@ -527,6 +537,7 @@ impl Default for ProcessedMedia {
 }
 
 impl ProcessedMedia {
+    /// Whether translating this means casting and splitting tensors, work for a blocking thread.
     pub fn is_batches(&self) -> bool {
         matches!(self, Self::Batches(_))
     }
@@ -579,6 +590,8 @@ fn translate_batches_for(
     let prompt = prompt_token_ids(req)?;
     let (mm_features, identity_hashes) =
         multimodal::translate_batches(batches, prompt, model_dtype, has_remote_transfer)?;
+    // From the features, not the batches: a tensor-less identity batch sends no feature, so the
+    // engine reads its positions as text.
     let embed_positions = mm_features
         .as_ref()
         .map(|features| typed_embed_positions(features, prompt.len()))
@@ -1059,15 +1072,15 @@ pub(crate) fn validate_sampling(sp: &vllm::SamplingParams, max_tokens: u32) -> R
     Ok(())
 }
 
-/// The default of vLLM's `VLLM_MAX_STOP_TOKEN_IDS` from 0.35; the engine does not report it, so the
-/// gateway never reads its own environment for it.
+/// The default of vLLM's `VLLM_MAX_STOP_TOKEN_IDS` from 0.35. The engine does not report it and
+/// the gateway may front engines it did not launch, so it never reads its own environment for it.
 pub(crate) const MAX_STOP_TOKEN_IDS: usize = 128;
 
 /// The cap merged after 0.34.0 was cut, so a build after it (`0.34.1rc0`) may have it.
 const LAST_RELEASE_WITHOUT_STOP_ID_CAP: (u32, u32, u32) = (0, 34, 0);
 
-/// A rank is held unless its release is no later than 0.34.0, a `dev` one too: holding a rank
-/// without the cap refuses only what is over it, missing one ends its input thread.
+/// A rank is held unless its release is no later than 0.34.0; a `dev` one, naming none, is held:
+/// holding a rank without the cap refuses only what is over it, missing one ends its input thread.
 #[derive(Default)]
 pub(crate) struct StopIdCaps {
     /// `u32::MAX` for an engine whose identity names none; `None` where no rank is held.
@@ -1202,6 +1215,8 @@ pub(crate) fn validate_token_ids(
     if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &req.input {
         let ids = &tokenized.input_ids;
         let scores_prompt = sampling.is_some_and(|sp| sp.prompt_logprobs.is_some());
+        // A pulled prefix takes no embedding row; with `prompt_logprobs` vLLM skips the prefix
+        // cache and computes the whole prompt locally, so the ordinary bounds hold.
         let tail = handoff_tail.filter(|_| !scores_prompt && consumes_remote_prefill(req));
         let text_bound = if tail.is_some() {
             bounds.outer

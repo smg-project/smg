@@ -11,6 +11,8 @@ pub const CONSTRAINT_FAILED_METADATA_KEY: &str = "smg-constraint-failed";
 
 const REPORTED_BY_ENGINE: &str = "engine";
 
+/// The `FAILED_PRECONDITION` status that ends a constrained request the engine could not continue
+/// under its constraint; `detail` is the engine's own account.
 pub fn constraint_failed_status(detail: impl fmt::Display) -> Status {
     let mut status = Status::failed_precondition(format!(
         "the engine could not continue the request under its constraint: {detail}"
@@ -22,6 +24,7 @@ pub fn constraint_failed_status(detail: impl fmt::Display) -> Status {
     status
 }
 
+/// Whether `status` is the report [`constraint_failed_status`] builds.
 pub fn is_constraint_failure(status: &Status) -> bool {
     status
         .metadata()
@@ -30,10 +33,14 @@ pub fn is_constraint_failure(status: &Status) -> bool {
         .is_some_and(|value| value == REPORTED_BY_ENGINE)
 }
 
+/// The gRPC trailer that marks a worker's refusal of a constraint its engine cannot enforce or
+/// failed to compile.
 pub const CONSTRAINT_REFUSED_METADATA_KEY: &str = "smg-constraint-refused";
 
 const REFUSED_BY_WORKER: &str = "worker";
 
+/// The status a wire refuses a request with when its engine cannot enforce the request's
+/// constraint; `message` names the constraint and why.
 pub fn constraint_refused_status(message: impl Into<String>) -> Status {
     let mut status = Status::invalid_argument(message);
     status.metadata_mut().insert(
@@ -43,6 +50,7 @@ pub fn constraint_refused_status(message: impl Into<String>) -> Status {
     status
 }
 
+/// Whether `status` is the refusal [`constraint_refused_status`] builds.
 pub fn is_constraint_refusal(status: &Status) -> bool {
     status
         .metadata()
