@@ -1,6 +1,6 @@
 //! Slab and arena sizing invariants of [`ChainIndex`]: single-word coverage chunks for up to 64
-//! workers, forwarding-table slot reuse across consecutive splits, and exact power-of-two growth
-//! of partial-holder tables.
+//! workers, forwarding-table slot reuse across splits, and power-of-two growth of partial-holder
+//! tables.
 
 use kv_index::{
     compute_content_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndex,
@@ -128,8 +128,6 @@ fn consecutive_splits_reuse_free_slot_in_forwarding_table() {
     index.apply_removed(w1, &[blocks[9].seq_hash], &mut map1);
     assert_eq!(index.stats().splits_by_hole, 1);
 
-    // Clear w1 and drop the detached suffix so both the partial table and child table return to
-    // the arena free lists, isolating the second split's forwarding-table behavior.
     index.apply_cleared(w1, &mut map1);
     let tail: Vec<_> = blocks[10..].iter().map(|b| b.seq_hash).collect();
     index.apply_removed(w2, &tail, &mut map2);

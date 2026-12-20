@@ -1,7 +1,3 @@
-//! MCP (Model Context Protocol) integration for the OpenAI router: tool-loop state for multi-turn
-//! tool calling, MCP tool execution, output-item builders, SSE events for streaming, payload
-//! rewriting for tool interception, and metadata injection.
-
 use std::collections::HashSet;
 
 use axum::http::{HeaderMap, HeaderValue};
@@ -31,25 +27,15 @@ use crate::{
     worker::ExternalWorker,
 };
 
-/// State of one multi-turn tool-calling loop.
 pub(crate) struct ToolLoopState {
     /// Starts at 0; increments once per batch of tool calls the loop runs, not per call.
     iteration: usize,
     total_calls: usize,
-    /// The calls this loop executed, each with its output, in order
     conversation_history: Vec<Value>,
-    /// MCP bindings already represented by historical `mcp_list_tools` items.
     existing_mcp_list_tools_labels: HashSet<String>,
-    /// Transformed output items (`mcp_call`, `web_search_call`, ...), kept so they are not rebuilt.
     mcp_call_items: Vec<Value>,
-    /// The output index the client read for each of `mcp_call_items`, kept
-    /// by the streamed loop alone (see [`Self::retain_streamed_item`]).
     streamed_item_indices: Vec<usize>,
-    /// The `mcp_list_tools` items this loop renders, built at their first use
-    /// and kept (see [`Self::mcp_list_tools_items`]).
     mcp_list_tools_items: Option<Vec<Value>>,
-    /// How many of `conversation_history`'s items the loop's payload carries
-    /// already; a resume appends the rest.
     history_in_payload: usize,
 }
 
@@ -81,10 +67,8 @@ impl ToolLoopState {
         self.total_calls.saturating_sub(limit)
     }
 
-    /// The `mcp_list_tools` items of the bindings this loop announces: every session server without
-    /// an item in the history the request continues, internal servers' left out (the stream
-    /// announces what the final response and the stored record carry). Built once, each tool's
-    /// schema copied once: the stream's start and the final response render the same items.
+    /// The `mcp_list_tools` items this loop announces, built once: one per session server that has
+    /// none in the history the request continues, internal servers left out.
     pub fn mcp_list_tools_items(&mut self, session: &McpToolSession<'_>) -> &[Value] {
         self.mcp_list_tools_items.get_or_insert_with(|| {
             mcp_list_tools_bindings_to_emit(
@@ -100,18 +84,13 @@ impl ToolLoopState {
         })
     }
 
-    /// The kept `mcp_list_tools` items, moved out for a response's last render: the stored record
-    /// (streaming), or the answered, approval or tool-call-limit response (non-streaming). Nothing
-    /// reads them afterwards, so that render owns them instead of copying every schema again.
+    /// Move out the `mcp_list_tools` items of [`Self::mcp_list_tools_items`] for the response's
+    /// final render, building them first when they are not built yet.
     pub fn take_mcp_list_tools_items(&mut self, session: &McpToolSession<'_>) -> Vec<Value> {
         self.mcp_list_tools_items(session);
         self.mcp_list_tools_items.take().unwrap_or_default()
     }
 
-    /// The prefix of a response's last render: the kept `mcp_list_tools` items (moved, not
-    /// copied), then the calls the loop executed (the stored transformed items, no
-    /// reconstruction), internal servers' left out; with room for `extra` items the caller
-    /// appends. Nothing reads the moved items afterwards.
     fn take_output_prefix(&mut self, session: &McpToolSession<'_>, extra: usize) -> Vec<Value> {
         let list_tools_items = self.take_mcp_list_tools_items(session);
         let mut prefix =
@@ -126,8 +105,8 @@ impl ToolLoopState {
         prefix
     }
 
-    /// The calls recorded since the loop's payload last took them, each with
-    /// its output: the next resume payload appends them.
+    /// The calls recorded since the loop's payload last took them, each with its output: the next
+    /// resume payload appends them.
     pub fn history_to_append(&mut self) -> &[Value] {
         let from = self.history_in_payload.min(self.conversation_history.len());
         self.history_in_payload = self.conversation_history.len();
@@ -185,11 +164,8 @@ impl ToolLoopState {
         }
     }
 
-    /// Marks the items recorded since the last one placed as those of the streamed call the client
-    /// read at `output_index`: the call's item and the items its output carried. They take that
-    /// index's place, behind the last kept item of no higher index (an upstream may close calls in
-    /// another order than it opened them; the response lists them in stream order). In the usual
-    /// turn the order matches, so nothing moves.
+    /// An upstream may close calls in another order than it opened them; the response lists them in
+    /// stream order by the output index the client read.
     fn streamed_call_recorded(&mut self, output_index: usize) {
         let placed = self
             .streamed_item_indices
@@ -208,11 +184,8 @@ impl ToolLoopState {
         }
     }
 
-    /// Keeps an item of a streamed turn that the last turn's own output lacks (a call that did not
-    /// run, an item a cut turn or the tool-call limit left half-open, an item the upstream closed
-    /// in an earlier turn whose calls ran or in the turn the limit ended) for the final response,
-    /// at `output_index`, the index the client read for it: before the first kept item of a higher
-    /// index. The response so lists a turn's items in stream order, whatever order they closed in.
+    /// Keeps a streamed item that the last turn's output lacks for the final response, placed by
+    /// `output_index`, the index the client saw for it.
     pub fn retain_streamed_item(&mut self, output_index: usize, item: Value) {
         let at = self
             .streamed_item_indices
@@ -260,12 +233,7 @@ fn build_message_from_openai_response(openai_response: Value) -> Option<Value> {
     }))
 }
 
-/// Executes detected tool calls and sends completion events. Returns false if the client
-/// disconnected during execution.
-/// `request_tools` (the caller-declared `tools`) supplies per-kind hosted-tool overrides merged
-/// into dispatch args before [`McpToolSession::execute_tool`]; `request_user` (the request's
-/// `user`) is forwarded there so the MCP server can attribute usage. Passthrough (plain MCP
-/// function) tools are not affected.
+/// Returns false if the client disconnected during execution.
 #[expect(
     clippy::too_many_arguments,
     reason = "The entry point keeps its flat signature for the streaming handler; the \
@@ -306,9 +274,6 @@ pub(crate) async fn execute_streaming_tool_calls(
     true
 }
 
-/// What every call of a streamed batch is dispatched against: the session and format registry that
-/// resolve the tool, the channel for the call's events, and the request's model, declared tools and
-/// user (read by argument preparation and metrics).
 struct StreamingDispatch<'a> {
     session: &'a McpToolSession<'a>,
     format_registry: &'a FormatRegistry,
@@ -318,11 +283,6 @@ struct StreamingDispatch<'a> {
     request_user: Option<&'a str>,
 }
 
-/// One call of a streamed batch dispatched and recorded, as [`dispatch_call`] with the stream's
-/// events around it. Arguments that are not JSON close the call with an error item and record it;
-/// otherwise the format's intermediate event goes out, the prepared arguments go to the session,
-/// and the result is recorded with its metrics and closed on the wire with its item. Returns false
-/// when the client left.
 async fn dispatch_streaming_call(
     call: FunctionCallInProgress,
     dispatch: &StreamingDispatch<'_>,
@@ -389,7 +349,6 @@ async fn dispatch_streaming_call(
         return false;
     }
 
-    // Logs the post-merge args, which the MCP server actually receives, not the model's string.
     debug!("Calling MCP tool '{}' with args: {}", call.name, arguments);
     let tool_output = session
         .execute_tool(ToolExecutionInput {
@@ -426,7 +385,6 @@ async fn dispatch_streaming_call(
     .await
 }
 
-/// A streamed call's item under the id the stream announced for it.
 fn streaming_call_item(
     mut item: Value,
     call: &FunctionCallInProgress,
@@ -441,9 +399,6 @@ fn streaming_call_item(
     item
 }
 
-/// A streamed call closed on the wire (the format's completed event, or `response.mcp_call.failed`
-/// for a failed `mcp_call`, then `response.output_item.done`) and recorded in the loop's state, as
-/// the non-streamed loop records a call. Returns false when the client left.
 async fn close_streaming_call(
     call: FunctionCallInProgress,
     mcp_call_item: Value,
@@ -477,14 +432,6 @@ async fn close_streaming_call(
     true
 }
 
-/// The calls the streamed loop does not run: a batch's calls beyond the tool-call allowance
-/// ([`NOT_EXECUTED_AT_TOOL_CALL_LIMIT`]) or one left half-open when an upstream stream broke
-/// ([`NOT_EXECUTED_AT_STREAM_BREAK`]); `error` says which. Each closes on the
-/// wire under the type the stream announced, with [`not_executed_tool_call_item`]: an `mcp_call`
-/// gets `response.mcp_call.failed`, then `response.output_item.done`; a hosted format gets `done`
-/// alone (no failed sub-event; the item's status says it). Each takes its output index's place
-/// among the final response's items (see [`ToolLoopState::retain_streamed_item`]). Returns false
-/// when the client left.
 pub(crate) async fn skip_streaming_tool_calls(
     skipped: Vec<FunctionCallInProgress>,
     error: &str,
@@ -556,11 +503,6 @@ pub(crate) async fn skip_streaming_tool_calls(
     true
 }
 
-/// The items an upstream turn left half-open when it was cut behind a call that ran or stopped
-/// there at the tool-call limit, as [`super::StreamingToolHandler::take_open_items`] hands them
-/// over (the turn's client calls, and the non-function items opened after a handoff): each gets
-/// the `response.output_item.done` the upstream did not write and takes its output index's place
-/// (see [`ToolLoopState::retain_streamed_item`]). Returns false when the client left.
 pub(crate) async fn close_streaming_open_items(
     open_items: Vec<(usize, Value)>,
     tx: &SseSender,
@@ -589,8 +531,6 @@ pub(crate) async fn close_streaming_open_items(
     true
 }
 
-/// Replaces MCP and builtin tools in the payload with function tools: keeps the request's function
-/// tools, drops the other kinds, and appends function tools for the discovered MCP server tools.
 pub(crate) fn prepare_mcp_tools_as_functions(payload: &mut Value, session: &McpToolSession<'_>) {
     let Some(obj) = payload.as_object_mut() else {
         return;
@@ -623,11 +563,6 @@ pub(crate) fn prepare_mcp_tools_as_functions(payload: &mut Value, session: &McpT
     }
 }
 
-/// Remaps an explicit `tool_choice` through the MCP/hosted-to-function rewrite for the initial
-/// request; resume payloads switch to "auto" so the loop can end.
-/// String options pass through. Object choices resolve by name against the rewritten function tools
-/// (hosted types like `image_generation` match the function of the same name); anything unmappable
-/// falls back to "auto", since the referenced tool no longer exists in `tools`.
 fn remap_tool_choice_for_functions(tool_choice: Option<&Value>, tools: &[Value]) -> Value {
     let selected = match tool_choice {
         Some(Value::String(choice)) => return Value::String(choice.clone()),
@@ -654,10 +589,6 @@ fn remap_tool_choice_for_functions(tool_choice: Option<&Value>, tools: &[Value])
     }
 }
 
-/// Turns the payload the loop just sent into the payload of its next turn, in place: the calls
-/// executed since the last turn, each with its output, go behind its input (the request's own, with
-/// the history it continues loaded in front), the model is left free to answer, and the loop's own
-/// `stream` and `store` are set. Input items and tools are never copied.
 pub(crate) fn resume_payload_in_place(
     payload: &mut Value,
     new_history: &[Value],
@@ -667,9 +598,8 @@ pub(crate) fn resume_payload_in_place(
         .as_object_mut()
         .ok_or_else(|| "payload not an object".to_string())?;
 
-    // The input is taken out in place (a removal would move the last key into its slot under the
-    // crate's ordered maps); its items are moved into the resumed list and the insert below fills
-    // the slot again.
+    // The input is taken out in place, since a removal would move the last key into its slot under
+    // the crate's ordered maps; the insert below fills the slot again.
     let mut input_array = match obj.get_mut("input").map(Value::take) {
         Some(Value::Array(items)) => items,
         Some(Value::String(text)) => vec![json!({
@@ -699,10 +629,6 @@ pub(crate) fn resume_payload_in_place(
     Ok(())
 }
 
-/// Sends the `mcp_list_tools` events of one item at the start of streaming: the item added empty,
-/// the listing in progress and completed (or failed, when the item carries the listing's `error`),
-/// the item done with its tools. The item is serialised from where it stands (the loop keeps it for
-/// the final response), not copied into the events. Returns false if the client disconnected.
 pub(crate) async fn send_mcp_list_tools_events(
     tx: &SseSender,
     enc: &mut SseEncoder,
@@ -753,8 +679,6 @@ pub(crate) async fn send_mcp_list_tools_events(
         return false;
     }
 
-    // `.failed` when the item carries the listing's error; the event itself names only the outcome,
-    // the done item below carries the error to the client.
     let event3_type = if item.get("error").is_some_and(|error| !error.is_null()) {
         McpEvent::LIST_TOOLS_FAILED
     } else {
@@ -800,8 +724,6 @@ pub(crate) async fn send_mcp_list_tools_events(
     tx.send(Ok(event4)).await.is_ok()
 }
 
-/// An `output_item` event's payload around a borrowed item, serialised from where it stands, where
-/// `json!` would copy it into the event first.
 #[derive(Serialize)]
 struct OutputItemEventPayload<'a> {
     #[serde(rename = "type")]
@@ -811,15 +733,12 @@ struct OutputItemEventPayload<'a> {
     item: &'a Value,
 }
 
-/// Sends the intermediate event (searching/interpreting) of a tool call. Returns false if the
-/// client disconnected.
 async fn send_tool_call_intermediate_event(
     tx: &SseSender,
     call: &FunctionCallInProgress,
     response_format: ResponseFormat,
     sequence_number: &mut u64,
 ) -> bool {
-    // mcp_call has no intermediate event (descriptor.searching_event = None).
     let Some(event_type) = openai_bridge::descriptor(response_format).searching_event else {
         return true;
     };
@@ -840,11 +759,6 @@ async fn send_tool_call_intermediate_event(
     tx.send(Ok(Bytes::from(event))).await.is_ok()
 }
 
-/// Sends a tool call's completion events, for `mcp_call` and the hosted formats (`web_search_call`,
-/// `code_interpreter_call`, `file_search_call`, `image_generation_call`). An `mcp_call` whose item
-/// reads `failed` closes under `response.mcp_call.failed`, as a call past the allowance does
-/// ([`skip_streaming_tool_calls`]); the hosted formats have no failed sub-event, so their item's
-/// status says it. Returns false if the client disconnected.
 async fn send_tool_call_completion_events(
     tx: &SseSender,
     call: &FunctionCallInProgress,
@@ -855,9 +769,8 @@ async fn send_tool_call_completion_events(
     let effective_output_index = call.effective_output_index();
     let item_id = stable_streaming_tool_item_id(call, response_format);
 
-    // The closing event comes from the item's `type` (the typed `tool_call_item` may have been
-    // re-tagged after dispatch), falling back to the format-derived event for unknown types; a
-    // failed `mcp_call` has a sub-event of its own.
+    // The closing event comes from the item's `type`, which may have been re-tagged after dispatch;
+    // a failed `mcp_call` has a sub-event of its own.
     let item_type = tool_call_item
         .get("type")
         .and_then(|v| v.as_str())
@@ -908,8 +821,6 @@ fn stable_streaming_tool_item_id(
     let source_id = call.item_id.as_deref().unwrap_or(call.call_id.as_str());
 
     if response_format == ResponseFormat::Passthrough {
-        // mcp_response_item_id encodes the `mcp_*` rewrite rules
-        // (preserving an existing `mcp_` prefix instead of double-prefixing).
         mcp_response_item_id(source_id)
     } else {
         let prefix = openai_bridge::descriptor(response_format).id_prefix;
@@ -959,9 +870,6 @@ pub(crate) fn mcp_list_tools_bindings_to_emit(
         .collect()
 }
 
-/// Injects MCP metadata into a response's last render: the streamed loop's final response (the wire
-/// and the record share it) or the answered response on the non-streaming path. The kept
-/// `mcp_list_tools` items move into it; nothing reads them afterwards.
 pub(crate) fn inject_mcp_metadata_last(
     response: &mut Value,
     state: &mut ToolLoopState,
@@ -1012,8 +920,6 @@ fn build_approval_response(
     Ok(response)
 }
 
-/// The names of the functions the request declares itself (its tools of type
-/// `function`).
 fn request_function_names(original_body: &ResponsesRequest) -> HashSet<&str> {
     original_body
         .tools
@@ -1032,10 +938,8 @@ fn request_function_names(original_body: &ResponsesRequest) -> HashSet<&str> {
         .unwrap_or_default()
 }
 
-/// The names of the functions the client runs: those the request declares itself that the session
-/// does not expose. A call for one is never the session's, in either mode: it stays a
-/// `function_call` item, and the loop ends behind the upstream turn that holds it, since that call
-/// waits for the client's answer. Empty for a request that declares no function.
+/// A call for a client function is never the session's; the loop ends behind the upstream turn that
+/// holds it, since that call waits for the client's answer.
 pub(crate) fn client_function_names<'a>(
     original_body: &'a ResponsesRequest,
     session: &McpToolSession<'_>,
@@ -1045,10 +949,6 @@ pub(crate) fn client_function_names<'a>(
     names
 }
 
-/// The response of a round that holds a call for a function the client runs: the session calls of
-/// the round ran and stand as the loop's own items, the model's asks for them leave, the client's
-/// call stays as the upstream wrote it. A loop that ran no call answers the round as the upstream
-/// wrote it.
 fn client_call_response(
     mut response: Value,
     mut state: ToolLoopState,
@@ -1065,10 +965,6 @@ fn client_call_response(
     response
 }
 
-/// The upstream's output items a response keeps when the loop ends short of
-/// an answer: everything but the model's asks for server calls (the
-/// `function_call` items bound to the session's tools), which the loop
-/// renders as its own `mcp_call` items; a client function's call stays.
 pub(crate) fn retained_output_items(
     output_array: &[Value],
     original_body: &ResponsesRequest,
@@ -1076,10 +972,6 @@ pub(crate) fn retained_output_items(
     without_other_function_calls(output_array, &request_function_names(original_body))
 }
 
-/// [`retained_output_items`] for a response that ends at a call the client
-/// runs: the session ran every call for a name it exposes, a name the
-/// request declares too, so only the calls for the client's own functions
-/// stay.
 pub(crate) fn client_call_output_items(
     output_array: &[Value],
     original_body: &ResponsesRequest,
@@ -1088,7 +980,6 @@ pub(crate) fn client_call_output_items(
     without_other_function_calls(output_array, &client_function_names(original_body, session))
 }
 
-/// The items but the function calls for a name outside `kept_names`.
 fn without_other_function_calls(output_array: &[Value], kept_names: &HashSet<&str>) -> Vec<Value> {
     output_array
         .iter()
@@ -1177,9 +1068,6 @@ pub(crate) async fn execute_tool_loop(
             Round::Calls(response_json, function_calls) => (response_json, function_calls),
         };
 
-        // The client runs the functions of its own: a call for one is not
-        // sent to the session, and the round that holds one is the loop's
-        // last.
         let round_calls = function_calls.len();
         let function_calls = if client_functions.is_empty() {
             function_calls
@@ -1254,15 +1142,9 @@ pub(crate) async fn execute_tool_loop(
     }
 }
 
-/// The `incomplete_details.reason` of a tool loop stopped at the request's
-/// `max_tool_calls` before the model's final answer, in both modes.
 pub(crate) const TOOL_CALL_LIMIT_REASON: &str = "max_tool_calls";
-/// The error of a call the loop did not run because the request's tool-call
-/// allowance was spent before it, in both modes.
 pub(crate) const NOT_EXECUTED_AT_TOOL_CALL_LIMIT: &str =
     "Not executed - response stopped due to limit";
-/// The error of a call the streamed loop did not run because the upstream
-/// turn's stream broke before the call was complete.
 pub(crate) const NOT_EXECUTED_AT_STREAM_BREAK: &str =
     "Not executed - the upstream stream ended before this call was complete";
 
@@ -1304,16 +1186,11 @@ fn not_executed_tool_call_item(
     item
 }
 
-/// What one upstream round of the loop answered: the final response, or the
-/// response with the function calls the model asked for.
 enum Round {
     Done(Value),
     Calls(Value, Vec<ExtractedFunctionCall>),
 }
 
-/// One upstream round: the payload posted under the provider's headers, an
-/// error status answered as the loop's failure with its body sanitized, the
-/// JSON read and its function calls extracted.
 async fn upstream_round(
     client: &reqwest::Client,
     url: &str,
@@ -1347,11 +1224,6 @@ async fn upstream_round(
     Ok(Round::Calls(response_json, function_calls))
 }
 
-/// One call of a round dispatched and recorded: arguments the model wrote
-/// that are not JSON record an error item; otherwise the prepared arguments
-/// go to the session, and the result is recorded with its metrics. A call the
-/// session holds for approval returns the approval item, which ends the
-/// loop with the approval response.
 async fn dispatch_call(
     call: ExtractedFunctionCall,
     state: &mut ToolLoopState,
@@ -1396,8 +1268,6 @@ async fn dispatch_call(
         }
     };
 
-    // Serialize the post-merge args once so downstream logging and the approval payload show the
-    // dispatched payload, not the model's string.
     let effective_arguments =
         serde_json::to_string(&arguments).unwrap_or_else(|_| call.arguments.clone());
 
@@ -1436,8 +1306,7 @@ async fn dispatch_call(
         &tool_item_id,
         &server_label,
         &call.name,
-        // The post-merge string, so the client-visible item describes what was dispatched (e.g.
-        // hosted-tool overrides like image-generation `size`/`quality` merged in above), not the
+        // The post-merge string, so the client-visible item describes what was dispatched, not the
         // model's arguments.
         &effective_arguments,
     );
@@ -1453,12 +1322,8 @@ async fn dispatch_call(
     None
 }
 
-/// The arguments a call dispatches with: the model's string parsed as JSON; a payload that is not
-/// an object coerced to `{}` before the merge (the merge is a no-op on scalars and arrays, and
-/// caller-declared hosted-tool config must not be dropped silently); the caller-declared
-/// hosted-tool configuration (e.g. `size`, `quality` on image_generation) merged in; the
-/// request-level `user` forwarded so a downstream MCP server can attribute per-user usage. Merge
-/// and forwarding are no-ops for plain MCP function tools (Passthrough format).
+/// A non-object payload is coerced to `{}` before the merge, since the merge is a no-op on scalars
+/// and arrays and caller-declared hosted-tool config must not be dropped.
 fn prepared_arguments(
     raw: &str,
     response_format: ResponseFormat,
@@ -1473,19 +1338,14 @@ fn prepared_arguments(
     Ok(arguments)
 }
 
-/// The error a call records when the model's arguments are not JSON: the
-/// same text on the call's item in both loops.
 fn invalid_tool_arguments(e: &serde_json::Error) -> String {
     format!("Invalid tool arguments: {e}")
 }
 
-/// A call that never ran because its arguments did not parse, counted as an
-/// errored call by model and tool, in both loops.
 fn record_parse_failure(model_id: &str, tool_name: &str) {
     Metrics::record_mcp_tool_call(model_id, tool_name, metrics_labels::RESULT_ERROR);
 }
 
-/// A dispatched call's duration and result, by model and tool.
 fn record_tool_metrics(model_id: &str, tool_output: &smg_mcp::ToolExecutionOutput) {
     Metrics::record_mcp_tool_duration(model_id, &tool_output.tool_name, tool_output.duration);
     Metrics::record_mcp_tool_call(
@@ -1499,7 +1359,6 @@ fn record_tool_metrics(model_id: &str, tool_output: &smg_mcp::ToolExecutionOutpu
     );
 }
 
-/// Build an incomplete response when limits are exceeded
 fn build_incomplete_response(
     mut response: Value,
     mut state: ToolLoopState,
@@ -1522,11 +1381,9 @@ fn build_incomplete_response(
 
     let user_function_names = request_function_names(original_body);
 
-    // The calls this loop ran, each already among the executed items: a turn
-    // the allowance cut in two renders them once.
+    // A turn the allowance cut in two renders the calls this loop ran once.
     let executed_call_ids = state.executed_call_ids();
 
-    // Convert MCP function_call items in output to mcp_call format.
     if let Some(output_array) = obj.get_mut("output").and_then(|v| v.as_array_mut()) {
         let mut incomplete_items = Vec::new();
         for item in output_array.iter() {
@@ -1534,13 +1391,10 @@ fn build_incomplete_response(
             if item_type.is_some_and(is_function_call_type) {
                 let tool_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 if user_function_names.contains(tool_name) {
-                    // User function calls must remain as function_call output items.
                     continue;
                 }
                 let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
                 if executed_call_ids.contains(call_id) {
-                    // The call ran before the allowance was spent: its item
-                    // is among the executed ones.
                     continue;
                 }
                 let args = item
@@ -1548,8 +1402,6 @@ fn build_incomplete_response(
                     .and_then(|v| v.as_str())
                     .unwrap_or("{}");
 
-                // Not executed: the item in the call's own format, as the
-                // streamed loop closes the same call.
                 let response_format =
                     openai_bridge::lookup_tool_format(session, format_registry, tool_name);
                 let item_id = item
@@ -1569,9 +1421,6 @@ fn build_incomplete_response(
             }
         }
 
-        // The asks themselves leave: each is rendered by its call's item (the
-        // executed one, or the not-executed one in the call's own format), as
-        // the approval exit keeps only the client's own function calls.
         let retained = retained_output_items(output_array, original_body);
         output_array.clear();
         output_array.extend(retained);
@@ -1654,9 +1503,6 @@ fn build_mcp_approval_request_item(
     })
 }
 
-/// Builds a typed output item (`mcp_call`, `web_search_call`, `code_interpreter_call`,
-/// `file_search_call` or `image_generation_call`) from a tool's output with `ResponseTransformer`,
-/// by the tool's response_format, as JSON for SSE streaming.
 fn build_transformed_mcp_call_item(
     output: &Value,
     response_format: ResponseFormat,
@@ -1679,7 +1525,6 @@ fn build_transformed_mcp_call_item(
     })
 }
 
-/// A function call extracted from a non-streaming response
 struct ExtractedFunctionCall {
     pub call_id: String,
     pub item_id: String,

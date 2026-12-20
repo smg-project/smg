@@ -2,8 +2,6 @@ use serde_json::json;
 
 use super::*;
 
-/// Match the rendered tri-state mode (the typed toggle, else the profile's
-/// reading of `reasoning_effort`) and leave other template switches untouched.
 #[test]
 fn minimax_thinking_mode_matches_template_precedence() {
     for (mut body, expected) in [
@@ -29,8 +27,7 @@ fn minimax_thinking_mode_matches_template_precedence() {
             json!({"chat_template_kwargs": {"thinking_mode": null}}),
             Some(json!(null)),
         ),
-        // The profile's reading of the effort: `none` is thinking off under
-        // MiniMax; `minimal` is its lowest level, thinking on, so the
+        // Under MiniMax `none` is thinking off; `minimal` is its lowest level, thinking on, so the
         // template's default mode stands.
         (json!({"reasoning_effort": "none"}), Some(json!("disabled"))),
         (json!({"reasoning_effort": "minimal"}), None),
@@ -83,7 +80,6 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
         utils::TagVocabulary,
     };
 
-    /// A table's tag that derives none for any start.
     #[derive(Debug)]
     struct TableTag;
 
@@ -159,7 +155,6 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
         (request, stamp.tool_constraint, bytes)
     };
 
-    // A structural tag with no table's tag: the stamp keeps the copy.
     let (request, stamp, bytes) = build_with("structural_tag", None);
     assert_eq!(request.structural_tag(), Some(text.as_str()));
     let Some(helpers::ToolConstraintStamp::Fixed { tag, .. }) = stamp else {
@@ -171,7 +166,6 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
         "the copy takes its text: {bytes} bytes"
     );
 
-    // A table's tag: the stamp keeps the tag, and the build no copy.
     let (request, stamp, bytes) = build_with("structural_tag", Some(Arc::new(TableTag)));
     assert_eq!(request.structural_tag(), Some(text.as_str()));
     assert!(matches!(
@@ -180,7 +174,6 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
     ));
     assert!(bytes < mib as u64, "no copy of the text: {bytes} bytes");
 
-    // A JSON schema: no stamp, and no copy.
     let (request, stamp, bytes) = build_with("json_schema", None);
     assert_eq!(request.json_schema(), Some(text.as_str()));
     assert!(stamp.is_none());

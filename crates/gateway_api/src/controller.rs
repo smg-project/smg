@@ -1,28 +1,5 @@
-//! The Kubernetes controller: watches the Gateway API and Inference
-//! Extension resources, recompiles the gateway's state on each change, and,
-//! on the leader replica, writes the status the compiler computed.
-//!
-//! Every replica runs the controller and serves from its own compiled
-//! state; only status writes wait on [`Leadership`]. The controller needs
-//! `get`, `list` and `watch` on `gatewayclasses`, `gateways`, `httproutes`
-//! and `inferencepools`, on `referencegrants` when watching every namespace,
-//! and on `namespaces` when
-//! [`GatewayControllerConfig::watch_namespace_labels`] is set, and `patch`
-//! on their `status` subresources.
-//!
-//! No state is published until every watch has listed once, so a replica
-//! never serves a half-read cluster. Until then
-//! [`GatewaySnapshotHandle::version`] is 0, so a host can use a non-zero
-//! version as its readiness signal. A watch that cannot list (a missing
-//! CRD, or RBAC without `list`) keeps the version at 0 and logs a warning
-//! naming its resource `kind`.
-//!
-//! A new state is published before its status is written, and status writes
-//! never hold up the control loop: a pass of status patches runs beside the
-//! watches, one patch at a time, each bounded by a timeout. At most one pass
-//! is in flight; a recompile during a pass is followed by a fresh pass once
-//! it ends, and shutdown cancels it. A failed pass is retried with
-//! exponential backoff, capped at the resync period.
+//! Every replica serves from its own compiled state; only status writes wait on [`Leadership`]. No
+//! state is published until every watch has listed once, so a non-zero version signals readiness.
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -66,53 +43,28 @@ use crate::{
     status, ObjectKey,
 };
 
-/// The settings of the controller.
 #[derive(Clone, Debug)]
 pub struct GatewayControllerConfig {
-    /// The compiler's settings, including the controller name.
     pub compiler: CompilerConfig,
-    /// The namespace to watch Gateways, HTTPRoutes and InferencePools in;
-    /// every namespace when unset. GatewayClasses are cluster-scoped. When
-    /// set, `ReferenceGrant`s are not watched and every cross-namespace
-    /// reference is refused (`RefNotPermitted`), since the target of such a
-    /// reference lies outside the watched namespace.
+    /// When set, `ReferenceGrant`s are not watched and every cross-namespace reference is refused
+    /// (`RefNotPermitted`).
     pub namespace: Option<String>,
-    /// Optional target Gateway served by this instance (`--gateway-name`).
-    /// When set, only that Gateway is compiled into the data plane and only
-    /// route/pool parent status entries targeting that Gateway are owned by
-    /// this status writer, keeping entries written by other SMG instances
-    /// sharing `controller_name` intact.
+    /// When set, only that Gateway is compiled and only parent status entries targeting it are
+    /// written, keeping entries of other SMG instances sharing `controller_name` intact.
     pub gateway: Option<ObjectKey>,
-    /// Whether to watch Namespaces, for listeners that admit routes by
-    /// namespace selector. Without it such listeners admit no route from
-    /// another namespace.
     pub watch_namespace_labels: bool,
-    /// Whether to watch `BackendTLSPolicy` resources and patch their status
-    /// when leading (opt-in so minimal RBAC deployments do not hit 403s).
     pub watch_backend_tls_policies: bool,
-    /// Whether to watch `Secret` resources for listener certificates, Gateway
-    /// backend client certificates, and `BackendTLSPolicy` CA refs (opt-in for
-    /// RBAC safety). Automatically enables `compiler.require_secret_objects`.
-    /// Note this reflects every Secret in scope into memory, so prefer a
-    /// namespace-scoped controller in clusters with many unrelated Secrets.
+    /// This reflects every Secret in scope into memory; prefer a namespace-scoped controller in
+    /// clusters with many unrelated Secrets.
     pub watch_tls_secrets: bool,
-    /// Whether to watch `ConfigMap` resources for `BackendTLSPolicy` and
-    /// `Gateway.spec.tls.frontend` CA refs (opt-in for RBAC safety).
-    /// Automatically enables `compiler.config_maps_watched`; without it a
-    /// ConfigMap CA ref reports that ConfigMaps are not watched (and its
-    /// listener/targets fail closed).
     pub watch_config_maps: bool,
-    /// How long to wait after a change for more before recompiling.
     pub debounce: Duration,
-    /// How often to recompile and rewrite status regardless of changes, so
-    /// a replica that gains leadership writes status within this period.
-    /// Also the longest wait between retries of a failing status write.
+    /// A replica that gains leadership writes status within this period; also the longest wait
+    /// between retries of a failing status write.
     pub resync_period: Duration,
 }
 
 impl GatewayControllerConfig {
-    /// Returns the effective [`CompilerConfig`] after applying the
-    /// controller's watch flags.
     pub(crate) fn effective_compiler_config(&self) -> CompilerConfig {
         let mut compiler = self.compiler.clone();
         compiler.require_secret_objects |= self.watch_tls_secrets;
@@ -138,12 +90,9 @@ impl Default for GatewayControllerConfig {
     }
 }
 
-/// What a watch reports to the control loop.
 #[derive(Debug)]
 enum Change {
-    /// The watch at this index finished a full list.
     Listed(usize),
-    /// An object was added, changed or deleted.
     Changed,
 }
 
@@ -178,7 +127,6 @@ where
         .boxed()
 }
 
-/// The reflector stores the controller compiles from.
 struct Stores {
     classes: Store<GatewayClass>,
     gateways: Store<Gateway>,
@@ -231,13 +179,8 @@ impl Stores {
     }
 }
 
-/// A digest of what the compiled state depends on: each custom resource's
-/// identity and generation (the API server bumps a custom resource's
-/// `generation` on every change outside `metadata`, `ReferenceGrant`
-/// included), each `Secret`'s and `ConfigMap`'s identity and TLS content (not
-/// its `resourceVersion`, so unrelated writes do not republish), and namespace
-/// labels.
-/// Status writes change none of these, so they do not republish the state.
+/// Uses each custom resource's `generation` and each Secret's and ConfigMap's TLS content, not
+/// `resourceVersion`, so status writes and unrelated writes do not republish.
 pub fn inputs_fingerprint(inputs: &GatewayInputs) -> u64 {
     fn add<K: Resource>(hasher: &mut DefaultHasher, tag: u8, objects: &[Arc<K>]) {
         let mut ids: Vec<_> = objects
@@ -305,15 +248,11 @@ pub fn inputs_fingerprint(inputs: &GatewayInputs) -> u64 {
     hasher.finish()
 }
 
-/// The first backoff after a failed status pass, doubled on each further
-/// failure, so `debounce == 0` cannot spin against the API server.
+/// Doubled on each further failure, so `debounce == 0` cannot spin against the API server.
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 
-/// How long one status patch may take before it counts as failed, so a
-/// stalled API server cannot hold a status pass open indefinitely.
 const STATUS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The control loop's timers.
 #[derive(Clone, Copy, Debug)]
 struct Timing {
     debounce: Duration,
@@ -323,9 +262,6 @@ struct Timing {
 }
 
 impl Timing {
-    /// The wait before retrying after `failures` consecutive failed status
-    /// passes: `min_retry_delay * 2^(failures - 1)`, capped at the resync
-    /// period (but never below `min_retry_delay`).
     fn retry_delay(&self, failures: u32) -> Duration {
         let cap = self.resync_period.max(self.min_retry_delay);
         self.min_retry_delay
@@ -334,7 +270,6 @@ impl Timing {
     }
 }
 
-/// The body of a status merge patch.
 #[derive(Debug, Serialize)]
 struct StatusPatch<S> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,8 +294,6 @@ fn status_patch<K: Resource, S>(object: &K, status: S) -> StatusPatch<S> {
     }
 }
 
-/// One planned status write: the object it is for, and its request, which
-/// is sent only when the write's turn in a pass comes.
 struct StatusWrite {
     kind: String,
     name: String,
@@ -390,9 +323,7 @@ impl StatusWrite {
     }
 }
 
-/// Send `writes` one at a time, each bounded by `timeout`, while this
-/// replica leads. Returns whether every write succeeded; a pass cut short
-/// by lost leadership counts as a success, as nothing is left to retry.
+/// Returns whether every write succeeded; a pass cut short by lost leadership counts as a success.
 async fn run_status_pass(
     writes: Vec<StatusWrite>,
     leadership: Arc<dyn Leadership>,
@@ -431,16 +362,11 @@ async fn run_status_pass(
     ok
 }
 
-/// What one reconcile did.
 struct Reconciled {
-    /// Whether the inputs changed since the last compile, so a new state
-    /// was published.
     changed: bool,
-    /// The status writes to start a pass with; empty unless asked to plan.
     writes: Vec<StatusWrite>,
 }
 
-/// The outcome of the status pass in flight, or never when there is none.
 async fn pass_finished(pass: &mut Option<BoxFuture<'static, bool>>) -> bool {
     match pass {
         Some(pass) => pass.await,
@@ -448,13 +374,8 @@ async fn pass_finished(pass: &mut Option<BoxFuture<'static, bool>>) -> bool {
     }
 }
 
-/// The control loop. It applies watch events, and once each of the
-/// `watches` has listed, calls `reconcile` after each debounced change, each
-/// resync tick and each status retry. `reconcile(true)` returns the status
-/// writes to start a pass with; `reconcile(false)` is called while a pass is
-/// in flight or backing off, and must not plan any. Either reports whether
-/// the inputs changed. The pass runs beside the watches until it ends or
-/// `shutdown` completes, which drops it.
+/// `reconcile(false)` is called while a pass is in flight or backing off and must not plan any
+/// writes.
 async fn drive<E, R>(
     mut events: E,
     watches: usize,
@@ -468,20 +389,14 @@ async fn drive<E, R>(
 {
     let mut listed = vec![false; watches];
     let period = timing.resync_period.max(Duration::from_millis(1));
-    // The first pass follows the initial list after `debounce`, so the first
-    // resync is a full period later.
     let mut resync = tokio::time::interval_at(Instant::now() + period, period);
     resync.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // When the debounced recompile after the latest changes is due.
     let mut pending: Option<Instant> = None;
     // The status pass in flight; at most one runs at a time.
     let mut pass: Option<BoxFuture<'static, bool>> = None;
-    // Whether the inputs changed on the leader while a pass was in flight or
-    // backing off, so a fresh pass is owed once it ends. A status-only event,
-    // such as the echo of the pass's own writes, changes no input and owes
-    // nothing.
+    // A status-only event, such as the echo of the pass's own writes, changes no input and owes no
+    // fresh pass.
     let mut rewrite = false;
-    // Consecutive failed passes, and when the next one may start.
     let mut failures: u32 = 0;
     let mut retry_at: Option<Instant> = None;
     tokio::pin!(shutdown);
@@ -532,9 +447,8 @@ async fn drive<E, R>(
         if !due {
             continue;
         }
-        // Every reconcile covers the changes seen so far, and pushes the next
-        // resync a full period out so it cannot follow straight after with
-        // stores that have not yet seen this pass's writes.
+        // Resetting the resync keeps it from following straight after with stores that have not yet
+        // seen this pass's writes.
         pending = None;
         resync.reset();
         let idle = pass.is_none() && retry_at.is_none();
@@ -558,8 +472,6 @@ async fn drive<E, R>(
     }
 }
 
-/// The controller. Build it with [`GatewayController::new`] and drive it
-/// with [`GatewayController::run`].
 pub struct GatewayController {
     client: Client,
     config: GatewayControllerConfig,
@@ -606,7 +518,8 @@ impl GatewayController {
         }
     }
 
-    /// Watch, compile and write status until `shutdown` completes.
+    /// Watch the cluster, publish each compiled snapshot and, while leader, write status until
+    /// `shutdown` completes.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
         let (classes, class_writer) = reflector::store();
         let (gateways, gateway_writer) = reflector::store();
@@ -623,10 +536,8 @@ impl GatewayController {
             watch_stream(2, self.scoped::<HTTPRoute>(), route_writer),
             watch_stream(3, self.scoped::<InferencePool>(), pool_writer),
         ];
-        // A grant lives in its target's namespace, and when scoped every
-        // referrer and target share the one watched namespace, so no grant
-        // could ever authorize anything: skip the watch (and its RBAC) and
-        // leave the store empty.
+        // When scoped, every referrer and target share the one watched namespace, so no grant could
+        // authorize anything: skip the watch and its RBAC.
         if self.config.namespace.is_none() {
             watches.push(watch_stream(
                 watches.len(),
@@ -703,9 +614,6 @@ impl GatewayController {
         info!("gateway API controller stopped");
     }
 
-    /// Recompile when the result would be used, publish when the inputs
-    /// changed, and, when `plan` and leading, return the status writes the
-    /// compiled state calls for, read from the same view of the stores.
     fn reconcile(&self, stores: &Stores, fingerprint: &mut Option<u64>, plan: bool) -> Reconciled {
         let inputs = stores.inputs(self.config.gateway.as_ref());
         let digest = inputs_fingerprint(&inputs);
@@ -714,8 +622,6 @@ impl GatewayController {
         let writes = if changed || write {
             self.compile_and_plan(stores, &inputs, fingerprint, digest, changed, write)
         } else {
-            // A status-only event or a resync with nothing to publish or
-            // write, as on every follower: skip the compile.
             Vec::new()
         };
         Reconciled { changed, writes }
@@ -930,7 +836,6 @@ mod tests {
             .map(|n| t.retry_delay(n).as_secs())
             .collect();
         assert_eq!(delays, vec![1, 1, 2, 4, 16, 30, 30, 30]);
-        // A resync period shorter than the floor does not lower it.
         assert_eq!(
             timing(MIN_RETRY_DELAY, Duration::ZERO).retry_delay(4),
             MIN_RETRY_DELAY
@@ -994,14 +899,10 @@ mod tests {
         assert!(!sent.load(Ordering::SeqCst));
     }
 
-    /// The test's side of a control loop over one watch: it feeds `events`,
-    /// hears each reconcile's `plan` argument and time on `reconciles`, and
-    /// stops the loop through `shutdown`.
     struct Script {
         events: mpsc::UnboundedSender<Change>,
         reconciles: mpsc::UnboundedReceiver<(bool, Instant)>,
         shutdown: oneshot::Sender<()>,
-        /// Whether the next reconcile reports changed inputs.
         changed: Arc<AtomicBool>,
     }
 
@@ -1010,8 +911,6 @@ mod tests {
             self.events.send(change).unwrap();
         }
 
-        /// An event that changes no input, like the echo of a status write:
-        /// the reconcile it causes reports nothing changed.
         fn send_echo(&self) {
             self.changed.store(false, Ordering::SeqCst);
             self.send(Change::Changed);
@@ -1029,9 +928,6 @@ mod tests {
         }
     }
 
-    /// Run `drive` alongside `script`, whose passes start with what `writes`
-    /// returns, and fail unless both end within a few seconds: the loop ends
-    /// only once `script` stops it.
     async fn run_script<F>(
         timing: Timing,
         mut writes: impl FnMut() -> Vec<StatusWrite> + Send,
@@ -1090,8 +986,6 @@ mod tests {
             |mut script| async move {
                 script.send(Change::Listed(0));
                 assert!(script.next_reconcile().await.0, "the first pass starts");
-                // The pass never ends, yet each change is still recompiled
-                // (and published), with no second pass started beside it.
                 script.send(Change::Changed);
                 assert!(!script.next_reconcile().await.0);
                 script.send(Change::Changed);
@@ -1122,19 +1016,14 @@ mod tests {
                 script.send(Change::Listed(0));
                 let (plan, first) = script.next_reconcile().await;
                 assert!(plan);
-                // A change during the backoff is recompiled after `debounce`,
-                // not held until the retry, and plans no writes.
                 script.send(Change::Changed);
                 assert!(!script.next_reconcile().await.0);
                 let (plan, retried) = script.next_reconcile().await;
                 assert!(plan, "the retry starts a pass");
                 assert!(retried - first >= min_retry);
-                // The second consecutive failure doubles the wait.
                 let (plan, retried_again) = script.next_reconcile().await;
                 assert!(plan);
                 assert!(retried_again - retried >= min_retry * 2);
-                // The third pass succeeds, which clears the backoff: the next
-                // change starts a pass after `debounce`, not a backoff.
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let changed = Instant::now();
                 script.send(Change::Changed);
@@ -1151,7 +1040,6 @@ mod tests {
         .await;
     }
 
-    /// Fail if another reconcile comes within `window`.
     async fn assert_quiet(script: &mut Script, window: Duration, why: &str) {
         assert!(
             timeout(window, script.reconciles.recv()).await.is_err(),
@@ -1176,14 +1064,10 @@ mod tests {
             |mut script| async move {
                 script.send(Change::Listed(0));
                 assert!(script.next_reconcile().await.0);
-                // Let the first pass fail first, so the change lands in the
-                // backoff.
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 script.send(Change::Changed);
                 assert!(!script.next_reconcile().await.0);
                 assert!(script.next_reconcile().await.0, "the retry starts a pass");
-                // The retry planned from the latest stores, so its success owes
-                // no further pass.
                 assert_quiet(
                     &mut script,
                     Duration::from_millis(200),
@@ -1210,8 +1094,6 @@ mod tests {
             |mut script| async move {
                 script.send(Change::Listed(0));
                 assert!(script.next_reconcile().await.0, "the first pass starts");
-                // The echo of the pass's own write changes no input, so the
-                // pass's end owes nothing.
                 script.send_echo();
                 assert!(!script.next_reconcile().await.0);
                 assert_quiet(
@@ -1221,7 +1103,6 @@ mod tests {
                 )
                 .await;
 
-                // A real change during a pass is planned once it ends.
                 script.send(Change::Changed);
                 assert!(
                     script.next_reconcile().await.0,
@@ -1291,13 +1172,10 @@ mod tests {
         let gw_a = ObjectKey::new("ml", "gw-a");
         let gw_b = ObjectKey::new("ml", "gw-b");
 
-        // Unscoped sees both Gateways.
         assert_eq!(stores.inputs(None).gateways.len(), 2);
 
-        // Both Gateways lack a creation time, so an unscoped compile lets gw-a
-        // (first by name) keep port 80 and marks gw-b Conflicted. Scoped to
-        // gw-b, its listener programs cleanly and gw-a is absent from desired
-        // statuses.
+        // Both Gateways lack a creation time, so unscoped gw-a (first by name) keeps port 80 and
+        // gw-b is Conflicted.
         let scoped = stores.inputs(Some(&gw_b));
         assert_eq!(scoped.gateways.len(), 1);
         assert_eq!(scoped.gateways[0].name_any(), "gw-b");
@@ -1353,14 +1231,12 @@ mod tests {
         };
         let first = inputs_fingerprint(&inputs);
 
-        // A spec edit bumps `generation`, which changes the fingerprint.
         grant.spec.to[0].name = Some("svc-b".to_owned());
         grant.metadata.generation = Some(2);
         inputs.reference_grants = vec![Arc::new(grant)];
         let second = inputs_fingerprint(&inputs);
         assert_ne!(second, first);
 
-        // Deleting the grant changes it too.
         inputs.reference_grants.clear();
         assert_ne!(inputs_fingerprint(&inputs), second);
     }
@@ -1386,14 +1262,12 @@ mod tests {
         };
         let first = inputs_fingerprint(&inputs);
 
-        // An unrelated write (only resourceVersion moves) republishes nothing.
         secret.metadata.resource_version = Some("2".to_owned());
         cm.metadata.resource_version = Some("3".to_owned());
         inputs.secrets = vec![Arc::new(secret.clone())];
         inputs.config_maps = vec![Arc::new(cm.clone())];
         assert_eq!(inputs_fingerprint(&inputs), first);
 
-        // Rotating Secret cert changes fingerprint even without resourceVersion bump.
         secret
             .string_data
             .as_mut()
@@ -1403,7 +1277,6 @@ mod tests {
         let second = inputs_fingerprint(&inputs);
         assert_ne!(second, first);
 
-        // Rotating ConfigMap ca.crt changes fingerprint.
         cm.data
             .as_mut()
             .unwrap()
@@ -1472,8 +1345,6 @@ mod tests {
             ]
         );
 
-        // Disabled controller watches override pre-set compiler flags so
-        // unwatched features are never advertised.
         let unwatched = GatewayControllerConfig {
             compiler: CompilerConfig {
                 config_maps_watched: true,

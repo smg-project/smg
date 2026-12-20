@@ -1,6 +1,3 @@
-//! `POST /v1/conversations` with the public `items` field: the created
-//! conversation lists them. Storage-backed: no worker is needed.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -32,7 +29,6 @@ async fn app_over_no_workers() -> (AppTestContext, axum::Router) {
     (ctx, app)
 }
 
-/// One call of the app: the status and the JSON body.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
     let request = Request::builder()
@@ -52,11 +48,6 @@ async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> (St
     )
 }
 
-/// A conversation created with `items` and `metadata` answers the conversation
-/// object and lists the items, in the order given, with the shape the add-items
-/// route stores; a create whose items the add-items route would refuse is the
-/// same refusal and creates no conversation, also when the refused item comes
-/// after one the store would take.
 #[tokio::test]
 async fn a_conversation_created_with_items_lists_them() {
     let (ctx, app) = app_over_no_workers().await;

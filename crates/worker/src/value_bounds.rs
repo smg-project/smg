@@ -1,8 +1,3 @@
-//! The bounds a load report keeps an engine's ranks and named values under, and the read of a
-//! `values` key off the wire. Every path a list arrives by is held to the one test here: a pushed
-//! record's entries where the record is read, a polled answer's list where the load monitor
-//! takes it.
-
 use std::{fmt, sync::Arc};
 
 use serde::{
@@ -18,23 +13,18 @@ use crate::worker::SchedulerLoadSnapshot;
 /// is registered for. A record or row of any other rank is dropped unread.
 #[cfg(feature = "runtime")]
 pub(crate) const MAX_RANKS: usize = 64;
-/// Entries of a list a report considers. Those past them are dropped unread.
 pub(crate) const MAX_VALUES: usize = 64;
 const MAX_NAME_BYTES: usize = 63;
 const MAX_UNIT_BYTES: usize = 31;
 
-/// Whether a report considers `dp_rank`: a rank below [`MAX_RANKS`], or the rank the worker is
-/// registered for (`pinned`), whatever its number.
 #[cfg(feature = "runtime")]
 pub(crate) fn considers(pinned: Option<usize>, dp_rank: i32) -> bool {
     usize::try_from(dp_rank).is_ok_and(|rank| rank < MAX_RANKS || pinned == Some(rank))
 }
 
-/// Bounds the rows of a polled answer by rank, in place, and returns how many left for their rank:
-/// rows of a rank the report does not consider. With `one_engine`, a row of a rank an earlier row
-/// stated also leaves, uncounted: the first of a rank stands. That holds past the bound for the
-/// first [`MAX_RANKS`] ranks that left. Kept rows keep their order. Capacity beyond
-/// [`MAX_RANKS`] rows is given back.
+/// Returns how many rows left for their rank; with `one_engine`, a repeat of a kept rank, or of
+/// one of the first [`MAX_RANKS`] ranks that left, also leaves, uncounted. Kept rows keep their
+/// order.
 #[cfg(feature = "runtime")]
 pub(crate) fn bound_ranks(
     loads: &mut Vec<SchedulerLoadSnapshot>,
@@ -42,9 +32,7 @@ pub(crate) fn bound_ranks(
     one_engine: bool,
 ) -> usize {
     let mut left = 0;
-    // The first [`MAX_RANKS`] ranks counted as left.
     let mut gone = [0_i32; MAX_RANKS];
-    // Whether a kept row stated each rank below the bound, and the registered one past it.
     let mut below = [false; MAX_RANKS];
     let mut past = false;
     loads.retain(|row| {
@@ -68,8 +56,7 @@ pub(crate) fn bound_ranks(
     left
 }
 
-/// Reads the rows of a polled answer. One row gets room for that row alone (the worker keeps the
-/// report until its next poll); two or more grow as a list read row by row grows.
+/// One row gets room for that row alone (the worker keeps the report until its next poll).
 #[cfg(feature = "runtime")]
 pub(crate) fn rows<'de, D>(source: D) -> Result<Vec<SchedulerLoadSnapshot>, D::Error>
 where
@@ -112,10 +99,7 @@ where
     source.deserialize_seq(Rows)
 }
 
-/// Whether an entry among a list's first [`MAX_VALUES`] stands beside `kept`, the entries kept
-/// ahead of it: its name is not empty, its name and unit are within their bounds, its value is
-/// finite, and no kept entry states its name. So the first of a name stands, and a dropped entry
-/// keeps no name from a later one.
+/// The first of a name stands, and a dropped entry keeps no name from a later one.
 pub(crate) fn stands(name: &str, unit: &str, value: f64, kept: &[NamedValue]) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
@@ -124,9 +108,8 @@ pub(crate) fn stands(name: &str, unit: &str, value: f64, kept: &[NamedValue]) ->
         && !kept.iter().any(|kept| *kept.name == *name)
 }
 
-/// Bounds a list as an answer stated it, in place, and returns how many entries left. Kept entries
-/// keep their order and strings. A list within [`MAX_VALUES`] capacity allocates nothing; capacity
-/// beyond it is given back, so a report holds the bound's room at most, as a pushed record's list.
+/// Returns how many entries left; capacity beyond [`MAX_VALUES`] is given back, so a report holds
+/// the bound's room at most, as a pushed record's list.
 pub(crate) fn bound(values: &mut Vec<NamedValue>) -> usize {
     let stated = values.len();
     values.truncate(MAX_VALUES);
@@ -143,12 +126,8 @@ pub(crate) fn bound(values: &mut Vec<NamedValue>) -> usize {
     stated - kept
 }
 
-/// Reads a well-formed `values` key as any answer states it, and fails no answer over it. A list
-/// keeps its entries in order: a named value as it stands, any other entry as one with no name,
-/// which the bounds drop and the load monitor counts. A key of any other shape is some other key
-/// of the answer's own, and reads as no list. A token no JSON reader takes, a bare `NaN` among
-/// them, fails the whole body here as anywhere in it: the load monitor keeps a route that had
-/// answered over such a body. The list is read where it lies: no entry is set aside to be tried.
+/// Fails no answer over a well-formed key; a key of any other shape reads as no list. A token no
+/// JSON reader takes, a bare `NaN` among them, still fails the whole body.
 pub(crate) fn stated<'de, D>(source: D) -> Result<Vec<NamedValue>, D::Error>
 where
     D: Deserializer<'de>,
@@ -159,7 +138,6 @@ where
     })
 }
 
-/// What an answer states at one place of a `values` key, taken whole.
 enum Stated {
     Text(Arc<str>),
     Unsigned(u64),
@@ -174,10 +152,8 @@ enum Stated {
     Other,
 }
 
-/// The place read: the key's list, one entry of it, a key of an entry, a name or a unit, or any
-/// other value. Each takes the shape it looks for and reads any other to its end as
-/// [`Stated::Other`]. A value left is still read as a value, so a token that fails a body fails it
-/// here too; only a name and a unit are made strings.
+/// A value left is still read as a value, so a token that fails a body fails it here too; only a
+/// name and a unit are made strings.
 #[derive(Clone, Copy)]
 enum Read {
     Values,
@@ -187,8 +163,6 @@ enum Read {
     Rest,
 }
 
-/// A field of an entry. `Other` is a key the entry states for itself:
-/// its value is read and left.
 #[derive(Clone, Copy)]
 enum Key {
     Name,
@@ -199,8 +173,6 @@ enum Key {
 }
 
 impl Key {
-    /// The field at a place: of an entry stated as a list, or of a key
-    /// stated as a number.
     fn at(place: u64) -> Self {
         match place {
             0 => Self::Name,
@@ -212,9 +184,8 @@ impl Key {
     }
 }
 
-/// An entry's fields as far as they are stated. A field stated twice, or
-/// as something its type does not read, breaks the entry: it is still
-/// read to its end, and stands as one with no name.
+/// A field stated twice, or as something its type does not read, breaks the entry: it is still read
+/// to its end, and stands as one with no name.
 #[derive(Default)]
 struct Fields {
     name: Option<Arc<str>>,
@@ -225,8 +196,6 @@ struct Fields {
 }
 
 impl Fields {
-    /// The place that reads a field's value: a name and a unit are made
-    /// strings where the entry still stands and states none yet.
     fn place(&self, key: Key) -> Read {
         match key {
             Key::Name if !self.broken && self.name.is_none() => Read::Text,
@@ -252,7 +221,6 @@ impl Fields {
         self.broken |= !fresh;
     }
 
-    /// The named value, where the entry stands and states its name, unit and value.
     fn named(self) -> Stated {
         match self {
             Self {
@@ -325,10 +293,8 @@ impl<'de> Visitor<'de> for Read {
         Ok(Stated::Null)
     }
 
-    // The rest is what a source other than a JSON text may state. Each reads as the buffered read
-    // gave it to the derived readers, so none fails an answer: a key by place is a number of 8 or
-    // of 64 bits, a character is no text, bytes that are text are text, a value left out is a
-    // null, one stated as present is an age alone, and a wrapped one is read and left.
+    // The rest is what a non-JSON source may state; each reads as the buffered read gave it to the
+    // derived readers, so none fails an answer.
     fn visit_u16<E: Error>(self, value: u16) -> Result<Stated, E> {
         self.visit_u32(value.into())
     }
@@ -347,7 +313,6 @@ impl<'de> Visitor<'de> for Read {
     fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Stated, E> {
         match (str::from_utf8(bytes), self) {
             (Ok(text), _) => self.visit_str(text),
-            // Bytes that are no text are a key of the entry's own.
             (Err(_), Self::Key) => Ok(Stated::Key(Key::Other)),
             (Err(_), _) => Ok(Stated::Other),
         }
@@ -386,8 +351,6 @@ impl<'de> Visitor<'de> for Read {
                 }
                 Ok(Stated::List(values))
             }
-            // An entry stated by place: its name, unit, value and age,
-            // and nothing past them.
             Self::Entry => {
                 let mut fields = Fields::default();
                 let mut place = 0;
@@ -455,7 +418,6 @@ mod tests {
         assert_eq!(bound(&mut whole), 1);
         assert_eq!(whole.len(), 64);
         assert_eq!(whole.last().map(|last| last.value), Some(63.0));
-        // An entry dropped among the first 64 gives no later one its place.
         values[0].value = f64::NAN;
         assert_eq!(bound(&mut values), 2);
         assert_eq!(values.len(), 63);
@@ -473,14 +435,12 @@ mod tests {
         assert_eq!(bound(&mut past), 4_096 - MAX_VALUES);
         assert_eq!(past.len(), MAX_VALUES);
         assert_eq!(past.capacity(), MAX_VALUES);
-        // One entry kept of a long list holds the bound's room, as a pushed record's list does.
         let mut one = entries(4_096);
         for entry in &mut one[1..] {
             entry.value = f64::NAN;
         }
         assert_eq!(bound(&mut one), 4_095);
         assert_eq!((one.len(), one.capacity()), (1, MAX_VALUES));
-        // A list within the bound is bound where it lies.
         let mut within = entries(MAX_VALUES as u32);
         let lies = (within.as_ptr(), within.capacity());
         assert_eq!(bound(&mut within), 0);
@@ -504,11 +464,9 @@ mod tests {
         let kept = [values[3].clone(), values[5].clone(), values[7].clone()];
         assert_eq!(bound(&mut values), 5);
         assert_eq!(values, kept);
-        // The kept entries are the stated ones: no string is copied.
         assert!(values.iter().zip(&kept).all(|(left, stated)| {
             Arc::ptr_eq(&left.name, &stated.name) && Arc::ptr_eq(&left.unit, &stated.unit)
         }));
-        // A list within the bounds stands as it is, and so does none.
         assert_eq!(bound(&mut values), 0);
         assert_eq!(values, kept);
         assert_eq!(bound(&mut Vec::new()), 0);
@@ -522,7 +480,6 @@ mod tests {
             );
             serde_json::from_str(&answer).expect("the answer is read")
         };
-        // A key that is no list is the answer's own: no list, and fields on both sides are read.
         for other in [r#"{"depth":3}"#, r#""deep""#, "3", "null", "true"] {
             let snapshot = read(other);
             assert!(snapshot.values.is_empty(), "{other}");
@@ -536,8 +493,6 @@ mod tests {
                 "{other}"
             );
         }
-        // A list keeps each entry's place. An entry that is no named value reads with no name: a
-        // number, a value of another type, a missing unit, an age no sample has.
         let mut snapshot = read(
             r#"[{"name":"depth","unit":"items","value":3,"age_ms":41},
                 7,
@@ -549,12 +504,9 @@ mod tests {
         assert_eq!(names(&snapshot.values), ["depth", "", "", "", "", "rate"]);
         assert_eq!(snapshot.values[0].age_ms, Some(41));
         assert_eq!(snapshot.num_waiting_reqs, 7);
-        // The bounds drop what was read with no name, and say how many.
         assert_eq!(snapshot.bound_values(), 4);
         assert_eq!(names(&snapshot.values), ["depth", "rate"]);
         assert_eq!(snapshot.values[1].value, 0.5);
-        // A list of four states an entry by place: name, unit, value, age. A list of three or five,
-        // a key stated twice and a unit that is no text read with no name, each to its end.
         let snapshot = read(
             r#"[["place","items",-4,null],
                 ["short","items",4],
@@ -566,9 +518,6 @@ mod tests {
         assert_eq!(names(&snapshot.values), ["place", "", "", "", "", "last"]);
         assert_eq!(snapshot.values[0].value, -4.0);
         assert_eq!(snapshot.num_waiting_reqs, 7);
-        // What the key keeps nothing of is read as a value all the same: a number past any float,
-        // or half a pair of escapes, fails the body under a key of the entry's own, in a unit that
-        // is a list, and in a key that is no list.
         for refused in [
             r#"[{"name":"depth","unit":"items","value":3,"more":1e400}]"#,
             r#"[{"name":"depth","unit":"items","value":3,"more":"\udc00"}]"#,
@@ -601,7 +550,6 @@ mod tests {
             ),
             (1, 2)
         );
-        // Both keep their rows of the ranks below the bound, in order.
         for kept in [&engine, &rollup] {
             assert!(kept.iter().map(|row| row.dp_rank).eq([0, 1]));
         }

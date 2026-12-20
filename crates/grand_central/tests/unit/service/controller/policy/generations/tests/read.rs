@@ -1,6 +1,3 @@
-//! What an operator reads: the document the read call answers, and the
-//! status a snapshot tells of the spec.
-
 use std::sync::Arc;
 
 use super::{
@@ -28,10 +25,6 @@ use crate::{
     },
 };
 
-/// The read call answers the source's bytes, the comment included, with
-/// the number and the digest beside them; a generation that does not
-/// stand has no document, and neither has a generation the store was
-/// handed behind the source.
 #[test]
 fn the_read_answer_is_the_sources_bytes_beside_the_number_and_the_digest() {
     let (store, generations) = generations();
@@ -86,10 +79,6 @@ fn the_read_answer_is_the_sources_bytes_beside_the_number_and_the_digest() {
     assert_eq!(generations.document(0), Err(behind));
 }
 
-/// The status a snapshot tells of the spec. No source: none. A file:
-/// the standing document's number, digest and time, and nothing
-/// retained. A store: the generations on file that a rollback can name
-/// beside the standing one, and a start on the directory lists the same.
 #[test]
 fn the_status_names_the_standing_generation_and_what_a_rollback_can_name() {
     let (_store, sourceless) = generations();
@@ -111,8 +100,6 @@ fn the_status_names_the_standing_generation_and_what_a_rollback_can_name() {
         }
     );
 
-    // A store with nothing on file: the store's own number, and no
-    // document's digest, time or mode.
     let (dir, _store, stored) = stored();
     let empty = proto::SpecStatus {
         source: "api".to_owned(),
@@ -143,8 +130,6 @@ fn the_status_names_the_standing_generation_and_what_a_rollback_can_name() {
     assert_eq!(status.mode, i32::from(proto::ApplyMode::Enforce));
     assert!(status.applied_unix_micros > 0, "{status:?}");
 
-    // A rollback runs generation 1 again as generation 4: the three
-    // before it are what the next rollback can name.
     assert_eq!(roll_back(&stored, 1).map(|(number, _)| number), Ok(4));
     let rolled = stored.status().map(wire::spec_status).expect("a source");
     assert_eq!(
@@ -152,7 +137,6 @@ fn the_status_names_the_standing_generation_and_what_a_rollback_can_name() {
         (4, &[1, 2, 3][..])
     );
 
-    // A start on the same directory lists the same.
     drop(stored);
     let (_store, again) = generations();
     bind(&again, dir.path());
@@ -168,9 +152,6 @@ fn the_status_names_the_standing_generation_and_what_a_rollback_can_name() {
     );
 }
 
-/// A door tells the time and the mode of a document it holds, and of no
-/// other: where the store runs a generation another door applied, the
-/// status names that generation with its digest and no time.
 #[test]
 fn the_status_tells_no_time_of_a_document_its_door_does_not_hold() {
     let (store, first) = generations();
@@ -188,15 +169,11 @@ fn the_status_tells_no_time_of_a_document_its_door_does_not_hold() {
             ..proto::SpecStatus::default()
         })
     );
-    // The door that applied it tells its time.
     let told = second.status().map(wire::spec_status).expect("a source");
     assert_eq!(told.mode, i32::from(proto::ApplyMode::Enforce));
     assert!(told.applied_unix_micros > 0, "{told:?}");
 }
 
-/// A generation whose file is gone under the list, as an apply's prune
-/// takes one between a read's look and its open, is not held: the read
-/// answers so, and no internal fault.
 #[tokio::test]
 async fn a_generation_whose_file_is_gone_under_the_list_is_not_held() {
     let (dir, _store, generations) = stored();
@@ -211,11 +188,6 @@ async fn a_generation_whose_file_is_gone_under_the_list_is_not_held() {
     assert_eq!((not_held.asked, not_held.standing), (1, 2));
 }
 
-/// The read call answers a generation on file by its number, with the
-/// digest it ran under and its file's time, while the door's lock is
-/// held: it waits on no apply. A generation that is not on file is not
-/// held. A start lists the generations on file again, under the same
-/// digests and times.
 #[tokio::test]
 #[expect(
     clippy::await_holding_lock,
@@ -257,7 +229,6 @@ async fn the_read_call_answers_a_generation_on_file() {
     };
     assert_eq!(not_held.on_file, Some(two));
 
-    // The door is gone, as its process is at the next start.
     drop(generations);
     let (_store, again) = self::generations();
     bind(&again, dir.path());
@@ -266,10 +237,6 @@ async fn the_read_call_answers_a_generation_on_file() {
     assert_eq!(again.read(2).await.expect("on file"), stands);
 }
 
-/// The read call reads a generation on file through the directory the
-/// store opened. Where the path leads to another directory before the
-/// door takes the store, the answer is still the held file's bytes,
-/// not the other's under that name.
 #[tokio::test]
 async fn the_read_call_reads_the_directory_held_where_the_path_leads_elsewhere() {
     let base = tempfile::tempdir().expect("a temp dir");
@@ -290,9 +257,6 @@ async fn the_read_call_reads_the_directory_held_where_the_path_leads_elsewhere()
     );
 }
 
-/// An older file that is no document of this build stays on file and is
-/// listed nowhere: the start runs the newest, the read call does not
-/// answer the older one, and a rollback to it is refused by name.
 #[tokio::test]
 async fn an_older_file_that_is_no_document_is_left_on_file_and_not_read() {
     let dir = tempfile::tempdir().expect("a temp dir");

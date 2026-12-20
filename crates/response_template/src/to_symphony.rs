@@ -1,22 +1,5 @@
-//! [`compile`] lowers a template's pattern trees into a symphony [`Format`]. Streaming
-//! uses literal markers and state transitions without running regexes. At any chunking,
-//! the table matches transformers' whole-text `parse_response(output, prefix=prompt, tools=tools)`,
-//! subject to the streaming differences and API policies in the README.
-//!
-//! - Prompt replay starts after the last turn anchor. Literal anchors and finite literal
-//!   patterns retain the order in which the template tries them.
-//! - Explicit fields open from the outside and close back into it. Outside text is
-//!   implicit `content` or discarded framing. Content and reasoning (`thinking` or
-//!   `reasoning_content`) trim unless `strip: false`.
-//! - Each delimiter alternative needs a literal marker, first in an open after optional
-//!   whitespace or last in a close before it. See [`Construct::SlackBeforeMarker`]
-//!   and [`Construct::MarkerInsideMarker`] for conflicts.
-//! - Repeating `tool_calls` use [`CallSyntax::Shaped`]. Tagged parameters use [`Transformers`].
-//!   A plain JSON envelope supplies `name` and `arguments` and preserves argument text,
-//!   including string members that transformers would type by schema.
-//!
-//! For tagged parameters, [`layout::learn`] tries to infer the structural tag layout
-//! from probe conversations rendered by the model's chat template.
+//! [`compile`] lowers a template's pattern trees into a symphony [`Format`] that streams on literal
+//! markers without running regexes.
 
 pub mod layout;
 mod lower;
@@ -61,17 +44,16 @@ fn transformers() -> Arc<dyn ValueRead> {
     Arc::clone(&SHARED)
 }
 
-/// The summary is one line for logs and pinned outcomes.
+/// The symphony format compiled from a response template, with a one-line summary for logs and
+/// tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compiled {
     pub format: Format,
     pub summary: String,
 }
 
-/// Pass the texts of the model's end-of-sequence and stop tokens in `stops`.
-/// The decoder hides them. The stream ends there, so an outside close that is a stop
-/// adds no row. The table marks matching terminals as stops.
-/// Compilation collects [`Refusals`] across fields before checking the assembled table.
+/// `stops` are the texts of the model's end-of-sequence and stop tokens; the stream ends there, so
+/// an outside close that is a stop adds no row.
 pub fn compile(template: &ResponseTemplate, stops: &[&str]) -> Result<Compiled, Refusals> {
     let mut compiler = Compiler {
         template: &template.0,
@@ -450,8 +432,6 @@ impl Compiler<'_> {
         }
     }
 
-    /// Each call region has a header after its open marker and, if closed by a marker,
-    /// a trailer before it. See [`Construct::CallAlternatives`] and `call_arguments`.
     fn calls(&mut self, field: &ResponseTemplateField) {
         let scope = scope(field);
         if !field.repeats {
@@ -521,8 +501,6 @@ impl Compiler<'_> {
         }
     }
 
-    /// Tagged parameters need a name from the open or template. Plain JSON must name the
-    /// call without `allow_non_json`. Even a bad name permits further content checks.
     fn call_arguments(
         &mut self,
         scope: &str,
@@ -561,9 +539,7 @@ impl Compiler<'_> {
         arguments
     }
 
-    /// `xml-inline` follows `finditer`. A single path through the value can have several ends,
-    /// each split into consumed text and optional final lookahead (e.g. the next tag).
-    /// Keep partial results for shape checks. Only a clean result can build a call.
+    /// Keep partial results for shape checks; only a clean result can build a call.
     fn params(&mut self, scope: &str, content: &Content) -> Option<(Arguments, String, bool)> {
         let values = match value_parser(content.value_parser()) {
             Ok(values) => Some(values),
@@ -646,7 +622,6 @@ impl Compiler<'_> {
         Some((regex, key, value))
     }
 
-    /// When the transform names a group, the header must capture the tool name there.
     fn call_open(
         &mut self,
         field: &ResponseTemplateField,
@@ -865,11 +840,8 @@ fn is_empty(value: &Value) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Named {
-    /// A group the open captures.
     Group(String),
-    /// The template's own text.
     Literal(String),
-    /// The arguments' own object (`"function": "{content}"`).
     Envelope,
 }
 
@@ -928,7 +900,6 @@ fn describe_params(tag: &Tag, parser: &str) -> String {
     )
 }
 
-/// Without a `value_parser`, keep the raw text.
 fn value_parser(content: Option<&Content>) -> Result<(ValueParser, String), Refused> {
     let Some(content) = content else {
         return Ok((ValueParser::Raw, "raw".to_owned()));
@@ -988,8 +959,7 @@ fn value_parser(content: Option<&Content>) -> Result<(ValueParser, String), Refu
     })
 }
 
-/// Individual parts already report pattern and trigger errors. With a trailer,
-/// a lookahead or final run, `\b` or optional literal can read past a value's end.
+/// Individual parts already report pattern and trigger errors.
 fn shape_refusal(error: ShapeError) -> Option<Refused> {
     let construct = match &error {
         ShapeError::Pattern { .. } | ShapeError::NoTrigger => return None,
@@ -1083,8 +1053,6 @@ struct Table {
 
 #[cfg(test)]
 thread_local! {
-    /// The rows the lowering was handed to read, the rows of one state at a time: for a test
-    /// to count.
     static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1099,7 +1067,6 @@ impl Table {
         }
     }
 
-    /// Adds the state named `index:label` and returns its index.
     fn state(
         &mut self,
         label: &str,
@@ -1124,7 +1091,6 @@ impl Table {
         Ok(())
     }
 
-    /// The rows of each state, in their order: the marker and where it moves.
     fn by_state(&self) -> Vec<Vec<(usize, usize)>> {
         let mut out = vec![Vec::new(); self.states.len()];
         for &(from, on, to) in &self.rows {
@@ -1176,7 +1142,6 @@ impl Table {
         Some(self.states[to].field.clone().unwrap_or_default())
     }
 
-    /// The field of `state` if it keeps whitespace: it neither trims nor frames.
     fn keeps_slack(&self, state: usize) -> Option<String> {
         let kept = &self.states[state];
         (!kept.trims && !kept.framing).then(|| {
@@ -1266,8 +1231,6 @@ impl Table {
         out
     }
 
-    /// See [`Construct::SlackBeforeMarker`]. Check the adjacent state's transitions,
-    /// excluding the delimiter's own marker when checking leading whitespace.
     fn slack_before_markers<'a>(
         &self,
         delimiters: impl Iterator<Item = (usize, &'a [Item], &'a str, Option<&'a str>)>,
@@ -1337,7 +1300,6 @@ impl Table {
         format.stop_tokens(stops.iter().copied())
     }
 
-    /// The call region in `state`, summarized by its header, its arguments and its trailer.
     fn call_region(
         &mut self,
         state: usize,
