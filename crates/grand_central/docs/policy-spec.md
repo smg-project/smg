@@ -477,7 +477,8 @@ The host may pass one request across all its auto load limits if the required wo
 
 A missing running window leaves that worker unbounded under `load.max_running`.
 The host still waits for the count before passing a second request.
-Without a scheduler, `has-capacity` reads every worker of those send-reading roles as overloaded once that pass is spent.
+Without a scheduler, `has-capacity` reads those send-reading roles as overloaded on attempt-0 asks once that pass is spent, including `asked_again`.
+Retries (`attempt` above zero) still read each worker's own load.
 The gauge `smg_policy_hosts_wait_seconds` tells how long a spec waited for that count.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.

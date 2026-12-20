@@ -10,6 +10,7 @@ use crate::{
         decision::ShedReason,
         decision_engine::DecisionEngine,
         in_process::{lists::PublishedList, task::tests::publish_reports, InProcess, WorkerLists},
+        records::worker_id,
         PartnerClasses, PlaceRequest, Prompt, Unplaced,
     },
     stages::registry::StageRegistry,
@@ -325,6 +326,78 @@ fn unscheduled_auto_share_passes_one_request_before_first_host_count() {
         })
     ));
     drop(placed);
+}
+
+#[test]
+fn unscheduled_auto_share_retry_places_on_other_worker_before_first_host_count() {
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": [
+                    "healthy",
+                    "not-tried",
+                    { "has-capacity": { "refuse_when_all_overloaded": true } }
+                ],
+                "score": ["least-load"],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid policy spec");
+    let counted_catalog = StageRegistry::builtin()
+        .counting_worker_load()
+        .stating_hosts();
+    let engine = hosted_with(&doc, &counted_catalog);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+
+    assert!(engine.awaits_hosts());
+    let first_req = request(0, 0, WorkerLists::Single(members.lent()));
+    let first = Placed::try_from(
+        engine
+            .place(&first_req)
+            .expect("first pass before host count"),
+    )
+    .expect("single");
+    let first_worker = Arc::clone(first.worker());
+    let tried = [worker_id(&*first_worker)];
+    let g1 = first.guard(None);
+
+    let second = engine.place(&request(0, 0, WorkerLists::Single(members.lent())));
+    assert!(
+        matches!(
+            second,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "second attempt-0 request must shed before host count: {second:?}"
+    );
+
+    drop(g1);
+    let retry_req = PlaceRequest {
+        tried: &tried,
+        ..request(0, 1, WorkerLists::Single(members.lent()))
+    };
+    let retry = engine
+        .place(&retry_req)
+        .expect("retry before host count must place on other worker");
+    assert!(
+        !Arc::ptr_eq(&retry.worker, &first_worker),
+        "retry must land on the other worker"
+    );
+    drop(retry);
 }
 
 #[test]
