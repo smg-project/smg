@@ -16,10 +16,6 @@ use crate::{
     validated::Normalizable,
 };
 
-// ============================================================================
-// Completions API (v1/completions) - DEPRECATED but still supported
-// ============================================================================
-
 /// A request to the completions route: the model, the prompt (a text, texts,
 /// token ids or lists of them) and the sampling and streaming parameters,
 /// validated together before dispatch.
@@ -101,9 +97,6 @@ pub struct CompletionRequest {
     /// A unique identifier representing your end-user
     pub user: Option<String>,
 
-    // =============================================================================
-    // Engine-Specific Sampling Parameters
-    // =============================================================================
     /// Top-k sampling parameter (-1 to disable)
     pub top_k: Option<i32>,
 
@@ -688,10 +681,6 @@ impl GenerationRequest for CompletionRequest {
     }
 }
 
-// ============================================================================
-// Prompt
-// ============================================================================
-
 /// The `prompt` of a completion request, in the four shapes of the public
 /// API: one text, a batch of texts, one prompt of token ids, or a batch of
 /// token-id prompts. A prompt of ids bypasses the gateway's tokenizer and
@@ -835,10 +824,6 @@ impl<'de> Deserialize<'de> for CompletionPrompt {
         deserializer.deserialize_any(CompletionPromptVisitor)
     }
 }
-
-// ============================================================================
-// Response Types
-// ============================================================================
 
 /// The complete (non-streamed) answer of the completions route, object
 /// `text_completion`: the choices with their texts, and the usage.

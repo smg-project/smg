@@ -105,7 +105,6 @@ fn a_mesh_that_has_heard_of_no_peer_has_no_answer_until_it_has_sought_its_peers(
     assert_eq!(first_count(&alone, true), Some(1));
 }
 
-/// A discovery alone delays the first count until its member answers or the pod goes down.
 #[test]
 fn a_discovered_entry_counts_only_by_its_members_own_word() {
     let state = table(&[("g1", NodeStatus::Alive)]);
@@ -244,7 +243,6 @@ async fn a_membership_notice_wakes_the_count_before_the_safety_read() {
     task::yield_now().await;
     assert_eq!(*told.lock(), [2]);
 
-    // A notified loss updates immediately without waiting for the slow safety read.
     if let Some(gone) = state.write().get_mut("g2") {
         gone.status = NodeStatus::Down as i32;
     }
@@ -252,7 +250,6 @@ async fn a_membership_notice_wakes_the_count_before_the_safety_read() {
     task::yield_now().await;
     assert_eq!(*told.lock(), [2, 1]);
 
-    // An unnotified change is still picked up by the slow safety read.
     state
         .write()
         .extend([member("g3", "g3:7000", NodeStatus::Alive)]);

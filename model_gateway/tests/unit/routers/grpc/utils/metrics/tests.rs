@@ -5,12 +5,10 @@ use crate::routers::error::error_type_for_status;
 fn a_429_counts_as_the_rate_limit_error_the_client_reads() {
     let status = StatusCode::TOO_MANY_REQUESTS;
     assert_eq!(error_type_from_status(status), "rate_limit_error");
-    // The label the counter carries is the type the error body carries.
     assert_eq!(
         error_type_from_status(status),
         error_type_for_status(status)
     );
-    // The rest of the map stands.
     for (status, error_type) in [
         (StatusCode::BAD_REQUEST, "validation_error"),
         (StatusCode::NOT_FOUND, "no_workers"),
@@ -47,9 +45,6 @@ fn a_refusal_block_changes_the_status_but_keeps_the_admission_metrics() {
     }
 }
 
-/// A worker's report that the engine could not continue the request under
-/// its constraint counts as `constraint_error`, under the code the client
-/// reads; a 422 of another making keeps the status's class.
 #[test]
 fn a_constraint_failure_counts_as_a_constraint_error() {
     use smg_grpc_client::constraint_failed_status;
@@ -65,11 +60,7 @@ fn a_constraint_failure_counts_as_a_constraint_error() {
     assert_eq!(error_type_for_response(&other), "internal_error");
 }
 
-/// A failure of the request's media counts as the request's error on both
-/// paths that answer it before any stream exists, the router's media
-/// pipeline and a worker's report, whichever status the client reads: the
-/// host's trouble (a 502) as much as the reference the request got wrong
-/// (a 400); a 502 of another making keeps the status's class.
+/// A 502 of another making keeps the status's class.
 #[test]
 fn a_failure_of_the_requests_media_counts_as_the_requests_error_whatever_its_status() {
     use std::time::Duration;
@@ -81,7 +72,6 @@ fn a_failure_of_the_requests_media_counts_as_the_requests_error_whatever_its_sta
         grpc::{multimodal::processing_failed_response, utils::tonic_ext::TonicStatusExt},
     };
 
-    // The router's own pipeline: the host's trouble and the request's fault.
     for (media, status) in [
         (
             MediaConnectorError::Timeout {
@@ -101,25 +91,16 @@ fn a_failure_of_the_requests_media_counts_as_the_requests_error_whatever_its_sta
         assert_eq!(response.status(), status);
         assert_eq!(error_type_for_response(&response), "validation_error");
     }
-    // A worker's report, in the pre-trailer form: answered a 502, counted
-    // as the request's.
     let report = tonic::Status::unavailable(
         "media fetch of https://media.example/a.png timed out after 10s",
     );
     let response = report.to_http_error(report.media_code().as_str(), report.message().into());
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(error_type_for_response(&response), "validation_error");
-    // A 502 of another making keeps the status's class.
     let other = error::bad_gateway("upstream_failed", "the worker's connection reset");
     assert_eq!(error_type_for_response(&other), "backend_error");
 }
 
-/// The reason behind a response's class: the status's own reason when
-/// the response was made of a worker's status; else the gateway's code
-/// (its refusals, the HTTP router's upstream-call codes, an answer it
-/// could not read); else the status, read as a relayed worker's answer
-/// when the response carries no gateway code and as the gateway's own
-/// when it does.
 #[test]
 fn a_response_names_the_reason_behind_its_class() {
     use metrics_labels::*;
@@ -135,7 +116,6 @@ fn a_response_names_the_reason_behind_its_class() {
         },
     };
 
-    // A worker's status, whatever code the answer is minted under.
     let from_status = |status: tonic::Status| {
         status.to_http_error("start_generation_failed", "failed".to_string())
     };
@@ -170,7 +150,6 @@ fn a_response_names_the_reason_behind_its_class() {
             extract_error_code_from_response(&response)
         );
     }
-    // The gateway's own refusals, by their code.
     for (response, reason) in [
         (
             placement::no_available_workers("every worker is down"),
@@ -197,10 +176,7 @@ fn a_response_names_the_reason_behind_its_class() {
             error::service_unavailable(SELECTION_QUEUE_TIMEOUT_ERROR_CODE, "waited too long"),
             REASON_SELECTION_QUEUE_TIMEOUT,
         ),
-        // The prefill admission queue's own bound is a wait of the
-        // gateway's, not a worker's pushback (its 429 alone would say so).
         (prefill_queue_timeout(), REASON_SELECTION_QUEUE_TIMEOUT),
-        // The gateway's other 429s are sheds of its own budgets and caps.
         (
             error::too_many_requests("multimodal_inflight_budget", "busy"),
             REASON_OVERLOAD_SHED,
@@ -216,9 +192,8 @@ fn a_response_names_the_reason_behind_its_class() {
             error::service_unavailable("no_compatible_pd_pair", "no pair"),
             REASON_NO_CAPABLE_WORKER,
         ),
-        // A spec that binds no plan of the request's kind is a
-        // configuration verdict too: its 501 alone would read as the
-        // gateway's own processing.
+        // A spec that binds no plan of the request's kind is a configuration verdict too: its 501
+        // alone would read as the gateway's own processing.
         (
             placement::no_plan_bound("m", "pair"),
             REASON_NO_CAPABLE_WORKER,
@@ -231,9 +206,6 @@ fn a_response_names_the_reason_behind_its_class() {
             error::bad_gateway("call_upstream_connection_failed", "refused"),
             REASON_TRANSPORT_DISCONNECT,
         ),
-        // The client files a reset or a close before the head as a
-        // request fault, and a body cut short as a body fault: both are
-        // the worker's connection failing under the call.
         (
             error::bad_gateway("call_upstream_request_error", "reset"),
             REASON_TRANSPORT_DISCONNECT,
@@ -242,9 +214,6 @@ fn a_response_names_the_reason_behind_its_class() {
             error::internal_error("call_upstream_body_error", "cut"),
             REASON_TRANSPORT_DISCONNECT,
         ),
-        // The capped read of a buffered answer: a body that ended before
-        // it was whole is the connection's fault, one over the limit the
-        // answer's.
         (
             error::bad_gateway("read_response_body_failed", "cut"),
             REASON_TRANSPORT_DISCONNECT,
@@ -261,12 +230,10 @@ fn a_response_names_the_reason_behind_its_class() {
             error::internal_error("call_upstream_decode_error", "garbled"),
             REASON_BAD_RESPONSE,
         ),
-        // The client's own fault building the request stays the gateway's.
         (
             error::internal_error("call_upstream_builder_error", "bad url"),
             REASON_INTERNAL,
         ),
-        // The gateway's other codes: by the status's side of the fault.
         (
             error::bad_request("invalid_request", "bad"),
             REASON_INVALID_REQUEST,
@@ -279,8 +246,6 @@ fn a_response_names_the_reason_behind_its_class() {
             error::internal_error("no_response_produced", "none"),
             REASON_INTERNAL,
         ),
-        // A decision Grand Central itself failed is the gateway's own
-        // processing: its code has no arm, and its 500 says so.
         (placement::decision_failed("m"), REASON_INTERNAL),
         (
             error::service_unavailable("tokenizer_not_ready", "loading"),
@@ -294,8 +259,6 @@ fn a_response_names_the_reason_behind_its_class() {
             extract_error_code_from_response(&response)
         );
     }
-    // A worker's answer relayed as it came carries no gateway code: the
-    // status is the worker's.
     for (status, reason) in [
         (StatusCode::INTERNAL_SERVER_ERROR, REASON_ENGINE_INTERNAL),
         (StatusCode::BAD_GATEWAY, REASON_TRANSPORT_DISCONNECT),
@@ -310,7 +273,6 @@ fn a_response_names_the_reason_behind_its_class() {
     }
 }
 
-/// Capacity refusals count as unavailable without changing the client-visible type.
 #[test]
 fn a_gateway_capacity_refusal_counts_as_unavailable() {
     use crate::routers::{
@@ -333,7 +295,6 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
             "the client reads the status's type, as before"
         );
     }
-    // A worker's answers keep their classes, by status.
     for (response, error_type) in [
         (
             error::service_unavailable("engine_unavailable", "the worker is overloaded"),
@@ -360,7 +321,6 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
             extract_error_code_from_response(&response)
         );
     }
-    // Waiting cannot fix an unbound plan, a failed decision or an oversized request.
     for (response, error_type) in [
         (
             placement::no_plan_bound("m", "single-request"),

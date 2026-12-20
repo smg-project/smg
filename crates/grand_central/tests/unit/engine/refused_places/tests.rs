@@ -158,7 +158,6 @@ fn concurrent_updates_converge_across_block_boundaries() {
             let start = &start;
             writers.push(scope.spawn(move || {
                 start.wait();
-                // Contended flips on shared block-boundary places followed by disjoint writes.
                 for round in 0..64 {
                     for place in [0, 63, 64, 511, 512, 1023, 1024, PLACES - 1] {
                         if (round + writer).is_multiple_of(2) {
@@ -209,7 +208,7 @@ fn concurrent_updates_converge_across_block_boundaries() {
 #[test]
 fn paused_refuse_behind_open_does_not_wrap_count_or_skip_open_blocks() {
     let set = RefusedSet::new(513);
-    // Pause refuse(0) after flipping bit 0 and complete open(0) before its increments land.
+    // A refuse(0) paused after its bit flip: its count updates land below, after open(0).
     set.words[0].fetch_or(1, Ordering::AcqRel);
     assert!(set.open(0));
     assert_eq!(
@@ -252,7 +251,7 @@ fn paused_refuse_behind_open_does_not_wrap_count_or_skip_open_blocks() {
 fn paused_open_behind_refuse_does_not_exceed_list_size() {
     let single = RefusedSet::new(1);
     assert!(single.refuse(0));
-    // Pause open(0) after clearing bit 0 and complete refuse(0) before its decrement lands.
+    // An open(0) paused after its bit clear: its count update lands below, after refuse(0).
     single.words[0].fetch_and(!1, Ordering::AcqRel);
     assert!(single.refuse(0));
     assert_eq!(single.refused_count(), 1);

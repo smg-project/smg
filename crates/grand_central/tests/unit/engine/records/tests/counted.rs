@@ -1,8 +1,3 @@
-//! When all workers publish that they are available and the list stands, whole writes here
-//! read in-flight counts from saved states without consulting the objects' routing state.
-//! Otherwise they read every object, even if only one worker published a veto.
-//! Reading a single count uses its object without checking or updating list availability.
-
 use std::cell::RefCell;
 
 use super::*;
@@ -12,9 +7,8 @@ use crate::{
     stages::{registry::StageRegistry, Lifecycle},
 };
 
-/// The registry swaps a replacement's state before listing it. Workers taking requests keep
-/// that state, so both reads normally agree. Swapping after listing lets tests distinguish
-/// the object's new count from the zero count in the state the list kept.
+/// The registry swaps a replacement's state before listing it; swapping after listing makes the
+/// object's new count differ from the zero count in the state the list kept.
 fn moved_onto_another_state(worker: &Arc<dyn Worker>, in_flight: usize) {
     let other = ready_worker("http://another-state:8000", MODEL);
     for _ in 0..in_flight {
@@ -24,15 +18,12 @@ fn moved_onto_another_state(worker: &Arc<dyn Worker>, in_flight: usize) {
     assert_eq!(worker.load(), in_flight);
 }
 
-/// Advance the publication word but leave the fleet available for the next check.
 fn word_moved_by(worker: &Arc<dyn Worker>) {
     assert!(worker.set_overloaded(true));
     assert!(worker.set_overloaded(false));
 }
 
-/// In-flight counts for the first two workers.
 struct Counts {
-    /// Whole writes, including writes over standing rows.
     every: Vec<(u32, u32)>,
     one: Vec<(u32, u32)>,
 }
@@ -59,7 +50,6 @@ fn counts_by_every_write(
     let over_standing_rows = |live: &Live<'_>| {
         let (mut rows, mut stands) = (Vec::new(), Standing::default());
         let _ = pool.write_over::<true, false>(workers, live, &mut rows, &mut stands);
-        // Reusing rows preserves the zone marker but must replace the count.
         for row in &mut rows {
             (row.zone, row.in_flight) = (9, 99);
         }
@@ -74,7 +64,6 @@ fn counts_by_every_write(
     let claim = pool.converting.try_lock().expect("the claim is free");
     every.push(whole(&reported));
     drop(claim);
-    // Once the claim is free, the next write converts reports for subsequent reads.
     every.push(whole(&reported));
     every.push(over_standing_rows(&reported));
     one.push(alone(&reported));
@@ -139,7 +128,6 @@ fn every_record(pool: &PoolRecords, workers: &[Arc<dyn Worker>], live: &Live<'_>
     for _ in 0..2 {
         let (written, _) = pool.write_over::<true, false>(workers, live, &mut rows, &mut stands);
         texts.extend(written.iter().map(text));
-        // What a decision leaves on its rows is written over by the next.
         for row in written {
             row.health.stalled = true;
             row.in_flight = 99;
@@ -180,7 +168,6 @@ fn a_record_read_of_its_workers_state_is_the_record_its_object_states() {
         for live in [&live, &keyed, &bare] {
             assert!(pool.counted(&workers).is_some(), "the list stands");
             let by_state = every_record(&pool, &workers, live);
-            // With a new word and a busy claim, read every object without waiting or rechecking.
             word_moved_by(&workers[0]);
             let claim = pool.asking.lock();
             assert!(pool.counted(&workers).is_none(), "each object is read");
@@ -231,9 +218,6 @@ fn a_list_hands_its_states_where_it_stands_and_nowhere_else() {
 }
 
 thread_local! {
-    /// Each record [`ReadsTheCounts`] was shown on this thread: its place,
-    /// its count of requests in flight, its count of the request's key's
-    /// requests and its count of keys.
     static SHOWN: RefCell<Vec<(u32, u32, u16, u16)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -273,14 +257,12 @@ impl Scorer for ReadsTheCounts {
     }
 }
 
-/// Both session counts come from the kept states where the list stands, else from worker objects.
 #[test]
 fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either_read() {
     let mut catalog = StageRegistry::builtin();
     catalog
         .scorer("reads-the-counts", || Box::new(ReadsTheCounts))
         .expect("a free name");
-    // A picker that compares every row it is left: the scorer is shown each.
     let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
     document.generation = 1;
     let stock = applied_of(document.clone());
@@ -312,7 +294,6 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either
         SHOWN.take()
     };
     let _ = SHOWN.take();
-    // The first worker's keys were raised on its object's new state.
     assert_eq!(
         shown(),
         [(0, 0, 0, 0), (1, 1, 0, 0), (2, 0, 1, 2)],
@@ -328,7 +309,6 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either
     drop(claim);
 }
 
-/// The next value of a xorshift stream: a case's seeded draws.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -336,17 +316,10 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
-/// A count of sessions as a record carries it.
 fn saturated(count: usize) -> u16 {
     u16::try_from(count).unwrap_or(u16::MAX)
 }
 
-/// Seed for seed, over lists of 1 to 600 workers that hold random session
-/// keys, a list that stands writes each record's two counts of sessions as
-/// its worker object states them, with a request's key and with none,
-/// under a snapshot and under none. A profile that places on the fewest
-/// sessions picks the worker it picks over the same list read object by
-/// object, and that worker holds the fewest keys.
 #[test]
 fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed() {
     let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
@@ -366,8 +339,6 @@ fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed(
             _ => 1 + next(&mut state) % 600,
         };
         let workers = fleet(usize::try_from(size).expect("a small size"));
-        // Up to five keys a worker, of eight names: counts tie and differ,
-        // and a key raised twice on one worker counts two in flight.
         for worker in &workers {
             for _ in 0..next(&mut state) % 6 {
                 worker.increment_routing_key_load(&format!("key-{}", next(&mut state) % 8));
@@ -378,7 +349,6 @@ fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed(
         let (loads, _) = reports(&vec![0; workers.len()], Duration::from_millis(5));
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         for counted_key in [None, Some("key-0")] {
-            // The second write under the snapshot copies the list's rows.
             for loads in [None, Some(&loads), Some(&loads)] {
                 let live = Live {
                     loads,

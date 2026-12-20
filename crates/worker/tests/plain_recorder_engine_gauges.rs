@@ -161,7 +161,6 @@ async fn removal_eviction_and_stop_clear_gauges_on_a_plain_recorder() {
     let handle = recorder.handle();
     metrics::set_global_recorder(recorder).expect("install plain Prometheus recorder");
 
-    // 1. Removal followed by debounced eviction (`clear_url`).
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::with_sink(
         Arc::clone(&registry),
@@ -206,7 +205,6 @@ async fn removal_eviction_and_stop_clear_gauges_on_a_plain_recorder() {
     assert!(!is_interned(url_evict));
     monitor.stop().await;
 
-    // 2. Polled-only removal without event followed by `stop()` (`clear_all`).
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(&registry),

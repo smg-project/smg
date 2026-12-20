@@ -284,9 +284,8 @@ def test_single_engine_fallback_preserves_configured_global_rank():
     assert loads.build_loads_response(e, pb.GetLoadsRequest()).loads[0].dp_rank == 5
 
 
-@pytest.mark.asyncio
-async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
-    """The real RPC maps invalid rank filters to gRPC INVALID_ARGUMENT."""
+def _get_loads_rpc():
+    """Compile the real GetLoads RPC from servicer.py without importing vLLM."""
     import ast
 
     import grpc
@@ -304,6 +303,15 @@ async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
         build_loads_response=loads.build_loads_response,
     )
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+    return namespace["GetLoads"]
+
+
+@pytest.mark.asyncio
+async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
+    """The real RPC maps invalid rank filters to gRPC INVALID_ARGUMENT."""
+    import grpc
+
+    get_loads = _get_loads_rpc()
 
     async def abort(code, details):
         """Capture the status emitted by the RPC without starting a server."""
@@ -312,9 +320,7 @@ async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
         raise RuntimeError("aborted")
 
     with pytest.raises(RuntimeError, match="aborted"):
-        await namespace["GetLoads"](
-            NS(engine=dp4, _loads=None), pb.GetLoadsRequest(dp_rank=9), NS(abort=abort)
-        )
+        await get_loads(NS(engine=dp4, _loads=None), pb.GetLoadsRequest(dp_rank=9), NS(abort=abort))
 
 
 def test_supports_load_records_distinguishes_disabled_from_empty_snapshots(dp4):
@@ -492,3 +498,64 @@ def test_single_rank_and_all_rank_get_loads_agree_across_logger_shapes(
         single_resp = loads.build_loads_response(eng, pb.GetLoadsRequest(dp_rank=rank))
         expected = [item for item in all_resp.loads if item.dp_rank == rank]
         assert list(single_resp.loads) == expected
+
+
+def test_waiting_uncached_tokens_overflow_clamps_without_dropping_ranks(dp4):
+    """Queued token estimates above int32 max clamp without dropping any rank."""
+    from smg_grpc_servicer.vllm.loads import LoadTracker
+
+    max_int32 = 2**31 - 1
+    trackers = LoadTracker(clock=lambda: 1000.0)
+    trackers.submitted("big-a", 2**30, rank=1)
+    trackers.submitted("big-b", 2**30, rank=1)
+    trackers.submitted("normal", 400, rank=2)
+
+    result = loads.build_loads_response(dp4, pb.GetLoadsRequest(), trackers=trackers)
+    assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
+    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, max_int32, 400, 0]
+
+    lookup = loads.load_record_lookup(dp4, trackers=trackers)
+    assert lookup(1).waiting_uncached_tokens == max_int32
+    assert lookup(2).waiting_uncached_tokens == 400
+
+
+@pytest.mark.asyncio
+async def test_get_loads_clamps_overflowing_waiting_uncached_tokens_instead_of_aborting(dp4):
+    """Unfiltered GetLoads clamps overflowing queued work rather than aborting."""
+    from smg_grpc_servicer.vllm.loads import LoadTracker
+
+    max_int32 = 2**31 - 1
+    get_loads = _get_loads_rpc()
+
+    async def abort(code, details):
+        raise AssertionError(f"unexpected abort: {code}: {details}")
+
+    trackers = LoadTracker(clock=lambda: 1000.0)
+    trackers.submitted("big-a", 2**30, rank=1)
+    trackers.submitted("big-b", 2**30, rank=1)
+    trackers.submitted("normal", 400, rank=2)
+
+    result = await get_loads(NS(engine=dp4, _loads=trackers), pb.GetLoadsRequest(), NS(abort=abort))
+    assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
+    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, max_int32, 400, 0]
+
+
+def test_negative_waiting_uncached_tokens_estimate_clamps_to_zero(dp4):
+    """Negative queued token estimates clamp to zero for GetLoads and load records."""
+    from smg_grpc_servicer.vllm.loads import LoadEstimate
+
+    by_rank = {
+        1: LoadEstimate(queued_token_work=-5),
+        2: LoadEstimate(queued_token_work=-(2**31) - 1),
+    }
+    trackers = NS(estimate=lambda _waiting, *, rank: by_rank.get(rank, LoadEstimate()))
+
+    result = loads.build_loads_response(dp4, pb.GetLoadsRequest(), trackers=trackers)
+    assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
+    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, 0, 0, 0]
+
+    lookup = loads.load_record_lookup(dp4, trackers=trackers)
+    for rank in (1, 2):
+        record = lookup(rank)
+        assert record.HasField("waiting_uncached_tokens")
+        assert record.waiting_uncached_tokens == 0

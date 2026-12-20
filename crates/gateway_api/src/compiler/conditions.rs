@@ -1,5 +1,3 @@
-//! Status conditions and the reasons the compiler reports.
-
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 
 pub mod types {
@@ -26,7 +24,7 @@ pub mod reasons {
     /// The Gateway asks for addresses the controller cannot assign.
     pub const UNSUPPORTED_ADDRESS: &str = "UnsupportedAddress";
     pub const UNSUPPORTED_PROTOCOL: &str = "UnsupportedProtocol";
-    /// The class names parameters the controller cannot use.
+    /// The object's `GatewayClass` names parameters the controller cannot use.
     pub const INVALID_PARAMETERS: &str = "InvalidParameters";
     /// The listener asks for something the controller does not support.
     pub const UNSUPPORTED_VALUE: &str = "UnsupportedValue";
@@ -64,7 +62,7 @@ pub mod reasons {
     pub const INVALID_CA_CERTIFICATE_REF: &str = "InvalidCACertificateRef";
     /// A frontend CA certificate reference names an unsupported group or kind.
     pub const INVALID_CA_CERTIFICATE_KIND: &str = "InvalidCACertificateKind";
-    /// No valid CA certificate was resolved for a `BackendTLSPolicy`.
+    /// No valid CA certificate resolved for a `BackendTLSPolicy` or for frontend client validation.
     pub const NO_VALID_CA_CERTIFICATE: &str = "NoValidCACertificate";
 }
 
