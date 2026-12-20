@@ -1895,4 +1895,92 @@ mod tests {
         assert!(data.ends_with(",,1724"), "{data}");
         assert_eq!(header.split(',').count(), data.split(',').count());
     }
+
+    #[tokio::test]
+    async fn replaying_against_a_realistic_http_mock_reads_usage_and_joins_admin_records() {
+        let cfg = Arc::new(mock_worker::config::Config {
+            realistic: true,
+            output_tokens: 2,
+            engine: mock_worker::engine::EngineParams {
+                timing: mock_worker::engine::TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..mock_worker::engine::EngineParams::default()
+            },
+            ..mock_worker::config::Config::default()
+        });
+        let worker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (worker_addr, admin_addr) = (worker.local_addr().unwrap(), admin.local_addr().unwrap());
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut servers: JoinSet<()> = JoinSet::new();
+        let (mut w_stop, mut a_stop) = (stop_rx.clone(), stop_rx);
+        servers.spawn(mock_worker::http::serve_with_listener_until(
+            Arc::clone(&cfg),
+            worker,
+            async move {
+                let _ = w_stop.wait_for(|&done| done).await;
+            },
+        ));
+        servers.spawn(mock_worker::admin::serve_with_listener_until(
+            cfg,
+            admin,
+            async move {
+                let _ = a_stop.wait_for(|&done| done).await;
+            },
+        ));
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let url = format!("http://{worker_addr}/v1/chat/completions");
+        let row = TraceRow {
+            timestamp: 0,
+            input_length: 32,
+            output_length: 2,
+            hash_ids: vec![1, 2],
+        };
+        let prompt = prompt_for(&row, 7, 16);
+        let mut results = Vec::new();
+        for row_index in 0..2 {
+            results.push(
+                run_one(Job {
+                    client: client.clone(),
+                    url: url.clone(),
+                    model: "mock-model".to_string(),
+                    row_index,
+                    trace_row: row_index,
+                    row: row.clone(),
+                    body_prompt: prompt.clone(),
+                    max_output: 2,
+                    sent_at_ms: 0.0,
+                    chat_template_kwargs: None,
+                })
+                .await,
+            );
+        }
+        let by_id: HashMap<String, AdminRecord> =
+            fetch_admin_records(&client, &format!("http://{admin_addr}"))
+                .await
+                .expect("admin records")
+                .into_iter()
+                .map(|r| (r.request_id.clone(), r))
+                .collect();
+        let _ = stop_tx.send(true);
+        while let Some(joined) = servers.join_next().await {
+            joined.expect("server stopped");
+        }
+
+        for (res, cached) in [(&results[0], 0u32), (&results[1], 16)] {
+            assert_eq!(res.status, "ok");
+            assert_eq!(
+                (res.prompt_tokens, res.completion_tokens, res.cached_tokens),
+                (32, 2, cached)
+            );
+            assert_eq!(by_id[&res.request_id].cached_tokens, cached);
+        }
+        assert_ne!(results[0].request_id, results[1].request_id);
+        assert_ne!(results[0].request_id, "chatcmpl-mock");
+    }
 }

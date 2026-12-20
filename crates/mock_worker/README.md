@@ -22,7 +22,11 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`)
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); with
+  `stream_options.include_usage: true` a final chunk with empty `choices` and
+  `usage` precedes `[DONE]` (matching the non-streaming counts, including
+  `prompt_tokens_details.cached_tokens` in realistic mode), and realistic
+  responses carry the per-request `id` recorded by `GET /admin/requests`
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)

@@ -247,6 +247,22 @@ enum Endpoint {
     Completions,
 }
 
+impl Endpoint {
+    fn mock_id(self) -> &'static str {
+        match self {
+            Endpoint::Chat => "chatcmpl-mock",
+            Endpoint::Completions => "cmpl-mock",
+        }
+    }
+
+    fn stream_object(self) -> &'static str {
+        match self {
+            Endpoint::Chat => "chat.completion.chunk",
+            Endpoint::Completions => "text_completion",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Route {
     Chat,
@@ -562,6 +578,7 @@ fn incoming(state: &AppState, parsed: Value) -> Result<Incoming, Response> {
 }
 
 struct Submitted {
+    request_id: String,
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     cut: Option<(u32, u16, Arc<AtomicU64>)>,
     prompt_tokens: u32,
@@ -601,13 +618,14 @@ async fn submit_realistic(
     let (tx, rx) = mpsc::unbounded_channel();
     request.admit();
     engine.submit(NewRequest {
-        request_id,
+        request_id: request_id.clone(),
         prompt_token_ids: prompt_ids,
         max_new,
         choice: 0,
         events: tx,
     });
     Ok(Submitted {
+        request_id,
         rx,
         cut,
         prompt_tokens,
@@ -678,8 +696,10 @@ async fn completion_response(
         Err(why) => return (StatusCode::PRECONDITION_FAILED, why).into_response(),
     }
 
+    let include_usage = wants_usage(&parsed);
     if let Some(engine) = &state.engine {
         let Submitted {
+            request_id,
             rx,
             cut,
             prompt_tokens,
@@ -689,15 +709,23 @@ async fn completion_response(
         };
         let model = state.cfg.model_id.clone();
         return if stream_requested {
-            Sse::new(realistic_frames(rx, model, endpoint, cut)).into_response()
+            Sse::new(realistic_frames(
+                rx,
+                request_id,
+                model,
+                endpoint,
+                include_usage,
+                cut,
+            ))
+            .into_response()
         } else {
-            realistic_completion(rx, model, prompt_tokens, endpoint, cut).await
+            realistic_completion(rx, request_id, model, prompt_tokens, endpoint, cut).await
         };
     }
 
     request.admit_canned().await;
     if stream_requested {
-        canned_stream(route, &state.cfg).into_response()
+        canned_stream(route, &state.cfg, include_usage).into_response()
     } else {
         Json(canned_answer(route, &state.cfg)).into_response()
     }
@@ -755,6 +783,7 @@ async fn handle_messages(
             rx,
             cut,
             prompt_tokens,
+            ..
         } = match submit_realistic(engine, &parsed, prompt_ids, request).await {
             Ok(submitted) => submitted,
             Err(refused) => return refused,
@@ -1083,12 +1112,16 @@ fn messages_realistic_frames(
     )
 }
 
-fn canned_answer(route: Route, cfg: &Config) -> Value {
-    let usage = json!({
+fn canned_usage(cfg: &Config) -> Value {
+    json!({
         "prompt_tokens": 1,
         "completion_tokens": cfg.output_tokens,
         "total_tokens": u64::from(cfg.output_tokens) + 1,
-    });
+    })
+}
+
+fn canned_answer(route: Route, cfg: &Config) -> Value {
+    let usage = canned_usage(cfg);
     match route {
         Route::Chat => json!({
             "id": "chatcmpl-mock",
@@ -1132,7 +1165,11 @@ fn canned_answer(route: Route, cfg: &Config) -> Value {
     }
 }
 
-fn canned_stream(route: Route, cfg: &Config) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+fn canned_stream(
+    route: Route,
+    cfg: &Config,
+    include_usage: bool,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
     match route {
         Route::Generate => {
@@ -1142,16 +1179,28 @@ fn canned_stream(route: Route, cfg: &Config) -> Sse<impl Stream<Item = Result<Ev
         }
         Route::Chat | Route::Completions => {
             let endpoint = route.endpoint();
+            let id = endpoint.mock_id();
             for _ in 0..cfg.output_tokens {
-                let frame = token_chunk(endpoint, &cfg.model_id);
+                let frame = token_chunk(endpoint, id, &cfg.model_id);
                 events.push(Ok(Event::default().data(frame.to_string())));
             }
-            let frame = final_chunk(endpoint, &cfg.model_id);
+            let frame = final_chunk(endpoint, id, &cfg.model_id);
             events.push(Ok(Event::default().data(frame.to_string())));
+            if include_usage {
+                let frame = usage_chunk(endpoint, id, &cfg.model_id, canned_usage(cfg));
+                events.push(Ok(Event::default().data(frame.to_string())));
+            }
         }
     }
     events.push(Ok(Event::default().data("[DONE]")));
     Sse::new(stream::iter(events))
+}
+
+fn wants_usage(request: &Value) -> bool {
+    request
+        .pointer("/stream_options/include_usage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn wants_logprobs(endpoint: Endpoint, request: &Value) -> bool {
@@ -1243,11 +1292,7 @@ async fn scripted_response(
     let usage = scripted_usage(&answers, prompt_len);
     let model = cfg.model_id.clone();
     if stream {
-        let include_usage = request
-            .pointer("/stream_options/include_usage")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let usage = include_usage.then_some(usage);
+        let usage = wants_usage(request).then_some(usage);
         return Sse::new(scripted_frames(
             endpoint,
             model,
@@ -1468,8 +1513,19 @@ fn injected_error(status: u16) -> Response {
         .into_response()
 }
 
+fn realistic_usage(prompt_tokens: u32, completion_tokens: u32, cached_tokens: u32) -> Value {
+    json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": u64::from(prompt_tokens) + u64::from(completion_tokens),
+        "cached_tokens": cached_tokens,
+        "prompt_tokens_details": { "cached_tokens": cached_tokens },
+    })
+}
+
 async fn realistic_completion(
     mut rx: mpsc::UnboundedReceiver<engine::GenEvent>,
+    request_id: String,
     model: String,
     prompt_tokens: u32,
     endpoint: Endpoint,
@@ -1498,16 +1554,10 @@ async fn realistic_completion(
             }
         }
     }
-    let usage = json!({
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-        "cached_tokens": cached_tokens,
-        "prompt_tokens_details": { "cached_tokens": cached_tokens },
-    });
+    let usage = realistic_usage(prompt_tokens, completion_tokens, cached_tokens);
     let body = match endpoint {
         Endpoint::Chat => json!({
-            "id": "chatcmpl-mock",
+            "id": request_id,
             "object": "chat.completion",
             "created": 0,
             "model": model,
@@ -1519,7 +1569,7 @@ async fn realistic_completion(
             "usage": usage,
         }),
         Endpoint::Completions => json!({
-            "id": "cmpl-mock",
+            "id": request_id,
             "object": "text_completion",
             "created": 0,
             "model": model,
@@ -1536,36 +1586,29 @@ async fn realistic_completion(
 
 fn realistic_frames(
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
+    request_id: String,
     model: String,
     endpoint: Endpoint,
+    include_usage: bool,
     cut: Option<(u32, u16, Arc<AtomicU64>)>,
 ) -> impl Stream<Item = Result<Event, io::Error>> {
     enum St {
         Active {
             rx: mpsc::UnboundedReceiver<engine::GenEvent>,
-            model: String,
-            endpoint: Endpoint,
             served: u32,
             cut: Option<(u32, u16, Arc<AtomicU64>)>,
         },
+        Usage(Value),
         Closing,
         Ended,
     }
 
     stream::unfold(
-        St::Active {
-            rx,
-            model,
-            endpoint,
-            served: 0,
-            cut,
-        },
-        |st| async move {
-            match st {
+        (St::Active { rx, served: 0, cut }, request_id, model),
+        move |(st, request_id, model)| async move {
+            let (item, next) = match st {
                 St::Active {
                     mut rx,
-                    model,
-                    endpoint,
                     served,
                     cut,
                 } => match rx.recv().await {
@@ -1573,67 +1616,85 @@ fn realistic_frames(
                         if let Some((after, status, cut_total)) = &cut {
                             if served >= *after {
                                 cut_total.fetch_add(1, Ordering::Relaxed);
-                                let cut = io::Error::other(format!("injected {status}"));
-                                return Some((Err(cut), St::Ended));
+                                let err = io::Error::other(format!("injected {status}"));
+                                return Some((Err(err), (St::Ended, request_id, model)));
                             }
                         }
-                        let frame = token_chunk(endpoint, &model);
-                        Some((
-                            Ok(Event::default().data(frame.to_string())),
+                        let frame = token_chunk(endpoint, &request_id, &model);
+                        (
+                            Event::default().data(frame.to_string()),
                             St::Active {
                                 rx,
-                                model,
-                                endpoint,
                                 served: served + 1,
                                 cut,
                             },
-                        ))
+                        )
                     }
-                    Some(engine::GenEvent::Done { .. }) => {
-                        let frame = final_chunk(endpoint, &model);
-                        Some((Ok(Event::default().data(frame.to_string())), St::Closing))
+                    Some(engine::GenEvent::Done {
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                        ..
+                    }) => {
+                        let frame = final_chunk(endpoint, &request_id, &model);
+                        let next = if include_usage {
+                            let usage =
+                                realistic_usage(prompt_tokens, completion_tokens, cached_tokens);
+                            St::Usage(usage_chunk(endpoint, &request_id, &model, usage))
+                        } else {
+                            St::Closing
+                        };
+                        (Event::default().data(frame.to_string()), next)
                     }
-                    None => None,
+                    None => return None,
                 },
-                St::Closing => Some((Ok(Event::default().data("[DONE]")), St::Ended)),
-                St::Ended => None,
-            }
+                St::Usage(frame) => (Event::default().data(frame.to_string()), St::Closing),
+                St::Closing => (Event::default().data("[DONE]"), St::Ended),
+                St::Ended => return None,
+            };
+            Some((Ok(item), (next, request_id, model)))
         },
     )
 }
 
-fn token_chunk(endpoint: Endpoint, model: &str) -> Value {
-    match endpoint {
-        Endpoint::Chat => json!({
-            "id": "chatcmpl-mock",
-            "object": "chat.completion.chunk",
-            "model": model,
-            "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": null}],
-        }),
-        Endpoint::Completions => json!({
-            "id": "cmpl-mock",
-            "object": "text_completion",
-            "model": model,
-            "choices": [{"index": 0, "text": "x", "finish_reason": null}],
-        }),
+fn stream_chunk(
+    endpoint: Endpoint,
+    id: &str,
+    model: &str,
+    choices: Value,
+    usage: Option<Value>,
+) -> Value {
+    let mut chunk = json!({
+        "id": id,
+        "object": endpoint.stream_object(),
+        "created": 0,
+        "model": model,
+        "choices": choices,
+    });
+    if let Some(usage) = usage {
+        chunk["usage"] = usage;
     }
+    chunk
 }
 
-fn final_chunk(endpoint: Endpoint, model: &str) -> Value {
-    match endpoint {
-        Endpoint::Chat => json!({
-            "id": "chatcmpl-mock",
-            "object": "chat.completion.chunk",
-            "model": model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        }),
-        Endpoint::Completions => json!({
-            "id": "cmpl-mock",
-            "object": "text_completion",
-            "model": model,
-            "choices": [{"index": 0, "text": "", "finish_reason": "stop"}],
-        }),
-    }
+fn token_chunk(endpoint: Endpoint, id: &str, model: &str) -> Value {
+    let choice = match endpoint {
+        Endpoint::Chat => json!({"index": 0, "delta": {"content": "x"}, "finish_reason": null}),
+        Endpoint::Completions => json!({"index": 0, "text": "x", "finish_reason": null}),
+    };
+    stream_chunk(endpoint, id, model, json!([choice]), None)
+}
+
+fn final_chunk(endpoint: Endpoint, id: &str, model: &str) -> Value {
+    let choice = match endpoint {
+        Endpoint::Chat => json!({"index": 0, "delta": {}, "finish_reason": "stop"}),
+        Endpoint::Completions => json!({"index": 0, "text": "", "finish_reason": "stop"}),
+    };
+    stream_chunk(endpoint, id, model, json!([choice]), None)
+}
+
+fn usage_chunk(endpoint: Endpoint, id: &str, model: &str, usage: Value) -> Value {
+    stream_chunk(endpoint, id, model, json!([]), Some(usage))
 }
 
 fn extract_prompt_text(v: &Value) -> String {
@@ -1967,8 +2028,10 @@ mod tests {
         let cuts = Arc::new(AtomicU64::new(0));
         let frames: Vec<Result<Event, io::Error>> = realistic_frames(
             rx,
+            "mock-http-0".to_string(),
             "m".to_string(),
             Endpoint::Chat,
+            false,
             Some((1, 502, Arc::clone(&cuts))),
         )
         .collect()
@@ -1992,8 +2055,10 @@ mod tests {
         let cuts = Arc::new(AtomicU64::new(0));
         let frames: Vec<Result<Event, io::Error>> = realistic_frames(
             rx,
+            "mock-http-0".to_string(),
             "m".to_string(),
             Endpoint::Chat,
+            false,
             Some((5, 502, Arc::clone(&cuts))),
         )
         .collect()
@@ -2014,6 +2079,7 @@ mod tests {
         let cuts = Arc::new(AtomicU64::new(0));
         let response = realistic_completion(
             rx,
+            "mock-http-0".to_string(),
             "m".to_string(),
             3,
             Endpoint::Chat,
@@ -2715,5 +2781,175 @@ mod tests {
             .await
             .expect("the server stops at its shutdown")
             .expect("the server task");
+    }
+
+    fn realistic_state(name: &str, output_tokens: u32) -> Arc<AppState> {
+        script::register(name);
+        let cfg = Arc::new(Config {
+            realistic: true,
+            output_tokens,
+            engine: engine::EngineParams {
+                block_size: 16,
+                prefix_cache: true,
+                timing: engine::TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..engine::EngineParams::default()
+            },
+            ..Config::default()
+        });
+        let mut state = AppState::new(Arc::clone(&cfg), name, None);
+        state.engine = Some(Engine::spawn_named(
+            cfg.engine_for(name),
+            name.to_string(),
+            true,
+        ));
+        Arc::new(state)
+    }
+
+    fn sse_chunks(body: &str) -> Vec<Value> {
+        let frames: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(frames.last().copied(), Some("[DONE]"), "{body}");
+        frames[..frames.len() - 1]
+            .iter()
+            .map(|frame| serde_json::from_str(frame).expect("chunk json"))
+            .collect()
+    }
+
+    fn stream_id(chunks: &[Value]) -> String {
+        let id = chunks[0]["id"].as_str().expect("chunk id").to_string();
+        assert!(!id.is_empty());
+        assert!(
+            chunks.iter().all(|c| c["id"].as_str() == Some(id.as_str())),
+            "every chunk carries the same id: {chunks:?}"
+        );
+        id
+    }
+
+    #[tokio::test]
+    async fn a_streamed_realistic_chat_reports_usage_matching_non_streaming_including_cache_hits() {
+        let state = realistic_state("http:realistic-usage-test", 3);
+        let prompt = (0..32)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let post = |route, body: Value| {
+            let state = Arc::clone(&state);
+            async move { text_of(handle(route, state, Bytes::from(body.to_string())).await).await }
+        };
+        let chat = |stream: bool| {
+            json!({"model": "mock-model", "messages": [{"role": "user", "content": prompt}],
+                   "stream": stream, "stream_options": {"include_usage": true}})
+        };
+
+        let cold = sse_chunks(&post(Route::Chat, chat(true)).await);
+        assert_eq!(cold.len(), 5, "3 tokens, finish, usage: {cold:?}");
+        let id1 = stream_id(&cold);
+        assert_ne!(id1, "chatcmpl-mock");
+        assert!(cold[..4].iter().all(|c| c.get("usage").is_none()));
+        assert_eq!(cold[4]["object"], "chat.completion.chunk");
+        assert_eq!(cold[4]["choices"], json!([]));
+        assert_eq!(
+            cold[4]["usage"],
+            json!({"prompt_tokens": 32, "completion_tokens": 3, "total_tokens": 35,
+                   "cached_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}})
+        );
+
+        let warm = sse_chunks(&post(Route::Chat, chat(true)).await);
+        assert_eq!(warm.len(), 5);
+        let id2 = stream_id(&warm);
+        assert_ne!(id2, id1);
+        assert_eq!(warm[4]["choices"], json!([]));
+        assert_eq!(
+            warm[4]["usage"]["prompt_tokens_details"]["cached_tokens"],
+            16
+        );
+
+        let whole: Value = serde_json::from_str(&post(Route::Chat, chat(false)).await).unwrap();
+        let id3 = whole["id"].as_str().unwrap().to_string();
+        assert!(id3 != id1 && id3 != id2);
+        assert_eq!(warm[4]["usage"], whole["usage"]);
+
+        let cmpl = sse_chunks(
+            &post(
+                Route::Completions,
+                json!({"model": "mock-model", "prompt": prompt, "stream": true,
+                       "stream_options": {"include_usage": true}}),
+            )
+            .await,
+        );
+        assert_eq!(cmpl.len(), 5);
+        let id4 = stream_id(&cmpl);
+        assert_ne!(id4, id3);
+        assert_eq!(cmpl[4]["object"], "text_completion");
+        assert_eq!(cmpl[4]["choices"], json!([]));
+        assert_eq!(cmpl[4]["usage"], whole["usage"]);
+
+        let records = engine::records_since(0, 100_000);
+        for (id, cached) in [(&id1, 0), (&id2, 16), (&id3, 16), (&id4, 16)] {
+            let rec = records
+                .iter()
+                .find(|r| &r.request_id == id)
+                .unwrap_or_else(|| panic!("{id} missing from /admin/requests"));
+            assert_eq!((rec.prompt_tokens, rec.cached_tokens), (32, cached), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_realistic_chat_omits_usage_unless_requested() {
+        let state = realistic_state("http:realistic-no-usage-test", 2);
+        let send = |body: Value| {
+            let state = Arc::clone(&state);
+            async move {
+                sse_chunks(
+                    &text_of(handle(Route::Chat, state, Bytes::from(body.to_string())).await).await,
+                )
+            }
+        };
+        let a =
+            send(json!({"messages": [{"role": "user", "content": "hi"}], "stream": true})).await;
+        let b = send(
+            json!({"messages": [{"role": "user", "content": "hi"}], "stream": true,
+                            "stream_options": {"include_usage": false}}),
+        )
+        .await;
+        for chunks in [&a, &b] {
+            assert_eq!(chunks.len(), 3, "2 tokens and finish, no usage: {chunks:?}");
+            assert!(chunks.iter().all(|c| c.get("usage").is_none()));
+        }
+        let (id_a, id_b) = (stream_id(&a), stream_id(&b));
+        assert_ne!(id_a, id_b);
+        let records = engine::records_since(0, 100_000);
+        assert!(records.iter().any(|r| r.request_id == id_a));
+        assert!(records.iter().any(|r| r.request_id == id_b));
+    }
+
+    #[tokio::test]
+    async fn a_canned_stream_reports_usage_only_when_requested() {
+        let state = state_of(None, None, "http:canned-usage-test");
+        for route in [Route::Chat, Route::Completions] {
+            let without = Bytes::from(json!({"prompt": "hi", "stream": true}).to_string());
+            let chunks =
+                sse_chunks(&text_of(handle(route, Arc::clone(&state), without).await).await);
+            assert_eq!(chunks.len(), 3);
+            assert!(chunks.iter().all(|c| c.get("usage").is_none()));
+
+            let with = Bytes::from(
+                json!({"prompt": "hi", "stream": true, "stream_options": {"include_usage": true}})
+                    .to_string(),
+            );
+            let chunks = sse_chunks(&text_of(handle(route, Arc::clone(&state), with).await).await);
+            assert_eq!(chunks.len(), 4);
+            assert_eq!(chunks[3]["choices"], json!([]));
+            assert_eq!(
+                chunks[3]["usage"],
+                canned_answer(route, &state.cfg)["usage"]
+            );
+        }
     }
 }
