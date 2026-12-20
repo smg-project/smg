@@ -1188,6 +1188,18 @@ pub trait GrpcSendPolicy: Send + Sync {
     fn check(&self) -> Result<(), &'static str>;
 }
 
+/// Source attached to a `tonic::Status` when a [`GrpcSendPolicy`] refuses a call before send.
+#[derive(Debug, Clone, Copy)]
+pub struct GrpcPolicyRefusal(pub &'static str);
+
+impl std::fmt::Display for GrpcPolicyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for GrpcPolicyRefusal {}
+
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]

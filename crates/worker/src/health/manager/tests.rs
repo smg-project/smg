@@ -3987,6 +3987,7 @@ struct FlushedEngine {
     flushes: Arc<AtomicUsize>,
     timed_out: usize,
     unavailable: bool,
+    policy_refused: bool,
     unauthenticated: bool,
     gate: Option<Arc<FlushGate>>,
 }
@@ -4029,6 +4030,11 @@ impl EngineConnection for FlushedEngine {
             gate.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
         let n = self.flushes.fetch_add(1, Ordering::SeqCst);
+        if self.policy_refused {
+            let mut status = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+            status.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
+            return Err(status);
+        }
         if self.unavailable {
             return Err(tonic::Status::unavailable("keep-alive timed out"));
         }
@@ -4612,10 +4618,11 @@ async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_ran
     };
     let healthy = FlushedEngine::default();
     let unavail_reg = WorkerRegistry::new();
-    for (rank, engine) in [(0, &unavail), (1, &healthy)] {
+    for (rank, engine, key) in [(0, &unavail, "key-0"), (1, &healthy, "key-1")] {
         let worker = BasicWorkerBuilder::new("grpc://terminal-unavail:9000")
             .connection_mode(ConnectionMode::Grpc)
             .dp_config(rank, 2)
+            .api_key(key)
             .engine_connection(engine.clone())
             .build();
         unavail_reg.register(Arc::new(worker)).unwrap();
@@ -4805,6 +4812,123 @@ async fn an_http_dp_engine_falls_back_past_a_rank_builder_error() {
     );
     flushed.sort();
     assert_eq!(flushed, [format!("{base}@0"), format!("{base}@1")]);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
+    #[derive(Debug)]
+    struct RuntimeCheckingConnector(FlushedEngine);
+    #[async_trait]
+    impl EngineConnector for RuntimeCheckingConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            match runtime {
+                RuntimeType::Sglang => Ok(Arc::new(self.0.clone())),
+                other => Err(format!("Unknown runtime type: {other}")),
+            }
+        }
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let engine = FlushedEngine::default();
+    let connector = Arc::new(RuntimeCheckingConnector(engine.clone())) as Arc<dyn EngineConnector>;
+    let registry = WorkerRegistry::new();
+    for (rank, runtime) in [(0, RuntimeType::Unspecified), (1, RuntimeType::Sglang)] {
+        let worker = BasicWorkerBuilder::new("grpc://rt-mismatch:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(runtime)
+            .dp_config(rank, 2)
+            .engine_connector(Arc::clone(&connector))
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        engine.flushes(),
+        1,
+        "unsupported runtime on rank 0 must fall back to rank 1"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        ["grpc://rt-mismatch:9000@0", "grpc://rt-mismatch:9000@1"]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_grpc_dp_engine_falls_back_past_a_local_policy_refusal() {
+    let refused = FlushedEngine {
+        policy_refused: true,
+        ..Default::default()
+    };
+    let permitted = FlushedEngine::default();
+    let registry = WorkerRegistry::new();
+    for (rank, engine, key) in [(0, &refused, "key-0"), (1, &permitted, "key-1")] {
+        let worker = BasicWorkerBuilder::new("grpc://policy-refused:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key(key)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        (refused.flushes(), permitted.flushes()),
+        (1, 1),
+        "local GrpcPolicyRefusal on rank 0 must fall back to permitted rank 1"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        [
+            "grpc://policy-refused:9000@0",
+            "grpc://policy-refused:9000@1"
+        ]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_grpc_dp_engine_falls_back_across_independently_authenticated_prebuilt_channels() {
+    let unauth = FlushedEngine {
+        unauthenticated: true,
+        ..Default::default()
+    };
+    let valid = FlushedEngine::default();
+    let registry = WorkerRegistry::new();
+    for (rank, engine) in [(0, &unauth), (1, &valid)] {
+        let worker = BasicWorkerBuilder::new("grpc://prebuilt-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        (unauth.flushes(), valid.flushes()),
+        (1, 1),
+        "prebuilt channels with api_key == None must not suppress a valid sibling channel"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        ["grpc://prebuilt-auth:9000@0", "grpc://prebuilt-auth:9000@1"]
+    );
     assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
 

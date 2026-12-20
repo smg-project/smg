@@ -26,7 +26,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     connection::{
-        engine::{AdminAnswer, NO_ENGINE_CONNECTOR},
+        engine::{AdminAnswer, EngineConnection, EngineConnector, NO_ENGINE_CONNECTOR},
         engine_admin::{
             self, admin_backend_client, admin_grpc_result, admin_http_post_classified,
             no_backend_client, AdminHttpPostError, FLUSH_HTTP_TIMEOUT,
@@ -40,7 +40,7 @@ use crate::{
     identity::{
         basic::{
             is_tls_policy_current, try_http_client, ConnectionMode, RuntimeType, Worker,
-            WorkerType, WorkerTypeExt,
+            WorkerType, WorkerTypeExt, GRPC_CONNECT_FAILED,
         },
         endpoint::{grpc_base_url, Endpoint},
         error::{WorkerError, WorkerResult},
@@ -60,9 +60,9 @@ use crate::{
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
     worker::{
-        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, HealthCheckConfig,
-        LoadReportSource, ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse,
-        WorkerStatus,
+        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, GrpcPolicyRefusal,
+        HealthCheckConfig, LoadReportSource, ProfileOptions, ProfileResult, SchedulerLoadSnapshot,
+        WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -1945,18 +1945,54 @@ impl WorkerManager {
         (Vec::new(), per_rank)
     }
 
+    fn is_grpc_policy_refusal(status: &tonic::Status) -> bool {
+        let mut source = std::error::Error::source(status);
+        while let Some(err) = source {
+            if err.is::<GrpcPolicyRefusal>() {
+                return true;
+            }
+            source = err.source();
+        }
+        false
+    }
+
     async fn flush_grpc_group(mut members: Vec<Arc<dyn Worker>>) -> FlushOutcome {
         // Try already-connected ranks first so an unready rank never triggers an extra dial.
         members.sort_by_key(|w| (w.engine_connection_if_initialized().is_none(), w.dp_rank()));
         let pairs = Self::flush_pairs(&members);
         let mut per_rank = Vec::with_capacity(members.len());
-        let mut tried_auth: Vec<(Option<String>, tonic::Status)> = Vec::new();
+        let mut tried_dials: Vec<(Arc<dyn EngineConnector>, RuntimeType, String)> = Vec::new();
+        let mut tried_auth_clients: Vec<(Arc<dyn EngineConnection>, tonic::Status)> = Vec::new();
+        let mut tried_auth_dials: Vec<(Arc<dyn EngineConnector>, Option<String>, tonic::Status)> =
+            Vec::new();
         for (worker, (redacted, raw)) in members.into_iter().zip(pairs.iter()) {
+            let was_uninitialized = worker.engine_connection_if_initialized().is_none();
+            let connector = worker.engine_connector();
+            let runtime = worker.metadata().spec.runtime_type;
             let api_key = worker.api_key().cloned();
-            if let Some((_, prior_status)) = tried_auth.iter().find(|(k, _)| *k == api_key) {
-                let err = engine_admin::failed(raw, "flush_cache", prior_status.to_string());
-                per_rank.push((redacted.clone(), err.to_string()));
-                continue;
+            if was_uninitialized {
+                if let Some(ref conn) = connector {
+                    if let Some((_, _, prior_reason)) = tried_dials
+                        .iter()
+                        .find(|(c, rt, _)| Arc::ptr_eq(c, conn) && *rt == runtime)
+                    {
+                        let err = WorkerError::ConnectionFailed {
+                            url: raw.clone(),
+                            reason: prior_reason.clone(),
+                        };
+                        per_rank.push((redacted.clone(), err.to_string()));
+                        continue;
+                    }
+                    if let Some((_, _, prior_status)) = tried_auth_dials
+                        .iter()
+                        .find(|(c, k, _)| Arc::ptr_eq(c, conn) && *k == api_key)
+                    {
+                        let err =
+                            engine_admin::failed(raw, "flush_cache", prior_status.to_string());
+                        per_rank.push((redacted.clone(), err.to_string()));
+                        continue;
+                    }
+                }
             }
             let client = match worker
                 .engine_connection()
@@ -1964,37 +2000,48 @@ impl WorkerManager {
                 .and_then(|c| admin_backend_client(raw, "flush_cache", c))
             {
                 Ok(c) => c,
-                Err(WorkerError::ConnectionFailed { reason, .. })
-                    if reason.starts_with("Failed to connect to gRPC server: ")
-                        && !reason.contains(NO_ENGINE_CONNECTOR) =>
-                {
-                    Self::log_dropped_rank_errors(&per_rank);
-                    let failed = pairs
-                        .into_iter()
-                        .map(|(r, k)| {
-                            let err = WorkerError::ConnectionFailed {
-                                url: k,
-                                reason: reason.clone(),
-                            };
-                            (r, err.to_string())
-                        })
-                        .collect();
-                    return (Vec::new(), failed);
-                }
                 Err(e) => {
+                    if let WorkerError::ConnectionFailed { ref reason, .. } = e {
+                        if was_uninitialized
+                            && reason.starts_with(GRPC_CONNECT_FAILED)
+                            && !reason.contains(NO_ENGINE_CONNECTOR)
+                        {
+                            if let Some(conn) = connector {
+                                tried_dials.push((conn, runtime, reason.clone()));
+                            }
+                        }
+                    }
                     per_rank.push((redacted.clone(), e.to_string()));
                     continue;
                 }
             };
             drop(worker);
+            if let Some((_, prior_status)) = tried_auth_clients
+                .iter()
+                .find(|(c, _)| Arc::ptr_eq(c, &client))
+            {
+                let err = engine_admin::failed(raw, "flush_cache", prior_status.to_string());
+                per_rank.push((redacted.clone(), err.to_string()));
+                continue;
+            }
             let outcome = client.flush_cache(0.0).await;
             if let Err(ref status) = outcome {
+                if Self::is_grpc_policy_refusal(status) {
+                    let err = engine_admin::failed(raw, "flush_cache", status.to_string());
+                    per_rank.push((redacted.clone(), err.to_string()));
+                    continue;
+                }
                 if matches!(
                     status.code(),
                     Code::Unauthenticated | Code::PermissionDenied
                 ) {
                     let err = engine_admin::failed(raw, "flush_cache", status.to_string());
-                    tried_auth.push((api_key, status.clone()));
+                    tried_auth_clients.push((client, status.clone()));
+                    if was_uninitialized {
+                        if let Some(conn) = connector {
+                            tried_auth_dials.push((conn, api_key, status.clone()));
+                        }
+                    }
                     per_rank.push((redacted.clone(), err.to_string()));
                     continue;
                 }
