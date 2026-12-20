@@ -2123,17 +2123,17 @@ mod status_tells {
 
     /// A worker has one routing summary per model plus the fleet's; a state move allocates once
     /// when any live summary sits past the four inline slots. A write attaches each new summary
-    /// before its old one drops, and overflow entries never move back. Behind writes that none of
-    /// its models sees, a 3-model worker alternates allocating and not (4+ models always allocate).
+    /// before its old one drops, and the state move puts it into the slot that frees. So writes
+    /// add nothing to what a 3-model worker allocates (4+ models always allocate).
     #[cfg(feature = "in-process")]
     #[test]
     fn a_status_tell_lists_the_summaries_past_its_states_four_slots() {
         let tell = |models, joins| a_connect_signal_behind(false, models, joins);
         let (three, four) = (tell(3, 0), tell(4, 0));
         assert_eq!(four, three + 1, "four models and the fleet: five summaries");
-        assert_eq!(tell(3, 1), three + 1, "behind one write of the fleet");
-        assert_eq!(tell(3, 2), three, "behind the write after it");
-        assert_eq!(tell(3, 3), three + 1, "behind a third");
+        for joins in 1..=3 {
+            assert_eq!(tell(3, joins), three, "behind {joins} writes of the fleet");
+        }
     }
 }
 

@@ -1,18 +1,23 @@
 use std::{
     collections::HashMap,
     fmt,
+    future::Future,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
 };
 
 use anyhow::{Context, Result};
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry as MapEntry, DashMap};
 use llm_multimodal::{
     registry::{ModelRegistryError, RegistryResult},
     vision::processors::step3_vl::INCLUSIVE_WINDOW_KEY,
     AudioPreProcessor, EncoderDtype, MediaConnector, MediaConnectorConfig, Modality,
     ModelProcessorSpec, ModelRegistry, PreProcessorConfig, TransparencyPolicy, VisionPreProcessor,
 };
+use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::worker::MmProcessingMode;
 use parking_lot::RwLock;
 use smg_worker::{
@@ -363,34 +368,165 @@ impl fmt::Debug for AudioProcessor {
     }
 }
 
+enum ConfigEntry {
+    Cached {
+        config: Arc<MultimodalModelConfig>,
+        load_epoch: Option<u64>,
+    },
+    Loading {
+        epoch: u64,
+        active: usize,
+    },
+}
+
+enum LoadSlot<'a> {
+    Hit(Arc<MultimodalModelConfig>),
+    InFlight(InFlightLoad<'a>),
+}
+
+enum CommitOutcome {
+    Cached,
+    Reused,
+    SkippedEvicted,
+}
+
+struct InFlightLoad<'a> {
+    registry: &'a MultimodalConfigRegistry,
+    tokenizer_id: &'a str,
+    epoch: u64,
+    armed: bool,
+}
+
+impl InFlightLoad<'_> {
+    fn commit(
+        mut self,
+        model_config: Arc<MultimodalModelConfig>,
+    ) -> (Arc<MultimodalModelConfig>, CommitOutcome) {
+        // Check tokenizer liveness outside `entries`'s shard lock so no lock nesting exists.
+        if !self.registry.is_tokenizer_registered(self.tokenizer_id) {
+            return (model_config, CommitOutcome::SkippedEvicted);
+        }
+        self.armed = false;
+        let Some(mut entry) = self.registry.entries.get_mut(self.tokenizer_id) else {
+            return (model_config, CommitOutcome::SkippedEvicted);
+        };
+        match &mut *entry {
+            ConfigEntry::Loading { epoch, .. } if *epoch == self.epoch => {
+                *entry = ConfigEntry::Cached {
+                    config: Arc::clone(&model_config),
+                    load_epoch: Some(self.epoch),
+                };
+                (model_config, CommitOutcome::Cached)
+            }
+            ConfigEntry::Cached { config, load_epoch } if *load_epoch == Some(self.epoch) => {
+                (Arc::clone(config), CommitOutcome::Reused)
+            }
+            _ => (model_config, CommitOutcome::SkippedEvicted),
+        }
+    }
+}
+
+impl Drop for InFlightLoad<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.registry
+            .entries
+            .remove_if_mut(self.tokenizer_id, |_, entry| match entry {
+                ConfigEntry::Loading { epoch, active } if *epoch == self.epoch => {
+                    *active -= 1;
+                    *active == 0
+                }
+                _ => false,
+            });
+    }
+}
+
 /// Shared cache of multimodal model configuration files keyed by tokenizer UUID.
 ///
 /// Sources of data:
 /// 1. Preloaded from `GetTokenizer` bundles during tokenizer registration.
 /// 2. Lazy-loaded from local disk / HF on first multimodal request.
 pub struct MultimodalConfigRegistry {
-    configs: DashMap<String, Arc<MultimodalModelConfig>>,
+    entries: DashMap<String, ConfigEntry>,
+    next_epoch: AtomicU64,
+    tokenizer_registry: Option<Arc<TokenizerRegistry>>,
 }
 
 impl MultimodalConfigRegistry {
+    /// Build a registry without tokenizer liveness checks, for the worker path and tests.
     pub(crate) fn new() -> Self {
         Self {
-            configs: DashMap::new(),
+            entries: DashMap::new(),
+            next_epoch: AtomicU64::new(1),
+            tokenizer_registry: None,
         }
     }
 
+    pub(crate) fn with_tokenizer_registry(tokenizer_registry: Arc<TokenizerRegistry>) -> Self {
+        Self {
+            entries: DashMap::new(),
+            next_epoch: AtomicU64::new(1),
+            tokenizer_registry: Some(tokenizer_registry),
+        }
+    }
+
+    fn is_tokenizer_registered(&self, tokenizer_id: &str) -> bool {
+        self.tokenizer_registry
+            .as_ref()
+            .is_none_or(|registry| registry.contains_id(tokenizer_id))
+    }
+
     pub(crate) fn get(&self, tokenizer_id: &str) -> Option<Arc<MultimodalModelConfig>> {
-        self.configs.get(tokenizer_id).map(|r| r.clone())
+        match self.entries.get(tokenizer_id).as_deref() {
+            Some(ConfigEntry::Cached { config, .. }) => Some(Arc::clone(config)),
+            Some(ConfigEntry::Loading { .. }) | None => None,
+        }
     }
 
     pub(crate) fn insert(&self, tokenizer_id: String, config: Arc<MultimodalModelConfig>) {
-        self.configs.insert(tokenizer_id, config);
+        self.entries.insert(
+            tokenizer_id,
+            ConfigEntry::Cached {
+                config,
+                load_epoch: None,
+            },
+        );
     }
 
     /// Drop the cached config for a tokenizer. Called when a tokenizer is removed so stale
     /// entries do not accumulate: tokenizer IDs are regenerated on each registration.
+    /// Callers take the tokenizer out of the attached `TokenizerRegistry` first: a load begun
+    /// between the two removals would pass `commit`'s liveness check and cache an orphan.
     pub(crate) fn remove(&self, tokenizer_id: &str) -> Option<Arc<MultimodalModelConfig>> {
-        self.configs.remove(tokenizer_id).map(|(_, v)| v)
+        match self.entries.remove(tokenizer_id) {
+            Some((_, ConfigEntry::Cached { config, .. })) => Some(config),
+            Some((_, ConfigEntry::Loading { .. })) | None => None,
+        }
+    }
+
+    fn begin_load<'a>(&'a self, tokenizer_id: &'a str) -> LoadSlot<'a> {
+        let epoch = match self.entries.entry(tokenizer_id.to_owned()) {
+            MapEntry::Occupied(mut occupied) => match occupied.get_mut() {
+                ConfigEntry::Cached { config, .. } => return LoadSlot::Hit(Arc::clone(config)),
+                ConfigEntry::Loading { epoch, active } => {
+                    *active += 1;
+                    *epoch
+                }
+            },
+            MapEntry::Vacant(vacant) => {
+                let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+                vacant.insert(ConfigEntry::Loading { epoch, active: 1 });
+                epoch
+            }
+        };
+        LoadSlot::InFlight(InFlightLoad {
+            registry: self,
+            tokenizer_id,
+            epoch,
+            armed: true,
+        })
     }
 
     pub(crate) async fn get_or_load(
@@ -403,21 +539,39 @@ impl MultimodalConfigRegistry {
             return Ok(cached);
         }
 
+        // Box the cold miss path off per-request futures so a growing loader
+        // does not bump their jemalloc size class.
+        Box::pin(self.get_or_load_with(tokenizer_id, tokenizer_source, || {
+            llm_multimodal::hub::resolve_model_config_dir(tokenizer_source)
+        }))
+        .await
+    }
+
+    async fn get_or_load_with<F, Fut>(
+        &self,
+        tokenizer_id: &str,
+        tokenizer_source: &str,
+        resolve_dir: F,
+    ) -> Result<Arc<MultimodalModelConfig>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<std::path::PathBuf>>,
+    {
+        let load = match self.begin_load(tokenizer_id) {
+            LoadSlot::Hit(cached) => {
+                debug!(%tokenizer_id, "multimodal config cache hit");
+                return Ok(cached);
+            }
+            LoadSlot::InFlight(load) => load,
+        };
+
         debug!(
             %tokenizer_id,
             %tokenizer_source,
             "multimodal config cache miss, loading"
         );
 
-        // The load runs once per tokenizer and is the largest future this path may await; boxed,
-        // so the per-request futures that may reach a miss carry a pointer to it, not its state
-        // (a jemalloc size class per request on every path, two on Messages, when the loader
-        // grows).
-        let base_dir = Box::pin(llm_multimodal::hub::resolve_model_config_dir(
-            tokenizer_source,
-        ))
-        .await
-        .map_err(|error| {
+        let base_dir = resolve_dir().await.map_err(|error| {
             // This sentence is the client's: the source's path stays in the cause under it, which
             // only the log writes.
             let sentence = if llm_multimodal::hub::LocalSourceWithoutConfig::is(&error) {
@@ -469,10 +623,19 @@ impl MultimodalConfigRegistry {
             video_preprocessor_config,
         ));
 
-        self.configs
-            .insert(tokenizer_id.to_string(), model_config.clone());
-
-        debug!(%tokenizer_id, "multimodal config loaded and cached");
+        let (model_config, outcome) = load.commit(model_config);
+        match outcome {
+            CommitOutcome::Cached => debug!(%tokenizer_id, "multimodal config loaded and cached"),
+            CommitOutcome::Reused => {
+                debug!(%tokenizer_id, "multimodal config loaded; reusing cached entry");
+            }
+            CommitOutcome::SkippedEvicted => {
+                debug!(
+                    %tokenizer_id,
+                    "multimodal config loaded after eviction; skipping cache"
+                );
+            }
+        }
         Ok(model_config)
     }
 }
