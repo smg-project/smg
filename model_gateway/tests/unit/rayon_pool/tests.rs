@@ -1,5 +1,4 @@
-//! Rayon's global pool is the process's and is built once, so a case that builds it runs in a
-//! child of its own: this test binary again, on that one case.
+//! Global rayon pool tests; each runs in a child process so the one-time pool starts fresh.
 
 use std::{
     env, io,
@@ -29,13 +28,10 @@ use crate::{
 const CHILD: &str = "SMG_TEST_RAYON_POOL_CHILD";
 const WAIT: Duration = Duration::from_secs(10);
 
-/// Whether this process is the child that runs `case`. Elsewhere the case runs in one, with
-/// `RAYON_NUM_THREADS` unset, and a failure there fails the caller.
 fn in_its_own_process(case: &str) -> bool {
     in_a_process_stating(case, None)
 }
 
-/// As [`in_its_own_process`], in a child whose `RAYON_NUM_THREADS` is `stated`.
 fn in_a_process_stating(case: &str, stated: Option<&str>) -> bool {
     if env::var_os(CHILD).is_some() {
         return true;
@@ -60,7 +56,6 @@ fn threads(count: usize) -> NonZeroUsize {
     NonZeroUsize::new(count).unwrap()
 }
 
-/// A starter of real threads, and a wait for as many of them to end as it is given.
 fn real_threads() -> (impl Fn(usize, Wait) -> io::Result<()>, impl Fn(usize)) {
     let (ended, ends) = mpsc::channel();
     let start = move |_: usize, wait: Wait| {
@@ -80,7 +75,6 @@ fn real_threads() -> (impl Fn(usize, Wait) -> io::Result<()>, impl Fn(usize)) {
     (start, end)
 }
 
-/// A context assembled by hand builds the pool: a named thread for each worker of its runtime.
 #[test]
 fn a_context_assembled_by_hand_builds_rayons_pool_on_its_runtime() {
     if !in_its_own_process("a_context_assembled_by_hand_builds_rayons_pool_on_its_runtime") {
@@ -113,8 +107,7 @@ fn a_context_assembled_by_hand_builds_rayons_pool_on_its_runtime() {
     assert_eq!(names, named.collect::<Vec<_>>());
 }
 
-/// No `build` follows `from_config` here: its own call would build the pool too, behind the
-/// storage hook that compiles on it.
+/// Skips `.build()` so only `from_config`'s call builds the pool.
 #[test]
 fn from_config_builds_the_pool_itself_with_the_count_rayon_is_stated() {
     let case = "from_config_builds_the_pool_itself_with_the_count_rayon_is_stated";
@@ -133,7 +126,24 @@ fn from_config_builds_the_pool_itself_with_the_count_rayon_is_stated() {
     assert_eq!(names, named.collect::<Vec<_>>());
 }
 
-/// A refused thread ends the threads before it, and rayon hears nothing: the next build succeeds.
+#[test]
+fn from_config_fails_where_rayon_is_stated_more_threads_than_it_takes() {
+    let case = "from_config_fails_where_rayon_is_stated_more_threads_than_it_takes";
+    let above = (rayon::max_num_threads() + 1).to_string();
+    if !in_a_process_stating(case, Some(above.as_str())) {
+        return;
+    }
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let from_config = AppContextBuilder::from_config(RouterConfig::default(), 30, None, None);
+    let failed = runtime.block_on(from_config).err();
+    let capped = |message: &String| message.contains("rayon's pool takes at most");
+    assert!(failed.as_ref().is_some_and(capped), "{failed:?}");
+}
+
 #[test]
 fn a_refused_thread_fails_the_build_and_leaves_the_pool_for_the_next_one() {
     if !in_its_own_process("a_refused_thread_fails_the_build_and_leaves_the_pool_for_the_next_one")
@@ -161,7 +171,6 @@ fn a_refused_thread_fails_the_build_and_leaves_the_pool_for_the_next_one() {
     assert_eq!(rayon::current_num_threads(), 2);
 }
 
-/// Rayon keeps a first use that failed, and answers the gateway's build as it does behind a pool.
 #[test]
 fn a_pool_that_failed_at_an_earlier_first_use_fails_the_start_and_is_not_remembered() {
     let case = "a_pool_that_failed_at_an_earlier_first_use_fails_the_start_and_is_not_remembered";
@@ -174,6 +183,22 @@ fn a_pool_that_failed_at_an_earlier_first_use_fails_the_start_and_is_not_remembe
     refused
         .build_global()
         .expect_err("a first use that is refused its thread");
+    let private = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let (private_build, private_adopt) = private.install(|| {
+        let (start, end) = real_threads();
+        let taken = build_on(threads(1), &start);
+        end(1);
+        (taken, adopt())
+    });
+    let inside = |message: &String| message.contains("inside a rayon worker thread");
+    assert!(
+        private_build.as_ref().is_err_and(inside),
+        "{private_build:?}"
+    );
+    assert!(
+        private_adopt.as_ref().is_err_and(inside),
+        "{private_adopt:?}"
+    );
     assert!(adopt().is_err(), "a pool that runs no job is adopted");
     let (start, end) = real_threads();
     for _ in 0..2 {
@@ -218,7 +243,6 @@ fn a_count_above_rayons_maximum_is_refused_before_a_thread_starts() {
     assert_eq!(build_on(threads(1), &start), Ok(true));
 }
 
-/// The host's word starts no thread, so a host that would be refused one more still starts.
 #[test]
 fn a_hosts_pool_is_adopted_where_every_further_thread_is_refused() {
     if !in_its_own_process("a_hosts_pool_is_adopted_where_every_further_thread_is_refused") {
@@ -232,7 +256,6 @@ fn a_hosts_pool_is_adopted_where_every_further_thread_is_refused() {
     assert_eq!(rayon::current_num_threads(), 2);
 }
 
-/// Without the host's word the build starts its threads to learn of the pool, then lets them end.
 #[test]
 fn a_pool_rayon_held_before_the_start_stays_with_a_warning() {
     if !in_its_own_process("a_pool_rayon_held_before_the_start_stays_with_a_warning") {
@@ -245,7 +268,17 @@ fn a_pool_rayon_held_before_the_start_stays_with_a_warning() {
     assert_eq!(build_on(threads(3), &start), Ok(false));
     end(3);
     assert_eq!(rayon::current_num_threads(), 2);
-    assert!(logs.contain("Rayon pool not built by the gateway"));
+    logs.assert(|lines| {
+        let count = lines
+            .iter()
+            .filter(|line| {
+                line.contains("WARN") && line.contains("Rayon pool not built by the gateway")
+            })
+            .count();
+        (count == 1)
+            .then_some(())
+            .ok_or_else(|| format!("expected one WARN line, got {count}"))
+    });
     let second = build_on(threads(3), |_, _| {
         panic!("a thread starts behind a settled pool")
     });
@@ -253,10 +286,100 @@ fn a_pool_rayon_held_before_the_start_stays_with_a_warning() {
 }
 
 #[test]
+fn adopt_does_not_deadlock_when_the_sole_global_worker_calls_it() {
+    let case = "adopt_does_not_deadlock_when_the_sole_global_worker_calls_it";
+    if !in_its_own_process(case) {
+        return;
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build_global()
+        .expect("a one-thread global pool");
+    let (busy, is_busy) = mpsc::channel();
+    let (go, can_go) = mpsc::channel();
+    let (worker_done, worker_result) = mpsc::channel();
+    rayon::spawn(move || {
+        let _ = busy.send(());
+        let _ = can_go.recv();
+        let _ = worker_done.send(adopt());
+    });
+    is_busy.recv_timeout(WAIT).expect("the sole worker is busy");
+
+    let (entering, entered) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = entering.send(());
+        let _ = done.send(adopt());
+    });
+    entered.recv_timeout(WAIT).expect("caller entered");
+    thread::sleep(Duration::from_millis(100));
+    let _ = go.send(());
+
+    let outside = result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("adopt() deadlocked with the sole global worker");
+    assert_eq!(outside, Ok(()));
+    let inside = worker_result
+        .recv_timeout(WAIT)
+        .expect("the worker finished");
+    assert!(inside.is_err(), "{inside:?}");
+}
+
+#[test]
+fn build_on_does_not_deadlock_when_the_sole_global_worker_calls_it() {
+    let case = "build_on_does_not_deadlock_when_the_sole_global_worker_calls_it";
+    if !in_its_own_process(case) {
+        return;
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build_global()
+        .expect("a one-thread global pool");
+    let (busy, is_busy) = mpsc::channel();
+    let (go, can_go) = mpsc::channel();
+    let (worker_done, worker_result) = mpsc::channel();
+    rayon::spawn(move || {
+        let _ = busy.send(());
+        let _ = can_go.recv();
+        let (start, end) = real_threads();
+        let taken = build_on(threads(1), &start);
+        end(1);
+        let _ = worker_done.send(taken);
+    });
+    is_busy.recv_timeout(WAIT).expect("the sole worker is busy");
+
+    let (started, is_started) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let (start, end) = real_threads();
+        let taken = build_on(threads(1), |index, wait| {
+            let spawned = start(index, wait);
+            let _ = started.send(());
+            spawned
+        });
+        end(1);
+        let _ = done.send(taken);
+    });
+    is_started
+        .recv_timeout(WAIT)
+        .expect("caller spawned waiter");
+    thread::sleep(Duration::from_millis(100));
+    let _ = go.send(());
+
+    let outside = result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("build_on() deadlocked with the sole global worker");
+    assert_eq!(outside, Ok(false));
+    let inside = worker_result
+        .recv_timeout(WAIT)
+        .expect("the worker finished");
+    assert!(inside.is_err(), "{inside:?}");
+}
+
+#[test]
 fn the_pool_takes_rayons_stated_count_else_the_runtimes_up_to_the_cpus() {
     let threads = |stated, workers, cpus| threads_of(stated, workers, cpus).get();
     assert_eq!(threads(None, 6, 8), 6);
-    // A runtime of more workers than CPUs leaves the pool at rayon's own count.
     assert_eq!(threads(None, 600, 8), 8);
     assert_eq!(
         threads(None, usize::MAX, usize::MAX),

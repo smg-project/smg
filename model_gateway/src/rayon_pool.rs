@@ -11,22 +11,23 @@ static SETTLED: Mutex<bool> = Mutex::new(false);
 
 type Wait = Box<dyn FnOnce() + Send>;
 
-/// For a host that built rayon's global pool itself: the gateway keeps that pool and starts no
-/// thread for it. Call it once that pool stands and ahead of the gateway's first context: where
-/// rayon holds no pool yet, the job that this runs is rayon's first use.
+/// Adopts a host-initialized global pool without starting waiters. Call from outside rayon once
+/// that pool stands; if none exists, the probe becomes rayon's first use.
 pub fn adopt() -> Result<(), String> {
+    if *SETTLED.lock() {
+        return Ok(());
+    }
+    let threads = runs_a_job()?;
     let mut settled = SETTLED.lock();
     if !*settled {
-        runs_a_job()?;
-        info!(threads = rayon::current_num_threads(), "Rayon pool adopted");
+        info!(threads, "Rayon pool adopted");
         *settled = true;
     }
     Ok(())
 }
 
-/// Builds the pool once a process: as many threads as `RAYON_NUM_THREADS` states, else one for each
-/// worker of the runtime entered here and no more than one a CPU, which is rayon's own count.
-/// Outside a runtime, and where rayon holds a pool, it builds none.
+/// Builds the global pool once: `RAYON_NUM_THREADS` if set, else runtime workers capped at CPUs.
+/// No-op outside a runtime or once settled.
 pub(crate) fn build() -> Result<(), String> {
     let Ok(runtime) = Handle::try_current() else {
         return Ok(());
@@ -51,16 +52,25 @@ fn threads_of(stated: Option<&str>, workers: usize, cpus: usize) -> NonZeroUsize
     stated.unwrap_or(ours)
 }
 
-/// A pool whose build failed panics at every use, for the life of the process.
-fn runs_a_job() -> Result<(), &'static str> {
-    panic::catch_unwind(|| rayon::scope(|_| ())).map_err(|_| {
+/// Must run outside rayon: inside a worker, `rayon::scope` probes that worker's pool.
+fn runs_a_job() -> Result<usize, &'static str> {
+    if rayon::current_thread_index().is_some() {
+        return Err(
+            "rayon's global pool cannot be verified from inside a rayon worker thread: call from \
+             outside rayon",
+        );
+    }
+    panic::catch_unwind(|| {
+        rayon::scope(|_| ());
+        rayon::current_num_threads()
+    })
+    .map_err(|_| {
         "rayon's global pool runs no job: rayon builds it once a process, and that build failed"
     })
 }
 
-/// Starts every thread before rayon hears of the pool: rayon keeps a thread's refusal for the life
-/// of the process, and one that `start` refuses fails this call alone. `false`: the pool is not
-/// this call's: it was settled before, or rayon held one, which stays once it ran a job.
+/// Starts waiters before rayon sees the pool so spawn refusals stay retryable. Returns `false` if
+/// settled earlier or an existing global pool was verified and kept.
 fn build_on(
     threads: NonZeroUsize,
     mut start: impl FnMut(usize, Wait) -> io::Result<()>,
@@ -96,7 +106,7 @@ fn build_on(
     let mut waiting = waiting.into_iter();
     let taken = ThreadPoolBuilder::new()
         .num_threads(threads.get())
-        .spawn_handler(|worker| {
+        .spawn_handler(move |worker| {
             let handed = waiting.next().and_then(|hand| hand.send(worker).ok());
             handed.ok_or_else(|| io::ErrorKind::BrokenPipe.into())
         })
@@ -105,12 +115,18 @@ fn build_on(
         if error.source().is_some() {
             return Err(format!("rayon's pool handoff failed: {error}"));
         }
-        // Rayon answers so behind a pool and behind a build that failed: a job tells them apart.
+        // Release SETTLED before probing so a global worker waiting on it can run the job.
+        drop(settled);
         runs_a_job().map_err(|failed| format!("{failed} ({error})"))?;
-        warn!(%error, "Rayon pool not built by the gateway: its size is not the gateway's");
+        let mut settled = SETTLED.lock();
+        if !*settled {
+            warn!(%error, "Rayon pool not built by the gateway: its size is not the gateway's");
+            *settled = true;
+        }
+        return Ok(false);
     }
     *settled = true;
-    Ok(taken.is_ok())
+    Ok(true)
 }
 
 #[cfg(test)]
