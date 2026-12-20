@@ -11,8 +11,6 @@ use crate::engine::view::Session;
 use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
-#[cfg(all(doc, feature = "in-process"))]
-use crate::{document::spec::Needs, engine::sticky_sessions::SessionTable};
 use crate::{
     engine::{
         decision::{Decision, Target},
