@@ -1,8 +1,9 @@
 //! What a removed worker leaves in the test thread's allocated minus freed bytes, under the
 //! gateway's recorder and allocator: the growth per departed worker over the later half of a
 //! churn's counted rounds. A run fails where a round leaves a departed worker's series in the
-//! series store's text. Run one ignored case alone, by name: `cargo test -p smg-gateway-tests
-//! --test departed_worker_bytes -- --ignored --nocapture --exact <name>`.
+//! series store's text. Each scenario needs a fresh recorder and interner, so the one test runs
+//! each in its own process: `cargo test -p smg-gateway-tests --test departed_worker_bytes --
+//! --ignored --nocapture`.
 
 #![cfg(all(
     feature = "jemalloc-stats",
@@ -15,7 +16,7 @@
     reason = "a measure: it prints the bytes it counted, and a failed step of the churn ends it"
 )]
 
-use std::sync::Arc;
+use std::{env, process::Command, sync::Arc};
 
 use smg::observability::metrics::{start_prometheus, PrometheusConfig};
 use smg_worker::{
@@ -94,8 +95,6 @@ fn write_series(worker: &Arc<dyn Worker>) {
 
 struct Round {
     live_after: i64,
-    live_write_bytes: i64,
-    lines_of_a_live_worker: usize,
     departed_still_interned: usize,
     departed_lines: usize,
 }
@@ -123,13 +122,10 @@ fn round(
                 .expect("a fresh address registers")
         })
         .collect();
-    let lines_before = store_lines(&urls[0]);
-    let before_writes = bytes.live();
     for worker in &workers {
         write_series(worker);
     }
-    let live_write_bytes = bytes.live() - before_writes;
-    let lines_of_a_live_worker = store_lines(&urls[0]) - lines_before;
+    assert!(store_lines(&urls[0]) > 0, "no series before removal");
     let guards: Vec<WorkerLoadGuard> = match scenario {
         Scenario::GuardReleasedAfterRemoval => workers
             .iter()
@@ -149,8 +145,6 @@ fn round(
     drop(ids);
     Round {
         live_after: bytes.live(),
-        live_write_bytes,
-        lines_of_a_live_worker,
         departed_still_interned,
         departed_lines,
     }
@@ -176,26 +170,55 @@ fn measure(scenario: Scenario) {
     let half = counted.len() / 2;
     let tail_growth = counted[counted.len() - 1].live_after - counted[half - 1].live_after;
     let tail_departed = WORKERS_A_ROUND * (counted.len() - half);
-    let live_write_bytes: i64 = counted.iter().map(|r| r.live_write_bytes).sum();
-    let live_lines: usize = counted.iter().map(|r| r.lines_of_a_live_worker).sum();
     eprintln!(
-        "RESULT metric=bytes_per_departed_worker scenario={} value={:.1} unit=bytes live_bytes_per_worker={:.1} live_lines_per_worker={:.1} departed_interned={} rounds={ROUNDS} workers_a_round={WORKERS_A_ROUND}",
+        "RESULT metric=bytes_per_departed_worker scenario={} value={:.1} unit=bytes departed_interned={} rounds={ROUNDS} workers_a_round={WORKERS_A_ROUND}",
         scenario.name(),
         tail_growth as f64 / tail_departed as f64,
-        live_write_bytes as f64 / (WORKERS_A_ROUND * counted.len()) as f64,
-        live_lines as f64 / counted.len() as f64,
         counted.iter().map(|r| r.departed_still_interned).sum::<usize>(),
     );
 }
 
 #[test]
-#[ignore = "a measure, run alone by name: it prints the bytes a departed worker leaves"]
-fn bytes_left_by_a_worker_whose_load_guard_is_released_after_its_removal() {
-    measure(Scenario::GuardReleasedAfterRemoval);
-}
+#[ignore = "runs both churn measurements"]
+fn both_scenarios_report_only_departed_workers() {
+    const CHILD: &str = "SMG_DEPARTED_WORKER_SCENARIO";
+    let scenarios = [
+        Scenario::NothingAfterRemoval,
+        Scenario::GuardReleasedAfterRemoval,
+    ];
+    if let Some(name) = env::var_os(CHILD) {
+        let scenario = scenarios
+            .into_iter()
+            .find(|scenario| name == scenario.name())
+            .expect("known churn scenario");
+        measure(scenario);
+        return;
+    }
 
-#[test]
-#[ignore = "a measure, run alone by name: the control, where nothing writes after the removal"]
-fn bytes_left_by_a_worker_nothing_writes_for_after_its_removal() {
-    measure(Scenario::NothingAfterRemoval);
+    for scenario in scenarios {
+        let name = scenario.name();
+        let output = Command::new(env::current_exe().expect("the test binary"))
+            .args([
+                "--ignored",
+                "--nocapture",
+                "--exact",
+                "both_scenarios_report_only_departed_workers",
+            ])
+            .env(CHILD, name)
+            .output()
+            .expect("run the measurement");
+        let results = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{name} failed with {}\n{}\n{results}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let prefix = format!("RESULT metric=bytes_per_departed_worker scenario={name} ");
+        let line = results
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .expect("scenario result");
+        eprintln!("{line}");
+    }
 }
