@@ -1,14 +1,3 @@
-//! A chat turn with an image, sent to an encode, a prefill and a decode worker of the SGLang wire,
-//! takes the prepared-input road: the gateway hands the image reference to the encode worker, the
-//! prefill worker answers the layout of the prompt before any output, and the decode worker
-//! generates from that layout. A text turn of the same workers is served by the pair alone. The
-//! workers are the mock engine in its three roles, registered by the startup job from the router
-//! configuration, each reporting in its server info the capability the road reads. The mock
-//! refuses what the road must not send: an encode request with no request id, no media reference,
-//! a modality other than image or video or a part beyond its parts; a prepared prefill request
-//! under another id than its control names, with a layout, with raw media or with counted media
-//! and no endpoint of the encoder; and a prepared decode request with no layout or with the
-//! layout of another request.
 #![expect(clippy::expect_used, reason = "test failures should panic")]
 
 use std::{
@@ -38,28 +27,18 @@ use tokio::net::TcpListener;
 use crate::common;
 
 const MODEL: &str = "pd-prepared-input-test-model";
-/// The tokens every worker answers a request with.
 const OUTPUT_TOKENS: u32 = 3;
-/// The ids of those tokens, words the test's tokenizer decodes: a turn's text is "Hello world .".
 const ANSWER: [u32; OUTPUT_TOKENS as usize] = [1, 2, 6];
-/// A one-pixel PNG as a data URL: the reference the gateway hands on.
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-/// A chat template that walks a turn's content parts and writes a marker for an image.
 const CHAT_TEMPLATE: &str = "{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for content in message['content'] %}{% if content['type'] == 'image' or content['type'] == 'image_url' %}<image>{% elif content['type'] == 'text' %}{{ content['text'] }}{% endif %}{% endfor %}{% endif %}{% endfor %}";
-/// How long the startup job may take to register the three workers.
 const REGISTRATION_BOUND: Duration = Duration::from_secs(30);
 
-/// The three roles: the mock's, the name the capability gives it, and the worker type the gateway
-/// registers it as.
 const ROLES: [(Role, &str, WorkerType); 3] = [
     (Role::Encode, "encoder", WorkerType::Encode),
     (Role::Prefill, "prefill", WorkerType::Prefill),
     (Role::Decode, "decode", WorkerType::Decode),
 ];
 
-/// The capability a worker reports in its server info under the name `role`, the JSON text its
-/// engine writes there: the three share every contract, the encode worker names where it
-/// receives, and the prefill worker names where its partner meets it.
 fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
     let mut capability = json!({
         "version": 1,
@@ -84,11 +63,6 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
     capability.to_string()
 }
 
-/// One canned mock engine of `role` on the SGLang wire, reporting in its server info what its
-/// engine reports in that role; returns its port. The encode worker reports that it processes
-/// media references itself and the URL schemes it fetches; the prefill and the decode worker report
-/// the key they pair by, and the prefill worker answers the `bootstrap` listener its caller bound
-/// and advertises its port.
 async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
     let bootstrap_port = bootstrap.as_ref().map(|listener| {
         listener
@@ -137,9 +111,8 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
     port
 }
 
-/// The requests and the encode requests counted under the mock worker's `port`, read from its
-/// admin status: none where no worker served on the port yet. The record outlives its worker, so a
-/// port the system hands out again starts from what another test's finished worker left under it.
+/// The record outlives its worker, so a port the system hands out again starts from what another
+/// test's finished worker left under it.
 fn counted(port: u16) -> [u64; 2] {
     AdminOps::find(&format!("grpc:{port}")).map_or([0, 0], |ops| {
         let status = ops.status();
@@ -147,7 +120,6 @@ fn counted(port: u16) -> [u64; 2] {
     })
 }
 
-/// What the workers on `ports` counted since they counted `before`.
 fn counted_since(ports: [u16; 3], before: [[u64; 2]; 3]) -> [[u64; 2]; 3] {
     let mut counts = ports.map(counted);
     for (count, start) in counts
@@ -160,13 +132,10 @@ fn counted_since(ports: [u16; 3], before: [[u64; 2]; 3]) -> [[u64; 2]; 3] {
     counts
 }
 
-/// One non-streaming chat turn of `content` through `router`: the status and the body.
 async fn chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, Value) {
     chat_naming(router, content, None).await
 }
 
-/// One non-streaming chat turn of `content` through `router`, naming `adapter` as its LoRA adapter
-/// where one is given: the status and the body.
 async fn chat_naming(
     router: &dyn RouterTrait,
     content: Value,
@@ -193,8 +162,6 @@ async fn chat_naming(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
-/// One streaming chat turn of `content` through `router`, its usage asked
-/// for in a last chunk: the status and the whole body.
 async fn streamed_chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, String) {
     let tenant = TenantRequestMeta::new(TenantKey::new("pd-prepared-input-test-tenant"));
     let request = serde_json::from_value(json!({
@@ -218,14 +185,10 @@ async fn streamed_chat(router: &dyn RouterTrait, content: Value) -> (http::Statu
     )
 }
 
-/// A text turn is served by the pair alone, image turns (one, two, streamed) by the prepared-input
-/// road; an image turn naming a LoRA adapter is refused before any worker: a prepared request
-/// holds none.
 #[tokio::test]
 async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
-    // The prefill worker's bootstrap port, bound ahead of every worker and of the gateway and
-    // handed over still bound: a number read from a released listener could go to another
-    // worker's own port before the prefill worker bound it.
+    // The bootstrap port is bound ahead of every worker and handed over still bound: a number read
+    // from a released listener could go to another worker's own port.
     let bootstrap_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind the bootstrap port");
@@ -244,15 +207,12 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         *port = worker(role, name, handed).await;
     }
     let [encode, prefill, decode] = ports;
-    // A port the system hands out again may carry what another test's finished worker counted
-    // under it: one encode is recorded under the encode worker's port to model that. The test
-    // reads what its registration and turns add to the counts its workers start with.
+    // A port the system hands out again may carry counts from another test's finished worker; one
+    // encode is recorded under the encode port to model that.
     AdminOps::register(&format!("grpc:{encode}")).record_encode();
     let before = ports.map(counted);
     let url = |port: u16| format!("grpc://127.0.0.1:{port}");
 
-    // The media processing mode stays unset: the gateway hands an image's reference on because the
-    // encode worker reports that it processes references itself.
     let config = grpc_router_config()
         .mode(RoutingMode::EncodePrefillDecode {
             encode_urls: vec![(url(encode), None)],
@@ -267,8 +227,6 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         .worker_startup_timeout_secs(60)
         .worker_startup_check_interval_secs(1)
         .build_unchecked();
-    // The gateway reads the model's media configuration from the source of its tokenizer: a
-    // directory here, holding the one file that read needs.
     let source = tempfile::tempdir().expect("a directory for the model's configuration");
     std::fs::write(source.path().join("config.json"), "{}")
         .expect("write the model's configuration");
