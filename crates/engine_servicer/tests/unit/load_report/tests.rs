@@ -319,7 +319,7 @@ fn rank_windows_keys_configured_and_handshake_limits_by_managed_rank_id() {
         ConnectedEngine {
             engine_id: EngineId::from(b"dup-a"),
             ready_response: EngineCoreReadyResponse {
-                data_parallel_rank: 0,
+                data_parallel_rank: 1,
                 max_num_seqs: 32,
                 ..default_ready_response()
             },
@@ -327,11 +327,25 @@ fn rank_windows_keys_configured_and_handshake_limits_by_managed_rank_id() {
         ConnectedEngine {
             engine_id: EngineId::from(b"dup-b"),
             ready_response: EngineCoreReadyResponse {
-                data_parallel_rank: 0,
+                data_parallel_rank: 1,
                 max_num_seqs: 64,
                 ..default_ready_response()
             },
         },
     ];
-    assert_eq!(rank_windows(&duplicate, 0, 1).get(&0), Some(&0));
+    assert_eq!(
+        rank_windows(&duplicate[..1], 0, 1),
+        BTreeMap::from([(1, 32)])
+    );
+    assert_eq!(rank_windows(&duplicate, 0, 1), BTreeMap::from([(1, 0)]));
+    assert_eq!(rank_windows(&duplicate, 64, 2), BTreeMap::from([(1, 32)]));
+    assert_eq!(rank_windows(&duplicate, 64, 1), BTreeMap::from([(1, 64)]));
+
+    let indexed_first = [lone[0].clone(), duplicate[1].clone()];
+    let opaque_first = [duplicate[1].clone(), lone[0].clone()];
+    assert_eq!(
+        rank_windows(&indexed_first, 0, 1),
+        BTreeMap::from([(1, 48)])
+    );
+    assert_eq!(rank_windows(&opaque_first, 0, 1), BTreeMap::from([(1, 48)]));
 }

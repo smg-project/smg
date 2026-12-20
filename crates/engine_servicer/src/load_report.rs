@@ -28,9 +28,11 @@ impl RankFigures {
     }
 }
 
-/// Keyed by managed rank ID; missing states none. The handshake's `max_num_seqs` is in the
+/// Keyed by managed rank ID; missing or `0` states none. The handshake's `max_num_seqs` is in the
 /// launcher flag's units (the SGLang plugin multiplies it by the width), so either splits across
-/// `width` ranks as SGLang's `warmup_inputs` does: rounded down, min one.
+/// `width` ranks as SGLang's `warmup_inputs` does: rounded down, min one. Without a launcher
+/// limit, an indexed engine takes precedence over opaque peers and duplicate opaque ranks state
+/// none.
 pub(crate) fn rank_windows(
     engines: &[ConnectedEngine],
     launcher: i32,
@@ -40,22 +42,28 @@ pub(crate) fn rank_windows(
         0 => 0,
         _ => i32::try_from((total / width).max(1)).unwrap_or(i32::MAX),
     };
-    let mut windows = BTreeMap::new();
-    for engine in engines {
-        let ready = &engine.ready_response;
+    let key = |engine: &ConnectedEngine| {
         let rank = engine
             .engine_id
             .engine_index()
-            .unwrap_or(ready.data_parallel_rank);
-        let total = u64::try_from(launcher)
-            .ok()
-            .filter(|&n| n > 0)
-            .unwrap_or(ready.max_num_seqs);
-        let key = i32::try_from(rank).unwrap_or(i32::MAX);
+            .unwrap_or(engine.ready_response.data_parallel_rank);
+        i32::try_from(rank).unwrap_or(i32::MAX)
+    };
+    if let Some(total) = u64::try_from(launcher).ok().filter(|&n| n > 0) {
+        let window = share(total);
+        return engines.iter().map(|engine| (key(engine), window)).collect();
+    }
+    let mut windows = BTreeMap::new();
+    for engine in engines {
         windows
-            .entry(key)
+            .entry(key(engine))
             .and_modify(|window| *window = 0)
-            .or_insert_with(|| share(total));
+            .or_insert_with(|| share(engine.ready_response.max_num_seqs));
+    }
+    for engine in engines {
+        if engine.engine_id.engine_index().is_some() {
+            windows.insert(key(engine), share(engine.ready_response.max_num_seqs));
+        }
     }
     windows
 }
