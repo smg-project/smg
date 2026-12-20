@@ -583,6 +583,10 @@ fn cache_aware_held_passes_at_1_11_and_fails_past_1_12() {
     assert_eq!(within[0].allowed, None);
     let md = growth_markdown(&within);
     assert!(
+        md.contains("`[[bound]]` replaces the default of its kind"),
+        "{md}"
+    );
+    assert!(
         md.contains(
             "| cache-aware-held | flat | 33,842.0 | 37,602.0 | 1.1111 | 0.0000 | <= 1.12 | within |"
         ),
@@ -604,7 +608,10 @@ fn cache_aware_held_passes_at_1_11_and_fails_past_1_12() {
         "{}",
         over[0].failure_line()
     );
+}
 
+#[test]
+fn a_bound_judges_its_cell_alone_and_replaces_a_full_pass_cells_per_candidate_bound() {
     let standalone =
         Growth::parse("[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n").unwrap();
     assert!(standalone.is_enabled());

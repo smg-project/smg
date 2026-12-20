@@ -752,6 +752,9 @@ pub fn run_cells(
     let read_gates = report::gates_of(gates)?;
     let read_bars = bars.map_or_else(Bars::builtin, Bars::load)?;
     let read_growth = growth.map_or_else(Growth::builtin, Growth::load)?;
+    if let Some(path) = growth {
+        read_growth.check_bounds(path, |c| settings.head.table.cell(c).is_some())?;
+    }
     run_cells_loaded(settings, &read_gates, &read_bars, &read_growth)
 }
 

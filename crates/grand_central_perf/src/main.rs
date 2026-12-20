@@ -350,6 +350,9 @@ fn run(cli: Cli) -> Result<i32> {
                 .growth
                 .as_deref()
                 .map_or_else(Growth::builtin, Growth::load)?;
+            if let Some(path) = cmd.growth.as_deref() {
+                growth.check_bounds(path, |c| settings.head.table.cell(c).is_some())?;
+            }
             run_cells_loaded(&settings, &gates, &bars, &growth)
         }
         Cmd::Report(cmd) => run_report(&cmd),

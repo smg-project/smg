@@ -137,10 +137,7 @@ impl Growth {
         if !growth.full_pass.is_empty() && growth.per_candidate_under.is_none() {
             bail!("full_pass needs `per_candidate_under`");
         }
-        if !growth.allow.is_empty()
-            && growth.flat_under.is_none()
-            && growth.per_candidate_under.is_none()
-        {
+        if !growth.allow.is_empty() && growth.flat_under.or(growth.per_candidate_under).is_none() {
             bail!("allow needs `flat_under` or `per_candidate_under`");
         }
         Ok(growth)
@@ -154,6 +151,23 @@ impl Growth {
         let text =
             fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Self::parse(&text).map_err(|err| anyhow!("{}: {err:#}", path.display()))
+    }
+
+    pub fn check_bounds(&self, path: &Path, mut known: impl FnMut(&str) -> bool) -> Result<()> {
+        if let Some(entry) = self.bound.iter().find(|e| !known(&e.cell)) {
+            bail!("{}: bound: unknown cell {:?}", path.display(), entry.cell);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_for_report(path: &Path, order: &[&str], run: &Results) -> Result<Self> {
+        let (growth, table) = (Self::load(path)?, crate::table::Table::current()?);
+        let has = |c: &str| {
+            let seen = |r: &BTreeMap<String, f64>| r.keys().any(|k| k.split('/').next() == Some(c));
+            table.cell(c).is_some() || order.contains(&c) || run.pr.runs.iter().any(seen)
+        };
+        growth.check_bounds(path, has)?;
+        Ok(growth)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -283,7 +297,7 @@ pub fn growth_markdown(rows: &[GrowthRow]) -> String {
         format!("### Growth gate: {state}"),
         String::new(),
         format!(
-            "{large} workers against {small}: flat cells stay at most the flat bound; full-pass cells stay at most the per-candidate bound. A cell fails only where no repeat of the head is within its bound."
+            "{large} workers against {small}: flat cells stay at most their flat bound; full-pass cells stay at most their per-candidate bound (`[[bound]]` replaces the default of its kind). A cell fails only where no repeat of the head is within its bound."
         ),
     ];
     if !rows.is_empty() {

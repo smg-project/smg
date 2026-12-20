@@ -1629,3 +1629,64 @@ fn exact_one_percent_instruction_change_stays_ok_through_json_replay() {
     assert_eq!(run_pair("exact-1pct", 36_362_626.0), (0, 0, 0));
     assert_eq!(run_pair("over-1-insn", 36_362_627.0), (1, 1, 0));
 }
+
+#[test]
+fn a_run_refuses_an_explicit_growth_bound_for_an_unknown_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("cache-aware-held", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    for cells in [Vec::new(), vec!["plain".to_string()]] {
+        let asked = Settings {
+            cells,
+            repeats: 1,
+            ..settings(&out, base.clone(), head.clone())
+        };
+        let err = format!(
+            "{:#}",
+            run_cells(&asked, None, None, Some(&bad_growth)).unwrap_err()
+        );
+        assert!(
+            err.contains("cache-aware-hled") && err.contains("bound"),
+            "{err}"
+        );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_filtered_run_accepts_an_explicit_growth_bound_for_another_head_table_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("cache-aware-held", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let good_growth = dir.path().join("good-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &good_growth,
+        "[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    let code = run_cells(&asked, None, Some(&no_bars), Some(&good_growth)).unwrap();
+    assert_eq!(code, 0);
+}

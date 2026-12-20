@@ -291,7 +291,7 @@ A change for the worse beyond the threshold whose repeats overlap is suspect, ne
 A gated id that the base has and the head has not is missing, and fails.
 
 **The growth gate** ([`growth.toml`](growth.toml)) judges each cell's 512-worker instructions against 64 workers.
-Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, cells with an accepted bound stand under `[[bound]]`, and known scaling offenders stand under issue-tagged allowances.
+Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, a `[[bound]]` entry replaces its cell's bound of that kind (`per_candidate_under` for a `full_pass` cell, else `flat_under`), and known scaling offenders stand under issue-tagged allowances.
 A cell fails only where no repeat of the head is within its bound.
 
 **The speed bar** ([`bars.toml`](bars.toml)) judges the head against numbers.

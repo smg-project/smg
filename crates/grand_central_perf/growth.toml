@@ -3,9 +3,9 @@
 # `per_candidate_under` (`(instructions at 512 / 512) / (instructions at 64 / 64)`).
 #
 # A cell fails only where no repeat of the head is within its bound. Every cell not
-# listed under `full_pass` is judged as flat; cells with an accepted bound stand under
-# `[[bound]]`, and known scaling offenders stand under `[[allow]]` with their tracking
-# issue.
+# listed under `full_pass` is judged as flat. A `[[bound]]` entry replaces its cell's
+# bound of that kind (`per_candidate_under` for a `full_pass` cell, else `flat_under`),
+# and known scaling offenders stand under `[[allow]]` with their tracking issue.
 
 flat_under = 1.02
 per_candidate_under = 1.02
@@ -48,11 +48,10 @@ full_pass = [
   "served",
 ]
 
-# Bounded 1.11 ratio after #13292 (scoring saturates at 20,087 instr at 512w vs 20,168 at 1,024w; accepted under #13260).
 [[bound]]
 cell = "cache-aware-held"
 under = 1.12
-note = "1.11 after #13292: a decision scores more named holders beside its drawn rows, and the index's lookup reads more coverage words of the head's holders"
+note = "scoring saturates under the holder cap: a decision scores capped named holders beside its drawn rows, and the index's lookup reads more coverage words of the head's holders"
 
 [[allow]]
 cell = "pair"

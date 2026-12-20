@@ -204,3 +204,89 @@ fn a_run_takes_the_full_five_size_preset() {
     };
     assert_eq!(cmd.growth, Some(PathBuf::from("/g")));
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn run_subcommand_refuses_a_misspelled_explicit_growth_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = "sizes = [4]\ncounts = [100, 300]\n\
+                 [program.engine]\npackage = \"p\"\nbench = \"b\"\ncounted = \"decisions\"\n\
+                 [[cell]]\nname = \"cache-aware-held\"\npart = \"A part.\"\nprogram = \"engine\"\n\
+                 args = \"--workers {workers} --decisions {count}\"\n";
+    let base = dir.path().join("base");
+    let head = dir.path().join("head");
+    for side in [&base, &head] {
+        fs::create_dir_all(side).unwrap();
+        fs::write(side.join("cells.toml"), table).unwrap();
+        fs::write(side.join("engine"), "#!/bin/sh\nexit 0\n").unwrap();
+    }
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    let cli = Cli::try_parse_from([
+        "grand-central-perf",
+        "run",
+        "--base",
+        base.to_str().unwrap(),
+        "--head",
+        head.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--counters",
+        "off",
+        "--growth",
+        bad_growth.to_str().unwrap(),
+    ])
+    .unwrap();
+    let err = format!("{:#}", run(cli).unwrap_err());
+    assert!(
+        err.contains("cache-aware-hled") && err.contains("bound"),
+        "{err}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn report_subcommand_refuses_a_misspelled_explicit_growth_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(RESULTS_FILE),
+        serde_json::to_string(&Results::default()).unwrap(),
+    )
+    .unwrap();
+    let records = [CellRecord {
+        side: "pr".to_string(),
+        cell: "cache-aware-held".to_string(),
+        ..CellRecord::default()
+    }];
+    fs::write(
+        dir.path().join(CELLS_FILE),
+        serde_json::to_string(&records).unwrap(),
+    )
+    .unwrap();
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let cmd = ReportCmd {
+        out: dir.path().to_path_buf(),
+        gates: None,
+        bars: None,
+        growth: Some(bad_growth),
+        fail_on: Vec::new(),
+    };
+    let err = format!("{:#}", run_report(&cmd).unwrap_err());
+    assert!(
+        err.contains("cache-aware-hled") && err.contains("bound"),
+        "{err}"
+    );
+}
