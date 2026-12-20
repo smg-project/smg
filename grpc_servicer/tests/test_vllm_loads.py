@@ -251,6 +251,18 @@ def test_scheduler_load_fields_clamps_int32_counts_at_both_bounds(loads_mod):
     assert at_max["num_used_tokens"] == max_int32
     assert at_max["max_running_requests"] == max_int32
     assert vllm_engine_pb2.SchedulerLoad(**at_max).num_waiting_uncached_tokens == max_int32
+    at_max_record = loads_mod.load_record(
+        max_int32,
+        0,
+        1.0,
+        loads_mod.LoadEstimate(queued_token_work=max_int32),
+        max_total_num_tokens=max_int32,
+        max_running_requests=max_int32,
+    )
+    assert at_max_record.HasField("num_used_tokens")
+    assert at_max_record.num_used_tokens == max_int32
+    assert at_max_record.max_total_num_tokens == max_int32
+    assert at_max_record.waiting_uncached_tokens == max_int32
 
     over = loads_mod.scheduler_load_fields(
         2**31,
@@ -278,6 +290,7 @@ def test_scheduler_load_fields_clamps_int32_counts_at_both_bounds(loads_mod):
         max_running_requests=2**31,
     )
     assert over_record.waiting_uncached_tokens == max_int32
+    assert over_record.HasField("num_used_tokens")
     assert 0 <= over_record.num_used_tokens <= max_int32
     assert over_record.max_running_requests == max_int32
 
