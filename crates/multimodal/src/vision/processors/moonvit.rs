@@ -2145,6 +2145,34 @@ mod tests {
             );
         }
 
+        let mut f64_a = default_params;
+        f64_a.mean[0] = 0.51;
+        let mut f64_b = default_params;
+        f64_b.mean[0] = 0.50999999;
+        assert_eq!(f64_a.mean[0] as f32, f64_b.mean[0] as f32);
+        let levels_a = on_wire::<FLOAT16>(normalized_levels(&f64_a.mean, &f64_a.std));
+        let levels_b = on_wire::<FLOAT16>(normalized_levels(&f64_b.mean, &f64_b.std));
+        assert_eq!(u16::from_le_bytes(levels_a[0][130]), 0x8e6d);
+        assert_eq!(u16::from_le_bytes(levels_b[0][130]), 0x8e6c);
+        let road_a = MoonVitF16Road::for_params(&f64_a);
+        assert_eq!(road_a.is_formula(), expect_formula);
+        assert!(
+            road_a.formula_for(&f64_b).is_none(),
+            "stale f64-distinct mean must not match f32-equal key"
+        );
+        assert!(
+            super::preprocess_wire(
+                f64_b,
+                &[&img],
+                None,
+                EncoderDtype::Float16,
+                &MoonVitF32Road::default(),
+                road_a,
+            )
+            .is_none(),
+            "stale f16 road for 0.51 must decline 0.50999999 to None"
+        );
+
         // Overflowing element count (`elements * 2`) refuses with ReserveRefused.
         let mut huge = default_params;
         huge.patch_size = 1 << 31;
