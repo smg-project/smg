@@ -48,11 +48,17 @@ pub(super) struct ToolLoopState {
     thought_key: Option<Option<&'static str>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResponsesProfile {
+    pub provider: ProviderProfile,
+    pub prompt_effort: Option<&'static str>,
+}
+
 pub(super) struct ResponsesCallContext {
     pub headers: Option<http::HeaderMap>,
     pub model_id: String,
     /// The provider profile the route selected when it resolved `model_id`.
-    pub provider: ProviderProfile,
+    pub profile: ResponsesProfile,
     pub response_id: Option<String>,
     pub tenant_request_meta: TenantRequestMeta,
 }

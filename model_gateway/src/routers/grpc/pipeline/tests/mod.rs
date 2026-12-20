@@ -72,7 +72,7 @@ use crate::{
             multimodal::{MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings},
             proto_wrapper::ENGINE_ERROR_MESSAGE,
             regular::{
-                responses::{route_responses, route_responses_background_stream},
+                responses::{route_responses, route_responses_background_stream, ResponsesProfile},
                 symphony::template::Templates,
             },
             test_engine::serve_on_loopback,
@@ -2486,6 +2486,13 @@ async fn background_generation_completes_unaborted(
     wait_for_load_released(worker, deadline).await;
 }
 
+fn responses_profile(model: &str) -> ResponsesProfile {
+    ResponsesProfile {
+        provider: ProviderProfile::for_model(model),
+        prompt_effort: None,
+    }
+}
+
 #[tokio::test]
 async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine_at_once() {
     let scheduler = GatedScheduler {
@@ -2503,7 +2510,7 @@ async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine
         None,
         anonymous(),
         MODEL.to_string(),
-        ProviderProfile::for_model(MODEL),
+        responses_profile(MODEL),
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -2556,7 +2563,7 @@ async fn a_client_that_leaves_a_background_responses_stream_leaves_its_generatio
         None,
         anonymous(),
         MODEL.to_string(),
-        ProviderProfile::for_model(MODEL),
+        responses_profile(MODEL),
         BackgroundStream::new(slot),
     )
     .await;
@@ -3561,7 +3568,7 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
         None,
         anonymous(),
         MODEL.to_string(),
-        ProviderProfile::for_model(MODEL),
+        responses_profile(MODEL),
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);

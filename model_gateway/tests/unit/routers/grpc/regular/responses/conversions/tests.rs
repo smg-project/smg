@@ -1,6 +1,7 @@
 use openai_protocol::{
     chat::ChatCompletionMessage,
     common::{StreamOptions, StringOrArray},
+    profile::ProviderProfile,
     responses::ReasoningEffort,
 };
 
@@ -16,15 +17,22 @@ mod logprobs;
 
 /// The conversions as these tests ask them: under the profile the request's own model name
 /// selects.
+fn profile_of(req: &ResponsesRequest) -> ResponsesProfile {
+    ResponsesProfile {
+        provider: ProviderProfile::for_model(&req.model),
+        prompt_effort: None,
+    }
+}
+
 fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletionRequest, ConversionError> {
-    super::responses_to_chat(req, ProviderProfile::for_model(&req.model))
+    super::responses_to_chat(req, profile_of(req))
 }
 
 fn responses_to_chat_with_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    super::responses_to_chat_with_tools(req, mcp_chat_tools, ProviderProfile::for_model(&req.model))
+    super::responses_to_chat_with_tools(req, mcp_chat_tools, profile_of(req))
 }
 
 fn responses_to_chat_in_tool_loop(
@@ -32,8 +40,7 @@ fn responses_to_chat_in_tool_loop(
     mcp_chat_tools: &[Tool],
     folded: &mut FoldedInput,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    let provider = ProviderProfile::for_model(&req.model);
-    super::responses_to_chat_in_tool_loop(req, mcp_chat_tools, folded, provider)
+    super::responses_to_chat_in_tool_loop(req, mcp_chat_tools, folded, profile_of(req))
 }
 
 #[test]

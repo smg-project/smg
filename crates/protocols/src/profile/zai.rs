@@ -55,8 +55,12 @@ fn is_series(model: &str, markers: &[&str]) -> bool {
     super::served_under(model, |name| model_matches(name, markers))
 }
 
-fn is_glm53(model: &str) -> bool {
+pub(super) fn is_glm53(model: &str) -> bool {
     is_series(model, &GLM53_MARKERS)
+}
+
+pub(super) fn is_glm53_name(model: &str) -> bool {
+    model_matches(model, &GLM53_MARKERS)
 }
 
 pub(super) fn is_glm53_flash(model: &str) -> bool {
@@ -65,7 +69,7 @@ pub(super) fn is_glm53_flash(model: &str) -> bool {
 
 /// z.ai reads minimal as low, medium as high and xhigh as max; `none` gives `None` because the
 /// series cannot switch thinking off.
-fn glm53_level(effort: &str) -> Option<&'static str> {
+pub(super) fn glm53_level(effort: &str) -> Option<&'static str> {
     match effort {
         "low" | "minimal" => Some("low"),
         "high" | "medium" => Some("high"),

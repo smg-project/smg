@@ -14,7 +14,6 @@ use openai_protocol::{
         JsonSchemaFormat, ResponseFormat, Tool, ToolCall, ToolChoice, ToolChoiceValue, TopLogProb,
         Usage,
     },
-    profile::ProviderProfile,
     responses::{
         CustomToolCallOutputContent, CustomToolInputContentPart, IncludeField, ResponseContentPart,
         ResponseInput, ResponseInputOutputItem, ResponseOutputItem,
@@ -26,6 +25,7 @@ use openai_protocol::{
 use symphony::{DropReason, Event, Events};
 use tracing::{debug, warn};
 
+use super::common::ResponsesProfile;
 use crate::routers::{
     common::responses_compat::{format_agent_message_text, lower_call_id_less_tool_output_parts},
     grpc::{
@@ -91,9 +91,9 @@ impl ConversionError {
 /// - Response-specific fields (previous_response_id, conversation) are handled by router
 pub(crate) fn responses_to_chat(
     req: &ResponsesRequest,
-    provider: ProviderProfile,
+    profile: ResponsesProfile,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_with_tools(req, None, provider)
+    responses_to_chat_with_tools(req, None, profile)
 }
 
 /// Incremental parity requires each carry to start at a flush boundary (`!keeps_pending_results`)
@@ -127,10 +127,10 @@ pub(super) fn responses_to_chat_in_tool_loop(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
     folded: &mut FoldedInput,
-    provider: ProviderProfile,
+    profile: ResponsesProfile,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     let ResponseInput::Items(items) = &req.input else {
-        return responses_to_chat_with_tools(req, Some(mcp_chat_tools), provider);
+        return responses_to_chat_with_tools(req, Some(mcp_chat_tools), profile);
     };
     if !folded.started || items.len() < folded.items {
         folded.messages.clear();
@@ -147,9 +147,9 @@ pub(super) fn responses_to_chat_in_tool_loop(
         folded.lent = true;
         folded.started = false;
         let messages = std::mem::take(&mut folded.messages);
-        return chat_request_over(req, messages, Some(mcp_chat_tools), provider);
+        return chat_request_over(req, messages, Some(mcp_chat_tools), profile);
     }
-    chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools), provider)
+    chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools), profile)
 }
 
 /// Only an image part of a user message counts; other media or roles lend their messages as a loop
@@ -175,7 +175,7 @@ fn push_instructions(messages: &mut Vec<ChatMessage>, req: &ResponsesRequest) {
 fn responses_to_chat_with_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
-    provider: ProviderProfile,
+    profile: ResponsesProfile,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     let mut messages = Vec::new();
 
@@ -194,14 +194,14 @@ fn responses_to_chat_with_tools(
         }
     }
 
-    chat_request_over(req, messages, mcp_chat_tools, provider)
+    chat_request_over(req, messages, mcp_chat_tools, profile)
 }
 
 fn chat_request_over(
     req: &ResponsesRequest,
     messages: Vec<ChatMessage>,
     mcp_chat_tools: Option<&[Tool]>,
-    provider: ProviderProfile,
+    profile: ResponsesProfile,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     // Ensure we have at least one message
     if messages.is_empty() {
@@ -224,11 +224,26 @@ fn chat_request_over(
     // calls and drops a stored result whose call did not survive the reload
     // (`history::load_history`), so a result with no call before it here is
     // the client's.
-    if let Some(call_id) = provider.unanswerable_tool_result(&messages) {
+    if let Some(call_id) = profile.provider.unanswerable_tool_result(&messages) {
         return Err(ConversionError::UnansweredToolResult(call_id.to_string()));
     }
 
-    Ok(chat_request(req, model, messages, tools, tool_choice))
+    let reasoning_effort = profile.prompt_effort.map(str::to_string).or_else(|| {
+        req.reasoning.as_ref().and_then(|r| r.effort).map(|effort| {
+            profile
+                .provider
+                .responses_reasoning_effort(&req.model, None, effort.as_str())
+                .to_string()
+        })
+    });
+    Ok(chat_request(
+        req,
+        model,
+        messages,
+        tools,
+        tool_choice,
+        reasoning_effort,
+    ))
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the
@@ -546,6 +561,7 @@ fn chat_request(
     messages: Vec<ChatMessage>,
     tools: Option<Arc<[Tool]>>,
     tool_choice: Option<ToolChoice>,
+    reasoning_effort: Option<String>,
 ) -> ChatCompletionRequest {
     let is_streaming = req.stream.unwrap_or(false);
     let logprobs = wants_output_text_logprobs(req);
@@ -586,11 +602,7 @@ fn chat_request(
         tools,
         tool_choice,
         response_format: map_text_to_response_format(req.text.as_ref()),
-        reasoning_effort: req
-            .reasoning
-            .as_ref()
-            .and_then(|r| r.effort)
-            .map(|effort| effort.as_str().to_string()),
+        reasoning_effort,
         // `Default` leaves these false while the HTTP layer defaults them to true; without them a
         // reasoning model's <think> block comes back as message text.
         separate_reasoning: true,

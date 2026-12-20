@@ -5,7 +5,7 @@ use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::*;
+use super::{super::common::ResponsesProfile, *};
 use crate::routers::{
     common::snapshot::WorkerRegistry,
     grpc::common::responses::utils::{
@@ -1864,7 +1864,10 @@ async fn run_two_turn_streaming_mcp_loop(
     let params = ResponsesCallContext {
         headers: None,
         model_id: model.to_string(),
-        provider: ProviderProfile::for_model(model),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(model),
+            prompt_effort: None,
+        },
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
     };

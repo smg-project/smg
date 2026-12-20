@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use axum::{http, response::Response};
-use openai_protocol::{
-    profile::ProviderProfile,
-    responses::{ResponsesRequest, ResponsesResponse},
-};
+use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
 use tracing::debug;
 use uuid::Uuid;
 
-use super::{common::ResponsesCallContext, conversions, non_streaming, streaming};
+use super::{
+    common::{ResponsesCallContext, ResponsesProfile},
+    conversions, non_streaming, streaming,
+};
 use crate::{
     middleware::TenantRequestMeta,
     routers::{
@@ -28,14 +28,14 @@ pub(crate) async fn route_responses(
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
-    provider: ProviderProfile,
+    profile: ResponsesProfile,
 ) -> Response {
     let is_streaming = request.stream.unwrap_or(false);
     if is_streaming {
         let params = ResponsesCallContext {
             headers,
             model_id,
-            provider,
+            profile,
             response_id: None,
             tenant_request_meta,
         };
@@ -44,7 +44,7 @@ pub(crate) async fn route_responses(
         let params = ResponsesCallContext {
             headers,
             model_id,
-            provider,
+            profile,
             response_id: Some(format!("resp_{}", Uuid::now_v7())),
             tenant_request_meta,
         };
@@ -60,13 +60,13 @@ pub(crate) async fn route_responses_background(
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
-    provider: ProviderProfile,
+    profile: ResponsesProfile,
     response_id: String,
 ) -> Result<ResponsesResponse, Response> {
     let params = ResponsesCallContext {
         headers,
         model_id,
-        provider,
+        profile,
         response_id: Some(response_id),
         tenant_request_meta,
     };
@@ -82,13 +82,13 @@ pub(crate) async fn route_responses_background_stream(
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
-    provider: ProviderProfile,
+    profile: ResponsesProfile,
     background: BackgroundStream,
 ) -> Response {
     let params = ResponsesCallContext {
         headers,
         model_id,
-        provider,
+        profile,
         response_id: Some(background.id().to_string()),
         tenant_request_meta,
     };
@@ -146,7 +146,7 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let converted = conversions::responses_to_chat(&modified_request, params.provider);
+    let converted = conversions::responses_to_chat(&modified_request, params.profile);
     let chat_request = match converted {
         Ok(req) => Arc::new(req),
         Err(e) => {

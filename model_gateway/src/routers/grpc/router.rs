@@ -54,7 +54,7 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response, placement, resolved_model_profile,
+            json_response, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -268,7 +268,17 @@ impl GrpcRouter {
         // would no-op and otherwise leave the alias sitting in the body for
         // response metadata and parser selection to read.
         let canonical = self.worker_registry.resolve_model_alias(model_id);
-        let provider = resolved_model_profile(model_id, canonical.as_deref());
+        let provider = ProviderProfile::for_resolved_model(model_id, canonical.as_deref());
+        if canonical.is_some() && provider != ProviderProfile::for_model(model_id) {
+            if let Err(err) = body.validate_tool_choice_for(provider) {
+                return Err(error::bad_request(
+                    err.code.as_ref(),
+                    err.message
+                        .as_deref()
+                        .unwrap_or("Invalid value for 'tool_choice'"),
+                ));
+            }
+        }
         let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_string();
         if body.model != model_id_cloned {
             Arc::make_mut(&mut body).model.clone_from(&model_id_cloned);
@@ -377,7 +387,7 @@ impl GrpcRouter {
             );
         };
 
-        let (canonical_model_id, provider) =
+        let (canonical_model_id, profile) =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
@@ -397,14 +407,7 @@ impl GrpcRouter {
                     ..responses_context.clone()
                 };
                 return self
-                    .route_background_responses(
-                        &ctx,
-                        headers,
-                        tenant_meta,
-                        body,
-                        model_id,
-                        provider,
-                    )
+                    .route_background_responses(&ctx, headers, tenant_meta, body, model_id, profile)
                     .await;
             }
             body.background = None;
@@ -422,7 +425,7 @@ impl GrpcRouter {
             headers.cloned(),
             tenant_meta.clone(),
             model_id.to_string(),
-            provider,
+            profile,
         )
         .await
     }
@@ -434,7 +437,7 @@ impl GrpcRouter {
         tenant_meta: &TenantRequestMeta,
         request: ResponsesRequest,
         model_id: &str,
-        provider: ProviderProfile,
+        profile: responses::ResponsesProfile,
     ) -> Response {
         // The work runs on behind the answer, so a queue's `can_preempt`
         // lists no placing call of a background response.
@@ -478,7 +481,7 @@ impl GrpcRouter {
                 headers,
                 tenant_meta,
                 model_id,
-                provider,
+                profile,
                 stream,
             )
             .await;
@@ -503,7 +506,7 @@ impl GrpcRouter {
                         headers,
                         tenant_meta,
                         model_id,
-                        provider,
+                        profile,
                         id,
                     )
                     .await
@@ -1154,15 +1157,30 @@ fn canonicalize_responses_request<'a>(
     worker_registry: &WorkerRegistry,
     body: &mut ResponsesRequest,
     model_id: &'a str,
-) -> (Cow<'a, str>, ProviderProfile) {
+) -> (Cow<'a, str>, responses::ResponsesProfile) {
     let canonical_model = worker_registry.resolve_model_alias(model_id);
-    let provider = resolved_model_profile(model_id, canonical_model.as_deref());
+    let provider = ProviderProfile::for_resolved_model(model_id, canonical_model.as_deref());
+    let prompt_effort = body
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.effort)
+        .map(|effort| {
+            provider.responses_reasoning_effort(
+                model_id,
+                canonical_model.as_deref(),
+                effort.as_str(),
+            )
+        });
+    let profile = responses::ResponsesProfile {
+        provider,
+        prompt_effort,
+    };
     let Some(canonical_model) = canonical_model else {
-        return (Cow::Borrowed(model_id), provider);
+        return (Cow::Borrowed(model_id), profile);
     };
     body.model.clear();
     body.model.push_str(&canonical_model);
-    (Cow::Owned(canonical_model.to_string()), provider)
+    (Cow::Owned(canonical_model.to_string()), profile)
 }
 
 /// Echoed in every Response object the router writes, so a `mode: "pro"` request would read back as

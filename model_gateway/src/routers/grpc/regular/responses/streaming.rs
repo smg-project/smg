@@ -99,7 +99,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
             chat_request,
             params.headers,
             params.model_id,
-            params.provider,
+            params.profile.provider,
             ctx.components.clone(),
             Some(iteration_charge(&params.tenant_request_meta)),
             Some(reservation.clone()),
@@ -887,7 +887,7 @@ async fn execute_tool_loop_streaming_internal(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
-            params.provider,
+            params.profile,
         ) {
             Ok(request) => request,
             Err(e) => {
@@ -914,7 +914,7 @@ async fn execute_tool_loop_streaming_internal(
             Arc::clone(&chat_request),
             params.headers.clone(),
             params.model_id.clone(),
-            params.provider,
+            params.profile.provider,
             ctx.components.clone(),
             Some(iteration_charge(&params.tenant_request_meta)),
             Some(reservation.clone()),

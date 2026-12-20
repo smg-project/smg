@@ -212,21 +212,59 @@ impl ProviderProfile {
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
-    /// Select the profile for a model id a worker serves under that name: the
-    /// contract its vendor-named aliases give it, else the one its own name
-    /// selects. A configured alias of the same name is not followed.
-    pub fn for_served_model(model: &str) -> Self {
+    /// Profile a route applies for `requested` given its alias resolution (`canonical`).
+    /// Keeps `for_model(requested)` when `canonical` is `None`, when `served` reads alike
+    /// (`for_model` or `for_served_model`), or when `requested` literally names a vendor
+    /// contract matching `for_model(requested)` while `for_served_model(served)` selects none.
+    /// Otherwise falls back to `for_model(served)`.
+    pub fn for_resolved_model(requested: &str, canonical: Option<&str>) -> Self {
+        let validated = Self::for_model(requested);
+        let Some(served) = canonical else {
+            return validated;
+        };
+        let named = Self::for_model(served);
+        if named == validated {
+            return validated;
+        }
+        let own = Self::for_served_model(served);
+        if own == validated
+            || (validated.is_vendor_contract()
+                && Self::from_model_segments(requested) == validated
+                && !own.is_vendor_contract())
+        {
+            validated
+        } else {
+            named
+        }
+    }
+
+    /// Map a Responses `reasoning.effort` for a converted Chat prompt under this profile.
+    pub fn responses_reasoning_effort<'a>(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> &'a str {
+        if self == Self::Zai {
+            let is_glm53 = if Self::from_model_segments(requested) == Self::Zai {
+                zai::is_glm53_name(requested)
+            } else {
+                zai::is_glm53(canonical.unwrap_or(requested))
+            };
+            if is_glm53 {
+                return zai::glm53_level(effort).unwrap_or(effort);
+            }
+        }
+        effort
+    }
+
+    fn for_served_model(model: &str) -> Self {
         let contract = registry()
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(model)
             .and_then(Registered::served_contract);
         contract.unwrap_or_else(|| Self::from_model_segments(model))
-    }
-
-    /// Select the profile `model` names literally, ignoring configured aliases and contracts.
-    pub fn for_model_name(model: &str) -> Self {
-        Self::from_model_segments(model)
     }
 
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
@@ -405,7 +443,7 @@ impl ProviderProfile {
     /// that an alias may bind to a served model; the default profile and
     /// OpenAI's are not: the former is the absence of a contract, the latter
     /// follows OpenAI's own model names only.
-    pub fn is_vendor_contract(self) -> bool {
+    fn is_vendor_contract(self) -> bool {
         matches!(
             self,
             ProviderProfile::Kimi
@@ -1126,15 +1164,15 @@ mod tests {
             ProviderProfile::DeepSeek
         );
         assert_eq!(
-            ProviderProfile::for_model_name(SERVED),
+            ProviderProfile::from_model_segments(SERVED),
             ProviderProfile::OpenAi
         );
         assert_eq!(
-            ProviderProfile::for_model_name(OPAQUE),
+            ProviderProfile::from_model_segments(OPAQUE),
             ProviderProfile::Generic
         );
         assert_eq!(
-            ProviderProfile::for_model_name(VENDOR_NAME),
+            ProviderProfile::from_model_segments(VENDOR_NAME),
             ProviderProfile::DeepSeek
         );
         assert_eq!(
@@ -1154,6 +1192,223 @@ mod tests {
             (ProviderProfile::Generic, false),
         ] {
             assert_eq!(profile.is_vendor_contract(), binds, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn an_alias_reads_as_a_configured_alias_of_the_same_names_does() {
+        use ProviderProfile::{DeepSeek, Generic, Kimi, OpenAi};
+        let aliases = [
+            ("alias-rule/fast", "deepseek-v4-pro", DeepSeek),
+            (
+                "gpt-4o-alias-rule",
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+                DeepSeek,
+            ),
+            (
+                "glm-5.3-alias-rule",
+                "alias-rule/deepseek-v4-flash",
+                DeepSeek,
+            ),
+            (
+                "alias-rule/deepseek-v4-pro",
+                "/models/alias-rule-opaque",
+                DeepSeek,
+            ),
+            ("alias-rule/kimi-k3", "gpt-5.4-alias-rule", Kimi),
+            ("gpt-4o-alias-rule-two", "/models/alias-rule-local", Generic),
+            ("alias-rule/opaque", "gpt-5.4-alias-rule-two", OpenAi),
+        ];
+        let resolve = || {
+            aliases
+                .map(|(alias, served, _)| ProviderProfile::for_resolved_model(alias, Some(served)))
+        };
+        let resolved = resolve();
+        assert_eq!(resolved, aliases.map(|(.., profile)| profile));
+
+        ProviderProfile::register_model_aliases(aliases.map(|(alias, served, _)| (alias, served)));
+        let validated = aliases.map(|(alias, ..)| ProviderProfile::for_model(alias));
+        assert_eq!(resolved, validated);
+        assert_eq!(resolve(), validated);
+    }
+
+    #[test]
+    fn a_name_that_is_no_alias_reads_as_request_validation_reads_it() {
+        use ProviderProfile::{DeepSeek, OpenAi};
+        const SERVED: &str = "gpt-5.4-profile-rule-beside-an-alias";
+        ProviderProfile::register_model_aliases([(SERVED, "deepseek-v4-pro")]);
+        let names = [
+            SERVED,
+            "profile-rule/deepseek-v4-pro",
+            "gpt-5.4-profile-rule",
+        ];
+        let routed = names.map(|name| ProviderProfile::for_resolved_model(name, None));
+        assert_eq!(routed, [DeepSeek, DeepSeek, OpenAi]);
+        assert_eq!(routed, names.map(ProviderProfile::for_model));
+    }
+
+    #[test]
+    fn the_route_reads_validations_profile_of_an_alias_wherever_validation_has_one() {
+        use ProviderProfile::{Generic, Kimi, Minimax, OpenAi};
+        ProviderProfile::register_model_aliases([
+            ("route-rule/prod", "route-rule/MiniMax-M3"),
+            ("route-rule/fast", "route-rule/prod"),
+            ("route-rule-two/fast", "route-rule-two/prod"),
+            ("route-rule-two/prod", "route-rule-two/MiniMax-M3"),
+            ("route-rule/deepseek-v4-pro", "route-rule/MiniMax-M3"),
+            ("route-rule/shadowed", "route-rule/kimi-k3"),
+            ("route-rule/inactive-fast", "route-rule/MiniMax-M3"),
+            ("route-rule/inactive/kimi-k3", "route-rule/MiniMax-M3"),
+            ("route-rule/contract/deepseek-v4-pro", "route-rule/bound"),
+            ("route-rule/bound", "route-rule/MiniMax-M3"),
+        ]);
+        let rows = [
+            (
+                "route-rule/fast",
+                "route-rule/prod",
+                Generic,
+                Minimax,
+                Generic,
+            ),
+            (
+                "route-rule-two/fast",
+                "route-rule-two/prod",
+                Generic,
+                Minimax,
+                Generic,
+            ),
+            (
+                "route-rule/MiniMax-card",
+                "route-rule/deepseek-v4-pro",
+                Minimax,
+                Minimax,
+                Minimax,
+            ),
+            (
+                "route-rule/card",
+                "route-rule/deepseek-v4-pro",
+                Generic,
+                Minimax,
+                Minimax,
+            ),
+            (
+                "route-rule/kimi-card",
+                "route-rule/shadowed",
+                Kimi,
+                Kimi,
+                Kimi,
+            ),
+            (
+                "route-rule/card",
+                "route-rule/shadowed",
+                Generic,
+                Kimi,
+                Generic,
+            ),
+            (
+                "route-rule/inactive-fast",
+                "route-rule/gpt-4o",
+                Minimax,
+                OpenAi,
+                OpenAi,
+            ),
+            (
+                "route-rule/inactive/kimi-k3",
+                "route-rule/gpt-4o",
+                Minimax,
+                OpenAi,
+                OpenAi,
+            ),
+            (
+                "route-rule/card/kimi-k3",
+                "route-rule/prod",
+                Kimi,
+                Minimax,
+                Kimi,
+            ),
+            (
+                "route-rule/card/kimi-k3",
+                "route-rule/bound",
+                Kimi,
+                Minimax,
+                Minimax,
+            ),
+            (
+                "route-rule/card/kimi-k3",
+                "route-rule/deepseek-v4-pro",
+                Kimi,
+                Minimax,
+                Minimax,
+            ),
+        ];
+        let read = rows.map(|(alias, served, ..)| {
+            (
+                ProviderProfile::for_model(alias),
+                ProviderProfile::for_model(served),
+                ProviderProfile::for_resolved_model(alias, Some(served)),
+            )
+        });
+        assert_eq!(
+            read,
+            rows.map(|(.., alias, served, route)| (alias, served, route))
+        );
+    }
+
+    #[test]
+    fn responses_reasoning_effort_maps_glm53_levels_under_aliases() {
+        ProviderProfile::register_model_aliases([
+            ("resp-glm/prod", "resp-glm/MiniMax-M3"),
+            ("resp-glm/shadow-53", "zai-org/GLM-5.3"),
+        ]);
+        for (profile, requested, canonical, effort, expected) in [
+            (
+                ProviderProfile::Zai,
+                "resp-glm/glm-5.3",
+                Some("resp-glm/prod"),
+                "minimal",
+                "low",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm/glm-5.3",
+                Some("resp-glm/prod"),
+                "medium",
+                "high",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm/glm-5.3",
+                Some("resp-glm/prod"),
+                "xhigh",
+                "max",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm/fast",
+                Some("zai-org/GLM-5.3"),
+                "minimal",
+                "low",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm/glm-4.5",
+                Some("resp-glm/shadow-53"),
+                "minimal",
+                "minimal",
+            ),
+            (
+                ProviderProfile::Generic,
+                "resp-glm/prod",
+                None,
+                "minimal",
+                "minimal",
+            ),
+        ] {
+            assert_eq!(
+                profile.responses_reasoning_effort(requested, canonical, effort),
+                expected,
+                "{requested} -> {canonical:?} ({effort})"
+            );
         }
     }
 

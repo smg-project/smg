@@ -46,13 +46,12 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
-- `ProviderProfile::for_served_model`, `ProviderProfile::for_model_name` and
-  `ProviderProfile::is_vendor_contract`. The first is the profile of a model id a worker serves
-  under that name: the contract its vendor-named aliases give it, else the one its own name
-  selects, with no configured alias of the same name followed. The second is the profile a name
-  selects literally, ignoring configured aliases and contracts. The third says whether a profile
-  is a vendor's contract, the kind an alias binds to a served model. A router that resolves a
-  model alias itself selects the request's profile with them, beside `ProviderProfile::for_model`.
+- `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort` and
+  `ChatCompletionRequest::validate_tool_choice_for`. The first selects the profile a route applies
+  given a requested model name and its one alias resolution, keeping the vendor-contract binding
+  rule beside `ProviderProfile::register_model_aliases`. The second maps a Responses
+  `reasoning.effort` for a converted Chat prompt under the resolved model (GLM-5.3 levels). The
+  third validates `tool_choice` against the tools visible under an already-resolved profile.
 - Set `GenerateRequest.return_prompt_token_ids` to `true` to receive the full prompt sent to
   the worker in `GenerateResponse.prompt_token_ids` on each collected answer. The flag defaults
   to `false` and is serialized only when true. The response omits the ids unless requested.

@@ -1212,6 +1212,17 @@ impl ChatCompletionRequest {
             None => tools,
         }
     }
+
+    /// Validate `tool_choice` against the tools visible under `provider`.
+    pub fn validate_tool_choice_for(
+        &self,
+        provider: ProviderProfile,
+    ) -> Result<(), validator::ValidationError> {
+        let Some(tool_choice) = &self.tool_choice else {
+            return Ok(());
+        };
+        validate_tool_choice(self, provider, tool_choice)
+    }
 }
 
 impl Normalizable for ChatCompletionRequest {

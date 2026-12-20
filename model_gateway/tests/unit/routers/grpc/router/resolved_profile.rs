@@ -9,6 +9,8 @@ use crate::routers::grpc::testing::tool;
 const EFFORT_ID: u32 = 200;
 const MINIMAL_ID: u32 = 201;
 const LOW_ID: u32 = 202;
+const HIGH_ID: u32 = 203;
+const MAX_ID: u32 = 204;
 
 type Seen = Arc<std::sync::Mutex<Option<ts::GenerateRequest>>>;
 
@@ -21,6 +23,10 @@ async fn serve(ctx: &AppContext, seen: &Seen, card: ModelCard) {
                 ("effort", EFFORT_ID),
                 ("minimal", MINIMAL_ID),
                 ("low", LOW_ID),
+                ("medium", 205),
+                ("high", HIGH_ID),
+                ("xhigh", 206),
+                ("max", MAX_ID),
                 ("ok", 11),
             ]),
     );
@@ -255,5 +261,87 @@ async fn a_card_only_vendor_alias_keeps_its_required_tool_constraint_over_a_shad
     assert_eq!(
         required_call_constraint(&router, &seen, CARD_KIMI).await,
         Some(true)
+    );
+}
+
+#[tokio::test]
+async fn an_inactive_kimi_mapping_rejects_unconstrainable_required_tool_choice() {
+    const FAST: &str = "inactive-kimi/fast";
+    const PROD: &str = "inactive-kimi/prod";
+    ProviderProfile::register_model_aliases([(FAST, "inactive-kimi/kimi-k3"), (PROD, FAST)]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat: ChatCompletionRequest = validated(json!({
+        "model": FAST,
+        "messages": [
+            {"role": "system", "content": "", "tools": [tool("get_weather")]},
+            {"role": "user", "content": "weather?"}
+        ],
+        "tool_choice": "required",
+    }))
+    .await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    assert_eq!(
+        (response.status(), prompt_sent(&seen).is_some()),
+        (StatusCode::BAD_REQUEST, false)
+    );
+}
+
+#[tokio::test]
+async fn a_glm53_card_alias_over_a_shadowed_alias_maps_responses_minimal_effort_to_low() {
+    const PROD: &str = "shadowed-glm53/prod";
+    const CARD_GLM53: &str = "shadowed-glm53/glm-5.3";
+    ProviderProfile::register_model_aliases([(PROD, "shadowed-glm53/MiniMax-M3")]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(CARD_GLM53)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let mut prompts = Vec::new();
+    for (effort, stream) in [
+        ("minimal", false),
+        ("minimal", true),
+        ("medium", false),
+        ("xhigh", false),
+    ] {
+        let body: ResponsesRequest = validated(json!({
+            "model": CARD_GLM53,
+            "input": "hi",
+            "stream": stream,
+            "reasoning": {"effort": effort},
+        }))
+        .await;
+        let response = router
+            .route_responses(None, &tenant, body, CARD_GLM53)
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{effort} stream={stream}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        if !stream {
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+            assert_eq!(payload["reasoning"]["effort"], effort);
+        }
+        prompts.push(prompt_sent(&seen).expect("the response reached the engine"));
+    }
+    assert_eq!(
+        prompts,
+        [
+            vec![EFFORT_ID, LOW_ID],
+            vec![EFFORT_ID, LOW_ID],
+            vec![EFFORT_ID, HIGH_ID],
+            vec![EFFORT_ID, MAX_ID],
+        ]
     );
 }

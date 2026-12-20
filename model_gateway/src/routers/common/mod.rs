@@ -29,34 +29,6 @@ pub mod stream;
 mod worker_health_tests;
 pub mod worker_selection;
 
-use openai_protocol::profile::ProviderProfile;
-
-/// Profile a route applies for `requested` given its alias resolution (`canonical`).
-/// Keeps validation's `for_model(requested)` when `canonical` is `None`, when `served`
-/// reads alike (`for_model` or `for_served_model`), or when `requested` literally names
-/// a vendor contract matching validation while `for_served_model(served)` selects none.
-/// Otherwise falls back to `for_model(served)`.
-pub(crate) fn resolved_model_profile(requested: &str, canonical: Option<&str>) -> ProviderProfile {
-    let validated = ProviderProfile::for_model(requested);
-    let Some(served) = canonical else {
-        return validated;
-    };
-    let named = ProviderProfile::for_model(served);
-    if named == validated {
-        return validated;
-    }
-    let own = ProviderProfile::for_served_model(served);
-    if own == validated
-        || (validated.is_vendor_contract()
-            && ProviderProfile::for_model_name(requested) == validated
-            && !own.is_vendor_contract())
-    {
-        validated
-    } else {
-        named
-    }
-}
-
 /// Body size from which upstream request bodies are sent as one-shot streams. A streamed body's
 /// `try_clone()` is `None` in every layer that would otherwise hold a refcount until response
 /// headers (the stale-conn resend guard, reqwest's internal retry and redirect clones), so the
@@ -1039,7 +1011,3 @@ mod tests {
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
 mod classic_pair_select_rows;
-
-#[cfg(test)]
-#[path = "../../../tests/unit/routers/common/resolved_profile.rs"]
-mod resolved_profile;
