@@ -2141,6 +2141,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Reserve (or retrieve) a stable UUID for a worker URL.
     pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+        // Under the fleet lock, so a removal mid-teardown cannot hand out the id it is unbinding.
         let _update = self.lock_global_for_reservation();
         self.url_to_id.entry(url.to_string()).or_default().clone()
     }
@@ -2148,12 +2149,18 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Drop the id [`Self::reserve_id_for_url`] reserved for `url` unless a worker registered under
     /// it.
     pub fn release_reservation(&self, url: &str) {
-        let Some(bound) = self.url_to_id.get(url).map(|id| id.clone()) else {
-            return;
-        };
+        // Read before the lock: an id bound while this call waits is a successor's, not ours.
+        if let Some(bound) = self.url_to_id.get(url).map(|id| id.clone()) {
+            self.release_reservation_if_id(url, &bound);
+        }
+    }
+
+    /// Drop `url`'s reservation only while it still maps to `worker_id` and no worker is live.
+    pub fn release_reservation_if_id(&self, url: &str, worker_id: &WorkerId) {
         let _update = self.lock_global_for_reservation();
-        self.url_to_id
-            .remove_if(url, |_, id| *id == bound && !self.workers.contains_key(id));
+        self.url_to_id.remove_if(url, |_, id| {
+            id == worker_id && !self.workers.contains_key(id)
+        });
     }
 
     #[cfg(not(test))]

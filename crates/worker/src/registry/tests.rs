@@ -6057,6 +6057,49 @@ fn release_reservation_drops_unused_reservation_and_keeps_live_worker() {
     assert!(registry.is_current_handle(&worker));
 }
 
+#[test]
+fn release_reservation_if_id_drops_only_matching_unused_id() {
+    let registry = WorkerRegistry::new();
+    let url = "http://id-matched-release:8080";
+    let first: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old_id = registry.register(first).expect("first worker registers");
+    assert!(registry.remove(&old_id).is_some());
+
+    let retry_id = registry.reserve_id_for_url(url);
+    assert_ne!(retry_id, old_id);
+
+    registry.release_reservation_if_id(url, &old_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(retry_id.clone()),
+        "a stale id release after removal must keep the retry's fresh reservation"
+    );
+
+    registry.release_reservation_if_id(url, &retry_id);
+    assert!(
+        registry.get_id_by_url_or_reservation(url).is_none(),
+        "a matching unused reservation is dropped"
+    );
+
+    let live: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let live_id = registry
+        .register(Arc::clone(&live))
+        .expect("live worker registers");
+    registry.release_reservation_if_id(url, &live_id);
+    assert_eq!(registry.get_id_by_url(url), Some(live_id));
+    assert!(registry.is_current_handle(&live));
+}
+
 impl<G: Generation> super::WorkerRegistry<G> {
     pub(crate) fn arm_after_model_index_write_pause(
         &self,
