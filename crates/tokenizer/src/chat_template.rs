@@ -4278,7 +4278,7 @@ fn final_text(message: &JsonValue) -> Option<&str> {
 }
 
 /// Append `marker` to the text the final message is continued from.
-fn tag_final_message(message: &mut JsonValue, sentinel: &str, marker: &str) -> Result<()> {
+fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
     let text = match message.get_mut("content") {
         Some(JsonValue::Array(parts)) => parts.iter_mut().rev().find_map(|p| p.get_mut("text")),
         content => content,
@@ -4286,37 +4286,49 @@ fn tag_final_message(message: &mut JsonValue, sentinel: &str, marker: &str) -> R
     let Some(JsonValue::String(text)) = text else {
         return Err(anyhow!("the final message has no text to continue"));
     };
-    if !sentinel.is_empty() {
-        let at = text.trim_end_matches(python_isspace).len();
-        text.insert_str(at, sentinel);
-    }
     text.push_str(marker);
     Ok(())
 }
 
-/// Cut a rendering of the tagged conversation right after the continued
-/// text: at `marker`, and also past the whitespace before it when the
-/// template trimmed the marker's trailing space. The text must end right
-/// there (whitespace aside), or `probe` must confirm the template moved
-/// `marker` behind the turn's tool calls.
+fn flip_final_char(message: &mut JsonValue) -> Option<(char, char)> {
+    let JsonValue::String(text) = (match message.get_mut("content")? {
+        JsonValue::Array(parts) => parts.iter_mut().rev().find_map(|p| p.get_mut("text"))?,
+        content => content,
+    }) else {
+        return None;
+    };
+    let orig = text.pop()?;
+    let alt = if orig == 'a' { 'b' } else { 'a' };
+    text.push(alt);
+    Some((orig, alt))
+}
+
+fn marker_cut(rendered: &str, marker: &str) -> Option<(usize, usize)> {
+    let at = rendered.rfind(marker.trim_end())?;
+    let cut = if rendered[at..].starts_with(marker) {
+        at
+    } else {
+        rendered[..at].trim_end_matches(python_isspace).len()
+    };
+    Some((at, cut))
+}
+
+/// Cut a rendering of the tagged conversation right after the continued text
+/// (or behind its tool calls when `probe` confirms the template moved `marker`
+/// there). `Ok(None)` falls back; `Err` propagates only from `probe`.
 fn cut_at_final_message(
     mut rendered: String,
     text: &str,
     marker: &str,
-    probe: impl FnOnce(&str, &str) -> Result<bool>,
+    probe: impl FnOnce(&str) -> Result<bool>,
 ) -> Result<Option<String>> {
-    let Some(tag_at) = rendered.rfind(marker.trim_end()) else {
+    let Some((tag_at, cut)) = marker_cut(&rendered, marker) else {
         return Ok(None);
-    };
-    let cut = if rendered[tag_at..].starts_with(marker) {
-        tag_at
-    } else {
-        rendered[..tag_at].trim_end_matches(python_isspace).len()
     };
     let ok = rendered[..tag_at]
         .trim_end_matches(python_isspace)
         .ends_with(text.trim_matches(python_isspace))
-        || probe(&rendered, &rendered[..cut])?;
+        || probe(&rendered[..cut])?;
     Ok(ok.then(|| {
         rendered.truncate(cut);
         rendered
@@ -4365,12 +4377,9 @@ pub(crate) fn continue_final_message(
         return Err(anyhow!("no final message to continue"));
     };
     let marker = continuation_marker(messages, &params);
-    let has_calls = last
-        .get("tool_calls")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|calls| !calls.is_empty());
+    let calls = last["tool_calls"].as_array().filter(|c| !c.is_empty());
     let params = ChatTemplateParams {
-        now: params.now.or_else(|| has_calls.then(render_instant)),
+        now: params.now.or_else(|| calls.is_some().then(render_instant)),
         ..params
     };
     let mut probe_err = None;
@@ -4378,7 +4387,7 @@ pub(crate) fn continue_final_message(
         let text =
             final_text(last).ok_or_else(|| anyhow!("the final message has no text to continue"))?;
         let mut tagged = last.clone();
-        tag_final_message(&mut tagged, "", &marker)?;
+        tag_final_message(&mut tagged, &marker)?;
         let params = ChatTemplateParams {
             continue_final_message: false,
             ..params
@@ -4386,37 +4395,73 @@ pub(crate) fn continue_final_message(
         let mut tagged_messages = head.to_vec();
         tagged_messages.push(tagged);
         let rendered = render(&tagged_messages, ChatTemplateParams { ..params })?;
-        cut_at_final_message(rendered, text, &marker, |full, before_cut| {
-            if !has_calls {
+        cut_at_final_message(rendered, text, &marker, |before_cut| {
+            let Some(calls) = calls else {
                 return Ok(false);
-            }
-            let mut sentinel = String::from("CONTINUE_FINAL_MESSAGE_BOUNDARY");
-            while full.contains(&sentinel) || text.contains(&sentinel) {
-                sentinel.push('_');
-            }
+            };
             let mut probed_last = last.clone();
-            tag_final_message(&mut probed_last, &sentinel, &marker)?;
+            let Some((orig, alt)) = flip_final_char(&mut probed_last) else {
+                return Ok(false);
+            };
+            tag_final_message(&mut probed_last, &marker)?;
             tagged_messages.pop();
             tagged_messages.push(probed_last);
             let probed = render(&tagged_messages, ChatTemplateParams { ..params })?;
-            let Some(at) = probed.rfind(marker.trim_end()) else {
+            let (_, cut) = marker_cut(&probed, &marker)
+                .ok_or_else(|| anyhow!("continuation verification probe lost the marker"))?;
+            let pb = &probed[..cut];
+            let mut p = before_cut
+                .bytes()
+                .zip(pb.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while p > 0 && (!before_cut.is_char_boundary(p) || !pb.is_char_boundary(p)) {
+                p -= 1;
+            }
+            let trimmed = text.trim_matches(python_isspace);
+            let calls_in = |tail: &str| {
+                !tail.trim_matches(python_isspace).is_empty()
+                    && calls.iter().all(|c| {
+                        c["function"]["name"]
+                            .as_str()
+                            .or_else(|| c["name"].as_str())
+                            .is_none_or(|n| n.is_empty() || tail.contains(n))
+                    })
+            };
+            let (ol, al) = (orig.len_utf8(), alt.len_utf8());
+            if before_cut[p..].starts_with(orig)
+                && pb[p..].starts_with(alt)
+                && before_cut[p + ol..] == pb[p + al..]
+            {
+                let end = p + ol;
+                return Ok(before_cut[..end]
+                    .trim_end_matches(python_isspace)
+                    .ends_with(trimmed)
+                    && calls_in(&before_cut[end..]));
+            }
+            if !python_isspace(orig) {
                 return Ok(false);
-            };
-            let cut = if probed[at..].starts_with(&*marker) {
-                at
-            } else {
-                probed[..at].trim_end_matches(python_isspace).len()
-            };
-            let Some(sent_at) = probed[..cut].rfind(&sentinel) else {
-                return Ok(false);
-            };
-            let (head_s, tail_s) = (&probed[..sent_at], &probed[sent_at + sentinel.len()..cut]);
-            Ok(head_s
-                .trim_end_matches(python_isspace)
-                .ends_with(text.trim_matches(python_isspace))
-                && cut == before_cut.len() + sentinel.len()
-                && before_cut.starts_with(head_s)
-                && before_cut.ends_with(tail_s))
+            }
+            let ws_kept = &text[text.trim_end_matches(python_isspace).len()..text.len() - ol];
+            let suffix = before_cut
+                .bytes()
+                .rev()
+                .zip(pb.bytes().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let min_at = before_cut.len().saturating_sub(suffix);
+            Ok(pb.len() == before_cut.len() + ws_kept.len() + al
+                && min_at <= p
+                && [min_at, p].into_iter().any(|at| {
+                    before_cut.is_char_boundary(at)
+                        && pb.is_char_boundary(at)
+                        && pb[at..].starts_with(ws_kept)
+                        && pb[at + ws_kept.len()..].starts_with(alt)
+                        && before_cut[..at]
+                            .trim_end_matches(python_isspace)
+                            .ends_with(trimmed)
+                        && calls_in(&before_cut[at..])
+                }))
         })
         .map_err(|err| {
             probe_err = Some(err);

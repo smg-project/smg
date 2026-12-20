@@ -482,7 +482,7 @@ mod tests {
     const PROBE_RENDER_ERROR: &str = r"
 {%- for m in messages -%}
 {%- if m.role == 'assistant' -%}
-{%- if 'CONTINUE_FINAL_MESSAGE_BOUNDARY' in m.content -%}{{ raise_exception('probe rejected') }}{%- endif -%}
+{%- if m.content.startswith('Checking now.a') -%}{{ raise_exception('probe rejected') }}{%- endif -%}
 {%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
 {%- set _has_cfm = m.tool_calls is defined and m.content.endswith(_cfm_tag) -%}
 {{- '<|im_start|>assistant\n' -}}
@@ -580,6 +580,190 @@ mod tests {
                 .as_ref()
                 .is_err_and(|e| e.to_string().contains("probe rejected")),
             "{probe_err:?}"
+        );
+    }
+
+    const TOJSON_BEFORE_CALLS: &str = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content | tojson -}}{{- m.tool_calls | tojson -}}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    const LITERAL_BEFORE_CALLS: &str = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{{- '<|im_start|>assistant\n' + m.content.replace('CONTINUE_FINAL_MESSAGE_TAG ', 'XYZCONTINUE_FINAL_MESSAGE_TAG ') -}}
+{{- '<call>' + m.tool_calls[0].function.name + '</call><|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    const LENGTH_LIMITED_CALLS: &str = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set content = m.content[:32] -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- content[:(content | length) - (_cfm_tag | length)] if _has_cfm else content -}}
+{{- '<|tool_call_start|>[' + m.tool_calls[0].function.name + '()]<|tool_call_end|>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    #[test]
+    fn rejects_escaped_newline_cut_before_tool_calls() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": {}}
+        });
+        let with_reasoning = chat(json!({
+            "content": "OK\n",
+            "reasoning_content": "plan",
+            "tool_calls": [call]
+        }));
+        let refused = render(TOJSON_BEFORE_CALLS, &with_reasoning, false, true, None);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("reasoning_content")),
+            "{refused:?}"
+        );
+
+        let plain = chat(json!({"content": "OK\n", "tool_calls": [call]}));
+        assert_eq!(
+            continue_final(TOJSON_BEFORE_CALLS, &plain),
+            prompt_then_text(TOJSON_BEFORE_CALLS, &plain, "OK\n")
+        );
+
+        let literal = chat(json!({"content": "OK", "tool_calls": [call]}));
+        assert_eq!(
+            continue_final(LITERAL_BEFORE_CALLS, &literal),
+            prompt_then_text(LITERAL_BEFORE_CALLS, &literal, "OK")
+        );
+    }
+
+    #[test]
+    fn keeps_calls_on_length_limited_template_and_large_boundary_input() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": {"city": "Paris"}}
+        });
+        let dir = TempDir::new().unwrap();
+        let tokenizer_path = dir.path().join("tokenizer.json");
+        let template_path = dir.path().join("chat_template.jinja");
+        fs::write(
+            &tokenizer_path,
+            r#"{"version": "1.0", "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}}"#,
+        )
+        .unwrap();
+        fs::write(&template_path, LENGTH_LIMITED_CALLS).unwrap();
+        let mut tokenizer = HuggingFaceTokenizer::from_file_with_chat_template(
+            tokenizer_path.to_str().unwrap(),
+            template_path.to_str(),
+        )
+        .unwrap();
+        let messages = chat(json!({"content": "OK", "tool_calls": [call]}));
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding(
+                &messages,
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(rendered.continued_final_message);
+        assert_eq!(
+            rendered.text,
+            "<|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\nOK<|tool_call_start|>[get_weather()]<|tool_call_end|>"
+        );
+
+        tokenizer
+            .set_chat_template(MOVES_TAG_BEHIND_CALLS.to_string())
+            .unwrap();
+        let boundary_heavy = vec![
+            json!({
+                "role": "user",
+                "content": format!("CONTINUE_FINAL_MESSAGE_BOUNDARY{}", "_".repeat(4000))
+            }),
+            json!({"role": "assistant", "content": "Checking now.", "tool_calls": [call]}),
+        ];
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding(
+                &boundary_heavy,
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(rendered.continued_final_message);
+        assert!(rendered.text.ends_with(
+            "<|im_start|>assistant\nChecking now.\
+             <|tool_call_start|>[get_weather(city='Paris')]<|tool_call_end|>"
+        ));
+
+        let trimmed_marker_space = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- (m.content[:(m.content | length) - (_cfm_tag | length)] | trim) if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.name + '()</call>' -}}
+{%- if _has_cfm -%}{{- ' ' + (_cfm_tag | trim) -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        assert_eq!(
+            continue_final(
+                trimmed_marker_space,
+                &chat(json!({"content": "OK  ", "tool_calls": [call]}))
+            ),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>get_weather()</call>"
+        );
+
+        let probe_loses_marker = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) and not m.content.startswith('Oa') -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if m.content.endswith(_cfm_tag) else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.name + '()</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let lost = render(probe_loses_marker, &messages, false, true, None);
+        assert!(
+            lost.as_ref()
+                .is_err_and(|e| e.to_string().contains("lost the marker")),
+            "{lost:?}"
         );
     }
 }
