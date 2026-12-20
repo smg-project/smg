@@ -284,6 +284,14 @@ enum Look {
     Unread(SpecRejected),
 }
 
+/// What was told of the pending state's read error: to the door under a lead, and in a
+/// standby's log since a lead last looked.
+#[derive(Default)]
+struct Unread {
+    leader: Option<(Leading, String)>,
+    standby: Option<String>,
+}
+
 /// Only a leader reconsiders an unchanged state. It does so when [`Door::source_stood`]
 /// is false and either a take came after its last leader read or a follower last showed
 /// the state.
@@ -306,8 +314,7 @@ pub(crate) struct SpecFile {
     /// Pending identity or lookup error, with the digest if bytes were read.
     moved: Option<(Seen, Option<[u8; 32]>)>,
     unsettled: u32,
-    /// Suppress a repeated read error on the same pending state under the same lead.
-    unread: Option<(Leading, String)>,
+    unread: Option<Unread>,
 }
 
 impl SpecFile {
@@ -467,15 +474,20 @@ impl SpecFile {
                 self.door.shown(None, self.format);
             }
             let failed = SpecRejected::Unreadable(error.clone());
+            let unread = self.unread.get_or_insert_default();
             let Some(leading) = lead else {
-                debug!(%failed, "policy spec file not read on a standby: its take tells it");
+                if unread.standby.as_ref() != Some(error) {
+                    debug!(%failed, "policy spec file not read on a standby: its take tells it");
+                    unread.standby = Some(error.clone());
+                }
                 return Look::Unread(failed);
             };
+            unread.standby = None;
             let told = (leading, error.clone());
-            if self.unread.as_ref() == Some(&told) {
+            if unread.leader.as_ref() == Some(&told) {
                 return Look::Unread(failed);
             }
-            self.unread = Some(told);
+            unread.leader = Some(told);
             return Look::Unread(self.door.reject(failed));
         }
         self.moved = None;
