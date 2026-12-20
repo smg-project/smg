@@ -1,5 +1,5 @@
-//! Both paths defer requests held to places to the staged pass, whereas a draw or a scorer's walk
-//! could reach outside them.
+//! [`run_engines`] and [`run_owned`] defer requests held to places to the staged pass, since a
+//! draw or a scorer's walk could reach outside those places.
 
 use super::{
     places, run_single, score_survivors, trace_ordered, Buffers, Engine, Planned, Set, DRAW_BOUND,
@@ -16,8 +16,8 @@ use crate::{
 
 const ENGINE_TARGETS: usize = 2;
 
-/// The other representative is the alternate because an engine's ranks can fail together; on
-/// falling back to the full pass, keep the original seed for replay.
+/// Across several engines the alternate is the other engine's representative, as an engine's
+/// ranks can fail together. On falling back to the full pass, keep the original seed for replay.
 #[inline(never)]
 pub(super) fn run_engines(
     engine: &Engine,

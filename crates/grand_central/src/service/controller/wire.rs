@@ -539,7 +539,7 @@ pub(crate) enum Decided {
         decision: Decision,
         lease: Option<Leased>,
         encode: Option<ItemsPlaced>,
-        /// Where the answer does not leave, that ticket is given up.
+        /// The ticket the decision minted, given up where the answer does not leave.
         minted: Option<u64>,
         would_refuse: Option<LimitAmount>,
     },

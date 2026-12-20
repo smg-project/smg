@@ -22,7 +22,7 @@ impl Header {
     }
 
     /// The marker can only end inside the new bytes, so the search starts `marker.len() - 1` bytes
-    /// before them, at a character boundary.
+    /// before them, moved back to a character boundary.
     pub(super) fn push(&mut self, bytes: &str) -> Option<Found> {
         let before = self.text.len();
         self.text.push_str(bytes);

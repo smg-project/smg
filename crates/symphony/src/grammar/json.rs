@@ -84,8 +84,8 @@ pub(super) struct NamedArguments<'a> {
     pub(super) between_calls: &'a str,
 }
 
-/// That opener is the terminal of the row from the turn's own state into the arguments state;
-/// `None` for a table without one.
+/// Without call markers, the opener is the terminal of the row from the turn's own state into the
+/// arguments state; `None` for a table without one.
 pub(super) fn named_arguments_calls(
     format: &Format,
     syntax: NamedArguments<'_>,

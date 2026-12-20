@@ -1,5 +1,3 @@
-//! Message request building stage: Build proto GenerateRequest for message requests
-
 use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
@@ -28,10 +26,6 @@ use crate::routers::{
     },
 };
 
-/// Message request building stage
-///
-/// Builds a backend-specific proto GenerateRequest from the PreparationOutput
-/// and CreateMessageRequest sampling parameters.
 pub(crate) struct MessageRequestBuildingStage {
     settings: PlanSettings,
 }
@@ -42,10 +36,6 @@ impl MessageRequestBuildingStage {
     }
 }
 
-/// Build the backend `GenerateRequest` from the Messages request through the
-/// sequence the chat and Messages stages share ([`backed_plan::build`]), with
-/// the Messages request's client builder, its id prefix and the sampling mask
-/// of its request type; returns the plan and the attempt stamp.
 #[expect(clippy::too_many_arguments)]
 fn build_messages_backed_plan(
     ctx: &mut RequestContext,
@@ -71,7 +61,6 @@ fn build_messages_backed_plan(
             return_prompt_text: false,
             token_ids,
             tool_constraints,
-            // A Messages body names no format of its own.
             format_set_aside: FormatSetAside::default(),
             table_tag,
             first_token_tag,
@@ -141,13 +130,8 @@ impl BuildStage for MessageRequestBuildingStage {
             },
         );
 
-        // What constrains the output on the selected worker, and Symphony's
-        // assignment, decided as for a chat request (`reading::decide`), in
-        // the order the chat builder has: the assignment takes the constraint
-        // as the request carries it, before the worker's shaping in the plan
-        // builder below. The `auto` tag derives for the request over the
-        // tools the template sees. The state records which parser reads the
-        // message, for the response's header.
+        // Symphony's assignment takes the constraint as the request carries it, before the worker's
+        // shaping in the plan builder below, in the chat builder's order.
         let reading::Decided {
             table_tag,
             tool_constraints,
@@ -165,9 +149,6 @@ impl BuildStage for MessageRequestBuildingStage {
             &processed_messages.text,
             tool_constraints,
             |_| {
-                // The tag shares the spec's tools where `tool_choice` narrows
-                // nothing (the common case): no copy of the schemas on the
-                // first attempt; a narrowed list is the one the narrowing owns.
                 let tools: Arc<[_]> = match utils::template_tools(
                     &spec.chat_tools,
                     messages_request.tool_choice.as_ref(),
@@ -204,8 +185,6 @@ impl BuildStage for MessageRequestBuildingStage {
         )?;
 
         spec.prompt_tokens = prompt_tokens;
-        // The selected worker's window, for the stop reason of a `length`
-        // finish (`MessagesResponseSpec::length_stop_reason`).
         spec.context_window = ctx
             .state
             .workers

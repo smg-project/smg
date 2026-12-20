@@ -960,6 +960,7 @@ fn a_tried_worker_names_every_rank_of_its_engine_once() {
     assert!(pool.has_ranks());
     let id = |place: usize| worker_id(workers[place].as_ref());
     let of = |lists: &[&PoolRecords], tried: &[WorkerId]| {
+        // The buffer starts non-empty: what it held is dropped.
         PoolRecords::tried_engines(lists.iter().copied(), tried, || vec![WorkerId(9)])
             .expect("a list with ranks")
     };

@@ -30,7 +30,7 @@ use crate::routers::{
 };
 
 const MAX_ITEMS_PER_REQUEST: usize = 20;
-/// Also the fewest rows a further store read of one list asks for.
+/// Rows of a page with no `limit`, and the fewest a further store read of one list asks for.
 const DEFAULT_LIST_LIMIT: usize = 100;
 const MAX_LIST_LIMIT: usize = 100;
 /// The longest client-supplied item id, in bytes: the SQL stores' id columns are 64 wide.
@@ -692,8 +692,8 @@ async fn store_items(
         }
     }
 
-    // Adoptions go first: a gone one is re-written, and that write must precede the reference reads
-    // (a reference may name its id, or be what that write evicts).
+    // Adoptions go first: a gone one with its own content is re-written, and that write must
+    // precede the reference reads (a reference may name its id, or be what that write evicts).
     if wrote {
         for Adoption { id: item_id, own } in adopted {
             match item_storage.get_item(&item_id).await {
@@ -752,6 +752,8 @@ const ITEM_INCLUDE_VALUES: [&str; 8] = [
     "web_search_call.results",
 ];
 
+/// Parses `include` of `GET /v1/conversations/{id}/items/{item}` from the raw query (`include[]=x`,
+/// `include=x`, `include[0]=x`).
 pub fn parse_item_include_query(query: Option<&str>) -> Result<Option<Vec<String>>, Response> {
     let Some(query) = query else {
         return Ok(None);
@@ -1051,6 +1053,7 @@ fn message_content_parts(role: Option<&str>, content: Option<&Value>) -> Value {
     }
 }
 
+/// The Conversation object; `metadata` is always present, `{}` when none was given.
 pub fn conversation_to_json(conversation: &Conversation) -> Value {
     json!({
         "id": conversation.id.0,

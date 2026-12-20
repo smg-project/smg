@@ -1254,8 +1254,8 @@ fn rows() -> Vec<Row> {
         vec![items(&[1, 2, 3]).as_one(), items(&[1, 2, 3])],
     ));
 
-    // The ceiling is 1 while the encoders' requests sum under their number, else 5/4 of that sum
-    // plus one over their number, rounded up; a cap is the lesser of it and the limit.
+    // The ceiling is 1 while the encoders' requests sum under their number, else
+    // 5 * (sum + 1) / (4 * number), rounded up; a cap is the lesser of it and the limit.
     let prepared = |encoders: [&'static str; 3], prefill: &'static str| {
         let encoders = encoders.map(prepared_encoder);
         fleet(

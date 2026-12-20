@@ -54,8 +54,8 @@ fn validate_sdp_takes_an_offer_only_with_a_sha256_fingerprint() {
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
 }
 
-/// The parser reads the transport level first, so where session and transport levels name different
-/// hashes only the sha-256 line is handed on.
+/// Only the sha-256 line is handed on: the parser reads the transport level first, and no other
+/// digest may be left for it to take.
 #[test]
 fn validate_sdp_hands_on_the_sha256_fingerprint_lines_alone() {
     let offer = audio_offer();

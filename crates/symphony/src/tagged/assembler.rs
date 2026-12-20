@@ -20,28 +20,29 @@ const FUNCTION_OPEN: usize = 0;
 const PARAMETER_OPEN: usize = 1;
 const PARAMETER_CLOSE: usize = 2;
 const FUNCTION_CLOSE: usize = 3;
+/// The four tags of the syntax: a function's opening up to its name, a parameter's opening up to
+/// its key, a parameter's close, a function's close.
 pub const TAGS: [&str; 4] = ["<function=", "<parameter=", "</parameter>", "</function>"];
 
 /// How a family's template writes a value that is not a string. Qwen 3.5, Qwen3-Coder and their
 /// kin write an object or a list as JSON (`tojson`) and a boolean or null as Python's word
 /// (`True`, `None`); Seed-OSS writes every value with Python's `str`, an object or a list as its
-/// repr (`{'size': 'large'}`). The assembler reads all of these as the JSON they stand for
-/// (`json`); the grammar derived from a table pins an object's or a list's
-/// shape only where the template writes it as JSON.
+/// repr (`{'size': 'large'}`). The grammar pins an object's or a list's shape only under `Json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spelling {
     Json,
     Python,
 }
 
-/// The assembler takes the template's two newlines away only where the template writes them, so a
-/// value that ends in a newline reaches the client whole.
+/// `OwnLine`: the template writes a newline after `<parameter=KEY>` and one before `</parameter>`,
+/// which the assembler takes away; under `Direct` a value's final newline is the value's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     OwnLine,
     Direct,
 }
 
+/// The events of one block's tool calls, from the bytes of their tags.
 #[derive(Clone, Debug)]
 pub struct Assembler {
     index: u32,
@@ -86,6 +87,8 @@ enum Mode {
 }
 
 impl Assembler {
+    /// An assembler for the block's calls, the first at `index` and their ids counting from `ids`,
+    /// reading the values where the family's template puts them.
     pub fn new(index: u32, ids: CallIds, placement: Placement) -> Self {
         Self {
             index,
@@ -103,6 +106,7 @@ impl Assembler {
         }
     }
 
+    /// Whether a call has started, that is, whether `ToolCallStart` has been pushed.
     pub fn started(&self) -> bool {
         self.function.is_some()
     }
@@ -118,6 +122,8 @@ impl Assembler {
         bytes.len()
     }
 
+    /// The model ended the block before `</function>`: a call read whole gets its object closed,
+    /// and a name, a tag or a value cut short is refused ([`refuse`](super::refuse)).
     pub fn close(mut self, out: &mut Events) {
         self.close_open_string(MalformedReason::OpenAtTheMarker, out);
         let held = self.held_tag();
@@ -165,6 +171,7 @@ impl Assembler {
         });
     }
 
+    /// No more bytes will come, and the call never closed.
     pub fn finish(mut self, out: &mut Events) {
         let held = self.held_tag();
         self.carried.push_str(&held);
@@ -177,6 +184,7 @@ impl Assembler {
         }
     }
 
+    /// The stream's stop inside the block: the model's own end of output, not a cut.
     pub fn stop(mut self, as_marker: bool, out: &mut Events) {
         let string_open = self.started() && self.open_string();
         let whole =
@@ -212,8 +220,8 @@ impl Assembler {
         true
     }
 
-    /// The whitespace after the block's last call is taken from the block so that neither ending
-    /// says it again.
+    /// The engine drops this whitespace after the block's last call as the region's wrapping;
+    /// taking it from the block keeps the block's ending from saying it again.
     pub fn trailing_whitespace(&mut self) -> String {
         if matches!(self.stage, Stage::AfterCall)
             && !(self.released && !self.scanner.held().is_empty())
@@ -431,7 +439,7 @@ impl Assembler {
 
     fn parameter_named(&mut self, key: String, declared: &Declared, out: &mut Events) {
         if key.is_empty() {
-            // The engine's parser keeps an empty parameter name and writes `"": value`; here it is refused.
+            // The engine's parser writes an empty name as `"": value`; here it is refused.
             self.report_tag(MalformedReason::EmptyName, out);
             self.stage = Stage::Between;
             return;

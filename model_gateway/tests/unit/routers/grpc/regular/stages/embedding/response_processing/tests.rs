@@ -104,6 +104,7 @@ fn a_float_absent_or_unknown_format_keeps_the_float_array() {
 
 #[test]
 fn base64_of_is_the_encoding_of_all_the_bytes_at_every_length() {
+    // 200 values span several parts of `BASE64_VALUES_A_PART` (48), so the part-joining path runs.
     let values: Vec<f32> = (0..200u16).map(|i| f32::from(i) * 0.37 - 11.0).collect();
     for len in 0..=values.len() {
         let vector = &values[..len];

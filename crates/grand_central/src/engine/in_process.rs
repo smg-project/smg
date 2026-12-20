@@ -141,6 +141,7 @@ impl HeldFaults {
 /// Gateway and controller publish the same family, one series per [`POLICY_FAULT_KINDS`] entry.
 pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
 
+/// The help text of [`POLICY_FAULTS_TOTAL`]: what each fault kind counts.
 pub const POLICY_FAULTS_HELP: &str = "Panics Grand Central held under its own catches, by kind: \
     decision (a decision that panicked, a shadow's beside a live decision among them), event (a \
     stage at a word Grand Central told it), upkeep (a step of Grand Central's upkeep)";
@@ -239,7 +240,9 @@ pub enum WorkerLists<'a> {
     Encode(EncodeLists<'a>),
 }
 
+/// A maker that supplies the host lists required by [`Decides`].
 pub trait LendsLists: RequestMaker {
+    /// The host's worker lists for this request; the default lends none, which the engine refuses.
     fn workers(&self) -> WorkerLists<'_> {
         WorkerLists::None
     }
@@ -383,17 +386,20 @@ impl PoolMembers {
         }
     }
 
+    /// Fixed worker facts, pool engines and pool number for the life of the list.
     #[must_use]
     pub fn records(&self, spec: &AppliedSpec, clock: &DecisionClock) -> &PoolRecords {
         self.records
             .get_or_init(|| PoolRecords::new(&self.workers, spec, clock))
     }
 
+    /// How many times the list's reports were converted, or zero before its records exist.
     #[must_use]
     pub fn conversions(&self) -> u64 {
         self.records.get().map_or(0, PoolRecords::conversions)
     }
 
+    /// Every wire mode the list's workers registered with, gathered on first use.
     #[must_use]
     pub fn wires(&self) -> WireModes {
         *self.wires.get_or_init(|| {
@@ -403,6 +409,8 @@ impl PoolMembers {
         })
     }
 
+    /// The list's affinity state, which refreshes cache-index worker numbers and warming rows once
+    /// a second and on number reassignment.
     #[must_use]
     pub fn affinity(&self) -> &PoolAffinity {
         &self.affinity
@@ -615,6 +623,7 @@ impl PoolMembers {
 }
 
 impl InProcess {
+    /// An engine under `spec` with no host data; [`Self::start`] makes one with it.
     #[must_use]
     pub fn new(mut spec: AppliedSpec) -> Self {
         // Sharing sets both session times from the spec.
@@ -739,6 +748,8 @@ impl InProcess {
         self.held.read()
     }
 
+    /// The engine's affinity state; supply the gateway's cache-event indexes once at startup via
+    /// [`Affinity::set_indexes`].
     #[must_use]
     pub fn affinity(&self) -> &Affinity {
         &self.affinity
@@ -750,6 +761,8 @@ impl InProcess {
         self.left(WorkerId::from_address(address));
     }
 
+    /// Call at registration alongside classic policies, subject to the registry and ordering rules
+    /// of [`Self::forget`].
     pub fn joined(&self, address: &str) {
         self.came(WorkerId::from_address(address));
     }
@@ -803,8 +816,7 @@ impl InProcess {
         self.word_caught(tell);
     }
 
-    /// Have `send` keep `ends_unleased` from that same read for [`Self::sent_ended`]. Zero means no
-    /// end.
+    /// `send` must keep the `ends` it is given for [`Self::sent_ended`]. Zero means no end.
     pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> bool {
         let document = self.in_force();
         let sent = send(document.ends_unleased);
@@ -1104,16 +1116,20 @@ impl InProcess {
         core(engine, &|| self.clock.micros(Instant::now()));
     }
 
+    /// The engine's decision clock, on which list records must be built.
     #[must_use]
     pub fn clock(&self) -> &DecisionClock {
         &self.clock
     }
 
+    /// How many stage panics were caught during lease issue, dispatch, completion, release or
+    /// membership changes.
     #[must_use]
     pub fn unheard(&self) -> u64 {
         self.held.words.load(Ordering::Relaxed)
     }
 
+    /// A handle to the spec in force now, which keeps showing this version across reloads.
     #[must_use]
     pub fn spec(&self) -> SpecHandle {
         SpecHandle(self.document.load_full())
@@ -1131,21 +1147,26 @@ impl InProcess {
         document::pairing_of(self.words.load(Ordering::Acquire))
     }
 
+    /// True for nonzero `explain.sample`.
     #[must_use]
     pub fn keeps_sample(&self) -> bool {
         document::samples_of(self.words.load(Ordering::Acquire))
     }
 
+    /// Whether some binding issues session IDs; check before generating an ID solely for
+    /// `PlaceRequest::issued_session`.
     #[must_use]
     pub fn issues_session_ids(&self) -> bool {
         document::issues_of(self.words.load(Ordering::Acquire))
     }
 
+    /// Whether some binding says `override: allowed`; read a client profile name only if so.
     #[must_use]
     pub fn takes_profile_names(&self) -> bool {
         document::names_of(self.words.load(Ordering::Acquire))
     }
 
+    /// True if a scheduler queue allows preemption under `enforce`.
     #[must_use]
     pub fn can_preempt(&self) -> bool {
         document::puts_out_of(self.words.load(Ordering::Acquire))
@@ -1174,6 +1195,8 @@ impl InProcess {
         }
     }
 
+    /// The client profile name in `headers` under `header`: empty if names are not taken or it is
+    /// absent, and a name no profile has if longer than 256 bytes.
     #[must_use]
     pub fn named_profile<'a>(
         &self,
@@ -1192,6 +1215,7 @@ impl InProcess {
         }
     }
 
+    /// Lend a ring only if a decision in the request's phases might use one.
     #[must_use]
     pub fn needs_ring(&self, phases: &[Phase]) -> bool {
         if !document::rings_of(self.words.load(Ordering::Acquire)) {
@@ -1251,11 +1275,13 @@ impl InProcess {
 }
 
 impl SpecHandle {
+    /// At policy construction, look up the first binding matching model and phase.
     #[must_use]
     pub fn place_for(&self, model: &str, phase: Phase) -> Place<'_> {
         self.0.spec.engine().place_for(model, phase)
     }
 
+    /// First bound place a picker alone can't decide, or `None` if it can decide every place.
     #[must_use]
     pub fn not_alone(&self) -> Option<NotAlone<'_>> {
         self.0.spec.engine().not_alone()
@@ -1569,6 +1595,8 @@ fn hand_turn_back(engine: &Engine, profile: AloneProfile, pool: &PoolWord<'_>) {
 }
 
 impl InProcess {
+    /// The position in `workers` of one that `admits` passes, chosen by the picker of `profile`
+    /// (which must come from `document`), or `None` if nobody passes.
     #[must_use]
     pub fn pick_among(
         &self,
@@ -1634,6 +1662,7 @@ impl InProcess {
         }
     }
 
+    /// Like [`Decides::decide_under`] with a clock read once to date a decision.
     pub fn decide_at(
         &self,
         #[cfg(not(test))] maker: &impl LendsLists,

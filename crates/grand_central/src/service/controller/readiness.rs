@@ -21,6 +21,7 @@ use crate::{
     store::Position,
 };
 
+/// Where the controller is between its start and its exit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum State {
@@ -32,6 +33,7 @@ pub enum State {
 }
 
 impl State {
+    /// Every state, in order of a life.
     pub const ALL: [State; 5] = [
         State::Starting,
         State::Leader,
@@ -51,6 +53,8 @@ impl State {
         }
     }
 
+    /// Whether the probes answer ready: as the leader, or as a follower (which a replica that runs
+    /// a standby is only while synced).
     pub const fn is_ready(self) -> bool {
         matches!(self, State::Leader | State::Follower)
     }
@@ -63,6 +67,8 @@ pub(crate) enum Phase {
     Draining,
 }
 
+/// A read handle on the controller's state: cheap to clone, cheap to read, and awaitable for a
+/// transition.
 #[derive(Clone, Debug)]
 pub struct Readiness {
     phase: watch::Receiver<Phase>,
@@ -98,16 +104,20 @@ impl From<State> for Sample {
 }
 
 impl Readiness {
+    /// The state now, with the role read from the fence and a follower's sync from its standby's
+    /// lag at one instant.
     pub fn state(&self) -> State {
         self.read().0
     }
 
+    /// Where the replica's membership log stands: the place of its last entry ([`Log::head`]), or
+    /// the default before any.
     pub fn log_head(&self) -> Position {
         self.log.head()
     }
 
-    /// A call reads at most `at_most` and never more than [`Log::BATCH`], so a short batch is not
-    /// the head; read on until a read finds nothing.
+    /// A call reads at most `at_most`, never more than [`Log::BATCH`] and all under one term, so a
+    /// short batch is not the head; read on until a read finds nothing.
     pub fn log_after(
         &self,
         after: Position,
@@ -177,6 +187,8 @@ impl Readiness {
         (sample, turn)
     }
 
+    /// Resolves with `wanted` once the state is `wanted`, at once when it already is; `None` when
+    /// the controller is gone before that.
     pub async fn wait_for(&mut self, wanted: State) -> Option<State> {
         loop {
             let (state, turn) = self.read();

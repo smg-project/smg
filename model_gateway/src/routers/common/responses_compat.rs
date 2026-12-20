@@ -228,6 +228,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
                         )
                     },
                 )?;
+                // User role: another agent's message must not gain system or developer authority.
                 lowered_items.push(ResponseInputOutputItem::Message {
                     id: id.unwrap_or_else(|| generate_id("msg")),
                     role: "user".to_string(),

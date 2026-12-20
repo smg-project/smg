@@ -1,5 +1,5 @@
-//! Tenant acceptance and the request-body deadline need their own timestamps because admission can
-//! involve a permit wait.
+//! Tenant acceptance and the request-body deadline need their own timestamps, not this edge entry
+//! stamp, because admission can involve a permit wait.
 
 use std::{
     cell::Cell,
@@ -13,6 +13,8 @@ tokio::task_local! {
     static STARTED: Cell<RequestStarted>;
 }
 
+/// The time a request entered the gateway, with the time it has since spent waiting on the
+/// client's upload.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStarted {
     at: Instant,
@@ -35,10 +37,12 @@ impl RequestStarted {
         self.at
     }
 
+    /// Makes this stamp the one [`Self::current`] returns while `f` runs.
     pub fn sync_scope<R>(self, f: impl FnOnce() -> R) -> R {
         STARTED.sync_scope(Cell::new(self), f)
     }
 
+    /// Makes this stamp the one [`Self::current`] returns while `future` is polled.
     pub fn scope<F: Future>(self, future: F) -> TaskLocalFuture<Cell<RequestStarted>, F> {
         STARTED.scope(Cell::new(self), future)
     }
@@ -82,6 +86,7 @@ impl RequestStarted {
     }
 }
 
+/// Returns the time on Tokio's clock, which tests can pause.
 pub fn clock_now() -> Instant {
     tokio::time::Instant::now().into_std()
 }

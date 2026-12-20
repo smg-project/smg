@@ -16,6 +16,7 @@ use super::workers::{identity, same_worker, MembershipChange, WorkerPatch};
 use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus};
 use crate::tracking::LeaseId;
 
+/// The refusal of a write to a row by a caller that did not register the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotRegistrant<'a> {
     Control,
@@ -173,14 +174,23 @@ pub struct FactPastBound {
 }
 
 impl WorkerFacts {
+    /// What a row's numbers are charged in [`Self::weight`].
     pub const NUMBERS: usize = 166;
+    /// Wire bytes for nondefault hard demand facts at their widest.
     pub const DEMAND_FACTS: usize = 22;
+    /// Wire bytes for the image support bit when set.
     pub const VISION: usize = 3;
+    /// Wire bytes for a nondefault encode offer with all roles, beside its texts.
     pub const ENCODE: usize = 11;
+    /// Maximum wire bytes for a nonzero priority.
     pub const PRIORITY: usize = 7;
+    /// Maximum wire bytes for a stated drain window.
     pub const DRAIN_WINDOW: usize = 7;
+    /// Wire bytes for a known HTTP version.
     pub const HTTP_VERSION: usize = 3;
+    /// What a text is charged beside its own bytes.
     pub const FRAME: usize = 5;
+    /// Maximum row weight in bytes, including the maker.
     pub const ROW_BYTES: usize = 16 * 1024;
 
     /// An upper bound on the row's wire size. A row within [`Self::ROW_BYTES`]
@@ -234,6 +244,7 @@ impl WorkerFacts {
         bytes
     }
 
+    /// Check each fact's own bound, then the size of the row with its maker.
     pub fn bounded(&self, maker: &Registrant) -> Result<(), FactPastBound> {
         let past = |fact, why| Err(FactPastBound { fact, why });
         if self.key.is_empty() {
@@ -308,6 +319,7 @@ pub(crate) fn blank(name: &str) -> bool {
 
 const COUNT_BITS: u32 = u64::BITS - LeaseId::TERM_BITS;
 
+/// The bound a base stays below, so that it leaves at least half the counts for writes.
 pub const HALF: u64 = 1 << (COUNT_BITS - 1);
 const LAST_COUNT: u64 = (1 << COUNT_BITS) - 1;
 

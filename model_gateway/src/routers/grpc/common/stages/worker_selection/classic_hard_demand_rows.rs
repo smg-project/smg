@@ -420,7 +420,6 @@ impl Bed {
         }
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
         if placer == Placer::Engine {
-            // A row states overload by each worker's flag, under no load limit.
             let settings = RouterConfig {
                 policy: PolicyConfig::RoundRobin,
                 worker_overload_shed: row.shed,

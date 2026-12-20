@@ -686,8 +686,8 @@ impl Packed {
         buf.clear();
         buf.resize(candidates.len() * ROW, 0);
         let rows = buf.as_chunks_mut::<ROW>().0;
-        // A column holds one entry per candidate and one that ends early fails here; rows named in
-        // its place read age, growth and index size as zero.
+        // A non-empty column holds one entry per candidate and one that ends early fails here; rows
+        // named in its place read age, growth and index size as zero.
         match facts.feed() {
             feed if feed.is_empty() => {
                 let nothing = AffinityFacts::default();

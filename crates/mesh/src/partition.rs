@@ -9,6 +9,8 @@ use tracing::warn;
 
 use super::service::gossip::{NodeState, NodeStatus};
 
+/// Settings for partition detection: how long a node may go unseen before it counts as
+/// unreachable, and how many reachable nodes make a quorum.
 #[derive(Debug, Clone)]
 pub struct PartitionConfig {
     pub unreachable_timeout: Duration,
@@ -49,11 +51,14 @@ impl PartitionDetector {
         }
     }
 
+    /// Update last seen time for a node.
     pub fn update_last_seen(&self, node_name: &str) {
         let mut last_seen = self.last_seen.write();
         last_seen.insert(node_name.to_string(), Instant::now());
     }
 
+    /// Classify the partition from the `Alive` nodes of `cluster_state` and when each was last
+    /// seen, and keep the result as the current state.
     pub fn detect_partition(&self, cluster_state: &BTreeMap<String, NodeState>) -> PartitionState {
         let now = Instant::now();
         let last_seen = self.last_seen.read();
@@ -99,6 +104,7 @@ impl PartitionDetector {
         self.current_state.read().clone()
     }
 
+    /// Whether `reachable_count` reaches the configured quorum threshold.
     pub fn has_quorum(&self, reachable_count: usize) -> bool {
         reachable_count >= self.config.quorum_threshold
     }
@@ -130,6 +136,7 @@ impl PartitionDetector {
         (unseen >= self.config.unreachable_timeout).then_some(unseen)
     }
 
+    /// Whether the last detected state is normal or partitioned with a quorum.
     pub fn should_serve(&self) -> bool {
         let state = self.current_state.read();
         matches!(

@@ -37,6 +37,7 @@ use crate::{
     worker_host::{Members, MembershipWriter, Objects},
 };
 
+/// Discovery provider, worker key, client TLS settings and worker startup timing.
 #[derive(Clone)]
 pub struct DiscoverySettings(Box<Settings>);
 

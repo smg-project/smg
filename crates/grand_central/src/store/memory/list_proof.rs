@@ -43,8 +43,8 @@ impl MemoryStore {
             .compare_exchange(UNBORN, born, Relaxed, Relaxed);
     }
 
-    /// Dated here and not at the take, because a take may wait one renew deadline to lead, and a
-    /// bound from the take would pass with nothing to prove the list.
+    /// The unproven bound is dated here and not at the take, because a take may wait one renew
+    /// deadline to lead, and a bound from the take would pass with nothing to prove the list.
     pub(crate) fn lead_opened(&self, now: Instant) {
         let until = self.micros(now + UNPROVEN_FOR) << 1;
         let _ = self.list_word.try_update(Relaxed, Relaxed, |word| {

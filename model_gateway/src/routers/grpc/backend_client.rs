@@ -66,6 +66,7 @@ use crate::{
     workflow::steps::classify::CLASSIFY_PROBE_TIMEOUT_SECS,
 };
 
+/// A backend connection: gRPC (any engine) or direct ZMQ (vLLM EngineCore, TokenSpeed or SGLang).
 #[derive(Clone)]
 pub enum BackendClient {
     Grpc(GrpcClient),
@@ -121,6 +122,8 @@ impl BackendClient {
         })
     }
 
+    /// How many engines a direct-ZMQ connection connected, one per data-parallel rank; `None` on a
+    /// gRPC backend.
     pub fn connected_engines(&self) -> Option<usize> {
         match self {
             Self::Grpc(_) => None,
@@ -128,6 +131,8 @@ impl BackendClient {
         }
     }
 
+    /// The bootstrap rendezvous the engine behind a direct-ZMQ connection declared at its handshake
+    /// (`host`, `port`): where a prefill or encode engine's bootstrap server listens.
     pub fn declared_bootstrap(&self) -> Option<(&str, u16)> {
         match self {
             Self::Grpc(_) => None,
@@ -218,6 +223,7 @@ impl BackendClient {
         }
     }
 
+    /// Sends an embed request, making `count` at the send; a ZMQ backend answers unimplemented.
     pub async fn embed(
         &self,
         req: ProtoEmbedRequest,
@@ -471,10 +477,12 @@ impl EngineConnection for BackendClient {
     }
 }
 
+/// Makes the gateway's client for a worker.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BackendConnector;
 
 impl BackendConnector {
+    /// The stock connector, shared in one allocation for the process.
     pub fn shared() -> Arc<dyn EngineConnector> {
         static SHARED: LazyLock<Arc<dyn EngineConnector>> =
             LazyLock::new(|| Arc::new(BackendConnector));
@@ -488,6 +496,8 @@ impl ConnectorDefault for BackendConnector {
     }
 }
 
+/// The worker builder as the gateway names it: a worker it builds connects through the gateway's
+/// client unless the builder is handed another connector.
 pub type BasicWorkerBuilder = builder::BasicWorkerBuilder<BackendConnector>;
 
 #[async_trait]
@@ -602,6 +612,8 @@ enum Back {
 }
 
 impl Fronted {
+    /// A front holding `front`, the host's connection, over `back`, the gateway's client for the
+    /// same engine; an error when `back` is not the gateway's client.
     pub fn over(
         front: Arc<dyn EngineConnection>,
         back: Arc<dyn EngineConnection>,
@@ -629,6 +641,7 @@ impl Fronted {
         Self { front, back }
     }
 
+    /// The host's connection, for a host that reads its own type back.
     pub fn front(&self) -> &Arc<dyn EngineConnection> {
         &self.front
     }
@@ -889,6 +902,8 @@ async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<Backen
     }
 }
 
+/// The gateway's client for `worker`, connecting it if needed; `None` for an HTTP worker, an error
+/// when the connect fails or the connection is not the gateway's.
 pub async fn get_backend_client(worker: &dyn Worker) -> WorkerResult<Option<Arc<BackendClient>>> {
     let connection = match worker.engine_connection_if_initialized() {
         Some(connection) => connection,
@@ -904,6 +919,8 @@ pub async fn get_backend_client(worker: &dyn Worker) -> WorkerResult<Option<Arc<
     }
 }
 
+/// [`get_backend_client`] without connecting: `None` for a worker not yet connected, an HTTP
+/// worker, or a front whose back is not made yet.
 pub fn backend_client_if_initialized(
     worker: &dyn Worker,
 ) -> WorkerResult<Option<Arc<BackendClient>>> {

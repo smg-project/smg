@@ -67,7 +67,8 @@ const _: () = assert!(TenantFair::EVERY_TURN == BandTerms::every_turn(QueueOrder
 
 pub(crate) trait Room {
     fn holds(&self, band: i32) -> bool;
-    /// A starved ticket takes neither test (`None`), even when a queue covers `i32::MAX`.
+    /// A starved ticket (`band` is `None`) skips the band's reserve and the fit-a-worker test,
+    /// even when a queue covers `i32::MAX`.
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
@@ -99,7 +100,7 @@ pub(crate) trait Room {
         &BandEntries::NONE
     }
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration);
-    /// Returns whether one was evicted; only under an entry that gives `band` that right.
+    /// Evicts only under an entry that gives `band` the right; returns whether one was evicted.
     fn put_out(&self, part: Part, pools: u8, band: i32) -> bool;
     fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
         if self.put_out(part, pools, band) {
@@ -552,6 +553,7 @@ const NAMED_MOST: usize = 1_024;
 impl Turned {
     fn list(&self, place: Place) {
         self.tickets.lock().insert(place);
+        // A notification while no session waits keeps its permit.
         self.wake.notify_one();
     }
 
@@ -806,8 +808,8 @@ impl Held {
 struct File {
     first: FirstPass,
     closed: bool,
-    /// Orders are woken only on the rooms of this spec, and a call lent an older spec takes no
-    /// granted ticket off the file.
+    /// The number of the spec in force: orders are woken only on its rooms, and a call lent an
+    /// older spec takes no granted ticket off the file.
     under: u64,
     issued: u64,
     /// The ticket counter's random start under a controller's term ([`Tickets::under`]), below
@@ -1180,7 +1182,8 @@ impl File {
         Self::deferred_from_order(&self.tickets, order, room, self.under, now)
     }
 
-    /// Every entry with such an order has a starvation threshold (the spec validator requires one).
+    /// Every entry whose order walks by arrival ([`BandEntries::walks`]) has a starvation
+    /// threshold (the spec validator requires one).
     #[cold]
     #[inline(never)]
     fn fits_ahead(
@@ -2521,8 +2524,9 @@ impl Tickets {
         self.turned_under(id, model, pools).is_some()
     }
 
-    /// After a spec change the end only charges use beyond the request's size and gives nothing
-    /// back: a limit may have started to count tokens since the charge.
+    /// The number of the spec that charged the request. After a spec change the end only charges
+    /// use beyond the request's size and gives nothing back: a limit may have started to count
+    /// tokens since the charge.
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
         self.turned_charged(id, model, pools)
             .map(|(under, _)| under)
@@ -2783,7 +2787,8 @@ impl Tickets {
         first.then_some(ended)
     }
 
-    /// Between the store and the push no request of the spec files a ticket and no order is woken.
+    /// Held from a later spec's store to its push: meanwhile no request of that spec files a
+    /// ticket and no order is woken.
     pub(crate) fn pushing(&self) -> Pushing<'_> {
         Pushing(self.file.lock())
     }

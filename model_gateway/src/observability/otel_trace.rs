@@ -172,6 +172,8 @@ where
     get_otel_layer_at(LevelFilter::INFO)
 }
 
+/// The OpenTelemetry layer, an error unless `otel_tracing_init` ran: trace targets keep INFO spans
+/// at any log level and add finer events as `log_level` permits.
 pub fn get_otel_layer_at<S>(
     log_level: LevelFilter,
 ) -> Result<Box<dyn Layer<S> + Send + Sync + 'static>>
@@ -242,6 +244,8 @@ pub fn shutdown_otel() {
     }
 }
 
+/// The caller's W3C trace context in `headers`, empty when tracing is off; pass it to
+/// [`OpenTelemetrySpanExt::set_parent`] to link server spans.
 #[inline]
 pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context {
     if !is_otel_enabled() {
@@ -265,6 +269,7 @@ pub fn extract_trace_context_http(headers: &HeaderMap) -> opentelemetry::Context
     global::get_text_map_propagator(|propagator| propagator.extract(&HeaderExtractor(headers)))
 }
 
+/// Inject the current span's W3C trace context into HTTP headers; nothing when tracing is off.
 #[inline]
 pub fn inject_trace_context_http(headers: &mut HeaderMap) {
     if !is_otel_enabled() {
@@ -302,6 +307,7 @@ pub(crate) fn with_trace_context_http(headers: Option<&HeaderMap>) -> Cow<'_, He
     }
 }
 
+/// Inject the current span's W3C trace context into gRPC metadata; nothing when tracing is off.
 #[inline]
 pub fn inject_trace_context_grpc(metadata: &mut MetadataMap) {
     if !is_otel_enabled() {

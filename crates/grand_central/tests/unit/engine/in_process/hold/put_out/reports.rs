@@ -88,11 +88,13 @@ async fn a_request_put_out_that_a_report_states_hands_its_room_on_at_the_next_re
 
 #[test]
 fn a_gate_that_reads_a_report_closes_at_its_ceiling() {
+    // 0.31 less 40% reads a float step over 0.186, so only the slack lets 3 × 0.062 close it.
     gates_close(&[(4.0, 1.0, 75, 0, 1), (0.31, 0.062, 40, 2, 3)]);
 }
 
 #[test]
 fn a_report_of_three_closes_the_gate() {
+    // Three at 0.99 read a float step under 2.97, so only the slack closes the gate.
     gates_close(&[(3.0, 0.99, 1, 2, 3)]);
 }
 

@@ -157,8 +157,8 @@ fn prompt() -> Vec<u32> {
     (0..256).collect()
 }
 
-/// A prompt one worker holds is named that worker alone on the first ask of the engine's own call;
-/// every other caller is named four.
+/// A held prompt's unruled first ask of the engine's own call names its holder alone; every other
+/// ask names four.
 #[tokio::test(start_paused = true)]
 async fn a_held_prompts_first_ask_is_named_its_holder_alone() {
     let host = Reporting::over(lent("cache_aware", Also::Nothing), 8).await;

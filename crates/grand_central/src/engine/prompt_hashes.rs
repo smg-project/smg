@@ -11,6 +11,7 @@ use crate::{
     engine::view::{HashKind, RequestFacts, TEXT_BYTES_PER_TOKEN},
 };
 
+/// The two seeds of a prompt's hashes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HashSeeds {
@@ -30,6 +31,7 @@ impl HashSeeds {
     };
 }
 
+/// The block hashes of one request's prompt, with what a decision reads beside them.
 #[derive(Debug, Default)]
 pub struct PromptHashes {
     blocks: Vec<u64>,
@@ -91,6 +93,8 @@ impl PromptHashes {
         }
     }
 
+    /// The hashes of a prompt under the policy `spec`: those of its token ids where the caller
+    /// holds them, else those of its text, else none.
     pub fn under_document(
         spec: &AppliedSpec,
         block_size_of_record: Option<u32>,
@@ -153,6 +157,8 @@ impl PromptHashes {
         }
     }
 
+    /// Writes the hashes into a request's facts: the blocks (borrowed), what they hash, the size of
+    /// one and the partition's seed.
     #[inline]
     pub fn write_to<'a>(&'a self, facts: &mut RequestFacts<'a>) {
         facts.block_hashes = &self.blocks;
@@ -219,6 +225,8 @@ impl PromptHashes {
         self.block_size
     }
 
+    /// The prompt's size in tokens: `stated`, or the hashing's own count where `stated` is `0`, as
+    /// [`Self::write_to`] leaves it in the facts.
     #[inline]
     #[must_use]
     pub fn prompt_tokens_or(&self, stated: u32) -> u32 {

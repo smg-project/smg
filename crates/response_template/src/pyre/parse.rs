@@ -131,7 +131,8 @@ pub(crate) struct Regex {
     pub(crate) groups: usize,
     /// Per group number (0 is the whole match): whether a match can leave the group unset.
     pub(crate) optional: Vec<bool>,
-    /// As letters (`i`, `m`, ...; `-s` when `s` is turned off); empty when there are none.
+    /// The inline flags that change a match, as letters (`i`, `m`, ...; `-s` when `s` is turned
+    /// off); empty when there are none.
     pub(crate) flags: String,
 }
 

@@ -56,6 +56,7 @@ impl std::fmt::Display for ApprovalKey {
     }
 }
 
+/// A pending approval awaiting user response.
 #[derive(Debug)]
 pub struct PendingApproval {
     pub key: ApprovalKey,
@@ -132,6 +133,7 @@ pub enum ApprovalOutcome {
     },
 }
 
+/// Coordinates approval flow for interactive and policy-only modes.
 pub struct ApprovalManager {
     policy_engine: Arc<PolicyEngine>,
     pending: DashMap<ApprovalKey, PendingApproval>,
@@ -159,6 +161,8 @@ impl ApprovalManager {
         self
     }
 
+    /// Handle a tool call's approval in `mode`, by asking the user or applying the policy, after
+    /// evicting expired pending approvals.
     pub async fn handle_approval(
         &self,
         mode: ApprovalMode,
@@ -335,6 +339,7 @@ impl ApprovalManager {
     pub fn audit_log(&self) -> &Arc<AuditLog> {
         &self.audit_log
     }
+    /// Cancels all pending approvals, sending a denial to all waiting handlers.
     pub fn cancel_all_pending(&self) {
         info!(
             "Cancelling {} pending approvals due to shutdown",

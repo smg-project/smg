@@ -54,7 +54,7 @@ const BUSY_PAUSE: Duration = Duration::from_millis(10);
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const REAP_POLL: Duration = Duration::from_millis(5);
 /// A port is free when the harness picks it, and another process can take it before the program
-/// binds it, so a bed is restarted up to this many times.
+/// binds it, so a start is tried up to this many times in all.
 const START_TRIES: u32 = 3;
 const PORT_TAKEN: &str = "Address already in use";
 pub(crate) const RUNTIME_THREADS: &str = "4";
@@ -661,7 +661,7 @@ pub(crate) fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
 }
 
 /// A program file written a moment ago can still be held open for writing by a forked child, so the
-/// start fails with "text file busy" until that child has gone on.
+/// start can fail with "text file busy" until that child has gone on.
 pub(crate) async fn spawn_past_busy_file(command: &mut Command) -> io::Result<Child> {
     let mut tries = 0;
     loop {

@@ -56,6 +56,7 @@ fn lacked(bed: &Bed) -> u64 {
     rows.map(count).sum()
 }
 
+/// Callers' beds have one decider, so tenant b's frame would show an amount tenant a leaked.
 async fn asked_in_turn(bed: &mut Bed, frame: impl Fn(u8) -> proto::DecideRequest) {
     let none = proto::LimitAmount::Unspecified;
     let frames = [
