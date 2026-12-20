@@ -162,7 +162,7 @@ impl InProcess {
         document: &'d InForce,
         request: &PlaceRequest<'_>,
         profile: &[u8],
-    ) -> Result<(Option<Nameable<'d>>, Option<u16>), Unplaced> {
+    ) -> Result<(Option<Nameable<'d>>, Option<u32>), Unplaced> {
         let (binding, held) = self.naming_binding(document, request)?;
         match binding.map(|binding| document.named(binding, profile)) {
             Some(Ok(named)) => Ok((named, held)),
@@ -182,7 +182,7 @@ impl InProcess {
         &'static self,
         document: &InForce,
         request: &PlaceRequest<'_>,
-    ) -> Result<(Option<u32>, Option<u16>), Unplaced> {
+    ) -> Result<(Option<u32>, Option<u32>), Unplaced> {
         let engine = document.spec.engine();
         match engine.binding_position(request.model, request.phase()) {
             None if engine.names_any() && engine.matches_requests() => {
@@ -225,7 +225,7 @@ impl InProcess {
     /// lookup took is answered beside the place, and the request's placing states it and takes
     /// none ([`placed_by_count`]): one estimate a call. None where the lookup took none: under a
     /// document that matches by no estimate, and for a request estimated whole. A request that
-    /// names its worker by number is asked no list and its count is zero (`Made::held_blocks`):
+    /// names its worker by number is asked no list and its count is zero (`Made::held_tokens`):
     /// the binding its whole prompt finds is the one whose word counts for its name.
     ///
     /// [`Engine::binding_position_of`]: crate::engine::framework::Engine::binding_position_of
@@ -235,10 +235,10 @@ impl InProcess {
         &'static self,
         document: &InForce,
         request: &PlaceRequest<'_>,
-    ) -> Result<(Option<u32>, Option<u16>), Unplaced> {
+    ) -> Result<(Option<u32>, Option<u32>), Unplaced> {
         let maker = Made::new(self, request, &[]);
         let found = self.taker_by(document, &maker).map_err(Unplaced::Refused)?;
-        let held = maker.hashes.get().and_then(PromptHashes::held_blocks);
+        let held = maker.hashes.get().and_then(PromptHashes::held_tokens);
         Ok((found, held))
     }
 
@@ -265,7 +265,7 @@ impl InProcess {
 ///
 /// So the call's one value of the prompt's hashes is made here, as the estimate itself makes it
 /// under `own` ([`Made::estimated`]), and keeps `held`. Every statement of the call then reads
-/// that count and asks no list ([`Made::held_blocks`]).
+/// that count and asks no list ([`Made::held_tokens`]).
 ///
 /// A pair is asked its decision over its two lists, and an encode request over its three
 /// ([`encode::three_in`]). A single request is asked over its one list ([`single`]), not the
@@ -288,7 +288,7 @@ impl InProcess {
 fn placed_by_count<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
-    held: u16,
+    held: u32,
 ) -> Result<Placement<'a>, Unplaced> {
     let _made = own.band_made(request, true);
     let spec = &own.document.spec;
@@ -300,7 +300,7 @@ fn placed_by_count<'a>(
     let mut call = Call::default();
     let kept = own.caught(|| {
         let maker = Made::asked(own, request, &call);
-        maker.hashes_of_call(spec, false).keep_held_blocks(held);
+        maker.hashes_of_call(spec, false).keep_held_tokens(held);
         Ok(())
     });
     kept.map_err(Unplaced::Refused)?;

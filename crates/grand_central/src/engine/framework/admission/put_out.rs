@@ -256,13 +256,13 @@ impl Mark {
 /// What a listed request keeps of its first decision, for the ticket that
 /// its put-back files ([`Listed::back`]): the seed of its placing call, how
 /// long it waited on a ticket before it was placed, and the count of held
-/// blocks that its first call stated
-/// ([`RequestFacts::held_blocks`](crate::engine::view::RequestFacts::held_blocks)).
+/// tokens that its first call stated
+/// ([`RequestFacts::held_tokens`](crate::engine::view::RequestFacts::held_tokens)).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Carried {
     pub(crate) seed: u64,
     pub(crate) waited: Duration,
-    pub(crate) held_blocks: u16,
+    pub(crate) held_tokens: u32,
     /// Number of the document that issued the ticket the request waited on before it was placed:
     /// its limits charged it, and the ticket of its put-back states the same one. `None` with no
     /// ticket: the document that lent the load limits that list it charged it.

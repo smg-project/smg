@@ -613,7 +613,7 @@ impl Checked {
             // No frame carries what a worker holds of the prompt: a single request's
             // decider estimates it, and the request it makes states it
             // (`EntryRequest::estimated`).
-            held_blocks: 0,
+            held_tokens: 0,
             decode_kv: None,
         }
     }

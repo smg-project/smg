@@ -100,16 +100,16 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
 /// word that says the request's own id handed its session key is one
 /// byte of what is spare. The match of a lent tree that named the rows
 /// is two counts beside them, one word more
-/// ([`AffinityRows::tree`]). The blocks of its prompt that a worker
+/// ([`AffinityRows::tree`]). The tokens of its prompt that a worker
 /// holds, which the estimate of a request's uncached tokens reads, are
-/// the last two bytes that were spare: a count of blocks, where a count
-/// of tokens would take a word. The borrowed decode view adds one
+/// one word more, six bytes of it spare: a later call reads a count of
+/// tokens whatever its block size. The borrowed decode view adds one
 /// word per decision. A field the facts gain beyond the spare
 /// bytes moves this number and carries the decision bench's cells
 /// that copy the facts (`benches/decision.rs`).
 #[test]
 fn a_requests_facts_take_the_pinned_bytes() {
-    assert_eq!(size_of::<RequestFacts<'_>>(), 336);
+    assert_eq!(size_of::<RequestFacts<'_>>(), 344);
 }
 
 #[test]

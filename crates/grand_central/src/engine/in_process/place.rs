@@ -225,7 +225,7 @@ impl<'a> Made<'_, 'a> {
             // line: the call's one count, taken here where no earlier statement of the request took
             // it. Any other document pays one test of the engine's flag.
             if spec.engine().matches_by_estimate() {
-                facts.held_blocks = self.held_blocks(spec, hashes);
+                facts.held_tokens = self.held_tokens(spec, hashes);
             }
         }
         // The document's flag, read from the generation that decides, as the keys are. No later

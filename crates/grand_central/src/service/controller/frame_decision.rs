@@ -447,13 +447,13 @@ fn decide_at(
 }
 
 thread_local! {
-    /// The leading blocks a worker holds of the prompt, and the size of one, as this thread's last
-    /// [`decide_estimated`] took them, until [`estimate_taken`]; `(0, 0)` where none did.
-    static ESTIMATED: Cell<(u16, u32)> = const { Cell::new((0, 0)) };
+    /// The tokens a worker holds of the prompt, as this thread's last
+    /// [`decide_estimated`] took them, until [`estimate_taken`]; `0` where none did.
+    static HELD_TOKENS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The decision under a document a binding of which matches by estimated uncached tokens: the
-/// estimate ([`Loaded::held_blocks_of_frame`]) is taken here, stated in the request and kept for
+/// estimate ([`Loaded::held_tokens_of_frame`]) is taken here, stated in the request and kept for
 /// [`estimate_taken`]. A frame over no list, or whose number holds ([`held_alone`]), takes none.
 /// The validator refuses a target source where the estimate could give a request to a binding that
 /// reads the number while its whole prompt finds one that reads none, or no binding.
@@ -473,22 +473,22 @@ fn decide_estimated(
     // wire says of the field. The lookup counts by it what a worker's
     // other cache groups can serve again, so it is stated first.
     facts.block_size = facts.block_size_or(front.deciding_spec().block_size());
-    let held = front.held_blocks_of_frame(members, &facts, asker);
-    ESTIMATED.set((held, facts.block_size));
+    let held = front.held_tokens_of_frame(members, &facts, asker);
+    HELD_TOKENS.set(held);
     front.decide_without_lease_asked(&maker.estimated(held), asker, now)
 }
 
 /// Takes what the calling thread's last decision under a document that
 /// matches by the estimate took of its frame ([`decide_estimated`]), once:
-/// the blocks held, and the size of one. No block waits behind the take.
+/// the tokens held. None waits behind the take.
 ///
 /// A deciding thread that keeps a sample takes it twice: ahead of the
 /// decision, so that nothing of an earlier frame waits, and behind it, for
 /// the binding that the sample names. A decision that took no estimate
-/// leaves no block, and its sample names the binding that the frame's
+/// leaves none, and its sample names the binding that the frame's
 /// whole prompt finds.
-pub(super) fn estimate_taken() -> (u16, u32) {
-    ESTIMATED.replace((0, 0))
+pub(super) fn estimate_taken() -> u32 {
+    HELD_TOKENS.replace(0)
 }
 
 /// [`decide_at`]'s decision under a document that sets it apart ([`Engine::decides_apart`]): the

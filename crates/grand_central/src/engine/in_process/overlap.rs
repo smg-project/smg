@@ -1488,11 +1488,11 @@ impl Table {
     }
 
     /// The deepest prefix of the request a worker of the list holds by the
-    /// index, in the request's blocks ([`deepest_held`]), among the rows the
+    /// index, in tokens ([`deepest_held`]), among the rows the
     /// index speaks for. `0` for a request hashed by its text or stating no
     /// block, where the index speaks for no row, and where a number changed
     /// hands during the lookup ([`Self::numbered`]).
-    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u16 {
+    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
         let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
         let Some(index) = index.filter(|_| tokens && self.heard_any) else {
@@ -1510,10 +1510,9 @@ impl Table {
         if !self.numbered() {
             return 0;
         }
-        // A request states 8,190 block hashes at the most
-        // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
+        // Counted in the request's own blocks, and stated in tokens here.
         let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
-        u16::try_from(blocks).unwrap_or(u16::MAX)
+        blocks.saturating_mul(facts.block_size)
     }
 
     /// Whom the record of sent prefixes speaks for on a request hashed by `kind`, to `reader`,
@@ -3290,10 +3289,10 @@ pub(super) fn decide_behind<'p, 'h>(
     )
 }
 
-/// The deepest prefix of the request, in its blocks, that a worker of its
+/// The deepest prefix of the request, in tokens, that a worker of its
 /// list (a single request's, or a pair's prefill list) holds by the model's
 /// index of cache events: what the estimate of uncached tokens takes off the
-/// prompt ([`RequestFacts::held_blocks`], [`RequestFacts::uncached_tokens`]).
+/// prompt ([`RequestFacts::held_tokens`], [`RequestFacts::uncached_tokens`]).
 /// `0` where the index names no worker of the list, or the list's table
 /// holds no index (the host hands none for the model, or the table took a
 /// placement map). The list's own table is asked whichever profile names
@@ -3307,7 +3306,7 @@ pub(super) fn deepest_held(
     workers: &[Arc<dyn Worker>],
     ids: &[WorkerId],
     facts: &RequestFacts<'_>,
-) -> u16 {
+) -> u32 {
     debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
     let asked = Asked {
         affinity,

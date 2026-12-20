@@ -479,7 +479,7 @@ pub(in crate::engine::in_process) fn numbered_under(
 
 /// The place of the binding whose match takes `request` (`Made::taker_whole`), with no estimate:
 /// a match on estimated uncached tokens reads the whole prompt. A request that names its worker
-/// takes none later either (`Made::held_blocks`), so its decision finds this binding; one that
+/// takes none later either (`Made::held_tokens`), so its decision finds this binding; one that
 /// names none takes its estimate, which may find one that reads the number only where this one
 /// does (`check_estimated_targets`). Cold: only a request whose model no binding takes whole
 /// comes here.

@@ -446,10 +446,10 @@ pub(crate) struct Asked<'a> {
     /// The gateway that asks; in a host's own process, its one local principal. A ticket is its
     /// gateway's: no other gateway's request passes on it or gives it up.
     pub gateway: GatewayId,
-    /// The prompt's leading blocks a worker held when the request's call took its estimate
-    /// ([`RequestFacts::held_blocks`](crate::engine::view::RequestFacts::held_blocks)); zero
-    /// without an estimate. A ticket keeps it for the ask at its turn ([`Tickets::held_blocks`]).
-    pub held_blocks: u16,
+    /// The prompt's tokens a worker held when the request's call took its estimate
+    /// ([`RequestFacts::held_tokens`](crate::engine::view::RequestFacts::held_tokens)); zero
+    /// without an estimate. A ticket keeps it for the ask at its turn ([`Tickets::held_tokens`]).
+    pub held_tokens: u32,
 }
 
 /// The number of the `issued`-th ticket minted under `word`. Under a host's own word the
@@ -929,8 +929,9 @@ struct Ticket {
     /// Whether this ticket has sought, or deferred seeking, a lower-band
     /// request to evict.
     seek: Seek,
-    /// [`Asked::held_blocks`] at issue, read back by [`Tickets::held_blocks`].
-    held_blocks: u16,
+    /// [`Asked::held_tokens`] at issue, read back by [`Tickets::held_tokens`]: the index's count
+    /// ahead of the binding. [`Self::charged_cached`] is the limits' share, read in the decision.
+    held_tokens: u32,
     /// The tokens the limits charged its request as cached when the ticket was issued
     /// ([`Tickets::charged_cached`]); 0 without an estimate. A put-back's ticket keeps its request's first
     /// charge where that run ended good with no count before the filing. Read at the turn
@@ -1025,7 +1026,7 @@ impl Ticket {
             let carried = Carried {
                 seed,
                 waited: self.waited(until),
-                held_blocks: self.held_blocks,
+                held_tokens: self.held_tokens,
                 under: Some(self.under),
             };
             room.took_turn(self.part, self.pools, self.stated, carried);
@@ -2617,20 +2618,20 @@ impl Tickets {
             // A dropped ticket's request files with the charge it paid, the term that charged it,
             // the end still owed and its starved turn. Its issue is this filing's, as every
             // ticket's is: the orders read issue order as number order.
-            let (under, filed_under, charged_cached, held_blocks, starved) =
+            let (under, filed_under, charged_cached, held_tokens, starved) =
                 paid.take().map_or_else(
                     || {
                         let under = rooms.number();
                         let (gateway, stated) = (asked.gateway, asked.ticket);
                         let word = found::filed_under(gateway, stated, under, asked.minted_under);
-                        (under, word, 0, asked.held_blocks, false)
+                        (under, word, 0, asked.held_tokens, false)
                     },
                     |paid| {
                         (
                             paid.under,
                             paid.filed_under,
                             paid.cached,
-                            paid.held_blocks,
+                            paid.held_tokens,
                             paid.starved(),
                         )
                     },
@@ -2669,7 +2670,7 @@ impl Tickets {
                     counts: Counts::End,
                     starved,
                     seek: Seek::Idle,
-                    held_blocks,
+                    held_tokens,
                     charged_cached,
                     waiter,
                 },
@@ -3011,7 +3012,7 @@ impl Tickets {
             minted_under: PUT_BACK,
             holds: true,
             gateway: GatewayId::LOCAL,
-            held_blocks: back.carried.held_blocks,
+            held_tokens: back.carried.held_tokens,
         };
         let filed = self.admit(&asked, on, rooms, now);
         let (id, max_wait_micros) = match filed {
@@ -3388,7 +3389,7 @@ impl Tickets {
         own
     }
 
-    /// The count ticket `id` kept from its request's first call ([`Asked::held_blocks`]). The
+    /// The count ticket `id` kept from its request's first call ([`Asked::held_tokens`]). The
     /// ask that hands the ticket back states it instead of a new estimate, so its match finds
     /// the binding the first call found. Read before the request's binding, without taking
     /// anything, if the ticket is the request's as [`Self::admit`] reads one: `gateway` holds
@@ -3399,13 +3400,13 @@ impl Tickets {
     /// estimate, the request then counts as wholly uncached at its turn. `None` for any other
     /// ticket or one no longer on file, unless a take of the lead dropped it ([`ChargedHere`]):
     /// the ask takes its own estimate.
-    pub(crate) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
+    pub(crate) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
-            return file.charged_here.held_blocks(id, gateway, model);
+            return file.charged_here.held_tokens(id, gateway, model);
         };
         let theirs = ticket.gateway == gateway && ticket.stands != Stands::Closed;
-        (theirs && *ticket.model == *model).then_some(ticket.held_blocks)
+        (theirs && *ticket.model == *model).then_some(ticket.held_tokens)
     }
 
     /// The host gives ticket `id` up, in any state: its client left, or the host no longer

@@ -558,7 +558,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         session_key_from_rid: false,
         // Host-only too: the block carries none of what a worker holds of
         // the prompt, which the estimate of its uncached tokens reads.
-        held_blocks: 6,
+        held_tokens: 6,
         decode_kv: None,
     };
     let exposure = Exposure {

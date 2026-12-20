@@ -57,7 +57,7 @@ pub struct PromptHashes {
     prompt_chars: u32,
     /// The length of a prompt of text in bytes: `0` for token ids.
     prompt_bytes: u32,
-    /// The count [`Self::held_blocks`] reads, stored plus one so `0` means none was taken.
+    /// The count [`Self::held_tokens`] reads, stored plus one so `0` means none was taken.
     #[cfg(feature = "in-process")]
     held: AtomicU32,
 }
@@ -249,23 +249,22 @@ impl PromptHashes {
         whole
     }
 
-    /// The leading blocks of this prompt that a worker of the request's list holds, as kept by
-    /// [`Self::keep_held_blocks`]; `None` while none was kept.
+    /// The tokens of this prompt that a worker of the request's list holds, as kept by
+    /// [`Self::keep_held_tokens`]; `None` while none was kept.
     #[cfg(feature = "in-process")]
-    pub(crate) fn held_blocks(&self) -> Option<u16> {
-        let kept = self.held.load(Ordering::Relaxed).checked_sub(1)?;
-        u16::try_from(kept).ok()
+    pub(crate) fn held_tokens(&self) -> Option<u32> {
+        self.held.load(Ordering::Relaxed).checked_sub(1)
     }
 
-    /// Keeps `blocks` as the held leading blocks for every later statement of the request under
+    /// Keeps `tokens` as the held tokens for every later statement of the request under
     /// this value: a call's request is estimated once.
     #[cfg(feature = "in-process")]
-    pub(crate) fn keep_held_blocks(&self, blocks: u16) {
-        self.held.store(u32::from(blocks) + 1, Ordering::Relaxed);
+    pub(crate) fn keep_held_tokens(&self, tokens: u32) {
+        self.held.store(tokens.saturating_add(1), Ordering::Relaxed);
     }
 
     /// The size the prompt's blocks were counted with, as [`Self::write_to`] states it; a count
-    /// of blocks is read by it ([`RequestFacts::uncached_tokens`]).
+    /// of blocks is stated in tokens by it ([`RequestFacts::held_tokens`]).
     #[cfg(feature = "in-process")]
     pub(crate) const fn block_size(&self) -> u32 {
         self.block_size

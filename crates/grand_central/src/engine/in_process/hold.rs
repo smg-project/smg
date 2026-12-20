@@ -874,12 +874,12 @@ fn under_right(
 
 /// What the listing of a request that passed with no ticket keeps for a
 /// put-back ([`put_out::offer`]): its seed, no wait, the count of held
-/// blocks that its call stated, and no ticket's document.
+/// tokens that its call stated, and no ticket's document.
 const fn unheld(facts: &RequestFacts<'_>) -> Carried {
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
-        held_blocks: facts.held_blocks,
+        held_tokens: facts.held_tokens,
         under: None,
     }
 }
@@ -1011,7 +1011,7 @@ fn filed<'m>(
         // The count of the call's one estimate, which a ticket the request
         // takes keeps for the ask at its turn: zero under a document that
         // matches by no estimate, and for a request no placing call made.
-        held_blocks: facts.held_blocks,
+        held_tokens: facts.held_tokens,
     };
     let trace = Trace {
         seed: facts.seed,

@@ -86,6 +86,29 @@ impl CacheIndexes for Hands {
     }
 }
 
+/// [`Hands`] with a block size of record that a test moves, as a model's workers teach a host.
+pub(super) struct Resized(Arc<ChainIndex>, AtomicU32);
+
+impl Resized {
+    pub(super) fn of(index: &Arc<ChainIndex>, block_size: u32) -> Arc<Self> {
+        Arc::new(Self(Arc::clone(index), AtomicU32::new(block_size)))
+    }
+
+    pub(super) fn learns(&self, block_size: u32) {
+        self.1.store(block_size, atomic::Ordering::Relaxed);
+    }
+}
+
+impl CacheIndexes for Resized {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        Some(self.1.load(atomic::Ordering::Relaxed))
+    }
+}
+
 /// The second `x-tier` read stores the prompt between override lookup and placement.
 /// Neither read supplies a header value.
 pub(super) struct StoresAtItsSecondRead<'a> {

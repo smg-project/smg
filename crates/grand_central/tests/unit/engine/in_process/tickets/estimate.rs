@@ -1,27 +1,27 @@
-//! The count a ticket keeps of its request's first call: the leading
-//! blocks of the prompt that a worker held where that call estimated the
+//! The count a ticket keeps of its request's first call: the tokens of
+//! the prompt that a worker held where that call estimated the
 //! request's uncached tokens. The count enters the file with the ticket,
 //! is read by the ask that hands the ticket back, and leaves the file
 //! with the ticket, at each end a ticket has.
 
 use super::*;
 
-/// A new arrival of the band -100 whose facts state `held_blocks`.
-fn estimated(seed: u64, held_blocks: u16) -> Asked<'static> {
+/// A new arrival of the band -100 whose facts state `held_tokens`.
+fn estimated(seed: u64, held_tokens: u32) -> Asked<'static> {
     Asked {
-        held_blocks,
+        held_tokens,
         ..asked(-100, seed)
     }
 }
 
 /// The count ticket `id` keeps for a request of the cases' model that a
 /// host's own process hands the ticket back with.
-fn kept(tickets: &Tickets, id: u64) -> Option<u16> {
-    tickets.held_blocks(id, GatewayId::LOCAL, MODEL)
+fn kept(tickets: &Tickets, id: u64) -> Option<u32> {
+    tickets.held_tokens(id, GatewayId::LOCAL, MODEL)
 }
 
 /// A file that holds one ticket, of a request whose call's estimate took
-/// nine blocks, over a pool with no room: the file, its document, the
+/// nine tokens, over a pool with no room: the file, its document, the
 /// ticket's number and the instant of its issue.
 fn one_ticket() -> (Tickets, Spec, u64, Instant) {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -46,9 +46,9 @@ fn a_ticket_keeps_the_count_its_request_stated() {
     assert_eq!(kept(&tickets, zero), Some(0));
     assert_eq!(kept(&tickets, seven), Some(7), "a read takes nothing");
 
-    let elsewhere = tickets.held_blocks(seven, GatewayId::LOCAL, "model-b");
+    let elsewhere = tickets.held_tokens(seven, GatewayId::LOCAL, "model-b");
     assert_eq!(elsewhere, None, "another model's request");
-    let theirs = tickets.held_blocks(seven, GatewayId(7), MODEL);
+    let theirs = tickets.held_tokens(seven, GatewayId(7), MODEL);
     assert_eq!(theirs, None, "another gateway's request");
     assert_eq!(kept(&tickets, seven + 100), None, "never issued");
 

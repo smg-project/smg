@@ -146,8 +146,9 @@ impl Call<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn held_taken(&self) -> u16 {
-        let taken = self.hashes.get().and_then(PromptHashes::held_blocks);
-        taken.unwrap_or(0)
+        let hashes = self.hashes.get();
+        let blocks = hashes.and_then(|made| Some(made.held_tokens()? / made.block_size().max(1)));
+        blocks.map_or(0, |blocks| u16::try_from(blocks).unwrap_or(u16::MAX))
     }
 
     /// If no target was sendable, return the next ask's answer, or [`Unplaced::NoWorkers`] if

@@ -583,11 +583,7 @@ impl Shared {
             // the facts state it as the request made of the frame did: the
             // record names the binding that the estimate found.
             if estimates {
-                let (held, block) = frame_decision::estimate_taken();
-                if held != 0 {
-                    facts.held_blocks = held;
-                    facts.block_size = block;
-                }
+                facts.held_tokens = frame_decision::estimate_taken();
             }
             let binding = match request.decode_of() {
                 Some(_) => engine.pair_position_of(&facts),

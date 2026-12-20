@@ -122,7 +122,7 @@ pub(super) struct Made<'r, 'a> {
     /// prefill was sent already, and its decode alone is asked.
     pub(super) decode_alone: bool,
     /// For a pair's decode decided again, the held-block count the pair's first call took, stated
-    /// instead of an estimate of its own ([`Self::held_blocks`]). `0` for every other request.
+    /// instead of an estimate of its own ([`Self::held_tokens`]). `0` for every other request.
     pub(super) held_first: u16,
     /// Whether a stage of the document reads a request's size, by which a plain pick's lease sizes
     /// the text ([`RequestMaker::prompt_chars`]). Set by [`Made::asked`]; false outside a call.
@@ -642,8 +642,8 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     /// Writes into `facts` ([`Self::matched`]) what the estimate of uncached tokens reads under
-    /// `spec` ([`RequestFacts::uncached_tokens`]): the call's one held-block count
-    /// ([`Self::held_blocks`]) and its block size. A prompt no making hashed yet is hashed here
+    /// `spec` ([`RequestFacts::uncached_tokens`]): the call's one count of held tokens
+    /// ([`Self::held_tokens`]). A prompt no making hashed yet is hashed here
     /// into the call's one value, whole and placed on no ring; the making then borrows it. A
     /// request over no list, or with no prompt, leaves `facts` as they are.
     #[cold]
@@ -653,12 +653,11 @@ impl<'r, 'a> Made<'r, 'a> {
         let listed = !matches!(self.request.lists, WorkerLists::None);
         if listed && (prompt.tokens.is_some() || prompt.text.is_some()) {
             let hashes = self.hashes_of_call(spec, false);
-            facts.block_size = hashes.block_size();
-            facts.held_blocks = self.held_blocks(spec, hashes);
+            facts.held_tokens = self.held_tokens(spec, hashes);
         }
     }
 
-    /// The leading blocks of the prompt that a worker of the request's list holds by the model's
+    /// The tokens of the prompt that a worker of the request's list holds by the model's
     /// cache-event index ([`super::overlap::deepest_held`]), which the estimate takes off the
     /// prompt's size ([`RequestFacts::uncached_tokens`]). A pair's or encode request's list is its
     /// prefill list: a prefill computes the prompt. Zero where the index names no worker, and for a
@@ -667,27 +666,26 @@ impl<'r, 'a> Made<'r, 'a> {
     /// # Invariants
     /// - One estimate a call: the first count is kept with the call's hashes and every later
     ///   statement of the request reads it, so a match that found its binding by it finds it again.
-    /// - A ticket handed back states its count ([`Self::held_blocks_of_ticket`]; zero if its first
+    /// - A ticket handed back states its count ([`Self::held_tokens_of_ticket`]; zero if its first
     ///   call took none) and reads no list, so its turn finds the binding that issued it.
-    /// - That count is read in this call's block size, which differs from the first call's only
-    ///   where the model's workers taught the host another meanwhile.
     /// - A pair's decode decided again reads no list (its prefill moved the record): it states
     ///   [`Self::held_first`], zero where the first call took none, so it finds the first binding.
+    ///   Its lease keeps blocks, read in this call's block size.
     /// - A request naming its worker by the target source reads no list and states zero
     ///   ([`Self::carries_number`]): its whole prompt found the binding before the number was read.
     #[cold]
     #[inline(never)]
-    pub(super) fn held_blocks(&self, spec: &AppliedSpec, hashes: &PromptHashes) -> u16 {
-        if let Some(taken) = hashes.held_blocks() {
+    pub(super) fn held_tokens(&self, spec: &AppliedSpec, hashes: &PromptHashes) -> u32 {
+        if let Some(taken) = hashes.held_tokens() {
             return taken;
         }
         let kept = if self.decode_alone {
-            Some(self.held_first)
+            Some(u32::from(self.held_first).saturating_mul(hashes.block_size()))
         } else {
-            self.held_blocks_of_ticket()
+            self.held_tokens_of_ticket()
         };
         if let Some(kept) = kept {
-            hashes.keep_held_blocks(kept);
+            hashes.keep_held_tokens(kept);
             return kept;
         }
         let lent = match &self.request.lists {
@@ -714,18 +712,18 @@ impl<'r, 'a> Made<'r, 'a> {
                 &facts,
             )
         });
-        hashes.keep_held_blocks(held);
+        hashes.keep_held_tokens(held);
         held
     }
 
     /// The count the request's ticket keeps of the call that took it
-    /// ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)): none for a request that
+    /// ([`Tickets::held_tokens`](super::tickets::Tickets::held_tokens)): none for a request that
     /// hands no ticket back, or where the tickets hold none of the request's own under that number.
     /// A placing call's request is its host's own ([`Asker::own`](super::hold::Asker::own)).
-    fn held_blocks_of_ticket(&self) -> Option<u16> {
+    fn held_tokens_of_ticket(&self) -> Option<u32> {
         let ticket = self.request.ticket?;
         let (own, model) = (GatewayId::LOCAL, self.request.model);
-        self.engine.tickets.held_blocks(ticket.id, own, model)
+        self.engine.tickets.held_tokens(ticket.id, own, model)
     }
 
     /// Whether the request names its worker by a number under the spec's target source, found and
@@ -1083,26 +1081,26 @@ impl<'r, 'a> Made<'r, 'a> {
 }
 
 impl Loaded<'_, '_> {
-    /// [`Made::held_blocks`] for a host that makes its requests of frames (a controller): the
-    /// leading blocks of the request of `facts` that a worker of `members` holds by the model's
+    /// [`Made::held_tokens`] for a host that makes its requests of frames (a controller): the
+    /// tokens of the request of `facts` that a worker of `members` holds by the model's
     /// cache-event index ([`super::overlap::deepest_held`]). `facts` hold the frame's block hashes
     /// and the decision's instant. The host takes the count where it decides a single request's
     /// frame, over that frame's list, and states it in the request it makes of the frame.
     ///
     /// A request handing back its own ticket reads no list, as under a placing call: it states its
-    /// ticket's count ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)), so its turn
+    /// ticket's count ([`Tickets::held_tokens`](super::tickets::Tickets::held_tokens)), so its turn
     /// finds the binding that issued it. `asker` names the ticket and the gateway whose request it
     /// is.
     #[cfg(feature = "controller")]
     #[cold]
-    pub(crate) fn held_blocks_of_frame(
+    pub(crate) fn held_tokens_of_frame(
         self,
         members: &super::PoolMembers,
         facts: &RequestFacts<'_>,
         asker: &super::Asker,
-    ) -> u16 {
+    ) -> u32 {
         let ticket = asker.ticket;
-        let kept = ticket.and_then(|id| self.tickets.held_blocks(id, asker.gateway, facts.model));
+        let kept = ticket.and_then(|id| self.tickets.held_tokens(id, asker.gateway, facts.model));
         kept.unwrap_or_else(|| {
             let spec = &self.document.spec;
             let ids = members.records(spec, self.clock()).ids();

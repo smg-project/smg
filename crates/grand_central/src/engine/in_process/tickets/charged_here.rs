@@ -15,7 +15,7 @@ pub(super) struct Paid {
     /// The word of the ask that filed the ticket ([`Ticket::filed_under`]).
     pub(super) filed_under: u64,
     pub(super) cached: u32,
-    pub(super) held_blocks: u16,
+    pub(super) held_tokens: u32,
     /// When the ticket was issued: the wait its end counts runs from here.
     issued: Instant,
     gateway: GatewayId,
@@ -98,7 +98,7 @@ impl ChargedHere {
                 under: ticket.under,
                 filed_under: ticket.filed_under,
                 cached: ticket.charged_cached,
-                held_blocks: ticket.held_blocks,
+                held_tokens: ticket.held_tokens,
                 issued: ticket.issued,
                 gateway: ticket.gateway,
                 admission: Arc::clone(&ticket.admission),
@@ -194,10 +194,10 @@ impl ChargedHere {
             .then_some((paid.under, paid.filed_under))
     }
 
-    /// The held blocks the dropped ticket `id` kept, as `Tickets::held_blocks` reads one on file.
-    pub(super) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
+    /// The held tokens the dropped ticket `id` kept, as `Tickets::held_tokens` reads one on file.
+    pub(super) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
         let paid = self.0.get(&id)?;
-        (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_blocks)
+        (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_tokens)
     }
 
     /// Removes and returns the charge of the request `asked` states, as [`Self::under`] reads it.

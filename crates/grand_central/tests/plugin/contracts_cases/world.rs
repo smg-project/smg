@@ -70,7 +70,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "ring_positions",
                 "decode_ring_positions",
                 "session_key_from_rid",
-                "held_blocks",
+                "held_tokens",
                 "decode_kv",
             ],
             before: &[],
