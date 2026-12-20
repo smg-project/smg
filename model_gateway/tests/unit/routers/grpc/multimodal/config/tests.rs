@@ -1,9 +1,11 @@
 use std::{
     fs,
+    pin::Pin,
     sync::atomic::{AtomicU16, Ordering},
 };
 
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
 use super::*;
 
@@ -1084,7 +1086,6 @@ async fn registry_get_or_load_skips_caching_when_evicted_mid_flight() {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
-        sync::oneshot,
     };
 
     let home = TempDir::new().unwrap();
@@ -1160,46 +1161,45 @@ fn write_test_model_dir(model_type: &str) -> TempDir {
     tmp
 }
 
+type PausedLoad<'a> = (
+    Pin<Box<dyn Future<Output = Result<Arc<MultimodalModelConfig>>> + 'a>>,
+    oneshot::Sender<Result<std::path::PathBuf>>,
+);
+
+async fn paused_load<'a>(
+    reg: &'a MultimodalConfigRegistry,
+    tokenizer_id: &'a str,
+    source: &'a str,
+) -> PausedLoad<'a> {
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut load: Pin<Box<dyn Future<Output = Result<Arc<MultimodalModelConfig>>> + 'a>> = Box::pin(
+        reg.get_or_load_with(tokenizer_id, source, move || async move {
+            let _ = entered_tx.send(());
+            release_rx.await.unwrap()
+        }),
+    );
+    tokio::select! {
+        _ = &mut load => panic!("load for '{tokenizer_id}' must stay paused"),
+        res = entered_rx => res.unwrap(),
+    }
+    (load, release_tx)
+}
+
 #[tokio::test]
 async fn registry_get_or_load_concurrent_loads_share_cached_entry_and_evict_cleanly() {
-    use tokio::sync::oneshot;
-
     let dir = write_test_model_dir("phi3_v");
     let source = dir.path().to_string_lossy().into_owned();
     let reg = MultimodalConfigRegistry::new();
 
-    let (e1_tx, e1_rx) = oneshot::channel();
-    let (h1_tx, h1_rx) = oneshot::channel();
-    let (e2_tx, e2_rx) = oneshot::channel();
-    let (h2_tx, h2_rx) = oneshot::channel();
+    let (load1, release1) = paused_load(&reg, "tok-live", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-live", &source).await;
 
-    let mut load1 = Box::pin(
-        reg.get_or_load_with("tok-live", &source, move || async move {
-            let _ = e1_tx.send(());
-            h1_rx.await.unwrap()
-        }),
-    );
-    let mut load2 = Box::pin(
-        reg.get_or_load_with("tok-live", &source, move || async move {
-            let _ = e2_tx.send(());
-            h2_rx.await.unwrap()
-        }),
-    );
-
-    tokio::select! {
-        _ = &mut load1 => panic!("load1 must stay paused"),
-        res = e1_rx => res.unwrap(),
-    }
-    tokio::select! {
-        _ = &mut load2 => panic!("load2 must stay paused"),
-        res = e2_rx => res.unwrap(),
-    }
-
-    h1_tx.send(Ok(dir.path().to_path_buf())).unwrap();
+    release1.send(Ok(dir.path().to_path_buf())).unwrap();
     let first = load1.await.unwrap();
     assert!(Arc::ptr_eq(&first, &reg.get("tok-live").unwrap()));
 
-    h2_tx.send(Ok(dir.path().to_path_buf())).unwrap();
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
     let second = load2.await.unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(reg.entries.len(), 1);
@@ -1211,177 +1211,110 @@ async fn registry_get_or_load_concurrent_loads_share_cached_entry_and_evict_clea
 }
 
 #[tokio::test]
-async fn registry_get_or_load_eviction_mid_flight_handles_concurrent_loads_and_new_epoch() {
-    use tokio::sync::oneshot;
-
-    let phi_dir = write_test_model_dir("phi3_v");
-    let llama_dir = write_test_model_dir("llama");
-    let phi_source = phi_dir.path().to_string_lossy().into_owned();
-    let llama_source = llama_dir.path().to_string_lossy().into_owned();
-
+async fn registry_get_or_load_eviction_skips_caching_for_all_concurrent_loads() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
     let reg = MultimodalConfigRegistry::new();
-    let (e1_tx, e1_rx) = oneshot::channel();
-    let (h1_tx, h1_rx) = oneshot::channel();
-    let (e2_tx, e2_rx) = oneshot::channel();
-    let (h2_tx, h2_rx) = oneshot::channel();
-    let mut load1 = Box::pin(
-        reg.get_or_load_with("tok-both", &phi_source, move || async move {
-            let _ = e1_tx.send(());
-            h1_rx.await.unwrap()
-        }),
-    );
-    let mut load2 = Box::pin(
-        reg.get_or_load_with("tok-both", &phi_source, move || async move {
-            let _ = e2_tx.send(());
-            h2_rx.await.unwrap()
-        }),
-    );
-    tokio::select! {
-        _ = &mut load1 => panic!("load1 must stay paused"),
-        res = e1_rx => res.unwrap(),
-    }
-    tokio::select! {
-        _ = &mut load2 => panic!("load2 must stay paused"),
-        res = e2_rx => res.unwrap(),
-    }
+
+    let (load1, release1) = paused_load(&reg, "tok-both", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-both", &source).await;
+
     assert!(reg.remove("tok-both").is_none());
-    h1_tx.send(Ok(phi_dir.path().to_path_buf())).unwrap();
-    h2_tx.send(Ok(phi_dir.path().to_path_buf())).unwrap();
+    release1.send(Ok(dir.path().to_path_buf())).unwrap();
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
     assert_eq!(load1.await.unwrap().config["model_type"], "phi3_v");
     assert_eq!(load2.await.unwrap().config["model_type"], "phi3_v");
     assert!(reg.get("tok-both").is_none());
     assert!(reg.entries.is_empty());
+}
 
-    let (e1_tx, e1_rx) = oneshot::channel();
-    let (h1_tx, h1_rx) = oneshot::channel();
-    let (e2_tx, e2_rx) = oneshot::channel();
-    let (h2_tx, h2_rx) = oneshot::channel();
-    let mut load1 = Box::pin(
-        reg.get_or_load_with("tok-half", &phi_source, move || async move {
-            let _ = e1_tx.send(());
-            h1_rx.await.unwrap()
-        }),
-    );
-    let mut load2 = Box::pin(
-        reg.get_or_load_with("tok-half", &phi_source, move || async move {
-            let _ = e2_tx.send(());
-            h2_rx.await.unwrap()
-        }),
-    );
-    tokio::select! {
-        _ = &mut load1 => panic!("load1 must stay paused"),
-        res = e1_rx => res.unwrap(),
-    }
-    tokio::select! {
-        _ = &mut load2 => panic!("load2 must stay paused"),
-        res = e2_rx => res.unwrap(),
-    }
-    h1_tx.send(Ok(phi_dir.path().to_path_buf())).unwrap();
+#[tokio::test]
+async fn registry_get_or_load_eviction_after_first_commit_prevents_sibling_reinsert() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-half", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-half", &source).await;
+
+    release1.send(Ok(dir.path().to_path_buf())).unwrap();
     let first = load1.await.unwrap();
     assert!(Arc::ptr_eq(&reg.remove("tok-half").unwrap(), &first));
-    h2_tx.send(Ok(phi_dir.path().to_path_buf())).unwrap();
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
     assert_eq!(load2.await.unwrap().config["model_type"], "phi3_v");
     assert!(reg.get("tok-half").is_none());
     assert!(reg.entries.is_empty());
+}
 
-    let (e1_tx, e1_rx) = oneshot::channel();
-    let (h1_tx, h1_rx) = oneshot::channel();
-    let (e2_tx, e2_rx) = oneshot::channel();
-    let (h2_tx, h2_rx) = oneshot::channel();
-    let mut load1 = Box::pin(
-        reg.get_or_load_with("tok-epoch", &phi_source, move || async move {
-            let _ = e1_tx.send(());
-            h1_rx.await.unwrap()
-        }),
-    );
-    tokio::select! {
-        _ = &mut load1 => panic!("load1 must stay paused"),
-        res = e1_rx => res.unwrap(),
-    }
+#[tokio::test]
+async fn registry_get_or_load_stale_epoch_completion_does_not_disturb_new_epoch() {
+    let phi_dir = write_test_model_dir("phi3_v");
+    let llama_dir = write_test_model_dir("llama");
+    let phi_source = phi_dir.path().to_string_lossy().into_owned();
+    let llama_source = llama_dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-epoch", &phi_source).await;
     assert!(reg.remove("tok-epoch").is_none());
-    let mut load2 =
-        Box::pin(
-            reg.get_or_load_with("tok-epoch", &llama_source, move || async move {
-                let _ = e2_tx.send(());
-                h2_rx.await.unwrap()
-            }),
-        );
-    tokio::select! {
-        _ = &mut load2 => panic!("load2 must stay paused"),
-        res = e2_rx => res.unwrap(),
-    }
-    h1_tx.send(Ok(phi_dir.path().to_path_buf())).unwrap();
+    let (load2, release2) = paused_load(&reg, "tok-epoch", &llama_source).await;
+
+    release1.send(Ok(phi_dir.path().to_path_buf())).unwrap();
     assert_eq!(load1.await.unwrap().config["model_type"], "phi3_v");
     assert!(reg.get("tok-epoch").is_none());
-    h2_tx.send(Ok(llama_dir.path().to_path_buf())).unwrap();
+
+    release2.send(Ok(llama_dir.path().to_path_buf())).unwrap();
     let second = load2.await.unwrap();
     assert_eq!(second.config["model_type"], "llama");
     assert!(Arc::ptr_eq(&reg.get("tok-epoch").unwrap(), &second));
     assert!(reg.remove("tok-epoch").is_some());
+    assert!(reg.entries.is_empty());
+}
 
-    let (e1_tx, e1_rx) = oneshot::channel();
-    let (h1_tx, h1_rx) = oneshot::channel();
-    let (e2_tx, e2_rx) = oneshot::channel();
-    let (h2_tx, h2_rx) = oneshot::channel();
-    let mut load1 =
-        Box::pin(
-            reg.get_or_load_with("tok-epoch-err", &phi_source, move || async move {
-                let _ = e1_tx.send(());
-                h1_rx.await.unwrap()
-            }),
-        );
-    tokio::select! {
-        _ = &mut load1 => panic!("load1 must stay paused"),
-        res = e1_rx => res.unwrap(),
-    }
+#[tokio::test]
+async fn registry_get_or_load_stale_epoch_error_does_not_disturb_new_epoch() {
+    let phi_dir = write_test_model_dir("phi3_v");
+    let llama_dir = write_test_model_dir("llama");
+    let phi_source = phi_dir.path().to_string_lossy().into_owned();
+    let llama_source = llama_dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-epoch-err", &phi_source).await;
     assert!(reg.remove("tok-epoch-err").is_none());
-    let mut load2 =
-        Box::pin(
-            reg.get_or_load_with("tok-epoch-err", &llama_source, move || async move {
-                let _ = e2_tx.send(());
-                h2_rx.await.unwrap()
-            }),
-        );
-    tokio::select! {
-        _ = &mut load2 => panic!("load2 must stay paused"),
-        res = e2_rx => res.unwrap(),
-    }
-    h1_tx
+    let (load2, release2) = paused_load(&reg, "tok-epoch-err", &llama_source).await;
+
+    release1
         .send(Err(anyhow::anyhow!("stale load failed")))
         .unwrap();
     assert!(load1.await.is_err());
-    h2_tx.send(Ok(llama_dir.path().to_path_buf())).unwrap();
+
+    release2.send(Ok(llama_dir.path().to_path_buf())).unwrap();
     let second = load2.await.unwrap();
     assert!(Arc::ptr_eq(&reg.get("tok-epoch-err").unwrap(), &second));
     assert!(reg.remove("tok-epoch-err").is_some());
+    assert!(reg.entries.is_empty());
+}
 
-    let (e1_tx, e1_rx) = oneshot::channel();
-    let (h1_tx, h1_rx) = oneshot::channel();
-    let mut load1 = Box::pin(
-        reg.get_or_load_with("tok-insert", &phi_source, move || async move {
-            let _ = e1_tx.send(());
-            h1_rx.await.unwrap()
-        }),
-    );
-    tokio::select! {
-        _ = &mut load1 => panic!("load1 must stay paused"),
-        res = e1_rx => res.unwrap(),
-    }
+#[tokio::test]
+async fn registry_get_or_load_late_completion_does_not_overwrite_inserted_config() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-insert", &source).await;
     let preloaded = Arc::new(MultimodalModelConfig::new(
         serde_json::json!({"model_type": "llama"}),
         PreProcessorConfig::default(),
         None,
     ));
     reg.insert("tok-insert".to_string(), Arc::clone(&preloaded));
-    h1_tx.send(Ok(phi_dir.path().to_path_buf())).unwrap();
+
+    release1.send(Ok(dir.path().to_path_buf())).unwrap();
     assert_eq!(load1.await.unwrap().config["model_type"], "phi3_v");
     assert!(Arc::ptr_eq(&reg.get("tok-insert").unwrap(), &preloaded));
 }
 
 #[tokio::test]
-async fn registry_get_or_load_cleans_up_inflight_entry_on_error_and_cancellation() {
-    use tokio::sync::oneshot;
-
+async fn registry_get_or_load_cleans_up_inflight_entry_on_error() {
     let dir = write_test_model_dir("phi3_v");
     let source = dir.path().to_string_lossy().into_owned();
     let reg = MultimodalConfigRegistry::new();
@@ -1398,52 +1331,58 @@ async fn registry_get_or_load_cleans_up_inflight_entry_on_error_and_cancellation
     assert!(Arc::ptr_eq(&loaded, &reg.get("tok-err").unwrap()));
     assert!(reg.remove("tok-err").is_some());
     assert!(reg.entries.is_empty());
+}
 
-    let (entered_tx, entered_rx) = oneshot::channel();
-    let (_hold_tx, hold_rx) = oneshot::channel::<Result<std::path::PathBuf>>();
-    let mut cancelled = Box::pin(
-        reg.get_or_load_with("tok-cancel", &source, move || async move {
-            let _ = entered_tx.send(());
-            hold_rx.await.unwrap()
-        }),
-    );
-    tokio::select! {
-        _ = &mut cancelled => panic!("cancelled load must stay paused"),
-        res = entered_rx => res.unwrap(),
-    }
+#[tokio::test]
+async fn registry_get_or_load_cleans_up_inflight_entry_on_cancellation() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (cancelled, _release) = paused_load(&reg, "tok-cancel", &source).await;
     assert_eq!(reg.entries.len(), 1);
     drop(cancelled);
     assert!(reg.entries.is_empty());
+}
 
-    let (e1_tx, e1_rx) = oneshot::channel();
-    let (_h1_tx, h1_rx) = oneshot::channel::<Result<std::path::PathBuf>>();
-    let (e2_tx, e2_rx) = oneshot::channel();
-    let (h2_tx, h2_rx) = oneshot::channel();
-    let mut load1 = Box::pin(
-        reg.get_or_load_with("tok-partial", &source, move || async move {
-            let _ = e1_tx.send(());
-            h1_rx.await.unwrap()
-        }),
-    );
-    let mut load2 = Box::pin(
-        reg.get_or_load_with("tok-partial", &source, move || async move {
-            let _ = e2_tx.send(());
-            h2_rx.await.unwrap()
-        }),
-    );
-    tokio::select! {
-        _ = &mut load1 => panic!("load1 must stay paused"),
-        res = e1_rx => res.unwrap(),
-    }
-    tokio::select! {
-        _ = &mut load2 => panic!("load2 must stay paused"),
-        res = e2_rx => res.unwrap(),
-    }
+#[tokio::test]
+async fn registry_get_or_load_partial_cancellation_preserves_sibling_load() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, _release1) = paused_load(&reg, "tok-partial", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-partial", &source).await;
+
     drop(load1);
     assert_eq!(reg.entries.len(), 1);
-    h2_tx.send(Ok(dir.path().to_path_buf())).unwrap();
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
     let loaded = load2.await.unwrap();
     assert!(Arc::ptr_eq(&loaded, &reg.get("tok-partial").unwrap()));
+}
+
+#[tokio::test]
+async fn registry_get_or_load_drop_after_sibling_commit_preserves_cached_entry() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, _release1) = paused_load(&reg, "tok-drop-after-commit", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-drop-after-commit", &source).await;
+
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
+    let cached = load2.await.unwrap();
+    assert!(Arc::ptr_eq(
+        &cached,
+        &reg.get("tok-drop-after-commit").unwrap()
+    ));
+
+    drop(load1);
+    assert!(Arc::ptr_eq(
+        &cached,
+        &reg.get("tok-drop-after-commit").unwrap()
+    ));
+    assert_eq!(reg.entries.len(), 1);
 }
 
 #[tokio::test]
@@ -1451,13 +1390,11 @@ async fn registry_with_tokenizer_registry_skips_caching_when_evicted_before_load
     use axum::http::StatusCode;
     use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
 
-    use crate::{
-        app_context::testing::create_test_app_context, endpoints::tokenize::remove_tokenizer,
-    };
+    use crate::{app_context::testing::live_app_context, endpoints::tokenize::remove_tokenizer};
 
     let dir = write_test_model_dir("phi3_v");
     let source = dir.path().to_string_lossy().into_owned();
-    let app_context = create_test_app_context();
+    let app_context = live_app_context();
 
     let tok: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
     app_context
@@ -1514,6 +1451,50 @@ async fn registry_with_tokenizer_registry_skips_caching_when_evicted_before_load
     assert!(app_context
         .multimodal_config_registry
         .get("tok-live")
+        .is_none());
+    assert!(app_context.multimodal_config_registry.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_with_tokenizer_registry_skips_caching_when_evicted_mid_flight() {
+    use axum::http::StatusCode;
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
+
+    use crate::{app_context::testing::live_app_context, endpoints::tokenize::remove_tokenizer};
+
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let app_context = live_app_context();
+
+    let tok: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    app_context
+        .tokenizer_registry
+        .load("tok-mid-evicted", "model-mid-evicted", &source, || {
+            let tok = Arc::clone(&tok);
+            async move { Ok(tok) }
+        })
+        .await
+        .unwrap();
+
+    let (load, release) = paused_load(
+        &app_context.multimodal_config_registry,
+        "tok-mid-evicted",
+        &source,
+    )
+    .await;
+
+    let response = remove_tokenizer(&app_context, "tok-mid-evicted").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(app_context.multimodal_config_registry.entries.is_empty());
+
+    release.send(Ok(dir.path().to_path_buf())).unwrap();
+    let loaded = load
+        .await
+        .expect("in-flight caller still receives the loaded config");
+    assert_eq!(loaded.config["model_type"].as_str(), Some("phi3_v"));
+    assert!(app_context
+        .multimodal_config_registry
+        .get("tok-mid-evicted")
         .is_none());
     assert!(app_context.multimodal_config_registry.entries.is_empty());
 }

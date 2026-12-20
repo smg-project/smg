@@ -455,6 +455,7 @@ pub struct MultimodalConfigRegistry {
 }
 
 impl MultimodalConfigRegistry {
+    /// Build a registry without tokenizer liveness checks, for the worker path and tests.
     pub(crate) fn new() -> Self {
         Self {
             entries: DashMap::new(),
@@ -496,6 +497,8 @@ impl MultimodalConfigRegistry {
 
     /// Drop the cached config for a tokenizer. Called when a tokenizer is removed so stale
     /// entries do not accumulate: tokenizer IDs are regenerated on each registration.
+    /// Callers take the tokenizer out of the attached `TokenizerRegistry` first: a load begun
+    /// between the two removals would pass `commit`'s liveness check and cache an orphan.
     pub(crate) fn remove(&self, tokenizer_id: &str) -> Option<Arc<MultimodalModelConfig>> {
         match self.entries.remove(tokenizer_id) {
             Some((_, ConfigEntry::Cached { config, .. })) => Some(config),
