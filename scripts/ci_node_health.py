@@ -26,6 +26,7 @@ Environment:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import statistics
@@ -234,11 +235,16 @@ class Prom:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = json.load(resp)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise PromError(f"prometheus query failed: {exc}") from exc
-        if payload.get("status") != "success":
-            raise PromError(f"prometheus error: {payload.get('error', payload)}")
-        return payload["data"]["result"]
+        if not isinstance(payload, dict) or payload.get("status") != "success":
+            err = payload.get("error", payload) if isinstance(payload, dict) else payload
+            raise PromError(f"prometheus error: {err}")
+        data_block = payload.get("data")
+        result = data_block.get("result") if isinstance(data_block, dict) else None
+        if not isinstance(result, list):
+            raise PromError(f"prometheus error: malformed result in {payload}")
+        return result
 
 
 def node_of(metric: dict) -> str:
@@ -321,9 +327,15 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
 )
 
 
+PROM_CHECK_KEYS: frozenset[str] = frozenset(pc.check.key for pc in PROM_CHECKS)
+
+
 def h100_nodes(prom: Prom) -> set[str]:
     """Nodes that expose 8 GPUs, which is the H100 shape in this cluster."""
-    return {node_of(s["metric"]) for s in prom.query(H100_NODES_QUERY)}
+    nodes = {node for s in prom.query(H100_NODES_QUERY) if (node := node_of(s["metric"]))}
+    if not nodes:
+        raise PromError("node discovery returned no H100 nodes")
+    return nodes
 
 
 def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
@@ -403,8 +415,31 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
 # --- GitHub ------------------------------------------------------------------
 
 
+ERROR_BODY_LIMIT = 200
+
+
 class GitHubError(RuntimeError):
     """The GitHub API was unreachable or returned an error."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _read_error_body(exc: urllib.error.HTTPError, limit: int = ERROR_BODY_LIMIT) -> bytes:
+    """Read at most ``limit`` bytes of an HTTP error body without propagating read errors."""
+    try:
+        raw = exc.read(limit)
+    except (OSError, ValueError, http.client.HTTPException) as read_exc:
+        return f"<unreadable error body: {read_exc}>".encode()[:limit]
+    finally:
+        try:
+            exc.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+    if isinstance(raw, bytes):
+        return raw[:limit]
+    return str(raw).encode()[:limit]
 
 
 class GitHub:
@@ -433,8 +468,11 @@ class GitHub:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as exc:
-            raise GitHubError(f"{method} {path} -> {exc.code}: {exc.read()[:200]!r}") from exc
-        except (OSError, ValueError) as exc:
+            snippet = _read_error_body(exc)
+            raise GitHubError(
+                f"{method} {path} -> {exc.code}: {snippet!r}", status=exc.code
+            ) from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise GitHubError(f"{method} {path} failed: {exc}") from exc
 
     def get(self, path: str, params: dict | None = None):
@@ -704,15 +742,20 @@ def plan_ops(
     docs_url: str = "",
     evaluated: set[str] | None = None,
     recently_closed: dict[str, dict[str, datetime]] | None = None,
+    evaluated_nodes: set[str] | None = None,
 ) -> list[Op]:
     """Diff active findings against open issues and return the issue operations.
 
     ``evaluated`` lists the check keys that actually ran this time; issues for
     other keys are left alone rather than closed (a Prometheus outage must not
-    "resolve" a disk-full issue). ``recently_closed`` maps a check key to the
-    scopes of its closed issues and when each was closed; an event finding for
-    a scope closed less than EVENT_REOPEN_GRACE ago is not recreated, since the
-    lookback still sees the same event. A new scope always opens an issue.
+    "resolve" a disk-full issue). ``evaluated_nodes`` lists the H100 nodes that
+    discovery returned for Prometheus checks; any open Prometheus issue whose
+    tracked nodes are not all in ``evaluated_nodes`` is preserved instead of
+    closed, and omitted nodes stay on active updates. ``recently_closed`` maps
+    a check key to the scopes of its closed issues and when each was closed; an
+    event finding for a scope closed less than EVENT_REOPEN_GRACE ago is not
+    recreated, since the lookback still sees the same event. A new scope always
+    opens an issue.
     """
     ops: list[Op] = []
     by_key = {s.key: s for s in open_states}
@@ -744,7 +787,23 @@ def plan_ops(
             )
             continue
         state.last_seen = now
-        state.nodes = {scope: state.nodes.get(scope, now) for scope in _scopes(findings)}
+        current_scopes = set(_scopes(findings))
+        carried_scopes: list[str] = []
+        carried_detail = ""
+        if check.event:
+            carried_scopes = sorted(s for s in state.nodes if s not in current_scopes)
+            carried_detail = "earlier event (unacknowledged)"
+        elif key in PROM_CHECK_KEYS and evaluated_nodes is not None:
+            carried_scopes = sorted(
+                s for s in state.nodes if s not in evaluated_nodes and s not in current_scopes
+            )
+            carried_detail = "not evaluated (omitted from H100 node discovery)"
+        all_scopes = sorted(current_scopes | set(carried_scopes))
+        state.nodes = {scope: state.nodes.get(scope, now) for scope in all_scopes}
+        rendered_findings = [
+            *findings,
+            *(Finding(check, scope, carried_detail) for scope in carried_scopes),
+        ]
         comment = check.event and (
             state.last_comment is None or now - state.last_comment >= COMMENT_EVERY
         )
@@ -755,8 +814,8 @@ def plan_ops(
                 "update",
                 state.number,
                 key,
-                render_title(check, findings),
-                render_body(check, findings, state, now, run_url, docs_url),
+                render_title(check, rendered_findings),
+                render_body(check, rendered_findings, state, now, run_url, docs_url),
             )
         )
         if comment:
@@ -777,6 +836,12 @@ def plan_ops(
             continue
         if evaluated is not None and state.key not in evaluated:
             continue
+        if (
+            evaluated_nodes is not None
+            and state.key in PROM_CHECK_KEYS
+            and (not evaluated_nodes or not set(state.nodes).issubset(evaluated_nodes))
+        ):
+            continue
         if now - state.last_seen >= CLOSE_AFTER:
             body = (
                 f"Resolved: clear for two consecutive runs as of {_fmt(now)} "
@@ -790,23 +855,33 @@ def plan_ops(
 
 def apply_ops(gh: GitHub, ops: list[Op], dry_run: bool) -> None:
     """Perform (or, in dry-run mode, print) the planned issue operations."""
+    errors: list[str] = []
     for op in ops:
         label = f"{op.kind} #{op.number}" if op.number else op.kind
         mode = "dry-run" if dry_run else "apply"
         print(f"[{mode}] {label} {op.key}: {op.title or op.body[:80]!r}")
         if dry_run:
             continue
-        if op.kind == "create":
-            gh.post("issues", {"title": op.title, "body": op.body, "labels": [ISSUE_LABEL]})
-        elif op.kind == "update":
-            gh.patch(f"issues/{op.number}", {"title": op.title, "body": op.body})
-        elif op.kind == "comment":
-            gh.post(f"issues/{op.number}/comments", {"body": op.body})
-        elif op.kind == "close":
-            gh.patch(
-                f"issues/{op.number}",
-                {"body": op.body, "state": "closed", "state_reason": "completed"},
-            )
+        try:
+            if op.kind == "create":
+                gh.post("issues", {"title": op.title, "body": op.body, "labels": [ISSUE_LABEL]})
+            elif op.kind == "update":
+                gh.patch(f"issues/{op.number}", {"title": op.title, "body": op.body})
+            elif op.kind == "comment":
+                gh.post(f"issues/{op.number}/comments", {"body": op.body})
+            elif op.kind == "close":
+                gh.patch(
+                    f"issues/{op.number}",
+                    {"body": op.body, "state": "closed", "state_reason": "completed"},
+                )
+        except GitHubError as exc:
+            msg = f"{label} {op.key}: {exc}"
+            print(f"::error::{msg}")
+            errors.append(msg)
+    if errors:
+        raise GitHubError(
+            f"{len(errors)} of {len(ops)} issue operation(s) failed: {'; '.join(errors)}"
+        )
 
 
 def ensure_label(gh: GitHub, dry_run: bool) -> None:
@@ -823,7 +898,7 @@ def ensure_label(gh: GitHub, dry_run: bool) -> None:
             },
         )
     except GitHubError as exc:
-        if "422" not in str(exc):
+        if exc.status != 422:
             raise
 
 
@@ -1006,14 +1081,40 @@ def main(argv: list[str] | None = None) -> int:
     findings.extend(runner_findings)
     evaluated |= runner_evaluated
     runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
+
+    try:
+        open_states, recently_closed = issue_states(gh)
+    except GitHubError as exc:
+        print(f"::error::{exc}")
+        return 2
+
+    open_prom_nodes = {
+        node for state in open_states if state.key in PROM_CHECK_KEYS for node in state.nodes
+    }
+    discovered_nodes: set[str] | None = None
     prom_ok = True
     try:
-        nodes = h100_nodes(prom)
-        findings.extend(prom_findings(prom, nodes))
-        rows = fleet_rows(prom, nodes)
+        discovered_nodes = h100_nodes(prom)
+        missing_nodes = sorted(open_prom_nodes - discovered_nodes)
+        query_nodes = discovered_nodes | open_prom_nodes
+        findings.extend(prom_findings(prom, query_nodes))
+        if missing_nodes:
+            prom_ok = False
+            msg = (
+                f"H100 node discovery omitted node(s) with open alerts: {', '.join(missing_nodes)}"
+            )
+            print(f"::error::{msg}")
+            findings.append(Finding(CHECKS["monitor_blind"], "prometheus", msg[:200]))
+        try:
+            rows = fleet_rows(prom, query_nodes)
+        except PromError as exc:
+            prom_ok = False
+            print(f"::error::{exc}")
+            findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
     except PromError as exc:
         prom_ok = False
-        evaluated -= {pc.check.key for pc in PROM_CHECKS}
+        discovered_nodes = None
+        evaluated -= PROM_CHECK_KEYS
         print(f"::error::{exc}")
         findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
 
@@ -1021,7 +1122,6 @@ def main(argv: list[str] | None = None) -> int:
         gh_findings, stats = github_findings(gh, now)
         findings.extend(gh_findings)
         ensure_label(gh, args.dry_run)
-        open_states, recently_closed = issue_states(gh)
         ops = plan_ops(
             open_states,
             group_by_check(findings),
@@ -1030,13 +1130,22 @@ def main(argv: list[str] | None = None) -> int:
             docs_url=_docs_url(args.repo),
             evaluated=evaluated,
             recently_closed=recently_closed,
+            evaluated_nodes=discovered_nodes,
         )
-        apply_ops(gh, ops, args.dry_run)
     except GitHubError as exc:
         print(f"::error::{exc}")
         return 2
 
+    write_ok = True
+    try:
+        apply_ops(gh, ops, args.dry_run)
+    except GitHubError as exc:
+        write_ok = False
+        print(f"::error::{exc}")
+
     _write_summary(render_summary(rows, stats, findings, now))
+    if not write_ok:
+        return 2
     return 0 if prom_ok and runner_ok else 1
 
 
