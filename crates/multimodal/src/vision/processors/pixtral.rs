@@ -820,6 +820,7 @@ mod tests {
     use super::*;
     use crate::{
         encoder_inputs::EncoderDtype,
+        pixel_convert::tests::f16_oracle,
         test_support::{hex, lcg_rgb_image},
         vision::preprocessor_config::PatchSize,
     };
@@ -1806,14 +1807,6 @@ mod tests {
         }
 
         assert_eq!(wire_road_counts(), before, "refusals enter no wire road");
-    }
-
-    fn f16_oracle(input: &EncoderInput) -> Vec<u8> {
-        input
-            .as_f32()
-            .iter()
-            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
-            .collect()
     }
 
     /// A non-reproducing `float16` norm declines one-pass `Float16` on both FMA and non-FMA hosts.

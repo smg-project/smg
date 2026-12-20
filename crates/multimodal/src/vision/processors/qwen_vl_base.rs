@@ -2990,7 +2990,11 @@ mod wire_tests {
     use image::{DynamicImage, RgbImage};
 
     use super::*;
-    use crate::{encoder_inputs::EncoderDtype, vision::processors::Qwen3VLProcessor};
+    use crate::{
+        encoder_inputs::{f16c_kernel_runs, EncoderDtype},
+        pixel_convert::tests::{f16_formula_probe, f16_oracle},
+        vision::{execution::on_caller, processors::Qwen3VLProcessor},
+    };
 
     pub(super) fn gradient(w: u32, h: u32, seed: u32) -> DynamicImage {
         DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| {
@@ -3036,10 +3040,19 @@ mod wire_tests {
                     EncoderDtype::Float16,
                     EncoderDtype::Float32,
                 ] {
-                    let wire = processor
-                        .preprocess_wire(&images, dtype)
-                        .expect("the Qwen base writes wires")
-                        .unwrap();
+                    let f16_before = f16_formula_probe::count();
+                    let wire = on_caller(|| {
+                        processor
+                            .preprocess_wire(&images, dtype)
+                            .expect("the Qwen base writes wires")
+                            .unwrap()
+                    });
+                    if dtype == EncoderDtype::Float16 && f16c_kernel_runs() {
+                        assert!(
+                            f16_formula_probe::count() > f16_before,
+                            "Float16 one-pass wire must run F16Formula"
+                        );
+                    }
                     assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
                     assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
                     assert_eq!(wire.item_sizes, two_pass.item_sizes);
@@ -3048,9 +3061,13 @@ mod wire_tests {
                         two_pass.model_specific.len(),
                         "model-specific keys"
                     );
+                    let want = if dtype == EncoderDtype::Float16 {
+                        f16_oracle(&two_pass.encoder_input)
+                    } else {
+                        two_pass.encoder_input.write_as(dtype)
+                    };
                     assert!(
-                        wire.encoder_input.write_as(dtype)
-                            == two_pass.encoder_input.write_as(dtype),
+                        wire.encoder_input.write_as(dtype) == want,
                         "{dtype} bytes differ for a batch of {}",
                         images.len()
                     );
@@ -3230,6 +3247,7 @@ mod layout_tests {
     use super::{tests::create_test_config, *};
     use crate::{
         encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype},
+        pixel_convert::tests::f16_oracle,
         vision::execution::on_caller,
     };
 
@@ -3528,7 +3546,11 @@ mod layout_tests {
                 EncoderDtype::Float16,
                 EncoderDtype::Float32,
             ] {
-                let want = expected_floats.encoder_input.write_as(dtype);
+                let want = if dtype == EncoderDtype::Float16 {
+                    f16_oracle(&expected_floats.encoder_input)
+                } else {
+                    expected_floats.encoder_input.write_as(dtype)
+                };
                 let got = processor
                     .preprocess_wire(&[&image], dtype)
                     .unwrap()

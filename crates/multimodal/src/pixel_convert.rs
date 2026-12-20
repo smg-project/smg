@@ -3182,10 +3182,18 @@ mod avx2 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::test_support::lcg_bytes;
+
+    pub(crate) fn f16_oracle(input: &crate::encoder_inputs::EncoderInput) -> Vec<u8> {
+        input
+            .as_f32()
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect()
+    }
 
     #[test]
     fn every_byte_of_every_channel_maps_through_its_table() {
@@ -5179,11 +5187,7 @@ mod tests {
             ("q3_new", &q3_new as &dyn VisionPreProcessor),
             ("q3_def", &q3_def),
         ] {
-            let want = proc
-                .preprocess(&[&img])
-                .unwrap()
-                .encoder_input
-                .write_as(EncoderDtype::Float16);
+            let want = f16_oracle(&proc.preprocess(&[&img]).unwrap().encoder_input);
             let got = proc
                 .preprocess_wire(&[&img], EncoderDtype::Float16)
                 .unwrap()
@@ -5233,12 +5237,7 @@ mod tests {
             assert_eq!(got_bf16, want_bf16, "{name} bf16 bytes");
             assert_eq!(f16_formula_probe::count() - b_bf16, 0, "{name} bf16 hits");
 
-            let two_pass_f16 = proc.preprocess(&[&img]).unwrap().encoder_input;
-            let want_f16: Vec<u8> = two_pass_f16
-                .as_f32()
-                .iter()
-                .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
-                .collect();
+            let want_f16 = f16_oracle(&proc.preprocess(&[&img]).unwrap().encoder_input);
             for rep in 0..2 {
                 let b0 = f16_formula_probe::count();
                 let got = proc
@@ -5262,7 +5261,7 @@ mod tests {
         );
     }
 
-    pub(super) mod f16_formula_probe {
+    pub(crate) mod f16_formula_probe {
         use std::cell::Cell;
 
         #[cfg(all(
@@ -5285,7 +5284,7 @@ mod tests {
             CALLS.with(|c| c.set(c.get() + 1));
         }
 
-        pub(super) fn count() -> usize {
+        pub(crate) fn count() -> usize {
             #[cfg(all(
                 target_arch = "x86_64",
                 not(all(target_feature = "avx2", target_feature = "f16c"))
