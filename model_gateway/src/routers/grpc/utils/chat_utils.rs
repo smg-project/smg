@@ -1799,7 +1799,7 @@ pub(crate) fn request_as_rendered_for(
 /// fix: media for a template with no placeholder for it, a block or a document
 /// source the route does not take, a response format the renderer does not
 /// take with the request's other fields, a conversation the model's template
-/// rejects via `raise_exception` or caller-mapped `IndexedMessageError`, or an
+/// rejects via `raise_exception` or `IndexedMessageError` (unless unmapped), or an
 /// invalid generate input. A stage writes one WARN and marks it reported.
 ///
 /// [`Self::TemplateFailed`] is a render the model's chat template failed on
@@ -1841,10 +1841,10 @@ impl PromptError {
         matches!(self, Self::TemplateFailed(_))
     }
 
-    /// A template render's failure: a template refusal or caller-mapped
-    /// `IndexedMessageError` is `Refused`, a template-owned failure is
-    /// `TemplateFailed`, and any other render check (including unmapped
-    /// indexed errors) is `Failed`.
+    /// A template render's failure: a template refusal or an `IndexedMessageError`
+    /// is `Refused`, a template-owned failure is `TemplateFailed`, and any other
+    /// render check is `Failed`. Only [`Self::of_render_mapped`] keeps an indexed
+    /// error `Failed`, when its map has no caller item for the message.
     pub(crate) fn of_render(error: &anyhow::Error) -> Self {
         Self::of_render_mapped(error, None)
     }

@@ -843,8 +843,14 @@ async fn responses_invalid_tool_message_classified_as_refusal() {
 
 #[tokio::test]
 async fn responses_invalid_tool_message_with_gpt_oss_parser_split_reports_input_index() {
+    use crate::routers::grpc::regular::stages::reading;
+
     let model = "custom-v32";
     let (_dir, ctx) = deepseek_v32_responses_context_with_parser(model, Some("gpt_oss")).await;
+    assert!(
+        reading::call_turns(&ctx.components, model, model).one_call_a_message,
+        "the gpt_oss parser must select a table that splits multi-call turns"
+    );
 
     let expanded = responses_error_message(
         &ctx,
@@ -886,6 +892,28 @@ async fn responses_invalid_tool_message_with_gpt_oss_parser_split_reports_input_
     assert!(
         reordered.contains("Invalid messages at 6:"),
         "gpt_oss split + reorder: expected input index 6, got: {reordered}"
+    );
+
+    let shifted = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "instructions": "Be concise",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("call_a"),
+                fn_call("call_b"),
+                fn_output("call_b"),
+                {"type": "message", "role": "user", "content": "follow up"},
+                fn_output("call_x"),
+            ],
+        }),
+    )
+    .await;
+    assert!(
+        shifted.contains("Invalid messages at 5:"),
+        "gpt_oss split + instructions: expected input index 5, got: {shifted}"
     );
 }
 
