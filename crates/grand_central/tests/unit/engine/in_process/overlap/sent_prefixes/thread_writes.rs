@@ -104,6 +104,8 @@ fn a_stale_kept_write_leaves_for_the_write_that_continues_it() {
         let keeper = scope.spawn(|| {
             other.affinity.while_held(|| {
                 bed.affinity.while_held(|| {
+                    // Eight writes fill `Waiting::MOST`: a stale prefix kept in a slot of its own
+                    // would push out `other`'s write.
                     other.decide(&request(&prompt(8_000, 4), 7, NOW), Some(2));
                     bed.decide(&request(&leading, 7, NOW), Some(1));
                     for more in 2..8 {

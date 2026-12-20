@@ -1,3 +1,5 @@
+//! The verdict rule, the gate file's checks and the table must match `scripts/bench_gate.py`.
+
 use std::{fs, path::Path};
 
 use anyhow::{anyhow, bail, Context, Result};

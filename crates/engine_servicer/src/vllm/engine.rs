@@ -49,6 +49,7 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
                 &state.model.kv_role,
                 state.model.pd_local_tail,
             );
+            // Noted now, so an engine frozen before its first batch is judged as a step reporter.
             if state.model.log_stats == Some(true) {
                 client.note_reports_steps();
             }

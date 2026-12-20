@@ -566,6 +566,7 @@ impl Exchange {
         if held {
             return;
         }
+        // Built with the info file unlocked: an answer may be some MiB.
         let line = info_line(&self.path, bytes);
         let mut info = self.info();
         if info.1.contains(&self.path) {

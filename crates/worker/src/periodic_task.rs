@@ -17,6 +17,8 @@ pub struct PeriodicTask {
 }
 
 impl PeriodicTask {
+    /// Spawns a thread that runs `task` every `interval_secs` seconds, the first run one interval
+    /// after the spawn, until the returned task is dropped.
     pub fn spawn<F>(interval_secs: u64, debug_name: &'static str, task: F) -> Self
     where
         F: Fn() + Send + 'static,

@@ -1766,8 +1766,8 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
     PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
 }
 
-/// It returns `false` where an arrival put the request out first: the caller ends its work ahead of
-/// that act, and the watch answers `preempted`; `true` otherwise and outside a watch.
+/// Called ahead of work no later ask takes back. `false` where an arrival put the request out
+/// first: the caller ends that work there, and the watch answers `preempted`; `true` otherwise.
 pub(crate) fn committed() -> bool {
     let told = PUT_OUT.try_with(|(closed, kept)| {
         let wait = kept.take();
@@ -2544,6 +2544,7 @@ impl AskedPair<'_> {
 }
 
 impl Asking {
+    /// The route's wait for this answer ends before it takes the admission lock.
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair placement's own arguments, behind the gateway's side of its controller"
@@ -2747,6 +2748,7 @@ impl PairAdmission for ClaimedGates<'_> {
         self.gates.has_capacity(prefill)
     }
 
+    // A decode this request claimed has a room whatever its gate reads: the room is its own.
     fn has_room(&self, decode: usize) -> bool {
         self.gates
             .decodes
@@ -3489,8 +3491,8 @@ impl Asking {
 
 #[derive(Debug)]
 enum PairMiss {
-    /// Building an overload-shed verdict already counted the request in
-    /// `smg_worker_overload_shed_total`, so it is not asked again.
+    /// An overload-shed verdict gets no second pass: building it already counted the request in
+    /// `smg_worker_overload_shed_total`.
     NobodyOpen(Box<PairFailure>),
     Final(Box<PairFailure>),
 }

@@ -92,8 +92,8 @@ impl Object {
         };
         self.emit_new_bytes(close.is_none(), Some(arrived), out);
         if close.is_some() {
-            // One the outline ended whole for the partial parser but a strict reader finds cut
-            // short gets a `Malformed` event of no bytes, as in the JSON assembler.
+            // An object the outline ended whole but a strict reader finds cut short, and the
+            // judge never refused, gets a `Malformed` event of no bytes, as in the JSON assembler.
             if !self.fragments.refused() && !self.fragments.whole() {
                 out.push(Event::Malformed {
                     text: Text::default(),

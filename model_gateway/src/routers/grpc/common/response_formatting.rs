@@ -6,7 +6,8 @@ use crate::{
 };
 
 /// The `n>1` choices share one prompt, so `prompt` and `cached` take the max over choices (summing
-/// would charge the prompt once per choice); the rest sum.
+/// would charge the prompt once per choice); the rest sum, `spec_drafted` only while every
+/// choice's is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TokenCounts {
     pub prompt: u32,
@@ -214,6 +215,7 @@ impl CompletionTokenTracker {
         self.choices.get_mut(index)
     }
 
+    /// Records a streaming chunk's tokens and gives its choice's count through that chunk.
     pub fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) -> u32 {
         let Some(choice) = self.choice(chunk.index()) else {
             return 0;
@@ -226,6 +228,8 @@ impl CompletionTokenTracker {
         choice.tokens.max(choice.reported)
     }
 
+    /// Record the final count from a Complete message: delta streams keep what their chunks
+    /// accumulated; cumulative streams take the value from Complete.
     pub fn record_complete(&mut self, complete: &ProtoGenerateComplete) {
         let Some(choice) = self.choice(complete.index()) else {
             return;
@@ -244,10 +248,13 @@ impl CompletionTokenTracker {
         }
     }
 
+    /// Get total completion tokens across all indices.
     pub fn total(&self) -> u32 {
         self.choices.iter().map(|choice| choice.tokens).sum()
     }
 
+    /// Completion tokens delivered so far across all indices, each choice counting the larger of
+    /// its tallied tokens and the running count it last reported.
     pub fn delivered(&self) -> u32 {
         self.choices
             .iter()

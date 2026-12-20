@@ -51,12 +51,17 @@ pub struct WorkerMetadata {
     pub bootstrap_port: Option<u16>,
 }
 
+/// Engine/operator label carrying a worker's KV/embedding disaggregation bootstrap port
+/// (`--disaggregation-bootstrap-port`).
 pub const DISAGGREGATION_BOOTSTRAP_PORT_LABEL: &str = "disaggregation_bootstrap_port";
 
+/// Parse a `disaggregation_bootstrap_port` label value as a non-zero `u16`.
 pub fn parse_bootstrap_port_label(raw: &str) -> Option<u16> {
     raw.trim().parse::<u16>().ok().filter(|&port| port != 0)
 }
 
+/// The bootstrap port of `spec`: its configured `bootstrap_port`, else on a `Prefill` or `Encode`
+/// worker a valid `disaggregation_bootstrap_port` label, a malformed one logged and skipped.
 pub fn resolved_bootstrap_port(spec: &WorkerSpec, worker: &str) -> Option<u16> {
     if let Some(port) = spec.bootstrap_port {
         return Some(port);
@@ -78,6 +83,8 @@ pub fn resolved_bootstrap_port(spec: &WorkerSpec, worker: &str) -> Option<u16> {
     port
 }
 
+/// A worker's constrained-decoding labels as the routers read them, parsed once from its spec at
+/// construction ([`WorkerMetadata::decoding`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DecodingLabels {
     pub policy: ConstrainedDecoding,
@@ -86,6 +93,7 @@ pub struct DecodingLabels {
 }
 
 impl DecodingLabels {
+    /// The labels of `spec`, read once.
     pub fn of(spec: &WorkerSpec) -> Self {
         Self {
             policy: ConstrainedDecoding::of(spec),
@@ -162,13 +170,16 @@ impl WorkerKeyCheck {
 }
 
 impl ConnectionMode {
+    /// Whether this is gRPC with a non-empty key, so the worker cannot be advertised to hosts that
+    /// receive no credentials.
     pub fn requires_local_grpc_key(self, key: Option<&str>) -> bool {
         self == Self::Grpc && key.is_some_and(|key| !key.is_empty())
     }
 }
 
 impl EngineDial {
-    /// Check the original address before adding a scheme. A malformed key cannot authorize an anonymous probe.
+    /// Check the original address before adding a scheme. A malformed key cannot authorize an
+    /// anonymous probe.
     pub fn check_grpc(&self, url: &str) -> Result<(), &'static str> {
         if self.key_unsent() {
             return Err(UNSENT_KEY);
@@ -188,12 +199,15 @@ fn check_grpc_header(mode: Option<ConnectionMode>, key: Option<&str>) -> Result<
 }
 
 impl WorkerUpdateRequest {
+    /// Check that the key can travel in a gRPC header when `url` is gRPC or has no scheme, since a
+    /// bare group can select gRPC ranks even when its plain registration uses HTTP.
     pub fn check_grpc_key(&self, url: &str) -> Result<(), &'static str> {
         let mode = ConnectionMode::from_url(url);
         check_grpc_header(mode, self.api_key.as_deref())
     }
 }
 
+/// Check the address and the worker's transport before sending a key.
 pub fn check_worker_key(
     url: &str,
     mode: Option<ConnectionMode>,
@@ -228,6 +242,8 @@ impl WorkerSpec {
         }
     }
 
+    /// Check that the spec's API key, if any, may be sent over its address and transport; the error
+    /// says why not.
     pub fn check_key(&self) -> Result<(), &'static str> {
         self.api_key.as_deref().map_or(Ok(()), |key| {
             WorkerKeyCheck::default().check(self, self.key_transport(), key)
@@ -236,10 +252,12 @@ impl WorkerSpec {
 }
 
 impl WorkerMetadata {
+    /// Get the bootstrap hostname for PD mode (parsed from URL at construction time).
     pub fn bootstrap_host(&self) -> &str {
         &self.spec.bootstrap_host
     }
 
+    /// Get the bootstrap port for PD mode.
     pub fn bootstrap_port(&self) -> Option<u16> {
         self.bootstrap_port
     }
@@ -277,18 +295,22 @@ impl WorkerMetadata {
         )
     }
 
+    /// Whether the router speaks HTTP/2 prior knowledge to this worker.
     pub fn http2(&self) -> bool {
         self.http2
     }
 
+    /// Check if this worker is DP-aware.
     pub fn is_dp_aware(&self) -> bool {
         self.spec.dp_rank.is_some()
     }
 
+    /// Get DP rank if this is a DP-aware worker.
     pub fn dp_rank(&self) -> Option<usize> {
         self.spec.dp_rank
     }
 
+    /// Get DP size if this worker is part of a DP group.
     pub fn dp_size(&self) -> Option<usize> {
         self.spec.dp_size
     }
@@ -299,6 +321,8 @@ impl WorkerMetadata {
         self.spec.dp_size.map(|count| count.max(1))
     }
 
+    /// Add the worker's `data_parallel_rank` to a request when it is DP-aware; errors when the
+    /// request is then not a JSON object.
     pub fn prepare_request(&self, mut req: serde_json::Value) -> WorkerResult<serde_json::Value> {
         if let Some(rank) = self.spec.dp_rank {
             if let Some(map) = req.as_object_mut() {
@@ -314,10 +338,12 @@ impl WorkerMetadata {
         }
     }
 
+    /// True when [`Self::prepare_request`] would modify the request.
     pub fn mutates_request(&self) -> bool {
         self.spec.dp_rank.is_some()
     }
 
+    /// The ID of the worker's primary model, else its `model_id` label, else `unknown`.
     pub fn model_id(&self) -> &str {
         self.spec
             .models
@@ -332,6 +358,7 @@ impl WorkerMetadata {
         self.spec.priority
     }
 
+    /// Get the cost factor of this worker (baseline = 1.0).
     pub fn cost(&self) -> f32 {
         self.spec.cost
     }
@@ -341,10 +368,12 @@ impl WorkerMetadata {
         self.spec.provider.as_ref()
     }
 
+    /// Find a model card by ID (including aliases)
     pub fn find_model(&self, model_id: &str) -> Option<&ModelCard> {
         self.spec.models.find(model_id)
     }
 
+    /// Check if this worker can serve a given model.
     pub fn supports_model(&self, model_id: &str) -> bool {
         self.spec.models.supports(model_id)
     }
@@ -365,10 +394,12 @@ impl WorkerMetadata {
             .or(self.spec.provider.as_ref())
     }
 
+    /// Get all model IDs this worker can serve.
     pub fn model_ids(&self) -> impl Iterator<Item = &str> {
         self.spec.models.iter().map(|m| m.id.as_str())
     }
 
+    /// Check if this worker is in wildcard mode (accepts any model).
     pub fn is_wildcard(&self) -> bool {
         self.spec.models.is_wildcard()
     }
@@ -387,6 +418,8 @@ pub fn join_base(url: &str) -> &str {
     }
 }
 
+/// The URL of `route` under `base`, keeping the base's query and appending the route's parameters
+/// to it; fragments are dropped.
 pub fn http_route_url(base: &str, route: &str) -> String {
     let route = route.strip_prefix('/').unwrap_or(route);
     let route = route.split_once('#').map_or(route, |(path, _)| path);

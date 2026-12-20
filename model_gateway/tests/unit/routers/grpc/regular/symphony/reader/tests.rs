@@ -2431,8 +2431,8 @@ fn an_assignment_carries_the_span_current_where_it_is_made_and_a_failed_output_m
 
 #[test]
 fn one_assignment_marks_the_span_once_and_writes_its_line_inside_the_span() {
-    // The table is one no other test of this binary reads, so its line buckets hold both lines, and
-    // each line is found by its own fields.
+    // The table is one no other test of this binary reads, so its line buckets hold the two
+    // readers' lines, and each line is found by its own fields.
     let lines = json_lines(|| {
         let span = request_span();
         let assignment = span.in_scope(|| {

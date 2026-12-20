@@ -1,5 +1,3 @@
-//! Audio preprocessing implementations.
-
 use std::{collections::TryReserveError, fmt::Display};
 
 use crate::error::TransformError;
@@ -21,7 +19,6 @@ pub use processors::{
     MUSE_SPARK_SAMPLES_PER_AUDIO_KEY, NEMOTRON_AUDIO_LENGTH_KEY, NEMOTRON_MAX_PADDED_AUDIO_BYTES,
 };
 
-/// The error for an audio buffer the allocator refuses, under the text `what`.
 fn reserve_refused(what: impl Display, error: TryReserveError) -> TransformError {
     TransformError::ReserveRefused(format!("{what}: {error}"))
 }

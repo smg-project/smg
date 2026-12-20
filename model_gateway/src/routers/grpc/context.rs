@@ -109,6 +109,7 @@ impl RequestType {
         matches!(self, Self::Decisions(_)) || self.lora_adapter().is_some()
     }
 
+    /// The LoRA adapter the request names (`lora_path`, or a generate request's `lora_id`), if any.
     pub fn lora_adapter(&self) -> Option<&str> {
         match self {
             Self::Chat(request) => request.lora_path.as_deref(),
@@ -138,6 +139,8 @@ impl RequestType {
         }
     }
 
+    /// Parallel samples the request asks for: 1 when unset or zero, or when the surface has no
+    /// such parameter.
     pub fn sampling_n(&self) -> u32 {
         match self {
             Self::Chat(r) => r.choices(),
@@ -147,6 +150,7 @@ impl RequestType {
         }
     }
 
+    /// Client-supplied backend request id (`rid`), where the protocol carries one.
     pub fn rid(&self) -> Option<&str> {
         match self {
             Self::Chat(r) => r.rid.as_deref(),
@@ -279,7 +283,8 @@ pub(crate) struct RoutingSnapshot {
     pub needs_vision: bool,
     pub decode_needs_vision: bool,
     /// A language-model-only decode worker takes a request's decode side stripped only when this is
-    /// `false`; `true`, the answer that keeps the refusal, for every other request.
+    /// `false`; `true`, the answer that keeps the refusal, unless the request's preprocessed media
+    /// or its single-sample prefill-decode media plan answers.
     pub language_model_reads_grids: bool,
     pub cache_partition: CachePartitionDemand,
     pub runtime_pin: Option<WireConstraint>,
@@ -342,6 +347,8 @@ pub(crate) struct DispatchContext {
     pub sticky_key: Option<String>,
     pub clients: Option<ClientSelection>,
     pub encode_outputs: Option<EncodeOutputs>,
+    /// Kept across attempts: a replay waits on the first attempt's encode sends, which this keeps
+    /// alive, and a failure among them ends the replay's wait.
     pub encode_watch: Option<EncodeWatch>,
     pub multimodal_inflight: Option<InflightPermit>,
     pub dispatch: Option<DispatchMetadata>,
@@ -498,7 +505,7 @@ impl PlanSettings {
 
 impl ExecutionPlan {
     /// Under a push handoff the encoder binds an attempt's clone to the prefill replica it reserved
-    /// on, so the retained pre-encode plan cannot replay them after a failure.
+    /// on, so the retained pre-encode plan cannot replay that binding after a failure.
     pub(crate) fn replays_replica_bound_handoff(&self, handoff: Option<EncodeHandoff>) -> bool {
         if handoff != Some(EncodeHandoff::Push) {
             return false;
@@ -696,6 +703,7 @@ pub(crate) struct EmbeddingInput {
 }
 
 impl PreparationOutput {
+    /// The prompt's token ids: for a batch, the first item's, or empty when it has none.
     pub fn token_ids(&self) -> &[u32] {
         match self {
             Self::Decisions { items, .. } => {
@@ -714,6 +722,8 @@ impl PreparationOutput {
         }
     }
 
+    /// Total input token count across every item -- for accounting (rate-limit reservation), not
+    /// routing.
     pub fn total_input_token_count(&self) -> usize {
         match self {
             Self::Decisions { items, .. } => items.iter().map(|item| item.token_ids.len()).sum(),
@@ -746,6 +756,8 @@ impl PreparationOutput {
         }
     }
 
+    /// The text worker routing reads, or `None` when none is kept: a completion's joined prompts
+    /// when set, else a batch's first item's text.
     pub fn routing_text(&self) -> Option<&str> {
         match self {
             Self::Decisions { items, .. } => items.first().map(|item| item.text.as_str()),
@@ -840,6 +852,8 @@ impl Drop for StreamSpan {
 }
 
 impl LoadGuards {
+    /// The load guard of a selection the next dispatch sends to at once: the single worker's, or
+    /// the decode side's for a pair.
     #[inline(always)]
     pub fn new(selection: &WorkerSelection, routing_key: Option<&str>) -> Self {
         match selection {
@@ -852,6 +866,8 @@ impl LoadGuards {
         }
     }
 
+    /// Like [`Self::scaled`], but a pair's decode guard is made ahead of its send, for a dispatch
+    /// that may refuse or wait for the prefill first ([`Placed::owed_behind_prefill`]).
     pub fn behind_prefill(
         selection: &WorkerSelection,
         routing_key: Option<&str>,
@@ -921,6 +937,8 @@ impl LoadGuards {
         *self = Self::admitted(claim, guards);
     }
 
+    /// Ties an admission claim to the guards, so the claim is held exactly as long as they are;
+    /// with `None`, the guards unchanged.
     #[inline(always)]
     pub fn admitted(admission: Option<PdAdmissionGuard>, guards: Self) -> Self {
         match admission {
@@ -932,6 +950,7 @@ impl LoadGuards {
         }
     }
 
+    /// Keep `span` open for as long as the guards are held.
     pub fn traced(span: tracing::Span, guards: Self) -> Self {
         Self::Traced {
             _span: StreamSpan(span),
@@ -939,6 +958,7 @@ impl LoadGuards {
         }
     }
 
+    /// The guards of `count` concurrent sub-requests: one [`Self::new`] set for each.
     pub fn scaled(selection: &WorkerSelection, routing_key: Option<&str>, count: usize) -> Self {
         if count <= 1 {
             Self::new(selection, routing_key)
@@ -988,6 +1008,8 @@ pub(crate) struct ResponseState {
 
     pub final_response: Option<FinalResponse>,
 
+    /// The engine's counters of a collected chat, messages or transcription answer, which the
+    /// settlement reads: the client-facing usage differs from them.
     pub engine_counts: Option<TokenCounts>,
 
     /// Kept here, not on the response spec: every attempt but the last dispatches a clone of the
@@ -1209,6 +1231,7 @@ impl RequestContext {
         )
     }
 
+    /// Create context for a Decisions scoring request.
     pub fn for_decisions(
         request: Arc<DecisionsRequest>,
         headers: Option<HeaderMap>,
@@ -1251,6 +1274,8 @@ impl RequestContext {
         )
     }
 
+    /// A Messages context carrying `tools`, which the route took out of the request, for the
+    /// preparation to build the response spec from.
     pub fn for_messages(
         request: Arc<CreateMessageRequest>,
         tools: MessagesTools,
@@ -1279,6 +1304,7 @@ impl RequestContext {
         Self::for_messages(request, tools, headers, model_id, components)
     }
 
+    /// Get Arc clone of chat request (panics if not chat)
     pub fn chat_request_arc(&self) -> Arc<ChatCompletionRequest> {
         let RequestType::Chat(req) = &self.input.request_type else {
             expected_shape("chat")
@@ -1286,6 +1312,8 @@ impl RequestContext {
         Arc::clone(req)
     }
 
+    /// Get Arc clones of the transcription request and its audio (panics if not a transcription
+    /// request).
     pub fn transcription_input_arc(&self) -> (Arc<TranscriptionRequest>, Arc<AudioFile>) {
         let RequestType::Transcription { request, audio } = &self.input.request_type else {
             expected_shape("transcription")
@@ -1293,6 +1321,7 @@ impl RequestContext {
         (Arc::clone(request), Arc::clone(audio))
     }
 
+    /// Get Arc clone of generate request (panics if not generate)
     pub fn generate_request_arc(&self) -> Arc<GenerateRequest> {
         let RequestType::Generate(req) = &self.input.request_type else {
             expected_shape("generate")
@@ -1300,6 +1329,7 @@ impl RequestContext {
         Arc::clone(req)
     }
 
+    /// Get Arc clone of completion request (panics if not completion)
     pub fn completion_request_arc(&self) -> Arc<CompletionRequest> {
         let RequestType::Completion(req) = &self.input.request_type else {
             expected_shape("completion")
@@ -1307,6 +1337,7 @@ impl RequestContext {
         Arc::clone(req)
     }
 
+    /// Get Arc clone of messages request (panics if not messages)
     pub fn messages_request_arc(&self) -> Arc<CreateMessageRequest> {
         let RequestType::Messages(req) = &self.input.request_type else {
             expected_shape("messages")
@@ -1314,10 +1345,12 @@ impl RequestContext {
         Arc::clone(req)
     }
 
+    /// Check if request is streaming (captured at construction).
     pub fn is_streaming(&self) -> bool {
         self.input.streaming
     }
 
+    /// The tokenizer resolved for this request, if any, as an `Arc` clone.
     pub fn tokenizer_arc(&self) -> Option<Arc<dyn Tokenizer>> {
         self.state.tokenizer.clone()
     }
@@ -1340,6 +1373,7 @@ impl WorkerSelection {
         }
     }
 
+    /// The workers this selection dispatches to: the one worker, or the prefill and decode sides.
     pub fn workers(&self) -> impl Iterator<Item = &Arc<dyn Worker>> {
         let (first, second) = match self {
             Self::Single { worker } => (worker.worker(), None),
@@ -1385,10 +1419,14 @@ impl WorkerSelection {
         }
     }
 
+    /// The engines (base URLs) this selection dispatches to: the one worker, or the prefill and
+    /// decode sides.
     pub fn engines(&self) -> impl Iterator<Item = &str> {
         self.workers().map(|worker| worker.base_url())
     }
 
+    /// Record an attempt's circuit-breaker outcome on every worker, through the request's ledger
+    /// (one failure charge per request per worker).
     pub fn record_outcome(&self, ledger: &AttemptLedger, status_code: u16) {
         match self {
             Self::Single { worker } => ledger.record_outcome(&**worker, status_code),
@@ -1401,6 +1439,8 @@ impl WorkerSelection {
         }
     }
 
+    /// Records the prefill's and the decode's circuit-breaker outcome, each from its own status,
+    /// skipping a side whose status is `None`; does nothing for a single worker.
     pub fn record_prefill_decode_outcomes(
         &self,
         ledger: &AttemptLedger,
@@ -1420,6 +1460,7 @@ impl WorkerSelection {
         }
     }
 
+    /// Records a circuit-breaker outcome on the prefill worker alone; ignored for a single worker.
     pub fn record_outcome_prefill(&self, ledger: &AttemptLedger, status_code: u16) {
         match self {
             Self::Disaggregated { prefill, .. } => {
@@ -1431,6 +1472,7 @@ impl WorkerSelection {
         }
     }
 
+    /// Records a circuit-breaker outcome on the decode worker alone; ignored for a single worker.
     pub fn record_outcome_decode(&self, ledger: &AttemptLedger, status_code: u16) {
         match self {
             Self::Disaggregated { decode, .. } => {
@@ -1511,6 +1553,8 @@ impl WorkerSelection {
         }
     }
 
+    /// The encode handoff of the selected runtime's EPD form (its row of the disaggregation table);
+    /// `None` for a single worker or a runtime without an encode role.
     pub fn encode_handoff(&self) -> Option<EncodeHandoff> {
         self.disaggregated_runtime_type()
             .and_then(|runtime| PdProtocol::encode_handoff(*runtime))
@@ -1518,6 +1562,8 @@ impl WorkerSelection {
 }
 
 impl ClientSelection {
+    /// The client that builds the request: the single engine's, or the prefill's when
+    /// disaggregated.
     pub fn builder(&self) -> &BackendClient {
         match self {
             Self::Single { client } => client,
@@ -1546,6 +1592,8 @@ impl ClientSelection {
         }
     }
 
+    /// The single engine's client, or an internal-error response, logged under `function`, when
+    /// the clients are disaggregated.
     pub fn single_or_mismatch(
         &mut self,
         function: &'static str,
@@ -1559,6 +1607,8 @@ impl ClientSelection {
         })
     }
 
+    /// The prefill and decode clients, or an internal-error response, logged under `function`,
+    /// when the client is single.
     pub fn disaggregated_or_mismatch(
         &mut self,
         function: &'static str,
@@ -1700,6 +1750,8 @@ pub(crate) struct Waited {
 
 pub(crate) type DispatchWait = Option<Waited>;
 
+/// `None` outside the request's future (a background Responses run, a bare test), so a streamed
+/// answer reads it in its entry point, before its body runs.
 #[inline]
 pub(crate) fn dispatch_wait(dispatched: Instant) -> DispatchWait {
     let stamp = RequestStarted::carried()?;

@@ -263,8 +263,8 @@ impl Measure {
         ..Self::NONE
     };
 
-    /// A share of the load limit's whole ceiling and the part: far over what its additions round
-    /// by, far under any part.
+    /// What a sum of the judgment may be off by, as a share of the whole ceiling and the part: far
+    /// over what its additions round by, far under any part.
     const ROUNDING: f64 = 1e-9;
 
     #[inline(always)]
@@ -870,7 +870,8 @@ impl Admitted {
         [first, second]
     }
 
-    /// Where the part did not stand on that worker, the caller counts the send on its worker.
+    /// Returns whether the part stood on `went`; where it did not, the caller counts the send on
+    /// its worker.
     pub(crate) fn sent_booked(
         &self,
         key: Key,

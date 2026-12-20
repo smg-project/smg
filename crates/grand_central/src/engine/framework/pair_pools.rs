@@ -12,6 +12,7 @@ use crate::{
     Draw,
 };
 
+/// Open prefills and decodes, each row carrying its [`Candidate::pair_class`].
 #[derive(Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct PairPools<'a> {
@@ -32,6 +33,7 @@ pub struct PairPools<'a> {
     pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 
+/// Maps each prefill class to its partner decode classes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PairTable<'a> {
     ends: &'a [u32],
@@ -40,7 +42,8 @@ pub struct PairTable<'a> {
 
 impl<'a> PairTable<'a> {
     /// Store the exclusive end of prefill class `k`'s list in `ends[k - 1]`; decode classes number
-    /// densely from 1 and class 0 never pairs.
+    /// densely from 1, each in some list, and class 0 never pairs. Release decisions do not check
+    /// the table: call [`Self::validate`] once.
     pub const fn new(ends: &'a [u32], classes: &'a [u32]) -> Self {
         Self { ends, classes }
     }
@@ -118,6 +121,8 @@ impl<'a> PairTable<'a> {
         (largest as usize).min(count) + 1
     }
 
+    /// Checks that the ends never descend and cover the lists and that each list strictly ascends
+    /// within the class count; `Err` names the first check that fails.
     pub fn validate(&self) -> Result<(), PairTableError> {
         self.laid_out(true)
     }
@@ -200,6 +205,7 @@ impl<'a> PairTable<'a> {
     }
 }
 
+/// The clause of [`PairTable::validate`] a host's table fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PairTableError {
@@ -217,6 +223,7 @@ pub enum PairTableError {
     NumberAboveCount,
 }
 
+/// A subset of each prefill class's partners in [`PairTable`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FirstPartners<'a> {
     lists: PairTable<'a>,
@@ -237,7 +244,6 @@ impl<'a> FirstPartners<'a> {
         }
     }
 
-    /// Without a table, this returns `false` without reading first partners or changing `classes`.
     pub(super) fn open(
         &self,
         table: &PairTable<'_>,
@@ -253,6 +259,8 @@ impl<'a> FirstPartners<'a> {
         !classes.is_empty()
     }
 
+    /// Checks this subset's layout and that each first partner pairs with its prefill class in
+    /// `table`; `Err` names the first check that fails.
     pub fn within(&self, table: &PairTable<'_>) -> Result<(), FirstPartnersError> {
         self.lists
             .laid_out(false)
@@ -270,6 +278,7 @@ impl<'a> FirstPartners<'a> {
     }
 }
 
+/// The clause of [`FirstPartners::within`] a host's first partners fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FirstPartnersError {
@@ -280,6 +289,8 @@ pub enum FirstPartnersError {
 }
 
 impl<'a> PairPools<'a> {
+    /// Starts with empty affinity columns, no signal cells and the defaults for [`PairTable`] and
+    /// [`FirstPartners`].
     #[must_use]
     pub fn of(prefills: &'a [Candidate], decodes: &'a [Candidate]) -> Self {
         Self {

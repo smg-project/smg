@@ -270,7 +270,7 @@ impl InProcess {
             let left = held.until.saturating_duration_since(now);
             (Arc::clone(&held.waiter), held.link.clone(), left)
         };
-        // One session that stood since told the waiters it found, and not this one.
+        // The ask found no session; one that stood since told the waiters it found, not this one.
         if pause.is_none() && link.stands() {
             waiter.turned();
         }
@@ -316,8 +316,9 @@ impl InProcess {
         file.minted += 1;
         let seed = file.minted;
         let waiting = file.own.get(name).copied().unwrap_or(0);
-        // Counted only once the admission's whole count reaches the entry's cap; a band no entry
-        // names has none. The admission's cap bounds every band.
+        // An entry's minted tickets are counted only once the admission's whole count reaches the
+        // entry's cap; a band no entry names has no cap of its own. The admission's cap bounds
+        // every band.
         let own = hold.entries.of_band(request.band());
         let full_entry = own.is_some_and(|entry| {
             let cap = usize::from(entry.queue_size);
@@ -584,7 +585,7 @@ impl InProcess {
         count
     }
 
-    /// A controller's own pass ends a stale ticket by the same bound, so no word is said of it.
+    /// A controller's own pass ends a stale ticket by [`DISPATCH_TTL`] too, so no word is said.
     pub(in crate::engine::in_process) fn asked_swept(&self, now: Instant) {
         let mut minted = Vec::new();
         {

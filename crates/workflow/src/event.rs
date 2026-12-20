@@ -91,6 +91,8 @@ impl EventBus {
         self.notify_all(&event).await;
     }
 
+    /// Publishes `event` and waits until every subscriber has handled it or timed out, ignoring a
+    /// subscriber's panic.
     pub async fn publish_and_wait(&self, event: WorkflowEvent) {
         for handle in self.notify_all(&event).await {
             let _ = handle.await;

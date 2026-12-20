@@ -13,8 +13,9 @@ thread_local! {
     static KEY_CLASH: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The flags this sets are thread-local: `compute` must run to its end on this thread, without
-/// calling this again.
+/// A tainted value is computed again with other placeholders; the taint is dropped only where both
+/// serialize the same. The flags this sets are thread-local: `compute` must run to its end on this
+/// thread, without calling this again.
 pub(crate) fn unless_unreached<E>(
     compute: impl Fn() -> Result<(Value, Taint), E>,
 ) -> Result<(Value, Taint), E> {

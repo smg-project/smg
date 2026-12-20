@@ -17,13 +17,16 @@ use crate::{
     tenant::is_header_tenant_key,
 };
 
+/// The answer to a reservation: admitted with the handle that settles it, or denied with the
+/// seconds to wait before a retry.
 pub enum Reservation {
     Admitted(Arc<SharedReservationHandle>),
     Denied { retry_after_secs: u64 },
 }
 
 /// Call [`Self::reserve`] once per logical request before any retry loop and resolve the handle
-/// once; a second admission could abandon the reservation before the first settles.
+/// once; a second admission for the same charge ID could abandon the reservation before the
+/// first settles.
 pub struct RateLimitManager {
     backend: Backend,
     document: Option<AdminDocument<RateLimitYaml>>,
@@ -51,6 +54,7 @@ pub enum DocumentRefusal {
 }
 
 impl RateLimitManager {
+    /// A manager over a custom `backend`, with no policy document.
     pub fn new(backend: Arc<dyn RateLimitBackend>) -> Self {
         Self {
             backend: Backend::Dyn(backend),
@@ -59,6 +63,8 @@ impl RateLimitManager {
         }
     }
 
+    /// `None` when tenant rate limiting is off, else a manager over the local backend; an error
+    /// when the document fails to load or compile.
     pub fn from_config(rc: &RouterConfig) -> Result<Option<Arc<Self>>, String> {
         if !rc.tenant_rate_limit_enabled {
             return Ok(None);
@@ -83,10 +89,13 @@ impl RateLimitManager {
         })
     }
 
+    /// Live document with its revision and ETag, or `None` for [`Self::new`].
     pub fn document(&self) -> Option<Arc<Applied<RateLimitYaml>>> {
         self.document.as_ref().map(AdminDocument::load)
     }
 
+    /// Replaces the live document, or on a dry run only reports the changes; refused as stale
+    /// unless `expected_etag` is the live revision's ETag.
     pub fn replace_document(
         &self,
         expected_etag: &str,

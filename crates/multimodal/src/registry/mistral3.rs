@@ -28,9 +28,8 @@ const DEFAULT_SPATIAL_MERGE: u32 = 2;
 /// merged patch, no break or end token, the box from its vision config.
 const FLAT_FORM_ARCHITECTURE: &str = "LightOnOCRForConditionalGeneration";
 
-/// The `spatial_merge_size` of `config.json`. A value that is present but
-/// is no positive `u32` is refused rather than replaced: a stand-in merge
-/// would size and count every image by a grid the tower does not merge.
+/// A present value that is no positive `u32` is refused: a stand-in merge would size and count
+/// every image by a grid the tower does not merge.
 fn spatial_merge(config: &Value) -> RegistryResult<u32> {
     let Some(value) = config.get("spatial_merge_size") else {
         return Ok(DEFAULT_SPATIAL_MERGE);
@@ -69,8 +68,7 @@ impl ModelProcessorSpec for Mistral3Spec {
                 .is_some_and(|model_type| model_type == "mistral3")
     }
 
-    /// `[IMG]` (the config's `image_token_index`) is the single token the
-    /// serving engine's prompt update targets, so a worker can expand it.
+    /// `[IMG]` is the single token the serving engine's prompt update targets.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Image)
     }
@@ -86,9 +84,8 @@ impl ModelProcessorSpec for Mistral3Spec {
         metadata.token_id(PIXTRAL_IMAGE_TOKEN)
     }
 
-    /// Images without a count of the spec's own: the engine states none, so
-    /// the engine's advertised limit or the deployment's image count bounds
-    /// a request.
+    /// The engine states no image count, so the engine's advertised limit or the deployment's image
+    /// count bounds a request.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -96,8 +93,6 @@ impl ModelProcessorSpec for Mistral3Spec {
         Ok(HashMap::from([(Modality::Image, usize::MAX)]))
     }
 
-    /// The Pixtral processor (its `size` box and `patch_size` from the
-    /// preprocessor config), sized and counted by the merged patch.
     fn vision_processor(
         &self,
         model_config: &Value,
@@ -147,8 +142,6 @@ impl ModelProcessorSpec for Mistral3Spec {
     }
 
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        // pixel_values is [num_images, C, H, W] and image_sizes [num_images, 2],
-        // as under the llava spec's Pixtral tower.
         batched_with_image_sizes()
     }
 }
@@ -172,8 +165,6 @@ mod tests {
         TestTokenizer::new(&[("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)])
     }
 
-    /// A checkpoint of the family (`config.json`): 14-pixel patches merged
-    /// two by two.
     fn config() -> serde_json::Value {
         json!({
             "model_type": "mistral3",
@@ -183,7 +174,6 @@ mod tests {
         })
     }
 
-    /// Its `preprocessor_config.json`.
     fn preprocessor_config() -> PreProcessorConfig {
         PreProcessorConfig::from_json(
             r#"{"image_processor_type":"PixtralImageProcessorFast","size":{"longest_edge":1540},
@@ -221,9 +211,6 @@ mod tests {
         );
     }
 
-    /// A config of the model type whose architecture is the flat form takes
-    /// no spec of this family: its images keep the reading they get without
-    /// one (prepared by the worker under `--mm-processing worker`).
     #[test]
     fn the_flat_form_architecture_takes_no_spec_of_the_family() {
         let registry = ModelRegistry::new();
@@ -243,10 +230,6 @@ mod tests {
         assert!(registry.lookup(&metadata).is_none());
     }
 
-    /// An image fits the longest edge, each side rounds up to whole 28-pixel
-    /// merged patches, and the replacement is one `[IMG]` per merged patch,
-    /// `[IMG_BREAK]` after every row and `[IMG_END]` after the last; a batch
-    /// keeps each image's own grid.
     #[test]
     fn an_image_takes_the_grid_of_its_merged_patches() {
         let registry = ModelRegistry::new();
@@ -300,10 +283,6 @@ mod tests {
         assert_eq!(lens, vec![10 * 11, 28 * 38]);
     }
 
-    /// A `spatial_merge_size` that is present but no positive `u32` is
-    /// refused, and so is one that merges the 14-pixel patch past a side of
-    /// the 1540-pixel box, rather than a processor built with a stand-in
-    /// merge or a merged patch no image fits.
     #[test]
     fn a_malformed_spatial_merge_size_is_refused() {
         for (merge, refused_by_the_processor) in [

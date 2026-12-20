@@ -60,6 +60,7 @@ impl Branch {
 
 const CHARS_PER_TOKEN: usize = 4;
 
+/// Consistent hashing of prefixes for KV cache locality, with load-based fallback.
 #[derive(Debug)]
 pub struct PrefixHashPolicy {
     config: PrefixHashConfig,
@@ -174,9 +175,9 @@ impl PrefixHashPolicy {
         (worker_load as f64) <= threshold
     }
 
-    /// Supply `(level, key bytes)` deepest first; level 0 means fixed depth or a routing key. If
-    /// all targets are overloaded, take the least loaded acceptable worker, then the deepest
-    /// target.
+    /// Supply `(level, key bytes)` deepest first; level 0 means fixed depth or a routing key.
+    /// If all targets found are overloaded, take the least loaded acceptable worker, else the
+    /// deepest target found.
     fn find_worker_with_load_balance(
         &self,
         workers: &[Arc<dyn Worker>],

@@ -40,6 +40,7 @@ fn shown(url: &str) -> String {
     }
 }
 
+/// Result type for worker operations.
 pub type WorkerResult<T> = Result<T, WorkerError>;
 
 /// The client's text would repeat the request URL, so the URL moves to `url` and the text goes

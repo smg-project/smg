@@ -45,4 +45,4 @@ Under a share written as a number a gateway is ready before any count comes, so 
 ## What is not supported yet
 
 A second replica, `controller.copies` and `controller.dial` are refused by name.
-A held `send`, `until.report_read` and `spec` are refused under `controller`: the controller, not the gateway, holds requests, reads the load and watches the spec file.
+A held `send`, `until.report_read`, `health` and `spec` are refused under `controller`: the controller, not the gateway, holds requests, reads the load, probes workers' health and watches the spec file.

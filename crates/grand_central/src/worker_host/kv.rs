@@ -1,5 +1,6 @@
 //! Lock order: the rows, then a row's state, then its lane; nothing takes the rows' lock while it
-//! holds a state or a lane.
+//! holds a state or a lane. A take and an opening ask the holder under the rows' lock, so the
+//! holder must call nothing of the adapter.
 
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -37,6 +38,7 @@ use super::{
 };
 use crate::engine::view::WorkerId;
 
+/// The worker crate's KV event port over the worker host's KV tables.
 pub struct KvAdapter {
     rows: Mutex<Rows>,
     /// Lock-free snapshot of `rows.written`, published on every mutation under `rows`.
@@ -425,6 +427,7 @@ impl KvAdapter {
         stands && own && self.routed(writer, rank) == Some(row)
     }
 
+    /// `named` must list no row that bears a mark: each listed row's entry is dropped at the end.
     fn leave<T>(
         &self,
         stream: WorkerId,
@@ -923,19 +926,24 @@ impl KvEventSink for KvAdapter {
     }
 }
 
+/// Why a subscription got no feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SkipReason {
+    /// The holder keeps no row for the worker's object, or has laid another object in its place.
     NoRow,
     UpperRank,
 }
 
+/// The KV collector's host over the tables an events subscription feeds.
 pub struct KvHost<G> {
     objects: Arc<Objects<G>>,
     sink: Arc<KvAdapter>,
 }
 
 impl<G: Generation> KvHost<G> {
+    /// A host whose subscriptions feed the tables `objects` was handed
+    /// ([`Objects::with_kv_tables`]), each under the row `objects` holds for its worker.
     pub fn new(objects: Arc<Objects<G>>) -> Self {
         let ranks: Arc<dyn Ranks> = Arc::clone(&objects) as _;
         let tables = objects.kv_tables().unwrap_or_default();

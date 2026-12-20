@@ -72,9 +72,14 @@ pub use registry::{PolicyRegistry, Side};
 pub use round_robin::RoundRobinPolicy;
 pub(crate) use smg_worker::periodic_task as utils;
 
+/// A load balancing policy, for regular single-worker selection and for PD dual-worker selection.
 pub trait LoadBalancingPolicy: Send + Sync + Debug {
+    /// The index in `workers` of the one worker to send the request to, or `None` when no worker
+    /// fits.
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize>;
 
+    /// For a caller that spreads one request's parts over several workers; a policy that wraps
+    /// another must forward it too.
     fn select_worker_bounded(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -83,6 +88,7 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         self.select_worker(workers, info)
     }
 
+    /// Updates the policy's state when a request on `worker_url` ends.
     fn on_request_complete(&self, _worker_url: &str) {
         // No-op for stateless policies.
     }
@@ -93,6 +99,7 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         true
     }
 
+    /// Policy name for metrics and debugging.
     fn name(&self) -> &'static str;
 
     /// Whether this policy needs request text for routing decisions. A constant for the
@@ -101,10 +108,14 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false
     }
 
+    /// Whether this policy reads the request text when the request's token ids are available as
+    /// well.
     fn needs_request_text_with_tokens(&self) -> bool {
         self.needs_request_text()
     }
 
+    /// Hand the policy the worker monitor's load feed: the shared snapshot of every worker's latest
+    /// load report, published per poll tick and per window of pushed records.
     fn set_load_receiver(&self, _rx: Option<LoadReceiver>) {}
 
     /// With load monitoring disabled, the `WorkerMonitor` polls a group only while something needs
@@ -113,14 +124,20 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false
     }
 
+    /// Whether this policy reads the model's KV-event index, so the gRPC workers it places stream
+    /// their KV events and not only their load records.
     fn needs_kv_events(&self) -> bool {
         false
     }
 
+    /// Whether this policy weighs a worker's load against the cache it holds for the request and
+    /// itself moves a request off a saturated holder.
     fn balances_load_against_affinity(&self) -> bool {
         false
     }
 
+    /// Whether this policy places `info`'s request on the owner of its session key (a routing key,
+    /// or the key derived from the body's `rid`) rather than by load.
     fn routes_by_session_key(&self, _info: &SelectWorkerInfo) -> bool {
         false
     }
@@ -136,12 +153,17 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false
     }
 
+    /// Drop the state this policy keeps on a removed worker (a load-aware policy's dispatch tally),
+    /// so it does not accumulate under worker churn (autoscaling, rolling updates).
     fn remove_worker(&self, _url: &str) {
         // No-op for policies that keep no per-worker state.
     }
 
+    /// Reconcile the state this policy booked on `worker_url` against the router's live count of
+    /// requests in flight there.
     fn reconcile_in_flight(&self, _worker_url: &str, _in_flight: usize) {}
 
+    /// Reset any internal state (e.g. round-robin counters).
     fn reset(&self) {
         // No-op for stateless policies.
     }
@@ -324,6 +346,7 @@ pub(crate) fn normalize_model_key(model_id: &str) -> &str {
     }
 }
 
+/// Which PD role a selection is for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkerRole {
     #[default]
@@ -333,6 +356,7 @@ pub enum WorkerRole {
 }
 
 impl WorkerRole {
+    /// Prefix that namespaces sticky routing IDs per role; empty for `Single`.
     pub fn routing_id_prefix(self) -> &'static str {
         match self {
             WorkerRole::Single => "",

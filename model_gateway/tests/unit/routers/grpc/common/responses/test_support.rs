@@ -20,7 +20,7 @@ pub(crate) fn completed_response(id: &str, request: &ResponsesRequest) -> Respon
 }
 
 /// Implements `ResponseStorage` for a wrapper test double; methods named after `passes` are
-/// forwarded to the wrapped store, the rest are written in the block.
+/// forwarded to the wrapped store, the rest are written in the block or keep the trait's default.
 macro_rules! response_storage_over {
     ($double:ident . $inner:tt; passes $($pass:ident),* $(,)?; $($own:tt)*) => {
         response_storage_over!(@build $double, $inner, [$($pass)*], [] $($own)*);

@@ -114,7 +114,8 @@ fn thought_layout(close: &str, after: &str, between: &str) -> Layout {
 }
 
 /// The tag of a required turn that may hold several calls takes the calls with `between` after each
-/// and no other text; parsing does not read it.
+/// and no other text, or, for a table writing its calls in one block, the block holding `between`
+/// between its calls; parsing does not read it.
 fn calls_layout(between: &str) -> Layout {
     Layout {
         between_calls: Some(between.into()),

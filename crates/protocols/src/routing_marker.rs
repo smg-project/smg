@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
-/// A short marker would leave two requests differing only in such a part alike under a policy that
-/// weighs how much of a key matched.
+/// A short marker would leave two requests differing only in a non-text part alike under a policy
+/// that weighs how much of a key matched.
 pub(crate) const PART_MARKER_WIDTH: usize = 256;
 
 /// A part past this limit is left out of the key, so a conversation's key stays a prefix of its
@@ -100,6 +100,8 @@ pub(crate) fn fold_value(state: u64, value: &Value, budget: &mut usize) -> u64 {
     }
 }
 
+/// A client that replays a part with its members in another order must keep its marker: hence the
+/// equal shares of the budget and the sort.
 pub(crate) fn fold_members(state: u64, fields: &Map<String, Value>, budget: &mut usize) -> u64 {
     let share = budget.checked_div(fields.len()).unwrap_or(0);
     let mut members = [0u64; PART_DIGEST_BYTES / 8];

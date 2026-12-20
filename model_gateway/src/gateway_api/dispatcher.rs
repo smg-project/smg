@@ -92,6 +92,7 @@ impl Default for GatewayApiDispatcherConfig {
     }
 }
 
+/// One declared port of a Kubernetes Service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServicePort {
     pub port: u16,
@@ -99,6 +100,7 @@ pub struct ServicePort {
     pub name: Option<String>,
 }
 
+/// How a `backendRef` Service port maps onto EndpointSlice ports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServicePortResolution {
     Resolved(Option<String>),
@@ -121,6 +123,7 @@ impl ServicePortStore {
         Self::default()
     }
 
+    /// Records (or replaces) the declared ports of Service `namespace/name`.
     pub fn upsert(&self, namespace: &str, name: &str, ports: Vec<ServicePort>) {
         self.services
             .write()
@@ -129,6 +132,7 @@ impl ServicePortStore {
             .insert(name.to_owned(), Arc::from(ports));
     }
 
+    /// Forgets Service `namespace/name`.
     pub fn remove(&self, namespace: &str, name: &str) {
         let mut guard = self.services.write();
         if let Some(services) = guard.get_mut(namespace) {
@@ -139,6 +143,7 @@ impl ServicePortStore {
         }
     }
 
+    /// Replaces every recorded Service with `services`.
     pub fn replace_all(
         &self,
         services: impl IntoIterator<Item = (String, String, Vec<ServicePort>)>,
@@ -152,6 +157,7 @@ impl ServicePortStore {
         *self.services.write() = next;
     }
 
+    /// Resolves the `backendRef` Service `port` of `namespace/name`.
     pub fn resolve(&self, namespace: &str, name: &str, port: u16) -> ServicePortResolution {
         let guard = self.services.read();
         let Some(ports) = guard.get(namespace).and_then(|ns| ns.get(name)) else {
@@ -225,6 +231,8 @@ impl<T> Default for SnapshotCacheSlot<T> {
     }
 }
 
+/// Request dispatcher executing the Gateway API v1 pipeline against a lock-free
+/// [`GatewaySnapshotHandle`].
 pub struct GatewayApiDispatcher {
     snapshot: GatewaySnapshotHandle,
     endpoint_slices: Arc<EndpointSliceStore>,
@@ -277,6 +285,8 @@ impl GatewayApiDispatcher {
         self
     }
 
+    /// Whether endpoint discovery has completed its initial sync, so a readiness probe can hold
+    /// traffic until Service backends are routable.
     pub fn is_ready(&self) -> bool {
         self.endpoint_slices.is_synced()
     }
@@ -291,6 +301,8 @@ impl GatewayApiDispatcher {
         Router::new().fallback(any(handler))
     }
 
+    /// Wraps this dispatcher as an Axum [`Router`] bound to `listener_port` with transport-scheme
+    /// enforcement enabled for `expected_scheme`.
     pub fn into_router_with_scheme(
         self: Arc<Self>,
         listener_port: u16,
@@ -307,6 +319,8 @@ impl GatewayApiDispatcher {
         Router::new().fallback(any(handler))
     }
 
+    /// Runs the Gateway API v1 pipeline on a request arriving on `listener_port`, with no check of
+    /// its transport scheme.
     pub async fn dispatch(
         self: &Arc<Self>,
         listener_port: u16,
@@ -315,6 +329,8 @@ impl GatewayApiDispatcher {
         self.dispatch_with_scheme(listener_port, None, req).await
     }
 
+    /// Runs the Gateway API v1 pipeline on a request arriving on `listener_port`, checking the
+    /// matched listener's protocol against `expected_scheme` when one is given.
     pub async fn dispatch_with_scheme(
         self: &Arc<Self>,
         listener_port: u16,
@@ -1173,6 +1189,8 @@ pub(crate) fn has_section_scoped_pool_tls_policy(
         })
 }
 
+/// Converts a compiled Gateway API [`CompiledBackendTls`] policy into a worker
+/// [`BackendTlsPolicyConfig`].
 pub fn to_worker_tls_policy(tls: &CompiledBackendTls) -> BackendTlsPolicyConfig {
     let client_identity = tls.client_certificate.as_ref().map(|cert| {
         let mut pem = Vec::with_capacity(cert.cert_pem.len() + cert.key_pem.len() + 1);
