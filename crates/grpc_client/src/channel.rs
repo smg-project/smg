@@ -11,24 +11,6 @@
 //! or tuning the transport profile, touches one place instead of one per
 //! client.
 //!
-//! An `https://` or `grpcs://` endpoint is dialled under TLS 1.3 with this
-//! side's certificate, by the dial the process set ([`set_tls_dial`]) or the
-//! one the caller hands over ([`connect_channel_with_tls`]). The engine's
-//! certificate is checked by that dial's rules, at the handshake and again
-//! whenever the rules change: a connection whose engine no longer passes is
-//! closed by this side, and the calls on it end `UNAVAILABLE` with the
-//! reason ([`peer_refusal`]).
-//!
-//! A connection this side opened under a certificate it has since replaced
-//! is retired: the calls in flight on it finish, and the calls after them
-//! move to a connection dialled under the new certificate. An engine may
-//! not admit the new certificate yet, while it still serves the connection
-//! of before. So a call waits for no such dial: it keeps to that
-//! connection, and starts the dial in a task of its own
-//! (`Shared::dial_beside_the_calls`). The calls move once a dial passes.
-//! After one that fails, a later call starts the next, five seconds or
-//! more after the start of the one before.
-//!
 //! The channel is this crate's own `tower::Service` over h2's client
 //! handle rather than tonic's `Channel`. tonic's fronts hyper's HTTP/2
 //! client with a `tower::buffer::Buffer` (one worker task per connection,
@@ -164,8 +146,7 @@ impl Service<Request<tonic::body::Body>> for Channel {
 /// The endpoint may use `http://` or `grpc://`; the gRPC scheme is
 /// normalised to its HTTP equivalent before the URI is parsed. A userinfo in
 /// the endpoint is not forwarded: every call's `:authority` is the host and
-/// port. An `https://` or `grpcs://` endpoint is dialled under TLS by the
-/// process's dial ([`set_tls_dial`]), and refused while none is set.
+/// port. An `https://` or `grpcs://` endpoint is dialled by [`set_tls_dial`]'s dial, or refused.
 pub async fn connect_channel(
     endpoint: &str,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
@@ -191,10 +172,7 @@ pub async fn connect_channel_with(
     Ok(channel)
 }
 
-/// Same as [`connect_channel_with_timeout`], but an `https://` or
-/// `grpcs://` endpoint is dialled by `tls` in place of the process's dial.
-/// A plain endpoint is dialled in plain text all the same: the scheme says
-/// which the worker speaks.
+/// As [`connect_channel_with_timeout`], with `tls` in place of the process's dial.
 pub async fn connect_channel_with_tls(
     endpoint: &str,
     connect_timeout: Duration,
@@ -206,20 +184,14 @@ pub async fn connect_channel_with_tls(
     Ok(channel)
 }
 
-/// The protocol a gRPC handshake under TLS has to agree on: HTTP/2 names
-/// itself over TLS, and a peer that agreed on nothing, or on another
-/// protocol, would read the connection's first bytes as something else.
+/// HTTP/2 names itself over TLS: a peer that agreed on nothing, or on another protocol, would read
+/// the connection's first bytes as something else.
 pub const ALPN_H2: &[u8] = b"h2";
 
-/// The protocols a TLS dial of this channel offers: HTTP/2 alone. A
-/// [`Connector`] for [`set_tls_dial`] or [`connect_channel_with_tls`] is
-/// built with these, and a handshake that agrees on no `h2` fails the dial.
 pub const TLS_ALPN: &[&[u8]] = &[ALPN_H2];
 
-/// The process's dial for `https://` and `grpcs://` endpoints.
 static TLS_DIAL: RwLock<Option<Connector>> = RwLock::new(None);
 
-/// The process's dial, as it stands.
 fn tls_dial() -> Option<Connector> {
     TLS_DIAL
         .read()
@@ -227,25 +199,16 @@ fn tls_dial() -> Option<Connector> {
         .clone()
 }
 
-/// The least time between the starts of two dials under this side's new
-/// certificate, while the calls keep to the connection of before
-/// ([`Shared::dial_beside_the_calls`]).
+/// The least time between the starts of two dials under this side's new certificate.
 const RENEWAL_REDIAL: Duration = Duration::from_secs(5);
 
-/// Whether the process dials under TLS alone ([`require_tls`]).
 static TLS_ONLY: AtomicBool = AtomicBool::new(false);
 
-/// How many times the process's dial or its requirement of TLS changed.
 static TLS_DIAL_CHANGES: AtomicU64 = AtomicU64::new(0);
 
-/// The count of the changes of the process's dial and of its requirement
-/// of TLS, for a cache of channels that outlives a host: a channel keeps
-/// the dial it was made with, so one made under an earlier count is made
-/// again.
-///
-/// The count is read before the channels are made. Each change is counted
-/// after it is in place, so channels made across a change carry the count
-/// of before it and are made again.
+/// For a cache of channels that outlives a host: a channel keeps the dial it was made with, so one
+/// made under an earlier count is made again. The count is read before the channels are made and
+/// each change is counted after it is in place, so channels made across a change are made again.
 pub(crate) fn tls_dial_changes() -> u64 {
     TLS_DIAL_CHANGES.load(Ordering::Acquire)
 }
@@ -254,32 +217,16 @@ fn count_a_change_of_the_dial() {
     TLS_DIAL_CHANGES.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Has every channel of this process made from here on dial under TLS: an
-/// endpoint that is not `grpcs://` (`https://`) is refused where its
-/// channel is made, before any dial. For a host that requires TLS to its
-/// engines, as the last of its checks: the address of a plain engine that
-/// came past every other is still not dialled. It stands until the host
-/// takes its dial back ([`unset_tls_dial`]).
+/// Has every channel made from here on refuse an endpoint that is not `grpcs://` (`https://`)
+/// before any dial, until [`unset_tls_dial`].
 pub fn require_tls() {
     TLS_ONLY.store(true, Ordering::Release);
     count_a_change_of_the_dial();
 }
 
-/// Sets the dial of every `https://` and `grpcs://` endpoint of the process:
-/// this side's certificate and the rules an engine's certificate passes by.
-/// The files behind `tls` may change later, and each handshake reads them as
-/// they are then; the dial itself is set once by the host that serves,
-/// before the first worker is dialled, and taken back when that host ends
-/// ([`unset_tls_dial`]).
-///
-/// The engine clients are made in many places and each dials by its
-/// endpoint alone, so the dial is the process's rather than an argument of
-/// every one of them.
-///
-/// # Errors
-///
-/// [`TlsDialAlreadySet`] when the process has a dial already. That dial
-/// stays.
+/// Sets the dial of every `https://` and `grpcs://` endpoint of the process, once, before the first
+/// worker is dialled: the engine clients are made in many places and each dials by its endpoint
+/// alone. `Err` when the process has a dial already; that dial stays.
 pub fn set_tls_dial(tls: Connector) -> Result<(), TlsDialAlreadySet> {
     let mut dial = TLS_DIAL.write().unwrap_or_else(PoisonError::into_inner);
     if dial.is_some() {
@@ -291,19 +238,14 @@ pub fn set_tls_dial(tls: Connector) -> Result<(), TlsDialAlreadySet> {
     Ok(())
 }
 
-/// Takes back the process's dial ([`set_tls_dial`]) and its requirement of
-/// TLS ([`require_tls`]): for the host that set them, once it has ended, or
-/// once its start failed after it set them. The process may then start a
-/// host again, which sets its own. A channel made before keeps the dial it
-/// was made with; the encoder's cached pools are made again at their next
-/// use.
+/// Takes back the process's dial and its requirement of TLS. A channel made before keeps the dial
+/// it was made with; the encoder's cached pools are made again at their next use.
 pub fn unset_tls_dial() {
     *TLS_DIAL.write().unwrap_or_else(PoisonError::into_inner) = None;
     TLS_ONLY.store(false, Ordering::Release);
     count_a_change_of_the_dial();
 }
 
-/// [`set_tls_dial`] was called a second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsDialAlreadySet;
 
@@ -390,12 +332,9 @@ pub fn dial_failure_without_peer(status: &tonic::Status) -> Option<&str> {
         .or_else(|| policy_refusal(status))
 }
 
-/// Why this side refused the worker's certificate, when that is what
-/// `status` says: the dial's TLS handshake ended in the refusal, or this
-/// side closed the connection under the call because the rules changed and
-/// its peer no longer passes them. `None` for every other status: an answer
-/// of the worker, a dial that failed for another reason (a handshake the
-/// worker ended is one: its reason is the worker's own).
+/// Why this side refused the worker's certificate, when that is what `status` says: at the dial's
+/// handshake, or by closing the connection under the call because the rules changed. `None` for
+/// every other status, a handshake the worker ended included: its reason is the worker's own.
 pub fn peer_refusal(status: &tonic::Status) -> Option<Refusal> {
     sources(status).find_map(|error| {
         error
@@ -405,19 +344,12 @@ pub fn peer_refusal(status: &tonic::Status) -> Option<Refusal> {
     })
 }
 
-/// [`peer_refusal`] for the error of a connect ([`connect_channel`] and the
-/// clients' own): why this side refused the worker's certificate at the
-/// connect's dial, when that is why it failed. A connect that fails leaves
-/// no channel to ask ([`Channel::tls_refusal`]), so its error is what says
-/// it. `None` for a connect that failed for any other reason.
+/// [`peer_refusal`] for the error of a connect, which leaves no channel to ask.
 pub fn connect_refusal(error: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
     std::iter::successors(Some(error), |error| error.source())
         .find_map(|error| DialFailure::of(error).and_then(DialFailure::refusal))
 }
 
-/// The status of a call whose connection this side closed because its peer
-/// no longer passes the rules: `UNAVAILABLE` with the reason in its words
-/// and as its source (see [`peer_refusal`]).
 #[must_use]
 pub(crate) fn peer_refused_status(refusal: Refusal) -> tonic::Status {
     let mut status = tonic::Status::unavailable(refusal.to_string());
@@ -441,8 +373,7 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 }
 
 pub(crate) struct Shared {
-    /// The origin: the scheme (`http`, or `https` under TLS) and authority
-    /// of every call's URI.
+    /// The scheme (`http`, or `https` under TLS) and authority of every call's URI.
     origin: Uri,
     /// The worker's API key as every call's `authorization` header, made
     /// once and marked sensitive (HPACK never indexes it, and its debug
@@ -451,14 +382,11 @@ pub(crate) struct Shared {
     /// worker's key is the channel's.
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
-    /// The dial of an `https` origin; `None` for a plain one.
     tls: Option<Connector>,
-    /// Why the latest dial's TLS handshake refused the peer; `None` once a
-    /// handshake passed, and before any refused one.
+    /// Why the latest dial's TLS handshake refused the peer; `None` once a handshake passed.
     refused: Mutex<Option<Refusal>>,
-    /// The models the channel's worker is registered for, once it said
-    /// ([`Channel::bind_models`]): a peer whose certificate names a model
-    /// passes a dial only when it names one of these.
+    /// The models the channel's worker is registered for ([`Channel::bind_models`]): a peer whose
+    /// certificate names a model passes a dial only when it names one of these.
     models: Mutex<Option<Arc<[String]>>>,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
@@ -470,25 +398,17 @@ pub(crate) struct Shared {
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
     dials: AtomicU64,
-    /// The dial under this side's new certificate that runs beside the
-    /// calls, while they keep to the connection of before
-    /// ([`Shared::dial_beside_the_calls`]).
     renewal_dial: Mutex<RenewalDial>,
 }
 
-/// The dial under this side's new certificate, as the calls that start it
-/// find it.
 #[derive(Default)]
 struct RenewalDial {
-    /// When the last one started.
     started: Option<Instant>,
-    /// Whether it still runs.
     runs: bool,
 }
 
-/// Says the dial under this side's new certificate is over, when its task
-/// ends, however it ends. A task that panics, or is dropped with its
-/// runtime, marks the dial as over too, so a later call starts another.
+/// Marks the dial as over when its task ends, however it ends: one that panics, or is dropped with
+/// its runtime, lets a later call start another.
 struct RenewalDialOver(Arc<Shared>);
 
 impl Drop for RenewalDialOver {
@@ -502,16 +422,13 @@ impl Drop for RenewalDialOver {
 }
 
 impl Channel {
-    /// A channel to `endpoint` that dials on its first call, a TLS endpoint
-    /// by the process's dial.
     #[cfg(test)]
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
         Self::unconnected_with(endpoint, connect_timeout, &EngineDial::default())
     }
 
     /// A channel to `endpoint` that dials on its first call, every call
-    /// carrying the API key of `dial`, a TLS endpoint by the process's
-    /// dial.
+    /// carrying the API key of `dial`.
     pub(crate) fn unconnected_with(
         endpoint: &str,
         connect_timeout: Duration,
@@ -520,9 +437,6 @@ impl Channel {
         Self::unconnected_by(endpoint, connect_timeout, dial, tls_dial().as_ref())
     }
 
-    /// [`Self::unconnected_with`], a TLS endpoint by `tls`. A TLS endpoint
-    /// without a dial is refused here, before any dial, in words that say
-    /// what is missing.
     pub(crate) fn unconnected_by(
         endpoint: &str,
         connect_timeout: Duration,
@@ -545,35 +459,20 @@ impl Channel {
         peer_of(&self.shared.origin)
     }
 
-    /// The worker as its certificate names it, on the connection in use:
-    /// its serial, its URI name, and the model that name holds where the
-    /// dial's rules read one. `None` for a plain endpoint, and while the
-    /// channel holds no connection (before its first dial).
+    /// The worker as its certificate names it, on the connection in use; `None` for a plain
+    /// endpoint, and before the first dial.
     pub fn tls_peer(&self) -> Option<Arc<Peer>> {
         self.shared
             .live()
             .and_then(|connection| connection.end.peer.clone())
     }
 
-    /// Why this side refuses the worker by its certificate, as things
-    /// stand: the reason the rules' last reload refused the peer of the
-    /// channel's connection for, or the reason the latest dial ended with
-    /// (its handshake, or the model its certificate names). `None` for a
-    /// worker that passes, for a plain endpoint, and before the first dial.
-    ///
-    /// The answer follows a reload of the rules at once: the reload writes
-    /// it before it returns, and from then on no call starts on the
-    /// refused connection. A refused worker stays refused until a dial of
-    /// the channel passes again, and a dial runs under a call: the caller
-    /// that keeps a refused worker out of its choice still probes it.
-    ///
-    /// A connection closed because the certificate it was opened with ran
-    /// out of date is no refusal of the worker: a worker that renews in
-    /// time holds another certificate by then. The next dial judges that
-    /// one, and a worker that still shows a certificate out of date is
-    /// refused there, with [`Refusal::NotInDate`] as the answer here.
+    /// Why this side refuses the worker by its certificate: the reason of the rules' last reload,
+    /// or of the latest dial. A refused worker stays refused until a dial of the channel passes
+    /// again, and a dial runs under a call: the caller that keeps a refused worker out of its
+    /// choice still probes it. A connection closed because its certificate ran out of date is no
+    /// refusal.
     pub fn tls_refusal(&self) -> Option<Refusal> {
-        // A plain channel has no peer to refuse: no lock for it.
         self.shared.tls.as_ref()?;
         let closed_for = self
             .shared
@@ -594,19 +493,10 @@ impl Channel {
 }
 
 impl Channel {
-    /// Binds the channel to the models its worker is registered for, each
-    /// by every name it goes by. Where the dial's rules read a model from
-    /// the peer's certificate ([`Peer::model`]), the peer passes a dial of
-    /// this channel only when it names one of `models`: an engine of
-    /// another model that comes to stand at the worker's address, with a
-    /// certificate that passes every other rule, is refused as one with a
-    /// wrong name ([`Refusal::WrongName`]), at the dial, before any call.
-    /// A certificate that names no model passes as before. A worker
-    /// registered for no model has none for a certificate to name: its
-    /// channel, bound to an empty list, refuses every peer that names one.
-    ///
-    /// The connection the channel holds is judged here too: one to a peer
-    /// of another model is let go, and [`Self::tls_refusal`] says why.
+    /// Binds the channel to the models its worker is registered for, each by every name it goes by.
+    /// Where the dial's rules read a model from the peer's certificate, the peer passes a dial only
+    /// when it names one of `models`: an engine of another model at the worker's address is refused
+    /// with [`Refusal::WrongName`]. The connection the channel holds is judged here too.
     pub fn bind_models<M: Into<String>>(&self, models: impl IntoIterator<Item = M>) {
         let models: Arc<[String]> = models.into_iter().map(Into::into).collect();
         *self
@@ -632,8 +522,6 @@ impl Channel {
         }
     }
 
-    /// The models the channel is bound to ([`Self::bind_models`]); `None`
-    /// until its worker said them.
     pub fn bound_models(&self) -> Option<Arc<[String]>> {
         self.shared
             .models
@@ -654,8 +542,7 @@ impl Channel {
 /// origin is built. The host and port stay as the endpoint wrote them (an
 /// IPv6 literal's brackets, a port left to the default).
 ///
-/// Any other scheme, or none, is refused. Whether an `https://` origin has
-/// a TLS dial is the channel's question (`Channel::unconnected_with`).
+/// Any other scheme, or none, is refused.
 fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
     let origin: Uri = normalize_grpc_endpoint(endpoint).parse()?;
     if !matches!(origin.scheme_str(), Some("http" | "https")) {
@@ -701,7 +588,6 @@ fn peer_of(origin: &Uri) -> String {
     format!("{}:{}", origin.host().unwrap_or_default(), port_of(origin))
 }
 
-/// The port `origin` is dialled at: its own, else its scheme's.
 fn port_of(origin: &Uri) -> u16 {
     let of_scheme = if origin.scheme_str() == Some("https") {
         443
@@ -712,9 +598,6 @@ fn port_of(origin: &Uri) -> u16 {
 }
 
 impl Shared {
-    /// What a channel to `endpoint` shares, before its first dial: every
-    /// call carries `key`, and a TLS endpoint is dialled by the process's
-    /// dial.
     pub(crate) fn unconnected(
         endpoint: &str,
         connect_timeout: Duration,
@@ -723,9 +606,8 @@ impl Shared {
         Self::unconnected_by(endpoint, connect_timeout, key, tls_dial().as_ref())
     }
 
-    /// [`Self::unconnected`], a TLS endpoint by `tls`. The key is read
-    /// first: one that no header carries fails before the endpoint is
-    /// looked at, in words that hold no part of it.
+    /// The key is read first: one that no header carries fails before the endpoint is looked at, in
+    /// words that hold no part of it.
     fn unconnected_by(
         endpoint: &str,
         connect_timeout: Duration,
@@ -776,16 +658,9 @@ impl Shared {
             .clone()
     }
 
-    /// The connection the clones share, unless this side refuses its peer
-    /// or the connection is retired ([`Connection::retired`]): a call takes
-    /// no such connection, and dials, which asks the rules in use. The
-    /// calls a retired connection has go on to their end on it.
-    ///
-    /// One retired connection is taken all the same, and the answer says
-    /// so with `true`: the one this side's own new certificate retired and
-    /// nothing else did. The engine serves it until the certificate it was
-    /// opened with runs out of date, and the calls keep to it until a dial
-    /// under the new certificate passes ([`Self::dial_beside_the_calls`]).
+    /// The connection the clones share, unless this side refuses its peer or the connection is
+    /// retired: a call then dials. One retired by this side's own new certificate alone is taken
+    /// all the same, and the answer says so with `true` ([`Self::dial_beside_the_calls`]).
     fn usable(&self) -> Option<(Connection, bool)> {
         let live = self.live()?;
         if !live.retired() {
@@ -794,19 +669,16 @@ impl Shared {
         live.retired_for_renewal_alone().then_some((live, true))
     }
 
-    /// The live connection, where this side's own new certificate retired
-    /// it and nothing else did, the certificate it was opened with is in
-    /// date still, and it is not gone: the connection the calls keep to
-    /// while a dial under the new certificate runs.
+    /// The live connection, where this side's own new certificate retired it and nothing else did,
+    /// and it is in date and not gone.
     fn connection_before_renewal(&self) -> Option<Connection> {
         let mut before = self.live().filter(Connection::retired_for_renewal_alone)?;
         let mut probe = Context::from_waker(Waker::noop());
         (!matches!(before.requests.poll_ready(&mut probe), Poll::Ready(Err(_)))).then_some(before)
     }
 
-    /// The model the peer of `connection` names in its certificate, when
-    /// the channel is bound to models and that is none of them
-    /// ([`Channel::bind_models`]).
+    /// The model the peer names in its certificate, when the channel is bound to models and that is
+    /// none of them.
     fn other_model<'a>(&self, connection: &'a Connection) -> Option<&'a str> {
         let named = connection.end.peer.as_ref()?.model.as_deref()?;
         let bound = self
@@ -830,9 +702,8 @@ impl Shared {
                 return Ok(live);
             }
         }
-        // Boxed: the dial is by far the largest thing a call may await,
-        // and a call comes here only when it found no connection. Held
-        // inline, its size would be allocated for every request.
+        // Boxed: the dial is by far the largest thing a call may await, and held inline its size
+        // would be allocated for every request.
         let mut connection = Box::pin(self.connected()).await?;
         poll_fn(|cx| connection.requests.poll_ready(cx))
             .await
@@ -866,18 +737,10 @@ impl Shared {
         Ok(dialled.map_err(ConnectError)?)
     }
 
-    /// Starts the dial under this side's new certificate, in a task of its
-    /// own, for a call that took the connection of before. No dial starts
-    /// while one runs, nor less than [`RENEWAL_REDIAL`] after the start of
-    /// the one before.
-    ///
-    /// This side took a new certificate, which retired the live connection.
-    /// The engine may not admit the new one yet: its allow list is a step
-    /// behind, say. It still serves the connection of before, until the
-    /// certificate that was opened with runs out. So the calls keep to that
-    /// connection, and wait for no dial: one that hangs, on an engine whose
-    /// new connections get no answer, costs them nothing. The dial is no
-    /// call's, so no call that ends takes it along.
+    /// Starts the dial under this side's new certificate in a task of its own, unless one runs or
+    /// the last started less than [`RENEWAL_REDIAL`] ago. The engine may not admit the new
+    /// certificate yet, while it still serves the connection of before: the calls keep to that
+    /// connection and wait for no dial.
     #[expect(
         clippy::disallowed_methods,
         reason = "a dial leaves nothing to finish: the process may end with one in flight"
@@ -905,19 +768,10 @@ impl Shared {
         });
     }
 
-    /// One dial under this side's new certificate, under the dial lock,
-    /// while the connection of before serves the calls.
-    ///
-    /// The dial waits for the engine's answer to a ping: an engine that
-    /// does not admit the new certificate ends the connection at its own
-    /// handshake, after this side's is over. A dial that passes publishes
-    /// its connection, and the calls move to it. One that fails leaves the
-    /// calls where they are, and is tried again later.
-    ///
-    /// One failure moves them: this side's refusal of the engine, by the
-    /// certificate the engine shows now. The connection of before is then
-    /// to an engine this side would not dial, and no call takes it from
-    /// here on: each dials, and reads the refusal.
+    /// One such dial, under the dial lock. It waits for the engine's answer to a ping: an engine
+    /// that does not admit the new certificate ends the connection at its own handshake, after this
+    /// side's is over. A dial that passes publishes its connection; one that fails leaves the calls
+    /// where they are.
     async fn dial_under_the_new_certificate(&self) {
         let mut last_dial = self.dial.lock().await;
         // As it stands under the lock: a dial that ran meanwhile may have
@@ -953,15 +807,9 @@ impl Shared {
         self.dials.fetch_add(1, Ordering::Release);
     }
 
-    /// Dials the origin and publishes the connection to the clones. Under
-    /// TLS it also keeps whether this side refused the peer, at the
-    /// handshake or for the model its certificate names: a dial that
-    /// failed for another reason says nothing of the peer's certificate,
-    /// and leaves what the dial before it found.
-    ///
-    /// With `answered`, the dial passes only once the peer answered a ping
-    /// on the new connection ([`connection::connect`]): for the dial that
-    /// runs while the connection of before serves the calls.
+    /// Dials the origin and publishes the connection to the clones. Under TLS it keeps whether this
+    /// side refused the peer; a dial that failed for another reason leaves what the dial before it
+    /// found. With `answered`, the dial passes only once the peer answered a ping.
     async fn dial(&self, answered: bool) -> Result<Connection, BoxError> {
         let connected = connection::connect(
             &self.origin,
@@ -970,16 +818,14 @@ impl Shared {
             answered,
         )
         .await;
-        // The check of the peer's model and the publication are one step
-        // under the lock of the live connection. Models that are bound
-        // meanwhile ([`Channel::bind_models`]) are then seen by the check,
-        // or find the connection published and judge it there.
+        // The check of the peer's model and the publication are one step under this lock: models
+        // bound meanwhile are seen by the check, or find the connection published and judge it
+        // there.
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         let dialled = connected.and_then(|connection| match self.other_model(&connection) {
             None => Ok(connection),
             Some(model) => Err(DialFailure::other_model(&peer_of(&self.origin), model).into()),
         });
-        // Only a TLS dial refuses a peer, so a plain one leaves `None` here.
         match &dialled {
             Ok(_) => *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = None,
             Err(error) => {

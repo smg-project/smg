@@ -444,8 +444,6 @@ async fn serve(
     Ok((format!("http://{addr}"), state))
 }
 
-/// The mock on the vLLM wire over the connections `incoming` hands it: a
-/// test's own listener, one that accepts under TLS.
 pub fn spawn_mock_over<IO, E>(
     incoming: impl tokio_stream::Stream<Item = Result<IO, E>> + Send + 'static,
 ) -> Arc<MockState>

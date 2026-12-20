@@ -2,11 +2,9 @@
 //! resolves to in turn, under its share of the connect timeout; nodelay and
 //! the TCP keep-alive flag set, the idle time the kernel's), the HTTP/2
 //! handshake with the channel's profile, and the one task that drives the
-//! socket and keeps the connection alive with pings. An `https://` origin
-//! gets a TLS handshake between the two, under the same connect timeout, and
-//! its connection is closed by this side when its peer no longer passes the
-//! rules it was dialled under. `connect_io` takes any socket, so the calls
-//! do not know which they ride.
+//! socket and keeps the connection alive with pings. An `https://` origin gets a TLS handshake
+//! between the two, and its connection is closed by this side when its peer no longer passes the
+//! rules. `connect_io` takes any socket.
 
 use std::{
     fmt,
@@ -83,30 +81,18 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    /// Why this side refuses the connection's peer, once it does: the
-    /// rules changed under the connection. The reload that refused the peer
-    /// wrote the answer before it returned, so no call that asks after it
-    /// starts on the connection, whether or not the connection's task has
-    /// dropped it yet.
+    /// Why this side refuses the connection's peer, once the rules changed under it. The reload
+    /// wrote the answer before it returned, so no call that asks after it starts on the connection.
     pub(super) fn refused(&self) -> Option<Refusal> {
         self.end.standing.as_ref().and_then(Standing::refusal)
     }
 
-    /// Whether the connection takes no new call: this side refuses its
-    /// peer, or the connection is retired. A retired one was opened with a
-    /// certificate that ran out of date, or that this side has replaced
-    /// with another. It serves the calls it has to their end, and a new
-    /// call dials: the handshake of that dial shows the certificates the
-    /// two sides hold now.
+    /// Whether the connection takes no new call: this side refuses its peer, or the connection was
+    /// opened with a certificate that ran out of date or that this side has replaced.
     pub(super) fn retired(&self) -> bool {
         self.end.standing.as_ref().is_some_and(Standing::is_retired)
     }
 
-    /// Whether the connection is retired for this side's own new
-    /// certificate and for nothing else
-    /// ([`Standing::is_retired_for_renewal_alone`]): its peer passes still,
-    /// and serves it until the certificate it was opened with runs out.
-    /// From that moment the answer is `false`.
     pub(super) fn retired_for_renewal_alone(&self) -> bool {
         self.end
             .standing
@@ -123,17 +109,14 @@ impl Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
-    /// Why this side closed the connection for its peer, once it has.
     refused: OnceLock<Refusal>,
-    /// The peer as its certificate names it, on a connection under TLS.
     pub(super) peer: Option<Arc<Peer>>,
-    /// Whether that peer still passes the rules, as their last reload left
-    /// it: read by the calls, ahead of the connection's task.
+    /// Whether that peer still passes the rules, as their last reload left it: read by the calls,
+    /// ahead of the connection's task.
     standing: Option<Standing>,
 }
 
 impl End {
-    /// Why this side closed the connection for its peer, when it has.
     pub(super) fn refused(&self) -> Option<Refusal> {
         self.refused.get().copied()
     }
@@ -146,9 +129,7 @@ impl End {
     /// channel gave it) and keeps the h2 error as its source, for
     /// `is_transport_failure`; when it was this side that ended the
     /// connection, at the keep-alive timeout, it is `UNAVAILABLE`
-    /// "keep-alive timed out", the answer tonic gave that case; when this
-    /// side closed it for its peer, `UNAVAILABLE` with the reason
-    /// ([`super::peer_refusal`] reads it).
+    /// "keep-alive timed out"; when it closed it for its peer, `UNAVAILABLE` with the reason.
     pub(super) fn failure(&self, error: h2::Error) -> BoxError {
         if error.reason().is_some() {
             return Box::new(error);
@@ -193,8 +174,7 @@ impl std::error::Error for KeepAliveTimeout {}
 pub(super) struct DialFailure {
     with_peer: String,
     without_peer: String,
-    /// The reason, when the dial failed because this side refused the peer
-    /// at the TLS handshake.
+    /// Set when this side refused the peer at the TLS handshake.
     refusal: Option<Refusal>,
 }
 
@@ -210,9 +190,8 @@ impl DialFailure {
         )
     }
 
-    /// The TLS handshake with `peer` failed with `error`. This side's
-    /// refusal of the peer reads by its reason; any other failure (the
-    /// peer's alert, a socket that closed) in the handshake's own words.
+    /// This side's refusal of the peer reads by its reason; any other failure (the peer's alert, a
+    /// socket that closed) in the handshake's own words.
     fn handshake(peer: &dyn fmt::Display, error: &io::Error) -> io::Error {
         let refusal = refusal_of(error);
         let without_peer = match refusal {
@@ -229,10 +208,8 @@ impl DialFailure {
         )
     }
 
-    /// The certificate of `peer` passes the rules and names `model`, which
-    /// is none of the models the channel is bound to
-    /// ([`Channel::bind_models`](super::Channel::bind_models)): the name is
-    /// another worker's.
+    /// The certificate of `peer` passes the rules and names `model`, which is none of the models
+    /// the channel is bound to: the name is another worker's.
     pub(super) fn other_model(peer: &dyn fmt::Display, model: &str) -> io::Error {
         let refusal = Refusal::WrongName;
         let without_peer =
@@ -247,9 +224,8 @@ impl DialFailure {
         )
     }
 
-    /// The handshake with `peer` passed, and the rules refuse it by the end
-    /// of the dial: they changed in between. The failure reads as the
-    /// handshake's own refusal does.
+    /// The handshake passed, and the rules refuse `peer` by the end of the dial: they changed in
+    /// between. Reads as the handshake's own refusal does.
     fn refused(peer: &dyn fmt::Display, refusal: Refusal) -> io::Error {
         let without_peer = refusal.to_string();
         io::Error::new(
@@ -273,8 +249,6 @@ impl DialFailure {
         )
     }
 
-    /// `peer` took the connection and did not answer this side's first
-    /// ping on it: `why`.
     fn unanswered(peer: &dyn fmt::Display, why: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::ConnectionAborted,
@@ -321,7 +295,6 @@ impl DialFailure {
         &self.without_peer
     }
 
-    /// Why this side refused the peer, when that is what failed the dial.
     pub(super) fn refusal(&self) -> Option<Refusal> {
         self.refusal
     }
@@ -340,15 +313,9 @@ impl std::error::Error for DialFailure {
     }
 }
 
-/// A connection to `origin`, dialled under `connect_timeout`: the TCP
-/// connect, with `tls` the TLS handshake under the same timeout (it waits
-/// for the peer, so a peer that takes the connection and says nothing costs
-/// the timeout and no more), the HTTP/2 handshake, the connection's task
-/// started.
-///
-/// With `answered`, a connection under TLS is one the peer answered a ping
-/// on, under the same timeout again ([`answered`]): the dial fails for a
-/// peer that ended the connection at its own handshake.
+/// A connection to `origin`, dialled under `connect_timeout`: the TCP connect, with `tls` the TLS
+/// handshake under the same timeout, the HTTP/2 handshake, the connection's task started. With
+/// `answered`, the peer answered a ping first ([`answered`]).
 pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
@@ -396,13 +363,10 @@ pub(super) async fn connect(
     .await
 }
 
-/// One ping on a connection just opened, answered within `within`: the
-/// proof that the peer took the connection. `Err` says why there was none.
-///
-/// In TLS 1.3 the dialling side's handshake is over before the peer has
-/// read this side's certificate. A peer that refuses the certificate ends
-/// the connection then, and this side learns of it under its first call.
-/// A pong comes only from a peer whose own handshake passed.
+/// One ping on a connection just opened, answered within `within`; `Err` says why there was none.
+/// In TLS 1.3 the dialling side's handshake is over before the peer has read this side's
+/// certificate, and a peer that refuses it ends the connection then. A pong comes only from a peer
+/// whose own handshake passed.
 async fn answered<IO>(
     connection: &mut client::Connection<IO, Bytes>,
     pings: &mut PingPong,
@@ -462,22 +426,10 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
     Err(last)
 }
 
-/// `io` as a connection of the channel's profile: the handshake, then one
-/// task for the connection's socket and keep-alive pings, for as long as it
-/// lives. Generic over the socket: a plain one, or a TLS stream with `live`,
-/// its place on the list of connections that are checked again when the
-/// rules change. The task holds `live`, so the connection leaves the list
-/// when it ends.
-///
-/// With `answer_within`, the peer has that long to answer one ping before
-/// the connection is handed out ([`answered`]), and the connect fails
-/// where it does not.
-///
-/// The handshake judged the peer, and the rules may change before the
-/// connection is handed out: the wait for the ping alone may last the
-/// connect timeout. Nothing watches the connection until its task does. So
-/// a peer the rules refuse by then fails the connect with that refusal, as
-/// its handshake would have, whatever the wait ended with.
+/// `io` as a connection of the channel's profile: the handshake, then one task for the connection's
+/// socket and keep-alive pings. The task holds `live`, a TLS stream's place on the list of
+/// connections checked again when the rules change. A peer the rules refuse by the time the
+/// connection is handed out fails the connect with that refusal.
 pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
@@ -525,13 +477,9 @@ where
     Ok(Connection { requests, end })
 }
 
-/// `driven`, a connection's task, to its end, or to the moment the peer of
-/// `live` no longer passes the rules: a new deny list holds its serial, a
-/// new allow list does not, the files stopped reading, or its certificate
-/// ran out of date and the connection outlived the time its calls had to
-/// finish. The connection is dropped then, which closes its socket and
-/// fails its calls, and `end` holds the reason first, so each of those
-/// calls reads it.
+/// `driven`, a connection's task, to its end, or to the moment the peer of `live` no longer passes
+/// the rules. The connection is dropped then, which closes its socket and fails its calls; `end`
+/// holds the reason first, so each of those calls reads it.
 pub(super) async fn until_refused(
     driven: impl Future<Output = Result<(), BoxError>>,
     live: Option<&Live>,
@@ -543,7 +491,6 @@ pub(super) async fn until_refused(
     let mut driven = pin!(driven);
     let refused = async {
         let refusal = live.refused().await;
-        // The first reason stays: a connection is refused once.
         let _ = end.refused.set(refusal);
         refusal
     };

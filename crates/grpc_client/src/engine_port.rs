@@ -52,8 +52,6 @@ fn profiled(answer: ProfileResponse) -> AdminAnswer {
     }
 }
 
-/// Why the channel's side refuses its engine's certificate, by the rule's
-/// code ([`Channel::tls_refusal`]).
 fn peer_refusal_of(channel: &Channel) -> Option<&'static str> {
     channel.tls_refusal().map(Refusal::code)
 }

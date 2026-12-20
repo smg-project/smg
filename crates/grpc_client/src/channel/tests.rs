@@ -55,11 +55,6 @@ fn an_endpoint_without_an_http_origin_is_refused_before_any_dial() {
     assert!(Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).is_ok());
 }
 
-/// A call's future is allocated for every request, and it holds whatever
-/// the call may await. The dial is the largest of those by far (the TCP
-/// connect, the TLS handshake, the HTTP/2 preface), and a call dials only
-/// when it finds no live connection. So the dial is held apart, and the
-/// future of a call stays small.
 #[test]
 fn the_future_of_a_call_does_not_hold_the_dial() {
     let mut channel =
@@ -68,16 +63,11 @@ fn the_future_of_a_call_does_not_hold_the_dial() {
         "/smg.test.Blast/Stream",
         tonic::body::Body::empty(),
     ));
-    // About 600 bytes as this is written, and more than 6,000 with the
-    // dial inline.
+    // About 600 bytes, and more than 6,000 with the dial inline.
     let size = size_of_val(&*call);
     assert!(size <= 1024, "{size} bytes");
 }
 
-/// No test of this program sets the process's TLS dial, so a TLS endpoint
-/// meets none here. It is refused before any dial, in words that say what
-/// is missing, and the refusal names the peer as host and port, never the
-/// endpoint whole.
 #[test]
 fn a_grpcs_worker_without_the_tls_settings_is_refused_by_name() {
     for endpoint in ["grpcs://worker:8443", "https://worker:8443"] {
@@ -106,8 +96,6 @@ fn a_grpcs_worker_without_the_tls_settings_is_refused_by_name() {
     );
 }
 
-/// With a dial, a TLS endpoint has a channel, its origin `https`, and a
-/// plain endpoint stays plain: the scheme says which the worker speaks.
 #[test]
 fn a_tls_endpoint_with_a_dial_keeps_its_scheme_and_a_plain_one_stays_plain() {
     let pair = Pair::new();
@@ -1051,17 +1039,12 @@ async fn a_silent_peer_is_dropped_at_the_keep_alive_timeout() {
     a_silent_peer_is_dropped(client_io, server_io).await;
 }
 
-/// The same under TLS: the pings are HTTP/2 frames inside the TLS records,
-/// so a peer that keeps its TLS connection and answers no ping is dropped
-/// all the same.
 #[tokio::test]
 async fn a_silent_peer_is_dropped_at_the_keep_alive_timeout_over_tls() {
     let (client_io, server_io, _held) = tls_pipe().await;
     a_silent_peer_is_dropped(client_io, server_io).await;
 }
 
-/// The two ends of one TLS 1.3 connection over a pipe in memory, a router's
-/// and an engine's, with what keeps the connection on each side's list.
 async fn tls_pipe() -> (
     impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
@@ -1131,13 +1114,6 @@ where
     );
 }
 
-/// A dial under this side's new certificate waits for the engine's answer
-/// to a ping. The files are read meanwhile, and deny the engine. Nothing
-/// watches the connection before its task does: the answer comes, and the
-/// dial would pass and hand a call a connection to an engine this side
-/// refuses. The dial fails with the refusal, as the handshake of a denied
-/// engine does. A dial with no wait fails the same way for a peer refused
-/// since its handshake.
 #[tokio::test]
 async fn a_peer_refused_before_its_dial_is_over_fails_the_dial() {
     for waits in [true, false] {
@@ -1164,7 +1140,6 @@ async fn a_peer_refused_before_its_dial_is_over_fails_the_dial() {
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(!dial.is_finished(), "the dial waits for the peer's answer");
             deny();
-            // The peer answers from here on.
             #[expect(clippy::disallowed_methods, reason = "test-only frame-level peer")]
             tokio::spawn(serve_frames(server_io, true, Arc::clone(&pings)));
             let dialled = dial.await.expect("the dial's task");
@@ -1202,7 +1177,6 @@ async fn pings_go_out_on_the_interval_while_the_peer_answers_them() {
     pings_go_out_while_the_peer_answers(client_io, server_io).await;
 }
 
-/// The same under TLS.
 #[tokio::test]
 async fn pings_go_out_on_the_interval_while_the_peer_answers_them_over_tls() {
     let (client_io, server_io, _held) = tls_pipe().await;

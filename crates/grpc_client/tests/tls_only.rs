@@ -1,8 +1,5 @@
-//! A process that dials its engines under TLS alone refuses a plain
-//! endpoint where its channel is made, before any dial. The setting is the
-//! process's, as its dial is, so these cases have a test program to
-//! themselves. The host that set the two takes them back together, and
-//! the process may then set them again.
+//! The requirement of TLS is the process's, as its dial is, so these cases have a test program to
+//! themselves.
 
 use std::time::Duration;
 
@@ -17,7 +14,6 @@ const DIAL: Duration = Duration::from_secs(2);
 
 #[tokio::test]
 async fn the_process_dials_under_tls_alone_until_its_host_takes_that_back() {
-    // A listener that takes each connection and says nothing.
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
@@ -36,8 +32,6 @@ async fn the_process_dials_under_tls_alone_until_its_host_takes_that_back() {
     connect_channel_with_timeout(&format!("grpc://{address}"), DIAL)
         .await
         .expect("a plain dial, before the process requires TLS");
-    // The encoder's pool of a plain endpoint, made before the requirement:
-    // the cache is the process's, and outlives the host that filled it.
     let pooled = |scheme: &str| {
         let endpoint = format!("{scheme}://{address}");
         async move {
@@ -64,15 +58,11 @@ async fn the_process_dials_under_tls_alone_until_its_host_takes_that_back() {
             )
         );
     }
-    // The pool made before is not handed out: its channels dial in plain
-    // text.
     let refused = pooled("grpc")
         .await
         .expect_err("a plain pool was handed out by a process that requires TLS");
     assert!(refused.contains("under TLS alone"), "{refused}");
 
-    // A grpcs:// endpoint passes the gate and is dialled: against this
-    // listener the dial then fails for its handshake, not for its scheme.
     let pair = Pair::new();
     let Err(failed) = connect_channel_with_tls(
         &format!("grpcs://{address}"),
@@ -85,7 +75,6 @@ async fn the_process_dials_under_tls_alone_until_its_host_takes_that_back() {
     };
     assert!(!failed.to_string().contains("under TLS alone"), "{failed}");
 
-    // The process's dial is set once, and a second one is refused.
     set_tls_dial(pair.connector(&[ENGINE])).expect("the process's dial");
     assert_eq!(
         set_tls_dial(pair.connector(&[ENGINE])),
@@ -93,9 +82,6 @@ async fn the_process_dials_under_tls_alone_until_its_host_takes_that_back() {
     );
     pooled("grpcs").await.expect("a pool under the dial");
 
-    // The host that set the dial and the requirement takes both back: a
-    // plain endpoint is dialled again, a grpcs:// one has no dial, and a
-    // next start sets its own.
     unset_tls_dial();
     connect_channel_with_timeout(&format!("grpc://{address}"), DIAL)
         .await
@@ -108,8 +94,6 @@ async fn the_process_dials_under_tls_alone_until_its_host_takes_that_back() {
         no_dial.to_string().contains("no TLS dial is set"),
         "{no_dial}"
     );
-    // The encoder's pools follow: the one made under the dial that was
-    // taken back is not handed out, and a plain one is made again.
     let no_dial = pooled("grpcs")
         .await
         .expect_err("a pool under a dial that was taken back was handed out");
