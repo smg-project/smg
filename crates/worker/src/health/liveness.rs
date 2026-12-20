@@ -66,8 +66,8 @@
 //!   threshold: the bound the gateway's own pile rule already applies to
 //!   its in-flight prompts; the record carries no per-request figure to be
 //!   sharper with. That veto ends with
-//!   progress, or with a record that shows the engine producing again while
-//!   this gateway has no silent pile of its own. The requests counted are the
+//!   progress, a record showing output resumed without a local silent pile, or
+//!   stream/backend retirement (polls preserve it while a stream retries). The requests counted are the
 //!   tracked ones, streaming generations to the worker over gRPC, whose
 //!   responses the gateway sees one by one ([`WorkerRuntime::tracked_load`]): an
 //!   HTTP worker, a PD side or a non-streaming generation gives no signal
@@ -138,14 +138,14 @@
 //! its own state machine, and the veto is simply gone once the worker talks.
 
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{atomic::Ordering, Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use tracing::{info, warn};
 
 use crate::{
-    identity::basic::{StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
+    identity::basic::{BasicWorker, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
     metrics::writers::Metrics,
     runtime::WorkerRuntime,
     worker::WorkerStatus,
@@ -557,6 +557,13 @@ fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> O
     state.map_or_else(|| worker.stall_reason(), WorkerRuntime::stall_reason)
 }
 
+fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|worker| worker.superseded.load(Ordering::Acquire))
+}
+
 /// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
 /// KV batches and answers `GetLoads`, so only an outage demotion is signalled for promotion.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
@@ -568,7 +575,12 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
         return;
     }
+    let liveness = state.map(WorkerRuntime::liveness_lock);
+    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+        return;
+    }
     set(worker, state, None, "contact");
+    drop(liveness);
     if matches!(
         worker.status(),
         WorkerStatus::NotReady | WorkerStatus::Failed
@@ -590,6 +602,10 @@ pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
         state.note_contact();
     }
     if worker.stall_reason() == Some(StallReason::Unreachable) {
+        let _liveness = state.map(WorkerRuntime::liveness_lock);
+        if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+            return;
+        }
         set(worker, state, None, "probe");
     }
 }
@@ -609,6 +625,7 @@ fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: D
     if worker.stall_reason() == Some(StallReason::Unreachable) {
         return;
     }
+    let _liveness = state.map(WorkerRuntime::liveness_lock);
     if stalled(
         state.map_or(Duration::ZERO, WorkerRuntime::contact_age),
         stall,
@@ -630,6 +647,7 @@ pub(crate) fn sweep_with(
 ) {
     let state = worker.runtime_state();
     let state = state.as_deref();
+    let _liveness = state.map(WorkerRuntime::liveness_lock);
     let load = state.map_or(0, WorkerRuntime::tracked_load);
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
     let contact_age = state.map_or(Duration::ZERO, WorkerRuntime::contact_age);
@@ -708,6 +726,7 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
         state.note_token_progress_at(now_ms);
     }
     if worker.stall_reason().is_some() {
+        let _liveness = state.map(WorkerRuntime::liveness_lock);
         set(worker, state, None, "progress");
     }
 }
@@ -717,26 +736,40 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
 pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
     runtime.note_token_progress_at(now_ms);
     if runtime.stall_reason().is_some() {
+        let _liveness = runtime.liveness_lock();
         set(worker, Some(runtime), None, "progress");
     }
 }
 
+pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str) {
+    let Some(state) = worker.runtime_state() else {
+        return;
+    };
+    let _liveness = state.liveness_lock();
+    if is_superseded(worker) || !state.engine_stalled() {
+        return;
+    }
+    state.note_engine_stall(false);
+    if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
+        set(worker, Some(&state), None, cause);
+    }
+}
+
+pub(crate) fn retire_stream_stalls(workers: &[Arc<dyn Worker>]) {
+    for worker in workers {
+        retire_engine_stall(worker, "load stream disabled");
+    }
+}
+
 #[derive(Clone, Copy)]
-struct EngineSilence {
-    silence: Option<Duration>,
-    reports_steps: bool,
-    prefill_pending: Option<u64>,
+enum Silence {
+    Poll,
+    Reported(Option<Duration>),
 }
 
 pub(crate) fn on_load_poll(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>, waiting: i64) {
     let (_, wedge, _) = thresholds();
-    on_load_report_on(worker, state, waiting, None, wedge);
-}
-
-#[cfg(test)]
-fn on_load_poll_with(worker: &Arc<dyn Worker>, waiting: i64, wedge: Duration) {
-    let state = worker.runtime_state();
-    on_load_report_on(worker, state.as_deref(), waiting, None, wedge);
+    on_load_report_on(worker, state, waiting, Silence::Poll, false, None, wedge);
 }
 
 pub(crate) fn on_load_report(
@@ -748,12 +781,15 @@ pub(crate) fn on_load_report(
     engine_prefill_pending: Option<u64>,
 ) {
     let (_, wedge, _) = thresholds();
-    let engine = EngineSilence {
-        silence: engine_silence,
-        reports_steps: engine_reports_steps,
-        prefill_pending: engine_prefill_pending,
-    };
-    on_load_report_on(worker, state, waiting, Some(engine), wedge);
+    on_load_report_on(
+        worker,
+        state,
+        waiting,
+        Silence::Reported(engine_silence),
+        engine_reports_steps,
+        engine_prefill_pending,
+        wedge,
+    );
 }
 
 #[cfg(test)]
@@ -766,21 +802,30 @@ fn on_load_report_with(
     wedge: Duration,
 ) {
     let state = worker.runtime_state();
-    let engine = EngineSilence {
-        silence: engine_silence,
-        reports_steps: engine_reports_steps,
-        prefill_pending: engine_prefill_pending,
-    };
-    on_load_report_on(worker, state.as_deref(), waiting, Some(engine), wedge);
+    on_load_report_on(
+        worker,
+        state.as_deref(),
+        waiting,
+        Silence::Reported(engine_silence),
+        engine_reports_steps,
+        engine_prefill_pending,
+        wedge,
+    );
 }
 
 fn on_load_report_on(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
     waiting: i64,
-    engine: Option<EngineSilence>,
+    engine_silence: Silence,
+    engine_reports_steps: bool,
+    engine_prefill_pending: Option<u64>,
     wedge: Duration,
 ) {
+    let _liveness = state.map(WorkerRuntime::liveness_lock);
+    if is_superseded(worker) {
+        return;
+    }
     let previous = state.map_or(0, |state| state.swap_waiting_reqs(waiting));
     // The cold-shape grace arms no veto and lifts none: a worker vetoed before the longer prompt
     // reached it is judged as before until it produces.
@@ -791,39 +836,35 @@ fn on_load_report_on(
         cold_shape_grace(state, 0)
     };
     let bound = wedge_bound_given(state, wedge, grace);
-    let (engine_reports_stall, engine_is_stalled) = match engine {
-        Some(engine) => {
-            // Nor does the prefill allowance lift one: a long prompt reaching a vetoed worker
-            // stretches the servicer's pending figure and must not read as the engine producing.
-            let allowance = if standing {
-                Some(wedge)
-            } else {
-                silence_allowance(state, wedge, engine.prefill_pending, engine.reports_steps)
-            };
-            let stalled = engine_stalled(
-                engine.silence,
-                engine.reports_steps,
-                wedge,
-                allowance,
-                grace,
-            );
-            if let Some(state) = state {
-                state.note_engine_stall(stalled);
-            }
-            (stalled, stalled)
-        }
-        None => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
+    // Nor does the prefill allowance lift one: a long prompt reaching a vetoed worker stretches the
+    // servicer's pending figure and must not read as the engine producing.
+    let allowance = if standing {
+        Some(wedge)
+    } else {
+        silence_allowance(state, wedge, engine_prefill_pending, engine_reports_steps)
     };
+    let (pushed, engine_stalled) = match engine_silence {
+        Silence::Reported(s) => (
+            true,
+            engine_stalled(s, engine_reports_steps, wedge, allowance, grace),
+        ),
+        Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
+    };
+    if let Some(state) =
+        state.filter(|_| pushed && stall_reason_of(worker, state) != Some(StallReason::Unreachable))
+    {
+        state.note_engine_stall(engine_stalled);
+    }
     match stall_reason_of(worker, state) {
         Some(StallReason::Wedged) => {
             // A clock that restarted with this gateway's first dispatch is not progress while the
             // engine still reports silence.
-            if !engine_is_stalled
+            if !engine_stalled
                 && state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age) < wedge
             {
                 set(worker, state, None, "progress");
-            } else if engine.is_some()
-                && !engine_is_stalled
+            } else if pushed
+                && !engine_stalled
                 && (state.map_or(0, WorkerRuntime::tracked_load) == 0
                     || state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age) < bound)
             {
@@ -832,7 +873,7 @@ fn on_load_report_on(
         }
         Some(StallReason::Unreachable) => {}
         None => {
-            if engine_reports_stall {
+            if pushed && engine_stalled {
                 set(
                     worker,
                     state,
@@ -987,6 +1028,19 @@ mod tests {
 
     fn worker() -> Arc<dyn Worker> {
         Arc::new(BasicWorkerBuilder::new("http://w1:8000").build())
+    }
+
+    fn on_load_poll_with(worker: &Arc<dyn Worker>, waiting: i64, wedge: Duration) {
+        let state = worker.runtime_state();
+        on_load_report_on(
+            worker,
+            state.as_deref(),
+            waiting,
+            Silence::Poll,
+            false,
+            None,
+            wedge,
+        );
     }
 
     /// The clock is read here after the caller's age read, so a scheduling stall only widens the
@@ -3179,7 +3233,6 @@ mod tests {
             Some(StallReason::Wedged),
             "a poll still arms wedged_by_queue"
         );
-        assert!(!queued.runtime_state().unwrap().engine_stalled());
         queued
             .runtime_state()
             .unwrap()
@@ -3190,6 +3243,185 @@ mod tests {
             queued.stall_reason(),
             Some(StallReason::Wedged),
             "a poll never lifts a pile veto as engine output resumed"
+        );
+    }
+
+    #[test]
+    fn re_admission_does_not_erase_a_concurrent_engine_stall() {
+        use std::{any::Any, sync::mpsc as std_mpsc};
+
+        use async_trait::async_trait;
+
+        use crate::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{ConnectionMode, WorkerType},
+                error::WorkerResult,
+                metadata::WorkerMetadata,
+            },
+        };
+
+        struct PauseAfterClear {
+            inner: Arc<dyn Worker>,
+            cleared: std_mpsc::Sender<()>,
+            push_ready: parking_lot::Mutex<Option<std_mpsc::Receiver<()>>>,
+            push_done: parking_lot::Mutex<Option<std_mpsc::Receiver<()>>>,
+        }
+
+        impl std::fmt::Debug for PauseAfterClear {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("PauseAfterClear").finish()
+            }
+        }
+
+        #[async_trait]
+        impl Worker for PauseAfterClear {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+                self.inner.runtime_state()
+            }
+            fn stall_reason(&self) -> Option<StallReason> {
+                self.inner.stall_reason()
+            }
+            fn set_stall(&self, reason: Option<StallReason>) -> bool {
+                let changed = self.inner.set_stall(reason);
+                if changed && reason.is_none() {
+                    let _ = self.cleared.send(());
+                    if let Some(ready) = self.push_ready.lock().take() {
+                        let _ = ready.recv_timeout(Duration::from_secs(2));
+                    }
+                    if let Some(done) = self.push_done.lock().take() {
+                        let _ = done.recv_timeout(Duration::from_millis(50));
+                    }
+                }
+                changed
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.inner.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.inner.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.inner.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        let inner = worker();
+        set(
+            &inner,
+            inner.runtime_state().as_deref(),
+            Some(StallReason::Wedged),
+            "pile",
+        );
+        assert!(!inner.runtime_state().unwrap().engine_stalled());
+
+        let (cleared_tx, cleared_rx) = std_mpsc::channel();
+        let (ready_tx, ready_rx) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let wrapped: Arc<dyn Worker> = Arc::new(PauseAfterClear {
+            inner: Arc::clone(&inner),
+            cleared: cleared_tx,
+            push_ready: parking_lot::Mutex::new(Some(ready_rx)),
+            push_done: parking_lot::Mutex::new(Some(done_rx)),
+        });
+
+        let pusher = Arc::clone(&inner);
+        let push_thread = thread::spawn(move || {
+            cleared_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("sweep cleared stall");
+            let _ = ready_tx.send(());
+            on_load_report_with(
+                &pusher,
+                0,
+                Some(Duration::from_secs(4)),
+                true,
+                None,
+                DEFAULT_WEDGE,
+            );
+            let _ = done_tx.send(());
+        });
+
+        sweep_with(&wrapped, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        push_thread.join().expect("push thread finished");
+
+        assert_eq!(inner.stall_reason(), Some(StallReason::Wedged));
+        assert!(
+            inner.runtime_state().unwrap().engine_stalled(),
+            "sweep re-admission must not clear a newer concurrent engine_stalled verdict"
+        );
+        sweep_with(&inner, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            inner.stall_reason(),
+            Some(StallReason::Wedged),
+            "next empty-pile sweep must keep the still-silent engine vetoed"
         );
     }
 }

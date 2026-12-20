@@ -27,6 +27,7 @@ use super::{
 };
 use crate::{
     common_proto::KvEventBatch,
+    health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     metrics::writers::Metrics,
     registry::{Generation, WorkerRegistry},
@@ -509,6 +510,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let opener = &host;
             let (task_slots, key) = (&slots, &slot_key);
             let (task_freed, task_stopped) = (&freed_places, &stopped);
+            let on_panic = Arc::clone(&roster);
             let mut shutdown_rx = shutdown_rx;
             let result = std::panic::AssertUnwindSafe(async move {
                 let mut next_ticket = ticket;
@@ -530,7 +532,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         match opener.open_stream(ticket, &worker, &loop_model_id) {
                             KvEventOpen::Feed(opened) => feed = Some(opened),
                             KvEventOpen::LoadsOnly => refused = Some(freed),
-                            KvEventOpen::Skip => return,
+                            KvEventOpen::Skip => {
+                                liveness::retire_stream_stalls(roster.load().all());
+                                return;
+                            }
                         }
                     }
                     let rounds = Rounds::subscription_loop(
@@ -571,6 +576,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                                 _ = &mut shutdown_rx => None,
                                 opened = place => Some(opened),
                             };
+                        }
+                        if matches!(opened, Some(None)) {
+                            liveness::retire_stream_stalls(roster.load().all());
                         }
                         feed = opened.flatten();
                         if feed.is_none() {
@@ -620,7 +628,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                      no longer feeds routing"
                 );
                 Metrics::record_kv_event_subscription_failure(writer.url(), "panic");
+                liveness::retire_stream_stalls(on_panic.load().all());
             }
+            drop(on_panic);
             if let Some(slots) = slots.upgrade() {
                 let start = Start {
                     slots: &slots,
@@ -875,9 +885,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 return;
             }
             let filed = handles.key_of(url).map(str::to_owned);
-            let Some(key) = filed.filter(|key| !handles.holds(key, worker)) else {
+            let Some(key) = filed else {
+                liveness::retire_engine_stall(worker, "load stream disabled");
                 return;
             };
+            if handles.holds(&key, worker) {
+                return;
+            }
             handles.leave(&key, url);
             let settled = Self::settle(&mut handles, &self.start(), &key, true);
             (key, settled)
@@ -886,6 +900,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
         }
         self.finish_removal(&key, settled).await;
+        let handles = self.worker_handles.lock().await;
+        let active = handles
+            .key_of(url)
+            .is_some_and(|k| handles.holds(k, worker));
+        if !active && Self::still_held(&self.start(), worker) {
+            liveness::retire_engine_stall(worker, "load stream disabled");
+        }
     }
 
     fn begin_removal(
@@ -3115,5 +3136,114 @@ mod tests {
             "unavailable clears once events reconnect"
         );
         collector.on_worker_removed(worker.url()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_worker_added_without_stream_retires_an_inherited_engine_wedge() {
+        use crate::{health::liveness, identity::basic::StallReason};
+
+        for had_stream in [true, false] {
+            let url = if had_stream {
+                "grpc://no-stream-had.invalid:9000"
+            } else {
+                "grpc://no-stream-none.invalid:9000"
+            };
+            let host = Arc::new(RecordingHost::default());
+            let collector = Arc::new(KvEventCollector::new(host));
+            let registry = Arc::new(WorkerRegistry::new());
+            collector.set_worker_registry(&registry);
+
+            let first = unconnected_grpc_worker_at(url);
+            registry.register(Arc::clone(&first)).expect("registered");
+            if had_stream {
+                collector
+                    .on_worker_added(&first, SubscriptionKind::Events)
+                    .await;
+            }
+            let rt = first.runtime_state().expect("runtime");
+            liveness::on_load_report(
+                &first,
+                Some(rt.as_ref()),
+                0,
+                Some(Duration::from_secs(5)),
+                true,
+                None,
+            );
+            assert_eq!(first.stall_reason(), Some(StallReason::Wedged));
+            assert!(rt.engine_stalled());
+
+            let second = unconnected_grpc_worker_at(url);
+            registry.register_or_replace(Arc::clone(&second));
+            collector.on_worker_added_without_stream(&second).await;
+            assert_eq!(
+                second.stall_reason(),
+                None,
+                "had_stream={had_stream}: disabling the stream lifts an idle engine wedge"
+            );
+            assert!(
+                !rt.engine_stalled(),
+                "had_stream={had_stream}: disabling the stream clears engine_stalled"
+            );
+            collector.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panicking_subscription_task_retires_engine_wedge() {
+        use crate::{health::liveness, identity::basic::StallReason};
+
+        struct PanickingHost;
+
+        impl KvEventHost for PanickingHost {
+            type Sink = NullSink;
+            type Ticket = ();
+
+            fn enroll(&self, _worker: &Arc<dyn Worker>, _model: &str) {}
+
+            fn open(
+                &self,
+                _ticket: (),
+                _worker: &Arc<dyn Worker>,
+                _model: &str,
+            ) -> Option<KvEventFeed<NullSink>> {
+                panic!("boom");
+            }
+        }
+
+        let url = "grpc://panic-retire.invalid:9000";
+        let collector = Arc::new(KvEventCollector::new(Arc::new(PanickingHost)));
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+        let worker = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let rt = worker.runtime_state().expect("runtime");
+        liveness::on_load_report(
+            &worker,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        for _ in 0..200 {
+            if collector.task_ended(url).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(collector.task_ended(url).await, "panicked task ended");
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "a panicked stream task must not leave an idle worker wedged"
+        );
+        assert!(!rt.engine_stalled());
+        collector.stop().await;
     }
 }
