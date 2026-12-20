@@ -2277,7 +2277,10 @@ async fn expire_response_noscript_retry_preserves_other_errors_and_retries_only_
     let (url, state) = spawn_fake_redis().await;
     let storage = fake_redis_storage(url);
 
-    let raw = json!({"id": "resp_perm", "output": [{"id": "perm_0"}]});
+    let raw = json!({
+        "id": "resp_perm",
+        "output": [{"id": "perm_0"}, {"id": "perm_1"}]
+    });
     state.lock().put_response("resp_perm", &raw, -1);
     state.lock().fail_key_once = Some(("output_item:perm_0".into(), "NOPERM denied".into()));
 
@@ -2292,19 +2295,23 @@ async fn expire_response_noscript_retry_preserves_other_errors_and_retries_only_
     {
         let guard = state.lock();
         assert_eq!(guard.script_loads, 1);
-        assert_eq!(guard.pttls.get("response:resp_perm"), Some(&600_000));
+        assert_eq!(guard.pttls.get("response:resp_perm"), Some(&-1));
         assert_eq!(guard.pttls.get("output_item:perm_0"), Some(&-1));
+        assert_eq!(guard.pttls.get("output_item:perm_1"), Some(&600_000));
         assert_eq!(
             guard.commands,
-            vec![("EVALSHA".into(), "response:resp_perm".into(), 600_000)]
+            vec![("EVALSHA".into(), "output_item:perm_1".into(), 600_000)]
         );
     }
 
     let (url2, state2) = spawn_fake_redis().await;
     let storage2 = fake_redis_storage(url2);
-    let raw2 = json!({"id": "resp_perm2", "output": [{"id": "perm_1"}]});
+    let raw2 = json!({
+        "id": "resp_perm2",
+        "output": [{"id": "perm_2"}, {"id": "perm_3"}]
+    });
     state2.lock().put_response("resp_perm2", &raw2, -1);
-    state2.lock().fail_key_once = Some(("output_item:perm_1".into(), "NOPERM denied".into()));
+    state2.lock().fail_key_once = Some(("output_item:perm_2".into(), "NOPERM denied".into()));
     state2.lock().fail_load = true;
 
     let err = storage2
@@ -2315,4 +2322,28 @@ async fn expire_response_noscript_retry_preserves_other_errors_and_retries_only_
         matches!(&err, ResponseStorageError::StorageError(msg) if msg.contains("NoPerm") && msg.contains("denied")),
         "expected NoPerm error not to be masked by reload error, got {err:?}"
     );
+    assert_eq!(state2.lock().pttls.get("response:resp_perm2"), Some(&-1));
+}
+
+#[tokio::test]
+async fn expire_response_surfaces_standalone_script_load_failure() {
+    let (url, state) = spawn_fake_redis().await;
+    let storage = fake_redis_storage(url);
+
+    let raw = json!({"id": "resp_load_err", "output": [{"id": "load_0"}]});
+    state.lock().put_response("resp_load_err", &raw, -1);
+    state.lock().fail_load = true;
+
+    let err = storage
+        .expire_response(&ResponseId::from("resp_load_err"), Duration::from_secs(600))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ResponseStorageError::StorageError(msg) if msg.contains("load failed")),
+        "expected standalone SCRIPT LOAD error, got {err:?}"
+    );
+    let guard = state.lock();
+    assert_eq!(guard.script_loads, 0);
+    assert_eq!(guard.pttls.get("response:resp_load_err"), Some(&-1));
+    assert_eq!(guard.pttls.get("output_item:load_0"), Some(&-1));
 }

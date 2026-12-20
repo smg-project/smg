@@ -1592,6 +1592,8 @@ impl ResponseStorage for RedisResponseStorage {
         let mut keys = self
             .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
             .await?;
+        // The record goes last: a pipeline cut short never tightens it ahead
+        // of an item key, which `delete_response` finds only through it.
         keys.push(key);
         let millis = i64::try_from(after.as_millis().max(1)).unwrap_or(i64::MAX);
         let mut pipe = redis::pipe();
@@ -1603,14 +1605,17 @@ impl ResponseStorage for RedisResponseStorage {
             .query_async(&mut conn)
             .await
             .map_err(ResponseStorageError::from_redis)?;
+        let last = keys.len() - 1;
         let mut first_error = None;
         let mut retry = redis::pipe();
         retry.ignore_errors();
-        for (key, result) in keys.iter().zip(results) {
+        for (idx, (key, result)) in keys.iter().zip(results).enumerate() {
             match result {
                 Ok(_) => {}
                 Err(e) if is_noscript(&e) => {
-                    retry.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+                    if idx < last || first_error.is_none() {
+                        retry.invoke_script(EXPIRE_IF_EARLIER.key(key).arg(millis));
+                    }
                 }
                 Err(e) => {
                     first_error.get_or_insert(e);
