@@ -508,8 +508,12 @@ fn a_decode_shadow_does_not_overwrite_the_live_decode_turn_under_overload() {
 fn an_unpinned_session_under_delegate_keeps_its_decode_turn_and_a_pinned_session_keeps_its_pin() {
     let engine = filtered(DecodePick::WithPrefill, &[], |document| {
         document.view.headers.push("x-session-id".into());
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
         let rule: SessionsSpec = serde_json::from_str(
-            r#"{"sticky_header":"x-session-id","assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
+            r#"{"assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
         )
         .expect("valid session spec");
         document.sessions.insert("sticky".into(), rule);
@@ -545,8 +549,12 @@ fn an_unpinned_session_under_delegate_keeps_its_decode_turn_and_a_pinned_session
 fn a_turnless_probe_under_delegate_session_takes_no_real_decode_turn() {
     let engine = filtered(DecodePick::WithPrefill, &[], |document| {
         document.view.headers.push("x-session-id".into());
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
         let rule: SessionsSpec = serde_json::from_str(
-            r#"{"sticky_header":"x-session-id","assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
+            r#"{"assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
         )
         .expect("valid session spec");
         document.sessions.insert("sticky".into(), rule);
@@ -605,11 +613,15 @@ fn a_nested_delegated_session_in_header_read_during_a_turnless_probe_keeps_its_s
     let engine = filtered(DecodePick::WithPrefill, &[], |document| {
         document.view.headers.push("x".into());
         document.view.headers.push("x-session-id".into());
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
         document
             .profiles
             .insert("least_load_decode".into(), least_load_decode);
         let rule: SessionsSpec = serde_json::from_str(
-            r#"{"sticky_header":"x-session-id","assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
+            r#"{"assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
         )
         .expect("valid session spec");
         document.sessions.insert("sticky".into(), rule);

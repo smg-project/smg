@@ -384,9 +384,10 @@ async fn pushed_under(catalog: Arc<StageRegistry>, text: &str) -> (SpecAck, usiz
 async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
     use crate::{document::spec::SpecError, tests::logs::CapturedLogs};
 
-    const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n\
+    const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n  \
+        routing_key: {sources: [{header: x-talk}]}\n\
         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
-        sessions: {sticky: {sticky_header: x-talk}}\n\
+        sessions: {sticky: {issue_session_id: true}}\n\
         bindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  \
         sessions: sticky\n- profile: default\n";
     const REFUSAL: &str = "bindings[1].sessions: a sessions key chosen by a fact of the request \
@@ -401,22 +402,27 @@ async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
             .count()
     };
 
+    let issuing = Arc::new(StageRegistry::builtin().issuing_session_ids());
     let read = Format::Yaml
         .read(RULED.as_bytes())
         .expect("the fixture reads");
     assert!(matches!(
-        AppliedSpec::validate_in(&read, &stock(), &[]),
+        AppliedSpec::validate_in(&read, &issuing, &[]),
         Err(SpecError::NotAlikeInBuild { path, other: 0, .. }) if path == "bindings[1].sessions"
     ));
 
     let kept = (refused(3, REFUSAL), 0, 1);
-    let ran = pushed_under(stock(), RULED).await;
+    let ran = pushed_under(Arc::clone(&issuing), RULED).await;
     assert_eq!(ran, kept, "the document it ran stands");
     assert_eq!(warned(), 1, "one warning");
 
-    let by_binding = Arc::new(StageRegistry::builtin().keying_by_binding());
+    let by_binding = Arc::new(
+        StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding(),
+    );
     assert_eq!(pushed_under(by_binding, RULED).await, (taken(3), 1, 2));
-    assert_eq!(pushed_under(stock(), &one_key).await, (taken(3), 1, 2));
+    assert_eq!(pushed_under(issuing, &one_key).await, (taken(3), 1, 2));
     assert_eq!(warned(), 1, "and no second one");
 }
 

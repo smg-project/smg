@@ -3,6 +3,10 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-pin, x-a, x-b]
+  routing_key:
+    sources:
+      - header: x-a
+      - header: x-b
   labels: [max_model_len=65536, max_model_len=32768]
 profiles:
   default:
@@ -10,9 +14,7 @@ profiles:
     score: [least-requests]
     pick: best
 sessions:
-  sticky:
-    sticky_header: x-a
-    headers: [x-a, x-b]
+  sticky: {}
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [a] } }
     labels: [max_model_len=65536]

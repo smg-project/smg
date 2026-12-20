@@ -4,14 +4,16 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
   max_report_age_ms: 5000
 profiles:
   rr:
     filter: [healthy, not-overloaded]
     pick: round-robin
 sessions:
-  sticky:
-    sticky_header: x-session-id
+  sticky: {}
 admissions:
   gate:
     load_limits:

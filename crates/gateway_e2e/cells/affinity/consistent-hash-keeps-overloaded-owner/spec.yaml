@@ -5,6 +5,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id, x-ring]
+  routing_key:
+    sources:
+      - header: x-session-id
 admissions:
   worker_load:
     load_limits:
@@ -22,8 +25,7 @@ profiles:
       - consistent-hash: { session_key_keeps_overloaded_owner: false }
     pick: best
 sessions:
-  sticky:
-    sticky_header: x-session-id
+  sticky: {}
 bindings:
   - match: { model: "*", header: { name: x-ring, values: [steered] } }
     profile: steered

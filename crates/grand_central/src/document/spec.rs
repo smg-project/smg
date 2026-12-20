@@ -475,9 +475,8 @@ pub struct ViewSpec {
     /// positions take on the wire. A name on the deny-list (`authorization`,
     /// `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,
     /// `x-goog-api-key`, the host's tenant header) is refused. Every header a
-    /// sessions rule or a binding's `canary` or `match.header` names must be
-    /// listed here. At most 256: a view names a header by its position in one
-    /// byte.
+    /// binding's `canary` or `match.header` names must be listed here. At most
+    /// 256: a view names a header by its position in one byte.
     #[schemars(length(max = 256), inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,
@@ -1360,24 +1359,11 @@ pub enum RulePlaced {
 
 /// A sticky rule, written under a name in the document's `sessions` block:
 /// a keyed request of a binding that names the rule stays on the worker its
-/// key was first placed on.
+/// key was first placed on. The key comes from `view.routing_key`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SessionsSpec {
-    /// The header whose value is the session key; listed in `view.headers`.
-    /// Left out where the spec names the key's sources under
-    /// `view.routing_key`: a spec names them once.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schemars(extend("pattern" = STICKY_HEADER_PATTERN))]
-    pub sticky_header: String,
-    /// The headers looked up in order for the key, the sticky header among
-    /// them; empty means the sticky header alone. Each listed in
-    /// `view.headers`. Left out under `view.routing_key` too.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(inner(regex(pattern = HEADER_NAME_PATTERN)))]
-    #[schemars(extend("uniqueItems" = true))]
-    pub headers: Vec<String>,
     /// How long an idle key stays pinned, in seconds, before the rule's
     /// next sweep forgets it; above zero (default 14400), `4294967295` for
     /// ever.
@@ -3379,11 +3365,6 @@ const MODEL_GLOB_PATTERN: &str = r"^(\*[^*]*|[^*]+\*?)$";
 /// `validate::check_header_outside` takes. The deny-lists have no form in a
 /// pattern: a name on one passes the schema and validation refuses it.
 const HEADER_NAME_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]+$";
-
-/// The sticky header as the schema states it: a header name
-/// ([`HEADER_NAME_PATTERN`]), or nothing where the spec names its key's
-/// sources under `view.routing_key`.
-const STICKY_HEADER_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]*$";
 
 /// A label selector as the schema states it: `key`, or `key=value` split
 /// at the first `=`, with no empty side, as `validate::check_view` takes it.

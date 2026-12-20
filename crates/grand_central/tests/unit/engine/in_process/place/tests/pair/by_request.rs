@@ -193,7 +193,9 @@ fn a_decode_decided_again_runs_the_one_decode_profile_whatever_size_its_call_sta
 fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding() {
     let mut document = sized_pairs();
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":65535}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"inflight_cap":65535}"#);
     document.set_rule(1, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -441,7 +443,10 @@ fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
     document.generation = generation;
     document.view.headers = vec!["x-talk".to_owned()];
     if let Some(cap) = cap {
-        let rule = format!(r#"{{"sticky_header":"x-talk","inflight_cap":{cap}}}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"),
+        );
+        let rule = format!(r#"{{"inflight_cap":{cap}}}"#);
         let rule = serde_json::from_str(&rule).expect("a sessions rule");
         document.set_rule(1, Some(rule));
     }
@@ -545,7 +550,8 @@ fn a_decode_call_reads_its_first_decode_without_the_request_under_its_guards_key
         let _session = placed(engine, &lists, &classes, SHORT, false);
         let other = &lists.decodes[1];
         (0..2).for_each(|_| other.increment_load());
-        let request = talk(&lists, &classes, LONG, true);
+        let mut request = talk(&lists, &classes, LONG, true);
+        request.headers = &();
         let placement = engine.place(&request).expect("a placement");
         (0..2).for_each(|_| other.decrement_load());
         assert_eq!(lists.places(&placement), (0, 0), "the route's {own}");
@@ -574,7 +580,10 @@ fn a_decode_call_names_the_key_it_read_where_the_first_call_read_another() {
         let _session = placed(engine, &lists, &classes, SHORT, false);
         let other = &lists.decodes[1];
         (0..2).for_each(|_| other.increment_load());
-        let request = talk(&lists, &classes, first, true);
+        let mut request = talk(&lists, &classes, first, true);
+        if first == LONG {
+            request.headers = &();
+        }
         let mut placement = engine.place(&request).expect("a placement");
         (0..2).for_each(|_| other.decrement_load());
         assert_eq!(lists.places(&placement), (0, 0), "{size} token ids");
@@ -623,18 +632,10 @@ fn a_spec_put_in_force_between_a_pairs_two_calls_moves_the_count_with_the_key() 
 fn keyed_pairs(rule: Option<&str>) -> &'static InProcess {
     let mut document = sized_pairs();
     document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
-    if let Some(rule) = rule {
-        let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
-        document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
-        let rule = serde_json::from_str(rule).expect("a sessions rule");
-        document.set_rule(1, Some(rule));
-    } else {
-        for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
-            let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
-            let rule = serde_json::from_str(&rule).expect("a sessions rule");
-            document.set_rule(at, Some(rule));
-        }
-    }
+    let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
+    document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
+    let rule = serde_json::from_str(rule.unwrap_or("{}")).expect("a sessions rule");
+    document.set_rule(1, Some(rule));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("the document validates")))
@@ -667,20 +668,25 @@ fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
         request.decode_again = true;
         request
     };
-    let cases: [Case; 7] = [
-        ("long", &BOTH, [LONG, LONG], Some("t-1"), 0, None),
+    let cases: [Case; 5] = [
+        ("long", &BOTH, [LONG, LONG], Some("c-1"), 0, None),
         ("short", &BOTH, [SHORT, SHORT], Some("c-1"), 1, None),
-        ("plain", &CHAT_ALONE, [LONG, LONG], None, 0, None),
-        ("other-header", &TALK_ALONE, [SHORT, SHORT], None, 1, None),
-        ("cut", &BOTH, [LONG, SHORT], Some("t-1"), 0, Some("c-1")),
-        ("grown", &BOTH, [SHORT, LONG], Some("c-1"), 1, Some("t-1")),
+        (
+            "other-header",
+            &TALK_ALONE,
+            [SHORT, SHORT],
+            Some("other-header"),
+            1,
+            None,
+        ),
+        ("cut", &BOTH, [LONG, SHORT], Some("c-1"), 0, None),
         (
             "keyed-late",
             &CHAT_ALONE,
             [LONG, SHORT],
-            None,
-            0,
             Some("c-1"),
+            0,
+            None,
         ),
     ];
     for (id, headers, [first, again], key, binding, later) in cases {

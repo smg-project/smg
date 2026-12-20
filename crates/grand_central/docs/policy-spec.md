@@ -1916,8 +1916,6 @@ Among what sends it elsewhere: the rule's cap (`inflight_cap`), a filter that re
 
 | `sessions.<name>` field | Default | Meaning |
 |---|---|---|
-| `sticky_header` | Required without `view.routing_key` | A header that holds the key. It must be listed in `view.headers`. |
-| `headers` | Empty: the sticky header alone | The headers looked up in order. A list that is not empty contains the sticky header. Each name is unique and listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time picks its worker. |
 | `ttl_s` | 14400 | Seconds an idle key stays pinned. Above zero. 4294967295 means no expiry. |
 | `sweep_s` | 120 | Seconds between sweeps of idle keys. Above zero. With a finite `ttl_s` the sweep is finite too. |
@@ -2146,6 +2144,9 @@ A host that issues none refuses a spec whose binding names a rule that issues id
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   chat:
     filter: [healthy, not-overloaded, not-tried]
@@ -2153,7 +2154,6 @@ profiles:
     pick: best
 sessions:
   sticky:
-    sticky_header: x-session-id
     issue_session_id: true
 bindings:
   - match: { model: "*" }
@@ -2380,12 +2380,10 @@ bindings:
 
 **A spec names its sources once.**
 
-- With `view.routing_key`, a sessions rule names neither `sticky_header` nor `headers`: a name there is refused.
-  The rule pins the key that the block reads.
+- A sessions rule names no key: `sticky_header` and `headers` are refused and point to `view.routing_key.sources`.
+  The rule pins the key that `view.routing_key` reads, and a binding that names a sessions rule requires `view.routing_key`.
 
-- Without it, a rule's own headers are the sources of its binding's requests.
-
-- A binding with no rule, in a spec with no `view.routing_key`, gives its requests no key.
+- A spec with no `view.routing_key` gives its requests no key.
   A `consistent-hash` scorer with no `prefix_tokens` scores every worker 0 for such a request.
 
 - A spec where such a binding names a profile of such a scorer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
@@ -2811,7 +2809,7 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
   A canary decides for its own binding alone.
 
 - A canary by `percent` draws a keyed request by its key there, read off the binding that takes the request.
-  The key comes of the spec's `view.routing_key`, or of that binding's `sessions` rule's own headers.
+  The key comes from the spec's `view.routing_key`.
   So a session stays on one side.
 
 - A request that carries no key is drawn by its decision's seed.

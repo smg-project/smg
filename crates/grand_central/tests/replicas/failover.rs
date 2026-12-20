@@ -1428,7 +1428,7 @@ async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() 
         .expect("the case ends inside its outer bound");
 }
 
-const KEYED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-routing-key]\nprofiles:\n  manual:\n    filter: [healthy, not-overloaded, not-tried]\n    pick: manual\nsessions:\n  sticky:\n    sticky_header: x-smg-routing-key\n    assignment: random\n    ttl_s: 14400\n    sweep_s: 60\n    inflight_cap: 65535\nbindings:\n  - match: { model: \"*\" }\n    profile: manual\n    sessions: sticky\n";
+const KEYED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-routing-key]\n  routing_key:\n    sources:\n      - header: x-smg-routing-key\nprofiles:\n  manual:\n    filter: [healthy, not-overloaded, not-tried]\n    pick: manual\nsessions:\n  sticky:\n    assignment: random\n    ttl_s: 14400\n    sweep_s: 60\n    inflight_cap: 65535\nbindings:\n  - match: { model: \"*\" }\n    profile: manual\n    sessions: sticky\n";
 
 const SESSIONS: u64 = 8;
 
