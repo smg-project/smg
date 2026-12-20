@@ -175,7 +175,7 @@ fn estimating() -> StageRegistry {
     StageRegistry::builtin().estimating_uncached_tokens()
 }
 
-/// Subtract held prefix blocks at their counted block size from prompt size, flooring at zero.
+/// Subtract the held prefix's tokens from prompt size, flooring at zero.
 #[test]
 fn a_binding_takes_the_requests_whose_estimate_lies_in_its_bounds() {
     let by_estimate = |bindings: &str| {
@@ -186,8 +186,7 @@ fn a_binding_takes_the_requests_whose_estimate_lies_in_its_bounds() {
         let facts = RequestFacts {
             model,
             prompt_tokens: size,
-            block_size: 1,
-            held_blocks: u16::try_from(size - uncached).expect("a count of blocks"),
+            held_tokens: size - uncached,
             ..RequestFacts::default()
         };
         assert_eq!(facts.uncached_tokens(), uncached);
@@ -206,18 +205,20 @@ fn a_binding_takes_the_requests_whose_estimate_lies_in_its_bounds() {
         let by = decided(&engine, "embed-1", 8192, uncached);
         assert_eq!(by, Some(2), "{uncached}");
     }
-    let estimate = |size: u32, block_size: u32, held_blocks: u16| {
+    // The block size is the stating call's own: the estimate reads none.
+    let estimate = |size: u32, block_size: u32, held_tokens: u32| {
         let facts = RequestFacts {
             prompt_tokens: size,
             block_size,
-            held_blocks,
+            held_tokens,
             ..RequestFacts::default()
         };
         facts.uncached_tokens()
     };
-    assert_eq!(estimate(4_000, 64, 60), 160);
+    assert_eq!(estimate(4_000, 64, 3_840), 160);
+    assert_eq!(estimate(4_000, 16, 3_840), 160);
     assert_eq!(estimate(4_000, 64, 0), 4_000);
-    assert_eq!(estimate(4_000, 64, 63), 0);
+    assert_eq!(estimate(4_000, 64, 4_032), 0);
     assert_eq!(engine.binding_position("chat-1", Phase::Single), None);
     let needs = engine.needs();
     assert!(

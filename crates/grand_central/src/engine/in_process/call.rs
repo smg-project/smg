@@ -81,9 +81,11 @@ impl Call<'_> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn held_taken(&self) -> u16 {
-        let taken = self.hashes.get().and_then(PromptHashes::held_blocks);
-        taken.unwrap_or(0)
+    pub(super) fn held_tokens_taken(&self) -> u32 {
+        self.hashes
+            .get()
+            .and_then(PromptHashes::held_tokens)
+            .unwrap_or(0)
     }
 
     #[cold]
