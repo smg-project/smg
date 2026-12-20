@@ -1,6 +1,7 @@
 //! Here the initial charge treats the whole body as uncached. On success the lease's
 //! prompt, cached and output counts correct the budgets. Refusals identify the kind with
-//! insufficient room, and metrics report usage by kind.
+//! insufficient room, and metrics report usage by kind. The counters' own cases:
+//! `framework/limits/kinds.rs` (in `tests/unit/engine`).
 
 use super::*;
 use crate::{

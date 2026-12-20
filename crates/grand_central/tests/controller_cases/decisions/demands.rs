@@ -114,7 +114,7 @@ async fn settled(
     }
 }
 
-/// On protocols 2 and 3, a valid demand no worker meets sheds at its own stage with no endpoint.
+/// On protocol 2 as on 3, a valid demand no worker meets sheds at its own stage with no endpoint.
 #[tokio::test]
 async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations_meet_it() {
     use std::collections::BTreeSet;
