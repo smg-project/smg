@@ -28,7 +28,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    release, Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -1478,6 +1478,33 @@ impl Drop for Member {
 type Key = (WorkerId, u16);
 type Sizing = Mutex<FxHashMap<Key, Weak<WorkerLoad>>>;
 
+fn caught<T>(read: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(read)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            release(payload);
+            None
+        }
+    }
+}
+
+fn worker_ready(worker: &dyn Worker) -> Option<bool> {
+    caught(|| object_stated(worker).0.routable_ignoring_overload())
+}
+
+fn keep_stale(stale_gens: &mut [u64], known: &[Known], held: &Held) {
+    for (known, stale_gen) in known.iter().zip(stale_gens) {
+        if *stale_gen != 0
+            && held
+                .of
+                .iter()
+                .any(|m| Arc::ptr_eq(&m.load_limits, &known.load_limits))
+        {
+            *stale_gen = 0;
+        }
+    }
+}
+
 fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
@@ -1534,21 +1561,28 @@ impl Held {
         published: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         columns: &[SignalColumn],
-    ) -> bool {
-        let snapshots = [given, published].into_iter().flatten();
-        let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
-        let newest = updates.max_by_key(|update| update.publication());
+    ) -> Option<bool> {
+        if given.is_none() && published.is_none() {
+            return Some(false);
+        }
+        let newest = caught(|| {
+            [given, published]
+                .into_iter()
+                .flatten()
+                .filter_map(|loads| loads.update_for(&self.worker))
+                .max_by_key(|update| update.publication())
+        })?;
         let Some(update) = newest.filter(|u| u.publication() > self.publication) else {
-            return false;
+            return Some(false);
         };
         self.publication = update.publication();
         let Some(sample) = update.sample() else {
             self.forget_report();
-            return true;
+            return Some(true);
         };
         let (report, sampled_at) = (sample.load, sample.sampled_at);
         if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
-            return false;
+            return Some(false);
         }
         let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
         if sample.starting {
@@ -1560,7 +1594,7 @@ impl Held {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
         }
-        true
+        Some(true)
     }
 
     /// Read the old marks before removing sends from the tally. Then read and publish the
@@ -1574,28 +1608,34 @@ impl Held {
         now_micros: u64,
         max_age_micros: u64,
         wake_sized: bool,
-    ) -> bool {
+    ) -> Option<(bool, u64)> {
         let worker = &self.worker;
-        let ready = object_stated(&**worker).0.routable_ignoring_overload();
+        let ready = worker_ready(&**worker)?;
         let (ranks, report) = ((first, self.ranks), self.report);
         let fresh_report =
             report.filter(|(_, at)| now_micros.saturating_sub(*at) <= max_age_micros);
+        let needs_window = self.of.iter().any(|member| {
+            member.load_limits.limits().any(|(rule, _)| {
+                rule.pool == member.pool
+                    && matches!(rule.capacity, Some(OwnLimit::RunningWindow))
+                    && (!rule.loads || fresh_report.is_some())
+            })
+        });
+        let window = if needs_window {
+            caught(|| running_window(&**worker, fresh_report.as_ref()))?
+        } else {
+            None
+        };
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
+        let mut faults = 0_u64;
+        let mut url_faulted = false;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
             let entries = &load_limits.hold.entries;
             let load = &since.load;
             let sized_pool = load_limits.sized_pool(pool);
-            let needs_window = load_limits.limits().any(|(rule, _)| {
-                rule.pool == pool
-                    && matches!(rule.capacity, Some(OwnLimit::RunningWindow))
-                    && (!rule.loads || fresh_report.is_some())
-            });
-            let window = needs_window
-                .then(|| running_window(&**worker, fresh_report.as_ref()))
-                .flatten();
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
             let mut try_live = true;
@@ -1748,23 +1788,30 @@ impl Held {
             {
                 reopened_for_waiters = true;
             }
-            if to_warn != 0 {
-                for (at, (rule, _)) in load_limits.limits().enumerate() {
-                    if to_warn & (1 << at) != 0 {
-                        member.warned |= 1 << at;
-                        worker::warn_of_no_window(load_limits.name(), rule, worker.url());
+            if to_warn != 0 && !url_faulted {
+                if let Some(url) = caught(|| worker.url()) {
+                    for (at, (rule, _)) in load_limits.limits().enumerate() {
+                        if to_warn & (1 << at) != 0 {
+                            member.warned |= 1 << at;
+                            worker::warn_of_no_window(load_limits.name(), rule, url);
+                        }
                     }
+                } else {
+                    faults += 1;
+                    url_faulted = true;
                 }
             }
         }
-        reopened_for_waiters
+        Some((reopened_for_waiters, faults))
     }
 
-    fn readiness_changed(&self) -> bool {
-        let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
-        self.of
-            .iter()
-            .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
+    fn readiness_changed(&self) -> Option<bool> {
+        let ready = worker_ready(&*self.worker)?;
+        Some(
+            self.of
+                .iter()
+                .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready),
+        )
     }
 
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -2477,7 +2524,7 @@ impl Admitted {
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
-    ) -> bool {
+    ) -> (bool, u64) {
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2490,7 +2537,7 @@ impl Admitted {
             .iter_mut()
             .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
         else {
-            return false;
+            return (false, 0);
         };
         let ranks = workers
             .iter()
@@ -2558,24 +2605,32 @@ impl Admitted {
         reopened
     }
 
-    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
+    pub(crate) fn reported(
+        &self,
+        loads: &Arc<LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> u64 {
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
-        let _ = self.restated(&mut kept, Update::Publication, None, clock, now);
+        self.restated(&mut kept, Update::Publication, None, clock, now)
+            .1
     }
 
     /// Once a second, refresh health, report age and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
-    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> DeferredDrops {
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
-        {
+        let faults = {
             let mut kept = self.kept.lock();
-            let _ = self.restated(&mut kept, Update::Sweep, Some(&mut deferred), clock, now);
+            let (_, faults) =
+                self.restated(&mut kept, Update::Sweep, Some(&mut deferred), clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
-        }
+            faults
+        };
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -2583,7 +2638,7 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
-        deferred
+        (deferred, faults)
     }
 
     /// Set during validation when an automatic share gets the whole amount because the
@@ -2683,8 +2738,9 @@ impl Admitted {
         deferred: Option<&mut DeferredDrops>,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         let now_micros = clock.micros(now);
+        let mut faults = 0_u64;
         let Kept {
             latest,
             last_cursor,
@@ -2786,7 +2842,7 @@ impl Admitted {
             (given, published)
         };
         let mut reopened = false;
-        let stale_gens: Vec<u64> = if whole
+        let mut stale_gens: Vec<u64> = if whole
             && known
                 .iter()
                 .any(|k| k.load_limits.unobservable_stale_gen() != 0)
@@ -2809,16 +2865,21 @@ impl Admitted {
                     for &key in keys {
                         if let Some(held) = workers.get_mut(&key) {
                             let old = held.valid_through;
-                            let new = held.read(None, published, clock, &self.columns);
-                            let (until, woke) = held.refresh_until(
+                            let Some(new) = held.read(None, published, clock, &self.columns) else {
+                                faults += 1;
+                                continue;
+                            };
+                            if let Some((until, woke)) = held.refresh_until(
                                 key,
                                 now_micros,
                                 self.max_age_micros,
                                 &self.columns,
                                 new,
-                            );
-                            update_expiry(expiries, key, old, until);
-                            reopened |= woke;
+                                &mut faults,
+                            ) {
+                                update_expiry(expiries, key, old, until);
+                                reopened |= woke;
+                            }
                         }
                     }
                 }
@@ -2826,10 +2887,10 @@ impl Admitted {
             if let Some(loads) = published {
                 *last_cursor = loads.cursor();
             }
-            reopened |= self.restate_expired(workers, expiries, now_micros);
+            reopened |= self.restate_expired(workers, expiries, now_micros, &mut faults);
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
-            reopened |= self.restate_expired(workers, expiries, now_micros);
+            reopened |= self.restate_expired(workers, expiries, now_micros, &mut faults);
             next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
@@ -2844,15 +2905,38 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
-                let new = held.read(given, published, clock, &self.columns);
-                let changed = new || force_all || (is_sweep && held.readiness_changed());
-                let (until, woke) = held.refresh_until(
-                    key,
-                    now_micros,
-                    self.max_age_micros,
-                    &self.columns,
-                    changed,
-                );
+                let changed = held
+                    .read(given, published, clock, &self.columns)
+                    .and_then(|new| {
+                        if new || force_all {
+                            Some(true)
+                        } else if is_sweep {
+                            held.readiness_changed()
+                        } else {
+                            Some(false)
+                        }
+                    });
+                let refreshed = match changed {
+                    Some(changed) => held.refresh_until(
+                        key,
+                        now_micros,
+                        self.max_age_micros,
+                        &self.columns,
+                        changed,
+                        &mut faults,
+                    ),
+                    None => {
+                        faults += 1;
+                        None
+                    }
+                };
+                let (until, woke) = match refreshed {
+                    Some(done) => done,
+                    None => {
+                        keep_stale(&mut stale_gens, known, held);
+                        (old, false)
+                    }
+                };
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);
                     if is_sweep && old == until && until != u64::MAX {
@@ -2876,7 +2960,7 @@ impl Admitted {
         }
         self.latched(known);
         self.valid_through.store(through, Release);
-        reopened | self.takes_owed()
+        (reopened | self.takes_owed(), faults)
     }
 
     fn restate_expired(
@@ -2884,27 +2968,36 @@ impl Admitted {
         workers: &mut FxHashMap<Key, Held>,
         expiries: &mut BTreeSet<(u64, Key)>,
         now_micros: u64,
+        faults: &mut u64,
     ) -> bool {
         let mut reopened = false;
-        let mut reinsert_zero = Vec::new();
+        let mut reinsert = Vec::new();
         while let Some(&(at, key)) = expiries.first() {
             if at != 0 && now_micros <= at {
                 break;
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let (until, woke) =
-                    held.refresh_until(key, now_micros, self.max_age_micros, &self.columns, false);
-                if until == 0 {
-                    reinsert_zero.push(key);
+                let (until, woke) = held
+                    .refresh_until(
+                        key,
+                        now_micros,
+                        self.max_age_micros,
+                        &self.columns,
+                        false,
+                        faults,
+                    )
+                    .unwrap_or((held.valid_through, false));
+                if until == 0 || (until < now_micros && until != u64::MAX) {
+                    reinsert.push((until, key));
                 } else if until != u64::MAX {
                     expiries.insert((until, key));
                 }
                 reopened |= woke;
             }
         }
-        for key in reinsert_zero {
-            expiries.insert((0, key));
+        for entry in reinsert {
+            expiries.insert(entry);
         }
         reopened
     }
@@ -2928,7 +3021,7 @@ impl Admitted {
         went: &crate::engine::Target,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         self.restated_of_with(went, clock, now, true)
     }
 
@@ -2939,7 +3032,7 @@ impl Admitted {
         went: &crate::engine::Target,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         self.restated_of_with(went, clock, now, false)
     }
 
@@ -2949,12 +3042,13 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
         wake_sized: bool,
-    ) -> bool {
+    ) -> (bool, u64) {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
         let mut kept = self.kept.lock();
         let Kept { known, workers, .. } = &mut *kept;
         let mut reopened_for_waiters = false;
+        let mut faults = 0_u64;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -2964,14 +3058,19 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    reopened_for_waiters |=
-                        held.restate(key, now_micros, self.max_age_micros, wake_sized);
+                    match held.restate(key, now_micros, self.max_age_micros, wake_sized) {
+                        Some((reopened, warn_faults)) => {
+                            reopened_for_waiters |= reopened;
+                            faults += warn_faults;
+                        }
+                        None => faults += 1,
+                    }
                 }
             }
         }
         self.latched(known);
         drop(kept);
-        reopened_for_waiters | self.takes_owed()
+        (reopened_for_waiters | self.takes_owed(), faults)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep

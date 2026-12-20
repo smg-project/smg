@@ -57,16 +57,25 @@ impl Admitted {
         }
     }
 
-    pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
+    #[inline]
+    pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> (bool, u64) {
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
         if due(self.valid_through.load(Acquire)) {
-            let mut kept = self.kept.lock();
-            if due(self.valid_through.load(Relaxed)) {
-                return self.restated(&mut kept, Update::Refresh, None, clock, now);
-            }
+            return self.refresh_due(clock, now, at);
         }
-        false
+        (false, 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_due(&self, clock: &DecisionClock, now: Instant, at: u64) -> (bool, u64) {
+        let mut kept = self.kept.lock();
+        let through = self.valid_through.load(Relaxed);
+        if through == 0 || at > through {
+            return self.restated(&mut kept, Update::Refresh, None, clock, now);
+        }
+        (false, 0)
     }
 }
 
@@ -78,11 +87,16 @@ impl Held {
         age: u64,
         columns: &[SignalColumn],
         changed: bool,
-    ) -> (u64, bool) {
+        faults: &mut u64,
+    ) -> Option<(u64, bool)> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
-            return (self.valid_through, false);
+            return Some((self.valid_through, false));
         }
-        let reopened = self.restate(key, now, age, true);
+        let Some((reopened, warn_faults)) = self.restate(key, now, age, true) else {
+            *faults += 1;
+            return None;
+        };
+        *faults += warn_faults;
         let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
@@ -97,7 +111,7 @@ impl Held {
             .filter(|&end| end >= now)
             .min()
             .unwrap_or(u64::MAX);
-        (self.valid_through, reopened)
+        Some((self.valid_through, reopened))
     }
 }
 

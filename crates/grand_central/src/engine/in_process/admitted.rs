@@ -179,7 +179,11 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        let (woke, faults) =
+            admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        if faults != 0 {
+            own.held.upkeep.fetch_add(faults, Relaxed);
+        }
         (Some((load_limits, every)), woke)
     }
 
@@ -314,7 +318,11 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        if admitted.refresh(&self.clock, now) {
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        if faults != 0 {
+            self.held.upkeep.fetch_add(faults, Relaxed);
+        }
+        if reopened {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck()
@@ -931,7 +939,10 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.reported(loads, &self.clock, now);
+            let faults = admitted.reported(loads, &self.clock, now);
+            if faults != 0 {
+                self.held.upkeep.fetch_add(faults, Relaxed);
+            }
             self.tickets.reported(&*document, now);
         }
     }
@@ -940,7 +951,11 @@ impl InProcess {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            return admitted.swept(&self.clock, now);
+            let (deferred, faults) = admitted.swept(&self.clock, now);
+            if faults != 0 {
+                self.held.upkeep.fetch_add(faults, Relaxed);
+            }
+            return deferred;
         }
         admission::DeferredDrops::default()
     }

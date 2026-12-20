@@ -51,6 +51,7 @@ pub(super) mod look;
 mod measure;
 mod ranks;
 mod reserved;
+mod restate_panics;
 mod shared;
 mod signals;
 mod starting;
@@ -81,6 +82,7 @@ impl Admitted {
             (clock, now),
             &mut deferred,
         )
+        .0
     }
 
     pub(crate) fn untold_counts(&self) -> usize {

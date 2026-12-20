@@ -388,7 +388,10 @@ impl Loaded<'_, '_> {
                 // The request's own workers are restated first: their loads then read its
                 // ended sends no more.
                 let now = Instant::now();
-                let reopened = admitted.restated_of(&went(), &self.object.clock, now);
+                let (reopened, faults) = admitted.restated_of(&went(), &self.object.clock, now);
+                if faults != 0 {
+                    self.object.held.upkeep.fetch_add(faults, Ordering::Relaxed);
+                }
                 let order = (list.model(), listed.pools());
                 let (taken, deferred) = tickets.handed(&room, order, self.document, now);
                 if !taken {
@@ -713,10 +716,13 @@ impl InProcess {
         let (rooms, now) = (self.in_force(), Instant::now());
         // Every guard drop and end restates the worker, whatever became of the room's one turn: its
         // stated load includes the send until restated.
-        let reopened = match (went, rooms.spec.engine().admitted()) {
+        let (reopened, faults) = match (went, rooms.spec.engine().admitted()) {
             (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
-            _ => false,
+            _ => (false, 0),
         };
+        if faults != 0 {
+            self.held.upkeep.fetch_add(faults, Ordering::Relaxed);
+        }
         let (owes, deferred) = {
             let mut state = listed.lock_handoff();
             'hand: {
@@ -783,7 +789,11 @@ impl LoadReleased for InProcess {
         }
         let (rooms, now) = (self.in_force(), Instant::now());
         if let Some(admitted) = rooms.spec.engine().admitted() {
-            if admitted.restated_of(went, &self.clock, now) {
+            let (reopened, faults) = admitted.restated_of(went, &self.clock, now);
+            if faults != 0 {
+                self.held.upkeep.fetch_add(faults, Ordering::Relaxed);
+            }
+            if reopened {
                 self.tickets.reported(&*rooms, now);
             }
         }

@@ -4,7 +4,7 @@ use std::{
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
         Arc, Weak,
     },
     time::Duration,
@@ -23,7 +23,7 @@ use crate::{
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{ConnectionMode, Worker, WorkerMetadata},
+        basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
         error::WorkerResult,
     },
@@ -668,12 +668,26 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
+pub const PANIC_URL: u8 = 1 << 0;
+pub const PANIC_ROUTING_STATE: u8 = 1 << 1;
+pub const PANIC_STATUS: u8 = 1 << 2;
+pub const PANIC_METADATA: u8 = 1 << 3;
+
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
     url_reads: Option<Arc<AtomicUsize>>,
     hide_runtime: bool,
     reads: Option<Arc<AtomicUsize>>,
+    panic_on: Option<Arc<AtomicU8>>,
+}
+
+impl UnobservableWorker {
+    fn panics(&self, bit: u8) -> bool {
+        self.panic_on
+            .as_ref()
+            .is_some_and(|mask| mask.load(Ordering::SeqCst) & bit != 0)
+    }
 }
 
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
@@ -682,6 +696,7 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         url_reads: None,
         hide_runtime: true,
         reads: None,
+        panic_on: None,
     })
 }
 
@@ -691,6 +706,7 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         url_reads: Some(reads),
         hide_runtime: false,
         reads: None,
+        panic_on: None,
     })
 }
 
@@ -700,6 +716,17 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         url_reads: None,
         hide_runtime: false,
         reads: Some(reads),
+        panic_on: None,
+    })
+}
+
+pub fn panicking_reads(worker: Arc<dyn Worker>, mask: Arc<AtomicU8>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: false,
+        reads: None,
+        panic_on: Some(mask),
     })
 }
 
@@ -710,6 +737,7 @@ impl Worker for UnobservableWorker {
     }
 
     fn url(&self) -> &str {
+        assert!(!self.panics(PANIC_URL), "custom worker url() panicked");
         if let Some(reads) = &self.url_reads {
             reads.fetch_add(1, Ordering::Relaxed);
         }
@@ -729,11 +757,26 @@ impl Worker for UnobservableWorker {
     }
 
     fn status(&self) -> WorkerStatus {
+        assert!(
+            !self.panics(PANIC_STATUS),
+            "custom worker status() panicked"
+        );
         self.inner.status()
     }
 
     fn set_status(&self, status: WorkerStatus) {
         self.inner.set_status(status);
+    }
+
+    fn routing_state(&self) -> RoutingState {
+        assert!(
+            !self.panics(PANIC_ROUTING_STATE),
+            "custom worker routing_state() panicked"
+        );
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.routing_state()
     }
 
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
@@ -791,6 +834,10 @@ impl Worker for UnobservableWorker {
     }
 
     fn metadata(&self) -> &WorkerMetadata {
+        assert!(
+            !self.panics(PANIC_METADATA),
+            "custom worker metadata() panicked"
+        );
         self.inner.metadata()
     }
 
