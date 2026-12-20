@@ -327,7 +327,8 @@ pub(super) fn emptied(
         places::rows(candidates, cx)
             .any(|row| doubted_alone(row.health) && !held.contains(row.position))
     };
-    if set.vetoed != AllVetoed::Unasked && veto_ran(profile, Healthy.name(), ended) {
+    if set.vetoed != AllVetoed::Unasked && (veto_ran(profile, Healthy.name(), ended) || set.healthy)
+    {
         let own = own();
         // Every held row must be a row of the mask; a host that fills the constraints owes it.
         debug_assert!(

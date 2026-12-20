@@ -1355,3 +1355,157 @@ fn a_release_that_takes_its_claim_back_gives_its_keys_room_back_under_no_ttl() {
         }
     }
 }
+
+#[test]
+fn an_unhealthy_pin_is_not_followed_without_a_healthy_filter() {
+    struct Rows<'a>(&'a [Candidate]);
+    impl PoolRows for Rows<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn read(&self, place: u32) -> Option<Candidate> {
+            self.0.get(place as usize).copied()
+        }
+        fn place_of(&self, id: WorkerId) -> Option<u32> {
+            self.0.iter().position(|r| r.id == id).map(|at| at as u32)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+    }
+    let rr = || Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    for (recovery, returns_to_a) in [(Recovery::Original, true), (Recovery::Latest, false)] {
+        let rule = SessionRule {
+            recovery,
+            ..SESSIONS
+        };
+        let engine = session_engine_of(rr(), rule);
+        let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+        let first = place_keyed(&engine, &pool, 7, 10);
+        assert_eq!(first.position, 0, "first request pins key to worker a");
+        // Advance round-robin back to 0 so placement also tests skipping a.
+        for turn in 0..2 {
+            let unkeyed = RequestFacts {
+                model: "m",
+                now_micros: 11 + turn,
+                ..RequestFacts::default()
+            };
+            let _ = engine.decide(
+                &unkeyed,
+                &PoolFacts::default(),
+                &pool,
+                &Constraints::default(),
+                &mut Scratch::new(),
+            );
+        }
+        pool[0].health.healthy = false;
+        let keyed_req = RequestFacts {
+            model: "m",
+            session_key: Identity::hashed(7),
+            now_micros: 20,
+            ..RequestFacts::default()
+        };
+        assert!(
+            engine
+                .decide_keyed(&keyed_req, &Rows(&pool), &Constraints::default())
+                .is_none(),
+            "keyed path must not follow unhealthy pin ({recovery:?})"
+        );
+        let next = decide_keyed(&engine, &pool, 7, 20);
+        let picked = next.pick().expect("a live worker pick");
+        assert_ne!(
+            picked.targets.first().map(|t| t.position),
+            Some(0),
+            "pin on unhealthy worker a must not be followed"
+        );
+        assert!(
+            picked.targets.iter().all(|t| t.position != 0),
+            "unhealthy worker a must not appear in targets ({recovery:?})"
+        );
+        let moved = place_keyed(&engine, &pool, 7, 21);
+        assert_ne!(moved.position, 0, "moved to a live worker ({recovery:?})");
+        for step in 0..3 {
+            let again = place_keyed(&engine, &pool, 7, 22 + step);
+            assert_eq!(
+                again.position, moved.position,
+                "stays on new pin while a is down"
+            );
+        }
+        pool[0].health.healthy = true;
+        let back = place_keyed(&engine, &pool, 7, 30);
+        assert_eq!(back.position == 0, returns_to_a, "recovery ({recovery:?})");
+    }
+    // Open breaker, stalled, draining, and host mask each refuse the pin like `healthy`.
+    type Mark = (&'static str, fn(&mut Candidate), &'static [u32]);
+    let cases: [Mark; 4] = [
+        ("breaker_open", |c| c.health.breaker_open = true, &[]),
+        ("stalled", |c| c.health.stalled = true, &[]),
+        ("draining", |c| c.health.draining = true, &[]),
+        ("masked", |_| {}, &[0]),
+    ];
+    for (name, mark, masked) in cases {
+        let engine = session_engine_of(rr(), SESSIONS);
+        let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+        assert_eq!(place_keyed(&engine, &pool, 7, 10).position, 0);
+        mark(&mut pool[0]);
+        let cx = Constraints {
+            stalled: masked,
+            ..Constraints::default()
+        };
+        let req = RequestFacts {
+            model: "m",
+            session_key: Identity::hashed(7),
+            now_micros: 20,
+            ..RequestFacts::default()
+        };
+        assert!(
+            engine.decide_keyed(&req, &Rows(&pool), &cx).is_none(),
+            "{name}: keyed path refuses pin"
+        );
+        let decision = engine.decide(&req, &PoolFacts::default(), &pool, &cx, &mut Scratch::new());
+        let pick = decision.pick().expect("a live worker");
+        assert_ne!(
+            pick.targets.first().map(|t| t.position),
+            Some(0),
+            "{name}: full path refuses pin"
+        );
+    }
+}
+
+#[test]
+fn reading_a_dead_pin_without_a_healthy_filter_does_not_renew_idle_time() {
+    let profile = Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let rule = SessionRule {
+        ttl_micros: Some(60_000_000),
+        sweep_micros: 10_000_000,
+        ..SESSIONS
+    };
+    let engine = session_engine_of(profile, rule);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    let first = place_keyed(&engine, &pool, 7, 1_000);
+    assert_eq!(first.position, 0);
+    let before = engine.sessions().held(session(7)).expect("a pin");
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    let decision = decide_keyed(&engine, &pool, 7, 30_000_000);
+    let after = engine.sessions().held(session(7)).expect("a pin");
+    assert_eq!(after, before, "reading a dead pin must not renew idle time");
+    assert!(
+        matches!(
+            decision,
+            Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+        ),
+        "expected NoEndpoints shed from healthy, got {decision:?}"
+    );
+}

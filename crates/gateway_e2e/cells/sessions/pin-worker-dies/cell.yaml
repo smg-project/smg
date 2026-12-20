@@ -1,8 +1,8 @@
 shows: A key whose pinned worker dies is placed again on one live worker once the health probes take the dead one out, and stays there with every request answered.
 
 not_under:
-  - file: not-under-no-healthy-filter.yaml
-    why: With no healthy filter the key keeps its pin on the dead worker, and its requests are refused with 503.
+  - file: not-under-no-sessions-rule.yaml
+    why: With no sessions rule the profile splits the key's requests across the live workers.
 
 gateway:
   args:

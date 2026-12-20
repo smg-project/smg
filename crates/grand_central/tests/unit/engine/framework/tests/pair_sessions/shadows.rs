@@ -275,16 +275,40 @@ fn a_placed_prefills_shadow_starts_from_what_the_run_that_stood_read() {
     }
 }
 
+/// The unfiltered shadow can follow a capacity-refused worker's pin despite a new live claim.
 #[test]
 fn a_later_decodes_shadow_starts_from_the_pins_its_call_read() {
+    use crate::stages::filters::HasCapacity;
     let unfiltered = || Profile {
         filters: vec![],
         ..fewest_sessions_profile()
     };
-    let engine = shadowed_sessions_engine(unfiltered);
+    let live = Profile {
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
+        ..least_requests_profile()
+    };
+    let rule = SessionRule {
+        inflight_cap: 0,
+        ..SESSIONS
+    };
+    let binding = Binding {
+        shadow: Some(1),
+        decode_shadow: Some(2),
+        sessions: Some(rule),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![live, unfiltered(), unfiltered()],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
     let mut scratch = Scratch::new();
     let facts = pair_request(Some(7));
-    let [prefills, mut decodes] = two_sides(&[0], &[0, 5, 9]);
+    let [mut prefills, mut decodes] = two_sides(&[0], &[0, 5, 9]);
+    for row in prefills.iter_mut().chain(decodes.iter_mut()) {
+        row.has_capacity = true;
+    }
     let pools = PairPools {
         prefills: &prefills,
         decodes: &decodes,
@@ -309,13 +333,13 @@ fn a_later_decodes_shadow_starts_from_the_pins_its_call_read() {
         (named, first_said(shadow))
     };
     let pinned = |id| Some((id, SessionVerdict::Pinned));
-    decodes[0].health.healthy = false;
+    decodes[0].has_capacity = false;
     let said = again(&decodes, &mut scratch);
     assert_eq!(said, (Some((1, DecodeVerdict::CLAIMED)), pinned(200)));
     // If filters drop every decode before lookup, the shadow reads current pins,
     // even if an earlier call saved a different reading.
     for decode in &mut decodes {
-        decode.health.healthy = false;
+        decode.has_capacity = false;
     }
     let said = again(&decodes, &mut scratch);
     assert_eq!(said, (None, pinned(201)));

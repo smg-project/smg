@@ -46,7 +46,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{NotTried, RowTests},
+        filters::{Healthy, NotTried, RowTests},
         lifecycle::Lifecycle,
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
@@ -2387,6 +2387,14 @@ fn filter(
             return Some(VISION);
         }
     }
+    if set.healthy {
+        intact = false;
+        buf.retain_by(&Healthy, facts, candidates, cx);
+        if buf.is_empty() {
+            let by = Healthy.name();
+            return Some(vetoed::emptied(by, profile, facts, cx, buf, set));
+        }
+    }
     let (hard, soft) = match profile.filter_parts() {
         FilterParts::InOrder(hard, soft) => (hard, soft),
         FilterParts::Reordered(h, s) => {
@@ -2672,6 +2680,9 @@ struct Set<'a> {
     partnered: Option<&'a [u32]>,
     fold: Option<RowTests>,
     encode: bool,
+    /// Require [`Healthy`] ahead of profile filters for a sessions rule whose
+    /// profile omits it.
+    healthy: bool,
     vetoed: AllVetoed,
 }
 
@@ -2691,6 +2702,7 @@ impl<'a> Set<'a> {
             partnered,
             fold: None,
             encode: false,
+            healthy: false,
             vetoed: AllVetoed::Unasked,
         }
     }
@@ -4636,6 +4648,7 @@ fn run_drawn_written<const AGAIN: bool>(
         partnered: None,
         fold: None,
         encode: false,
+        healthy: false,
         vetoed,
     };
     let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
@@ -6290,6 +6303,16 @@ impl RowTest<'_> {
                     && !(self.masked && self.cx.masks(row.position))
             }
             None => self.each(row),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn keeps_pin(&self, row: &Candidate) -> bool {
+        match self.tests {
+            Some(tests) => {
+                tests.with_healthy().keeps(self.facts, row, self.cx) && !self.cx.masks(row.position)
+            }
+            None => Healthy.keep(self.facts, row, self.cx) && self.each(row),
         }
     }
 
@@ -8748,6 +8771,9 @@ impl Engine {
         use std::sync::atomic::Ordering;
 
         let (word, tests) = (pool.word?, self.row_tests[usize::from(drawn.index)]?);
+        if !tests.has_healthy() {
+            return None;
+        }
         if facts.attempt != 0 || !facts.tried.is_empty() || places::stated(cx) {
             return None;
         }
@@ -8944,6 +8970,7 @@ impl Engine {
                 partnered: None,
                 fold: None,
                 encode: false,
+                healthy: false,
                 vetoed: drawn.shadow.vetoed,
             };
             return run_drawn(
@@ -9060,6 +9087,7 @@ impl Engine {
             partnered: None,
             fold: None,
             encode: false,
+            healthy: false,
             vetoed: *vetoed,
         };
         let marks = self.marks[usize::from(index)];
@@ -9247,6 +9275,7 @@ impl Engine {
             partnered: None,
             fold: None,
             encode: false,
+            healthy: false,
             vetoed,
         };
         let binding = &entry.binding;
@@ -9618,7 +9647,21 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
-        let set = set.folded(self.row_tests[usize::from(index)]);
+        let folded = self.row_tests[usize::from(index)];
+        let healthy = !folded.map_or_else(
+            || {
+                profile
+                    .filters
+                    .iter()
+                    .any(|f| (f.as_ref() as &dyn Any).is::<Healthy>())
+            },
+            RowTests::has_healthy,
+        );
+        let set = Set {
+            fold: folded.map(RowTests::with_healthy),
+            healthy,
+            ..set
+        };
         let buf = &mut scratch.single;
         let mut all_vetoed = false;
         let planned = self.planned_at(index);

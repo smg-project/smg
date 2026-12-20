@@ -701,6 +701,14 @@ impl RowTests {
         Self(self.0 | other.0)
     }
 
+    pub(crate) const fn has_healthy(self) -> bool {
+        self.0 & Self::HEALTHY != 0
+    }
+
+    pub(crate) const fn with_healthy(self) -> Self {
+        Self(self.0 | Self::HEALTHY)
+    }
+
     pub(crate) const fn hard(self) -> Self {
         Self(self.0 & !Self::SOFT)
     }
