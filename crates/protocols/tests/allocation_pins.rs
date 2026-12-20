@@ -379,7 +379,7 @@ fn reading_a_completion_request_through_the_entry_check() {
 fn reading_a_generate_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::generate::GenerateRequest>(
         "generate",
-        4,
+        3,
         r#"{"model":"m","text":"The capital of France is","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
     )
     .expect("the body is accepted");
