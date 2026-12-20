@@ -1062,3 +1062,62 @@ expect:
         "{encoded_refusal:?}"
     );
 }
+
+#[test]
+fn epd_answers_worker_counts_distinct_encoders_per_answer_without_in_turn() {
+    let cell_with = |counts: &str| {
+        crate::cell::parse(&format!(
+            "
+shows: Multi-image answers count each encoder once per answer.
+workers:
+  - {{ name: e1, wire: grpc, role: encode }}
+  - {{ name: e2, wire: grpc, role: encode }}
+  - {{ name: p1, wire: grpc, role: prefill }}
+  - {{ name: d1, wire: grpc, role: decode }}
+script:
+  - send:
+      as: multi
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - {{ type: image_url, image_url: {{ url: \"data:image/png;base64,AA==\" }} }}
+              - {{ type: image_url, image_url: {{ url: \"data:image/png;base64,BB==\" }} }}
+expect:
+  - answers: {{ of: multi, status: 200, worker: {{ {counts}, d1: 2 }} }}
+"
+        ))
+        .unwrap()
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "multi".to_string(),
+            vec![
+                Answer {
+                    encodes: vec!["e1".into(), "e1".into()],
+                    ..answer(200, Some("d1"), 2)
+                },
+                Answer {
+                    encodes: vec!["e2".into(), "e2".into()],
+                    ..answer(200, Some("d1"), 2)
+                },
+            ],
+        )]),
+        ..Seen::default()
+    };
+    assert_eq!(
+        check(&cell_with("e1: 1, e2: 1"), &seen, &|t| t.to_string()),
+        Vec::<String>::new()
+    );
+    let over = check(&cell_with("e1: 2, e2: 2"), &seen, &|t| t.to_string());
+    assert!(
+        over.iter().any(|f| f.contains("`multi`: `e1` encoded 1")),
+        "{over:?}"
+    );
+    assert!(
+        over.iter().any(|f| f.contains("`multi`: `e2` encoded 1")),
+        "{over:?}"
+    );
+}

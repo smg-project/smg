@@ -2,7 +2,7 @@ shows: An epd binding's header canary switches the encode profile to round-robin
 
 not_under:
   - file: not-under-no-encode-canary.yaml
-    why: Without the encode canary, both cohorts stay on least-load and every encode call goes to the idle encoder.
+    why: Without the encode canary, both cohorts stay on least-load, so every encode call after the prime goes to e1, the less-loaded encoder.
 
 gateway:
   # One runtime thread: no scrape or pick runs between the engine's restating

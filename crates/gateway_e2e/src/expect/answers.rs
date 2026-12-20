@@ -77,10 +77,12 @@ pub(super) fn answers(
             .collect();
         parts.join(", ")
     };
-    let encoded = tally(
-        got.iter()
-            .flat_map(|a| a.encodes.iter().map(String::as_str)),
-    );
+    let encoded = tally(got.iter().flat_map(|a| {
+        a.encodes
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+    }));
     for (worker, bound) in &want.worker {
         if workers
             .iter()

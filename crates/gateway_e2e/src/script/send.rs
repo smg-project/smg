@@ -428,18 +428,18 @@ async fn run_in_turn_encodes(
                 }
             }
             got.worker = served_by(&got, send, bed);
+            got.encodes_incomplete = true;
             let list = state.seen.answers.entry(send.name.clone()).or_default();
+            let idx = list.len();
             list.push(got);
-            let mut encodes = Vec::new();
+            let saved = &mut list[idx];
             for (w, before) in encoders.iter().zip(&mut prev) {
                 let now = bed.received(client, w).await?;
                 let delta = now.checked_sub(*before).context("encode count fell")?;
                 *before = now;
-                encodes.extend((0..delta).map(|_| w.name.clone()));
+                saved.encodes.extend((0..delta).map(|_| w.name.clone()));
             }
-            if let Some(saved) = list.last_mut() {
-                saved.encodes = encodes;
-            }
+            saved.encodes_incomplete = false;
         }
     }
     Ok(())

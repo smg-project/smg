@@ -799,5 +799,78 @@ async fn failed_encode_counter_read_keeps_sent_answers_and_skips_unsent_receipts
     assert_eq!(got.len(), 2, "both completed replies must be persisted");
     assert_eq!(got[0].worker.as_deref(), Some("d1"));
     assert_eq!(got[0].encodes, ["e1"]);
+    assert!(!got[0].encodes_incomplete);
     assert_eq!(got[1].worker.as_deref(), Some("d1"));
+    assert!(got[1].encodes_incomplete);
+}
+
+#[tokio::test]
+async fn partial_encode_counter_failure_persists_observed_delta_and_marks_incomplete() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let e1_count = Arc::new(AtomicU64::new(0));
+    let e1_gw = Arc::clone(&e1_count);
+    let gw = serving(move |_| {
+        e1_gw.fetch_add(1, Ordering::SeqCst);
+        json!({ "ok": true })
+    });
+    let e1_rd = Arc::clone(&e1_count);
+    let e1_admin = serving(move |_| {
+        json!({
+            "workers": [{ "worker": "grpc:7001", "requests": 0, "encodes": e1_rd.load(Ordering::SeqCst) }]
+        })
+    });
+    let e2_admin = writing(move |hit| {
+        if hit == 0 {
+            let body =
+                json!({ "workers": [{ "worker": "grpc:7002", "requests": 0, "encodes": 0 }] })
+                    .to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_string()
+        }
+    });
+
+    let mut bed = bed_of(&[
+        ("e1", "grpc://127.0.0.1:7001"),
+        ("e2", "grpc://127.0.0.1:7002"),
+        ("p1", "grpc://127.0.0.1:7003"),
+        ("d1", "grpc://127.0.0.1:7004"),
+    ]);
+    with_role(&mut bed, "e1", Role::Encode);
+    with_role(&mut bed, "e2", Role::Encode);
+    with_role(&mut bed, "p1", Role::Prefill);
+    with_role(&mut bed, "d1", Role::Decode);
+    with_admin(&mut bed, "e1", &e1_admin, "grpc:7001");
+    with_admin(&mut bed, "e2", &e2_admin, "grpc:7002");
+    *gateway_of(&mut bed) = gw;
+
+    let send: SendStep = serde_yaml::from_str("{ as: burst, count: 2 }").unwrap();
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let open_ended = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    assert!(run(&send, &mut bed, &client, &mut state).await.is_err());
+    let got = &seen.answers["burst"];
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].encodes, ["e1"]);
+    assert!(got[0].encodes_incomplete);
+    let serialized = serde_json::to_value(&got[0]).unwrap();
+    assert_eq!(serialized["encodes_incomplete"], json!(true));
 }

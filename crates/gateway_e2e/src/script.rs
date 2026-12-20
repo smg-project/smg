@@ -72,6 +72,8 @@ pub struct Answer {
     pub worker: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encodes_incomplete: bool,
     pub took_ms: u64,
     #[serde(skip)]
     pub sent_at: Duration,
