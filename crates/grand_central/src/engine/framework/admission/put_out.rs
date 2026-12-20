@@ -198,6 +198,7 @@ pub(crate) struct Listed {
     handoff: Mutex<Handoff>,
     /// A listing must not keep a departed membership alive.
     on: [Option<Weak<WorkerLoad>>; 2],
+    decode_on: Mutex<Option<Weak<WorkerLoad>>>,
     class: u8,
     shard: u8,
     always: bool,
@@ -348,6 +349,7 @@ impl Listed {
         if self.pools & DECODES == 0 {
             return;
         }
+        self.decode_on.lock().clone_from(&self.on[1]);
         self.parts[1].store(Self::packed(self.part), Relaxed);
         self.holding.fetch_or(DECODES, AcqRel);
     }
@@ -476,6 +478,7 @@ impl List {
             sent: AtomicU8::new(pools & DECODES),
             live_guards: AtomicU32::new(0),
             handoff: Mutex::new(Handoff::Pending),
+            decode_on: Mutex::new(on[1].clone()),
             on,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
@@ -900,13 +903,16 @@ impl LoadLimits {
         level: usize,
         arrival: Option<(Part, u8)>,
     ) -> bool {
-        listed.on.iter().enumerate().all(|(pool, on)| {
+        (0..2).all(|pool| {
             let lacks = lacking & (1 << pool) != 0;
             if !lacks && untaken & (1 << pool) == 0 {
                 return true;
             }
             let [requests, tokens, left] = self.frees(listed, pool);
-            let on = on.as_ref().and_then(Weak::upgrade);
+            let on = match pool {
+                0 => listed.on[0].as_ref().and_then(Weak::upgrade),
+                _ => listed.decode_on.lock().as_ref().and_then(Weak::upgrade),
+            };
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
             let off = (requests, tokens, left);
@@ -1014,6 +1020,12 @@ impl Admitted {
         let list = room.put_out_list()?;
         let on = self.members_of(room, pools, placed);
         list.list_as((part, pools, band), on, Mark::new(), Some(carried), |_| {})
+    }
+
+    pub(crate) fn set_decode_on(&self, room: &Arc<LoadLimits>, listed: &Listed, placed: &Target) {
+        if listed.pools() & DECODES != 0 {
+            [_, *listed.decode_on.lock()] = self.members_of(room, DECODES, placed);
+        }
     }
 
     #[cfg(feature = "controller")]

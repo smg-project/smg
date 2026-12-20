@@ -3097,8 +3097,8 @@ async fn a_pair_whose_prefill_ended_stays_preemptible_during_decode_and_hands_it
     }
 }
 
-#[tokio::test]
-async fn a_pair_under_a_decode_limit_stops_preemption_at_first_byte_and_cleans_up_at_decode_end() {
+#[test]
+fn a_pair_under_a_decode_limit_stops_preemption_at_first_byte_and_cleans_up_at_decode_end() {
     let decode_only =
         || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
 
@@ -3150,8 +3150,13 @@ async fn a_pair_under_a_decode_limit_stops_preemption_at_first_byte_and_cleans_u
     assert_eq!(counted_out(engine), None);
     assert!(put_out(&wait).is_none());
     drop((first, listed, third, wait));
+}
 
-    // `after-prefill` without `decode_again` ends both sides when prefill ends (no leak).
+#[tokio::test]
+async fn an_after_prefill_pair_keeps_its_listing_past_prefill_only_once_its_decode_is_issued() {
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
     let engine = engine_of_pairs_with_limits(decode_only(), true);
     let sides = Sides::two();
     let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
@@ -3167,7 +3172,6 @@ async fn a_pair_under_a_decode_limit_stops_preemption_at_first_byte_and_cleans_u
     assert_eq!(list_standing(engine), 0);
     drop((listed, wait));
 
-    // `after-prefill` with `decode_again` stays preemptible after prefill completes.
     let engine = engine_of_pairs_with_limits(decode_only(), true);
     let sides = Sides::two();
     sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
@@ -3323,7 +3327,7 @@ async fn a_failed_after_prefill_decode_retry_keeps_the_pair_preemptible_and_leak
         admits: Some(&reject),
         ..sides.request(true)
     };
-    assert!(listed.decode_again(&failed).is_err());
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
     assert_eq!(engine.listings.kept(), 1, "listing survives failed retry");
     assert_eq!(listed.decode_again(&sides.request(true)), Ok(()));
     listed.sent(Side::Decode);
@@ -3344,17 +3348,184 @@ async fn a_failed_after_prefill_decode_retry_keeps_the_pair_preemptible_and_leak
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     drop(wait);
 
-    // Giving up after a failed decode retry drops the listing when prefill completes.
     let engine = engine_of_pairs_with_limits(decode_only(), true);
     let sides = Sides::two();
     sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
     let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
     let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
     listed.sent(Side::Prefill);
-    assert!(listed.decode_again(&failed).is_err());
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
     let prefill_end = ended_ok(Side::Prefill, listed.id());
     listed.ended(Side::Prefill, prefill_end);
     assert_eq!(engine.listings.kept(), 0);
     assert_eq!(list_standing(engine), 0);
     drop((listed, wait));
+}
+
+#[test]
+fn dropping_an_unissued_decode_from_a_split_after_prefill_pair_releases_the_listing() {
+    use crate::tracking::{PlacedPair, Stated};
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    for decode_first in [true, false] {
+        let engine = engine_of_pairs_with_limits(decode_only(), true);
+        let sides = Sides::two();
+        sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+        let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+        let (listed, wait) = (listed.expect("room"), wait.expect("listed"));
+        let PlacedPair {
+            prefill, decode, ..
+        } = PlacedPair::by_engine(listed, Stated::nothing()).expect("pair");
+        let prefill_guard = prefill.guard(None);
+
+        if decode_first {
+            drop(decode);
+            drop(prefill_guard);
+            drop(prefill);
+        } else {
+            drop(prefill_guard);
+            drop(prefill);
+            drop(decode);
+        }
+
+        engine.sweep(Instant::now());
+        assert_eq!(
+            engine.listings.kept(),
+            0,
+            "decode_first={decode_first}: finished pair must not remain listed"
+        );
+        assert_eq!(
+            list_standing(engine),
+            0,
+            "decode_first={decode_first}: finished pair must leave live list"
+        );
+
+        let next = engine
+            .place(&sides.request(true))
+            .expect("decode worker reopened");
+        let high = PlaceRequest {
+            priority: -5,
+            ..sides.request(true)
+        };
+        assert!(matches!(engine.place(&high), Err(Unplaced::Held(_))));
+        assert_eq!(
+            counted_out(engine),
+            None,
+            "decode_first={decode_first}: finished pair must not be evicted"
+        );
+        assert!(put_out(&wait).is_none());
+        drop((next, wait));
+    }
+}
+
+#[tokio::test]
+async fn an_after_prefill_decode_moving_to_another_worker_updates_and_restores_its_listing() {
+    use crate::engine::records::worker_id;
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_id = listed.decode_id().expect("initial decode");
+    let first_idx = usize::from(first_id != d0);
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    assert_eq!(listed.decode_again(&sides.request(true)), Ok(()));
+    assert_eq!(
+        listed.decode_id(),
+        Some(other_id),
+        "decode_again moves to the other decode worker"
+    );
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1, "moved decode stays listed");
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("moved decode worker is full");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "arrival blocked on moved decode worker evicts the pair"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("its turn came on the moved decode worker");
+    assert_eq!(placed.decode_id(), Some(other_id));
+    drop((placed, wait));
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_idx = usize::from(listed.decode_id() != Some(d0));
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let tried = std::cell::Cell::new(None);
+    let reject = |worker: &dyn Worker| {
+        tried.set(Some(worker_id(worker)));
+        false
+    };
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+    assert_eq!(
+        tried.get(),
+        Some(other_id),
+        "failed decode_again targeted the moved decode worker"
+    );
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::Ready);
+    sides.published[1].workers()[other_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("original decode worker holds restored booking");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "commit failure restored listing to original decode worker"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop(wait);
 }
