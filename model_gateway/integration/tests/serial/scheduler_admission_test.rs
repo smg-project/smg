@@ -1,9 +1,5 @@
-//! Exercise priority admission from tenant resolution through the response body's permit.
-//! `WorkerCapacity` gets one slot from the healthy mock's `max_running_requests`.
-//! `--max-concurrent-requests` is a fallback here only when no workers are healthy.
-//!
-//! A `/generate` arrival at `HoldGate` confirms the request holds a slot. The parked handler
-//! sends no bytes until released, preserving the pre-TTFT window required for preemption.
+//! `WorkerCapacity` gets one slot from the healthy mock's `max_running_requests`;
+//! `--max-concurrent-requests` is only a fallback when no workers are healthy.
 
 use std::{io::Write, sync::Arc, time::Duration};
 
@@ -69,8 +65,7 @@ impl SchedulerYaml {
     }
 }
 
-/// Keep the file alive through `create_app()`. The scheduler reads it once at build time,
-/// and dropping the handle removes it.
+/// Keep the file until the app is built: without it the scheduler falls back to legacy admission.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -101,7 +96,6 @@ fn write_scheduler_yaml(cfg: &SchedulerYaml) -> NamedTempFile {
     file
 }
 
-/// `default_max_class` caps the priority of anonymous requests.
 fn scheduler_config(port: u16, default_max_class: &str, yaml_path: &str) -> RouterConfig {
     let mut config = RouterConfig::builder()
         .regular_mode(vec![])
@@ -112,7 +106,6 @@ fn scheduler_config(port: u16, default_max_class: &str, yaml_path: &str) -> Rout
         .request_timeout_secs(600)
         .worker_startup_timeout_secs(1)
         .worker_startup_check_interval_secs(1)
-        // Keep this positive in case the rate limiter or legacy fallback needs it.
         .max_concurrent_requests(64)
         .queue_timeout_secs(60)
         .priority_scheduler_enabled(true)
@@ -123,7 +116,6 @@ fn scheduler_config(port: u16, default_max_class: &str, yaml_path: &str) -> Rout
     config
 }
 
-/// Register controls before binding because handlers look them up by port.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -173,7 +165,6 @@ fn error_code(resp: &axum::response::Response) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Draining the body also releases any scheduler permit it holds.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -185,8 +176,6 @@ async fn body_json(resp: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
-/// If capacity exceeds one, a probe could park indefinitely on `HoldGate`. This timeout
-/// helps diagnose that mismatch independently of the scheduler's queue deadline.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -198,7 +187,6 @@ async fn send(app: &axum::Router, req: Request<Body>) -> axum::response::Respons
         .expect("router service is infallible")
 }
 
-/// A capacity or configuration mismatch can prevent the expected arrivals.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -298,7 +286,6 @@ async fn queue_timeout_returns_503() {
     });
     wait_arrivals(&gate, 1).await;
 
-    // Hold the slot through the probe's queue deadline to force the timeout.
     let resp = send(&app, generate_request("probe", None)).await;
     assert_eq!(
         resp.status(),
@@ -333,15 +320,12 @@ async fn queue_timeout_returns_503() {
 #[serial]
 async fn preemption_evicts_bulk_and_serves_high_priority() {
     let mut yaml = SchedulerYaml::base();
-    // Interactive may preempt by default in the scheduler. Give it time to wait in the
-    // queue if the victim's slot takes longer than the 50 ms preemption budget to free.
     yaml.interactive.can_preempt = true;
     yaml.interactive.queue_size = 4;
     yaml.interactive.queue_timeout_secs = 30;
     yaml.bulk.queue_size = 4;
     yaml.bulk.queue_timeout_secs = 30;
     let yaml_file = write_scheduler_yaml(&yaml);
-    // default_max_class = system so the interactive header is *not* clamped.
     let config = scheduler_config(3603, "system", yaml_file.path().to_str().unwrap());
 
     let gate = HoldGate::new();
@@ -387,11 +371,8 @@ async fn preemption_evicts_bulk_and_serves_high_priority() {
         Some("1"),
         "preemption 503 must carry Retry-After: 1"
     );
-    // The local 503 from `PreemptionGuard` carries no permit. The victim has already
-    // released its slot by the time we drain the body.
     let _ = body_json(bulk_resp).await;
 
-    // Wait for the interactive request to hold the slot before releasing the gate.
     wait_arrivals(&gate, 1).await;
     gate.release();
 
@@ -406,8 +387,6 @@ async fn preemption_evicts_bulk_and_serves_high_priority() {
     ctx.shutdown().await;
 }
 
-/// With `default_max_class = default`, clamp an anonymous request for System to Default
-/// before checking whether it can preempt Bulk.
 #[expect(
     clippy::disallowed_methods,
     reason = "test infra: holds a request open in a spawned task"
@@ -471,7 +450,6 @@ async fn tenant_clamp_strips_system_header_of_preemption_power() {
 #[serial]
 async fn slot_frees_after_response_drains() {
     let mut yaml = SchedulerYaml::base();
-    // With one slot, a leak would send the second request to the queue and quickly yield a 503.
     yaml.default.queue_size = 1;
     yaml.default.queue_timeout_secs = 2;
     let yaml_file = write_scheduler_yaml(&yaml);
@@ -495,13 +473,10 @@ async fn slot_frees_after_response_drains() {
     ctx.shutdown().await;
 }
 
-/// Interactive reserves the only slot. With no Interactive traffic or slot release, only
-/// the dispatcher's periodic starvation override can admit the queued Bulk request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn starvation_override_promotes_aged_bulk_request() {
     let mut yaml = SchedulerYaml::base();
-    // Reservations may equal capacity without triggering legacy admission.
     yaml.interactive.reserved_floor = 1;
     yaml.bulk.starvation_threshold_secs = 1;
     yaml.bulk.queue_size = 4;

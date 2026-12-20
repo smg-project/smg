@@ -1,25 +1,5 @@
-//! Each waiting ticket reserves a turn on its pools. Arrivals take none.
-//! At the pick, a booking puts the ticket's estimate or the arrival's part
-//! on the selected workers before giving back any turn. A dispatch replaces
-//! the estimate with the actual charge. Giving up releases the unsent part.
-//!
-//! A single uses its seed as the booking key and a pair uses its lease.
-//! Each pool can end its part once. A count-only hold at the whole share
-//! reads the latch and keeps no booking.
-//!
-//! **What the limits charged** a request stands beside its booking, under
-//! the same key and the same lock, where a limit of tokens took its part
-//! ([`Admitted::charged`]). The end of the side that states the request's
-//! tokens takes it, once: a single's one side, a pair's decode
-//! ([`Admitted::settled`]). A word that gives that side up takes it too,
-//! untrued ([`Admitted::given_up`]), and so does a prefill's last word
-//! whose decode never went ([`Admitted::never_went`]). A decode call that
-//! takes no decode leaves its pair's decode chosen again, and the word
-//! with it ([`Admitted::decode_given_up`]). So the word ends with the
-//! last word of its request's lease, and the table holds one for each
-//! request that is out under a limit of tokens. A request that is charged
-//! and issued no lease leaves none. A document that states no limit of
-//! tokens keeps none, and its bookings stand as they did.
+//! Each waiting ticket reserves a turn on its pools; arrivals take none, and a booking puts the
+//! part on the picked workers before any turn is given back.
 
 use std::{
     collections::hash_map::{Entry, OccupiedEntry},
@@ -55,9 +35,6 @@ use crate::{
     tracking::lease::{Lease, Outcome, Side, TransportClass},
 };
 
-/// The encoders' pool among the pools of a request's road
-/// ([`LoadLimits::ENCODERS`]): the road of a request with an item holds it
-/// beside its pair's two. No part is booked on it.
 pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
 
 /// Shared across the gateway's documents. Zero is available, a room number
@@ -80,12 +57,10 @@ impl FirstPass {
 }
 
 impl LoadLimits {
-    /// What the admission's document says of the requests it holds.
     pub(crate) const fn hold(&self) -> &Hold {
         &self.hold
     }
 
-    /// Pass an arrival with one read once the share is known.
     #[inline(always)]
     pub(crate) fn open(&self) -> bool {
         self.passes(REVISION - 1)
@@ -116,7 +91,6 @@ impl LoadLimits {
         !self.before_count() || self.first.take(FirstPass::USED)
     }
 
-    /// Taking up a turn spends its pass. Giving it up returns the pass instead.
     pub(crate) fn took_first_turn(&self) {
         if self.before_count() {
             self.first.finish(self.number, true);
@@ -133,25 +107,10 @@ impl LoadLimits {
         }
     }
 
-    /// Whether a pool the load limits read holds no worker at all: its lists
-    /// stand empty, or the last one that stood did. A pool whose workers
-    /// stand and are not counted, their reports stale, is staffed. So is
-    /// a pool between two lists of its host, by the count its last list
-    /// left ([`Self::unlisted`]). The file of tickets asks this word, of a
-    /// pair's two pools alone: the encoders' pool gives no ticket its
-    /// turn.
     pub(crate) fn unstaffed(&self) -> bool {
         self.unstaffed_on(FIRST | DECODES)
     }
 
-    /// [`Self::unstaffed`] of the pools of `road`, a request's own. A
-    /// request passes at a pool with no worker since its decision sheds it
-    /// there, and a pool off its road sheds it nowhere. A request with no
-    /// item needs no encoder: the encoders' pool is of the road of a
-    /// request with an item alone ([`ENCODERS`]). So under a model with no
-    /// encoder a request with an item passes to the decision that sheds it.
-    /// One with no item is judged by its pair's load limits: a load limit
-    /// of the encoders counts no sends, so it holds no queue.
     pub(crate) fn unstaffed_on(&self, road: u8) -> bool {
         let required = road & self.filtered_pools;
         self.members.iter().enumerate().any(|(pool, members)| {
@@ -177,7 +136,6 @@ impl LoadLimits {
             if self.queue_pools & (1 << pool) == 0 {
                 continue;
             }
-            // The word is taken by the call that reads it set.
             if members.load(Relaxed) & UNLISTED != 0 {
                 said |= members.fetch_and(!UNLISTED, Relaxed) & UNLISTED != 0;
             }
@@ -185,44 +143,16 @@ impl LoadLimits {
         said
     }
 
-    /// The load limits' number, which no other load limits of the process have.
     pub(crate) const fn number(&self) -> u64 {
         self.number
     }
 
-    /// Whether a part weighs on a worker: a load limit's sum names a
-    /// `sent.` term, the load limit's own among them ([`Self::sized`]).
-    /// Where none does, a part adds nothing to any worker's load, and no
-    /// count of sends ends it: the admission keeps no part past its turn.
     pub(crate) const fn prices_sends(&self) -> bool {
         self.queue_pools != 0
     }
 
-    /// Takes a turn for one waiting request on the pools of `pools`, where
-    /// every pool that counts sends has a worker with room for the
-    /// request's band beyond the turns out: the answer is whether the turn
-    /// stands. A ticket's turn alone counts so: an arrival passes by the
-    /// latch's read of the same counts, and writes none ([`Self::open`]).
-    /// The turn stands until the request's placing call picks its
-    /// workers, where its part goes on them ([`Admitted::record`]), or
-    /// gives the request up ([`Self::unbook`]). So one waiting request
-    /// goes for each worker that has room, and the next when that one has
-    /// been placed.
-    ///
-    /// The turn counts first on the pools of the request's road, and is
-    /// judged behind its own count: two tickets that are woken together
-    /// never take the one worker that has room. A turn that does not stand is
-    /// taken back, and the latch is set by the counts as they stand behind
-    /// that ([`Self::latched`]): another turn may have ended between this
-    /// turn's count and its taking back, and a close written blind would
-    /// stand over a worker with room. A turn that stands closes the levels
-    /// that its own count closes: the next request then reads the latch
-    /// alone.
-    ///
-    /// The part's type states the level of its band ([`Booked::level`]): a
-    /// band under a reserve reads the workers that have room under its own
-    /// share of each limit. No number of the part is read: a worker under
-    /// its limit takes the next request whatever its size.
+    /// The turn is counted before it is judged, so two tickets woken together never take the one
+    /// worker with room; a failed turn sets the latch from the counts as they stand, never blind.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
         let level = part.level();
         let enforced = self.enforced_queue_pools();
@@ -238,8 +168,6 @@ impl LoadLimits {
             } else {
                 room.turns_out.fetch_add(1, SeqCst)
             };
-            // A case's step runs here, between a turn's count and its
-            // judgment.
             #[cfg(test)]
             super::tests::run_the_set_step();
             let unbooking = self.unbooking_closed();
@@ -265,15 +193,6 @@ impl LoadLimits {
         stands
     }
 
-    /// Whether a turn would stand for a request of the part's band now
-    /// ([`Self::book`]), with no count written: the look that a turn takes
-    /// at a ticket which may pass an earlier one, and the look by which an
-    /// arrival passes at the file of tickets. The answer is a look:
-    /// another request may take the worker ahead of the turn that
-    /// follows, and that turn is judged again.
-    ///
-    /// Out of line: the turn of a band whose order is not `fifo` asks it,
-    /// and an arrival that the latch sent to the file.
     #[inline(never)]
     pub(crate) fn candidate(&self, part: impl Booked) -> bool {
         if self.waiting_for_count() {
@@ -300,12 +219,19 @@ impl LoadLimits {
     /// and an order that waits is owed a wake ([`Self::owe`]): its next
     /// ticket may take the turn.
     pub(crate) fn unbook(&self, pools: u8) {
+        if self.unbook_quiet(pools) {
+            self.owe();
+        }
+    }
+
+    /// [`Self::unbook`] without setting the shared `owes` flag. Returns whether a turn was released.
+    pub(crate) fn unbook_quiet(&self, pools: u8) -> bool {
         if self.before_count() {
             self.first.finish(self.number, false);
         }
         let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
         if on == 0 {
-            return;
+            return false;
         }
         for (pool, room) in self.pools.iter().enumerate() {
             if on & (1 << pool) != 0 {
@@ -315,33 +241,26 @@ impl LoadLimits {
         if self.latch.load(SeqCst) & self.hold.entries.every_level() != 0 {
             self.latched();
         }
-        self.owe();
+        true
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.latch.load(SeqCst) & WAITS != 0
     }
 }
 
-/// The tightest sizing rule for one turn. The full look still checks the
-/// ticket against every rule on the same worker.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Measure {
-    /// The room the load limit has for a part of the turn's band, in the
-    /// unit of its sum.
     pub(crate) room: f64,
-    /// The smallest whole ceiling among workers with room.
     pub(crate) whole: f64,
-    /// What one request adds to the load limit's sum (`sent.requests`).
     pub(crate) request: f64,
-    /// What a token of a prompt adds (`sent.tokens`).
     pub(crate) token: f64,
-    /// What a token left to prefill adds (`sent.uncached_tokens`).
     pub(crate) uncached: f64,
-    /// The bit of the pool the load limit reads: a part that books
-    /// nothing on that pool adds nothing to it.
     pub(crate) pool: u8,
 }
 
 impl Measure {
-    /// No limit sizes a request: every part leaves the same, and the
-    /// earliest candidate goes.
     pub(crate) const NONE: Self = Self {
         room: 0.0,
         whole: 0.0,
@@ -351,39 +270,22 @@ impl Measure {
         pool: 0,
     };
 
-    /// No worker has room for the turn's band: no part fits, whatever it
-    /// asks, and a pass that fits its tickets ends at it ([`Self::full`]).
     pub(crate) const FULL: Self = Self {
         pool: u8::MAX,
         ..Self::NONE
     };
 
-    /// What a sum of the judgment may be off by, as a share of the load
-    /// limit's whole ceiling and the part: far over what its few additions
-    /// round by, and far under any part.
+    /// What a sum of the judgment may be off by, as a share of the whole ceiling and the part: far
+    /// over what its additions round by, far under any part.
     const ROUNDING: f64 = 1e-9;
 
-    /// Whether the measure load limit stands at its band's ceiling, or
-    /// over it. The judgment then holds no part of that band, whatever
-    /// the part asks ([`LoadLimits::candidate`]): a turn that reads such
-    /// a measure has no candidate. Never so where no load limit is the
-    /// measure ([`Self::NONE`]).
     #[inline(always)]
     pub(crate) fn full(&self) -> bool {
         self.pool != 0 && self.room <= 0.0
     }
 
-    /// The room that `part`, booked on `pools`, would leave on the
-    /// measure: its room less what the part adds there, as the part's
-    /// booking counts it ([`Left`]). A part over the load limit's whole
-    /// ceiling books where the load limit stands low enough
-    /// ([`LoadLimits::book`]): it leaves none, whatever the room reads.
-    ///
-    /// None where the part cannot fit there: it asks more than the room,
-    /// and no more than the whole ceiling. A room that sizes its requests
-    /// holds such a part nowhere, so its ticket needs no look. A part
-    /// within a rounding of either bound is left to the look, and leaves
-    /// none where it fits.
+    /// None where the part cannot fit there; a part within a rounding of either bound leaves none
+    /// where it fits.
     #[inline(always)]
     pub(crate) fn left_by(&self, part: Part, pools: u8) -> Option<f64> {
         let asked = if pools & self.pool == 0 {
@@ -402,19 +304,9 @@ impl Measure {
     }
 }
 
-/// A part as the load limits take a turn for it ([`LoadLimits::book`]):
-/// its numbers, and the level of its band. The level is the part's type,
-/// which its caller states in its source ([`Under`]): a part as it stands
-/// is of a band that no reserve lies over. So the turn of a request under
-/// an admission that reserves nothing holds no instruction of a level.
 pub(crate) trait Booked: Copy {
-    /// The part's numbers.
     fn whole(self) -> Part;
 
-    /// How many entries reserve room over the part's band
-    /// ([`super::BandEntries::level_of`]). None for a part that states no level
-    /// ([`Under`]): a worker has room for it under each load limit's whole
-    /// mark.
     #[inline(always)]
     fn level(self) -> usize {
         0
@@ -422,10 +314,8 @@ pub(crate) trait Booked: Copy {
 }
 
 impl LoadLimits {
-    /// Whether the worker of `load` takes `part` now. Where `steady`, it
-    /// says yes only of a worker no restate moved inside the reads: a
-    /// restate under way holds its sends in neither the tally nor what it
-    /// states.
+    /// Where `steady`, it says yes only of a worker no restate moved inside the reads: a restate
+    /// under way holds its sends in neither the tally nor what it states.
     fn takes(
         &self,
         load: &WorkerLoad,
@@ -456,8 +346,6 @@ impl LoadLimits {
         takes && (!steady || load.restating.load(SeqCst) == turn)
     }
 
-    /// What `part` adds on a worker of `pool`: one request, its tokens, and
-    /// on the first pool of sized load limits its tokens left to prefill.
     pub(super) fn counted(&self, pool: usize, part: Part) -> (i64, i64, i64) {
         let left = if pool == 0 && self.sized() {
             i64::from(Left(part).whole().uncached)
@@ -467,8 +355,6 @@ impl LoadLimits {
         one(part, left)
     }
 
-    /// Only skip tickets that cannot fit on any worker. Keep the largest
-    /// room on this rule and leave oversized parts to the full look.
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
         let members = self.pools.get(rule.pool)?.sizing.as_ref()?.lock();
         let mut whole = f64::INFINITY;
@@ -520,7 +406,6 @@ impl LoadLimits {
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
     }
 
-    /// A ticket must fit one worker under all limits that count sends.
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
@@ -530,9 +415,6 @@ impl LoadLimits {
                 .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))
     }
 
-    /// Whether a member of `pool` takes `part` of `level` now: true of a
-    /// pool whose members no sized order consults. Where `steady`, a member
-    /// that a restate moved inside the reads takes nothing ([`Self::takes`]).
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), steady: bool) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
@@ -550,15 +432,8 @@ impl Booked for Part {
     }
 }
 
-/// A part of load limits that read the tokens left to prefill
-/// ([`LoadLimits::sized`]): its own number of those tokens goes on its
-/// worker with it, and comes off with it.
-///
-/// A part that states none of those tokens beside its prompt's was sized
-/// by load limits of another term: a ticket's, kept across a pushed document.
-/// It counts at its whole prompt here, as a request with no estimate
-/// does. No part that such load limits sized states so, since the floor of
-/// their count is above zero ([`LoadLimits::left`]).
+/// A part that states zero tokens left to prefill counts at its whole prompt here, as a request
+/// with no estimate does.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Left(pub(crate) Part);
 
@@ -571,17 +446,9 @@ impl Booked for Left {
     }
 }
 
-/// A part of a band that `level` entries lie over, under an
-/// admission whose entries reserve room (`reserved_share`): a worker has
-/// room for it under the band's own mark on each load limit
-/// ([`super::BandEntries::ceiling_of`]). The level is the part's type: the turn
-/// of a part under an admission that reserves nothing holds no instruction
-/// of a level.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Under<B> {
-    /// The part, as its load limits count it.
     pub(crate) part: B,
-    /// The level of its band ([`super::BandEntries::level_of`]).
     pub(crate) level: usize,
 }
 
@@ -597,8 +464,6 @@ impl<B: Booked> Booked for Under<B> {
     }
 }
 
-/// How many locks the bookings stand under: a request takes the one of
-/// its key.
 const SHARDS: usize = 16;
 
 /// One request whose part stands on the workers that its placing call
@@ -608,9 +473,8 @@ const SHARDS: usize = 16;
 /// side ([`Admitted::asked_by_call`]).
 #[derive(Debug)]
 struct Booking {
-    /// The member that the part stands on in the first pool and in the
-    /// decodes' ([`Since`]): `None` where no load limit counts the picked
-    /// worker there, and where the part was never put on that pool.
+    /// `None` where no load limit counts the picked worker there, and where the part was never put
+    /// on that pool.
     on: [Option<Arc<Since>>; 2],
     part: Part,
     /// The tokens of the part left to prefill, as the first pool's member
@@ -629,8 +493,6 @@ struct Booking {
 }
 
 impl Booking {
-    /// The tokens left to prefill that the member of `pool` counts of the
-    /// part: the first pool's load limits alone name that term.
     const fn left_in(&self, pool: usize) -> i64 {
         if pool == 0 {
             self.left
@@ -639,11 +501,6 @@ impl Booking {
         }
     }
 
-    /// Puts the part on the member that a pick of `named` stands on in
-    /// the pool at `pool`, as `senders` names that worker's members, and
-    /// keeps the member: the worker is judged by the part
-    /// ([`Since::picked`]). Nothing where no load limit counts the worker
-    /// there.
     #[inline(always)]
     fn put(
         &mut self,
@@ -661,8 +518,6 @@ impl Booking {
         }
     }
 
-    /// The part stands on its workers in `pools` from here, with no test:
-    /// each is judged by it ([`Since::picked`]).
     fn stands(&mut self, pools: u8) {
         self.pools |= pools;
         for (pool, member) in self.on.iter().enumerate() {
@@ -674,9 +529,6 @@ impl Booking {
         }
     }
 
-    /// The part comes off the workers it stands on in those of `pools`
-    /// where it still stands, with no send: each is judged again
-    /// ([`Since::unpicked`]).
     fn ends(&mut self, pools: u8) {
         let ending = self.pools & pools;
         self.pools &= !pools;
@@ -778,24 +630,20 @@ impl Booking {
 /// the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
-    /// A request's seed: a single request's, and under a controller each
-    /// request's until its lease is filed.
     Seed(u64),
-    /// The number of a request's lease: a pair's, and under a controller
-    /// each request's from its filing on.
     Lease(u64),
 }
+
+/// A booking as a word names it apart from its lease: the lease's generation, whose document
+/// keeps the booking, and the booking's key in that document's table.
+pub(crate) type BookingKey = (u64, Key);
 
 /// The pool of a plan's one list, and of a pair's prefills, as a booking
 /// on an admission's load limits names its pools: the pool a single's word or a
 /// prefill's ends a booking on.
 pub(crate) const FIRST_POOL: u8 = 1;
-/// The pool of a pair's decodes: the pool a decode's word ends a booking
-/// on.
 pub(crate) const DECODE_POOL: u8 = 2;
 
-/// The pool a booking ends on at the dispatch of `side`: none at an
-/// encode side's, which books none.
 pub(crate) const fn pool_of(side: Side) -> u8 {
     match side {
         Side::Single | Side::Prefill => FIRST_POOL,
@@ -822,14 +670,6 @@ pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
-/// The key an admission keeps what the limits charged a request under,
-/// whatever its pick bears: the key of its booking ([`booked`]), which no
-/// word of the pick says for a charge. `None` for a decision that picked
-/// no worker: nothing stands for it.
-///
-/// A function of its own beside [`booked`], which stands as it did: a
-/// lease's word under a document that states no limit of tokens runs no
-/// line of this one.
 pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
     let pick = decision.pick()?;
     Some(match lease.side {
@@ -838,8 +678,6 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
-/// One lock protects bookings and token charges by request key. Separate maps
-/// keep charge data out of bookings when no token limit applies.
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
@@ -847,11 +685,7 @@ struct Standing {
     /// A chosen decode awaits issue ([`Admitted::stands_chosen`]). The prefill's end or
     /// release drops the pair's charge only while it is here ([`Admitted::never_went`]).
     chosen: FxHashMap<Key, Charged>,
-    /// A call may give up the decode it issued ([`Admitted::asked`]). [`Admitted::decode_given_up`]
-    /// restores the charge to `chosen` only if the pair's next event releases that side alone.
     asked: FxHashMap<Key, Charged>,
-    /// The controller tracks leases by number for requests an arrival may evict
-    /// ([`Admitted::keep_out`]). Without that right the map stays empty.
     #[cfg(feature = "controller")]
     outs: FxHashMap<u64, OfLease>,
 }
@@ -902,34 +736,26 @@ impl Bookings {
 }
 
 impl Admitted {
-    /// Whether any admission keeps a booking ([`Hold::keeps`]). Each lease release checks this flag
-    /// before ending a booking.
     #[inline(always)]
     pub(crate) const fn holds(&self) -> bool {
         self.keeps
     }
 
-    /// Whether any admission holds requests ([`Hold::enforce`]).
     #[cfg(feature = "follower")]
     pub(crate) fn enforces(&self) -> bool {
         self.admissions.iter().any(|of| of.hold.enforce)
     }
 
-    /// Whether an admission of the document may put a placed request out:
-    /// a queue of its scheduler states the right
-    /// ([`super::BandEntries::puts_out`]).
     pub(crate) fn puts_out(&self) -> bool {
         self.admissions.iter().any(|of| of.hold.entries.puts_out())
     }
 
-    /// Keeps a controller's offer or listing until the lease's next word.
     #[cfg(feature = "controller")]
     pub(crate) fn keep_out(&self, lease: u64, kept: OfLease) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
         standing.outs.insert(lease, kept);
     }
 
-    /// Takes the offer or listing, if any, under this document.
     #[cfg(feature = "controller")]
     pub(crate) fn take_out(&self, lease: u64) -> Option<OfLease> {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
@@ -939,7 +765,6 @@ impl Admitted {
         standing.outs.remove(&lease)
     }
 
-    /// A decode call was counted, or one side ended while the other remained live.
     #[cfg(feature = "controller")]
     pub(crate) fn counted_side(&self, lease: u64, side: Side, tokens: Option<(u32, u32)>) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
@@ -952,10 +777,7 @@ impl Admitted {
         }
     }
 
-    /// The bands that the document's admissions which keep a booking hold
-    /// ([`Hold::keeps`]), as one range over each one's, both ends
-    /// inclusive: `None` where no admission keeps one. A request of a band
-    /// outside the range books on none of them.
+    /// Both ends inclusive; `None` where no admission keeps one.
     pub(crate) fn held_bands(&self) -> Option<(i32, i32)> {
         let holding = self.admissions.iter().filter(|of| of.hold.keeps());
         let bands = holding.map(|of| of.bands);
@@ -981,12 +803,6 @@ impl Admitted {
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
 
-    /// Puts `part` on the workers that `picked` names in `pools` of
-    /// `load_limits`: the first pool's on the pick's own worker, and the
-    /// decodes' on its pair's decode. A worker that no load limit counts
-    /// there bears nothing. Load limits that read the tokens left to
-    /// prefill take the part's own number of them on the first pool, and
-    /// its whole prompt where it states none ([`Left`]).
     #[inline(always)]
     fn put_on(
         &self,
@@ -1009,7 +825,6 @@ impl Admitted {
             asked: false,
             in_flight: None,
         };
-        // One read of the table of senders serves both pools.
         let senders = self.senders.load();
         if pools & FIRST_POOL != 0 {
             booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
@@ -1021,13 +836,6 @@ impl Admitted {
         booking
     }
 
-    /// The members that a part placed on `picked` stands on in `pools` of
-    /// `load_limits`: the first pool's is the pick's own worker, and the
-    /// decodes' its pair's decode. `None` for a worker that no load limit
-    /// counts there, and for a pool outside `pools`. The entry of a
-    /// request that an arrival may put out keeps them
-    /// ([`Self::list_placed`]). A booking finds its own
-    /// ([`Self::put_on`]).
     pub(super) fn members_of(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -1049,17 +857,8 @@ impl Admitted {
         [first, second]
     }
 
-    /// The send of the side whose pool is `pool` was counted on the rank
-    /// that `went` names, for the request booked under `key`: whether its
-    /// part stood on that worker, and so stands among the worker's sends
-    /// from here ([`Since::went`]). Where it did not, the caller counts
-    /// the send on its worker. Where it did, and other load limits count
-    /// that worker too, each of their members takes the send as `sent`
-    /// states it, as it takes a send that no pick put on its worker
-    /// ([`Self::sent_beside`]): the booked part stood on one member alone.
-    /// That member takes the send as `sent` states it too: its whole
-    /// prompt, and what its worker holds of that. The record's pool ends
-    /// either way, as at [`Self::unbook`].
+    /// Returns whether the part stood on `went`; where it did not, the caller counts the send on
+    /// its worker.
     pub(crate) fn sent_booked(
         &self,
         key: Key,
@@ -1097,7 +896,7 @@ impl Admitted {
     /// Ends the booking under `key` on those of `pools` it still books:
     /// its part leaves their load limits. A pool ends once, whatever word says
     /// it again, and a key that keeps no booking ends nothing: a lease of
-    /// an earlier document's engine, or a request that booked none. What
+    /// another document's engine, or a request that booked none. What
     /// the limits charged the request stands until its own end.
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
         self.end(key, pools, false);
@@ -1211,11 +1010,6 @@ impl Admitted {
         }
     }
 
-    /// Ends, on the pools `pools`, the booking of the request `held`
-    /// lends, where its pick bears the word of one
-    /// ([`booked`]): a side of the request was given up, or
-    /// left with its prefill. Out of line and cold: a release reads the
-    /// held decision here alone.
     #[cold]
     #[inline(never)]
     pub(crate) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
@@ -1287,9 +1081,7 @@ impl Admitted {
         }
     }
 
-    /// [`Self::record`] for a request that the limits charged too: its
-    /// booking and the word of its charge are kept under the key's one
-    /// lock ([`Self::charged`]). Returns `(booked, charged_stored)`.
+    /// Returns `(booked, charged_stored)`.
     pub(crate) fn record_charged(
         &self,
         key: Key,
@@ -1312,12 +1104,6 @@ impl Admitted {
         (booked, stored)
     }
 
-    /// The word kept under `key` is a pair's whose decode stands chosen:
-    /// its request sends the decode later, and nothing was issued for
-    /// that side at the pair's first decision. The word stands apart from
-    /// here until the side goes ([`Self::went`], [`Self::asked`]), and the
-    /// prefill's last word takes it where the side never did
-    /// ([`Self::never_went`]).
     pub(crate) fn stands_chosen(&self, key: Key) {
         let mut kept = self.bookings.of(key).lock();
         if let Some(word) = kept.charged.remove(&key) {
@@ -1325,10 +1111,6 @@ impl Admitted {
         }
     }
 
-    /// The chosen decode of the pair under `key` went with no decode
-    /// call: its dispatch says so. Its word stands with those of the
-    /// requests that are out from here: the decode's own end takes it
-    /// ([`Self::settled`]), and the prefill's last word leaves it.
     pub(crate) fn went(&self, key: Key) {
         let mut kept = self.bookings.of(key).lock();
         if let Some(word) = kept.chosen.remove(&key) {
@@ -1336,13 +1118,6 @@ impl Admitted {
         }
     }
 
-    /// A decode call issued the chosen decode of the pair under `key`.
-    /// The call may take no decode: it then gives the side up by name,
-    /// and the pair stands as before the call, its decode chosen again
-    /// ([`Self::decode_given_up`]). So the word waits apart for the pair's
-    /// next word. The decode's own end takes it there
-    /// ([`Self::settled`]), and the prefill's last word puts it with those
-    /// of the requests that are out ([`Self::never_went`]).
     pub(crate) fn asked(&self, key: Key) {
         let mut kept = self.bookings.of(key).lock();
         if let Some(word) = kept.chosen.remove(&key) {
@@ -1350,13 +1125,6 @@ impl Admitted {
         }
     }
 
-    /// The prefill of the pair that `held` lends said its last word, its
-    /// end or its release. A decode that never went leaves with it: one
-    /// that still stood chosen, and one its host gave up by name, of which
-    /// no word was said. The word of such a pair's charge ends here,
-    /// untrued. A decode that went keeps the word for its own end: one
-    /// that a decode call issued is out from here, whatever the call's
-    /// host does with it.
     #[cold]
     #[inline(never)]
     pub(crate) fn never_went(&self, held: &HeldDecision<'_>) {
@@ -1365,11 +1133,6 @@ impl Admitted {
         }
     }
 
-    /// [`Self::never_went`] by the key that the word stands under: the
-    /// pair's prefill said its last word, and the word of a pair whose
-    /// decode never went ends here, untrued. A controller's file tells a
-    /// lease's words under no seed, so it names the key itself: the
-    /// number of the pair's lease.
     pub(crate) fn never_went_under(&self, key: Key) {
         let mut kept = self.bookings.of(key).lock();
         kept.chosen.remove(&key);
@@ -1378,14 +1141,6 @@ impl Admitted {
         }
     }
 
-    /// The decode of the pair that `held` lends was given up alone, by
-    /// name, ahead of its send. Where a decode call issued the side and no
-    /// other word of the pair came since, the release may be that call's
-    /// own, of a side it could send to nobody: the decode stands chosen
-    /// again, and the word with it ([`Self::stands_chosen`]). The pair's
-    /// prefill has its last word still to say there, since a decode call
-    /// asks behind a prefill that is held. Any other decode that is given
-    /// up ends the word of its pair's charge, untrued.
     #[cold]
     #[inline(never)]
     pub(crate) fn decode_given_up(&self, held: &HeldDecision<'_>) {
@@ -1394,11 +1149,6 @@ impl Admitted {
         }
     }
 
-    /// [`Self::decode_given_up`] by the key that the word stands under:
-    /// the pair's decode was given up alone, ahead of its send. A word
-    /// that waits behind a decode call stands chosen again, and any other
-    /// ends untrued. A controller names the pair's lease number when its
-    /// file reports the decode's release, including an issue taken back.
     pub(crate) fn decode_given_up_under(&self, key: Key) {
         let mut kept = self.bookings.of(key).lock();
         match kept.asked.remove(&key) {
@@ -1411,13 +1161,6 @@ impl Admitted {
         }
     }
 
-    /// The side that states the tokens of the request `held` lends was
-    /// given up with no outcome: a single's one side, or a pair's two
-    /// sides in one word. The word of the request's charge ends here,
-    /// untrued, wherever it stands: a request that is given up keeps its
-    /// charge. A part of it that was charged as cached by an estimate
-    /// moves to the uncached budget, at the instant `now` reads
-    /// ([`Self::untrued`]).
     #[cold]
     #[inline(never)]
     pub(crate) fn given_up(&self, held: &HeldDecision<'_>, now: impl FnOnce() -> u64) {
@@ -1426,8 +1169,6 @@ impl Admitted {
         }
     }
 
-    /// Removes any stored charge under `key` and applies the untrued
-    /// estimated-cache budget correction ([`Self::untrued`]).
     #[cold]
     #[inline(never)]
     pub(crate) fn give_up_key(&self, key: Key, now: impl FnOnce() -> u64) {
@@ -1436,12 +1177,8 @@ impl Admitted {
         }
     }
 
-    /// [`Self::given_up`] by the key that the word stands under: the word
-    /// of a request's charge ends untrued, wherever it stands. A
-    /// controller's file tells a lease's words under no seed, so it names
-    /// the key itself: the number of the lease that it filed. The answer
-    /// is the word that stood with the requests that are out: a single's,
-    /// which alone may hold an estimate, and never does at a controller.
+    /// The answer is the word that stood with the requests that are out: a single's, which alone
+    /// may hold an estimate, and never does at a controller.
     pub(crate) fn given_up_under(&self, key: Key) -> Option<Charged> {
         let mut kept = self.bookings.of(key).lock();
         kept.chosen.remove(&key);
@@ -1449,12 +1186,6 @@ impl Admitted {
         kept.charged.remove(&key)
     }
 
-    /// The limits' part of a word that ends untrued, `charged`: an end
-    /// that failed, and a request that is given up. The part that its
-    /// decision charged as cached by an estimate moves to the uncached
-    /// budget ([`limits::untrued`]): no count confirmed it, and a retry or
-    /// a later ask of the request is handed no word of it. Out of line: a
-    /// good end runs none of it.
     #[cold]
     #[inline(never)]
     pub(crate) fn untrued(&self, charged: Charged, now: impl FnOnce() -> u64) {
@@ -1462,9 +1193,6 @@ impl Admitted {
         limits::untrued(limits, charged, now);
     }
 
-    /// The tokens that the charge of the single request `held` lends was
-    /// charged as cached: `None` for a request that no limit of tokens
-    /// charged. The word stays for its lease's end. Cold: only a put-out asks.
     #[cold]
     #[inline(never)]
     pub(crate) fn kept_cached(&self, held: &HeldDecision<'_>) -> Option<u32> {
@@ -1473,10 +1201,7 @@ impl Admitted {
         kept.charged.get(&key).map(Charged::cached)
     }
 
-    /// A single request's end or a pair's decode settles its token charge
-    /// once by key ([`Self::settled_under`]). The lock covers only the take,
-    /// including a charge waiting on a decode call. Read the engine clock
-    /// in microseconds only for a charge that moves.
+    /// Reads the engine clock in microseconds only for a charge that moves.
     #[inline(never)]
     pub(crate) fn settled(
         &self,
@@ -1492,17 +1217,6 @@ impl Admitted {
         }
     }
 
-    /// [`Self::settled`] by the key that the word stands under, for the
-    /// end of the side that states the request's tokens: the charge kept
-    /// under `key` is taken, once, and a good end trues its limits up by
-    /// the counts that `outcome` states. An end that failed keeps its
-    /// charge, less an estimate's part that moves to the uncached budget
-    /// ([`Self::untrued`]), and a key that keeps no word settles nothing.
-    ///
-    /// A controller's file tells a lease's words under no seed, so it
-    /// names the key itself: the number of the lease that it filed
-    /// ([`Self::charged`]). Its caller hands the end of a single's lease or
-    /// of a pair's decode.
     #[inline]
     pub(crate) fn settled_under(&self, key: Key, outcome: &Outcome, now: impl FnOnce() -> u64) {
         let taken = {
@@ -1525,18 +1239,6 @@ impl Admitted {
         }
     }
 
-    /// Moves a single booking's unsent `sent.in_flight` unit under `key` into
-    /// the primary guard that `make_guard` makes (it raises `worker.load()`),
-    /// in one change that no read of the member's live count sees half of, and
-    /// judges the worker's other `sent.in_flight` members by the guard at once.
-    ///
-    /// With `is_ahead`, answers the pairing a
-    /// [`Placed::ahead`](crate::tracking::Placed::ahead) guard keeps: a later
-    /// `ahead()` guard of a booking whose earlier one lives joins that pairing
-    /// as an extra guard, and moves nothing. A guard that pairs with no
-    /// booking (none, or one whose unit a live guard carries already) is an
-    /// extra guard: every `sent.in_flight` member of its worker is judged by
-    /// it.
     pub(crate) fn pair_primary_guard<R>(
         &self,
         key: Option<Key>,
@@ -1621,9 +1323,7 @@ impl Admitted {
         (guard, None, reopened)
     }
 
-    /// Judges each `sent.in_flight` member of `worker` but `but` by its live
-    /// count, where a guard raised it ([`Since::judged`]). Returns whether any
-    /// stale-cross revalidation cleared an overload mark and owed a wake.
+    /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.
     fn judge_in_flight(&self, worker: (WorkerId, u16), but: Option<&Arc<Since>>) -> bool {
         let mut reopened = false;
         if let Some(members) = self.senders.load().get(&worker) {
@@ -1638,10 +1338,7 @@ impl Admitted {
         reopened
     }
 
-    /// Judges each `sent.in_flight` member of `worker` again by its live
-    /// count, where a guard of the worker dropped or an unsent unit left it
-    /// ([`Since::rejudged`]): a member that reopens owes its waiting tickets a
-    /// wake, which the caller hands on.
+    /// A member that reopens owes its waiting tickets a wake, which the caller hands on.
     pub(crate) fn rejudge_in_flight(&self, worker: (WorkerId, u16)) {
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
@@ -1652,8 +1349,6 @@ impl Admitted {
         }
     }
 
-    /// The live `sent.in_flight` each member of `worker` reads now, read with
-    /// no lock held.
     #[cfg(test)]
     pub(crate) fn in_flight_of(&self, worker: (WorkerId, u16)) -> Vec<i64> {
         self.senders
@@ -1668,11 +1363,6 @@ impl Admitted {
             })
     }
 
-    /// The load limits of the admission named `name` for `model`, where the
-    /// bindings that take the model's requests at `phase` name that
-    /// admission and it holds requests: made where the model was not
-    /// asked yet, so a ticket that waits under an earlier document keeps
-    /// its place under this one.
     pub(crate) fn room(
         &self,
         engine: &Engine,

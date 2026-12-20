@@ -1,7 +1,3 @@
-//! The listeners as they bind: ephemeral ports with the health service and
-//! the admin endpoints, a listener's stated name, the refusals a bind names,
-//! and mutual TLS.
-
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -27,7 +23,6 @@ use tonic_health::pb::{health_check_response::ServingStatus, health_client::Heal
 
 use crate::{check, config, health, net::http_get, stating};
 
-/// A health check of `service` over a TLS channel built from `tls`.
 async fn health_over_tls(
     addr: SocketAddr,
     tls: ClientTlsConfig,
@@ -138,10 +133,6 @@ async fn the_listeners_serve_health_and_the_admin_endpoints_on_ephemeral_ports()
     assert_eq!(readiness.state(), State::Draining);
 }
 
-/// A listener its operator named takes the name a call states, and no
-/// step serves the call yet. The other listeners take none: a call of
-/// theirs that needs a principal is refused whatever it states. `Leader`
-/// asks for no principal on either.
 #[tokio::test]
 async fn a_listener_named_as_told_takes_the_stated_name_and_the_others_take_none() {
     let mut controller = Controller::bind(config()).await.expect("bind");
@@ -179,7 +170,6 @@ async fn a_listener_named_as_told_takes_the_stated_name_and_the_others_take_none
             .await
             .expect_err("no name is stated");
         assert_eq!(silent.code(), Code::Unauthenticated, "{silent:?}");
-        // Two names a hop joined into one value: no name.
         let joined = control
             .get_policy_spec(read(Some("operator-a,operator-b")))
             .await
@@ -268,13 +258,11 @@ async fn a_bind_refuses_by_name_before_anything_serves() {
     ));
 }
 
-/// A certificate authority minted for one test, and what it issues.
 struct Authority {
     issuer: Issuer<'static, KeyPair>,
     pem: String,
 }
 
-/// A certificate with its key, PEM.
 struct Issued {
     cert: String,
     key: String,
@@ -294,7 +282,6 @@ impl Authority {
         })
     }
 
-    /// A certificate for `localhost` and `127.0.0.1` with one purpose.
     fn issue(&self, name: &str, purpose: ExtendedKeyUsagePurpose) -> Result<Issued, rcgen::Error> {
         let key = KeyPair::generate()?;
         let mut params =
@@ -338,14 +325,10 @@ async fn mutual_tls_admits_the_authoritys_clients_and_refuses_the_rest() {
     config.listeners[0].tls = Some(Tls::of(cert.clone(), key.clone(), Some(ca)));
     config.listeners[1].tls = Some(Tls::of(cert, key, None));
     let mut controller = Controller::bind(config).await.expect("bind");
-    // A listener has one credential rule: the one that verifies its callers
-    // against a client CA takes no identity as told.
     assert_eq!(
         controller.identity_as_told("gateway"),
         Err(ConfigError::AsToldBesideClientCa("gateway".to_owned()))
     );
-    // The rule is that listener's own: the ones beside it verify no caller
-    // and are named.
     for beside in ["control", "replication"] {
         controller
             .identity_as_told(beside)

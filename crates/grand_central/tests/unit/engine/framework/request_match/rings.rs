@@ -1,8 +1,3 @@
-//! With request matching, a host that builds requests itself and lends a ring uses the model's
-//! first reachable ring profile to supply places. Distinct reachable ring profiles for the same
-//! model must agree on prefix rules or all use routing key text. The lender rejects the later
-//! profile by name. Other models may differ.
-
 use super::*;
 
 const SECOND_RING_RULE: &str = concat!(
@@ -13,7 +8,6 @@ const SECOND_RING_RULE: &str = concat!(
 #[test]
 fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_match() {
     let (heads, key) = ("prefix_hash", "consistent_hashing");
-    // A profile that cuts a prompt at another depth than the preset's.
     let deep = |mut document: PolicySpec, name: &str| {
         let profile = serde_json::json!({
             "score": [{ "consistent-hash": { "prefix_tokens": 512 } }],
@@ -23,7 +17,6 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         document.profiles.insert(name.to_owned(), profile);
         document
     };
-    // Stock stages use their own rings because requests carry no supplied places.
     let stock = StageRegistry::builtin();
     let lender = StageRegistry::builtin().lending_rings();
     let over = |catalog: &StageRegistry, bindings: &str, profiles: &[(&str, &str)]| {
@@ -63,8 +56,6 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
     let apart = deep(with_presets(one_model, &[("ring", heads)]), "zone");
     assert_eq!(lacks_in(&apart, &lender), refused("zone"));
     assert_eq!(lacks_in(&apart, &stock), None);
-    // A shadow uses the live profile's supplied place. The stock host supplies none and permits
-    // different rules here.
     let shadowed = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring",
           "shadow":"zone"},
         {"match":{"model":"m"},"profile":"first"}"#;
@@ -72,8 +63,6 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
     let other = [("ring", heads), ("zone", key)];
     assert_eq!(lent(shadowed, &other), refused("zone"));
     assert_eq!(lacks(shadowed, &other), None);
-    // Allowing overrides makes every profile count for this model. Profile naming and the
-    // placing calls below require `in-process`.
     #[cfg(feature = "in-process")]
     {
         let names = StageRegistry::builtin().naming_profiles();
@@ -86,7 +75,6 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         let other = with_presets(named, &[("ring", heads), ("zone", key)]);
         assert_eq!(lacks_in(&other, &names_lent), refused("zone"));
         assert_eq!(lacks_in(&other, &names), None);
-        // Placing calls use the deciding profile's places, allowing rules to vary by binding.
         let by_calls = StageRegistry::builtin()
             .lending_rings()
             .asking_by_placing_calls();
@@ -100,8 +88,7 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         let apart = deep(with_presets(one_model, &[("ring", heads)]), "zone");
         assert_eq!(lacks_in(&apart, &by_calls), None);
     }
-    // Each host here rejects a canary with a different rule at the canary path. Frame validation
-    // rejects a canary's own ring place earlier, even without request matching.
+    // Frame validation rejects a canary's own ring place earlier, even without request matching.
     let canary = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring",
           "canary":{"profile":"zone","percent":5}},
         {"match":{"model":"m"},"profile":"first"}"#;
@@ -125,8 +112,6 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         assert_eq!(over(&by_calls, canary, &other), by_canary, "the sum");
         assert_eq!(lacks_in(&deeper, &by_calls), by_canary, "the sum");
     }
-    // Pair and `epd` sides share one list per request. With places per deciding profile,
-    // a conflict points to the later side by name.
     const PAIRS: &str = concat!(
         "a pair's side whose profile reads a hash ring by another rule than its other ",
         "side's in a document that matches by a fact of the request"
@@ -170,8 +155,6 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         assert_eq!(lacks_in(&apart, &says), side, "{bindings}");
         assert_eq!(lacks_in(&apart, &lends), refused("zone"), "{bindings}");
     }
-    // Both sides may share a profile with two depths. It supplies no single list, so each stage
-    // uses its own ring.
     let both = |mut document: PolicySpec| {
         let profile = serde_json::json!({
             "score": [
@@ -214,7 +197,6 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
     }
 }
 
-/// Stock validation also compares bindings. Checking every profile pair per binding pair is costly.
 #[test]
 fn several_hundred_models_read_a_ring_by_a_profile_each_beside_a_request_match() {
     const MODELS: usize = 512;
@@ -256,13 +238,11 @@ fn several_hundred_models_read_a_ring_by_a_profile_each_beside_a_request_match()
     let mut last = apart;
     last[MODELS - 1] = rest(MODELS - 2, 0);
     assert_eq!(lacks(&last), refused("ring-001"));
-    // Both pairs: the name that stands first, of the pair met last.
     last[1] = rest(0, MODELS - 2);
     assert_eq!(lacks(&last), refused("ring-001"));
     assert_eq!(stated(&last), None);
 }
 
-/// With request matching, reject the later ring profile by name if either is unreachable.
 #[test]
 fn one_profile_that_reads_a_ring_stands_beside_a_request_match() {
     const SECOND: &str =
@@ -298,7 +278,6 @@ fn one_profile_that_reads_a_ring_stands_beside_a_request_match() {
     assert_eq!(lacks(&bound, &ahead), second_at("ring"));
     let twice = [by_key, ("zone", "consistent_hashing")];
     assert_eq!(lacks(&bound, &twice), second_at("zone"));
-    // A ring profile used only as a shadow still counts.
     let shadowed = format!(r#"{},"shadow":"ring"}}"#, &sized[..sized.len() - 1]);
     assert_eq!(lacks(&shadowed, &[by_heads]), None);
     assert_eq!(
@@ -314,7 +293,6 @@ fn one_profile_that_reads_a_ring_stands_beside_a_request_match() {
     assert_eq!(lacks(r#"{"profile":"first"}"#, &every), None);
 }
 
-/// With request matches, a pair or `epd` canary bars live and canary ring reads on its binding.
 #[test]
 fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named() {
     const SIDE: &str = "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request";
@@ -357,7 +335,6 @@ fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named()
         };
         let prefill = r#""prefill":"ring","decode":"third""#;
         assert_eq!(lacks(&apart(prefill)), None, "{ring}: {prefill}");
-        // Another binding's canary still allows this binding its own decode profile.
         assert_eq!(lacks(&apart(own)), None, "{ring}: {own}");
     }
 }
@@ -407,7 +384,6 @@ fn an_epd_bindings_sides_read_the_ring_beside_a_request_match() {
     }
 }
 
-/// Requests decided by a non-ring profile ignore the model's supplied head places.
 #[test]
 fn a_matched_model_is_stated_the_heads_of_its_one_ring_profile() {
     let sized = |model: &str, long: &str, rest: &str| {
@@ -471,7 +447,6 @@ fn a_matched_model_is_stated_the_key_place_of_its_one_ring_profile() {
     }
 }
 
-/// Prefill can place both sides, so it needs the decode ring's place when decode reads the ring.
 #[test]
 fn a_pairs_decode_ring_answers_for_its_own_models_prefill_ask() {
     let sized = |model: &str, sides: &str| {
@@ -504,7 +479,6 @@ fn a_pairs_decode_ring_answers_for_its_own_models_prefill_ask() {
     }
 }
 
-/// Only profiles placed by the lent ring escape block alignment. The shadow here uses its own ring.
 #[test]
 fn the_lent_ring_places_a_matched_models_one_ring_profile() {
     let lending = StageRegistry::builtin().lending_rings();

@@ -1,14 +1,3 @@
-//! The server's TLS half: the start-up check of who can read a private key
-//! file, server `rustls::ServerConfig` construction with optional inbound
-//! client-certificate authentication (mTLS), per-connection peer certificate
-//! identity extraction, and `--secrets-auto-reload` watching of server cert,
-//! key, and client CA files.
-//!
-//! The process-level rustls crypto provider and the HTTP client constructors
-//! that need it live in the worker crate (`smg_worker::connection::client_factory`),
-//! which builds the worker-directed clients; [`crate::server`] re-exports
-//! them.
-
 use std::{
     future::{pending, ready, Future, Ready},
     io,
@@ -69,20 +58,13 @@ use crate::{
     },
 };
 
-/// Verified client certificate identity extracted from the peer leaf
-/// certificate during an inbound TLS handshake and attached to every HTTP
-/// request on that connection as a request extension.
-///
 /// Never forwarded upstream as HTTP headers by default.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientCertIdentity {
     /// Subject distinguished name of the leaf certificate (`KEY=VALUE, ...`).
     pub subject: String,
-    /// URI Subject Alternative Names (for example `spiffe://...`).
     pub uri_sans: Vec<String>,
-    /// DNS Subject Alternative Names.
     pub dns_sans: Vec<String>,
-    /// SHA-256 digest of the DER-encoded leaf certificate.
     pub sha256: [u8; 32],
 }
 
@@ -137,23 +119,13 @@ impl ClientCertIdentity {
     }
 }
 
-/// Output of [`build_server_config`]: the compiled `rustls::ServerConfig`
-/// paired with its optional [`ClientCertVerifier`] so keep-alive connections
-/// can re-verify against the exact same verifier after a CA reload.
 pub(crate) struct BuiltServerConfig {
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) verifier: Option<Arc<dyn ClientCertVerifier>>,
 }
 
-/// Builds a `rustls::ServerConfig` from PEM-encoded server certificate chain,
-/// private key, and optional client CA PEM bundles.
-///
-/// When `client_ca_pems` is non-empty, builds a [`WebPkiClientVerifier`] in
-/// either [`TlsClientAuthMode::Required`] (default) or
-/// [`TlsClientAuthMode::Optional`] (`.allow_unauthenticated()`) mode, and
-/// disables TLS session resumption so client-CA rotations take effect
-/// immediately on the next handshake. TLS-only listeners (no client CAs) retain
-/// rustls's default session resumption.
+/// With client CAs, TLS session resumption is disabled so client-CA rotations take effect on the
+/// next handshake.
 pub(crate) fn build_server_config(
     cert_pem: &[u8],
     key_pem: &[u8],
@@ -234,8 +206,6 @@ pub(crate) fn build_server_config(
     })
 }
 
-/// Content digest over the server cert, private key, and client CA bundles so
-/// unchanged directory wake events do not rebuild or swap the active config.
 pub(crate) fn bundle_digest(
     cert_pem: &[u8],
     key_pem: &[u8],
@@ -254,8 +224,6 @@ pub(crate) fn bundle_digest(
     *hasher.finalize().as_bytes()
 }
 
-/// Active inbound client-certificate validation state shared between
-/// [`TlsReloader`] and [`ClientCertIdentityService`].
 pub(crate) struct ActiveClientValidation {
     digest: [u8; 32],
     verifier: Arc<dyn ClientCertVerifier>,
@@ -269,19 +237,13 @@ impl std::fmt::Debug for ActiveClientValidation {
     }
 }
 
-/// Shared handle holding the currently active client-CA digest and verifier
-/// (`None` when inbound client certificate validation is disabled).
+/// `None` when inbound client certificate validation is disabled.
 pub(crate) type ActiveValidation = Arc<ArcSwap<Option<ActiveClientValidation>>>;
 
-/// Creates an [`ActiveValidation`] initialized with `validation`.
 pub(crate) fn active_validation(validation: Option<ActiveClientValidation>) -> ActiveValidation {
     Arc::new(ArcSwap::from_pointee(validation))
 }
 
-/// BLAKE3 digest over the inbound client CA PEM bundles alone (`None` when no
-/// client CAs are configured). Used to detect client-CA rotations separately
-/// from server cert/key rotations so existing keep-alive connections are only
-/// re-verified when client trust roots change.
 pub(crate) fn client_ca_digest(client_ca_pems: &[Vec<u8>]) -> Option<[u8; 32]> {
     if client_ca_pems.is_empty() {
         return None;
@@ -295,7 +257,6 @@ pub(crate) fn client_ca_digest(client_ca_pems: &[Vec<u8>]) -> Option<[u8; 32]> {
     Some(*hasher.finalize().as_bytes())
 }
 
-/// Listener-facing TLS runtime state passed to HTTP listeners.
 #[derive(Clone)]
 pub(crate) struct ListenerTlsState {
     pub(crate) rustls_config: RustlsConfig,
@@ -363,10 +324,6 @@ pub(crate) fn build_rustls_config_from_router(
     }
 }
 
-/// Bounded fallback deadline for force-closing a stale HTTPS connection after
-/// initiating protocol-level graceful shutdown (`GOAWAY` on HTTP/2, keep-alive
-/// disable on HTTP/1.x), so a stalled or zero-window peer cannot hold the
-/// connection open indefinitely.
 const STALE_CONN_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,8 +333,6 @@ enum ShutdownSignal {
     Immediate,
 }
 
-/// Lifecycle control handle for a classic HTTPS listener served by
-/// [`prepare_https_listener`].
 #[derive(Clone)]
 pub(crate) struct HttpsListenerHandle {
     tx: watch::Sender<ShutdownSignal>,
@@ -469,8 +424,6 @@ async fn wait_stale(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Parameters for starting a classic HTTPS listener via
-/// [`prepare_https_listener`].
 pub(crate) struct HttpsListenerParams {
     pub(crate) tcp_listener: std::net::TcpListener,
     pub(crate) local_addr: SocketAddr,
@@ -494,11 +447,6 @@ struct ReadyHttpsListener {
     active_connections: Arc<AtomicUsize>,
 }
 
-/// Prepares a classic HTTPS listener backed by `hyper_util::server::conn::auto`
-/// so each connection can initiate protocol-level graceful shutdown (`GOAWAY`
-/// on HTTP/2, keep-alive disable on HTTP/1.x) when [`ClientCertIdentityService`]
-/// detects a revoked or missing client certificate after a client-CA reload,
-/// bounded by [`STALE_CONN_DRAIN_DEADLINE`].
 pub(crate) fn prepare_https_listener(
     params: HttpsListenerParams,
 ) -> io::Result<impl Future<Output = io::Result<()>> + Send> {
@@ -675,14 +623,8 @@ struct VerificationCacheEntry {
 
 type VerificationCache = Arc<ArcSwap<Option<VerificationCacheEntry>>>;
 
-/// Per-connection Tower service injected inside `axum_server::tls::TlsService`.
-/// Parses the leaf peer certificate from [`TlsInfo`] at most once per TLS
-/// connection, inserts [`ClientCertIdentity`] into each request's extensions,
-/// and re-verifies the peer chain once per client-CA digest change so add-only
-/// CA rotations (`[A] -> [A, B]`) preserve valid connections while revoked CAs
-/// (`[A, B] -> [B]`) fail closed with `421 Misdirected Request` and initiate
-/// protocol-level graceful shutdown (`GOAWAY` on HTTP/2, `Connection: close`
-/// and keep-alive disable on HTTP/1.x) bounded by [`STALE_CONN_DRAIN_DEADLINE`].
+/// Re-verifies the peer chain once per client-CA digest change; revoked CAs fail closed with `421
+/// Misdirected Request` and graceful shutdown.
 #[derive(Clone, Debug)]
 struct ClientCertIdentityService<S> {
     inner: S,
@@ -719,8 +661,6 @@ fn verify_peer_against_active(
 ) -> bool {
     let peer_certs = tls_info.map_or(&[][..], |info| info.peer_certificates.as_slice());
     let Some((leaf, intermediates)) = peer_certs.split_first() else {
-        // No client certificate presented on this TLS connection:
-        // permitted only under `Optional` mode, rejected under `Required`.
         return matches!(client_auth, Some(TlsClientAuthMode::Optional));
     };
     if identity.is_none() {
@@ -802,11 +742,8 @@ where
 /// The server TLS files watched under `--secrets-auto-reload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsFiles {
-    /// Server certificate PEM file (`--tls-cert-path`).
     pub cert: PathBuf,
-    /// Server private key PEM file (`--tls-key-path`).
     pub key: PathBuf,
-    /// Inbound client CA PEM files (`--tls-client-ca-paths`).
     pub client_cas: Vec<PathBuf>,
 }
 
@@ -831,7 +768,6 @@ impl TlsFiles {
             .chain(self.client_cas.iter())
     }
 
-    /// Groups watched file names by their parent directory.
     #[cfg(test)]
     fn by_directory(&self) -> std::collections::BTreeMap<PathBuf, Vec<std::ffi::OsString>> {
         let mut dirs: std::collections::BTreeMap<PathBuf, Vec<std::ffi::OsString>> =
@@ -851,11 +787,8 @@ impl TlsFiles {
     }
 }
 
-/// Hot-reloads the server TLS certificate, private key, and optional inbound
-/// client CA bundle into a running [`RustlsConfig`] without rebinding.
-///
-/// Any read, parse, or cert/key mismatch error fails closed: the previously
-/// active [`RustlsConfig`] remains untouched.
+/// Hot-reloads the server TLS certificate, private key, and optional inbound client CA bundle into
+/// a running [`RustlsConfig`] without rebinding.
 pub struct TlsReloader {
     files: TlsFiles,
     client_auth: Option<TlsClientAuthMode>,
@@ -866,7 +799,6 @@ pub struct TlsReloader {
 }
 
 impl TlsReloader {
-    /// Creates a new reloader bound to `rustls_config` and `active_validation`.
     pub(crate) fn new(
         files: TlsFiles,
         client_auth: Option<TlsClientAuthMode>,
@@ -889,12 +821,8 @@ impl TlsReloader {
         self.files.names()
     }
 
-    /// Re-reads the server cert, private key, and client CA files from disk
-    /// and swaps the active [`RustlsConfig`] if their contents changed.
-    ///
-    /// Returns `Ok(true)` if a new configuration was swapped in, `Ok(false)`
-    /// if the file contents were unchanged, or `Err(reason)` if reading or
-    /// parsing failed (leaving the previous configuration active).
+    /// Returns `Ok(true)` if a new configuration was swapped in, `Ok(false)` if unchanged, or `Err`
+    /// leaving the previous configuration active.
     pub fn reload(&self) -> Result<bool, String> {
         let _turn = self.turn.lock();
         let cert_pem = std::fs::read(&self.files.cert).map_err(|e| {
@@ -932,13 +860,8 @@ impl TlsReloader {
             config: new_config,
             verifier: new_verifier,
         } = build_server_config(&cert_pem, &key_pem, &client_ca_pems, self.client_auth)?;
-        // Publish `active_validation` BEFORE reloading `rustls_config`:
-        // - Add-only (`[A] -> [A, B]`): new `B` clients cannot complete a TLS
-        //   handshake until `rustls_config` swaps, by which time
-        //   `active_validation` already trusts `B` (preventing spurious 421s).
-        // - Removal (`[A, B] -> [B]`) or swap (`[A] -> [B]`): every request
-        //   from an `A` client is immediately rejected against `[B]` even if
-        //   its handshake raced before `rustls_config` swapped.
+        // Publish `active_validation` before reloading `rustls_config`, so added CAs cause no
+        // spurious 421s and removed CAs reject clients whose handshake raced the swap.
         let new_ca_digest = client_ca_digest(&client_ca_pems);
         let current_ca_digest = (**self.active_validation.load()).as_ref().map(|v| v.digest);
         if current_ca_digest != new_ca_digest {
@@ -953,7 +876,6 @@ impl TlsReloader {
         Ok(true)
     }
 
-    /// Runs one TLS reload off the async executor threads and logs its outcome.
     pub(crate) async fn reload_logged(self: Arc<Self>) -> Option<Result<bool, String>> {
         let span = tracing::Span::current();
         let files = self.files.count();
@@ -984,13 +906,6 @@ impl TlsReloader {
     }
 
     /// Starts watching the server TLS files under `--secrets-auto-reload`.
-    ///
-    /// Shares the directory-watching loop with [`crate::secrets::SecretReloader::start_watching`]
-    /// and [`crate::worker_tls_reload::WorkerTlsReloader::start_watching`]: watches each
-    /// file's parent directory and resolved symlink target directory (handling
-    /// atomic renames, symlink target updates, transient target unlinks, and
-    /// Kubernetes `..data` symlink swaps), settles event bursts, recovers lost
-    /// directories, and fails startup if a directory cannot be watched.
     pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
         let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
         spawn_file_watch_loop(paths, "TLS files", move || {
@@ -1002,14 +917,8 @@ impl TlsReloader {
     }
 }
 
-/// The permission bits of a private key file at `path` when more of the
-/// system than its owner can read or write it (`Some(0o644)` for a 0644
-/// file); `None` when the file is private enough, cannot be read (the loader
-/// reports that), or the platform has no Unix modes. A file the gateway owns
-/// is private only without group and other bits; a file another user owns
-/// (a secret volume with a group, a `root:ssl-cert` key) may be readable by
-/// the gateway's group, since that is how the gateway reads it at all, but
-/// not writable by it and not open to others (see [`shared_mode`]).
+/// A file another user owns may be readable by the gateway's group, since that is how the gateway
+/// reads it, but not group-writable or open to others.
 fn shared_private_key_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -1025,21 +934,13 @@ fn shared_private_key_mode(path: &Path) -> Option<u32> {
     }
 }
 
-/// Whether `mode` leaves a private key file open to more than its owner:
-/// any group or other bit on a file the gateway owns (`owned`), group write
-/// or any other bit on a file another user owns (group read is how the
-/// gateway reads such a file). Answers the mode when it does.
 #[cfg_attr(not(unix), expect(dead_code, reason = "only used on Unix"))]
 fn shared_mode(mode: u32, owned: bool) -> Option<u32> {
     let shared = if owned { 0o077 } else { 0o027 };
     (mode & shared != 0).then_some(mode)
 }
 
-/// One WARN when the private key file at `path` (the value of `flag`) is
-/// readable or writable by more than its owner (see
-/// [`shared_private_key_mode`]). The gateway still starts: a secret manager
-/// may tighten the mode after the file lands, and the operator decides. The
-/// line names the file and its mode, never its content.
+/// The gateway still starts: a secret manager may tighten the mode after the file lands.
 pub(crate) fn warn_if_private_key_is_shared(path: &Path, flag: &str) {
     if let Some(mode) = shared_private_key_mode(path) {
         warn!(

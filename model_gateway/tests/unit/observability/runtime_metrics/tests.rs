@@ -2,9 +2,6 @@ use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 
 use super::*;
 
-/// Run `f` with a real Prometheus recorder installed thread-locally
-/// (the same recorder type production uses, including the canary bucket
-/// override) and return the rendered /metrics text plus `f`'s result.
 fn with_test_recorder<T>(f: impl FnOnce() -> T) -> (String, T) {
     let recorder = PrometheusBuilder::new()
         .set_buckets_for_metric(
@@ -20,8 +17,6 @@ fn with_test_recorder<T>(f: impl FnOnce() -> T) -> (String, T) {
 
 #[test]
 fn canary_measures_drift_and_counts_stall_on_blocked_runtime() {
-    // Single-threaded runtime: a task that blocks the thread stalls the
-    // event loop, so the canary's 10ms timer must fire late.
     let (rendered, drift) = with_test_recorder(|| {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -33,8 +28,6 @@ fn canary_measures_drift_and_counts_stall_on_blocked_runtime() {
                 reason = "test needs a concurrent task to block the runtime"
             )]
             tokio::spawn(async {
-                // Polled while the canary awaits its timer; blocks the
-                // only worker thread well past the 5ms stall threshold.
                 std::thread::sleep(Duration::from_millis(100));
             });
             canary_tick().await
@@ -100,7 +93,6 @@ fn busy_ratio_renders_within_bounds_under_load() {
         rt.block_on(async {
             let mut sampler = RuntimeSampler::new();
             sampler.sample(&Handle::current().metrics());
-            // Busy-spin the only worker so busy_delta approaches elapsed.
             let spin_until = Instant::now() + Duration::from_millis(20);
             while Instant::now() < spin_until {
                 tokio::task::yield_now().await;

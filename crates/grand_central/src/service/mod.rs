@@ -1,14 +1,5 @@
-//! The standalone Grand Central: its server, protocol and clients, leader
-//! election, replication to standbys and the load monitor over its
-//! workers.
-//!
-//! `worker_follower` is the task a gateway follows a controller's worker
-//! list with, and the keeper of the link a gateway asks its decisions
-//! over.
-//!
-//! `proto` is the protocol as generated, and `protocol` what its two
-//! sides write by hand over it. A build of the gateway's side (`follower`)
-//! holds both and nothing of `controller`.
+//! The standalone Grand Central: its server, protocol and clients, leader election, replication to
+//! standbys and the load monitor over its workers.
 
 #[cfg(feature = "follower")]
 pub mod client;

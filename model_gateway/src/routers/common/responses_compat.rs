@@ -1,15 +1,6 @@
-//! Adapt hosted Responses API and Codex inputs for local backends such as SGLang
-//! `/v1/responses` and the gRPC chat pipeline. External OpenAI-compatible cloud
-//! providers bypass lowering and receive the original items.
-//!
-//! - Lift tools from `additional_tools` and validated `tool_search_output` into top-level
-//!   `tools`. Omit hosted `tool_search_call` and `web_search_call` records.
-//! - Keep plaintext `agent_message` items in order as user messages with sender,
-//!   recipient and task text. Parent and peer messages must not gain system or developer
-//!   authority. Non-plaintext parts such as `encrypted_content` cause HTTP 400.
-//! - For `function_call_output` with a missing or empty call ID, keep all output parts
-//!   and any nonempty tool name and namespace in a user message.
-//! - Generate IDs for reasoning items with missing or empty IDs.
+//! Adapt hosted Responses API and Codex inputs for local backends such as SGLang `/v1/responses`
+//! and the gRPC chat pipeline. External OpenAI-compatible cloud providers bypass lowering and
+//! receive the original items.
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,8 +19,7 @@ use crate::routers::error;
 /// Codex Responses Lite groups top-level functions and custom tools here in `additional_tools`.
 const DEFAULT_FUNCTION_NAMESPACE: &str = "functions";
 
-/// Up to this many allowed entries, search per name as for a single choice. Direct
-/// comparisons beat set lookups for a few names, even at the end of a longer search.
+/// Direct comparisons beat set lookups for up to this many allowed names.
 const SEARCHED_ALLOWED_NAMES: usize = 16;
 
 pub(crate) fn format_call_id_less_tool_output_header(
@@ -76,7 +66,6 @@ pub(crate) fn lower_call_id_less_tool_output_parts(
     }
 }
 
-/// Return the offending part type on non-plaintext input so callers can reject the whole item.
 pub(crate) fn format_agent_message_text(
     author: &str,
     recipient: &str,
@@ -110,7 +99,6 @@ pub(crate) fn format_agent_message_text(
     Ok(out)
 }
 
-/// Requests that need no lowering return without allocating.
 pub(crate) fn lower_responses_request_for_local_backend(
     request: &mut ResponsesRequest,
 ) -> Result<(), Response> {
@@ -240,6 +228,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
                         )
                     },
                 )?;
+                // User role: another agent's message must not gain system or developer authority.
                 lowered_items.push(ResponseInputOutputItem::Message {
                     id: id.unwrap_or_else(|| generate_id("msg")),
                     role: "user".to_string(),
@@ -421,8 +410,6 @@ fn default_namespace_member_names(tools: &[ResponseTool]) -> impl Iterator<Item 
         .flat_map(|namespace| namespace.tools.iter().map(namespace_member_name))
 }
 
-/// Search all `functions` namespaces in one pass for long allowed lists, stopping
-/// once all requested names match. See [`SEARCHED_ALLOWED_NAMES`].
 fn default_namespace_members_among<'a, 't>(
     tools: &'t [ResponseTool],
     asked: impl Iterator<Item = &'a str>,
@@ -515,13 +502,10 @@ fn push_or_replace_tool(
     }
 }
 
-/// Index the first callable and first namespace of each name to avoid repeated scans.
-/// [`push_or_replace_tool`] preserves positions by appending or replacing without renaming.
 #[derive(Default)]
 struct ToolPositions {
     callable: HashMap<String, usize>,
     namespaces: HashMap<String, usize>,
-    /// First member per name, indexed by namespace position on redeclaration.
     members: HashMap<usize, HashMap<String, usize>>,
 }
 
@@ -549,9 +533,8 @@ impl ToolPositions {
 
 #[cfg(test)]
 thread_local! {
-    /// The names of tools and namespace members this thread read, standing and
-    /// declared alike: the work a unit test counts, with the harness running
-    /// each test on a thread of its own.
+    /// Unit tests count this per thread, relying on the harness running each test on its own
+    /// thread.
     static TOOLS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

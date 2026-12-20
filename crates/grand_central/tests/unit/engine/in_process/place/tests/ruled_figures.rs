@@ -1,14 +1,5 @@
-//! In these single-request cases, applying a route rule must match filtering the list
-//! before scoring. A scorer that [orders by its rows](crate::engine::Scorer::orders_by_its_rows)
-//! can change the order of two workers when a third is removed.
-//! Here `ruled` excludes the third worker. Otherwise the list contains just the first two.
-//! `loads` counts requests in flight at placement.
-//!
-//! In the prefix-affinity case the spill gate uses the admitted workers' mean load;
-//! counting the excluded worker would raise the first mean enough to prevent a spill
-//! and lower the second enough to cause one. In the warmup-slice case the slice uses
-//! the admitted workers' minimum load, so excluding an idle worker lets a busy warming
-//! worker tied with the admitted peer take the miss.
+//! In single-request cases, a route rule must give the same placement as filtering the list before
+//! scoring, even when a row-ordering scorer reorders two workers once a third is removed.
 
 use kv_index::ChainIndex;
 
@@ -25,7 +16,6 @@ use crate::{
     policies::power_of_two::PowerOfTwoMetric,
 };
 
-/// The first request leaves its entire prompt on worker 0 for the second request.
 fn second_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     let (engine, tree) = lent("cache_aware", Also::Nothing);
     let engine = hosted(engine);
@@ -61,7 +51,6 @@ fn second_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     at.expect("a worker of the list")
 }
 
-/// The holder keeps the prompt's next request while under the spill gate.
 #[test]
 fn a_holder_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
     let mut read = Vec::new();
@@ -74,9 +63,6 @@ fn a_holder_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
     assert_eq!(read, expected, "(loads, alone, ruled)");
 }
 
-/// With cache events and no borrowed tree, workers 1 and 2 store prompts meeting
-/// the four-block threshold, so worker 0 warms as thin. Worker 1 holds four of the
-/// request's ten blocks: a warmup miss, yet `prefix-affinity` prefers worker 1 if neutral.
 fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     struct Hands(Arc<ChainIndex>);
     impl CacheIndexes for Hands {
@@ -132,7 +118,6 @@ fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     at.expect("a worker of the list")
 }
 
-/// For this miss, the least loaded warming worker gets the request when no admitted peer has less in flight.
 #[test]
 fn a_warming_worker_is_held_to_the_fewest_in_flight_over_the_workers_a_routes_rule_takes() {
     let mut read = Vec::new();
@@ -145,10 +130,8 @@ fn a_warming_worker_is_held_to_the_fewest_in_flight_over_the_workers_a_routes_ru
     assert_eq!(read, expected, "(loads, alone, ruled)");
 }
 
-/// `first` and `third` give queued and optional resident token counts. Worker 1 has
-/// `held` requests in flight and no report. In each case its cost starts at the best
-/// admitted report for the metric, plus its own in-flight charge. Including worker 2's
-/// zero would put worker 1 ahead of worker 0.
+/// `silent_sent_to`'s cost for the unreported worker 1 starts at the best admitted report; counting
+/// worker 2's zero would put worker 1 ahead of worker 0.
 async fn silent_sent_to(
     engine: &'static InProcess,
     first: (i32, Option<i64>),
@@ -210,7 +193,6 @@ async fn a_silent_worker_is_costed_over_the_workers_a_routes_rule_takes() {
     assert_eq!((alone, ruled), (0, 0), "(alone, ruled)");
 }
 
-/// A missing resident count incurs the fallback cost. A reported zero can set the minimum.
 #[tokio::test(start_paused = true)]
 async fn an_uncounted_worker_is_costed_over_the_workers_a_routes_rule_takes() {
     let sent = |ruled| {
@@ -223,7 +205,6 @@ async fn an_uncounted_worker_is_costed_over_the_workers_a_routes_rule_takes() {
     assert_eq!((alone, ruled), (0, 0), "(alone, ruled)");
 }
 
-/// Here a missing report costs the least admitted queue plus one token per request in flight.
 #[tokio::test(start_paused = true)]
 async fn an_unreported_worker_is_priced_over_the_workers_a_routes_rule_takes() {
     let sent = |ruled| {
@@ -245,9 +226,6 @@ async fn an_unreported_worker_is_priced_over_the_workers_a_routes_rule_takes() {
     assert_eq!((alone, ruled), (0, 0), "(alone, ruled)");
 }
 
-/// For a single request with a route rule, `Some` means filter before the first decision.
-/// The flag identifies the built-in rotation. See
-/// [turns_for](crate::engine::framework::Engine::turns_for).
 fn held(document: &PolicySpec) -> Option<bool> {
     let spec = AppliedSpec::validate(document).expect("the document validates");
     match spec.engine().turns_for(MODEL, Phase::Single) {
@@ -265,7 +243,6 @@ fn scored(score: serde_json::Value) -> PolicySpec {
     document
 }
 
-/// For unordered pickers, check row dependence for single requests. `bucket` orders only prefills.
 #[test]
 fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
     use serde_json::json;
@@ -342,13 +319,11 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
         .into();
     }
     assert_eq!(held(&bounded), Some(false), "consistent_hashing, a bound");
-    // The rotation holds such a request by its picker's word.
     let mut turns = PolicySpec::preset("round_robin").expect("a built-in preset");
     turns.generation = 1;
     assert!(held(&turns).is_some(), "round_robin");
 }
 
-/// Only `sized` depends on prompt length. If neither profile holds, the build can rule out a hold.
 #[test]
 fn a_model_answers_for_its_hold_or_leaves_it_to_its_request() {
     let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
@@ -372,7 +347,6 @@ fn a_model_answers_for_its_hold_or_leaves_it_to_its_request() {
     assert_eq!(asked(draws, draws, "sized"), HeldAhead::No);
 }
 
-/// Check the list in order before scoring. Recheck the pick. Rejecting all skips the decision.
 #[test]
 fn a_rule_is_asked_of_the_whole_list_ahead_under_a_scorer_that_orders_by_its_rows() {
     let engine = hosted(preset("least_load"));
@@ -405,7 +379,6 @@ fn a_rule_is_asked_of_the_whole_list_ahead_under_a_scorer_that_orders_by_its_row
     assert_eq!(*asked.borrow(), listed, "the list, and no decision");
 }
 
-/// Excluding the preferred pin through `admits` must leave failover's affinity credit intact.
 #[test]
 fn session_affinity_failover_keeps_credit_when_route_rule_excludes_preferred() {
     use crate::{
@@ -483,7 +456,6 @@ fn session_affinity_failover_keeps_credit_when_route_rule_excludes_preferred() {
     );
 }
 
-/// A healthy sticky hit under `session-affinity` alone asks `admits` once for the pinned worker.
 #[test]
 fn session_affinity_sticky_hit_checks_admits_once() {
     use crate::tracking::lease::{Outcome, Side, TransportClass};

@@ -1,5 +1,3 @@
-//! MCP metrics for monitoring operations.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
@@ -115,10 +113,8 @@ impl McpMetrics {
             .retain(|tool, _| tool.server_key() != server_key);
     }
 
-    /// Drop `tool`'s latency stats unless `held` returns true. `held` runs under the latency
-    /// shard's write lock so a new sample cannot arrive between the check and removal if the
-    /// tool is held again. Keep `held` short. It must neither read nor record these stats
-    /// because the lock is not reentrant.
+    /// `held` runs under the latency shard's write lock so no sample arrives between check and
+    /// removal; it must neither read nor record these stats, as the lock is not reentrant.
     pub(crate) fn forget_tool_latency_unless(
         &self,
         tool: &QualifiedToolName,
@@ -167,7 +163,6 @@ impl LatencyStats {
         self.count.fetch_add(1, Ordering::Relaxed);
         self.total_ms.fetch_add(ms, Ordering::Relaxed);
 
-        // The extremes: relaxed ordering is fine for approximate stats.
         self.min_ms.fetch_min(ms, Ordering::Relaxed);
         self.max_ms.fetch_max(ms, Ordering::Relaxed);
     }
@@ -203,7 +198,7 @@ pub struct MetricsSnapshot {
 }
 
 impl MetricsSnapshot {
-    /// Calculate success rate as a percentage.
+    /// Percentage of completed calls that succeeded, or 100 when no call has completed.
     pub fn success_rate(&self) -> f64 {
         let completed = self.successful_calls + self.failed_calls;
         if completed == 0 {
@@ -213,7 +208,7 @@ impl MetricsSnapshot {
         }
     }
 
-    /// Calculate approval rate as a percentage.
+    /// Percentage of approval decisions that granted the call, or 100 when there were none.
     pub fn approval_rate(&self) -> f64 {
         let total = self.approvals_granted + self.approvals_denied;
         if total == 0 {

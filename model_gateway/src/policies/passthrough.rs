@@ -1,5 +1,3 @@
-//! Passthrough routing policy for single-backend serving.
-
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -10,22 +8,9 @@ use tracing::warn;
 
 use super::{LoadBalancingPolicy, SelectWorkerInfo};
 
-/// Passthrough selection policy for single-backend deployments.
-///
-/// Forwards every request to the single healthy worker, selecting the first
-/// healthy index. It is intended for one-worker gateways where load balancing
-/// carries no benefit.
-///
-/// Being neither load-aware nor cache-aware, it deliberately skips the
-/// machinery those policies require: the `WorkerMonitor` never polls it for
-/// load (it is excluded from the load-aware set in `policies/registry.rs`), and
-/// no KV-event monitor is started for it (gated on cache-aware in
-/// `app_context.rs`). For single-backend gateways this also eliminates the
-/// `SubscribeKvEvents` subscription overhead.
+/// A policy for single-backend deployments that sends every request to the first worker it admits.
 #[derive(Debug, Default)]
 pub struct PassthroughPolicy {
-    /// Latches once we have warned about a multi-worker pool, so the warning is
-    /// emitted at most once instead of on every request (hot path).
     warned_multi_worker: AtomicBool,
 }
 
