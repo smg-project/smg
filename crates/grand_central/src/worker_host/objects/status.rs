@@ -382,7 +382,6 @@ impl<G: Generation> Objects<G> {
             if moved.is_some() {
                 self.restate_status(store, &id);
             }
-            #[cfg(not(feature = "in-process"))]
             let _ = moved;
         }
     }

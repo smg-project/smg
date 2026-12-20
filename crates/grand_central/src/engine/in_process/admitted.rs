@@ -936,10 +936,10 @@ impl InProcess {
         }
     }
 
-    pub(super) fn admitted_status_changed(&self, url: &str, now: Instant) {
+    pub(super) fn admitted_status_changed(&self, url: Option<&str>, now: Instant) {
         let document = self.document.load();
         if let Some(admitted) = document.spec.engine().admitted() {
-            if admitted.restated_url(url, &self.clock, now) {
+            if admitted.restated_status(url, &self.clock, now) {
                 self.tickets.woken(&**document, now);
             }
         }

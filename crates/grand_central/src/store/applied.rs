@@ -138,7 +138,7 @@ impl Applied {
 
     #[cfg(all(feature = "in-process", feature = "worker-host"))]
     pub(crate) fn status_changed(&self, url: &str, now: Instant) {
-        self.engine.status_changed(url, now);
+        self.engine.status_changed(Some(url), now);
     }
 
     #[cfg(feature = "in-process")]

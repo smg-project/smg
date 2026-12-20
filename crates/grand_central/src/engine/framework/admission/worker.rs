@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
@@ -25,7 +26,7 @@ use super::{
 use crate::{
     engine::{
         framework::{contained, release},
-        records::{object_stated, DecisionClock, WorkerVerdict},
+        records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
@@ -453,6 +454,7 @@ struct RecheckStep {
     cleared: u64,
     added: u64,
     not_ready: bool,
+    raced: bool,
     deferred: bool,
 }
 
@@ -576,7 +578,7 @@ impl Since {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false);
+                return self.stabilize(false, true);
             }
         }
         false
@@ -647,7 +649,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true)
+        self.stabilize(true, true)
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -658,16 +660,16 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false);
+        let cleared = self.stabilize(false, false);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false);
+            return self.stabilize(false, false);
         }
         if cleared {
             return true;
         }
-        if after < prev {
+        if after < prev && self.load.over.load(Relaxed) & (NOT_READY | RETIRED) == 0 {
             return self.load_limits.resized(self.pool);
         }
         false
@@ -678,13 +680,13 @@ impl Since {
     /// marks (revalidated on live `sent.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
+    fn stabilize(&self, notify_resized: bool, check_ready: bool) -> bool {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, &mut pending);
+            let step = self.rejudged_step((notify, check_ready), &mut pending);
             notify = false;
             if step.deferred {
                 break;
@@ -701,7 +703,7 @@ impl Since {
                 recrossed = self.crossed_with_pending(Some(&mut pending));
                 net_cleared &= !recrossed;
             }
-            if !live || (recrossed == 0 && step.added == 0) {
+            if !step.raced && (!live || (recrossed == 0 && step.added == 0)) {
                 break;
             }
         }
@@ -715,30 +717,50 @@ impl Since {
     }
 
     #[inline(always)]
-    fn routable(&self) -> bool {
+    fn routable(&self, warn_on_panic: bool) -> bool {
         let word = self.ready_word.load(Acquire);
         if word != 0 && word == published_word() {
             return true;
         }
-        self.routable_slow()
+        self.routable_slow(warn_on_panic)
     }
 
     #[cold]
     #[inline(never)]
-    fn routable_slow(&self) -> bool {
+    fn routable_slow(&self, warn_on_panic: bool) -> bool {
         let Some(worker) = self.object.upgrade() else {
             return false;
         };
-        let word = published_word();
-        if worker.published_available() && published_word() == word {
-            self.ready_word.store(word, Release);
-            return true;
-        }
-        self.ready_word.store(0, Release);
-        object_stated(&*worker).0.routable_ignoring_overload()
+        let check = || {
+            #[cfg(test)]
+            super::tests::run_the_readiness_step(&*worker);
+            let word = published_word();
+            if worker.published_available() && published_word() == word {
+                self.ready_word.store(word, Release);
+                return true;
+            }
+            self.ready_word.store(0, Release);
+            worker.is_healthy()
+                && worker.circuit_breaker_can_execute()
+                && worker.stall_reason().is_none()
+        };
+        catch_unwind(AssertUnwindSafe(check)).unwrap_or_else(|panic| {
+            self.ready_word.store(0, Release);
+            release(panic);
+            if warn_on_panic {
+                contained(
+                    || warn!(worker = %worker.redacted_url(), "worker readiness read panicked"),
+                );
+            }
+            false
+        })
     }
 
-    fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
+    fn rejudged_step(
+        &self,
+        (notify, check_ready): (bool, bool),
+        pending: &mut PendingFree<'_>,
+    ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
@@ -751,6 +773,7 @@ impl Since {
                         cleared: 0,
                         added: 0,
                         not_ready: false,
+                        raced: false,
                         deferred: true,
                     };
                 }
@@ -758,8 +781,12 @@ impl Since {
                 continue;
             }
             let mut next = was;
-            if was & (NOT_READY | RETIRED) == 0 && !self.routable() {
-                next |= NOT_READY;
+            if check_ready && was & RETIRED == 0 {
+                if !self.routable(was & NOT_READY == 0) {
+                    next |= NOT_READY;
+                } else if turn != 0 {
+                    next &= !NOT_READY;
+                }
             }
             let rules = load_limits.readings(&self.load);
             for (at, (rule, stated)) in rules.enumerate() {
@@ -798,16 +825,19 @@ impl Since {
                     }
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
-                if notify_resized && was & (NOT_READY | RETIRED) == 0 {
+                if notify && was & (NOT_READY | RETIRED) == 0 {
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
                     not_ready: was & NOT_READY != 0,
+                    raced: false,
                     deferred: false,
                 };
             }
+            #[cfg(test)]
+            super::tests::run_the_rejudge_cas_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);
@@ -818,6 +848,9 @@ impl Since {
                         load_limits.close(self.pool);
                     }
                     if cleared != 0 {
+                        if cleared & NOT_READY != 0 {
+                            load_limits.moved_counted(self.pool, mid, next);
+                        }
                         pending.defer(mid, next);
                     }
                     // Full Dekker fence behind both set and clear CAS transitions so
@@ -825,10 +858,15 @@ impl Since {
                     // ordered against racing `SeqCst` increments and decrements.
                     fence(SeqCst);
                     let not_ready = next & NOT_READY != 0;
+                    let raced = check_ready
+                        && (self.load.restating.load(SeqCst) != turn
+                            || (cleared & NOT_READY != 0 && !self.routable(true))
+                            || (added & NOT_READY != 0 && self.routable(false)));
                     return RecheckStep {
                         cleared: if not_ready { 0 } else { cleared },
                         added: added & OVER_MASK,
                         not_ready,
+                        raced,
                         deferred: false,
                     };
                 }

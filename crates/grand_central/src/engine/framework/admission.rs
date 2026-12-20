@@ -1785,9 +1785,6 @@ impl Held {
                     }
                 }
             }
-            if !ready {
-                member.parts.fill(None);
-            }
             let mut cleared = since.restated(was, is);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -1931,6 +1928,9 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
+            if member.since.load.over.load(SeqCst) & NOT_READY != 0 {
+                continue;
+            }
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -3038,35 +3038,43 @@ impl Admitted {
         reopened_for_waiters | self.takes_owed()
     }
 
-    /// Restates every member bound to `url` after an in-place status change; releases `kept`
-    /// before callers take the tickets lock.
+    /// Restates members bound to `url`, or every member whose readiness changed when `url` is
+    /// `None`; releases `kept` before callers take the tickets lock.
     #[cold]
     #[inline(never)]
     #[must_use]
-    pub(crate) fn restated_url(&self, url: &str, clock: &DecisionClock, now: Instant) -> bool {
+    pub(crate) fn restated_status(
+        &self,
+        url: Option<&str>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
         if !self.has_load_limits() {
             return false;
         }
         let now_micros = clock.micros(now);
-        let mut kept = self.kept.lock();
-        let Kept {
-            known,
-            workers,
-            by_url,
-            ..
-        } = &mut *kept;
-        let Some(keys) = by_url.get(url) else {
-            return false;
-        };
-        let mut reopened_for_waiters = false;
-        for &key in keys {
-            if let Some(held) = workers.get_mut(&key) {
-                reopened_for_waiters |= held.restate(key, now_micros, self.max_age_micros, true);
+        let mut guard = self.kept.lock();
+        let kept = &mut *guard;
+        let mut reopened = false;
+        if let Some(url) = url {
+            let Some(keys) = kept.by_url.get(url) else {
+                return false;
+            };
+            for &key in keys {
+                if let Some(held) = kept.workers.get_mut(&key) {
+                    reopened |= held.restate(key, now_micros, false);
+                }
+            }
+        } else {
+            for (&key, held) in &mut kept.workers {
+                if held.readiness_changed() {
+                    reopened |= held.restate(key, now_micros, false);
+                }
             }
         }
-        self.latched(known);
-        drop(kept);
-        reopened_for_waiters | self.takes_owed()
+        self.latched(&mut kept.known);
+        drop(guard);
+        reopened | self.takes_owed()
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep

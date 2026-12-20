@@ -160,7 +160,7 @@ impl InProcess {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 
-    pub(crate) fn status_changed(&self, url: &str, now: Instant) {
+    pub(crate) fn status_changed(&self, url: Option<&str>, now: Instant) {
         let _restated = self.held(|| self.admitted_status_changed(url, now));
     }
 

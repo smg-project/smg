@@ -2,6 +2,7 @@ use std::{
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use serde_json::json;
@@ -13,7 +14,7 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
-fn enforced_engine() -> &'static InProcess {
+fn enforced_engine_with(queues: serde_json::Value) -> &'static InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.generation = 2;
     let written = json!({
@@ -27,7 +28,7 @@ fn enforced_engine() -> &'static InProcess {
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]
+            "queues": queues
         }
     });
     let admission: Admission = serde_json::from_value(written).expect("valid admission");
@@ -36,6 +37,10 @@ fn enforced_engine() -> &'static InProcess {
     let catalog = StageRegistry::builtin().holding_requests();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
     Box::leak(Box::new(InProcess::new(spec)))
+}
+
+fn enforced_engine() -> &'static InProcess {
+    enforced_engine_with(json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]))
 }
 
 #[tokio::test]
@@ -91,6 +96,122 @@ async fn status_changed_event_immediately_closes_and_reopens_enforced_load_limit
         wait.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),
         "returning worker to Ready immediately wakes waiting ticket"
+    );
+    drop(placed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_changed_ages_waiters_against_paused_tokio_clock() {
+    let reg = registry(2);
+    let engine = enforced_engine_with(json!([
+        { "priority": -100, "size": 8, "timeout_ms": 60_000, "starvation_threshold_ms": 1_000 },
+        { "priority": -1, "size": 8, "timeout_ms": 60_000 }
+    ]));
+    engine.set_registry(handed(&reg));
+    let mut follow = started(engine).expect("follows registry");
+
+    let list = PublishedList::new(reg.get_all().into());
+    let mut first_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    first_req.priority = -1;
+    let placed = engine.place(&first_req).expect("first worker is free");
+    let busy_url = placed.worker.url().to_owned();
+    let idle_url = reg
+        .get_all()
+        .into_iter()
+        .map(|w| w.url().to_owned())
+        .find(|u| u != &busy_url)
+        .expect("second worker");
+    let idle_id = reg.get_id_by_url(&idle_url).expect("idle id");
+    let idle_rev = reg.get(&idle_id).expect("idle worker").revision();
+
+    let moved = reg.apply_if_revision(&idle_id, idle_rev, |_| ((), Some(WorkerStatus::Draining)));
+    assert!(moved.and_then(|((), m)| m).is_some());
+    drain(engine, &mut follow);
+
+    let mut low_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    low_req.priority = -100;
+    let Err(Unplaced::Held(low_ticket)) = engine.place(&low_req) else {
+        panic!("expected low-priority ticket to be held");
+    };
+    let mut high_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    high_req.priority = -1;
+    let Err(Unplaced::Held(high_ticket)) = engine.place(&high_req) else {
+        panic!("expected high-priority ticket to be held");
+    };
+    let mut low_wait = pin!(engine.turn(low_ticket));
+    let mut high_wait = pin!(engine.turn(high_ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(low_wait.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(high_wait.as_mut().poll(&mut cx), Poll::Pending);
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+
+    let moved = reg.apply_if_revision(&idle_id, idle_rev, |_| ((), Some(WorkerStatus::Ready)));
+    assert!(moved.and_then(|((), m)| m).is_some());
+    drain(engine, &mut follow);
+
+    assert_eq!(
+        low_wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "status_changed must read Tokio clock so aged low-priority ticket wakes ahead of higher band"
+    );
+    assert_eq!(high_wait.as_mut().poll(&mut cx), Poll::Pending);
+    drop(placed);
+}
+
+#[tokio::test]
+async fn lagged_status_recovery_wakes_ticket_after_dropped_ready_event() {
+    let reg = registry(2);
+    let engine = enforced_engine();
+    engine.set_registry(handed(&reg));
+    let mut follow = started(engine).expect("follows registry");
+
+    let list = PublishedList::new(reg.get_all().into());
+    let mut first_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    first_req.priority = -100;
+    let placed = engine.place(&first_req).expect("first worker is free");
+    let busy_url = placed.worker.url().to_owned();
+    let idle_url = reg
+        .get_all()
+        .into_iter()
+        .map(|w| w.url().to_owned())
+        .find(|u| u != &busy_url)
+        .expect("second worker");
+    let busy_id = reg.get_id_by_url(&busy_url).expect("busy id");
+    let idle_id = reg.get_id_by_url(&idle_url).expect("idle id");
+    let idle_rev = reg.get(&idle_id).expect("idle worker").revision();
+
+    let moved = reg.apply_if_revision(&idle_id, idle_rev, |_| ((), Some(WorkerStatus::Draining)));
+    assert!(moved.and_then(|((), m)| m).is_some());
+    drain(engine, &mut follow);
+
+    let mut second_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    second_req.priority = -100;
+    let Err(Unplaced::Held(ticket)) = engine.place(&second_req) else {
+        panic!("expected Held after draining idle worker");
+    };
+    let mut wait = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+
+    // Restore idle worker to Ready, then flood the broadcast channel on the busy worker so the
+    // Ready StatusChanged event is dropped and `drain` hits `RecvError::Lagged`.
+    let moved = reg.apply_if_revision(&idle_id, idle_rev, |_| ((), Some(WorkerStatus::Ready)));
+    assert!(moved.and_then(|((), m)| m).is_some());
+    for turn in 0..1_100 {
+        let status = if turn % 2 == 0 {
+            WorkerStatus::NotReady
+        } else {
+            WorkerStatus::Ready
+        };
+        assert!(reg.transition_status(&busy_id, status).is_some());
+    }
+    drain(engine, &mut follow);
+
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "lag recovery must reconcile admitted readiness and wake waiting tickets"
     );
     drop(placed);
 }
