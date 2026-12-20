@@ -858,20 +858,9 @@ impl Controller {
             () = &mut shutdown => Some(Ok(())),
             _ = warm => None,
         };
-        if let Some(mut result) = early {
+        if let Some(result) = early {
             phase.send_replace(Phase::Draining);
-            tasks.abort_all();
-            while let Some(joined) = tasks.join_next().await {
-                if result.is_ok() {
-                    match joined {
-                        Ok(Err(error)) => result = Err(error),
-                        Err(join) if !join.is_cancelled() => {
-                            result = Err(Error::Task(join.to_string()));
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            let result = drain_early(&mut tasks, result).await;
             match &result {
                 Ok(()) => info!(controller_id = %config.controller_id, "stopped"),
                 Err(error) => error!(
@@ -1004,6 +993,25 @@ impl Controller {
         }
         result
     }
+}
+
+async fn drain_early(
+    tasks: &mut JoinSet<Result<(), Error>>,
+    mut result: Result<(), Error>,
+) -> Result<(), Error> {
+    tasks.abort_all();
+    while let Some(joined) = tasks.join_next().await {
+        if result.is_ok() {
+            match joined {
+                Ok(Err(error)) => result = Err(error),
+                Err(join) if !join.is_cancelled() => {
+                    result = Err(Error::Task(join.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+    result
 }
 
 /// Sole writer of the role and named health. Publish each new term even if leadership looks

@@ -15,6 +15,7 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
     sync::oneshot,
+    task::JoinSet,
     time::timeout,
 };
 use tonic::transport::Channel;
@@ -26,8 +27,8 @@ use super::{elf_load_ranges, read_ranges, run as run_with, warm_executable, BUDG
 use crate::{
     service::{
         controller::{
-            config::tests::valid, Config, Controller, ElectionConfig, Error, LeasePlace, Scope,
-            State, SERVICE_NAME,
+            config::tests::valid, drain_early, Config, Controller, ElectionConfig, Error,
+            LeasePlace, Scope, State, SERVICE_NAME,
         },
         proto::{grand_central_client::GrandCentralClient, LeaderRequest},
     },
@@ -374,6 +375,43 @@ async fn shutdown_ready_with_failed_task_preserves_error() {
 }
 
 #[tokio::test]
+async fn drain_early_preserves_completed_task_failures() {
+    let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    tasks.spawn(async move {
+        let _ = done_tx.send(());
+        Err(Error::DecisionThreadEnded)
+    });
+    tasks.spawn(async { pending().await });
+    done_rx.await.expect("failing task started");
+    tokio::task::yield_now().await;
+    let out = drain_early(&mut tasks, Ok(())).await;
+    assert!(matches!(out, Err(Error::DecisionThreadEnded)), "{out:?}");
+
+    let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    tasks.spawn(async move {
+        let _ = done_tx.send(());
+        panic!("boom");
+    });
+    tasks.spawn(async { pending().await });
+    done_rx.await.expect("panicking task started");
+    tokio::task::yield_now().await;
+    let out = drain_early(&mut tasks, Ok(())).await;
+    assert!(matches!(out, Err(Error::Task(_))), "{out:?}");
+
+    let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
+    tasks.spawn(async { pending().await });
+    assert!(drain_early(&mut tasks, Ok(())).await.is_ok());
+
+    let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
+    tasks.spawn(async { Err(Error::DecisionThreadEnded) });
+    tokio::task::yield_now().await;
+    let out = drain_early(&mut tasks, Err(Error::Stopped)).await;
+    assert!(matches!(out, Err(Error::Stopped)), "{out:?}");
+}
+
+#[tokio::test]
 async fn warm_up_changes_nothing_on_metrics_or_engine_records() {
     let dir = tempfile::tempdir().expect("tempdir");
     let spec_path = dir.path().join("spec.yaml");
@@ -588,6 +626,30 @@ fn elf_load_ranges_reads_pt_load_segments_and_falls_back_on_non_elf() {
         );
     }
 
+    // PT_LOAD segments with p_offset beyond EOF (both non-zero and zero p_filesz) are skipped without underflow.
+    {
+        let phdrs: [(u32, u64, u64); 3] = [(1, 0, 512), (1, 100_000, 64), (1, 200_000, 0)];
+        let mut data = build_elf64(true, &[(1, 0, 512)], 0);
+        // Overwrite the program header table in place with the 3 phdrs inside a 512-byte file.
+        data.resize(512, 0);
+        data[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+        for (idx, &(p_type, p_offset, p_filesz)) in phdrs.iter().enumerate() {
+            let base = 64 + idx * 56;
+            data[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
+            data[base + 8..base + 16].copy_from_slice(&p_offset.to_le_bytes());
+            data[base + 32..base + 40].copy_from_slice(&p_filesz.to_le_bytes());
+        }
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+        tmp.write_all(&data).expect("write");
+        let mut file = tmp.reopen().expect("reopen");
+        let len = file.metadata().expect("meta").len();
+        assert_eq!(len, 512);
+        assert_eq!(
+            elf_load_ranges(&mut file, len).expect("parse out-of-file phdr"),
+            Some(vec![(0, 512)])
+        );
+    }
+
     // Non-ELF (Mach-O magic) and short files return None so warm_executable falls back to whole-file reads.
     for sample in [&[0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0][..], &[0u8; 128][..]] {
         let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
@@ -597,8 +659,7 @@ fn elf_load_ranges_reads_pt_load_segments_and_falls_back_on_non_elf() {
         assert_eq!(elf_load_ranges(&mut file, len).expect("parse"), None);
     }
 
-    // Real Linux ELF executable yields non-empty PT_LOAD segments strictly smaller than an unstripped test binary.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
         let mut exe = fs::File::open("/proc/self/exe").expect("open exe");
         let file_len = exe.metadata().expect("meta").len();
@@ -606,10 +667,24 @@ fn elf_load_ranges_reads_pt_load_segments_and_falls_back_on_non_elf() {
             .expect("parse self")
             .expect("ELF64 PT_LOAD ranges");
         let load_bytes: u64 = ranges.iter().map(|&(_, sz)| sz).sum();
-        assert!(load_bytes > 0 && load_bytes <= file_len);
+        assert!(load_bytes > 0 && load_bytes < file_len);
         assert_eq!(
             warm_executable(&AtomicBool::new(false)).expect("warm self"),
             load_bytes
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
+    {
+        let mut exe = fs::File::open("/proc/self/exe").expect("open exe");
+        let file_len = exe.metadata().expect("meta").len();
+        assert_eq!(
+            elf_load_ranges(&mut exe, file_len).expect("parse self"),
+            None
+        );
+        assert_eq!(
+            warm_executable(&AtomicBool::new(false)).expect("warm self"),
+            file_len
         );
     }
 }

@@ -126,7 +126,7 @@ fn elf_load_ranges(file: &mut File, file_len: u64) -> io::Result<Option<Vec<(u64
         .filter(|ph| uint(&ph[0..4]) == 1)
         .filter_map(|ph| {
             let (off, sz) = (uint(&ph[8..16]), uint(&ph[32..40]));
-            (sz > 0 && off < file_len).then_some((off, sz.min(file_len - off)))
+            (sz > 0 && off < file_len).then(|| (off, sz.min(file_len - off)))
         })
         .collect();
     Ok((!ranges.is_empty()).then_some(ranges))
