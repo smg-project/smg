@@ -124,7 +124,8 @@ const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 const MEDIA_ANCHOR: &str = "<|media_pad|>";
 
 mod static_attr {
-    /// A `'static` XTML attribute value checked at compile time to hold no `&` or `"`.
+    /// A `'static` XTML attribute value with no `&` or `"`: `static_attr!` checks
+    /// this at compile time, while [`StaticAttr::new`] asserts when called directly.
     #[derive(Clone, Copy)]
     pub(super) struct StaticAttr(&'static str);
 
@@ -510,22 +511,22 @@ fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
 
 /// Static decimal strings for small 1-based tool indices so common turns avoid heap copies.
 const STATIC_INDICES: [StaticAttr; 16] = [
-    StaticAttr::new("1"),
-    StaticAttr::new("2"),
-    StaticAttr::new("3"),
-    StaticAttr::new("4"),
-    StaticAttr::new("5"),
-    StaticAttr::new("6"),
-    StaticAttr::new("7"),
-    StaticAttr::new("8"),
-    StaticAttr::new("9"),
-    StaticAttr::new("10"),
-    StaticAttr::new("11"),
-    StaticAttr::new("12"),
-    StaticAttr::new("13"),
-    StaticAttr::new("14"),
-    StaticAttr::new("15"),
-    StaticAttr::new("16"),
+    static_attr!("1"),
+    static_attr!("2"),
+    static_attr!("3"),
+    static_attr!("4"),
+    static_attr!("5"),
+    static_attr!("6"),
+    static_attr!("7"),
+    static_attr!("8"),
+    static_attr!("9"),
+    static_attr!("10"),
+    static_attr!("11"),
+    static_attr!("12"),
+    static_attr!("13"),
+    static_attr!("14"),
+    static_attr!("15"),
+    static_attr!("16"),
 ];
 
 fn attr_index<'a>(n: usize, buf: &'a mut [u8; 20]) -> AttrVal<'a> {
@@ -626,8 +627,8 @@ fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::
 // Rendering helpers (one segment per reference `_control` / `_text` call)
 // ---------------------------------------------------------------------------
 
-/// Attribute value passed to [`push_open_tag`]: `Static` borrows a compile-time
-/// verified `'static` literal; `Dynamic` copies request-derived or formatted strings.
+/// Attribute value passed to [`push_open_tag`]: `Static` borrows a `'static`
+/// [`StaticAttr`]; `Dynamic` copies request-derived or formatted strings.
 #[derive(Clone, Copy)]
 enum AttrVal<'a> {
     Static(StaticAttr),
@@ -655,6 +656,12 @@ fn push_text(out: &mut Vec<PromptSegment>, text: &str) {
 fn push_static_text(out: &mut Vec<PromptSegment>, text: &'static str) {
     if !text.is_empty() {
         out.push(PromptSegment::static_text(text));
+    }
+}
+
+fn push_cow_text(out: &mut Vec<PromptSegment>, text: Cow<'static, str>) {
+    if !text.is_empty() {
+        out.push(PromptSegment::cow_text(text));
     }
 }
 
@@ -705,7 +712,7 @@ fn spaced_attr_key(key: &str) -> Cow<'static, str> {
 }
 
 fn push_attr_val(out: &mut Vec<PromptSegment>, key: &str, value: AttrVal<'_>) {
-    out.push(PromptSegment::cow_text(spaced_attr_key(key)));
+    push_cow_text(out, spaced_attr_key(key));
     push_static_text(out, "=\"");
     match value {
         AttrVal::Static(s) => push_static_text(out, s.as_str()),
@@ -818,17 +825,7 @@ fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: boo
              ```json\n{compact}\n```"
         )
     };
-    push_open_tag(
-        out,
-        "message",
-        &[
-            ("role", AttrVal::Static(static_attr!("system"))),
-            ("type", AttrVal::Static(static_attr!("tool-declare"))),
-        ],
-    );
-    push_text_owned(out, body);
-    push_close_tag(out, "message");
-    push_end_of_msg(out);
+    push_internal_system_owned(out, static_attr!("tool-declare"), body);
     Ok(())
 }
 
@@ -3090,12 +3087,31 @@ mod tests {
                 }
             }));
         }
+        let body_text = "x".repeat(1_000);
         let msgs = vec![
-            json!({"role": "user", "name": "a&\"u", "content": "x".repeat(1_000)}),
+            json!({
+                "role": "user",
+                "name": "a&\"u",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.invalid/i.png"}},
+                    {"type": "text", "text": body_text}
+                ]
+            }),
             json!({"role": "assistant", "content": "", "tool_calls": calls}),
         ];
-        let rendered = render_xtml(KimiXtml::K3, &msgs, &params(Some(true), None), None)
-            .expect("render static-segment turn");
+        let mut kw = HashMap::new();
+        kw.insert("tool_choice".to_string(), json!("required"));
+        kw.insert(
+            "response_format".to_string(),
+            json!({"type": "json_object"}),
+        );
+        let rendered = render_xtml(
+            KimiXtml::K3,
+            &msgs,
+            &params_kw(Some(false), &kw, true),
+            None,
+        )
+        .expect("render static-segment turn");
         assert!(rendered.segments[0].allow_special && rendered.segments[0].text.is_borrowed());
         assert!(!rendered.segments[1].allow_special && rendered.segments[1].text.is_borrowed());
         assert_eq!(rendered.segments[1].text.as_str(), "message");
@@ -3115,7 +3131,7 @@ mod tests {
             .windows(3)
             .filter(|w| w[0].text == " index" && w[1].text == "=\"")
             .map(|w| {
-                assert!(!w[2].allow_special);
+                assert!(!w[2].allow_special, "index {:?}", w[2].text);
                 (w[2].text.as_str(), w[2].text.is_borrowed())
             })
             .collect();
@@ -3128,7 +3144,12 @@ mod tests {
         let joined = join_segments(&rendered.segments);
         assert_eq!(joined.capacity(), joined.len());
         assert_eq!(join_segments(&[]).capacity(), 0);
-        assert!(joined.contains("<|open|>message role=\"user\" name=\"a&amp;&quot;u\"<|sep|>"));
+        assert!(joined
+            .contains("<|open|>message role=\"user\" name=\"a&amp;&quot;u\"<|sep|><|media_pad|>"));
+        assert!(joined.contains(
+            "type=\"tool-choice\"<|sep|>The system is invoked with `tool_choice=required`."
+        ));
+        assert!(joined.contains("type=\"response-format\"<|sep|>The system is invoked with `response_format=json_object`."));
         for (key, ty, value) in [
             ("b", "boolean", "true"),
             ("n", "boolean", "false"),
@@ -3142,26 +3163,62 @@ mod tests {
             let call = format!("<|open|>call tool=\"f&amp;&quot;{i}\" index=\"{i}\"<|sep|>");
             assert!(joined.contains(&call), "{call}");
         }
-        for (key, expected) in [("b", "true"), ("n", "false"), ("z", "null")] {
-            let payloads: Vec<bool> = rendered
+        for (key, ty, expected) in [
+            ("b", "boolean", Some("true")),
+            ("n", "boolean", Some("false")),
+            ("z", "null", Some("null")),
+            ("s", "string", None),
+        ] {
+            let matches: Vec<(bool, bool)> = rendered
                 .segments
                 .windows(11)
                 .filter(|w| {
                     w[0].text == " key"
                         && w[2].text == key
+                        && w[4].text == " type"
                         && w[8].allow_special
                         && w[8].text == SEP_TOKEN
                         && w[10].allow_special
                         && w[10].text == CLOSE_TOKEN
                 })
                 .map(|w| {
-                    assert_eq!(w[9].text.as_str(), expected);
-                    assert!(!w[9].allow_special);
-                    w[9].text.is_borrowed()
+                    assert_eq!(w[6].text.as_str(), ty, "key {key}");
+                    assert!(!w[6].allow_special, "key {key}");
+                    if let Some(exp) = expected {
+                        assert_eq!(w[9].text.as_str(), exp, "key {key}");
+                        assert!(!w[9].allow_special, "key {key}");
+                    }
+                    (w[6].text.is_borrowed(), w[9].text.is_borrowed())
                 })
                 .collect();
-            assert_eq!(payloads, vec![true; 17], "borrowed payloads for {key}");
+            assert_eq!(matches.len(), 17, "windows for {key}");
+            assert!(
+                matches.iter().all(|&(ty_b, _)| ty_b),
+                "type attr must borrow for key {key}"
+            );
+            if expected.is_some() {
+                assert!(
+                    matches.iter().all(|&(_, val_b)| val_b),
+                    "borrowed payloads for {key}"
+                );
+            }
         }
+        let non_borrowed: Vec<&str> = rendered
+            .segments
+            .iter()
+            .filter(|s| !s.text.is_borrowed())
+            .map(|s| s.text.as_str())
+            .collect();
+        let mut expected_owned = vec!["a&amp;&quot;u", body_text.as_str()];
+        let call_names: Vec<String> = (1..=17).map(|i| format!("f&amp;&quot;{i}")).collect();
+        for (i, name) in call_names.iter().enumerate() {
+            expected_owned.push(name.as_str());
+            if i + 1 == 17 {
+                expected_owned.push("17");
+            }
+            expected_owned.extend(["b", "n", "z", "s", "v&\"x"]);
+        }
+        assert_eq!(non_borrowed, expected_owned);
         let borrowed_nulls = rendered
             .segments
             .iter()

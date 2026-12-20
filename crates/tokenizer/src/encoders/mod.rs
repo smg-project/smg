@@ -64,13 +64,6 @@ impl PartialEq<&str> for SegmentText {
     }
 }
 
-impl PartialEq<SegmentText> for String {
-    #[inline]
-    fn eq(&self, other: &SegmentText) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
 impl From<String> for SegmentText {
     #[inline]
     fn from(s: String) -> Self {
