@@ -2272,16 +2272,38 @@ async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc()
     );
     assert!(!is_retryable_response(&answer_m));
     assert_eq!(grpc_hits.load(Ordering::SeqCst), 0);
-    for family in [
-        "smg_router_requests_total{",
-        "smg_router_request_errors_total{",
+    for (family, expected) in [
+        (
+            "smg_router_requests_total{",
+            &[
+                r#"router_type="http""#,
+                r#"backend_type="regular""#,
+                r#"connection_mode="http""#,
+                r#"model="m""#,
+                r#"endpoint="chat""#,
+                r#"streaming="false""#,
+            ][..],
+        ),
+        (
+            "smg_router_request_errors_total{",
+            &[
+                r#"router_type="http""#,
+                r#"backend_type="regular""#,
+                r#"connection_mode="http""#,
+                r#"model="m""#,
+                r#"endpoint="chat""#,
+                r#"error_type="rate_limit_error""#,
+                r#"reason="overload_shed""#,
+            ][..],
+        ),
     ] {
         let counted: Vec<&String> = rows.iter().filter(|row| row.starts_with(family)).collect();
         assert!(
-            counted.len() == 1 && counted[0].contains(r#"model="m""#),
+            counted.len() == 1
+                && expected.iter().all(|label| counted[0].contains(label))
+                && counted[0].ends_with(" 1"),
             "{counted:?}"
         );
-        assert!(counted[0].ends_with(" 1"), "{counted:?}");
     }
 
     let mut req_other = streamed_chat();

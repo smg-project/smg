@@ -753,7 +753,16 @@ impl Router {
         model_id: &'a str,
         is_stream: bool,
     ) -> RouteOutcome<'a> {
-        let model_label = self.worker_registry.metric_model_label(model_id);
+        Self::begin_route_for(&self.worker_registry, route, model_id, is_stream)
+    }
+
+    fn begin_route_for<'a>(
+        registry: &WorkerRegistry,
+        route: &'static str,
+        model_id: &'a str,
+        is_stream: bool,
+    ) -> RouteOutcome<'a> {
+        let model_label = registry.metric_model_label(model_id);
         let endpoint = route_to_endpoint(route);
 
         Metrics::record_router_request(
@@ -2773,18 +2782,7 @@ pub(crate) fn take_handback(
     drop(wait);
     let mut answer = answer?;
     mark_non_retryable(&mut answer);
-    let outcome = RouteOutcome {
-        model_label: Cow::Borrowed(registry.metric_model_label(canonical)),
-        endpoint: route_to_endpoint(route),
-    };
-    Metrics::record_router_request(
-        metrics_labels::ROUTER_HTTP,
-        metrics_labels::BACKEND_REGULAR,
-        metrics_labels::CONNECTION_HTTP,
-        &outcome.model_label,
-        outcome.endpoint,
-        bool_to_static_str(is_stream),
-    );
+    let outcome = Router::begin_route_for(registry, route, canonical, is_stream);
     outcome.answered_typed(&answer, Instant::now());
     Some(answer)
 }
