@@ -90,13 +90,13 @@ use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{
-        AppliedSpec, Bounds, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec,
-        ShadowSpec, TenantSpec, MANUAL_SESSION_HEADER,
+        AppliedSpec, Bounds, IndexKind, KeySourceSpec, PolicySpec, ProfileNames, ProfileSpec,
+        RoutingKeySpec, RulePlaced, ScoreSpec, ShadowSpec, TenantSpec, MANUAL_SESSION_HEADER,
     },
     engine::{
         Decided, FixedFacts, Header, Identity, InProcess, InTheWay, LendsLists, Phase, Place,
-        Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
-        WorkerLists,
+        PlaceRequest, Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker,
+        TokenKey, WorkerId, WorkerLists,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -1205,6 +1205,14 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "session_affinity_pinned",
+        document: session_affinity_pinned,
+        behind: sessions,
+        fits: fits_session_affinity_pinned,
+        request: session,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "sent_cost",
         document: sent_cost,
         ..Cell::PLAIN
@@ -1637,6 +1645,93 @@ fn session_affinity_sessions() -> PolicySpec {
         .expect("the preset's profile");
     profile.score.insert(0, "session-affinity".into());
     document
+}
+
+/// `session-affinity` alone under `best` with no sessions rule: timed requests score armed pins.
+fn session_affinity_pinned() -> PolicySpec {
+    let mut document = preset("random");
+    let mut header = KeySourceSpec::default();
+    header.header = Some(MANUAL_SESSION_HEADER.into());
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![header]));
+    let profile = document
+        .profiles
+        .values_mut()
+        .next()
+        .expect("the preset's profile");
+    *profile =
+        serde_json::from_str::<ProfileSpec>(r#"{"score":["session-affinity"],"pick":"best"}"#)
+            .expect("the session-affinity profile");
+    document
+}
+
+fn fits_session_affinity_pinned(run: &Run) {
+    assert!(
+        !run.new_keys,
+        "--new-keys: session_affinity_pinned measures returning pinned sessions"
+    );
+    assert!(
+        rebuilt::word().is_empty(),
+        "--rebuild: session_affinity_pinned does not rebuild specs"
+    );
+    assert!(
+        run.engines == 1,
+        "--engines: session_affinity_pinned seeds one engine"
+    );
+    assert!(
+        run.unready == 0,
+        "--unready: session_affinity_pinned expects every worker ready"
+    );
+    assert!(
+        run.labels == 0,
+        "--labels: session_affinity_pinned pins across the full pool"
+    );
+    assert!(
+        !run.overloaded,
+        "--overloaded: session_affinity_pinned expects healthy workers"
+    );
+    assert!(
+        run.admission.is_none(),
+        "--admission: session_affinity_pinned runs without admissions"
+    );
+    assert!(
+        run.limit.is_none(),
+        "--limit: session_affinity_pinned runs without rate limits"
+    );
+}
+
+fn seed_pinned_sessions(
+    host: &Host,
+    document: &mut PolicySpec,
+    validate: &dyn Fn(&PolicySpec) -> AppliedSpec,
+    workers: usize,
+) {
+    for seed in session_seeds() {
+        assert!(place::keyed(host, session_key(seed)).is_some(), "seed pin");
+    }
+    let count = SESSIONS.get().map_or(0, Vec::len);
+    assert_eq!(host.engine.spec().engine().sessions().len(), count);
+    document.generation += 1;
+    host.engine
+        .apply(validate(document))
+        .expect("apply session-affinity spec");
+    assert_eq!(host.engine.spec().engine().sessions().len(), count);
+    for seed in 0..(workers as u64).min(16) {
+        let expected = host
+            .engine
+            .spec()
+            .engine()
+            .sessions()
+            .pins(session(seed).facts.session())
+            .expect("seeded pin")[0];
+        assert_ne!(expected, WorkerId(0));
+        let headers = [(MANUAL_SESSION_HEADER, session_key(seed))];
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&place::PROMPT);
+        request.prompt.entry = Some(&place::Whole);
+        request.headers = &headers;
+        let placement = host.engine.place(&request).expect("scored pin places");
+        assert_eq!(placement.id(), expected);
+    }
 }
 
 static SESSIONS: OnceLock<Vec<(String, smg_grand_central::engine::PromptHashes)>> = OnceLock::new();
@@ -2577,7 +2672,12 @@ fn main() {
     admitted::named(&run, &mut document);
     priority::named(&run, &mut document);
     let validate = admitted::validator(&run, catalog());
-    let spec = validate(&document);
+    let pinned_only = run.cell.name == "session_affinity_pinned";
+    let spec = if pinned_only {
+        validate(&sessions_over("round_robin", RulePlaced::Untold))
+    } else {
+        validate(&document)
+    };
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     admitted::counted(&run, engine);
     behind(engine);
@@ -2605,6 +2705,9 @@ fn main() {
         plain: request(0).plain(),
     };
     let host = publish_list();
+    if pinned_only {
+        seed_pinned_sessions(&host, &mut document, &validate, run.workers);
+    }
     // With `elsewhere-asked`, keep the shared list alive so the workers stay pooled.
     let _pooled = admitted::pooled(&run, engine, || published(&workers));
     let (publish, converted) = (|| feed.publish(&loads), Some(|| host.conversions()));

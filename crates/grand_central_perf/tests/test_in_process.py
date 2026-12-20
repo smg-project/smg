@@ -539,6 +539,15 @@ class InProcess(unittest.TestCase):
                         self.assertNotEqual(run.returncode, 0, run.stdout)
                         self.assertNotIn("decisions=", run.stdout)
 
+    def test_session_affinity_pinned_scores_seeded_pins_and_refuses_new_keys(self):
+        run = self.bench("--cell", "session_affinity_pinned", "--entry", "place_keyed")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("decisions=2", run.stdout.split())
+        self.assertIn("entry=place_keyed", run.stdout.split())
+        self.refuses(
+            "--new-keys", "1", "--cell", "session_affinity_pinned", "--entry", "place_keyed"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
