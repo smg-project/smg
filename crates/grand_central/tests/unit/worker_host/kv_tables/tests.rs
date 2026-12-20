@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering;
 use std::{collections::BTreeMap, ops::Deref, sync::Arc};
 
 use kv_index::{chain_prefix_hash, ApplyError, ContentHash, GroupKind, ReferenceIndexer};
@@ -28,6 +30,24 @@ impl KvTables {
 
     pub(in crate::worker_host) fn holds_lane(&self, id: WorkerId, rank: u16) -> bool {
         self.lane(id, Some(rank)).is_some()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn drop_block_size_shard_before_epoch_bump(&self, model: &str) {
+        let mut table = self.table.lock();
+        if table.block_sizes.remove(model).is_some() {
+            let shard = &self.sizes_view.0[super::block_size_shard(model)];
+            let mut next = (**shard.load()).clone();
+            next.remove(model);
+            shard.store(Arc::new(next));
+            self.block_sizes_count
+                .store(table.block_sizes.len(), Ordering::Release);
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn finish_block_size_epoch_bump(&self) {
+        self.block_sizes_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn overlaps(&self, model: &str, hashes: &[u64]) -> Vec<(WorkerId, u32)> {

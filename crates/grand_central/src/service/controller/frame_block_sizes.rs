@@ -106,9 +106,6 @@ impl SharedSaid {
         // Read live shard entries under the lock and after any prune so a concurrent removal
         // before the prune cannot insert a stale revision into a freed slot.
         let Some((key, rec, rev)) = tables.block_size_entry(model) else {
-            said.map.remove(model);
-            said.capped &= said.map.len() >= MAX_MODELS;
-            said.full_keys = said.full_keys.take().filter(|_| said.capped);
             return Handed::None;
         };
         if rec == 0 || stated == rec {
@@ -161,6 +158,9 @@ struct Local {
     epoch: u32,
     known: FxHashMap<Arc<str>, (u32, u64)>,
     handed: Said,
+    /// The shared table's keys while it is full: `seen` suppresses any model outside them. Sound
+    /// because a full table inserts nothing and frees slots only in epoch-gated `prune`, and
+    /// `refresh` drops this snapshot on every `block_sizes_epoch` move.
     full_keys: Option<TrackedKeys>,
 }
 

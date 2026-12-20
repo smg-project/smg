@@ -897,7 +897,7 @@ fn a_decode_of_frame_checks_only_decode_primary_model_and_not_prefill() {
 }
 
 #[test]
-fn repeated_overflow_past_rejection_capacity_stays_lock_free_across_deciders() {
+fn repeated_overflow_past_twice_the_model_cap_stays_lock_free_across_deciders() {
     let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
     let tables = bed.reads.objects.kv_tables().expect("tables attached");
     let total = 2 * MAX_MODELS + 1;
@@ -952,7 +952,7 @@ fn repeated_overflow_past_rejection_capacity_stays_lock_free_across_deciders() {
     assert_eq!(
         completed,
         Ok(()),
-        "overflow model past rejection capacity must stay lock-free"
+        "an overflow model must not take SharedSaid lock"
     );
 
     answer(
@@ -985,5 +985,92 @@ fn repeated_overflow_past_rejection_capacity_stays_lock_free_across_deciders() {
             .count(),
         1,
         "{after_free}"
+    );
+}
+
+#[test]
+fn a_removed_model_does_not_free_a_shared_slot_before_the_epoch_moves() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    for index in 0..=MAX_MODELS {
+        block_size_of_record(&tables, &format!("m-{index}"), Some(256));
+    }
+    let mut decider_a = deciding(&bed);
+    let mut decider_b = deciding(&bed);
+    decider_b.shared = Arc::clone(&decider_a.shared);
+    let logs = CapturedLogs::start();
+
+    for index in 0..MAX_MODELS {
+        let id = u8::try_from(index % 200 + 1).expect("fits in u8");
+        answer(
+            &mut decider_b,
+            &bed,
+            sized_frame(&format!("m-{index}"), id, proto::HashKind::Token, 16),
+            GATEWAY,
+        );
+    }
+    let overflow = format!("m-{MAX_MODELS}");
+    answer(
+        &mut decider_a,
+        &bed,
+        sized_frame(&overflow, 210, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), MAX_MODELS);
+    assert_eq!(logs.text().matches(CAP_LINE).count(), 1);
+
+    tables.drop_block_size_shard_before_epoch_bump("m-0");
+    answer(
+        &mut decider_b,
+        &bed,
+        sized_frame("m-0", 211, proto::HashKind::Token, 32),
+        GATEWAY,
+    );
+    answer(
+        &mut decider_b,
+        &bed,
+        sized_frame(&overflow, 212, proto::HashKind::Token, 32),
+        GATEWAY,
+    );
+    answer(
+        &mut decider_a,
+        &bed,
+        sized_frame(&overflow, 213, proto::HashKind::Token, 64),
+        GATEWAY,
+    );
+
+    let y_32 = format!("model={overflow} frame_block_size=32 recorded_block_size=256");
+    let y_64 = format!("model={overflow} frame_block_size=64 recorded_block_size=256");
+    let before_bump = logs.text();
+    assert_eq!(
+        (
+            before_bump.matches(&y_32).count(),
+            before_bump.matches(&y_64).count(),
+        ),
+        (0, 0),
+        "slot must stay held until block_sizes_epoch moves so decider A cannot miss an admitted model: {before_bump}"
+    );
+
+    tables.finish_block_size_epoch_bump();
+    answer(
+        &mut decider_b,
+        &bed,
+        sized_frame(&overflow, 214, proto::HashKind::Token, 32),
+        GATEWAY,
+    );
+    answer(
+        &mut decider_a,
+        &bed,
+        sized_frame(&overflow, 215, proto::HashKind::Token, 64),
+        GATEWAY,
+    );
+    let after_bump = logs.text();
+    assert_eq!(
+        (
+            after_bump.matches(&y_32).count(),
+            after_bump.matches(&y_64).count(),
+        ),
+        (1, 1),
+        "{after_bump}"
     );
 }
