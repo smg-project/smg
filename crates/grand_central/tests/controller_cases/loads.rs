@@ -28,8 +28,7 @@ use smg_grand_central::{
 use smg_grpc_client::{vllm_proto, VllmEngineClient};
 use smg_worker::{health::overload::OverloadThresholds, runtime::StallReason};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{mpsc, oneshot},
     task::JoinSet,
     time::timeout,
@@ -39,7 +38,7 @@ use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, Code, Streaming};
 use crate::{
     config,
     engines::{mock_engine, polled_engine},
-    net::{http_get, loopback},
+    net::{http_get, http_post, loopback},
     ready, stating,
 };
 
@@ -970,34 +969,6 @@ async fn the_serve_renders_kv_index_and_event_series() {
     };
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");
-}
-
-async fn http_post(addr: SocketAddr, path: &str) -> Result<(u16, String), String> {
-    let mut stream = TcpStream::connect(addr)
-        .await
-        .map_err(|error| format!("connect {addr}: {error}"))?;
-    stream
-        .write_all(
-            format!(
-                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .await
-        .map_err(|error| error.to_string())?;
-    let text = String::from_utf8_lossy(&response).into_owned();
-    let status = text
-        .split(' ')
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| format!("no status line in {text:?}"))?;
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
-    Ok((status, body))
 }
 
 #[tokio::test]
