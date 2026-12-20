@@ -41,7 +41,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             UpdatePoliciesStep::register(app_context, updated_workers, hint).await;
             let connected = app_context.worker_registry.connect_signal_sender();
             for rank in updated_workers {
-                pd_admission::announce_decode_window(rank.as_ref());
+                pd_admission::announce_decode_window(&app_context.worker_registry, rank);
                 let _ = connected.send(
                     WorkerConnected {
                         url: rank.url().to_owned(),
@@ -96,7 +96,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
         // An update that rebuilt a worker holds a new object under its URL, and the stream must
         // follow it; last in the step because a restart waits for the old task to end.
         for worker in updated_workers {
-            pd_admission::follow_rebuilt_decode_window(worker.as_ref());
+            pd_admission::follow_rebuilt_decode_window(&app_context.worker_registry, worker);
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
