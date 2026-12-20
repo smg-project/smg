@@ -2755,13 +2755,21 @@ mod validated_body_tests {
 
 #[cfg(test)]
 mod openapi_admin_schema_tests {
+    use std::convert::Infallible;
+
     use axum::{
         body::Body,
         extract::Request,
-        http::{header::CONTENT_TYPE, StatusCode},
+        http::{
+            header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
+            StatusCode,
+        },
         response::IntoResponse,
     };
+    use bytes::Bytes;
+    use futures_util::stream;
     use serde_json::Value;
+    use smg::config::RouterConfig;
     use smg_worker::worker::{FlushCacheResult, ProfileResult};
     use tower::ServiceExt;
 
@@ -2769,6 +2777,7 @@ mod openapi_admin_schema_tests {
 
     const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
         "$ref",
+        "oneOf",
         "type",
         "enum",
         "minimum",
@@ -2820,6 +2829,27 @@ mod openapi_admin_schema_tests {
             if !additional.is_boolean() {
                 return Err(format!(
                     "{at}: unsupported non-boolean additionalProperties {additional}"
+                ));
+            }
+        }
+
+        if let Some(branches) = schema_obj.get("oneOf") {
+            let branches = branches
+                .as_array()
+                .ok_or_else(|| format!("{at}: non-array oneOf {branches}"))?;
+            let mut matches = 0usize;
+            let mut errors = Vec::new();
+            for (idx, branch) in branches.iter().enumerate() {
+                match validate_against_schema(doc, branch, instance, &format!("{at}.oneOf[{idx}]"))
+                {
+                    Ok(()) => matches += 1,
+                    Err(err) => errors.push(err),
+                }
+            }
+            if matches != 1 {
+                return Err(format!(
+                    "{at}: expected exactly 1 oneOf branch to match, got {matches} ({})",
+                    errors.join("; ")
                 ));
             }
         }
@@ -2944,22 +2974,14 @@ mod openapi_admin_schema_tests {
     ) -> Result<(), String> {
         let status_key = status.as_u16().to_string();
         let responses = &doc["paths"][path]["post"]["responses"];
-        let key = if responses.get(&status_key).is_some() {
-            status_key.as_str()
-        } else if status.is_client_error() && responses.get("4XX").is_some() {
-            "4XX"
-        } else {
-            return Err(format!(
-                "{case}: POST {path} missing OpenAPI response for {status_key}"
-            ));
-        };
-        let schema = responses[key]["content"]["application/json"]
-            .get("schema")
+        let schema = responses
+            .get(&status_key)
+            .and_then(|resp| resp["content"]["application/json"].get("schema"))
             .filter(|schema| schema.is_object())
             .ok_or_else(|| {
-                format!("{case}: POST {path} missing application/json schema for {key}")
+                format!("{case}: POST {path} missing application/json schema for {status_key}")
             })?;
-        validate_against_schema(doc, schema, body, &format!("{case} ({path} {key})"))
+        validate_against_schema(doc, schema, body, &format!("{case} ({path} {status_key})"))
     }
 
     #[tokio::test]
@@ -3123,21 +3145,98 @@ mod openapi_admin_schema_tests {
             }
         }
 
-        let ctx = AppTestContext::new(vec![]).await;
+        let mut config = RouterConfig::builder()
+            .regular_mode(vec![])
+            .round_robin_policy()
+            .host("127.0.0.1")
+            .port(4399)
+            .max_payload_size(64)
+            .request_timeout_secs(60)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        config.health_check.disable_health_check = true;
+        let ctx = AppTestContext::new_with_config(config, vec![]).await;
         let app = ctx.create_app();
         for path in ["/start_profile", "/stop_profile"] {
-            let req = Request::builder()
+            let malformed = Request::builder()
                 .method("POST")
                 .uri(path)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from("{not json"))
                 .expect("malformed profile request");
-            let resp = app.clone().oneshot(req).await.expect("profile refusal");
-            let (status, body) = read_wire_response(resp)
-                .await
-                .expect("profile refusal body");
+            let (status, body) =
+                read_wire_response(app.clone().oneshot(malformed).await.expect("400"))
+                    .await
+                    .expect("400 body");
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
             check_route_response(&doc, path, status, &body, "profile 400 refusal")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let bad_encoding = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_ENCODING, "br")
+                .body(Body::from("{}"))
+                .expect("unsupported encoding profile request");
+            let (status, body) =
+                read_wire_response(app.clone().oneshot(bad_encoding).await.expect("415"))
+                    .await
+                    .expect("415 body");
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}: {body}");
+            check_route_response(&doc, path, status, &body, "profile 415 refusal")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let declared_too_large = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, "128")
+                .body(Body::from(" ".repeat(128)))
+                .expect("declared oversized profile request");
+            let (status, body) = read_wire_response(
+                app.clone()
+                    .oneshot(declared_too_large)
+                    .await
+                    .expect("413 edge"),
+            )
+            .await
+            .expect("413 edge body");
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body}");
+            assert!(
+                body["error"].is_object(),
+                "{path} edge 413 should use ErrorResponse: {body}"
+            );
+            check_route_response(&doc, path, status, &body, "profile 413 declared")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let frames: Vec<Result<Bytes, Infallible>> = vec![
+                Ok(Bytes::from(vec![b' '; 40])),
+                Ok(Bytes::from(vec![b' '; 40])),
+            ];
+            let streamed_too_large = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(stream::iter(frames)))
+                .expect("streamed oversized profile request");
+            let (status, body) = read_wire_response(
+                app.clone()
+                    .oneshot(streamed_too_large)
+                    .await
+                    .expect("413 worker"),
+            )
+            .await
+            .expect("413 worker body");
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body}");
+            assert!(
+                body["error"].is_string(),
+                "{path} streamed 413 should use WorkerErrorResponse: {body}"
+            );
+            check_route_response(&doc, path, status, &body, "profile 413 streamed")
                 .unwrap_or_else(|err| panic!("{err}; body={body}"));
         }
         ctx.shutdown().await;

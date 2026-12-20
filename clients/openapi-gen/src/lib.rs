@@ -300,7 +300,7 @@ fn flush_cache_schema(status: &str, description: &str, extra: &[(&str, Value)]) 
         ),
         (
             "total_grpc_workers".to_string(),
-            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered gRPC workers and direct-ZMQ workers with an available flush-capable connection"}),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered gRPC workers, plus direct-ZMQ workers with an available flush-capable connection"}),
         ),
         (
             "total_zmq_workers_skipped".to_string(),
@@ -432,7 +432,12 @@ fn profile_schema(status: &str, description: &str, extra: &[(&str, Value)]) -> V
     })
 }
 
-fn profile_responses(ok_desc: &str, partial_desc: &str) -> BTreeMap<String, Response> {
+fn profile_responses(
+    ok_desc: &str,
+    partial_desc: &str,
+    worker_error_name: &str,
+    error_name: &str,
+) -> BTreeMap<String, Response> {
     let successful = serde_json::json!({
         "type": "array",
         "description": "Addresses of workers on which the profiling operation succeeded",
@@ -461,6 +466,13 @@ fn profile_responses(ok_desc: &str, partial_desc: &str) -> BTreeMap<String, Resp
             ),
         ),
         (
+            "400".to_string(),
+            Response {
+                description: "Malformed or invalid JSON request body".to_string(),
+                content: Some(json_content(worker_error_name)),
+            },
+        ),
+        (
             "404".to_string(),
             inline_status_response(
                 "No workers are registered, or no registered worker matched the requested url",
@@ -470,6 +482,22 @@ fn profile_responses(ok_desc: &str, partial_desc: &str) -> BTreeMap<String, Resp
                     &[],
                 ),
             ),
+        ),
+        (
+            "413".to_string(),
+            inline_status_response(
+                "Request body exceeded the payload limit (streamed overrun returns WorkerErrorResponse; declared Content-Length over the limit returns ErrorResponse)",
+                serde_json::json!({
+                    "oneOf": [schema_ref(worker_error_name), schema_ref(error_name)]
+                }),
+            ),
+        ),
+        (
+            "415".to_string(),
+            Response {
+                description: "Unsupported Content-Encoding on the request body".to_string(),
+                content: Some(json_content(worker_error_name)),
+            },
         ),
     ])
 }
@@ -970,12 +998,11 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Start a profiling run on every worker, or on the one `url` names",
                 None,
                 Some(optional_json_body(&start_profile_name)),
-                refused_with(
-                    profile_responses(
-                        "Profiling started on every targeted worker",
-                        "Profiling failed to start on at least one targeted worker; per-worker outcomes are in successful and failed",
-                    ),
+                profile_responses(
+                    "Profiling started on every targeted worker",
+                    "Profiling failed to start on at least one targeted worker; per-worker outcomes are in successful and failed",
                     &worker_error_name,
+                    &error_name,
                 ),
             )),
             ..PathItem::default()
@@ -989,12 +1016,11 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Stop the profiling run on every worker, or on the one `url` names",
                 None,
                 Some(optional_json_body(&stop_profile_name)),
-                refused_with(
-                    profile_responses(
-                        "Profiling stopped on every targeted worker",
-                        "Profiling failed to stop on at least one targeted worker; per-worker outcomes are in successful and failed",
-                    ),
+                profile_responses(
+                    "Profiling stopped on every targeted worker",
+                    "Profiling failed to stop on at least one targeted worker; per-worker outcomes are in successful and failed",
                     &worker_error_name,
+                    &error_name,
                 ),
             )),
             ..PathItem::default()

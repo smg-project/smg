@@ -208,6 +208,7 @@ fn the_loads_routes_refuse_in_the_worker_envelope() {
 
 const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
     "$ref",
+    "oneOf",
     "type",
     "enum",
     "minimum",
@@ -259,6 +260,26 @@ fn validate_against_schema(
         if !additional.is_boolean() {
             return Err(format!(
                 "{at}: unsupported non-boolean additionalProperties {additional}"
+            ));
+        }
+    }
+
+    if let Some(branches) = schema_obj.get("oneOf") {
+        let branches = branches
+            .as_array()
+            .ok_or_else(|| format!("{at}: non-array oneOf {branches}"))?;
+        let mut matches = 0usize;
+        let mut errors = Vec::new();
+        for (idx, branch) in branches.iter().enumerate() {
+            match validate_against_schema(doc, branch, instance, &format!("{at}.oneOf[{idx}]")) {
+                Ok(()) => matches += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+        if matches != 1 {
+            return Err(format!(
+                "{at}: expected exactly 1 oneOf branch to match, got {matches} ({})",
+                errors.join("; ")
             ));
         }
     }
@@ -571,8 +592,9 @@ fn flush_cache_responses_match_wire_shapes_for_200_206_and_500() {
         .as_str()
         .expect("total_grpc_workers description");
     assert!(
-        grpc_desc.contains("connection"),
-        "total_grpc_workers description should mention available connection: {grpc_desc}"
+        grpc_desc.contains("gRPC workers, plus direct-ZMQ workers")
+            && grpc_desc.contains("connection"),
+        "total_grpc_workers description should qualify only direct-ZMQ workers: {grpc_desc}"
     );
     let zmq_skipped_desc = ok_schema["properties"]["total_zmq_workers_skipped"]["description"]
         .as_str()
@@ -626,24 +648,65 @@ fn profile_routes_responses_match_wire_shapes_for_200_206_and_404() {
                 "{path} missing profiling status {status}: {statuses:?}"
             );
         }
-        assert_eq!(
-            statuses,
-            BTreeSet::from(["200", "206", "404", "4XX"]),
-            "{path}"
+        assert!(
+            !statuses.contains("4XX"),
+            "{path} must not declare a 4XX wildcard that misrepresents auth or edge 413 bodies: {statuses:?}"
         );
-        let refused_schema = response_schema(&doc, path, "post", "4XX").expect("4XX schema");
+        for (status, code) in [("400", "BAD_REQUEST"), ("415", "UNSUPPORTED_MEDIA_TYPE")] {
+            let schema =
+                response_schema(&doc, path, "post", status).unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(
+                schema["$ref"],
+                json!("#/components/schemas/WorkerErrorResponse"),
+                "{path} {status} should reference WorkerErrorResponse"
+            );
+            validate_against_schema(
+                &doc,
+                schema,
+                &json!({"error": "Refused request body", "code": code}),
+                &format!("{path} {status}"),
+            )
+            .unwrap_or_else(|err| panic!("valid {path} {status} refusal rejected: {err}"));
+        }
+        let too_large_schema =
+            response_schema(&doc, path, "post", "413").unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(
-            refused_schema["$ref"],
-            json!("#/components/schemas/WorkerErrorResponse"),
-            "{path} 4XX should reference WorkerErrorResponse"
+            too_large_schema["oneOf"],
+            json!([
+                {"$ref": "#/components/schemas/WorkerErrorResponse"},
+                {"$ref": "#/components/schemas/ErrorResponse"}
+            ]),
+            "{path} 413 should accept WorkerErrorResponse or ErrorResponse"
         );
         validate_against_schema(
             &doc,
-            refused_schema,
-            &json!({"error": "Invalid JSON data", "code": "BAD_REQUEST"}),
-            &format!("{path} 4XX"),
+            too_large_schema,
+            &json!({"error": "Request body exceeded the payload limit", "code": "PAYLOAD_TOO_LARGE"}),
+            &format!("{path} 413 worker"),
         )
-        .unwrap_or_else(|err| panic!("valid {path} 4XX refusal rejected: {err}"));
+        .unwrap_or_else(|err| panic!("valid {path} 413 WorkerErrorResponse rejected: {err}"));
+        validate_against_schema(
+            &doc,
+            too_large_schema,
+            &json!({
+                "error": {
+                    "message": "Request body exceeded the payload limit (max_payload_size)",
+                    "type": "invalid_request_error",
+                    "param": null,
+                    "code": "request_body_too_large"
+                }
+            }),
+            &format!("{path} 413 edge"),
+        )
+        .unwrap_or_else(|err| panic!("valid {path} 413 ErrorResponse rejected: {err}"));
+        assert!(validate_against_schema(
+            &doc,
+            too_large_schema,
+            &json!({"error": 123}),
+            "413 invalid"
+        )
+        .unwrap_err()
+        .contains("expected exactly 1 oneOf branch to match, got 0"));
 
         let ok_schema = response_schema(&doc, path, "post", "200").expect("200 schema");
         let partial_schema = response_schema(&doc, path, "post", "206").expect("206 schema");
@@ -762,10 +825,16 @@ fn schema_validator_fails_closed_on_unsupported_keywords() {
     let doc = document_value();
     for (label, schema, instance, expected) in [
         (
-            "oneOf",
-            json!({"oneOf": [{"type": "string"}]}),
+            "anyOf",
+            json!({"anyOf": [{"type": "string"}]}),
             json!("ok"),
-            "unsupported schema keyword `oneOf`",
+            "unsupported schema keyword `anyOf`",
+        ),
+        (
+            "allOf",
+            json!({"allOf": [{"type": "string"}]}),
+            json!("ok"),
+            "unsupported schema keyword `allOf`",
         ),
         (
             "const",
@@ -784,6 +853,12 @@ fn schema_validator_fails_closed_on_unsupported_keywords() {
             json!({"type": "object", "additionalProperties": {"type": "string"}}),
             json!({"extra": "ok"}),
             "unsupported non-boolean additionalProperties",
+        ),
+        (
+            "oneOf ambiguous",
+            json!({"oneOf": [{"type": "string"}, {"type": "string"}]}),
+            json!("ok"),
+            "expected exactly 1 oneOf branch to match, got 2",
         ),
     ] {
         let err = validate_against_schema(&doc, &schema, &instance, label)
