@@ -1988,11 +1988,12 @@ fn enroll_member_checked_validates_u16_dp_rank_bounds() {
         sink.enroll_member_checked(engine, &max_url, Some(65_535)),
         MemberEnroll::Attached
     );
-    assert!(index.worker_id(&max_url).is_some());
+    let max_id = index.worker_id(&max_url).expect("rank 65_535 interned");
     assert_eq!(
         admit(&sink, row.id, &stored(1, 2_000, Some(65_535))),
         BatchOutcome::Applied
     );
     assert_eq!(applied(&sink, row.id, u16::MAX), Some(1));
+    assert_eq!(index.worker_block_count(max_id), 1);
     assert_eq!(row.removed_count(row.id), 2);
 }
