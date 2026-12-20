@@ -9,11 +9,8 @@ use crate::test_support::{
 
 const UPSTREAM_REFUSAL: &str = r#"{"error":{"message":"Rate limit reached for model in organization org-abc123 project proj_xyz789","type":"rate_limit","code":"rate_limit_exceeded"}}"#;
 
-/// A provider's answer with what this build does not model: a web fetch
-/// result block, the diagnostics, and usage keys beyond the two counts.
 const UPSTREAM_ANSWER: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"web_fetch_result","url":"https://example.com","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"page"}}}},{"type":"text","text":"done"}],"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"diagnostics":{"cache_miss_reason":null},"usage":{"input_tokens":7,"output_tokens":3,"speed":"fast","server_tool_use":{"web_search_requests":0,"web_fetch_requests":1}},"container":null}"#;
 
-/// The rendered `smg_router_tokens_total` line of `model` for one token type.
 fn tokens_line(
     handle: &metrics_exporter_prometheus::PrometheusHandle,
     model: &str,
@@ -32,9 +29,6 @@ fn tokens_line(
         .map(str::to_string)
 }
 
-/// A plain answer leaves as the provider wrote it, under its status and
-/// content type, what this build does not model included, and its token
-/// counts are counted.
 #[tokio::test]
 async fn a_plain_answer_leaves_as_the_provider_wrote_it() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -59,8 +53,6 @@ async fn a_plain_answer_leaves_as_the_provider_wrote_it() {
     assert!(output.ends_with(" 3"), "{output}");
 }
 
-/// A plain answer that is no JSON object is still the 502 `parse_error`,
-/// counted as a bad response.
 #[tokio::test]
 async fn a_plain_answer_that_is_no_json_object_is_still_a_parse_error() {
     for body in ["not json", "[1, 2]"] {
@@ -78,8 +70,6 @@ async fn a_plain_answer_that_is_no_json_object_is_still_a_parse_error() {
     }
 }
 
-/// An answer without a content type is relayed as JSON, which it was
-/// checked to be.
 #[tokio::test]
 async fn a_plain_answer_without_a_content_type_is_relayed_as_json() {
     let response = relay_response(upstream(200, None, UPSTREAM_ANSWER), "m", Instant::now()).await;
@@ -92,8 +82,6 @@ async fn a_plain_answer_without_a_content_type_is_relayed_as_json() {
     );
 }
 
-/// A provider's refusal reaches the Messages caller under its status with
-/// the operator's organization and project gone.
 #[tokio::test]
 async fn an_upstream_errors_body_loses_the_operators_identifiers() {
     let refusal = upstream(429, None, UPSTREAM_REFUSAL);
@@ -105,8 +93,6 @@ async fn an_upstream_errors_body_loses_the_operators_identifiers() {
     assert!(text.contains("Rate limit reached for model"), "{text}");
 }
 
-/// A client whose budget for a call is `timeout`, the process TLS crypto
-/// provider installed first.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -129,11 +115,6 @@ fn request() -> CreateMessageRequest {
     .expect("a request")
 }
 
-/// Every line the transport writes about a worker names its address
-/// masked: a worker registered with credentials at a port nobody listens
-/// on fails its send, and neither the request-built line nor the send
-/// lines carry the credentials. The capture is the tracing subscriber
-/// itself, so the rendering is read as a log reader would.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn the_transports_lines_name_the_worker_masked() {
@@ -162,9 +143,6 @@ async fn the_transports_lines_name_the_worker_masked() {
     assert!(logs_contain(&format!("{MASKED_WORKER_URL}/v1/messages")));
 }
 
-/// An upstream that sends its headers and then stalls past the request's
-/// timeout is the 504 counted under `timeout`/`deadline`, as a send that
-/// times out is, not a `parse_error`.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -220,9 +198,6 @@ async fn a_plain_answer_whose_body_stalls_is_a_deadline() {
     stalled.abort();
 }
 
-/// A send the request timeout cuts is the caller's 504 and one error
-/// counted against the model under `timeout`/`deadline`, with a duration
-/// sample; the upstream completes the handshake and never answers.
 #[tokio::test]
 async fn a_send_that_times_out_is_counted_as_a_deadline_against_the_model() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -256,9 +231,6 @@ async fn a_send_that_times_out_is_counted_as_a_deadline_against_the_model() {
     );
 }
 
-/// A send nothing answers (the port refuses the connection) is the
-/// caller's 502 and one error counted against the model under
-/// `backend_error`/`transport_disconnect`, with a duration sample.
 #[tokio::test]
 async fn a_refused_connection_is_counted_as_a_transport_disconnect_against_the_model() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -291,9 +263,6 @@ async fn a_refused_connection_is_counted_as_a_transport_disconnect_against_the_m
     );
 }
 
-/// A send nothing answers: the caller's 502 and the transport's line say
-/// why without the request URL. The HTTP client's own error text ends
-/// with it, its query kept.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_failed_send_goes_without_the_clients_url() {
@@ -318,9 +287,6 @@ async fn a_failed_send_goes_without_the_clients_url() {
     assert!(!logs_contain("s3cret"));
 }
 
-/// An answer that is no JSON: the failure line says why without the
-/// request URL. The HTTP client's text of a failed body read ends with
-/// it, its query kept.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn an_answer_that_is_no_json_goes_without_the_clients_url_in_its_line() {
@@ -340,8 +306,6 @@ async fn an_answer_that_is_no_json_goes_without_the_clients_url_in_its_line() {
     assert!(!logs_contain("s3cret"));
 }
 
-/// A body lost mid-answer: the caller's 502 and the failure line say why
-/// without the request URL.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_body_cut_short_goes_without_the_clients_url() {
@@ -365,10 +329,6 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-/// The configured key goes out as `x-api-key` with the version header when
-/// the caller sent no credential; a caller's own `x-api-key` or
-/// `authorization` wins and the configured key stays home; without either
-/// nothing is added.
 #[test]
 fn the_configured_key_goes_out_when_the_caller_sent_none() {
     let configured = "provider-key".to_string();

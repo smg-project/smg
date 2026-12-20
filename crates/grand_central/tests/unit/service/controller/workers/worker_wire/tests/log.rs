@@ -1,6 +1,3 @@
-//! The log's entries, a page of rows and the membership events: what each
-//! goes out as on the wire, and what each comes back as.
-
 use super::*;
 
 #[test]
@@ -42,8 +39,6 @@ fn a_log_entry_of_each_membership_write_has_its_case_at_the_entrys_place() {
             Event::Relabelled(row(&new))
         );
     }
-    // The new incarnation's status came over from the old one's, or it
-    // is a fresh row's.
     let replacement = MembershipChange::Replaced {
         old: old.id,
         new: new.id,
@@ -68,9 +63,6 @@ fn a_log_entry_of_each_membership_write_has_its_case_at_the_entrys_place() {
         )),
         removed(&old)
     );
-    // A status entry is read by its kind. It holds no row, and its
-    // event is the one a status write was always sent as, field by
-    // field: the models it holds are for a watch's filter alone.
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
     let moved = Entry {
         at,
@@ -98,9 +90,6 @@ fn a_log_entry_of_each_membership_write_has_its_case_at_the_entrys_place() {
             term: 4,
         })
     );
-    // A shape the store never tells, and an entry that is no worker's
-    // event. A status is none of a membership entry's shapes, with a
-    // row or with none.
     assert_eq!(member(&entry(registered, None, None)), None);
     let status = MembershipChange::StatusChanged {
         id: new.id,
@@ -192,12 +181,8 @@ fn every_kind_of_log_entry_is_sent_under_a_case_of_its_own() {
             2
         )))
     );
-    // A status entry is sent as the status event of its change: the
-    // models it holds are not sent.
     let moved = status_changed(stored.id, WorkerStatus::Pending, WorkerStatus::Ready, false);
     assert_eq!(entries[2], Some(Sent::Membership(event(moved, 3, 1, 2))));
-    // A membership entry in a shape the store never tells is sent with
-    // no case set: the standby reads an event it does not know.
     let untold = Written::Member {
         epoch: 1,
         change: MembershipChange::Registered { id: stored.id },
@@ -251,7 +236,6 @@ fn every_membership_event_comes_back_as_the_change_the_store_follows() {
         sent(relabelled, Some(&new), None),
         Ok((6, relabelled, row.clone()))
     );
-    // A resize crosses as a relabel: the store reads the widths.
     assert_eq!(
         sent(resized, Some(&new), None),
         Ok((6, relabelled, row.clone()))
@@ -261,7 +245,6 @@ fn every_membership_event_comes_back_as_the_change_the_store_follows() {
         Ok((6, replacement, row))
     );
     assert_eq!(sent(removal, None, Some(&old)), Ok((6, removal, None)));
-    // A status entry comes back as the status change, with no row.
     let moved = Entry {
         at: Position { seq: 9, term: 4 },
         event: Written::Status {
@@ -275,7 +258,6 @@ fn every_membership_event_comes_back_as_the_change_the_store_follows() {
     };
     let back = told_change(&member(&moved).expect("a status event"), now);
     assert_eq!(back, Ok((6, status, None)));
-    // A watch's own cases and an event of no case are not a change.
     for event in [
         None,
         Some(Event::Snapshot(proto::WorkerSnapshot::default())),

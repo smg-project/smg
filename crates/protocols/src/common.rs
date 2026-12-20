@@ -17,10 +17,6 @@ use validator;
 
 use crate::strict_value::StrictValue;
 
-// ============================================================================
-// Default value helpers
-// ============================================================================
-
 /// A typed request as a `Value` whose `f32` fields print as the shortest
 /// decimal that round-trips the parsed value. `serde_json::to_value` stores
 /// an `f32` widened to `f64`, so a client's `"top_p": 0.95` would go
@@ -161,10 +157,6 @@ where
     Option::<bool>::deserialize(deserializer).map(|opt| opt.unwrap_or(true))
 }
 
-// ============================================================================
-// GenerationRequest Trait
-// ============================================================================
-
 /// The request fields that partition a backend's prefix cache.
 ///
 /// Engines namespace their prefix (KV) caches by client-supplied values: a
@@ -242,10 +234,6 @@ pub trait GenerationRequest: Send + Sync {
         CachePartition::default()
     }
 }
-
-// ============================================================================
-// String/Array Utilities
-// ============================================================================
 
 /// A type that can be either a single string or an array of strings
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
@@ -345,10 +333,6 @@ impl<'a> Iterator for StringOrArrayIter<'a> {
 }
 
 impl<'a> ExactSizeIterator for StringOrArrayIter<'a> {}
-
-// ============================================================================
-// Validation helpers
-// ============================================================================
 
 /// A validation error with the public API's `code` and message.
 pub(crate) fn invalid(
@@ -598,7 +582,6 @@ pub fn json_type_name(value: &Value) -> &'static str {
 /// the chat and the completion request; the serving path bounds the ids by
 /// the model's vocabulary before the map reaches an engine.
 pub fn validate_logit_bias(bias: &HashMap<String, f32>) -> Result<(), validator::ValidationError> {
-    // The key first seen for each token id.
     let mut keys_by_id = HashMap::with_capacity(bias.len());
     for (key, bias) in bias {
         let Some(id) = key.parse::<i32>().ok().filter(|id| *id >= 0) else {
@@ -702,10 +685,6 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
     }
     Ok(())
 }
-
-// ============================================================================
-// Content Parts (for multimodal messages)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "type")]
@@ -889,10 +868,6 @@ pub struct VideoUrl {
     pub max_long_side_pixel: Option<u32>,
 }
 
-// ============================================================================
-// Response Format (for structured outputs)
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum ResponseFormat {
@@ -900,13 +875,8 @@ pub enum ResponseFormat {
     Text,
     #[serde(rename = "json_object")]
     JsonObject,
-    // The schema rides behind a pointer, as the tag's object below does: a
-    // format is then two words wherever a request or a route task holds one.
-    // Inline, the schema's 128 bytes had put the Gateway's chat route task,
-    // which holds a request's format three times over its awaits, over the
-    // allocator's 3,584-byte class edge on every chat request. A text or
-    // json_object format allocates nothing. No `///` here: the variant's doc
-    // would become its description in the generated OpenAPI document.
+    // Boxed so a format is two words wherever a request or route task holds one. No `///` here: the
+    // variant's doc would become its description in the generated OpenAPI document.
     #[serde(rename = "json_schema")]
     JsonSchema { json_schema: Box<JsonSchemaFormat> },
     /// A structural tag: JSON held to a schema between the tags it names, free
@@ -917,7 +887,6 @@ pub enum ResponseFormat {
     StructuralTag {
         /// Every key but `type`, in the order they arrived; written back the
         /// same.
-        // Behind a pointer, as the schema above is.
         #[serde(flatten)]
         spec: Box<Map<String, Value>>,
     },
@@ -1106,8 +1075,7 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                 let mut kind: Option<ResponseFormatKind> = None;
                 let mut schema: Option<Schema> = None;
                 let mut schema_twice = false;
-                // the other keys, a structural tag's object: kept while the
-                // kind may still be one
+                // The other keys, a structural tag's object: kept while the kind may still be one.
                 let mut spec = Map::new();
                 while let Some(field) = map.next_key::<Field>()? {
                     match field {
@@ -1121,16 +1089,14 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                             }
                         }
                         Field::JsonSchema if kind == Some(ResponseFormatKind::StructuralTag) => {
-                            // a repeat of one read before the kind: the last
-                            // value, in the first one's place
                             schema_twice |= schema.is_some();
                             spec.insert("json_schema".to_owned(), map.next_value()?);
                         }
                         Field::JsonSchema => {
                             if schema.is_some() {
-                                // the derive reports the duplicate once the
-                                // object is read, whatever the second value;
-                                // a tag keeps the last, in the first one's place
+                                // The derive reports the duplicate once the object is read,
+                                // whatever the second value; a tag keeps the last, in the first
+                                // one's place.
                                 schema_twice = true;
                                 if kind.is_none() {
                                     spec.insert("json_schema".to_owned(), map.next_value()?);
@@ -1170,8 +1136,6 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                     ResponseFormatKind::Text => ResponseFormat::Text,
                     ResponseFormatKind::JsonObject => ResponseFormat::JsonObject,
                     ResponseFormatKind::StructuralTag => {
-                        // the place kept before the kind takes its value; a
-                        // repeat of the key already took it
                         if let Some(Schema::Kept(kept)) = schema.filter(|_| !schema_twice) {
                             spec.insert("json_schema".to_owned(), Value::from(kept));
                         }
@@ -1386,10 +1350,6 @@ pub fn validate_json_schema_shape(
     Err(invalid(code, message))
 }
 
-// ============================================================================
-// Streaming
-// ============================================================================
-
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct StreamOptions {
     /// Chat Completions / Completions: include usage block at end of stream.
@@ -1429,10 +1389,6 @@ pub struct FunctionCallDelta {
     pub name: Option<String>,
     pub arguments: Option<String>,
 }
-
-// ============================================================================
-// Tools and Function Calling
-// ============================================================================
 
 /// Tool choice value for simple string options
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -1931,7 +1887,6 @@ impl schemars::JsonSchema for FunctionCall {
         "FunctionCall".into()
     }
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        // FunctionCall is either "none", "auto", or {"name": "..."}
         let name_schema = generator.subschema_for::<String>();
         schemars::json_schema!({
             "anyOf": [
@@ -1987,9 +1942,6 @@ fn deserialize_arguments_text<'de, D: Deserializer<'de>>(
     }
 }
 
-// ============================================================================
-// Usage and Logging
-// ============================================================================
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Usage {
@@ -2014,9 +1966,8 @@ impl Usage {
 
     /// Add cached token details to this Usage
     pub fn with_cached_tokens(mut self, cached_tokens: u32) -> Self {
-        // Calling this builder means the backend supplied cache accounting.
-        // Zero is therefore evidence of a cold miss, not absence of support,
-        // and must remain distinguishable from `prompt_tokens_details: None`.
+        // Zero is evidence of a cold miss, not absence of support, and must remain distinguishable
+        // from `prompt_tokens_details: None`.
         self.prompt_tokens_details = Some(PromptTokenUsageInfo {
             cached_tokens,
             audio_tokens: None,
@@ -2192,10 +2143,6 @@ pub struct TopLogProb {
     pub bytes: Option<Vec<u8>>,
 }
 
-// ============================================================================
-// Error Types
-// ============================================================================
-
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ErrorResponse {
     pub error: ErrorDetail,
@@ -2210,10 +2157,6 @@ pub struct ErrorDetail {
     pub param: Option<String>,
     pub code: Option<String>,
 }
-
-// ============================================================================
-// Input Types
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
@@ -2335,9 +2278,6 @@ pub enum LoRAPath {
     Batch(Vec<Option<String>>),
 }
 
-// ============================================================================
-// Redacted Types
-// ============================================================================
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Redacted(pub String);
 
@@ -2346,10 +2286,6 @@ impl std::fmt::Debug for Redacted {
         f.write_str("[REDACTED]")
     }
 }
-
-// ============================================================================
-// Response Prompt
-// ============================================================================
 
 /// Reference to a prompt template and its variables.
 #[serde_with::skip_serializing_none]
@@ -2413,10 +2349,6 @@ pub enum Detail {
     Original,
 }
 
-// ============================================================================
-// Responses API: prompt-cache retention & context management
-// ============================================================================
-
 /// Retention policy for prompt-cache entries on the Responses API.
 ///
 /// Spec: `prompt_cache_retention: "in_memory" | "24h"` (`PromptCacheRetentionEnum`).
@@ -2449,10 +2381,6 @@ pub struct ContextManagementEntry {
 pub enum ContextManagementType {
     Compaction,
 }
-
-// ============================================================================
-// Responses API: conversation reference
-// ============================================================================
 
 /// Reference to a conversation the response belongs to.
 ///
@@ -2493,7 +2421,6 @@ mod tests {
     /// sorted, where a standard map gave every parse an order of its own.
     #[test]
     fn equal_requests_are_written_as_one_body_with_sorted_map_keys() {
-        // A request type, a body with every map out of order, the maps as they are written.
         fn check<T: de::DeserializeOwned + Serialize>(body: &str, sorted: &[&str]) {
             let written: HashSet<String> = (0..8)
                 .map(|_| serde_json::to_string(&serde_json::from_str::<T>(body).unwrap()).unwrap())
@@ -2599,8 +2526,6 @@ mod tests {
 
     #[test]
     fn the_logprobs_object_carries_content_and_refusal() {
-        // Parsed as an engine reports it (content only), the object leaves
-        // with both of the public API's properties, `refusal` null.
         let logprobs: ChatLogProbs = serde_json::from_value(json!({
             "content": [{"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}]
         }))
@@ -2696,8 +2621,6 @@ mod tests {
         assert_eq!(opts.continuous_usage_stats, Some(true));
         assert_eq!(opts.other.get("step_usage_chunks"), Some(&json!("all")));
 
-        // Re-serializing must round-trip the engine-specific keys, otherwise the
-        // gateway would strip them on the way to the backend.
         assert_eq!(serde_json::to_value(&opts).unwrap(), raw);
     }
 
@@ -2984,7 +2907,6 @@ mod tests {
         let r: ConversationRef = serde_json::from_value(v).expect("string form");
         assert!(matches!(r, ConversationRef::Id(ref s) if s == "conv_abc"));
         assert_eq!(r.as_id(), "conv_abc");
-        // Bare string round-trips back to a JSON string.
         assert_eq!(serde_json::to_value(&r).unwrap(), json!("conv_abc"));
     }
 
@@ -2994,7 +2916,6 @@ mod tests {
         let r: ConversationRef = serde_json::from_value(v).expect("object form");
         assert!(matches!(r, ConversationRef::Object { ref id } if id == "conv_xyz"));
         assert_eq!(r.as_id(), "conv_xyz");
-        // Object round-trips back to an object.
         assert_eq!(serde_json::to_value(&r).unwrap(), json!({"id": "conv_xyz"}));
     }
 
@@ -3052,23 +2973,16 @@ mod tests {
 
     #[test]
     fn function_deserializes_without_parameters() {
-        // Per the OpenAI spec, omitting `parameters` defines a function with
-        // an empty parameter list: no schema was given, and a consumer that
-        // needs one reads the empty schema.
         let value = json!({"name": "web_search", "description": ""});
         let function: Function = serde_json::from_value(value).expect("parameterless function");
         assert_eq!(function.parameters, None);
         assert_eq!(function.parameters_schema(), &json!({}));
 
-        // An explicit null is the same thing: `Value::Null` is not a JSON
-        // Schema and must not reach the constraint builders as one.
         let value = json!({"name": "web_search", "parameters": null});
         let function: Function = serde_json::from_value(value).expect("null parameters");
         assert_eq!(function.parameters, None);
         assert_eq!(function.parameters_schema(), &json!({}));
 
-        // Serialized, such a function leaves the field out, as the client
-        // did; a client's own `{}` stays apart from it.
         assert_eq!(
             serde_json::to_value(&function).unwrap(),
             json!({"name": "web_search"})
@@ -3077,7 +2991,6 @@ mod tests {
             serde_json::from_value(json!({"name": "web_search", "parameters": {}})).unwrap();
         assert_eq!(empty.parameters, Some(json!({})));
 
-        // A real schema passes through untouched.
         let schema = json!({"type": "object", "properties": {"q": {"type": "string"}}});
         let value = json!({"name": "web_search", "parameters": schema});
         let function: Function = serde_json::from_value(value).expect("schema");
@@ -3249,7 +3162,6 @@ mod tests {
                 ),
                 Some("/properties/a/items/anyOf/1/properties/b"),
             ),
-            // First is depth first: the node under the first name, not its nearer sibling.
             (
                 pinned(
                     "properties",
@@ -3318,7 +3230,6 @@ mod tests {
                 }),
                 Some("/allOf/0"),
             ),
-            // First in a list is its first element.
             (pinned("anyOf", json!([open(), open()])), Some("/anyOf/0")),
             (
                 pinned(
@@ -3622,7 +3533,6 @@ mod tests {
         ] {
             assert_eq!(err(text), message, "{text}");
         }
-        // the sequence form the derive read is still read
         assert!(matches!(
             serde_json::from_str::<ResponseFormat>(r#"["text"]"#).expect("text"),
             ResponseFormat::Text
@@ -3638,7 +3548,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // inside a request: the field's end, and the one moved column
         let request_err = |format: &str| {
             let text = format!(
                 r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"response_format":{format},"max_tokens":8}}"#
@@ -3732,7 +3641,6 @@ mod tests {
             spec_of(&read(structures)).keys().collect::<Vec<_>>(),
             ["structures", "triggers"]
         );
-        // `type` last: the keys before it are kept, a `json_schema` among them
         let late = read(
             r#"{"triggers":["<w>"],"json_schema":{"name":"n","name":"m"},"structures":[],"type":"structural_tag"}"#,
         );
@@ -3751,7 +3659,6 @@ mod tests {
             serde_json::to_string(&read(ordered)).expect("writes"),
             r#"{"type":"structural_tag","triggers":["<w>"],"json_schema":{"name":"m"},"structures":[]}"#
         );
-        // a repeated `json_schema`: the last value, in the first one's place
         for text in [
             r#"{"json_schema":1,"triggers":[],"json_schema":2,"type":"structural_tag"}"#,
             r#"{"type":"structural_tag","json_schema":1,"triggers":[],"json_schema":2}"#,
@@ -3763,7 +3670,6 @@ mod tests {
                 "{text}"
             );
         }
-        // inside a request: the field reads and writes back as sent
         let body = format!(
             r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"response_format":{structures}}}"#
         );
@@ -3773,7 +3679,6 @@ mod tests {
             serde_json::to_value(&request).expect("writes")["response_format"],
             serde_json::from_str::<Value>(structures).expect("json")
         );
-        // the sequence form: the kind, then the object
         assert_eq!(
             spec_of(&read(r#"["structural_tag",{"triggers":[]}]"#)),
             serde_json::from_str::<Map<String, Value>>(r#"{"triggers":[]}"#).expect("an object")
@@ -3879,8 +3784,6 @@ mod tests {
                 r#"{"json_schema":{"name":1,"name":"b","schema":{}},"type":"json_schema"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 70",
             ),
-            // the field repeated at the top level: the first value is read
-            // before the repeat is raised, as the derive's visitor does
             (
                 r#"{"json_schema":{"name":1},"json_schema":{"name":"a","schema":{}},"type":"json_schema"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 86",
@@ -3893,9 +3796,8 @@ mod tests {
                 r#"{"json_schema":{"name":"a","schema":{}},"json_schema":{},"type":"json_schema"}"#,
                 "duplicate field `json_schema` at line 1 column 78",
             ),
-            // the eager read's one difference in text: a repeated `type` after
-            // a malformed schema reads the schema's error here and
-            // `duplicate field `type`` under the derive; both refuse the body
+            // Unlike the derive, a repeated `type` after a malformed schema reports the schema's
+            // error, not `duplicate field `type``; both refuse the body.
             (
                 r#"{"type":"json_schema","json_schema":{"name":1},"type":"text"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 45",
@@ -3914,8 +3816,6 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // a kept object with a repeated unknown key is as the derive read it:
-        // the key ignored, no error
         assert!(matches!(
             serde_json::from_str::<ResponseFormat>(
                 r#"{"json_schema":{"name":"a","schema":{},"note":1,"note":2},"type":"json_schema"}"#

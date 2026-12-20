@@ -1,5 +1,3 @@
-//! A gateway watches worker rows on the leader or a synced standby.
-
 use super::*;
 
 #[tokio::test]
@@ -8,7 +6,6 @@ async fn a_watch_past_its_principals_ceiling_is_refused_by_name() {
     elector.lead_at(Instant::now());
     service.shared.store.set_term(1);
     let watch = |by| from(by, proto::WatchWorkersRequest::default());
-    // A request refused by its field takes no seat.
     let needs = proto::WatchWorkersRequest {
         with_needs: true,
         ..Default::default()
@@ -34,7 +31,6 @@ async fn a_watch_past_its_principals_ceiling_is_refused_by_name() {
             "this principal holds its ceiling of 4 open watches: end one, then watch again"
         )
     );
-    // Another principal's watches are its own.
     service
         .watch_workers(watch("gateway-b"))
         .await
@@ -59,7 +55,6 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
         };
         from("operator-a", request)
     };
-    // Before the first applied frame, the standby's watch refusal carries `NotLeader` like a write.
     let refused = service.watch_workers(watch()).await.expect_err("refused");
     assert_eq!(
         (refused.code(), refused.message()),
@@ -93,7 +88,6 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
     );
     assert_eq!(service.shared.store.epoch(), 0);
 
-    // The registration reply and watch event must agree on the position after the term starts.
     service.shared.store.set_term(1);
     let mut stream = service
         .watch_workers(watch())
@@ -136,7 +130,6 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
     );
 }
 
-/// While the list is unproven, `Busy` persists across a gap between held watches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before() {
     use crate::service::proto::worker_event::Event;
@@ -155,7 +148,6 @@ async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before
     );
     let shared = Arc::new(shared.expect("the decider starts"));
     let mut running = shared.elect(elector, standing).expect("a thread");
-    // Apply the spec after the store learns the take and term and the fence opens.
     let begun = Instant::now();
     while store.term() == 0 || shared.leading(Instant::now()) != Some(1) {
         assert!(begun.elapsed() < Duration::from_secs(5), "no first lead");
@@ -178,7 +170,6 @@ async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before
     let ahead = bed::burst(&shared.deciders, &sender, &mut answers).await;
     assert_eq!(picks(&ahead), 16, "{ahead:?}");
 
-    // A watcher of the run before: this run's log starts after 9,000.
     let service = Service::new(vec![Scope::Gateway], Arc::clone(&shared));
     let resume = || {
         let after = proto::WatchWorkersRequest {
@@ -200,7 +191,6 @@ async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before
     let opened = service.watch_workers(resume()).await;
     let mut stream = opened.expect("opened").into_inner();
 
-    // With ready rows and no further writes, settling starts at the leader's first look.
     let word = tokio::time::timeout(Duration::from_secs(30), stream.next())
         .await
         .expect("the word within the settle time and the case's room")
@@ -219,7 +209,6 @@ async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before
         .expect("the election thread ends within 20 s of its stop");
 }
 
-/// Starting the election starts the feed task that can prove the list without a watcher.
 #[tokio::test]
 async fn a_list_that_settles_with_no_watch_holds_no_watch_of_the_run_before() {
     use std::{
@@ -234,7 +223,6 @@ async fn a_list_that_settles_with_no_watch_holds_no_watch_of_the_run_before() {
         service::{controller::workers::watch_workers::Watching, proto::worker_event::Event},
     };
 
-    /// Require an event on the first poll without yielding to the runtime.
     fn at_once(stream: &mut Watching) -> proto::WorkerEvent {
         let step = Pin::new(stream).poll_next(&mut Context::from_waker(Waker::noop()));
         let Poll::Ready(Some(Ok(event))) = step else {
@@ -257,7 +245,6 @@ async fn a_list_that_settles_with_no_watch_holds_no_watch_of_the_run_before() {
     );
     let shared = Arc::new(shared.expect("the decider starts"));
     let mut running = shared.elect(elector, standing).expect("a thread");
-    // The store learns the take, then its term. The fence opening dates the list's bound.
     let dated = || !store.list_unproven(Instant::now() + MemoryStore::UNPROVEN_FOR);
     let begun = Instant::now();
     while store.term() == 0 || shared.leading(Instant::now()) != Some(1) || !dated() {
@@ -315,7 +302,6 @@ async fn a_list_that_settles_with_no_watch_holds_no_watch_of_the_run_before() {
     };
     assert_eq!(row.id, late.0);
 
-    // The election's thread ends by the process's clock.
     tokio::time::resume();
     running.stop();
     tokio::time::timeout(Duration::from_secs(20), running.ended())
@@ -323,7 +309,6 @@ async fn a_list_that_settles_with_no_watch_holds_no_watch_of_the_run_before() {
         .expect("the election thread ends within 20 s of its stop");
 }
 
-/// A pre-take `None` can linger. A new `None` ends the watch even with the fence open.
 #[tokio::test]
 async fn a_watch_ends_at_a_role_told_after_its_open_and_at_none_before() {
     let mut elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
@@ -365,7 +350,6 @@ async fn a_watch_ends_at_a_role_told_after_its_open_and_at_none_before() {
     assert_eq!(service.shared.leading(Instant::now()), Some(1));
 }
 
-/// Losing sync ends a watch with the same refusal as a new open, naming the last observed holder.
 #[tokio::test]
 async fn a_standby_serves_a_watch_while_it_is_synced_with_its_leader() {
     let (_elector, standing, service, writer) = service_written(&[Scope::Gateway]);

@@ -1,7 +1,3 @@
-//! Build records, pools and targets through the public constructors. The example's scorer
-//! reads the same fields in these records and in the registry's published list. It favors
-//! the fewest in-flight requests across all ranks of an engine, including filtered ranks.
-
 use smg_grand_central::{
     document::{AppliedSpec, PolicySettings, PolicySpec},
     engine::{
@@ -16,7 +12,6 @@ use crate::{
     served, started, workers, MODEL,
 };
 
-/// Add the scorer to every profile and use the best-score picker.
 fn decided(mut document: PolicySpec) -> Engine {
     decided_by_engine_load(&mut document);
     let stages = stages().expect("a free name");
@@ -128,7 +123,6 @@ fn a_pair_is_decided_over_two_pools_made_by_hand() {
     }
 }
 
-/// Each worker on this published list is its own engine.
 #[test]
 fn the_programs_scorer_places_a_request_past_the_workers_under_way() {
     const PLAIN: Asked<'static> = Asked {

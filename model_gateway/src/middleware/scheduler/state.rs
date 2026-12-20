@@ -21,24 +21,18 @@ pub struct SchedulerState {
     /// Only for an explicit positive `rate_limit_tokens_per_second`. Use it for rate alone
     /// before admission or concurrency would be limited twice. `None` disables the rate check.
     pub rate_limiter: Option<Arc<TokenBucket>>,
-    /// Bound client-chosen keys (trusted headers or addresses) in both metrics and the interner.
-    /// See `SchedulerSettings::tenant_metric_top_n`.
     pub tenant_labels: BoundedLabels,
 }
 
-/// Which admission path the protected routes use. Chosen once at startup.
+/// Which admission path the protected routes use.
 #[derive(Clone)]
 pub enum AdmissionMode {
-    /// Legacy concurrency limit layer (default; zero behavior change).
     Legacy,
     Priority(Arc<SchedulerState>),
 }
 
 impl AdmissionMode {
-    /// When disabled, return `Legacy` without building a scheduler. Startup validation rejects
-    /// unreachable tenant keys. If they appear at runtime after a file change or skipped check,
-    /// warn and keep usable policies. Other load errors or a failed initial reservation check
-    /// log an error and fall back to `Legacy`.
+    /// The priority scheduler when enabled and it builds, else `Legacy` (a failed build is logged).
     pub fn from_config(
         rc: &RouterConfig,
         registry: Arc<WorkerRegistry>,
@@ -67,7 +61,6 @@ impl AdmissionMode {
         registry: Arc<WorkerRegistry>,
         rate_limiter: Option<Arc<TokenBucket>>,
     ) -> Result<Self, String> {
-        // Tier 4 uses `--max-concurrent-requests` when it fits `u16`, else the tracker default.
         let cap_settings = CapacityTrackerSettings {
             legacy_max_concurrent_requests: u16::try_from(rc.max_concurrent_requests)
                 .unwrap_or_else(|_| {
@@ -108,14 +101,14 @@ impl AdmissionMode {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{field} `{value}`: {reason}")]
 pub struct SchedulerConfigError {
-    /// The `RouterConfig` field.
     pub field: &'static str,
     /// Its configured value (the file's path for the YAML's errors).
     pub value: String,
     pub reason: String,
 }
 
-/// Validate scheduler flags and optional YAML before startup.
+/// Read the scheduler settings from the flags and the optional YAML file; any invalid value is an
+/// error.
 pub fn settings_from_config(rc: &RouterConfig) -> Result<SchedulerSettings, SchedulerConfigError> {
     read_settings(
         &rc.priority_scheduler_default_max_class,
@@ -144,7 +137,6 @@ pub(crate) fn settings_for_runtime(
     )
 }
 
-/// [`settings_for_runtime`] without its warning, for a check that only compares caps.
 pub(crate) fn settings_skipping_unreachable_keys(
     rc: &RouterConfig,
 ) -> Result<SchedulerSettings, SchedulerConfigError> {

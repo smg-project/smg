@@ -1,8 +1,5 @@
-//! A replay of a recording made on the SGLang wire, started with a tokenizer
-//! path of its own. An engine of this wire names its tokenizer in the server
-//! arguments as well as in the model info, and a gateway reads the server
-//! arguments over the model info. A test binary of its own: the recorded
-//! answers stand in the store of the process.
+//! An engine of this wire names its tokenizer in the server arguments as well as in the model info,
+//! and a gateway reads the server arguments over the model info.
 
 use std::sync::Arc;
 
@@ -14,8 +11,6 @@ use mock_worker::{
 use smg_grpc_client::{engine_labels::ServerInfo, SglangSchedulerClient};
 use tokio::net::TcpListener;
 
-/// Serve `cfg` as a gRPC worker of the SGLang wire on a free port: its
-/// client and the port.
 async fn start(cfg: Config) -> anyhow::Result<(SglangSchedulerClient, u16)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -37,8 +32,6 @@ async fn start(cfg: Config) -> anyhow::Result<(SglangSchedulerClient, u16)> {
     Ok((client, port))
 }
 
-/// What `worker` states: the model path and the tokenizer path of its model
-/// info, and the tokenizer path a gateway reads off its server arguments.
 async fn stated(worker: &SglangSchedulerClient) -> anyhow::Result<[Option<String>; 3]> {
     let model = worker.get_model_info().await.context("the model info")?;
     let server = worker.get_server_info().await.context("the server info")?;
@@ -81,20 +74,14 @@ async fn a_replay_states_its_tokenizer_path_in_the_server_arguments_too() -> any
         },
         ..Config::default()
     };
-    // No tokenizer of its own, so the model id stands in its place: the
-    // replay states what the engine did.
     let (kept, _) = start(replay("the-replay")).await?;
     assert_eq!(stated(&kept).await?, recorded, "no tokenizer of its own");
-    // A config built in process may state no tokenizer path at all: the
-    // server arguments stay as recorded.
     let (unset, _) = start(replay("")).await?;
     assert_eq!(
         stated(&unset).await?[2].as_deref(),
         Some(engine),
         "no tokenizer path at all"
     );
-    // A tokenizer of its own is the one of this host, in both places; the
-    // model path stays the one of the engine.
     let own = "/replay/tokenizer";
     let (moved, _) = start(replay(own)).await?;
     assert_eq!(

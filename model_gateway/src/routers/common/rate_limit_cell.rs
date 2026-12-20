@@ -1,5 +1,3 @@
-//! Tenant rate-limit reservations shared across a router's retry attempts.
-
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -22,13 +20,8 @@ pub(crate) enum RateLimitOutcome {
     Denied,
 }
 
-/// One cell per logical request. Retries reuse its outcome. Neither `peek` nor `set`
-/// holds the mutex across an await.
-///
-/// Unless handed off, an open reservation is abandoned on drop, even if the scheduler
-/// preempts routing before any response. The first resolution wins by CAS, so inline
-/// settlement or a close after retries makes abandonment a no-op. Streaming bodies
-/// can outlive the cell and need [`Self::take_for_streaming_handoff`].
+/// Unless handed off, an open reservation is abandoned on drop; the first resolution wins by CAS.
+/// Streaming bodies can outlive the cell and need [`Self::take_for_streaming_handoff`].
 pub(crate) struct RateLimitCell {
     outcome: Mutex<Option<RateLimitOutcome>>,
     handed_off: AtomicBool,
@@ -55,9 +48,8 @@ impl RateLimitCell {
         *self.outcome.lock() = Some(outcome);
     }
 
-    /// Call once per logical request before any dispatch. Repeating the reservation
-    /// could create two handles for one charge ID. A denial returns HTTP 429 with
-    /// `Retry-After` for a positive finite wait.
+    /// Call once per logical request before any dispatch; repeating could create two handles for
+    /// one charge ID.
     pub(crate) async fn reserve(
         &self,
         manager: &RateLimitManager,
@@ -83,10 +75,8 @@ impl RateLimitCell {
         }
     }
 
-    /// Call just before attaching a `ReservationAttachment` to a streaming response.
-    /// Handoff defers abandonment of an open handle until the body drops, so the
-    /// cell's earlier drop cannot preempt settlement.
-    /// Returns `None` without a handoff if reservation was skipped or denied.
+    /// Call just before attaching a `ReservationAttachment` to a streaming response, so the cell's
+    /// drop cannot preempt settlement.
     pub(crate) fn take_for_streaming_handoff(&self) -> Option<Arc<SharedReservationHandle>> {
         match self.peek() {
             Some(RateLimitOutcome::Admitted(handle)) => {
@@ -97,23 +87,16 @@ impl RateLimitCell {
         }
     }
 
-    /// Like [`Self::take_for_streaming_handoff`]. Only unit test contexts may lack a cell.
-    /// On gRPC success the streaming processor settles actual usage. On error or early
-    /// disconnect the body's attachment abandons the reservation if still open.
     pub(crate) fn stream_reservation(cell: Option<&Self>) -> Option<Arc<SharedReservationHandle>> {
         cell.and_then(Self::take_for_streaming_handoff)
     }
 
-    /// Settle a buffered success with the engine's counts. No effect without an open
-    /// reservation, including when rate limiting is off or preparation failed before reserve.
     pub(crate) async fn settle(&self, usage: UsageSettlement) {
         if let Some(RateLimitOutcome::Admitted(handle)) = self.peek() {
             handle.settle_success(usage).await;
         }
     }
 
-    /// On terminal failure, close any open reservation and keep the reserved debit.
-    /// Safe alongside settlement or a streaming attachment (see [`RateLimitCell`]).
     pub(crate) async fn close_unsettled(&self) {
         if let Some(RateLimitOutcome::Admitted(handle)) = self.peek() {
             handle.close_reserved_only().await;

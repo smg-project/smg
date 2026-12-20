@@ -1,6 +1,3 @@
-//! With `reads_no_block`, skip hashing and the model block size lookup. For prompts, lengths,
-//! hash kind and partition seed must still agree with `PromptHashes`. Block size stays zero.
-
 use super::*;
 
 const UNREAD: [&str; 6] = [
@@ -17,7 +14,6 @@ const SEEDS: HashSeeds = HashSeeds {
     partition: 7,
 };
 
-/// Host stages and plugin rows declare hash needs at validation.
 #[derive(Debug)]
 struct Declares;
 
@@ -57,7 +53,6 @@ fn prompts<'a>(ids: &'a [u32], text: &'a str) -> [(Option<&'a [u32]>, Option<&'a
     ]
 }
 
-/// Without a prompt, the reference keeps the partition seed and skips `PromptHashes::write_to`.
 fn by_value<'a>(
     value: &'a PromptHashes,
     tokens: Option<&[u32]>,
@@ -169,7 +164,6 @@ fn a_request_under_a_document_that_reads_blocks_is_made_as_before() {
     }
 }
 
-/// Like a plugin row, a host stage can request holders without declaring hashes.
 #[derive(Debug)]
 struct Holds;
 
@@ -193,7 +187,6 @@ impl Scorer for Holds {
     }
 }
 
-/// The model's four-token blocks must differ from the view's blocks.
 struct Learned;
 
 impl CacheIndexes for Learned {
@@ -206,7 +199,6 @@ impl CacheIndexes for Learned {
     }
 }
 
-/// Even a shadow alone can need holder lookup, which counts blocks by the recorded size here.
 #[test]
 fn a_request_under_a_document_that_reads_what_workers_hold_is_made_as_before() {
     let mut sliced = PolicySpec::preset("consistent_hashing").expect("a built-in preset");

@@ -1,7 +1,3 @@
-//! The report layer adds counts to `RequestEnd` before reporting completion to Grand Central.
-//! Token limits settle on those counts, which must match response usage on a clean stream.
-//! Count the prompt once per answer using the largest `Complete` prompt across choices.
-
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -94,7 +90,6 @@ fn ends(heard: &Heard) -> Vec<String> {
     ends.cloned().collect()
 }
 
-/// With only `Complete` frames, sum each choice's full output.
 #[tokio::test]
 async fn an_answer_read_whole_states_the_counts_of_its_completes() {
     let completes = [completed(0, 6, 5), completed(1, 7, 4)];
@@ -109,8 +104,7 @@ async fn an_answer_read_whole_states_the_counts_of_its_completes() {
     assert_eq!((usage.prompt, usage.completion), (7, 9));
 }
 
-/// For `Delta` output, sum new tokens across choices. A trailing `Complete` repeats the last
-/// chunk's output.
+/// A trailing `Complete` repeats the last chunk's output.
 #[tokio::test]
 async fn a_delta_streams_chunks_are_its_outputs_count() {
     let frames = vec![
@@ -165,7 +159,6 @@ fn the_layer_counts_the_chunks_of_the_shapes_the_usage_accumulates() {
     }
 }
 
-/// A failing stream reports its status and drops its own counts, even from a prior `Complete`.
 #[tokio::test]
 async fn a_failed_stream_states_no_tokens() {
     let (heard, guard, end) = heard_request();
@@ -195,7 +188,6 @@ async fn an_item_read_ahead_of_the_layer_is_counted_where_the_layer_is_put() {
     }
 }
 
-/// Only decode reads the answer, so prefill ends without token counts.
 #[tokio::test]
 async fn a_pair_states_its_tokens_on_its_decodes_end_alone() {
     let (heard, pair) = heard_pair();
@@ -219,8 +211,6 @@ async fn a_pair_states_its_tokens_on_its_decodes_end_alone() {
     );
 }
 
-/// A batch sums prompts and outputs across requests. A failure takes the shared end,
-/// keeping contributions already reported and excluding later ones.
 #[tokio::test]
 async fn a_batchs_streams_each_add_their_part_through_the_end_they_share() {
     for (second_status, failure_first, end_heard) in [
@@ -252,8 +242,6 @@ async fn a_batchs_streams_each_add_their_part_through_the_end_they_share() {
     }
 }
 
-/// On a reader stop, use the reader's prompt and output in place of the layer's corresponding
-/// counts, even if another choice's `Complete` already passed.
 #[tokio::test]
 async fn a_generation_its_readers_stop_ended_states_its_readers_counts() {
     let one = vec![chunk(0, "ab"), frame(&completed(0, 7, 5))];
@@ -294,8 +282,6 @@ async fn a_batchs_stream_its_readers_stop_ended_adds_its_readers_part() {
     assert_eq!(ends(&heard), ["completed Ok 200 in 13 out 7"]);
 }
 
-/// For a single stream's clean end, take the largest `Complete` cache hit, even for `Delta`.
-/// Cap it at the prompt and omit a zero count.
 #[tokio::test]
 async fn a_clean_end_states_the_cached_part_of_its_prompt() {
     let completes = [hit(0, 7, 5, 3), hit(1, 7, 4, 4)];
@@ -339,8 +325,6 @@ fn decode_end(heard: &Heard) -> String {
     decode.cloned().unwrap_or_default()
 }
 
-/// Decode counts the transferred prefix. Report a hit only on a clean decode with a prompt
-/// and a nonzero cached count from a prefill `Complete`.
 #[tokio::test]
 async fn a_pair_states_its_prefills_cached_part_on_its_decodes_end() {
     let answered = vec![frame(&hit(0, 7, 5, 6))];
@@ -382,7 +366,6 @@ async fn a_pair_states_its_prefills_cached_part_on_its_decodes_end() {
     }
 }
 
-/// If decode arrives stamped, prefill has drained. Use the largest entry and skip prefill's layer.
 #[tokio::test]
 async fn a_decode_side_that_comes_stamped_states_its_stamps_cached_part() {
     let (heard, pair) = heard_pair();
@@ -408,8 +391,6 @@ async fn a_decode_side_that_comes_stamped_states_its_stamps_cached_part() {
     );
 }
 
-/// A stop uses the reader's cached count except for pairs, which keep prefill's count even
-/// when the reader supplies the transferred prefix.
 #[tokio::test]
 async fn a_stop_states_its_readers_cached_part_and_a_pairs_stop_its_prefills() {
     let (heard, guard, end) = heard_request();
@@ -441,7 +422,6 @@ async fn a_stop_states_its_readers_cached_part_and_a_pairs_stop_its_prefills() {
     }
 }
 
-/// Cached counts sum across the batch. A pair contributes its prefill hit.
 #[tokio::test]
 async fn a_batchs_streams_each_add_their_cached_part() {
     let (heard, guard, end) = heard_request();
@@ -460,8 +440,6 @@ async fn a_batchs_streams_each_add_their_cached_part() {
     assert_eq!(ends(&heard), ["completed Ok 200 in 13 out 9 cached 7"]);
 }
 
-/// Classic requests have an empty handle, so token reporting inspects no frames on either
-/// side of a pair or on a single stream.
 #[tokio::test]
 async fn a_classic_stream_takes_no_layer_and_its_handle_adds_nothing() {
     let (mut stream, _server) = scripted_stream(vec![frame(&completed(0, 7, 5))], "0").await;
@@ -491,8 +469,6 @@ fn limited(budget: u32) -> (WorkerRegistry, PolicyRegistry) {
     limited_in("tokens_per_minute", budget)
 }
 
-/// The single gateway enforces `budget` per minute by admission. `unit` selects all tokens
-/// or one kind. The profile reads no holder, so it estimates no cache hit up front.
 fn limited_in(unit: &str, budget: u32) -> (WorkerRegistry, PolicyRegistry) {
     let registry = grpc_registry();
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -505,7 +481,6 @@ fn limited_in(unit: &str, budget: u32) -> (WorkerRegistry, PolicyRegistry) {
     (registry, policies)
 }
 
-/// A registry of one regular gRPC worker that serves [`MODEL`].
 fn grpc_registry() -> WorkerRegistry {
     let worker = BasicWorkerBuilder::new("grpc://w:30000")
         .model(ModelCard::new(MODEL))
@@ -524,7 +499,6 @@ fn grpc_registry() -> WorkerRegistry {
     registry
 }
 
-/// The single route's placement step returns the limit's own 429 on refusal.
 fn placed_or_refused(
     gateway: &(WorkerRegistry, PolicyRegistry),
     tokens: u32,
@@ -536,7 +510,6 @@ fn placed_or_refused(
     })
 }
 
-/// On refusal, return `Retry-After` in whole seconds.
 fn asked(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> Result<Placed, u16> {
     placed_or_refused(gateway, tokens).map_err(|answer| {
         let hint = answer.headers().get(RETRY_AFTER).expect("a hint");
@@ -545,7 +518,6 @@ fn asked(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> Result<Plac
     })
 }
 
-/// The execution stage passes the guard's handle for reporting. `counts` is `(prompt, output)`.
 async fn answered(placed: Placed, counts: (u32, u32), grpc_status: &'static str) {
     assert!(placed.tells_end(), "a limit of tokens takes the end");
     let guard = placed.guard(None);
@@ -554,7 +526,6 @@ async fn answered(placed: Placed, counts: (u32, u32), grpc_status: &'static str)
     drop(guard);
 }
 
-/// A clean end charges the extra output. A failed stream leaves only the initial charge.
 #[tokio::test]
 async fn an_answer_over_its_stated_size_refuses_the_next_request() {
     let gateway = limited(8);
@@ -574,7 +545,6 @@ async fn an_answer_over_its_stated_size_refuses_the_next_request() {
     assert!(asked(&gateway, 1).is_err(), "and keeps the four");
 }
 
-/// The limit's 429 spends no tokens. A clean end refunds the unused part of the initial charge.
 #[tokio::test]
 async fn an_answer_under_its_stated_size_passes_a_request_that_was_refused() {
     let gateway = limited(8);
@@ -586,7 +556,6 @@ async fn an_answer_under_its_stated_size_passes_a_request_that_was_refused() {
     assert!(asked(&gateway, 1).is_err(), "eight of eight are spent");
 }
 
-/// Like `answered`, with a clean end and `cached` prompt tokens from the engine's cache.
 async fn answered_from_cache(placed: Placed, counts: (u32, u32), cached: u32) {
     assert!(placed.tells_end(), "a budget of one kind takes the end");
     let guard = placed.guard(None);
@@ -595,7 +564,6 @@ async fn answered_from_cache(placed: Placed, counts: (u32, u32), cached: u32) {
     drop(guard);
 }
 
-/// Read the exhausted amount from the limit's 429.
 async fn refused_for(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> String {
     let Err(answer) = placed_or_refused(gateway, tokens) else {
         panic!("the budget has room for {tokens}");
@@ -603,8 +571,6 @@ async fn refused_for(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) ->
     amount_with_no_room(*answer).await
 }
 
-/// The uncached budget charges the stated size up front. Here it equals the full prompt,
-/// so a clean end refunds exactly the reported cache hit.
 #[tokio::test]
 async fn a_cached_part_gives_a_budget_of_uncached_input_back() {
     let gateway = limited_in("uncached_tokens_per_minute", 8);
@@ -621,8 +587,6 @@ async fn a_cached_part_gives_a_budget_of_uncached_input_back() {
     assert_eq!(refused_for(&gateway, 1).await, "uncached_tokens");
 }
 
-/// With this profile, cached input and output cost nothing up front. Spending ten of either
-/// leaves its eight-token budget two in debt.
 #[tokio::test]
 async fn a_cached_part_and_an_output_each_take_the_budget_of_their_kind() {
     let gateway = limited_in("cached_tokens_per_minute", 8);
@@ -644,10 +608,8 @@ async fn a_cached_part_and_an_output_each_take_the_budget_of_their_kind() {
     assert!(asked(&gateway, 4).is_ok(), "one of eight is spent");
 }
 
-/// The outcomes an engine's stage heard, in order.
 type HeardOutcomes = Arc<Mutex<Vec<Outcome>>>;
 
-/// A scorer that ranks every worker alike and notes each outcome it hears.
 #[derive(Debug)]
 struct HearsFirstTokens(HeardOutcomes);
 
@@ -673,7 +635,6 @@ impl Lifecycle for HearsFirstTokens {
     }
 }
 
-/// One placed request on an engine whose stage records each outcome it hears.
 fn placed_hearing_outcomes() -> (HeardOutcomes, WorkerLoadGuard) {
     let heard = HeardOutcomes::default();
     let kept = Arc::clone(&heard);
@@ -698,8 +659,6 @@ fn placed_hearing_outcomes() -> (HeardOutcomes, WorkerLoadGuard) {
     (heard, guard)
 }
 
-/// The times to a first token an engine heard of one request whose
-/// stream, as `track` tracks it, reads at most `reads` of `frames`.
 async fn first_tokens_heard(
     frames: Vec<vllm::GenerateResponse>,
     track: fn(ProtoStream, Arc<dyn Worker>) -> ProtoStream,
@@ -720,8 +679,6 @@ async fn first_tokens_heard(
     heard.iter().map(|outcome| outcome.ttft_micros).collect()
 }
 
-/// A streamed answer's end carries the time from its dispatch to its
-/// first output token, also where its client left behind that token.
 #[tokio::test]
 async fn a_streamed_answers_end_carries_its_time_to_a_first_token() {
     let streamed = || vec![chunk(0, "ab"), frame(&completed(0, 7, 1))];
@@ -737,9 +694,6 @@ async fn a_streamed_answers_end_carries_its_time_to_a_first_token() {
     );
 }
 
-/// An answer with no output token, a chunk with none included and a
-/// complete that counts some but aborted or failed, carries no time to a
-/// first token, nor does a generation that is not streamed.
 #[tokio::test]
 async fn an_answer_with_no_streamed_output_token_carries_no_time_to_a_first_token() {
     let ended_by = |finish_reason: &str| vllm::GenerateComplete {
@@ -762,8 +716,6 @@ async fn an_answer_with_no_streamed_output_token_carries_no_time_to_a_first_toke
     );
 }
 
-/// A pair's decode side times its first output token from the dispatch it
-/// is handed, and one handed none states none.
 #[tokio::test]
 async fn a_decode_side_times_its_first_token_from_the_dispatch_it_is_handed() {
     let streamed = || vec![chunk(0, "ab"), frame(&completed(0, 7, 1))];
@@ -783,8 +735,6 @@ async fn a_decode_side_times_its_first_token_from_the_dispatch_it_is_handed() {
     );
 }
 
-/// A first output token read ahead of its reader, as a parallel pair's
-/// decode is while its prefill still dispatches, is timed at its read.
 #[tokio::test]
 async fn a_first_token_read_ahead_is_timed_at_its_read_and_not_its_replay() {
     let read_two_ms_in = |stream: ProtoStream, worker| {
@@ -805,7 +755,6 @@ async fn a_first_token_read_ahead_is_timed_at_its_read_and_not_its_replay() {
     );
 }
 
-/// A fan-out of samples minimizes only over the tokens its reader took.
 #[tokio::test]
 async fn a_fanned_out_pair_times_its_first_token_at_its_fastest_sample() {
     let slow_then_fast = |stream: ProtoStream, worker| {
@@ -856,7 +805,6 @@ async fn a_fanned_out_pair_times_its_first_token_at_its_fastest_sample() {
     }
 }
 
-/// A first token pulled ahead by `first_response` is stated only when replayed.
 #[tokio::test]
 async fn a_first_token_held_ahead_of_the_layer_is_stated_only_at_its_replay() {
     for (reads, expect_timed) in [(usize::MAX, true), (0, false)] {
@@ -893,7 +841,6 @@ async fn a_first_token_held_ahead_of_the_layer_is_stated_only_at_its_replay() {
     }
 }
 
-/// A held decode error in a batch does not erase a sibling's held first token when replayed.
 #[tokio::test]
 async fn a_held_decode_error_in_a_batch_does_not_erase_a_siblings_held_first_token() {
     use smg_grand_central::tracking::TransportClass;
@@ -963,8 +910,6 @@ async fn a_held_decode_error_in_a_batch_does_not_erase_a_siblings_held_first_tok
     }
 }
 
-/// A sibling reading a live first token behind a held batch error preserves the failure status
-/// and keeps `duration_micros` at least as large as `ttft_micros`.
 #[tokio::test]
 async fn a_failed_batch_keeps_duration_at_or_past_a_siblings_later_live_first_token() {
     use smg_grand_central::tracking::TransportClass;
@@ -1011,7 +956,6 @@ async fn a_failed_batch_keeps_duration_at_or_past_a_siblings_later_live_first_to
         let ExecutionResult::Single { stream, .. } = &mut results[token_index] else {
             panic!("a single stream");
         };
-        // Replay the held empty chunk, then read the live output token.
         assert!(matches!(stream.next().await, Some(Ok(_))));
         assert!(matches!(stream.next().await, Some(Ok(_))));
         drop((batch, guard));
@@ -1037,8 +981,6 @@ async fn a_failed_batch_keeps_duration_at_or_past_a_siblings_later_live_first_to
     }
 }
 
-/// Replaying a held token read before a batch error keeps the failure timestamp instead of
-/// stretching `duration_micros` to the later replay instant.
 #[tokio::test]
 async fn a_held_token_replayed_behind_a_held_batch_error_does_not_extend_duration() {
     use smg_grand_central::tracking::TransportClass;
@@ -1098,7 +1040,6 @@ async fn a_held_token_replayed_behind_a_held_batch_error_does_not_extend_duratio
     );
 }
 
-/// A stream tracked as a streaming generation's, booked at its dispatch.
 fn streaming(stream: ProtoStream, worker: Arc<dyn Worker>) -> ProtoStream {
     stream.tracked(worker, 0, true)
 }

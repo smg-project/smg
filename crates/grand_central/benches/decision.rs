@@ -36,7 +36,7 @@ fn view_build(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/view_build");
     for &n in &SIZES {
         let fleet = fleet(n);
-        // Page boundaries affect timing. Start both gate buffers on a page boundary.
+        // Page boundaries affect timing, so both sides of the gate time a page-aligned buffer.
         let mut out = page_start_buffer(n);
         group.throughput(Throughput::Elements(n as u64));
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
@@ -55,8 +55,6 @@ fn decide(c: &mut Criterion) {
     for &name in PRESETS.iter().filter(|&&name| name != "bucket") {
         preset::rows(&mut group, name);
     }
-    // Model the interval between reports. Each reporting row's credit postdates its sample,
-    // so every decision reads and ages the credit without releasing it.
     let engine = engine_of("least_load");
     for &n in &SIZES {
         let fleet = fleet(n);
@@ -91,9 +89,7 @@ fn decide(c: &mut Criterion) {
             });
         });
     }
-    // With all rows overloaded, retrying with the veto lifted steers to the fewest
-    // requests in flight. The gate uses these sources for both engines. Omit the row
-    // if an engine fails to steer so a base that sheds leaves the row marked new.
+    // Omit the row if an engine fails to steer so a base that sheds leaves the row marked new.
     let engine = engine_of("least_load");
     for &n in &SIZES {
         let fleet = fleet(n);
@@ -132,12 +128,8 @@ fn decide(c: &mut Criterion) {
     group.finish();
 }
 
-/// Both keyed rows supply a fingerprint. Without it, the host pays for a pass over
-/// the model name per keyed decision, a cost these rows exclude.
 const KEYED_MODEL: &str = "acme/assistant-large-instruct-v2";
 
-/// A hit uses the pin written at dispatch. At 40 ms per miss, each of 64 keys recurs
-/// after 2.56 s, past the one-second idle limit. Misses time assignment and the claim.
 fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
     let n = 8;
     let fleet = fleet(n);
@@ -184,7 +176,6 @@ fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
     rule.ttl_s = 1;
     rule.sweep_s = 1;
     let engine = spec.validate().expect("the preset validates");
-    // Let the host sweep so timed reads never walk the table.
     engine.sessions().sweep_due(0);
     // Keep time advancing through warm-up. Restarting the clock would find every key pinned.
     let mut turn = 0u64;
@@ -197,13 +188,13 @@ fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
             facts.prompt_tokens = 512;
             facts.session_key = Identity::hashed(1 + (turn & 63));
             facts.seed = turn;
+            // Each of the 64 keys recurs after 2.56 s, past the one-second idle limit, so all miss.
             facts.now_micros = 1_000_000 + turn * 40_000;
             engine.decide(&facts, &pool, black_box(&view), &cx, &mut scratch)
         });
     });
 }
 
-/// Sized like the largest acceptance case, minus the pair binding added by [`spec_document`].
 const SPEC_DOCUMENT: &str = r#"{
   "apiVersion": "smg.policy/v1",
   "generation": 4,
@@ -220,8 +211,6 @@ const SPEC_DOCUMENT: &str = r#"{
   ]
 }"#;
 
-/// The gate's two builds may use different pair binding layouts. Each supplies its own
-/// binding for `pd/*` ahead of the default, using this spec's prefill and decode profiles.
 fn spec_document() -> String {
     let mut spec: PolicySpec = serde_json::from_str(SPEC_DOCUMENT).expect("the document parses");
     let pair = PolicySpec::pair_presets("least_load", "least_load").expect("the pair presets");

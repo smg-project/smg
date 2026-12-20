@@ -1,7 +1,3 @@
-//! For local placement after a controller miss, count the reason at send time, once per request
-//! even for a pair. Controller placements, refusals, queues and direct calls without a miss reason
-//! do not count.
-
 use super::{
     held_lists::{held_pair, pair_held},
     *,
@@ -41,7 +37,6 @@ fn written(host: &Host, reasons: &[&str]) -> bool {
     heads.iter().all(once) && rows.clone().count() == reasons.len() && rows.into_iter().all(listed)
 }
 
-/// The two sides lack a common controller runtime number, so the call skips the ask.
 #[tokio::test(start_paused = true)]
 async fn not_asked_counts_a_request_the_call_asks_of_no_controller() {
     let mut peer = Peer::speaking(4, 3);
@@ -91,7 +86,6 @@ async fn late_counts_an_ask_with_no_answer_in_its_wait() {
     assert!(written(&host, &["late"]));
 }
 
-/// The busy reason and retry delay do not affect the label.
 #[tokio::test(start_paused = true)]
 async fn busy_counts_a_request_its_controller_leaves_to_its_host() {
     let mut peer = Peer::new(8);
@@ -159,7 +153,6 @@ async fn no_credit_counts_an_ask_on_a_stream_with_none() {
     assert!(written(&host, &["no-credit"]));
 }
 
-/// Carry the first ask's reason through the wait for a prefill slot.
 #[tokio::test(start_paused = true)]
 async fn late_counts_a_pair_that_waits_for_a_prefill_slot_when_it_is_placed() {
     let mut peer = Peer::new(1);
@@ -222,7 +215,6 @@ async fn in_flight_counts_an_ask_under_an_id_still_out() {
     assert!(written(&host, &["in-flight"]));
 }
 
-/// An ask whose answer could not be read counts under `unsent`.
 #[tokio::test(start_paused = true)]
 async fn unsent_counts_an_ask_that_could_not_leave() {
     let mut peer = Peer::new(1);
@@ -236,7 +228,6 @@ async fn unsent_counts_an_ask_that_could_not_leave() {
     assert!(written(&host, &["unsent"]));
 }
 
-/// The deadline is the lease's dispatch deadline.
 #[tokio::test(start_paused = true)]
 async fn past_deadline_counts_an_answer_held_past_its_lease() {
     let mut peer = Peer::new(2);
