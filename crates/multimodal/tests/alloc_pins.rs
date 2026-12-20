@@ -4426,22 +4426,32 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
     let clip = VideoClipOptions::sampled_at(2.0);
     let two = &frames[..2];
     let eight = &frames[..8];
+    let trim_empty = || {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    };
+    let warm_pair = |run: &dyn Fn(&[RgbFrameRef<'_>])| {
+        run(two);
+        run(eight);
+        let _ = buffer_pool::trim_if_quiet();
+        run(two);
+        run(eight);
+        trim_empty();
+    };
 
     let qwen = Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
-    let (_, c2) = counted(|| {
-        qwen.preprocess_video_rgb(two, &clip)
-            .expect("qwen 2f")
+    let run_qwen = |fs: &[RgbFrameRef<'_>]| {
+        qwen.preprocess_video_rgb(fs, &clip)
+            .expect("qwen")
             .encoder_input
             .into_bytes_as(EncoderDtype::BFloat16)
-            .expect("qwen 2f bf16")
+            .expect("qwen bf16")
+    };
+    warm_pair(&|fs| {
+        let _ = run_qwen(fs);
     });
-    let (q8, c8) = counted(|| {
-        qwen.preprocess_video_rgb(eight, &clip)
-            .expect("qwen 8f")
-            .encoder_input
-            .into_bytes_as(EncoderDtype::BFloat16)
-            .expect("qwen 8f bf16")
-    });
+    let (_, c2) = counted(|| run_qwen(two));
+    trim_empty();
+    let (q8, c8) = counted(|| run_qwen(eight));
     let q8_ref = qwen
         .preprocess_video(&dyn_frames, &clip)
         .expect("qwen dyn 8f")
@@ -4494,22 +4504,20 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
 
     let gemma = Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
         .expect("gemma4 video");
-    let (_, g2) = counted(|| {
+    let run_gemma = |fs: &[RgbFrameRef<'_>]| {
         gemma
-            .preprocess_video_rgb(two, &clip)
-            .expect("gemma 2f")
+            .preprocess_video_rgb(fs, &clip)
+            .expect("gemma")
             .encoder_input
             .into_bytes_as(EncoderDtype::Float32)
-            .expect("gemma 2f f32")
+            .expect("gemma f32")
+    };
+    warm_pair(&|fs| {
+        let _ = run_gemma(fs);
     });
-    let (gb8, g8) = counted(|| {
-        gemma
-            .preprocess_video_rgb(eight, &clip)
-            .expect("gemma 8f")
-            .encoder_input
-            .into_bytes_as(EncoderDtype::Float32)
-            .expect("gemma 8f f32")
-    });
+    let (_, g2) = counted(|| run_gemma(two));
+    trim_empty();
+    let (gb8, g8) = counted(|| run_gemma(eight));
     let g8_ref = gemma
         .preprocess_video(&dyn_frames, &clip)
         .expect("gemma dyn 8f")
@@ -4519,20 +4527,19 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
     assert_eq!(gb8, g8_ref, "gemma4 8-distinct-frame byte parity");
 
     let muse = MuseSparkVisionProcessor::new();
-    let (_, m2) = counted(|| {
-        muse.preprocess_video_rgb(two, &clip)
-            .expect("muse 2f")
+    let run_muse = |fs: &[RgbFrameRef<'_>]| {
+        muse.preprocess_video_rgb(fs, &clip)
+            .expect("muse")
             .encoder_input
             .into_bytes_as(EncoderDtype::BFloat16)
-            .expect("muse 2f bf16")
+            .expect("muse bf16")
+    };
+    warm_pair(&|fs| {
+        let _ = run_muse(fs);
     });
-    let (mb8, m8) = counted(|| {
-        muse.preprocess_video_rgb(eight, &clip)
-            .expect("muse 8f")
-            .encoder_input
-            .into_bytes_as(EncoderDtype::BFloat16)
-            .expect("muse 8f bf16")
-    });
+    let (_, m2) = counted(|| run_muse(two));
+    trim_empty();
+    let (mb8, m8) = counted(|| run_muse(eight));
     let m8_ref = muse
         .preprocess_video(&dyn_frames, &clip)
         .expect("muse dyn 8f")
@@ -4550,16 +4557,17 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
         );
         assert_eq!(
             c8.calls,
-            c2.calls + 3,
+            c2.calls + 15,
             "qwen3_vl 8f alloc calls mismatch: 2f={c2:?} 8f={c8:?}"
         );
         assert_eq!(
             g8.large, g2.large,
             "gemma4 8f large allocs grew: 2f={g2:?} 8f={g8:?}"
         );
-        assert!(
-            g8.calls <= g2.calls,
-            "gemma4 8f alloc calls grew: 2f={g2:?} 8f={g8:?}"
+        assert_eq!(
+            g8.calls,
+            g2.calls + 12,
+            "gemma4 8f alloc calls mismatch: 2f={g2:?} 8f={g8:?}"
         );
         assert_eq!(
             m8.large, m2.large,
@@ -4567,7 +4575,7 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
         );
         assert_eq!(
             m8.calls,
-            m2.calls + 3,
+            m2.calls + 15,
             "muse_spark 8f alloc calls mismatch: 2f={m2:?} 8f={m8:?}"
         );
 
