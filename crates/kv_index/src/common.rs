@@ -189,6 +189,7 @@ impl fmt::Display for SizeKey {
 
 pub(super) type SizeMap = DashMap<SizeKey, usize, TenantHashBuilder>;
 
+/// Append-only: removing and re-interning a name gives a new address and breaks `TenantKey` `Eq`.
 static TENANT_INTERN_POOL: Lazy<DashMap<Arc<str>, TenantKey, FxBuildHasher>> =
     Lazy::new(|| DashMap::with_hasher(FxBuildHasher));
 
