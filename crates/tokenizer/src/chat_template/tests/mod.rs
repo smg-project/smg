@@ -2504,7 +2504,6 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize)>()
     );
 
-    // First nested use only marks `seen` (0 stores, 0 bytes, unsized).
     let s_mark = store_calls();
     assert_eq!(
         st_raw
@@ -2523,7 +2522,6 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     assert!(!prep.budget_touched());
     assert_eq!(prep.used_tojson_bytes(), 0);
 
-    // Second+ uses store distinct `ensure_ascii` entries; repeat hits with 0 stores.
     let s0 = store_calls();
     assert_eq!(
         st_raw
@@ -2615,7 +2613,6 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             },
         )
         .unwrap();
-    // First use marks; second use stores; third use hits with 0 stores.
     let sa0 = store_calls();
     assert_eq!(
         arr_st
@@ -2726,7 +2723,6 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             "{{{{ tools[0].p | tojson(indent='{ind}') }}}}"
         )))
         .unwrap();
-        // First use marks without sizing or charging.
         assert_eq!(
             st.apply(
                 &messages,
@@ -2740,7 +2736,6 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             "{}"
         );
         assert_eq!(p.used_tojson_bytes(), 0);
-        // Second use checks exact cap.
         assert_eq!(
             st.apply(
                 &messages,
@@ -2775,14 +2770,12 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
     assert_eq!(store_calls() - s_r1, 0);
     assert!(!retry_prep.budget_touched());
-    // Second render overflows provisional 32 B, upgrades to exact 48 B, retries, and retains.
     let s_r2 = store_calls();
     assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
     assert_eq!(store_calls() - s_r2, 1);
     assert!(retry_prep.budget_sized());
     assert_eq!(retry_prep.kept_added_tojson_bytes(), 34);
     assert_eq!(retry_prep.used_tojson_bytes(), 34);
-    // Third render hits the retained entry with 0 stores.
     let s_r3 = store_calls();
     assert_eq!(retry_st.apply(&messages, retry_params()).unwrap(), "{}");
     assert_eq!(store_calls() - s_r3, 0);
