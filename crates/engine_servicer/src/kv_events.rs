@@ -563,8 +563,8 @@ pub(crate) trait LoadSource: Send + Sync {
 
 pub(crate) trait RankLoads: Send + Sync {
     /// Status and record come from a single lookup so a snapshot arriving between two reads cannot
-    /// certify an earlier placeholder; `None` while the engine is not connected or past the
-    /// connected ranks.
+    /// certify an earlier placeholder; `None` while the engine is not connected or for an
+    /// unmanaged rank.
     fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)>;
 
     #[cfg(test)]

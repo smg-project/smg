@@ -221,8 +221,8 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     })
 }
 
-/// `None` names rank 0; a rank past the connected ones has no entry, and an encode worker has none
-/// at all.
+/// `None` names the lowest managed rank; an unmanaged rank has no entry, and an encode worker has
+/// none at all.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,

@@ -242,7 +242,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
     })
 }
 
-/// `None` names the answer's first entry, rank 0; a rank past the connected ones has no entry.
+/// `None` names the answer's first entry, its lowest managed rank; an unmanaged rank has none.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
