@@ -69,9 +69,8 @@ mod handles {
     /// Key by matched path, status, then error code.
     pub(super) type ByPathStatusAndError = FxHashMap<String, FxHashMap<u16, ByErrorCode>>;
 
-    /// Keep the empty code's counter in a slot of its own, so its lookup hashes no code. Keep the
-    /// standard hasher for named codes because response middleware can pass through a worker's
-    /// code.
+    /// The empty code skips hashing. Named codes keep the standard hasher because the recorder
+    /// accepts arbitrary strings from callers.
     #[derive(Default)]
     pub(super) struct ByErrorCode {
         empty: Option<Counter>,
