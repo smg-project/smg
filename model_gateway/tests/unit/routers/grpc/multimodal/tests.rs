@@ -393,7 +393,7 @@ fn the_decoder_availability_gauges_land_in_the_installed_recorder() {
 fn a_second_report_still_sets_the_gauges_on_the_recorder_in_force() {
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    // Another test may already have consumed the process-wide `OnceLock`.
+    // Consume the process-wide `OnceLock` here, unless another test already has.
     report_jpeg_decoder();
 
     let recorder = PrometheusBuilder::new().build_recorder();

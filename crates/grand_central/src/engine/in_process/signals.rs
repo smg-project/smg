@@ -19,10 +19,9 @@
 //! ranks and age at [`signal_values`](crate::load::signal_values), a missing or partial report
 //! at [`PoolRecords::write_cells`](crate::engine::records::PoolRecords::write_cells), maximum age
 //! at [`SignalColumn::read`](crate::load::SignalColumn::read); the cells hold nothing of an
-//! earlier snapshot.
-//! A pushing worker's report holds its last record's named values alone, so a value reads as
-//! none behind a record that left it out; but a one-rank report offers a fixed token count as
-//! last stated, as old as that statement ([`SchedulerLoadSnapshot::named_values`]).
+//! earlier snapshot. A pushing worker's report holds its last record's named values alone, so a
+//! value reads as none behind a record that left it out; but a one-rank report offers a fixed
+//! token count as last stated, as old as that statement ([`SchedulerLoadSnapshot::named_values`]).
 //!
 //! [`SchedulerLoadSnapshot::named_values`]: smg_worker::worker::SchedulerLoadSnapshot::named_values
 
@@ -99,9 +98,9 @@ impl PoolMembers {
         }
     }
 
-    /// [`Self::ahead_of`] at a list's first asking: the cell takes the
-    /// words of this model and phase. Cold and out of line: a list comes
-    /// here once, and a second caller that meets it at its first asking.
+    /// [`Self::ahead_of`] at a list's first asking: the cell takes the words of this model and
+    /// phase. Cold and out of line: a list comes here once, and a second caller that meets it at
+    /// its first asking.
     #[cold]
     #[inline(never)]
     fn ahead_first(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
@@ -115,11 +114,10 @@ impl PoolMembers {
     }
 }
 
-/// The three words of a list ([`PoolMembers::ahead_of`]) as the spec says
-/// them for `model` at `phase`. Out of line and cold: a list asks it once,
-/// and a request of another model or phase than the list's first asks it by
-/// itself; in line, the admission's word held one register more on the road
-/// that reads the list's cell.
+/// The three words of a list ([`PoolMembers::ahead_of`]) as the spec says them for `model` at
+/// `phase`. Out of line and cold: a list asks it once, and a request of another model or phase
+/// than the list's first asks it by itself; in line, the admission's word held one register more
+/// on the road that reads the list's cell.
 #[cold]
 #[inline(never)]
 fn ahead_found(spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
@@ -131,9 +129,9 @@ fn ahead_found(spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bo
 }
 
 /// A request's maker as the road of a request asked a word ahead takes it ([`decide`]): every
-/// maker, under a trait object's name of its own, so the decision this road makes for a request it
-/// lends cells is compiled for this name alone and stays in line there. The labels' road takes its
-/// maker by [`RequestMaker`] itself ([`binding_labels::decide`]); as a second caller of that
+/// maker, under a trait object's name of its own, so the decision this road makes for a request
+/// it lends cells is compiled for this name alone and stays in line there. The labels' road takes
+/// its maker by [`RequestMaker`] itself ([`binding_labels::decide`]); as a second caller of that
 /// decision it put it out of line, and a request that reads a signal ran 43 instructions more
 /// (Callgrind).
 pub(super) trait Maker: RequestMaker {}
@@ -168,23 +166,22 @@ pub(super) fn decide<'a, 'k>(
 ) -> Decision {
     if own.document.labels_road {
         if own.document.admits {
-            // A call that decides again decides the same request: it is
-            // judged at the call's first ask, as a pair is.
+            // A call that decides again decides the same request: it is judged at the call's
+            // first ask, as a pair is.
             if super::made::first_ask(late) {
-                // The limits come ahead of the hold: a request that a limit in
-                // `enforce` refuses leaves here with its shed.
+                // The limits come ahead of the hold: a request that a limit in `enforce`
+                // refuses leaves here with its shed.
                 let asker: Option<&hold::Asker> = asker.into();
                 if own.document.charges {
-                    // A limit of tokens keeps the word of its charge, so the
-                    // request takes a road of its own; a controller's ask too,
-                    // and its controller keeps that word under the lease it files.
+                    // A limit of tokens keeps its charge's word, so the request takes a road of
+                    // its own; so does a controller's ask, whose controller keeps that word under
+                    // the lease it files.
                     if own.document.settles {
                         return settling(
                             own, request, members, maker, late, asker, loads, now, said,
                         );
                     }
-                    // The size is its asker's word where a controller
-                    // states one, and the placing call's own otherwise.
+                    // The size is its asker's word where a controller states one, else the call's.
                     let own_size = || super::made::body_tokens(late);
                     let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
                     let facts = &request.facts;
@@ -193,8 +190,6 @@ pub(super) fn decide<'a, 'k>(
                         return refused;
                     }
                 }
-                // An admission that keeps a booking answers a request of a band it holds, and
-                // decides one that passes ([`hold::single`]).
                 let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
                 if let Some(load_limits) = judged {
                     return hold::single(
@@ -211,9 +206,9 @@ pub(super) fn decide<'a, 'k>(
                     );
                 }
             } else if own.document.settles {
-                // A later ask of a host's own call charges nothing and takes
-                // the word of the charge made again. A controller's entry hands
-                // no call's request, so each of its asks is a first ask.
+                // A later ask of a host's own call charges nothing and takes the word of the
+                // charge made again. A controller's entry hands no call's request, so each of its
+                // asks is a first ask.
                 let asker: Option<&hold::Asker> = asker.into();
                 if asker.is_none() {
                     return settling(own, request, members, maker, late, None, loads, now, said);
@@ -229,11 +224,10 @@ pub(super) fn decide<'a, 'k>(
     )
 }
 
-/// The road of a request under a spec that states a limit of tokens:
-/// [`decide_estimating`] for a host's own request where a limit states the
-/// budget of a part of the input
-/// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)),
-/// else [`decide_settling`], which a controller's ask (`asker`) always takes.
+/// The road of a request under a spec that states a limit of tokens: [`decide_estimating`] for a
+/// host's own request where a limit states the budget of a part of the input
+/// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)), else
+/// [`decide_settling`], which a controller's ask (`asker`) always takes.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -251,8 +245,6 @@ fn settling<'a>(
     said: &mut Option<Beside>,
 ) -> Decision {
     if own.document.limits_estimate && asker.is_none() {
-        // A limit states the budget of a part of the input: a host's own
-        // request may owe its charge inside its decision.
         return decide_estimating(own, request, members, maker, late, loads, now, said);
     }
     decide_settling(own, request, members, maker, late, asker, loads, now, said)
@@ -414,8 +406,8 @@ fn decide_estimating<'a>(
 /// [`Loaded::decide_with_loads`] over a copy of the request with its list's cells of `loads` in its
 /// facts. Cells a caller put on the request are not read: under no snapshot the copy carries none.
 /// The cells are held to the decision's end and are in the facts from its first read, so the keyed
-/// read and a shadow profile read them; a request the decision declines was lent them all the same.
-/// What the decision wrote goes back ([`hand_back`]).
+/// read and a shadow profile read them, a declined request included. What the decision wrote goes
+/// back ([`hand_back`]).
 ///
 /// `maker` is the request's own, handed on with the copy: the decision asks it for the request's
 /// entry in a tree or placement map its host lends. It is a trait object at both callers
@@ -448,9 +440,8 @@ pub(super) fn lend<M: RequestMaker + ?Sized, S: Stepped>(
         },
         ..*request
     };
-    // The binding the labels' road lent the request goes on with the
-    // copy: the word names the facts it was stated for, and the copy's
-    // are others.
+    // The binding the labels' road lent the request goes on with the copy: the word names
+    // the facts it was stated for, and the copy's are others.
     let _lending = spec.engine().lend_on(&request.facts, &lent.facts);
     let decision =
         own.decide_with_loads(&mut lent, members, maker, late, loads, now, said, stepped);
@@ -486,11 +477,10 @@ pub(super) fn sides(
     [prefills, lent(decode, Phase::Decode)]
 }
 
-/// The signal cells one decision lends one side: its list's own cells of the
-/// decision's snapshot ([`PoolRecords::cells`](crate::engine::records::PoolRecords::cells))
-/// where the side's profile reads a named signal at `phase`
-/// ([`PoolMembers::reads_signal`]); `None` otherwise and under no snapshot.
-/// The one function that makes a side's cells ([`sides`], [`three`]).
+/// The signal cells one decision lends one side: its list's own cells of the decision's snapshot
+/// ([`PoolRecords::cells`](crate::engine::records::PoolRecords::cells)) where the side's profile
+/// reads a named signal at `phase` ([`PoolMembers::reads_signal`]); `None` otherwise and under no
+/// snapshot. The one function that makes a side's cells ([`sides`], [`three`]).
 #[inline]
 fn side(
     members: &PoolMembers,

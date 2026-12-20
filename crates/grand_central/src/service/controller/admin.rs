@@ -7,7 +7,7 @@
 //! the probe; `/version` names the binary, its version and the protocol
 //! package it speaks.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     extract::State as AxumState,
@@ -115,6 +115,7 @@ async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
             || Scraped {
                 store: admin.store.stats(),
                 outside: (admin.outside)(),
+                list_unproven: admin.store.list_unproven(Instant::now()),
                 shadows: Some(&admin.store),
             },
         );

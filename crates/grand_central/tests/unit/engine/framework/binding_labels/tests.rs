@@ -146,6 +146,7 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
             "{tokens} tokens"
         );
 
+        // A thread reads one loan at a time: an inner loan hides the outer until its guard drops.
         let inner = engine.lend_binding(&copy, at);
         assert_eq!(engine.lent_place(&facts), None, "the inner word stands");
         assert_eq!(engine.lent_place(&copy), Some(at), "the inner word");

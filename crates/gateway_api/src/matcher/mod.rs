@@ -226,8 +226,9 @@ pub struct RouteEntry {
     /// The match's place in its rule.
     pub match_index: usize,
     pub matcher: RequestMatcher,
-    /// The hostnames the entry is indexed under ([`effective_hostnames`]);
-    /// empty for a route without hostnames. They order precedence.
+    /// The hostnames the entry is indexed under, lowercased
+    /// ([`effective_hostnames`]); empty for a route without hostnames. They
+    /// order precedence.
     pub hostnames: Vec<String>,
 }
 

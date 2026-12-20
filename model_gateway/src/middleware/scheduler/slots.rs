@@ -1,6 +1,5 @@
-//! Pack all four inflight counts in one `AtomicU64` so a single CAS validates the counts and
-//! claims a slot even when different classes compete. Each `u16` lane is indexed by [`Class`],
-//! from low to high bits in `Class::ALL` order.
+//! Pack all four inflight counts in one `AtomicU64` so a single CAS validates the counts and claims
+//! a slot; `u16` lanes go low to high bits in `Class::ALL` order.
 
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
@@ -22,8 +21,6 @@ pub(super) fn pack(counts: [u16; 4]) -> u64 {
         | (u64::from(counts[3]) << 48)
 }
 
-/// Hold back only unused reservations of higher classes. Each slot used against a reservation
-/// reduces its hold by one. A class's own reservation never reduces its headroom.
 pub(super) fn slots_available_to(
     counts: [u16; 4],
     reserved: [u16; 4],
@@ -113,8 +110,7 @@ impl SlotPool {
         }
     }
 
-    /// Starvation may claim unused reservations. The total capacity limit still applies
-    /// and must be reread on every retry, as in [`Self::try_acquire`].
+    /// The total capacity limit still applies and must be reread on every retry.
     pub fn try_acquire_ignoring_reservations(&self, class: Class) -> bool {
         let lane = class as usize;
         let mut cur = self.inflight_packed.load(Ordering::Acquire);

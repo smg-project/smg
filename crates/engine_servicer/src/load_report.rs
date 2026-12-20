@@ -56,8 +56,13 @@ impl Capacity {
     }
 }
 
-/// SGLang scales each handshake to the flag's units. Split either source
-/// across attention ranks as in Python's `sglang.warmup.warmup_inputs`.
+/// Each rank's running window, indexed by engine index (the `dp_rank` that
+/// `ZmqEngineClient::get_loads` numbers records by); 0 states none. The launcher's flag, or
+/// else each rank's handshake, which the scheduler plugin sends in the flag's units
+/// (`ready_response_for_scheduler` in `smg_grpc_servicer/sglang/zmq_msgpack.py` multiplies its
+/// bound by the width), is split across `width` attention ranks as
+/// `smg_grpc_servicer.sglang.warmup.warmup_inputs` splits it: rounded down, with at least one
+/// slot.
 pub(crate) fn rank_windows(engines: &[ConnectedEngine], launcher: i32, width: u64) -> Vec<i32> {
     let share = |total: u64| match total {
         0 => 0,

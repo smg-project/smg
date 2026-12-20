@@ -825,9 +825,15 @@ async fn parity_check_retries_gateway_on_taken_port_with_fresh_ports() -> Result
     let gw_pipe_bg = gw_pipe.clone();
     thread::spawn(move || {
         for _ in 0..2 {
-            let file = fs::File::open(&gw_pipe_bg).unwrap();
-            let mut line = String::new();
-            BufReader::new(file).read_line(&mut line).unwrap();
+            // An empty read is the end of the stand-in before, which still held the pipe open.
+            let line = loop {
+                let file = fs::File::open(&gw_pipe_bg).unwrap();
+                let mut line = String::new();
+                BufReader::new(file).read_line(&mut line).unwrap();
+                if !line.trim().is_empty() {
+                    break line;
+                }
+            };
             let mut parts = line.split_whitespace();
             let port: u16 = parts.next().unwrap().parse().unwrap();
             let worker_url = parts.next().unwrap().to_owned();
@@ -1498,6 +1504,10 @@ async fn parity_check_waits_for_unchanged_active_worker_on_partial_load_update()
     let bases_for_workers = Arc::clone(&post_bases);
     let port_a_for_workers = Arc::clone(&port_a_cell);
     thread::spawn(move || {
+        // The reader holds a write end of the pipe until the second line. A stand-in that opens
+        // the pipe behind the first one's line finds a reader, and its own line waits there.
+        let mut ends = fs::OpenOptions::new();
+        let mut held = Some(ends.read(true).write(true).open(&worker_pipe_bg).unwrap());
         let mut seen = 0;
         while seen < 2 {
             let file = fs::File::open(&worker_pipe_bg).unwrap();
@@ -1506,6 +1516,9 @@ async fn parity_check_waits_for_unchanged_active_worker_on_partial_load_update()
                     continue;
                 }
                 seen += 1;
+                if seen == 2 {
+                    drop(held.take());
+                }
                 let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
                 let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
                 let counter = Arc::new(AtomicUsize::new(1));
@@ -1880,9 +1893,15 @@ async fn parity_check_distinguishes_503_error_codes_from_body() -> Result<()> {
     let gw_pipe_bg = gw_pipe.clone();
     thread::spawn(move || {
         for code in ["worker_overload_protection_shed", "no_available_workers"] {
-            let file = fs::File::open(&gw_pipe_bg).unwrap();
-            let mut line = String::new();
-            BufReader::new(file).read_line(&mut line).unwrap();
+            // An empty read is the end of the stand-in before, which still held the pipe open.
+            let line = loop {
+                let file = fs::File::open(&gw_pipe_bg).unwrap();
+                let mut line = String::new();
+                BufReader::new(file).read_line(&mut line).unwrap();
+                if !line.trim().is_empty() {
+                    break line;
+                }
+            };
             let mut parts = line.split_whitespace();
             let port: u16 = parts.next().unwrap().parse().unwrap();
             let worker_url = parts.next().unwrap().to_owned();

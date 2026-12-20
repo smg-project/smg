@@ -25,12 +25,10 @@ use super::{
 };
 use crate::middleware::edge_body::Permit;
 
-/// Maximum wait budget for a slot after cancelling a victim, before trying the queue.
 const PREEMPTION_WAIT_BUDGET: Duration = Duration::from_millis(50);
 
 const PREEMPTION_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
-/// [`PriorityScheduler::new`] checks capacity after `SchedulerSettings` validates fields.
 #[derive(Debug, Error, PartialEq)]
 pub enum SchedulerInitError {
     #[error("sum of class reservations ({reserved}) exceeds capacity ({capacity})")]
@@ -42,13 +40,11 @@ pub enum AdmitOutcome {
     Rejected(RejectionReason),
 }
 
-/// See [`super::SchedulerError`] for HTTP status and retry headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectionReason {
     QueueFull,
     QueueTimeout,
     Preempted,
-    /// Caller cancellation before admission completes, typically a disconnect.
     ClientCancelled,
 }
 
@@ -59,11 +55,9 @@ pub struct PriorityScheduler {
     /// Count before registration and decrement only after removal or loss of eligibility.
     /// This upper bound lets victim search skip a class when its count is zero.
     ahead_of_first_byte: [AtomicU32; 4],
-    /// The dispatcher can wait without keeping the scheduler alive. Drop wakes it so it
-    /// can observe the failed `Weak` upgrade and exit.
+    /// Drop wakes the dispatcher so it can observe the failed `Weak` upgrade and exit.
     pub(super) release_notify: Arc<Notify>,
     class_config: [ClassRuntimeConfig; 4],
-    /// Recompute from fixed floors and shares so capacity recovery restores reservations.
     reserved_floor: [u16; 4],
     reserved_per_slot: [f64; 4],
 }
@@ -75,8 +69,6 @@ impl Drop for PriorityScheduler {
 }
 
 impl PriorityScheduler {
-    /// Reject if desired reservations, each capped at initial capacity, together exceed it.
-    /// Runtime shortfalls use `clamp_reservations_to_capacity` instead.
     pub fn new(
         settings: &SchedulerSettings,
         capacity: u16,
@@ -109,7 +101,6 @@ impl PriorityScheduler {
         }))
     }
 
-    /// Fast path only. Returns `None` if capacity or higher-class reservations block admission.
     pub fn acquire_inflight(
         self: &Arc<Self>,
         class: Class,
@@ -133,10 +124,7 @@ impl PriorityScheduler {
         }
     }
 
-    /// Try a slot first. On failure, a class with `can_preempt` may try to cancel at most
-    /// one lower-class request before its first byte. The dispatcher or another admission
-    /// may claim the freed slot first. If the bounded wait for a slot fails, try the queue
-    /// unless cancelled. Fire `cancel` on disconnect to interrupt a queued wait.
+    /// Fire `cancel` on disconnect to interrupt a queued wait.
     pub async fn admit(
         self: &Arc<Self>,
         class: Class,
@@ -148,14 +136,12 @@ impl PriorityScheduler {
         }
 
         if self.class_config[class as usize].can_preempt {
-            // As in the queue, honor cancellation before preempting for a disconnected caller.
             if cancel.is_cancelled() {
                 return AdmitOutcome::Rejected(RejectionReason::ClientCancelled);
             }
             if let Some(victim) = self.find_preemption_victim(class) {
-                // `PreemptionGuard` lets inference handlers and the HTTP streaming relay unwind
-                // early. Otherwise the body holds the slot. Even after the wait budget expires,
-                // the edge suppresses the first frame unless `carry_permit` released the permit.
+                // Even after the wait budget expires, the edge suppresses the first frame unless
+                // `carry_permit` released the permit.
                 if victim.try_mark_preempted() {
                     self.leave_ahead_count(&victim);
                     info!(
@@ -216,7 +202,6 @@ impl PriorityScheduler {
             biased;
             result = rx => match result {
                 Ok(permit) => AdmitOutcome::Admitted(permit),
-                // A dropped sender means the dispatcher no longer expects us to need a slot.
                 Err(_) => AdmitOutcome::Rejected(RejectionReason::ClientCancelled),
             },
             () = tokio::time::sleep(timeout) => AdmitOutcome::Rejected(RejectionReason::QueueTimeout),
@@ -247,10 +232,8 @@ impl PriorityScheduler {
         self.slot_pool.inflight(class)
     }
 
-    /// Call only on contention for a class with `can_preempt`. Among eligible lower classes,
-    /// prefer the lowest to minimize cancellation cost, then the newest preemptible request
-    /// to waste less work. Take the registry write lock because `AdmissionOrder::newest_kept`
-    /// prunes handles that have marked their first byte or been preempted.
+    /// Take the registry write lock because `AdmissionOrder::newest_kept` prunes handles that have
+    /// marked their first byte or been preempted.
     fn find_preemption_victim(&self, waiter_class: Class) -> Option<Arc<InflightHandle>> {
         let ahead = |class: &Class| {
             *class < waiter_class
@@ -274,8 +257,7 @@ impl PriorityScheduler {
             })
     }
 
-    /// Poll after preemption until acquisition, cancellation or budget expiry. Sharing
-    /// `release_notify` would let the dispatcher consume the single wakeup.
+    /// Sharing `release_notify` would let the dispatcher consume the single wakeup.
     async fn wait_for_slot(
         self: &Arc<Self>,
         class: Class,
@@ -285,7 +267,6 @@ impl PriorityScheduler {
     ) -> Option<SchedulerPermit> {
         let deadline = Instant::now() + budget;
         loop {
-            // Consume the ID only on success to avoid cloning on each failed poll.
             if self.slot_pool.try_acquire(class) {
                 return Some(self.register_inflight(class, request_id));
             }
@@ -299,10 +280,8 @@ impl PriorityScheduler {
         }
     }
 
-    /// Try to send one permit. Call again on `true` to reconsider all classes, even if the
-    /// receiver closed during the send. `false` means no send was attempted this pass.
-    /// Try heads past their starvation threshold in `Bulk`, `Default`, `Interactive` order.
-    /// They may use idle reservations. Then try normal priority, highest first.
+    /// Call again on `true` to reconsider all classes, even if the receiver closed during the send;
+    /// `false` means no send was attempted this pass.
     pub fn wake_next_waiter(self: &Arc<Self>) -> bool {
         for class in [Class::Bulk, Class::Default, Class::Interactive] {
             let idx = class as usize;
@@ -345,8 +324,6 @@ impl PriorityScheduler {
     }
 
     /// Caller must hold a slot for `class` and release it on `false` (queue exhausted).
-    /// Skip closed receivers without registering them. On `true`, the permit handles release,
-    /// even if the receiver closed between the check and send and the permit drops here.
     fn send_to_head(self: &Arc<Self>, class: Class) -> bool {
         loop {
             let Some(Waiter {
@@ -372,7 +349,6 @@ impl PriorityScheduler {
         self.spawn_dispatcher_inner(capacity_watch, None);
     }
 
-    /// Keep the tracker's watch sender and worker-event task alive for the dispatcher's lifetime.
     pub(crate) fn spawn_dispatcher_retaining_capacity(
         self: &Arc<Self>,
         capacity_watch: watch::Receiver<u16>,
@@ -388,8 +364,6 @@ impl PriorityScheduler {
     ) {
         let weak = Arc::downgrade(self);
         let notify = Arc::clone(&self.release_notify);
-        // Check for starvation even without releases. The shortest threshold keeps the
-        // extra delay before a check to roughly one tick.
         let tick_period = Class::ALL
             .iter()
             .map(|c| self.class_config[*c as usize].starvation_threshold)
@@ -407,7 +381,6 @@ impl PriorityScheduler {
             let mut tick = tokio::time::interval(tick_period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                // Keep the optional tracker alive across waits without retaining the scheduler.
                 let _ = capacity_owner.as_ref();
                 let new_capacity = match capacity_watch.as_mut() {
                     Some(rx) => tokio::select! {
@@ -440,8 +413,6 @@ impl PriorityScheduler {
         });
     }
 
-    /// Sample capacity and autoscaling gauges off the admission path. The weak reference
-    /// lets the sampler exit on the next tick after the scheduler drops.
     pub fn spawn_sampler(self: &Arc<Self>, interval: Duration) {
         let weak = Arc::downgrade(self);
         #[expect(
@@ -461,7 +432,6 @@ impl PriorityScheduler {
         });
     }
 
-    /// Read slot atomics and lock queues independently. Never touch the inflight registry.
     fn sample_metrics(&self) {
         let capacity = self.slot_pool.capacity();
         let mut total_inflight: u32 = 0;
@@ -486,7 +456,6 @@ impl PriorityScheduler {
         super::metrics::set_utilization(utilization);
     }
 
-    /// Pressure is the worse of queue and slot pressure, normalized to 0–1.
     fn class_pressure(
         &self,
         class: Class,
@@ -561,10 +530,6 @@ impl PriorityScheduler {
     }
 }
 
-/// On exit without admission, call `ClassQueue::leave` so an abandoned waiter stops
-/// counting toward the queue limit and depth gauge. If the future drops without an outcome,
-/// record the wait and `client_cancelled` here because the caller gets no result. Cancelling
-/// the child token on every exit is harmless after dequeue because it has no readers.
 struct QueuedWait<'a> {
     class: Class,
     enqueued_at: Instant,
@@ -590,8 +555,6 @@ impl Drop for QueuedWait<'_> {
     }
 }
 
-/// Apply `ClassConfig::reserved_per_slot` and cap each result at capacity. The sum may
-/// still exceed capacity.
 fn desired_reservations(floor: [u16; 4], per_slot: &[f64; 4], capacity: u16) -> [u16; 4] {
     let cap = u32::from(capacity);
     Class::ALL.map(|class| {
@@ -607,16 +570,13 @@ fn desired_reservations(floor: [u16; 4], per_slot: &[f64; 4], capacity: u16) -> 
     })
 }
 
-/// Leave fitting reservations alone. Otherwise scale proportionally and round down so
-/// a high-priority floor cannot take the entire small pool. Share the remainder. If the
-/// scaled reservations fill a nonempty pool exactly, reclaim one slot from the largest
-/// so a class without a reservation can still use an idle pool.
+/// If the scaled reservations fill a nonempty pool exactly, reclaim one slot from the largest so a
+/// class without a reservation can still use an idle pool.
 fn clamp_reservations_to_capacity(desired: [u16; 4], capacity: u16) -> [u16; 4] {
     let desired_total: u64 = desired.iter().map(|&r| u64::from(r)).sum();
     if desired_total <= u64::from(capacity) {
         return desired;
     }
-    // The divisor is positive and scaling down keeps each result within `u16`.
     let mut out = desired.map(|r| (u64::from(r) * u64::from(capacity) / desired_total) as u16);
     let reserved_total: u32 = out.iter().map(|&r| u32::from(r)).sum();
     if capacity > 0 && reserved_total >= u32::from(capacity) {
@@ -638,8 +598,6 @@ fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue> 
     ))
 }
 
-/// Holds one slot until drop, which unregisters the handle, releases the slot and wakes
-/// the dispatcher.
 pub struct SchedulerPermit {
     scheduler: Arc<PriorityScheduler>,
     handle: Arc<InflightHandle>,
@@ -651,7 +609,6 @@ impl SchedulerPermit {
         &self.handle
     }
 
-    /// Call once on the first data frame to mark TTFT (see [`InflightHandle`] for units).
     /// If preemption won, this returns `false` and the edge must end the stream without that frame.
     pub fn try_mark_first_byte(&self) -> bool {
         let now_ms = self.handle.admitted_at().elapsed().as_millis() as u64;
@@ -662,14 +619,12 @@ impl SchedulerPermit {
         marked
     }
 
-    /// The scheduler fires this token on preemption. Handlers can `select!` on it.
     pub fn cancel_token(&self) -> CancellationToken {
         self.handle.cancel_token()
     }
 }
 
 impl std::fmt::Debug for SchedulerPermit {
-    // Avoid requiring `Debug` on `PriorityScheduler`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SchedulerPermit")
             .field("class", &self.handle.class())
@@ -690,7 +645,6 @@ impl Permit for SchedulerPermit {
     }
 }
 
-/// Count handles inspected by victim search on this thread so tests need no clock.
 #[cfg(test)]
 mod victim_walk {
     use std::cell::Cell;

@@ -1,6 +1,6 @@
 //! `GET /policy/explain/{request_id}`: the newest routing decision Grand Central kept of one
-//! request, in the JSON the Grand Central crate writes a kept decision in. The gateway adds each
-//! worker's address and writes no other field.
+//! request, in the JSON the Grand Central crate writes. The gateway adds each worker's address
+//! and writes no other field.
 //!
 //! The engine keeps a sample of its picks and sheds where the policy spec sets `explain.sample`. A
 //! kept decision stands under the id its route stated as the request's own: the id in the body,
@@ -17,7 +17,7 @@
 //!
 //! Under a controller (`--grand-central-address`) the ring holds only the decisions of this
 //! gateway's own engine. A request the controller placed leaves no record here; the controller
-//! keeps its sample and its own `Explain` call reads it. The 404 then says so and ends with the
+//! keeps its sample, and its own `Explain` call reads it. The 404 then says so and ends with the
 //! name this gateway states to its controller: the `gateway_id` that call takes beside the
 //! request's ID.
 
@@ -35,8 +35,7 @@ use smg_worker::identity::basic::Worker;
 use super::AppState;
 use crate::admin::{json::refusal, params::AdminPath};
 
-/// The gateway does not run Grand Central: the classic policies place its requests and keep no
-/// decision.
+/// The gateway does not run Grand Central: the classic policies keep no decision.
 const OFF: (&str, &str) = (
     "GRAND_CENTRAL_OFF",
     "Grand Central is off: no routing decision is kept",
@@ -82,8 +81,8 @@ fn addresses(workers: &[Arc<dyn Worker>]) -> HashMap<WorkerId, &str> {
 /// This handler refuses no id for its form: an id the path extractor read is looked up as given.
 ///
 /// The body is `DecisionRecord::json` under the engine of the policy spec in force. Workers are
-/// written with their [`addresses`], read once from the registry; a worker that has left the
-/// registry since is written with its id and no address.
+/// written with their [`addresses`], read once from the registry; a worker that has left it
+/// since is written with its id and no address.
 ///
 /// An id is no secret and no proof of who asked: a client may state any text as its request's
 /// id, in the body or in a request-id header the gateway reads. Of the records kept under one
