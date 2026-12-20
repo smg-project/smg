@@ -993,6 +993,674 @@ fn a_gemma4_clip_writes_its_frames_into_one_tensor() {
     );
 }
 
+/// A malformed first Gemma 4 video frame fails with `ShapeError` before building resize kernels.
+#[test]
+fn a_malformed_gemma4_video_frame_builds_no_resize_kernels() {
+    let _window = window();
+    let _ = buffer_pool::trim_if_quiet();
+    let _ = buffer_pool::trim_if_quiet();
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    // 200_000 x 1 -> 3360 x 48 would allocate ~8 MiB of kernel weights if built before `rgb()`.
+    let bad = RgbFrameRef {
+        width: 200_000,
+        height: 1,
+        data: &[0_u8; 3],
+    };
+    let batch_tensor_bytes = 2 * 630 * 768 * size_of::<f32>();
+    let (result, count) = counted(|| processor.preprocess_video_rgb(&[bad, bad], &clip));
+    assert!(
+        matches!(result, Err(TransformError::ShapeError(ref msg)) if msg.contains("has 3 bytes")),
+        "{result:?}"
+    );
+    assert!(
+        count.large <= 1 && count.bytes < batch_tensor_bytes + 2_048,
+        "malformed frame must allocate no resize kernels or writer table: {count:?}"
+    );
+}
+
+/// A batch that trips both output reservation and frame validation returns `ReserveRefused`.
+#[test]
+fn gemma4_reserve_refusal_precedes_malformed_frame_shape_error() {
+    use common::counting_alloc::refuse;
+
+    let _window = window();
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let bad = RgbFrameRef {
+        width: 64,
+        height: 64,
+        data: &[],
+    };
+    let zero = RgbFrameRef {
+        width: 0,
+        height: 16,
+        data: &[],
+    };
+
+    // 70 * 3 * patch^2 * 4 fits `usize` and exceeds `isize::MAX`, guaranteeing `CapacityOverflow`.
+    #[cfg(target_pointer_width = "64")]
+    const OVERFLOW_PATCH: usize = 1 << 27;
+    #[cfg(target_pointer_width = "32")]
+    const OVERFLOW_PATCH: usize = 1 << 11;
+    let huge_cfg = PreProcessorConfig::from_json(&format!(
+        r#"{{"patch_size":{OVERFLOW_PATCH},"pooling_kernel_size":1,"max_soft_tokens":70,"video_processor_type":"Gemma4VideoProcessor"}}"#
+    ))
+    .expect("huge cfg");
+    let huge_proc = Gemma4Processor::from_config_for(&huge_cfg, Modality::Video).expect("proc");
+    let over_res = huge_proc.preprocess_video_rgb(&[bad], &clip);
+    assert!(
+        matches!(
+            over_res,
+            Err(TransformError::ReserveRefused(ref msg))
+                if msg.contains("exceeded the collection's maximum")
+        ),
+        "over-cap reservation must fail with CapacityOverflow ahead of frame bytes, got {over_res:?}"
+    );
+
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let batch_bytes = 2 * 630 * 768 * size_of::<f32>();
+    for (label, frames) in [("short_bytes", [bad, bad]), ("empty_dims", [zero, zero])] {
+        let _guard = refuse(batch_bytes);
+        let res = processor.preprocess_video_rgb(&frames, &clip);
+        drop(_guard);
+        assert!(
+            matches!(res, Err(TransformError::ReserveRefused(_))),
+            "{label}: expected ReserveRefused before frame ShapeError, got {res:?}"
+        );
+    }
+}
+
+/// A refused Gemma 4 batch returns its pooled `f32` buffer so the next valid batch stays warm.
+#[test]
+fn gemma4_refused_clip_returns_pooled_output_buffer_for_next_valid_clip() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    // Empty the process-wide float shelf and byte pool before warm-up so earlier pins cannot
+    // mask a dropped warm buffer.
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let good: Vec<u8> = (0..48 * 48 * 3)
+        .map(|i| ((i * 19 + 7) % 251) as u8)
+        .collect();
+    let short = vec![11_u8; 48 * 48 * 3 - 3];
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let processor = Gemma4Processor::from_config_for(
+                    &PreProcessorConfig::default(),
+                    Modality::Video,
+                )
+                .expect("video processor");
+                let clip = VideoClipOptions::sampled_at(2.0);
+                let ok_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &good,
+                };
+                let bad_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &short,
+                };
+                // Warm the thread's F32_LOCAL pool with a 2-frame output buffer.
+                let warm = processor
+                    .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                    .expect("warm clip");
+                drop(
+                    warm.encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("return warm"),
+                );
+
+                // Baseline: valid clip right after a valid clip reuses the warm buffer.
+                let (ok_out, ok_count) = counted(|| {
+                    processor
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("valid after valid")
+                });
+                let ok_ptr = match &ok_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                let ok_bytes = ok_out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .expect("return ok");
+                let batch_tensor_bytes = 2 * 630 * 768 * size_of::<f32>();
+                assert!(
+                    ok_count.bytes < batch_tensor_bytes,
+                    "warm valid clip must reuse batch tensor: {ok_count:?}"
+                );
+
+                // Refused clip takes the pooled buffer and must hand it back on error.
+                let err = processor.preprocess_video_rgb(&[ok_frame, bad_frame], &clip);
+                assert!(matches!(err, Err(TransformError::ShapeError(_))), "{err:?}");
+
+                // Next valid clip must reuse the same warm buffer with identical allocation count.
+                let (after_out, after_count) = counted(|| {
+                    processor
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("valid after refused")
+                });
+                let after_ptr = match &after_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                let after_bytes = after_out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .expect("return after");
+                assert_eq!(
+                    after_count.large, ok_count.large,
+                    "refused clip dropped warm buffer: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(
+                    after_count.bytes, ok_count.bytes,
+                    "valid-after-refused allocated differently: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(after_ptr, ok_ptr, "must reuse the same warm f32 buffer");
+                assert_eq!(after_bytes, ok_bytes, "bytes must match valid-after-valid");
+            })
+            .join()
+            .expect("warm refusal thread");
+    });
+}
+
+/// Larger refused clips with fresh len-0 reservations must not evict a warm pooled output buffer.
+#[test]
+fn gemma4_larger_refused_clips_do_not_evict_warm_pooled_output_buffer() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    // The refused 3- and 4-frame clips miss this thread's pool and read the process's shelf
+    // before they reserve: empty it so they reserve fresh storage as the pin assumes.
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let good: Vec<u8> = (0..48 * 48 * 3)
+        .map(|i| ((i * 19 + 7) % 251) as u8)
+        .collect();
+    let short = vec![11_u8; 48 * 48 * 3 - 3];
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let processor = Gemma4Processor::from_config_for(
+                    &PreProcessorConfig::default(),
+                    Modality::Video,
+                )
+                .expect("video processor");
+                let clip = VideoClipOptions::sampled_at(2.0);
+                let ok_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &good,
+                };
+                let bad_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &short,
+                };
+                // Warm the thread's two-slot F32_LOCAL pool with a populated 2-frame output buffer.
+                let warm = processor
+                    .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                    .expect("warm 2-frame clip");
+                drop(
+                    warm.encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("return warm"),
+                );
+                let (ok_out, ok_count) = counted(|| {
+                    processor
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("baseline 2-frame clip")
+                });
+                let ok_ptr = match &ok_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                let ok_bytes = ok_out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .expect("return baseline");
+
+                // Refused 3-frame then 4-frame clips miss the 2-frame slot and allocate fresh len-0
+                // reservations; dropping them leaves the warm 2-frame buffer intact in F32_LOCAL.
+                let err3 = processor.preprocess_video_rgb(&[ok_frame, ok_frame, bad_frame], &clip);
+                assert!(
+                    matches!(err3, Err(TransformError::ShapeError(_))),
+                    "{err3:?}"
+                );
+                let err4 = processor
+                    .preprocess_video_rgb(&[ok_frame, ok_frame, ok_frame, bad_frame], &clip);
+                assert!(
+                    matches!(err4, Err(TransformError::ShapeError(_))),
+                    "{err4:?}"
+                );
+
+                let (after_out, after_count) = counted(|| {
+                    processor
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("2-frame clip after larger refusals")
+                });
+                let after_ptr = match &after_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                let after_bytes = after_out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .expect("return after");
+                assert_eq!(
+                    after_ptr, ok_ptr,
+                    "larger refused clips evicted warm 2-frame buffer from F32_LOCAL"
+                );
+                assert_eq!(
+                    after_count.large, ok_count.large,
+                    "larger refusals changed large allocs: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(
+                    after_count.bytes, ok_count.bytes,
+                    "larger refusals changed alloc bytes: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(after_bytes, ok_bytes, "bytes must match baseline");
+            })
+            .join()
+            .expect("eviction refusal thread");
+    });
+}
+
+/// Five Gemma 4 images of distinct sizes (including shared-width and shared-height pairs)
+/// never evict kept resize kernel sets from `KEPT_KERNELS`.
+#[test]
+fn gemma4_mixed_size_image_batch_evicts_no_kept_kernels() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let rgb = |w: u32, h: u32| -> Vec<u8> {
+        (0..(w as usize) * (h as usize) * 3)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    };
+    let img =
+        |w: u32, h: u32| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb(w, h)).expect("rgb"));
+    // Prime all four kept slots with unique sizes via two calls each, then read cache-hit calls.
+    let kept_sizes = [
+        (503_u32, 317_u32, 256_u32, 160_u32),
+        (509, 311, 256, 160),
+        (521, 307, 256, 160),
+        (523, 293, 256, 160),
+    ];
+    let kept_imgs: Vec<DynamicImage> = kept_sizes.iter().map(|&(w, h, _, _)| img(w, h)).collect();
+    let mut hit_calls = [0_usize; 4];
+    for (idx, (&(w, h, ow, oh), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+        let first = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        drop(resize_bicubic_pil(src, ow, oh));
+        let third = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        assert!(
+            third < first,
+            "slot {idx} ({w}x{h}) must be cached: {first} -> {third}"
+        );
+        hit_calls[idx] = third;
+    }
+
+    // Five distinct sizes (with a same-width pair and a same-height pair) must not evict slots.
+    let processor = Gemma4Processor::new();
+    let pictures = [
+        img(601, 401),
+        img(601, 409),
+        img(617, 409),
+        img(631, 431),
+        img(641, 433),
+    ];
+    let refs: Vec<&DynamicImage> = pictures.iter().collect();
+    drop(processor.preprocess(&refs).expect("mixed-size batch"));
+
+    for (idx, (&(w, h, ow, oh), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+        let after = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        assert_eq!(
+            after, hit_calls[idx],
+            "kept slot {idx} ({w}x{h}) was evicted by mixed-size image batch: expected {} calls, got {after}",
+            hit_calls[idx]
+        );
+    }
+}
+
+/// A Gemma 4 video clip whose frame 0 is valid and whose frame 1 lacks bytes evicts no kept
+/// resize kernel set from `KEPT_KERNELS`.
+#[test]
+fn gemma4_good_then_bad_video_clip_evicts_no_kept_kernels() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let rgb = |w: u32, h: u32| -> Vec<u8> {
+        (0..(w as usize) * (h as usize) * 3)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    };
+    let img =
+        |w: u32, h: u32| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb(w, h)).expect("rgb"));
+    let kept_sizes = [
+        (541_u32, 331_u32, 256_u32, 160_u32),
+        (547, 337, 256, 160),
+        (557, 347, 256, 160),
+        (563, 349, 256, 160),
+    ];
+    let kept_imgs: Vec<DynamicImage> = kept_sizes.iter().map(|&(w, h, _, _)| img(w, h)).collect();
+    let mut hit_calls = [0_usize; 4];
+    for (idx, (&(w, h, ow, oh), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+        let first = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        drop(resize_bicubic_pil(src, ow, oh));
+        let third = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        assert!(
+            third < first,
+            "slot {idx} ({w}x{h}) must be cached: {first} -> {third}"
+        );
+        hit_calls[idx] = third;
+    }
+
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    for (label, w, h, bad_len) in [
+        ("empty_f1", 653_u32, 439_u32, 0_usize),
+        ("short_f1", 659, 443, 659 * 443 * 3 - 3),
+    ] {
+        let good = rgb(w, h);
+        let bad = vec![11_u8; bad_len];
+        let frames = [
+            RgbFrameRef {
+                width: w,
+                height: h,
+                data: &good,
+            },
+            RgbFrameRef {
+                width: w,
+                height: h,
+                data: &bad,
+            },
+        ];
+        let res = processor.preprocess_video_rgb(&frames, &clip);
+        assert!(
+            matches!(res, Err(TransformError::ShapeError(_))),
+            "{label}: expected ShapeError, got {res:?}"
+        );
+        for (idx, (&(kw, kh, ow, oh), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+            let after = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+            assert_eq!(
+                after, hit_calls[idx],
+                "{label}: kept slot {idx} ({kw}x{kh}) evicted by good-then-bad clip: expected {}, got {after}",
+                hit_calls[idx]
+            );
+        }
+    }
+}
+
+/// Wide (> 4 MiB) Gemma 4 kernels share across adjacent equal-size runs and drop before any
+/// non-matching size so peak live bytes stay at the one-off peak on every target.
+#[test]
+fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
+    use common::counting_alloc::HELD_BYTES;
+    #[cfg(target_arch = "x86_64")]
+    use common::counting_alloc::{record, recorded};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = PreProcessorConfig::from_json(r#"{"max_soft_tokens":70}"#).expect("config");
+    let processor = Gemma4Processor::from_config_for(&config, Modality::Image).expect("processor");
+    let wide = |w: u32| {
+        let raw: Vec<u8> = (0..(w as usize) * 3).map(|i| (i % 251) as u8).collect();
+        DynamicImage::ImageRgb8(RgbImage::from_raw(w, 1, raw).expect("rgb"))
+    };
+    // 300_000x1 -> 3360x48 exceeds KEPT_BYTES (4 MiB) even on portable width rows.
+    let (a, b, c, d, e) = (
+        wide(300_000),
+        wide(299_999),
+        wide(299_998),
+        wide(299_997),
+        wide(299_996),
+    );
+    // For N <= 4 frames, the batch tensor is <= 7.74 MB (< 8 MiB), while each wide kernel
+    // allocates >= 1 buffer >= 8 MiB (the ~9.65 MB f64 weights, plus SIMD tables if active).
+    let measure = |batch: &[&DynamicImage]| -> (Vec<u8>, usize, Count, usize) {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let [held, _] = HELD_BYTES.get();
+                    HELD_BYTES.set([held, held]);
+                    #[cfg(target_arch = "x86_64")]
+                    let _rec = (batch.len() <= 4).then(record);
+                    let (inputs, count) =
+                        counted(|| processor.preprocess(batch).expect("wide batch"));
+                    #[cfg(target_arch = "x86_64")]
+                    let big = if batch.len() <= 4 {
+                        let (sizes, seen) = recorded();
+                        assert!(seen <= sizes.len(), "recorded {seen} > {}", sizes.len());
+                        sizes.iter().filter(|&&n| n >= 8 << 20).count()
+                    } else {
+                        0
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let big = 0;
+                    let out = inputs
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("f32 bytes");
+                    let [_, peak] = HELD_BYTES.get();
+                    (out, peak.saturating_sub(held), count, big)
+                })
+                .join()
+                .expect("peak thread")
+        })
+    };
+    let (single_a_bytes, _, _, single_big) = measure(&[&a]);
+    let single_bytes = |img: &DynamicImage| {
+        processor
+            .preprocess(&[img])
+            .expect("single wide")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .expect("f32")
+    };
+    let single_b_bytes = single_bytes(&b);
+    let single_c_bytes = single_bytes(&c);
+    let (aaa_bytes, aaa_peak, aaa_count, aaa_big) = measure(&[&a, &a, &a]);
+    let (_, abc_peak, abc_count, abc_big) = measure(&[&a, &b, &c]);
+    assert!(
+        aaa_peak <= abc_peak + 256 * 1024,
+        "[A, A, A] peak {aaa_peak} exceeded [A, B, C] peak {abc_peak} by > 256 KiB"
+    );
+    assert!(
+        aaa_bytes == [single_a_bytes.as_slice(); 3].concat(),
+        "[A, A, A] bytes must match single-image calls"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(single_big >= 1, "expected wide kernel alloc >= 8 MiB");
+        assert_eq!(aaa_big, single_big, "[A, A, A] must build 1 kernel, not 3");
+        assert_eq!(abc_big, 3 * single_big, "[A, B, C] must build 3 kernels");
+        assert!(
+            aaa_count.large < abc_count.large && aaa_count.bytes + 2 * (8 << 20) <= abc_count.bytes,
+            "[A, A, A] ({aaa_count:?}) must share kernel vs [A, B, C] ({abc_count:?})"
+        );
+    }
+
+    let (_, one_off_peak, one_off_count, one_off_big) = measure(&[&a, &b, &c, &d]);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        one_off_big,
+        4 * single_big,
+        "[A, B, C, D] must build 4 kernels"
+    );
+    for (label, expected_builds, batch) in [
+        ("[A, A, B, C]", 3_usize, [&a, &a, &b, &c]),
+        ("[A, A, B, B]", 2, [&a, &a, &b, &b]),
+        ("[A, B, A, C]", 4, [&a, &b, &a, &c]),
+        ("[A, B, B, A]", 3, [&a, &b, &b, &a]),
+    ] {
+        let (bytes, peak, count, big) = measure(&batch);
+        assert!(
+            peak <= one_off_peak + 256 * 1024,
+            "{label} peak {peak} exceeded one-off peak {one_off_peak} by > 256 KiB"
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                big,
+                expected_builds * single_big,
+                "{label} must build {expected_builds} kernels"
+            );
+            if expected_builds < 4 {
+                assert!(
+                    count.large < one_off_count.large
+                        && count.bytes + (8 << 20) <= one_off_count.bytes,
+                    "{label} ({count:?}) must share kernels vs one-off ({one_off_count:?})"
+                );
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (expected_builds, count, big);
+        if label == "[A, A, B, C]" {
+            let expected = [
+                single_a_bytes.as_slice(),
+                single_a_bytes.as_slice(),
+                single_b_bytes.as_slice(),
+                single_c_bytes.as_slice(),
+            ]
+            .concat();
+            assert!(
+                bytes == expected,
+                "{label} bytes must match single-image calls"
+            );
+        } else if label == "[A, B, A, C]" {
+            let expected = [
+                single_a_bytes.as_slice(),
+                single_b_bytes.as_slice(),
+                single_a_bytes.as_slice(),
+                single_c_bytes.as_slice(),
+            ]
+            .concat();
+            assert!(
+                bytes == expected,
+                "{label} bytes must match single-image calls"
+            );
+        }
+    }
+    let (_, one_off_5, one_off_5_count, _) = measure(&[&a, &b, &c, &d, &e]);
+    let (_, abcaa_peak, abcaa_count, _) = measure(&[&a, &b, &c, &a, &a]);
+    assert!(
+        abcaa_peak <= one_off_5 + 256 * 1024,
+        "[A, B, C, A, A] peak {abcaa_peak} exceeded 5-image one-off peak {one_off_5} by > 256 KiB"
+    );
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        abcaa_count.large < one_off_5_count.large
+            && abcaa_count.bytes + (8 << 20) <= one_off_5_count.bytes,
+        "[A, B, C, A, A] ({abcaa_count:?}) must share trailing A vs one-off ({one_off_5_count:?})"
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (
+        single_big,
+        aaa_count,
+        aaa_big,
+        abc_count,
+        abc_big,
+        one_off_count,
+        one_off_big,
+        one_off_5_count,
+        abcaa_count,
+    );
+}
+
+/// Retrying the same malformed `[good, short]` Gemma 4 clip resizes no frame and evicts no
+/// kept kernel set from `KEPT_KERNELS` on any target.
+#[test]
+fn gemma4_retried_malformed_clip_evicts_no_kept_kernels() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let rgb = |w: u32, h: u32| -> Vec<u8> {
+        (0..(w as usize) * (h as usize) * 3)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    };
+    let img =
+        |w: u32, h: u32| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb(w, h)).expect("rgb"));
+    let kept_sizes = [(569_u32, 353_u32), (571, 359), (577, 367), (587, 373)];
+    let kept_imgs: Vec<DynamicImage> = kept_sizes.iter().map(|&(w, h)| img(w, h)).collect();
+    let mut hit_calls = [0_usize; 4];
+    for (idx, (&(w, h), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+        let first = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
+        drop(resize_bicubic_pil(src, 256, 160));
+        let third = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
+        assert!(third < first, "slot {idx} ({w}x{h}) must be cached");
+        hit_calls[idx] = third;
+    }
+
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let batch_tensor_bytes = 2 * 630 * 768 * size_of::<f32>();
+    let good = rgb(677, 461);
+    let short = vec![11_u8; 677 * 461 * 3 - 3];
+    let bad_clip = [
+        RgbFrameRef {
+            width: 677,
+            height: 461,
+            data: &good,
+        },
+        RgbFrameRef {
+            width: 677,
+            height: 461,
+            data: &short,
+        },
+    ];
+    for attempt in 1..=3 {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (res, count) = counted(|| processor.preprocess_video_rgb(&bad_clip, &clip));
+        assert!(
+            matches!(res, Err(TransformError::ShapeError(_))),
+            "attempt {attempt}: expected ShapeError, got {res:?}"
+        );
+        assert!(
+            count.large <= 1 && count.bytes < batch_tensor_bytes + 2_048,
+            "attempt {attempt}: malformed clip resized a frame or built kernels: {count:?}"
+        );
+        for (idx, (&(w, h), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+            let after = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
+            assert_eq!(
+                after, hit_calls[idx],
+                "attempt {attempt}: kept slot {idx} ({w}x{h}) evicted: expected {}, got {after}",
+                hit_calls[idx]
+            );
+        }
+    }
+}
+
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
 /// it allocates what the resize and the plain preprocess of the resized image allocate,
 /// less the one copy the plain path takes of an RGB8 image, three bytes a pixel.
