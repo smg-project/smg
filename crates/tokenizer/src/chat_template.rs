@@ -2206,10 +2206,9 @@ fn is_the_templates_own(error: &MinijinjaError, template: &Template<'_, '_>) -> 
         // value may be the caller's.
         ErrorKind::UnknownFilter | ErrorKind::UnknownTest => error.detail().is_some(),
         // A write failed, to the output or of a value as text: the engine
-        // makes this kind of every `fmt::Error`, the ones `python_formatter`
-        // passes up among them. A render writes into memory, where a write
-        // does not fail, and the values of its context format without fail,
-        // so no value brings it about.
+        // makes this kind of every `fmt::Error`. A render writes into memory,
+        // where a write does not fail, and the values of its context format
+        // without fail, so no value brings it about.
         ErrorKind::WriteFailure => true,
         // An operation on values the engine or a function could not run: an
         // operator over the wrong kinds, a value that is not callable or not
@@ -3446,7 +3445,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
         .map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))?;
 
     // Enable Python method compatibility (e.g., str.startswith, str.endswith)
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.set_unknown_method_callback(python_method_callback);
 
     // Register custom tojson filter compatible with HuggingFace transformers
     // This overrides minijinja's built-in tojson to support additional kwargs
@@ -3650,6 +3649,115 @@ fn python_join_filter(
     Ok(Value::from(text))
 }
 
+fn python_method_callback(
+    state: &State,
+    value: &Value,
+    method: &str,
+    args: &[Value],
+) -> std::result::Result<Value, MinijinjaError> {
+    if method == "replace"
+        && value.kind() == ValueKind::String
+        && PRESERVE_MARKS.with(std::cell::Cell::get)
+        && marks::has_marks(value.as_str().unwrap_or_default())
+        && matches!(args.len(), 2 | 3)
+    {
+        if let (Some(old), Some(new)) = (args[0].as_str(), args[1].as_str()) {
+            let count = match args.get(2) {
+                Some(v) => Some(i64::try_from(v.clone())?),
+                None => None,
+            };
+            return python_replace_filter(
+                value.clone(),
+                Cow::Borrowed(old),
+                Cow::Borrowed(new),
+                count,
+            );
+        }
+    }
+    minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
+}
+
+fn replace_with_limit(
+    piece: &str,
+    old: &str,
+    new: &str,
+    rem: &mut Option<usize>,
+    skip_leading_empty: bool,
+) -> String {
+    if *rem == Some(0) {
+        return piece.to_owned();
+    }
+    if old.is_empty() {
+        let mut out = String::with_capacity(piece.len());
+        let mut take = || match rem {
+            None => true,
+            Some(0) => false,
+            Some(r) => {
+                *r -= 1;
+                true
+            }
+        };
+        if !skip_leading_empty && take() {
+            out.push_str(new);
+        }
+        for ch in piece.chars() {
+            out.push(ch);
+            if take() {
+                out.push_str(new);
+            }
+        }
+        return out;
+    }
+    match rem {
+        None => piece.replace(old, new),
+        Some(r) => {
+            let hits = piece.match_indices(old).take(*r).count();
+            *r -= hits;
+            if hits == 0 {
+                piece.to_owned()
+            } else {
+                piece.replacen(old, new, hits)
+            }
+        }
+    }
+}
+
+fn replace_preserving_marks(
+    text: &str,
+    old: &str,
+    new: &str,
+    limit: Option<usize>,
+) -> std::result::Result<String, MinijinjaError> {
+    let mut out = String::with_capacity(text.len());
+    let mut rem = limit;
+    let mut started = false;
+    marks::pieces(text, |is_control, piece| {
+        let replaced = replace_with_limit(piece, old, new, &mut rem, started);
+        started = true;
+        if !is_control {
+            out.push_str(&replaced);
+        } else if replaced == piece {
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+        } else if let Some(suffix) = replaced.strip_prefix(piece) {
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+            out.push_str(suffix);
+        } else if let Some(prefix) = replaced.strip_suffix(piece) {
+            out.push_str(prefix);
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+        } else {
+            out.push_str(&replaced);
+        }
+    })
+    .map_err(|e| MinijinjaError::new(ErrorKind::InvalidOperation, e.to_string()))?;
+    Ok(out)
+}
+
 /// Jinja2's `replace` filter, `str(value).replace(old, new, count)`: a
 /// non-negative `count` bounds the replacements, as Python's does.
 fn python_replace_filter(
@@ -3664,12 +3772,22 @@ fn python_replace_filter(
         if limit == Some(0) || old == new || (!old.is_empty() && !text.contains(&*old)) {
             return Ok(value);
         }
+        if PRESERVE_MARKS.with(std::cell::Cell::get) && marks::has_marks(text) {
+            return Ok(Value::from(replace_preserving_marks(
+                text, &old, &new, limit,
+            )?));
+        }
         return Ok(match limit {
             Some(count) => Value::from(text.replacen(&*old, &new, count)),
             None => Value::from(text.replace(&*old, &new)),
         });
     }
     let text = python_str(&value)?;
+    if PRESERVE_MARKS.with(std::cell::Cell::get) && marks::has_marks(&text) {
+        return Ok(Value::from(replace_preserving_marks(
+            &text, &old, &new, limit,
+        )?));
+    }
     Ok(match limit {
         Some(count) => Value::from(text.replacen(&*old, &new, count)),
         None => Value::from(text.replace(&*old, &new)),

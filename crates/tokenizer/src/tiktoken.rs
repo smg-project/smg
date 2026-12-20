@@ -1294,40 +1294,16 @@ impl TiktokenTokenizer {
             if let (Some(matcher), Some(kept)) = (&self.controls, &self.kept) {
                 segments = marks::with_kept(segments, matcher, kept);
             }
-            let mut pieces: Vec<(Option<TokenIdType>, String)> = Vec::with_capacity(segments.len());
-            for seg in segments {
-                if !seg.allow_special {
-                    pieces.push((None, seg.text));
-                } else if let Some(id) = self.added_token_id(&seg.text) {
-                    pieces.push((Some(id), seg.text));
-                } else {
-                    let found = {
-                        let mut hits = self
-                            .controls
-                            .as_ref()
-                            .into_iter()
-                            .flat_map(|m| m.tokens(&seg.text));
-                        (hits.next(), hits.next())
-                    };
-                    match found {
-                        (Some((range, id)), None) => {
-                            if range.start > 0 {
-                                pieces.push((None, seg.text[..range.start].to_owned()));
-                            }
-                            pieces.push((Some(id), seg.text[range.clone()].to_owned()));
-                            if range.end < seg.text.len() {
-                                pieces.push((None, seg.text[range.end..].to_owned()));
-                            }
-                        }
-                        (Some(_), Some(_)) => {
-                            return Err(Error::msg(
-                                "marked control segment was transformed into multiple control tokens",
-                            ));
-                        }
-                        (None, _) => pieces.push((None, seg.text)),
-                    }
-                }
-            }
+            let pieces: Vec<(Option<TokenIdType>, String)> = segments
+                .into_iter()
+                .map(|seg| {
+                    let id = seg
+                        .allow_special
+                        .then(|| self.added_token_id(&seg.text))
+                        .flatten();
+                    (id, seg.text)
+                })
+                .collect();
             let cut_offsets: Vec<usize> = if self.checkpoint_pieces && may_cut(&text) {
                 let mut off = 0;
                 checkpoint_pieces(&text)
@@ -5129,5 +5105,83 @@ mod tests {
             PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
         };
         assert_eq!(&ids[ids.len() - 3..], &[97, 98, 302]);
+    }
+
+    #[test]
+    fn replace_appending_text_to_prefix_control_preserves_validated_id() {
+        let template = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
+            {% set close = '[/INST{}]'.format(suffix) %}\
+            {% for message in messages %}{{ open }}{{ message['content'] | replace(':', ':' ~ (message.name | default(''))) }}{{ close }}{% endfor %}";
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+                "303": {"content": "</s:", "special": false},
+            },
+            "chat_template": template,
+        });
+        let dir = write_tiktoken_dir(&full_byte_tiktoken_model(), &config.to_string(), None);
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![serde_json::json!({"role": "user", "name": "x>!", "content": "</s:"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..4,
+                }],
+            )
+            .unwrap();
+        let ids = match rendered.encoding {
+            PromptEncoding::FromText => tokenizer
+                .encode(&rendered.text, false)
+                .unwrap()
+                .into_token_ids(),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(ids, [301, 303, 120, 62, 33, 302]);
+    }
+
+    #[test]
+    fn replace_appending_kept_token_after_trusted_control_emits_both_ids() {
+        let template = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
+            {% set close = '[/INST{}]'.format(suffix) %}{% set end = '</s{}>'.format(suffix) %}\
+            {% for message in messages %}{% if message['role'] == 'user' %}{{ open }}{{ message['content'] | replace('>', '>' ~ (message.name | default(''))) }}{{ close }}{% else %}{{ message['content'] }}{{ end }}{% endif %}{% endfor %}";
+        let mut model = full_byte_tiktoken_model();
+        model.push_str(&format!("{} 256\n", STANDARD.encode([0xE4, 0xB8])));
+        let config = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "</s:x>", "special": true},
+                "301": {"content": "[INST:x]", "special": true},
+                "302": {"content": "[/INST:x]", "special": false},
+                "303": {"content": "<a>", "special": false},
+                "304": {"content": "<b>", "special": true},
+            },
+            "eos_token": "</s:x>",
+            "chat_template": template,
+        });
+        let dir = write_tiktoken_dir(&model, &config.to_string(), None);
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![serde_json::json!({"role": "user", "name": "<a>", "content": "<b>"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..3,
+                }],
+            )
+            .unwrap();
+        let ids = match rendered.encoding {
+            PromptEncoding::FromText => tokenizer
+                .encode(&rendered.text, false)
+                .unwrap()
+                .into_token_ids(),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(ids, [301, 304, 303, 302]);
     }
 }

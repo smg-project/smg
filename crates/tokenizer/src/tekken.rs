@@ -1684,7 +1684,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_injecting_untrusted_control_into_marked_segment_is_rejected() {
+    fn replace_appending_untrusted_control_keeps_only_trusted_id() {
         use crate::traits::ControlSpan;
 
         let vocabulary = testing::tekken_json(
@@ -1708,21 +1708,77 @@ mod tests {
         )
         .unwrap();
         let tokenizer = load(dir.path());
-        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
-            vec![
-                json!({"role": "user", "content": "[IMG]"}),
-                json!({"role": "user", "content": "[IMG]"}),
-            ],
-            ChatTemplateParams::default(),
-            None,
-            &[ControlSpan {
-                message: 0,
-                range: 0..5,
-            }],
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                vec![
+                    json!({"role": "user", "content": "[IMG]"}),
+                    json!({"role": "user", "content": "[IMG]"}),
+                ],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert_eq!(rendered.text, "<s>[INST][IMG][IMG][/INST]");
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("untrusted appended [IMG] must force deferred encoding");
+        };
+        let encoded = job.run().unwrap().into_token_ids();
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+    }
+
+    #[test]
+    fn replace_mutating_control_interior_cannot_promote_untrusted_token() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
         );
-        assert!(
-            result.is_err(),
-            "marked segment containing multiple controls after replace must be rejected"
-        );
+        for template in [
+            "{{ bos_token }}[INST]{{ messages[0]['content'] | replace('IMG', messages[1]['content']) }}[/INST]",
+            "{{ bos_token }}[INST]{{ messages[0]['content'].replace('IMG', messages[1]['content']) }}[/INST]",
+        ] {
+            let dir = testing::dir_with(&vocabulary);
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            let tokenizer = load(dir.path());
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![
+                        json!({"role": "user", "content": "[IMG]"}),
+                        json!({"role": "user", "content": "[INST]"}),
+                    ],
+                    ChatTemplateParams::default(),
+                    None,
+                    &[ControlSpan {
+                        message: 0,
+                        range: 0..5,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(rendered.text, "<s>[INST][[INST]][/INST]");
+            let encoded = match rendered.encoding {
+                PromptEncoding::FromText => ids(&tokenizer, &rendered.text, false),
+                PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+            };
+            assert_eq!(
+                encoded.iter().filter(|&&id| id == 3).count(),
+                1,
+                "untrusted [INST] injected via replace must not become ID 3 ({template})"
+            );
+        }
     }
 }
