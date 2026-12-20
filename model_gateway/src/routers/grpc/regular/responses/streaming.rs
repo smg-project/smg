@@ -59,7 +59,6 @@ use crate::{
             placement::IssuedHeader,
             sse::{sse_channel, SseSender},
         },
-        error,
         grpc::{
             common::{
                 responses::{
@@ -893,17 +892,16 @@ async fn execute_tool_loop_streaming_internal(
             &mcp_chat_tools,
             &mut folded,
             &input_item_indices,
+            params.prompt_effort,
         );
         let (mut chat_request, input_indices) = match converted {
             Ok(converted) => converted,
             Err(e) => {
-                let message = e.to_string();
                 if startup.is_some() {
-                    let response = error::bad_request(e.code(), message.clone());
-                    let _ = signal_stream_startup(&mut startup, Err(response));
+                    let _ = signal_stream_startup(&mut startup, Err(e.to_bad_request()));
                     return Ok(());
                 }
-                return Err(message);
+                return Err(e.to_string());
             }
         };
 

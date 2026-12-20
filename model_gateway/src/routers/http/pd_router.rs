@@ -90,7 +90,9 @@ use crate::{
                 PrefillAhead, PrefillSelectionContext,
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
-            responses_compat::lower_responses_request_for_local_backend,
+            responses_compat::{
+                lower_responses_request_for_local_backend, prepare_responses_effort,
+            },
             retry::{
                 is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
             },
@@ -3722,8 +3724,11 @@ impl RouterTrait for PDRouter {
         mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
-        if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
-            return response;
+        if let Err(resp) =
+            prepare_responses_effort(&self.worker_registry, model_id, &mut body, true)
+                .and_then(|_| lower_responses_request_for_local_backend(&mut body))
+        {
+            return resp;
         }
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
@@ -12321,6 +12326,82 @@ mod tests {
         assert_eq!((prefill.load(), decode.load()), (1, 1));
         drop(setup);
         assert_eq!((prefill.load(), decode.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn pd_route_responses_refuses_glm53_none_effort_and_normalizes_valid_efforts() {
+        let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
+        let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+        let router = create_test_pd_router();
+        for (url, worker_type) in [
+            (prefill_url, WorkerType::Prefill),
+            (decode_url, WorkerType::Decode),
+        ] {
+            let worker = BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .models(vec![
+                    ModelCard::new("zai-org/GLM-5.3").with_alias("glm53-pd-card-alias"),
+                    ModelCard::new("zai-org/GLM-5.2"),
+                ])
+                .build();
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register_or_replace(Arc::new(worker));
+        }
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-pd-glm53"));
+
+        for model in ["zai-org/GLM-5.3", "glm53-pd-card-alias"] {
+            let req: ResponsesRequest = serde_json::from_value(json!({
+                "model": model,
+                "input": "hi",
+                "reasoning": {"effort": "none"}
+            }))
+            .expect("responses request");
+            let response = router.route_responses(None, &tenant, req, model).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["error"]["code"], "reasoning_effort_not_allowed",
+                "{model}: {body}"
+            );
+            assert_eq!(
+                body["error"]["param"], "reasoning.effort",
+                "{model}: {body}"
+            );
+        }
+        assert!(prefill_seen.lock().unwrap().is_empty());
+        assert!(decode_seen.lock().unwrap().is_empty());
+
+        let medium_req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "glm53-pd-card-alias",
+            "input": "hi",
+            "reasoning": {"effort": "medium"}
+        }))
+        .expect("responses request");
+        let served = router
+            .route_responses(None, &tenant, medium_req, "glm53-pd-card-alias")
+            .await;
+        assert_eq!(served.status(), StatusCode::OK);
+
+        let glm52_req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "zai-org/GLM-5.2",
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .expect("responses request");
+        let served = router
+            .route_responses(None, &tenant, glm52_req, "zai-org/GLM-5.2")
+            .await;
+        assert_eq!(served.status(), StatusCode::OK);
+
+        for seen in [&prefill_seen, &decode_seen] {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].1["reasoning"]["effort"], "high");
+            assert_eq!(seen[1].1["reasoning"]["effort"], "none");
+        }
     }
 
     mod grand_central;

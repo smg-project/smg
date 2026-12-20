@@ -1865,6 +1865,7 @@ async fn run_two_turn_streaming_mcp_loop(
         model_id: model.to_string(),
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
+        prompt_effort: None,
     };
     let bindings = vec![McpServerBinding {
         label: "test".to_string(),

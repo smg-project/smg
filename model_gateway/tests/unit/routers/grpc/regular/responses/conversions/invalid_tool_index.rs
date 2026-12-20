@@ -132,6 +132,7 @@ async fn responses_error_message(ctx: &ResponsesContext, model: &str, body: Valu
         None,
         TenantRequestMeta::new(TenantKey::new("anonymous")),
         model.to_string(),
+        None,
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -442,7 +443,7 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
     }))
     .expect("deferred request");
     let def_items = [Some(0), Some(1), Some(2), Some(3)];
-    let (chat, indices) = responses_to_chat_mapped(&deferred, &def_items).expect("converts");
+    let (chat, indices) = responses_to_chat_mapped(&deferred, &def_items, None).expect("converts");
     assert_eq!(chat.messages.len(), indices.len());
     assert_eq!(indices, vec![None, Some(0), Some(1), Some(2), Some(3)]);
 
@@ -464,7 +465,7 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
     }))
     .expect("trailing deferred");
     let (chat_tail, idx_tail) =
-        responses_to_chat_mapped(&trailing_deferred, &def_items).expect("converts");
+        responses_to_chat_mapped(&trailing_deferred, &def_items, None).expect("converts");
     assert_eq!(chat_tail.messages.len(), idx_tail.len());
     assert_eq!(idx_tail, vec![Some(0), Some(1), Some(3)]);
 
@@ -499,16 +500,16 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
     let t1_items: Vec<_> = (0..9).map(Some).collect();
     let mut folded = FoldedInput::default();
     let (req_0, idx_0) =
-        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &t0_items)
+        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &t0_items, None)
             .expect("turn 0");
     assert_eq!(idx_0, vec![Some(0), Some(1), Some(3), Some(4)]);
     folded.take_back(Arc::new(req_0), Arc::new(idx_0));
 
     let (req_1, idx_1) =
-        responses_to_chat_in_tool_loop_mapped(&turn_1, &[], &mut folded, &t1_items)
+        responses_to_chat_in_tool_loop_mapped(&turn_1, &[], &mut folded, &t1_items, None)
             .expect("turn 1");
     let (whole_1, whole_idx_1) =
-        responses_to_chat_mapped(&turn_1, &t1_items).expect("whole turn 1");
+        responses_to_chat_mapped(&turn_1, &t1_items, None).expect("whole turn 1");
     assert_eq!(req_1.messages.len(), whole_1.messages.len());
     assert_eq!(idx_1, whole_idx_1);
     assert_eq!(
@@ -526,7 +527,7 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
 
     let mut bounded = FoldedInput::default();
     let (req_b, idx_b) =
-        responses_to_chat_in_tool_loop_mapped(&turn_1, &[], &mut bounded, &t0_items)
+        responses_to_chat_in_tool_loop_mapped(&turn_1, &[], &mut bounded, &t0_items, None)
             .expect("bounded past-the-end");
     assert_eq!(req_b.messages.len(), idx_b.len());
     assert_eq!(
@@ -762,6 +763,7 @@ async fn responses_unmapped_history_and_mcp_generated_items_omit_bogus_index() {
         model_id: model.to_string(),
         response_id: Some("resp_mcp_gen".to_string()),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
+        prompt_effort: None,
     };
     use tracing::Level;
 
@@ -824,6 +826,7 @@ async fn responses_invalid_tool_message_classified_as_refusal() {
         None,
         TenantRequestMeta::new(TenantKey::new("anonymous")),
         model.to_string(),
+        None,
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -973,6 +976,7 @@ async fn responses_end_of_input_deferred_mcp_flush_and_mcp_loops_translate_indic
         model_id: model.to_string(),
         response_id: Some("resp_sync_loop".to_string()),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
+        prompt_effort: None,
     };
     let sync_resp = execute_tool_loop(&ctx, loaded_sync, &lowered_req, &sync_params, Vec::new())
         .await
@@ -992,6 +996,7 @@ async fn responses_end_of_input_deferred_mcp_flush_and_mcp_loops_translate_indic
         model_id: model.to_string(),
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
+        prompt_effort: None,
     };
     let stream_resp = execute_tool_loop_streaming(
         &ctx,

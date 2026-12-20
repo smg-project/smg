@@ -569,3 +569,204 @@ async fn glm53_flash_tool_reference_reaches_the_prompt() {
         }
     }
 }
+
+#[tokio::test]
+async fn glm53_responses_reasoning_effort_matches_chat_completions() {
+    use openai_protocol::{responses::ResponsesRequest, validated::Normalizable};
+
+    const LOW_ID: u32 = 101;
+    const HIGH_ID: u32 = 102;
+    const MAX_ID: u32 = 103;
+
+    let seen_ids = Arc::new(Mutex::new(Vec::new()));
+    let port = spawn_stub(GatedScheduler {
+        seen_input_ids: Arc::clone(&seen_ids),
+        ..Default::default()
+    })
+    .await;
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
+    let deps = PipelineDeps::new(
+        registry.clone(),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).unwrap());
+    let components = components(registry).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    let mut vocab = serde_json::Map::new();
+    for id in 0..=100 {
+        vocab.insert(format!("token{id}"), serde_json::json!(id));
+    }
+    vocab.insert("Low".to_string(), serde_json::json!(LOW_ID));
+    vocab.insert("High".to_string(), serde_json::json!(HIGH_ID));
+    vocab.insert("Max".to_string(), serde_json::json!(MAX_ID));
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "version": "1.0",
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "WhitespaceSplit"},
+                    {"type": "Split", "pattern": {"String": "<"}, "behavior": "Isolated", "invert": false}
+                ]
+            },
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "token0"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../crates/tokenizer/tests/fixtures/glm53/chat_template.jinja"
+        )),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(llm_tokenizer::CachedTokenizer::new(
+        Arc::new(tokenizer),
+        Default::default(),
+    ));
+    components.tokenizer_registry.remove_by_id("tokenizer-id");
+    components
+        .tokenizer_registry
+        .load(
+            "tokenizer-id",
+            MODEL,
+            "test",
+            || async move { Ok(tokenizer) },
+        )
+        .await
+        .unwrap();
+
+    let ctx = ResponsesContext::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&components),
+        Arc::new(MemoryResponseStorage::new()),
+        Arc::new(MemoryConversationStorage::new()),
+        Arc::new(MemoryConversationItemStorage::new()),
+        Arc::new(
+            McpOrchestrator::new(McpConfig::default())
+                .await
+                .expect("mcp orchestrator"),
+        ),
+        FormatRegistry::new(),
+        None,
+        Arc::new(BackgroundResponses::new(0)),
+    );
+
+    let none_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+        "model": "zai-org/GLM-5.3",
+        "input": "hi",
+        "store": false,
+        "reasoning": {"effort": "none"}
+    }))
+    .unwrap();
+    let refused = route_responses(
+        &ctx,
+        Arc::new(none_req),
+        None,
+        anonymous(),
+        MODEL.to_string(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        refused.status(),
+        http::StatusCode::BAD_REQUEST,
+        "seen_input_ids={:?}",
+        *seen_ids.lock().unwrap()
+    );
+    let bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["error"]["code"], "reasoning_effort_not_allowed",
+        "{body}"
+    );
+    assert_eq!(body["error"]["param"], "reasoning.effort", "{body}");
+    assert!(seen_ids.lock().unwrap().is_empty());
+
+    for (effort, expected_id) in [
+        (Some("minimal"), LOW_ID),
+        (Some("low"), LOW_ID),
+        (Some("medium"), HIGH_ID),
+        (Some("high"), HIGH_ID),
+        (Some("xhigh"), MAX_ID),
+        (Some("max"), MAX_ID),
+        (None, MAX_ID),
+    ] {
+        seen_ids.lock().unwrap().clear();
+        let mut responses_body = serde_json::json!({
+            "model": "zai-org/GLM-5.3",
+            "input": "hi",
+            "store": false,
+        });
+        let mut chat_body = serde_json::json!({
+            "model": "zai-org/GLM-5.3",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        if let Some(effort) = effort {
+            responses_body["reasoning"] = serde_json::json!({"effort": effort});
+            chat_body["reasoning_effort"] = serde_json::json!(effort);
+        }
+
+        let responses_req: ResponsesRequest = serde_json::from_value(responses_body).unwrap();
+        let resp = route_responses(
+            &ctx,
+            Arc::new(responses_req),
+            None,
+            anonymous(),
+            MODEL.to_string(),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), http::StatusCode::OK, "effort={effort:?}");
+        let resp_ids = seen_ids
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("responses prompt ids");
+
+        let mut chat_req: ChatCompletionRequest = serde_json::from_value(chat_body).unwrap();
+        chat_req.normalize();
+        let chat_resp = pipeline
+            .execute_chat(
+                Arc::new(chat_req),
+                None,
+                None,
+                MODEL.into(),
+                Arc::clone(&components),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            chat_resp.status(),
+            http::StatusCode::OK,
+            "effort={effort:?}"
+        );
+        let chat_ids = seen_ids.lock().unwrap().pop().expect("chat prompt ids");
+
+        assert!(
+            resp_ids.contains(&expected_id),
+            "effort={effort:?} expected token {expected_id} in {resp_ids:?}"
+        );
+        assert_eq!(resp_ids, chat_ids, "effort={effort:?}");
+    }
+}

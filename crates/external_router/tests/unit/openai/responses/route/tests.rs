@@ -244,3 +244,151 @@ fn router_serialization_preserves_codex_additional_tools_and_agent_message() {
     let payload = serialize_like_router(&req);
     assert_eq!(payload["input"], input);
 }
+
+#[tokio::test]
+async fn glm53_responses_refuses_none_and_normalizes_valid_efforts() {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use axum::{
+        body::to_bytes,
+        http::{header::CONTENT_TYPE, StatusCode},
+        response::Response,
+    };
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+    use smg_mcp::{McpConfig, McpOrchestrator};
+
+    use super::{route_responses, ResponsesRouterContext};
+    use crate::{
+        openai::{context::ResponsesComponents, provider::ProviderRegistry},
+        tenant::{TenantKey, TenantRequestMeta},
+        test_support::StubWorker,
+        worker::{ExternalWorker, SelectWorkerRequest, WorkerSource, WorkerStats},
+        RetryConfig,
+    };
+
+    #[derive(Debug)]
+    struct OneWorker(Arc<dyn ExternalWorker>);
+
+    #[async_trait]
+    impl WorkerSource for OneWorker {
+        async fn select(
+            &self,
+            _req: &SelectWorkerRequest<'_>,
+        ) -> Result<Arc<dyn ExternalWorker>, Response> {
+            Ok(Arc::clone(&self.0))
+        }
+
+        fn retry_config(&self, _model_id: &str) -> Option<RetryConfig> {
+            None
+        }
+
+        fn stats(&self) -> WorkerStats {
+            WorkerStats::default()
+        }
+
+        fn external_workers(&self) -> Vec<Arc<dyn ExternalWorker>> {
+            vec![Arc::clone(&self.0)]
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen = Arc::clone(&captured);
+    let app = axum::Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().unwrap().push(payload);
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/json")],
+                    json!({
+                        "id": "resp_ext_glm53",
+                        "object": "response",
+                        "created_at": 0,
+                        "status": "completed",
+                        "model": "zai-org/GLM-5.3",
+                        "output": []
+                    })
+                    .to_string(),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("http://{addr}");
+    let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(StubWorker::at(&url)));
+    let provider_registry = ProviderRegistry::new();
+    let components = Arc::new(ResponsesComponents {
+        mcp_orchestrator: Arc::new(
+            McpOrchestrator::new(McpConfig::default())
+                .await
+                .expect("orchestrator"),
+        ),
+        mcp_format_registry: Default::default(),
+        response_storage: Arc::new(MemoryResponseStorage::new()),
+        conversation_storage: Arc::new(MemoryConversationStorage::new()),
+        conversation_item_storage: Arc::new(MemoryConversationItemStorage::new()),
+    });
+    let deps = ResponsesRouterContext {
+        workers: &workers,
+        provider_registry: &provider_registry,
+        responses_components: &components,
+    };
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-glm53"));
+
+    let none_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "zai-org/GLM-5.3",
+        "input": "hi",
+        "store": false,
+        "reasoning": {"effort": "none"}
+    }))
+    .expect("request");
+    let refused = route_responses(&deps, None, &tenant, &none_req, "zai-org/GLM-5.3").await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["error"]["code"], "reasoning_effort_not_allowed",
+        "{body}"
+    );
+    assert_eq!(body["error"]["param"], "reasoning.effort", "{body}");
+    assert!(captured.lock().unwrap().is_empty());
+
+    let medium_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "zai-org/GLM-5.3",
+        "input": "hi",
+        "store": false,
+        "reasoning": {"effort": "medium"}
+    }))
+    .expect("request");
+    let served = route_responses(&deps, None, &tenant, &medium_req, "zai-org/GLM-5.3").await;
+    assert_eq!(served.status(), StatusCode::OK);
+
+    let glm52_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "zai-org/GLM-5.2",
+        "input": "hi",
+        "store": false,
+        "reasoning": {"effort": "none"}
+    }))
+    .expect("request");
+    let served = route_responses(&deps, None, &tenant, &glm52_req, "zai-org/GLM-5.2").await;
+    assert_eq!(served.status(), StatusCode::OK);
+
+    let seen = captured.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["reasoning"]["effort"], "high");
+    assert_eq!(seen[1]["reasoning"]["effort"], "none");
+}

@@ -29,6 +29,7 @@ use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
     common::{invalid, Tool, ToolChoice},
     ext::retain_if,
+    responses::ReasoningEffort,
 };
 
 /// What the configured model aliases record for a name. An alias is resolved
@@ -648,6 +649,45 @@ impl ProviderProfile {
                 openai::validate_chat(req)
             }
             ProviderProfile::Generic => reject_root(req),
+        }
+    }
+
+    /// Validate and map a Responses `reasoning.effort` under the active model's contract.
+    /// `canonical` is the worker registry's served id when an active worker resolves the
+    /// request (direct or aliased), or `None` when no live worker resolves it. Currently
+    /// enforces the GLM-5.3 contract (`none` refused; `minimal`/`medium`/`xhigh` mapped).
+    pub fn resolve_responses_effort(
+        requested: &str,
+        canonical: Option<&str>,
+        effort: ReasoningEffort,
+    ) -> Result<ReasoningEffort, validator::ValidationError> {
+        let glm53 = match canonical {
+            None => Self::for_model(requested) == Self::Zai && zai::is_glm53(requested),
+            Some(s) => {
+                let map = registry().read().unwrap_or_else(|e| e.into_inner());
+                let (own, served_glm53) = match map.get(s) {
+                    Some(Registered::Contract {
+                        profile,
+                        vendor_names,
+                    }) => (
+                        *profile,
+                        *profile == Self::Zai && vendor_names.iter().all(|n| zai::is_glm53_name(n)),
+                    ),
+                    _ => {
+                        let own = Self::from_model_segments(s);
+                        (own, own == Self::Zai && zai::is_glm53_name(s))
+                    }
+                };
+                served_glm53
+                    || (Self::from_model_segments(requested) == Self::Zai
+                        && zai::is_glm53_name(requested)
+                        && (own == Self::Zai || !own.is_vendor_contract()))
+            }
+        };
+        if glm53 {
+            zai::glm53_responses_effort(effort)
+        } else {
+            Ok(effort)
         }
     }
 }

@@ -114,7 +114,10 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
+        common::{
+            placement, realtime::ws::RealtimeQueryParams,
+            responses_compat::prepare_responses_effort, worker_selection::WorkerSelector,
+        },
         error as route_error,
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
@@ -347,11 +350,20 @@ fn v1_responses(
         // for neither.
         if let Some(refresh) = turn.and_then(|turn| turn.prewarm) {
             let prewarm = Box::pin(async move {
+                let mut body = body;
                 if let Err(unavailable) = WorkerSelector::new(&state.context.worker_registry)
                     .discover_openai_model(&model, &refresh)
                     .await
                 {
                     return unavailable;
+                }
+                if let Err(resp) = prepare_responses_effort(
+                    &state.context.worker_registry,
+                    &model,
+                    &mut body,
+                    false,
+                ) {
+                    return resp;
                 }
                 responses_ws::prewarm_response(body)
             });

@@ -214,3 +214,116 @@ async fn a_chunked_upload_over_the_payload_limit_keeps_400_invalid_multipart() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(error_code(response).await, "invalid_multipart");
 }
+
+#[tokio::test]
+async fn v1_responses_allows_none_for_glm53_card_alias_targeting_deepseek_and_refuses_glm53_with_param(
+) {
+    use openai_protocol::{model_card::ModelCard, worker::WorkerType};
+    use serde_json::{json, Value};
+    use smg_worker::test_support::no_health_check;
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let captured = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&captured);
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |Json(payload): Json<Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().push(payload);
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/json")],
+                    json!({
+                        "id": "resp_v1_alias",
+                        "object": "response",
+                        "status": "completed",
+                        "output": []
+                    })
+                    .to_string(),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+
+    let context = context_of(RouterConfig::default());
+    let worker = BasicWorkerBuilder::new(format!("http://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .health_config(no_health_check())
+        .models(vec![
+            ModelCard::new("deepseek-v4-pro").with_alias("zai-org/GLM-5.3"),
+            ModelCard::new("zai-org/GLM-5.3-Flash").with_alias("glm53-http-ingress-alias"),
+        ])
+        .build();
+    context.worker_registry.register(Arc::new(worker));
+
+    let gateway = Gateway::new(context.worker_registry.clone());
+    let router = HttpRouter::new(&context).await.expect("http router");
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(router));
+    let app = app_of(context, gateway);
+
+    let allowed = app
+        .clone()
+        .oneshot(
+            http::Request::post("/v1/responses")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "zai-org/GLM-5.3",
+                        "input": "hi",
+                        "reasoning": {"effort": "none"}
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(allowed.status(), StatusCode::OK);
+
+    for model in ["zai-org/GLM-5.3-Flash", "glm53-http-ingress-alias"] {
+        let refused = app
+            .clone()
+            .oneshot(
+                http::Request::post("/v1/responses")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": model,
+                            "input": "hi",
+                            "reasoning": {"effort": "none"}
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{model}");
+        let bytes = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["error"]["code"], "reasoning_effort_not_allowed",
+            "{model}: {body}"
+        );
+        assert_eq!(
+            body["error"]["param"], "reasoning.effort",
+            "{model}: {body}"
+        );
+    }
+
+    let seen = captured.lock();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0]["model"], "deepseek-v4-pro");
+    assert_eq!(seen[0]["reasoning"]["effort"], "none");
+}

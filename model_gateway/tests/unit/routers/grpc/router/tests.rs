@@ -3066,3 +3066,208 @@ async fn retry_reselection_refuses_repointed_alias_after_attempt_one_fails() {
         "attempt 1 must reach prod, whose generate hook swaps the registry"
     );
 }
+
+#[tokio::test]
+async fn grpc_router_responses_refuses_glm53_none_effort_including_card_aliases_and_background() {
+    const GLM53: &str = "zai-org/GLM-5.3";
+    const GLM53_ALIAS: &str = "glm53-card-alias";
+    const OPAQUE_SERVED: &str = "opaque-glm53-card-target";
+    const VENDOR_CARD_ALIAS: &str = "zai-org/GLM-5.3-card-only";
+    const GLM52: &str = "zai-org/GLM-5.2";
+
+    let ctx = grpc_ctx(routing_mode(Mode::Regular)).await;
+    for model in [GLM53, OPAQUE_SERVED, GLM52] {
+        register_tokenizer_for(&ctx, model, V13_CHAT_TEMPLATE, ("ok", 101)).await;
+    }
+    let port_53 = spawn_engine(vec![101]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port_53}"),
+        WorkerType::Regular,
+        ModelCard::new(GLM53).with_alias(GLM53_ALIAS),
+    );
+    let port_opaque = spawn_engine(vec![101]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port_opaque}"),
+        WorkerType::Regular,
+        ModelCard::new(OPAQUE_SERVED).with_alias(VENDOR_CARD_ALIAS),
+    );
+    let port_52 = spawn_engine(vec![101]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port_52}"),
+        WorkerType::Regular,
+        ModelCard::new(GLM52),
+    );
+
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-glm53"));
+
+    for (model, stream, background) in [
+        (GLM53, false, false),
+        (GLM53, true, false),
+        (GLM53, false, true),
+        (GLM53_ALIAS, false, false),
+        (GLM53_ALIAS, false, true),
+        (VENDOR_CARD_ALIAS, false, false),
+    ] {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": model,
+            "input": "hi",
+            "stream": stream,
+            "background": background,
+            "reasoning": {"effort": "none"}
+        }))
+        .expect("responses request");
+        let response = router.route_responses(None, &tenant, req, model).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json error");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{model} stream={stream} bg={background}: {body}"
+        );
+        assert_eq!(
+            body["error"]["code"], "reasoning_effort_not_allowed",
+            "{model} stream={stream} bg={background}: {body}"
+        );
+        assert_eq!(
+            body["error"]["param"], "reasoning.effort",
+            "{model} stream={stream} bg={background}: {body}"
+        );
+    }
+
+    let glm52_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": GLM52,
+        "input": "hi",
+        "reasoning": {"effort": "none"}
+    }))
+    .expect("responses request");
+    let ok = router
+        .route_responses(None, &tenant, glm52_req, GLM52)
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn grpc_router_responses_maps_glm53_card_alias_effort_and_respects_shadowed_aliases() {
+    use llm_tokenizer::TokenizerTrait as _;
+
+    const OPAQUE_SERVED: &str = "opaque-glm53-effort-mapped-target";
+    const VENDOR_CARD_ALIAS: &str = "zai-org/GLM-5.3-card-effort-map";
+    const SHADOWED_GLM53: &str = "glm-5.3-shadowed-grpc-live";
+    const SHADOWED_ALIAS: &str = "fast-to-shadowed-glm53-grpc";
+
+    ProviderProfile::register_model_aliases([(SHADOWED_GLM53, "deepseek-v4-pro")]);
+
+    let ctx = grpc_ctx(routing_mode(Mode::Regular)).await;
+    let glm53_effort_template = "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}\
+        Reasoning Effort: {{ eff | capitalize }} {%- for m in messages -%}{{ m.content }}{% endfor -%}";
+    let mut tok = llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase)
+        .expect("tokenizer");
+    tok.set_chat_template(glm53_effort_template.to_string())
+        .expect("template");
+    let tok: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(tok);
+    for model in [OPAQUE_SERVED, SHADOWED_GLM53] {
+        let reg = Arc::clone(&tok);
+        ctx.tokenizer_registry
+            .load(model, model, "mock", || async move { Ok(reg) })
+            .await
+            .expect("register tokenizer");
+    }
+
+    let seen_opaque = Arc::new(std::sync::Mutex::new(None));
+    let port_opaque = spawn_recording_engine(Arc::clone(&seen_opaque), None).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port_opaque}"),
+        WorkerType::Regular,
+        ModelCard::new(OPAQUE_SERVED).with_alias(VENDOR_CARD_ALIAS),
+    );
+
+    let seen_shadowed = Arc::new(std::sync::Mutex::new(None));
+    let port_shadowed = spawn_recording_engine(Arc::clone(&seen_shadowed), None).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port_shadowed}"),
+        WorkerType::Regular,
+        ModelCard::new(SHADOWED_GLM53).with_alias(SHADOWED_ALIAS),
+    );
+
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-glm53-map"));
+
+    for (reasoning, expected_header, expected_echo) in [
+        (
+            json!({"effort": "minimal"}),
+            "Reasoning Effort: Low",
+            "minimal",
+        ),
+        (
+            json!({"effort": "medium"}),
+            "Reasoning Effort: High",
+            "medium",
+        ),
+        (json!({}), "Reasoning Effort: High", "medium"),
+        (json!({"effort": "xhigh"}), "Reasoning Effort: Max", "xhigh"),
+    ] {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": VENDOR_CARD_ALIAS,
+            "input": "hi",
+            "reasoning": reasoning
+        }))
+        .expect("responses request");
+        let response = router
+            .route_responses(None, &tenant, req, VENDOR_CARD_ALIAS)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{reasoning}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json response");
+        assert_eq!(body["reasoning"]["effort"], expected_echo, "{body}");
+        let captured = seen_opaque
+            .lock()
+            .expect("seen")
+            .take()
+            .expect("engine called");
+        let prompt = tok
+            .decode(
+                &captured.tokenized.as_ref().expect("tokenized").input_ids,
+                false,
+            )
+            .expect("decode prompt");
+        assert!(
+            prompt.contains(expected_header),
+            "reasoning={reasoning} rendered prompt={prompt:?}, expected {expected_header:?}"
+        );
+    }
+
+    for model in [SHADOWED_ALIAS, SHADOWED_GLM53] {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .expect("responses request");
+        let response = router.route_responses(None, &tenant, req, model).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json error");
+        assert_eq!(
+            body["error"]["code"], "reasoning_effort_not_allowed",
+            "{model}: {body}"
+        );
+        assert_eq!(
+            body["error"]["param"], "reasoning.effort",
+            "{model}: {body}"
+        );
+    }
+    assert!(seen_shadowed.lock().expect("seen").is_none());
+}

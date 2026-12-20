@@ -68,6 +68,10 @@ pub trait WorkerSource: Send + Sync + Debug {
     ) -> Result<Arc<dyn ExternalWorker>, Response>;
     /// A retry policy a worker registered for the model, if any.
     fn retry_config(&self, model_id: &str) -> Option<RetryConfig>;
+    /// Active canonical model id served for `model_id` (direct or aliased), if registered.
+    fn canonical_model_id(&self, _model_id: &str) -> Option<String> {
+        None
+    }
     fn stats(&self) -> WorkerStats;
     /// Every worker that fronts a third-party provider.
     fn external_workers(&self) -> Vec<Arc<dyn ExternalWorker>>;

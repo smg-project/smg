@@ -4,6 +4,7 @@ use axum::{http::HeaderMap, response::Response};
 use openai_protocol::{
     common::to_value_exact,
     model_type::Endpoint,
+    profile::ProviderProfile,
     responses::{ResponseInput, ResponseInputOutputItem, ResponsesRequest},
 };
 
@@ -52,6 +53,32 @@ pub(in crate::openai) async fn route_responses(
         bool_to_static_str(streaming),
     );
 
+    let resolved_effort = if let Some(effort) = body.reasoning.as_ref().and_then(|r| r.effort) {
+        let canonical = deps.workers.canonical_model_id(model);
+        match ProviderProfile::resolve_responses_effort(model, canonical.as_deref(), effort) {
+            Ok(resolved) => Some(resolved),
+            Err(err) => {
+                super::record_error(
+                    model,
+                    metrics_labels::ERROR_VALIDATION,
+                    metrics_labels::REASON_INVALID_REQUEST,
+                );
+                let param = err
+                    .params
+                    .get("field")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                return error::bad_request_with_param(
+                    err.code,
+                    err.message.unwrap_or_default(),
+                    param,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let worker = match deps
         .workers
         .select(&SelectWorkerRequest {
@@ -94,6 +121,9 @@ pub(in crate::openai) async fn route_responses(
     let mut request_body = body.clone();
     request_body.model = model_id.to_string();
     request_body.conversation = None;
+    if let (Some(reasoning), Some(resolved)) = (request_body.reasoning.as_mut(), resolved_effort) {
+        reasoning.effort = Some(resolved);
+    }
 
     // The stored state as the caller's tenant may see it.
     let tenant = storage_tenant(tenant_meta);

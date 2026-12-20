@@ -27,7 +27,8 @@ fn responses_to_chat_with_tools(
     mcp_chat_tools: Option<&[Tool]>,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     let indices = identity_indices(req);
-    responses_to_chat_with_tools_mapped(req, mcp_chat_tools, &indices).map(|(request, _)| request)
+    responses_to_chat_with_tools_mapped(req, mcp_chat_tools, &indices, None)
+        .map(|(request, _)| request)
 }
 
 fn responses_to_chat_in_tool_loop(
@@ -36,7 +37,7 @@ fn responses_to_chat_in_tool_loop(
     folded: &mut FoldedInput,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     let indices = identity_indices(req);
-    responses_to_chat_in_tool_loop_mapped(req, mcp_chat_tools, folded, &indices)
+    responses_to_chat_in_tool_loop_mapped(req, mcp_chat_tools, folded, &indices, None)
         .map(|(request, _)| request)
 }
 
@@ -926,7 +927,7 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
     let mut folded = FoldedInput::default();
     let idx_0 = identity_indices(&turn_0);
     let (sent_0, indices_0) =
-        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &idx_0)
+        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &idx_0, None)
             .expect("turn 0 converts");
     assert_eq!(indices_0, vec![Some(0), Some(1), Some(2)]);
     folded.take_back(Arc::new(sent_0), Arc::new(indices_0));
@@ -2384,8 +2385,14 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         let mut sent = None;
         let bytes = bytes_allocated_during(|| {
             sent = Some(
-                responses_to_chat_in_tool_loop_mapped(request, &[], &mut folded, &item_indices)
-                    .expect("the loop's turn"),
+                responses_to_chat_in_tool_loop_mapped(
+                    request,
+                    &[],
+                    &mut folded,
+                    &item_indices,
+                    None,
+                )
+                .expect("the loop's turn"),
             );
         });
         let (sent, indices) = sent.expect("a request");
@@ -2399,5 +2406,70 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
             assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
         }
         folded.take_back(sent, indices);
+    }
+}
+
+#[test]
+fn glm53_responses_to_chat_refuses_none_and_maps_vendor_efforts() {
+    for model in ["zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"] {
+        let none_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .expect("responses request");
+        let err = responses_to_chat(&none_req)
+            .expect_err("GLM-5.3 Responses conversion must refuse reasoning.effort none");
+        assert_eq!(err.code(), "reasoning_effort_not_allowed", "{model}: {err}");
+
+        for (wire, expected) in [
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "max"),
+            ("max", "max"),
+        ] {
+            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": model,
+                "input": "hi",
+                "reasoning": {"effort": wire}
+            }))
+            .expect("responses request");
+            let chat = responses_to_chat(&req).expect("valid effort converts");
+            assert_eq!(
+                chat.reasoning_effort.as_deref(),
+                Some(expected),
+                "{model} {wire}"
+            );
+        }
+
+        let default_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {}
+        }))
+        .expect("responses request");
+        let chat = responses_to_chat(&default_req).expect("default reasoning converts");
+        assert_eq!(chat.reasoning_effort.as_deref(), Some("high"), "{model}");
+
+        let bare_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi"
+        }))
+        .expect("responses request");
+        let chat = responses_to_chat(&bare_req).expect("bare request converts");
+        assert_eq!(chat.reasoning_effort, None, "{model}");
+    }
+
+    for model in ["zai-org/GLM-5.2", "gpt-4o"] {
+        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .expect("responses request");
+        let chat = responses_to_chat(&req).expect("non-GLM-5.3 allows none");
+        assert_eq!(chat.reasoning_effort.as_deref(), Some("none"), "{model}");
     }
 }

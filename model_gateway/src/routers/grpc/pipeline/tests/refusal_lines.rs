@@ -754,7 +754,7 @@ async fn a_responses_input_the_conversion_refuses_is_one_warn_and_marked() {
     let lines = LinesAtWarnOrAbove::default();
     let _subscriber = test_subscriber(lines.clone());
 
-    let response = route_responses(&ctx, request, None, anonymous(), MODEL.to_string()).await;
+    let response = route_responses(&ctx, request, None, anonymous(), MODEL.to_string(), None).await;
 
     assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
     assert_eq!(

@@ -84,15 +84,18 @@ async fn execute_without_mcp(
     original_request: &ResponsesRequest,
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    let converted =
-        conversions::responses_to_chat_mapped(&loaded.request, &loaded.input_item_indices);
+    let converted = conversions::responses_to_chat_mapped(
+        &loaded.request,
+        &loaded.input_item_indices,
+        params.prompt_effort,
+    );
     let (chat_request, input_indices) = converted.map_err(|e| {
         warn!(
             function = "execute_without_mcp",
             error = %e,
             "Failed to convert ResponsesRequest to ChatCompletionRequest"
         );
-        utils::reported(error::bad_request(e.code(), e.to_string()))
+        utils::reported(e.to_bad_request())
     })?;
 
     let (chat_response, issued) = ctx
@@ -177,6 +180,7 @@ pub(super) async fn execute_tool_loop(
             &mcp_chat_tools,
             &mut folded,
             &input_item_indices,
+            params.prompt_effort,
         )
         .map_err(|e| {
             warn!(
@@ -185,7 +189,7 @@ pub(super) async fn execute_tool_loop(
                 error = %e,
                 "Failed to convert ResponsesRequest to ChatCompletionRequest in tool loop"
             );
-            utils::reported(error::bad_request(e.code(), e.to_string()))
+            utils::reported(e.to_bad_request())
         })?;
 
         prepare_tool_choice(&mut chat_request, &state, |name| {

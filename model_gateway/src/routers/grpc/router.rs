@@ -15,7 +15,7 @@ use openai_protocol::{
         MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
     },
     profile::ProviderProfile,
-    responses::ResponsesRequest,
+    responses::{ReasoningEffort, ResponsesRequest},
     transcription::{AudioFile, TranscriptionRequest},
     UNKNOWN_MODEL_ID,
 };
@@ -55,6 +55,7 @@ use crate::{
     routers::{
         common::{
             json_response, placement,
+            responses_compat::prepare_responses_effort,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -360,6 +361,16 @@ impl GrpcRouter {
             );
         };
 
+        let requested_model = model_id;
+        let prompt_effort = match prepare_responses_effort(
+            &self.worker_registry,
+            requested_model,
+            &mut body,
+            false,
+        ) {
+            Ok(effort) => effort,
+            Err(resp) => return resp,
+        };
         let canonical_model_id =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
@@ -380,7 +391,14 @@ impl GrpcRouter {
                     ..responses_context.clone()
                 };
                 return self
-                    .route_background_responses(&ctx, headers, tenant_meta, body, model_id)
+                    .route_background_responses(
+                        &ctx,
+                        headers,
+                        tenant_meta,
+                        body,
+                        model_id,
+                        prompt_effort,
+                    )
                     .await;
             }
             body.background = None;
@@ -398,6 +416,7 @@ impl GrpcRouter {
             headers.cloned(),
             tenant_meta.clone(),
             model_id.to_string(),
+            prompt_effort,
         )
         .await
     }
@@ -409,6 +428,7 @@ impl GrpcRouter {
         tenant_meta: &TenantRequestMeta,
         request: ResponsesRequest,
         model_id: &str,
+        prompt_effort: Option<ReasoningEffort>,
     ) -> Response {
         // The work runs on behind the answer, so a queue's `can_preempt`
         // lists no placing call of a background response.
@@ -453,6 +473,7 @@ impl GrpcRouter {
                 tenant_meta,
                 model_id,
                 stream,
+                prompt_effort,
             )
             .await;
             return background::close_before_stream(
@@ -477,6 +498,7 @@ impl GrpcRouter {
                         tenant_meta,
                         model_id,
                         id,
+                        prompt_effort,
                     )
                     .await
                 })

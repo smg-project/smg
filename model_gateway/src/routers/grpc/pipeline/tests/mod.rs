@@ -2502,6 +2502,7 @@ async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine
         None,
         anonymous(),
         MODEL.to_string(),
+        None,
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -2555,6 +2556,7 @@ async fn a_client_that_leaves_a_background_responses_stream_leaves_its_generatio
         anonymous(),
         MODEL.to_string(),
         BackgroundStream::new(slot),
+        None,
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -3557,6 +3559,7 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
         None,
         anonymous(),
         MODEL.to_string(),
+        None,
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);

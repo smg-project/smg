@@ -98,7 +98,9 @@ use crate::{
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
-            responses_compat::lower_responses_request_for_local_backend,
+            responses_compat::{
+                lower_responses_request_for_local_backend, prepare_responses_effort,
+            },
             retry::{
                 is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
                 request_timeout_response, RetryExecutor,
@@ -3484,8 +3486,11 @@ impl RouterTrait for Router {
         mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
-        if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
-            return response;
+        if let Err(resp) =
+            prepare_responses_effort(&self.worker_registry, model_id, &mut body, true)
+                .and_then(|_| lower_responses_request_for_local_backend(&mut body))
+        {
+            return resp;
         }
         self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
             .await
@@ -10393,6 +10398,102 @@ mod tests {
             captured.lock().is_none(),
             "encrypted agent_message must not be forwarded upstream"
         );
+    }
+
+    #[tokio::test]
+    async fn route_responses_refuses_glm53_none_effort_and_normalizes_valid_efforts() {
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&captured);
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move |Json(payload): Json<Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().push(payload);
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/json")],
+                        serde_json::json!({
+                            "id": "resp_http_glm53",
+                            "object": "response",
+                            "status": "completed",
+                            "output": []
+                        })
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("http://{addr}");
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .models(vec![
+                ModelCard::new("zai-org/GLM-5.3").with_alias("glm53-http-card-alias"),
+                ModelCard::new("zai-org/GLM-5.2"),
+            ])
+            .build();
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-http-glm53"));
+
+        for model in ["zai-org/GLM-5.3", "glm53-http-card-alias"] {
+            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": model,
+                "input": "hi",
+                "reasoning": {"effort": "none"}
+            }))
+            .unwrap();
+            let response = router.route_responses(None, &tenant, req, model).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["error"]["code"], "reasoning_effort_not_allowed",
+                "{model}: {body}"
+            );
+            assert_eq!(
+                body["error"]["param"], "reasoning.effort",
+                "{model}: {body}"
+            );
+        }
+        assert!(captured.lock().is_empty());
+
+        let medium_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "glm53-http-card-alias",
+            "input": "hi",
+            "reasoning": {"effort": "medium"}
+        }))
+        .unwrap();
+        let served = router
+            .route_responses(None, &tenant, medium_req, "glm53-http-card-alias")
+            .await;
+        assert_eq!(served.status(), StatusCode::OK);
+
+        let glm52_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "zai-org/GLM-5.2",
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .unwrap();
+        let served = router
+            .route_responses(None, &tenant, glm52_req, "zai-org/GLM-5.2")
+            .await;
+        assert_eq!(served.status(), StatusCode::OK);
+
+        let seen = captured.lock();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["reasoning"]["effort"], "high");
+        assert_eq!(seen[1]["reasoning"]["effort"], "none");
     }
 }
 
