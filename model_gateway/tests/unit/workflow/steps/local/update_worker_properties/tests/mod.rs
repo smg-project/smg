@@ -2443,6 +2443,15 @@ async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
     );
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut first).await);
     let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(
+        rebuilt
+            .metadata()
+            .spec
+            .labels
+            .get("max_model_len")
+            .map(String::as_str),
+        Some("4096")
+    );
     let mut second = make_refresh_context(
         Arc::clone(&app_ctx),
         rebuilt,
@@ -2450,6 +2459,15 @@ async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
     );
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut second).await);
     let carried = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(
+        carried
+            .metadata()
+            .spec
+            .labels
+            .get("max_model_len")
+            .map(String::as_str),
+        Some("8192")
+    );
     assert_eq!(carried.context_length("m"), Some(4096));
 
     // Full replacement without a hand-set window drops the old record with the old card.

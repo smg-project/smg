@@ -432,7 +432,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
 
 /// The worker's model cards for the labels it has now. Registration builds a
 /// local worker's one card from its labels (`build_model_card`), and that card
-/// follows them (`model_card_for_labels`); what the operator set by hand
+/// follows them (`card_for_worker_labels`); what the operator set by hand
 /// stands. The cards of an external worker come from the provider's model
 /// list, and a list of cards from elsewhere too, so those are left as they
 /// are. Also the names of the fields that changed.

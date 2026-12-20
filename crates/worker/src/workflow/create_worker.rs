@@ -285,8 +285,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));
                 }
-                // A new or recovered connection can wake the health manager.
                 builder.operator_card.clone_from(&operator_card);
+                // A new or recovered connection can wake the health manager.
                 builder = builder.connect_signal_tx(registry.connect_signal_sender());
 
                 Arc::new(builder.build()) as Arc<dyn Worker>
@@ -572,12 +572,10 @@ pub fn build_model_card(
     card
 }
 
-/// The fields of a worker's model card that come from its labels, derived
-/// again for the labels it has now. A field whose value is what the labels
-/// before gave it (or that no label gave) follows the labels now, the way
-/// registration derived it; one the operator set by hand, on the card or over
-/// a label, stands. The id is the worker's identity in the registry and
-/// stays. Also the names of the fields that changed.
+/// Re-derives label-backed fields of a model card by value alone: any field
+/// matching `labels_before` follows `labels_now`, even if set by hand. Call
+/// [`card_for_worker_labels`] on a live worker to keep operator-card overrides.
+/// Keeps `card.id` and returns the names of the fields that changed.
 pub fn model_card_for_labels(
     card: &ModelCard,
     labels_before: &HashMap<String, String>,

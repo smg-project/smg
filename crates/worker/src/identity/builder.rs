@@ -106,6 +106,8 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// The labels discovery read from the engine, recorded on the worker so a
     /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
+    /// The operator's raw card from registration; carried by `carrying`,
+    /// cleared by `from_spec`.
     pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 

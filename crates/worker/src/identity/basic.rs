@@ -1336,6 +1336,9 @@ pub struct BasicWorker {
     /// The handles of the series this worker writes for its requests and
     /// its engine load; shared by clones, which write the same series.
     pub metric_handles: Arc<WorkerHandles>,
+    /// Operator's raw card from registration (before labels completed it);
+    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
+    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
     pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 

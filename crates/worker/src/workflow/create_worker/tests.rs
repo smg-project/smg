@@ -1819,10 +1819,12 @@ async fn carrying_a_worker_keeps_its_card_record_and_reregistering_replaces_it()
         &host,
     )
     .await;
-    host.worker_registry()
+    let upsert_id = host
+        .worker_registry()
         .register_or_replace_clearing_drain(Arc::clone(&reregistered));
-    let card = reregistered.models().remove(0);
-    let (next, changed) = card_for_worker_labels(reregistered.as_ref(), &card, &before, &now);
+    let installed = host.worker_registry().get(&upsert_id).unwrap();
+    let card = installed.models().remove(0);
+    let (next, changed) = card_for_worker_labels(installed.as_ref(), &card, &before, &now);
     assert_eq!((next.context_length, changed), (Some(4096), Vec::new()));
 }
 
