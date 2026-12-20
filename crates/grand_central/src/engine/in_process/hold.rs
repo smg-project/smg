@@ -1496,11 +1496,11 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
 /// stood before the call, its decode chosen again. So its part stands on
 /// the decodes' load limits again, under the booking's `key`: a decode that
 /// stands chosen books on to its send, and the load limit reads the pair
-/// until then ([`Admitted::books_again`]). The pair's own document is
+/// until then ([`Bookings::books_again`]). The pair's own document is
 /// asked: behind a later document the part stands again there, while
-/// that document lives.
+/// that document lives or its table still holds the booking.
 ///
-/// [`Admitted::books_again`]: crate::engine::framework::admission::Admitted::books_again
+/// [`Bookings::books_again`]: crate::engine::framework::admission::booked::Bookings::books_again
 pub(super) fn decode_stands_again(own: Loaded<'_, '_>, (generation, key): BookingKey) {
     own.booked_under(generation, |on| on.books_again(key));
 }

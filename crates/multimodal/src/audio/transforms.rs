@@ -436,6 +436,102 @@ const _: () = assert!(
 #[cfg(target_arch = "x86_64")]
 const RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ: usize = 16;
 
+/// Adds `row[0..VECS * 8] * coefficient` into `acc` in exact per-lane `mul_add` order.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn accumulate_tile_row<const VECS: usize>(
+    acc: &mut [[f32; 8]; VECS],
+    row: &[f32],
+    coefficient: f32,
+) {
+    for (vec_idx, lane_acc) in acc.iter_mut().enumerate() {
+        let chunk = &row[vec_idx * 8..vec_idx * 8 + 8];
+        for k in 0..8 {
+            lane_acc[k] = chunk[k].mul_add(coefficient, lane_acc[k]);
+        }
+    }
+}
+
+/// Proves strand bounds once at entry and returns the maximum shift reached by `taps_len`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn assert_strand_bounds(
+    (strands, strand_len, orig_freq): (&[f32], usize, usize),
+    taps_len: usize,
+    (strand, shift): (usize, usize),
+    width: usize,
+) -> usize {
+    let max_shift = shift + (strand + taps_len - 1) / orig_freq;
+    assert!(
+        orig_freq > 0
+            && strand < orig_freq
+            && max_shift + width <= strand_len
+            && strands.len() == orig_freq * strand_len,
+        "convolve strand bounds"
+    );
+    max_shift
+}
+
+/// Accumulator sink for [`for_each_strand_row`].
+#[cfg(target_arch = "x86_64")]
+trait StrandRowSink {
+    fn add_row(&mut self, coefficient: f32, row: &[f32]);
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<const VECS: usize> StrandRowSink for [[f32; 8]; VECS] {
+    #[inline(always)]
+    fn add_row(&mut self, coefficient: f32, row: &[f32]) {
+        accumulate_tile_row(self, row, coefficient);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl StrandRowSink for [f32] {
+    #[inline(always)]
+    fn add_row(&mut self, coefficient: f32, row: &[f32]) {
+        for (a, &s) in self.iter_mut().zip(row) {
+            *a = s.mul_add(coefficient, *a);
+        }
+    }
+}
+
+/// Walks `(coefficient, &strand_row[shift..shift + width])` across `orig_freq == 1` or
+/// constant-`shift` strand epochs under a single entry bounds proof.
+/// Uses `#[inline(always)]` [`StrandRowSink`] impls instead of closures so LLVM always inlines
+/// FMA accumulation into the multiversioned AVX2/FMA caller under every build profile.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn for_each_strand_row(
+    grid: (&[f32], usize, usize),
+    mut taps: &[f32],
+    (mut strand, mut shift): (usize, usize),
+    width: usize,
+    sink: &mut (impl StrandRowSink + ?Sized),
+) {
+    let (strands, strand_len, orig_freq) = grid;
+    let max_shift = assert_strand_bounds(grid, taps.len(), (strand, shift), width);
+    if orig_freq == 1 {
+        let span = &strands[shift..max_shift + width];
+        for (&c, row) in taps.iter().zip(span.windows(width)) {
+            sink.add_row(c, row);
+        }
+        return;
+    }
+    while !taps.is_empty() {
+        let take = (orig_freq - strand).min(taps.len());
+        let (epoch_taps, rest) = taps.split_at(take);
+        assert!(shift + width <= strand_len);
+        let epoch = &strands[strand * strand_len..(strand + take) * strand_len];
+        for (&c, row) in epoch_taps.iter().zip(epoch.chunks_exact(strand_len)) {
+            sink.add_row(c, &row[shift..shift + width]);
+        }
+        taps = rest;
+        strand = 0;
+        shift += 1;
+    }
+}
+
 /// Convolves `VECS * 8` consecutive output blocks for one phase in registers,
 /// applying the exact per-lane `mul_add` tap chain of [`convolve_blocks`].
 #[cfg(target_arch = "x86_64")]
@@ -449,23 +545,48 @@ fn convolve_tile<const VECS: usize>(
     mut shift: usize,
 ) -> [[f32; 8]; VECS] {
     let mut acc = [[0.0_f32; 8]; VECS];
-    let mut row_off = strand * strand_len + shift;
-    for &coefficient in taps {
-        let row = &strands[row_off..row_off + VECS * 8];
-        for (vec_idx, lane_acc) in acc.iter_mut().enumerate() {
-            let chunk = &row[vec_idx * 8..vec_idx * 8 + 8];
-            for k in 0..8 {
-                lane_acc[k] = chunk[k].mul_add(coefficient, lane_acc[k]);
+    let tile_width = VECS * 8;
+    if taps.is_empty() {
+        return acc;
+    }
+    let grid = (strands, strand_len, orig_freq);
+    if orig_freq == 3 && VECS >= 4 {
+        let _ = assert_strand_bounds(grid, taps.len(), (strand, shift), tile_width);
+        let (s0, rest_s) = strands.split_at(strand_len);
+        let (s1, s2) = rest_s.split_at(strand_len);
+        let mut rest = taps;
+        while strand != 0 && !rest.is_empty() {
+            let row = if strand == 1 { s1 } else { s2 };
+            accumulate_tile_row(&mut acc, &row[shift..shift + tile_width], rest[0]);
+            rest = &rest[1..];
+            strand += 1;
+            if strand == 3 {
+                strand = 0;
+                shift += 1;
             }
         }
-        strand += 1;
-        row_off += strand_len;
-        if strand == orig_freq {
-            strand = 0;
-            shift += 1;
-            row_off = shift;
+        let (triples, tail) = rest.as_chunks::<3>();
+        if !triples.is_empty() {
+            let span_end = shift + triples.len() + tile_width - 1;
+            for (&[c0, c1, c2], ((r0, r1), r2)) in triples.iter().zip(
+                s0[shift..span_end]
+                    .windows(tile_width)
+                    .zip(s1[shift..span_end].windows(tile_width))
+                    .zip(s2[shift..span_end].windows(tile_width)),
+            ) {
+                accumulate_tile_row(&mut acc, r0, c0);
+                accumulate_tile_row(&mut acc, r1, c1);
+                accumulate_tile_row(&mut acc, r2, c2);
+            }
+            shift += triples.len();
         }
+        for (idx, &c) in tail.iter().enumerate() {
+            let row = if idx == 0 { s0 } else { s1 };
+            accumulate_tile_row(&mut acc, &row[shift..shift + tile_width], c);
+        }
+        return acc;
     }
+    for_each_strand_row(grid, taps, (strand, shift), tile_width, &mut acc);
     acc
 }
 
@@ -476,25 +597,16 @@ fn convolve_tail_8(
     strands: &[f32],
     strand_len: usize,
     orig_freq: usize,
-    mut strand: usize,
-    mut shift: usize,
+    strand: usize,
+    shift: usize,
     len: usize,
 ) -> [f32; 8] {
     let mut acc = [0.0_f32; 8];
-    let out = &mut acc[..len];
-    let mut row_off = strand * strand_len + shift;
-    for &coefficient in taps {
-        for (a, &s) in out.iter_mut().zip(&strands[row_off..row_off + len]) {
-            *a = s.mul_add(coefficient, *a);
-        }
-        strand += 1;
-        row_off += strand_len;
-        if strand == orig_freq {
-            strand = 0;
-            shift += 1;
-            row_off = shift;
-        }
+    if taps.is_empty() || len == 0 {
+        return acc;
     }
+    let grid = (strands, strand_len, orig_freq);
+    for_each_strand_row(grid, taps, (strand, shift), len, &mut acc[..len]);
     acc
 }
 
@@ -508,6 +620,34 @@ fn fill_strands(
     strand_len: usize,
     first_block: usize,
 ) {
+    // Fast single-pass 3-way deinterleave for interior 3:1 rows (48 kHz -> 16 kHz).
+    if orig_freq == 3 {
+        if let Some(src_base) = first_block
+            .checked_mul(3)
+            .and_then(|start| start.checked_sub(width))
+        {
+            if let Some(src) = strand_len
+                .checked_mul(3)
+                .and_then(|n| src_base.checked_add(n))
+                .and_then(|end| samples.get(src_base..end))
+            {
+                let (s0, rest) = strands.split_at_mut(strand_len);
+                let (s1, s2) = rest.split_at_mut(strand_len);
+                let triples = src.as_chunks::<3>().0;
+                for (((a, b), c), &[x0, x1, x2]) in s0
+                    .iter_mut()
+                    .zip(s1.iter_mut())
+                    .zip(s2.iter_mut())
+                    .zip(triples)
+                {
+                    *a = x0;
+                    *b = x1;
+                    *c = x2;
+                }
+                return;
+            }
+        }
+    }
     for (strand, positions) in strands.chunks_exact_mut(strand_len).enumerate() {
         let start = first_block * orig_freq + strand;
         let lead = width
@@ -526,12 +666,15 @@ fn fill_strands(
                 if orig_freq == 1 {
                     dst.copy_from_slice(&samples[src_start..src_start + count]);
                 } else {
-                    for (slot, &sample) in dst
+                    let last_idx = src_start + (count - 1) * orig_freq;
+                    let (head, tail) = dst.split_at_mut(count - 1);
+                    for (slot, chunk) in head
                         .iter_mut()
-                        .zip(samples[src_start..].iter().step_by(orig_freq))
+                        .zip(samples[src_start..last_idx].chunks_exact(orig_freq))
                     {
-                        *slot = sample;
+                        *slot = chunk[0];
                     }
+                    tail[0] = samples[last_idx];
                 }
                 count
             } else {
@@ -703,11 +846,18 @@ fn convolve_rows(
                 orig_freq,
                 row_blocks,
                 |tile_start, phase, vals| {
-                    let Some(tail) = row_out.get_mut(tile_start * new_freq + phase..) else {
+                    let Some(tail) = row_out.get_mut(tile_start * new_freq..) else {
                         return;
                     };
-                    for (slot, &value) in tail.iter_mut().step_by(new_freq).zip(vals.iter()) {
-                        *slot = value;
+                    let mut chunks = tail.chunks_exact_mut(new_freq);
+                    let mut vals_iter = vals.iter();
+                    for (block_out, &value) in (&mut chunks).zip(&mut vals_iter) {
+                        block_out[phase] = value;
+                    }
+                    if let Some(&value) = vals_iter.next() {
+                        if let Some(slot) = chunks.into_remainder().get_mut(phase) {
+                            *slot = value;
+                        }
                     }
                 },
             );
@@ -1437,6 +1587,112 @@ mod tests {
     }
 
     #[test]
+    fn convolve_rows_epoch_split_handles_hostile_rates_and_lengths() {
+        let pairs = [
+            (48_000_usize, 16_000_usize),
+            (44_100, 16_000),
+            (22_050, 16_000),
+            (8_000, 16_000),
+            (32_000, 16_000),
+            (96_000, 16_000),
+            (96_000, 32_000),
+            (44_100, 22_050),
+            (12_000, 24_000),
+            (24_000, 16_000),
+            (40_000, 16_000),
+        ];
+        for (src, dst) in pairs {
+            assert!(bandlimited_resample(&[], src, dst).unwrap().is_empty());
+            for len in [1_usize, 2, 3, 5, 19, 63, 64, 65, 192, 390, 900] {
+                let signal: Vec<f32> = (0..len)
+                    .map(|i| {
+                        let sign = if i % 3 == 0 { -1.0_f32 } else { 1.0_f32 };
+                        sign * (((i * 53 + 11) % 127) as f32 / 127.0)
+                    })
+                    .collect();
+                let out = bandlimited_resample(&signal, src, dst).unwrap();
+                let want_len = super::resampled_len(len, src, dst).unwrap();
+                assert_eq!(out.len(), want_len, "{src}->{dst} len={len}");
+                assert_eq!(out.capacity(), want_len, "{src}->{dst} len={len}");
+                assert!(out.iter().all(|v| v.is_finite()), "{src}->{dst} len={len}");
+            }
+        }
+        // `samples * dst_rate` overflows `u32` and exceeds the default byte cap, while the
+        // resampled length still fits a 32-bit `usize`.
+        let over_u32 = (1_usize << 25) + 7;
+        assert!((over_u32 as u64) * 48_000 > u64::from(u32::MAX));
+        let resampled = super::resampled_len(over_u32, 16_000, 48_000).unwrap();
+        assert_eq!(resampled, over_u32 * 3);
+        assert!(matches!(
+            super::super::decode::ensure_audio_byte_limit(
+                "resampled",
+                resampled.saturating_mul(size_of::<f32>()),
+                256 * 1024 * 1024,
+            ),
+            Err(TransformError::DecodedTooLarge { .. })
+        ));
+
+        // Direct bit-exact parity of `convolve_rows` against `convolve_blocks` on hostile
+        // wrapping ratios (`orig_freq` = 1, 2, 3, 5, 6), partial final multi-phase blocks,
+        // 3:1 interior rows (`>= 300` blocks), and a near-maximum-length kernel (`4,096` taps).
+        #[cfg(target_arch = "x86_64")]
+        {
+            use super::{build_polyphase_kernel, convolve_blocks, convolve_rows};
+            let make_sig = |n: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| {
+                        let s = if i % 5 == 0 { -1.0_f32 } else { 1.0_f32 };
+                        s * (((i * 29 + 7) % 101) as f32 + 1.0) * 10.0_f32.powi((i % 4) as i32 - 2)
+                    })
+                    .collect()
+            };
+            for (orig_freq, new_freq, width, lens) in [
+                (1_usize, 3_usize, 13_usize, &[1_usize, 7, 64, 65, 130][..]),
+                (2, 1, 15, &[1, 3, 127, 128, 129, 260][..]),
+                (3, 1, 19, &[1, 2, 190, 192, 193, 384, 960, 1_100][..]),
+                (3, 2, 19, &[1, 2, 7, 191, 194, 420][..]),
+                (5, 3, 23, &[1, 4, 320, 326, 650][..]),
+                (6, 1, 37, &[1, 5, 384, 775][..]),
+                (3, 1, 2046, &[1, 10, 200][..]),
+                (1, 2, 2047, &[1, 8, 70][..]),
+            ] {
+                let kernel_len = (2 * width + orig_freq).min(super::MAX_RESAMPLE_KERNEL_LEN);
+                let kernel = build_polyphase_kernel(
+                    (orig_freq, new_freq),
+                    width,
+                    kernel_len,
+                    0.0_f32,
+                    |p, k| {
+                        let v = (((p * 131 + k * 43 + 19) % 257) as f32) / 257.0 - 0.5;
+                        v * 10.0_f32.powi((k % 3) as i32 - 1)
+                    },
+                )
+                .unwrap();
+                for &len in lens {
+                    let samples = make_sig(len);
+                    let target_len = (len * new_freq).div_ceil(orig_freq);
+                    let mut got = Vec::new();
+                    got.try_reserve_exact(target_len).unwrap();
+                    if !convolve_rows(&mut got, &samples, &kernel, orig_freq, width, target_len)
+                        .unwrap()
+                    {
+                        return;
+                    }
+                    let mut want = Vec::new();
+                    convolve_blocks(&mut want, &samples, &kernel, orig_freq, width, target_len)
+                        .unwrap();
+                    assert!(
+                        got.iter()
+                            .map(|v| v.to_bits())
+                            .eq(want.iter().map(|v| v.to_bits())),
+                        "hostile {orig_freq}:{new_freq} klen={kernel_len} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compacted_resample_matches_full_block_rows_bit_for_bit() {
         use super::{
             greatest_common_divisor, EXACT_RESAMPLE_COEFFICIENT_BITS, EXACT_RESAMPLE_SAMPLE_BITS,
@@ -1717,5 +1973,43 @@ mod tests {
                 "src={src_rate} dst={dst_rate} len={len}"
             );
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn assert_strand_bounds_returns_max_shift_at_tight_boundary() {
+        let strands = [0.0_f32; 24];
+        // orig_freq=3, strand=2 (= orig_freq-1), shift=1, taps_len=10 -> max_shift=4, 4+4 == 8.
+        assert_eq!(
+            super::assert_strand_bounds((&strands, 8, 3), 10, (2, 1), 4),
+            4
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "convolve strand bounds")]
+    fn assert_strand_bounds_rejects_strand_at_orig_freq() {
+        let strands = [0.0_f32; 24];
+        // orig_freq=3, max_shift=1 (1+4 <= 8), len=24; only strand (3 < 3) fails.
+        let _ = super::assert_strand_bounds((&strands, 8, 3), 1, (3, 0), 4);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "convolve strand bounds")]
+    fn assert_strand_bounds_rejects_shift_plus_width_past_strand_len() {
+        let strands = [0.0_f32; 24];
+        // orig_freq=3, strand=2 < 3, len=24; only max_shift+width (5+4 <= 8) fails.
+        let _ = super::assert_strand_bounds((&strands, 8, 3), 10, (2, 2), 4);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "convolve strand bounds")]
+    fn assert_strand_bounds_rejects_strands_len_mismatch() {
+        let strands = [0.0_f32; 23];
+        // orig_freq=3, strand=2 < 3, max_shift+width=8 <= 8; only len (23 == 24) fails.
+        let _ = super::assert_strand_bounds((&strands, 8, 3), 10, (2, 1), 4);
     }
 }
