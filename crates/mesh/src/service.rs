@@ -34,6 +34,7 @@ pub struct MeshServerConfig {
     pub self_name: String,
     pub bind_addr: SocketAddr,
     pub advertise_addr: SocketAddr,
+    /// In its first rounds, dial each join peer once, unless a live member is held at its address.
     /// With no live peer, try the join peers (`--mesh-peer-urls`) in turn,
     /// each under its own backoff, alternating with probes of possible restarts.
     pub init_peers: Vec<SocketAddr>,
@@ -55,7 +56,7 @@ pub struct MeshServerHandler {
 
 impl MeshServerHandler {
     /// Whether the gossip loop has sought its peers: the first dial of every
-    /// join peer has ended, answered or failed, or the table holds another
+    /// join peer's socket has ended, answered or failed, or the table holds another
     /// live member. True from the start with no join peer.
     pub fn peers_sought(&self) -> bool {
         self.peers_sought.load(Ordering::Acquire)
