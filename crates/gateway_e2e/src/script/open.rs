@@ -8,7 +8,31 @@ use tokio::{task::JoinSet, time::timeout};
 use super::{error_code, CHAT, ROUTED_WORKER};
 use crate::cell::{Cancel, Ending};
 
+const ERROR_CODE_HEADER: &str = "x-smg-error-code";
 const PREEMPTED: &str = "x-smg-preempted";
+const PRE_DISPATCH_CODES: [&str; 21] = [
+    "admission_queue_full",
+    "admission_queue_timeout",
+    "empty_array",
+    "grand_central_decision_failed",
+    "invalid_api_key",
+    "invalid_type",
+    "invalid_value",
+    "missing_required_parameter",
+    "model_not_found",
+    "no_available_workers",
+    "no_media_ref_capable_worker",
+    "no_policy_plan_for_model",
+    "policy_hold_full",
+    "policy_hold_timeout",
+    "policy_rate_limit_exceeded",
+    "request_body_too_large",
+    "scheduler_queue_full",
+    "scheduler_queue_timeout",
+    "tenant_rate_limit_exceeded",
+    "unknown_policy_profile",
+    "worker_overload_protection_shed",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -102,7 +126,12 @@ async fn read_open(
             candidates().next().is_some(),
             ended(&format!("status {status}"))
         );
-        let pre_dispatch = !response.headers().contains_key(ROUTED_WORKER)
+        let header_code = response
+            .headers()
+            .get(ERROR_CODE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let no_worker = !response.headers().contains_key(ROUTED_WORKER)
             && !response.headers().contains_key(PREEMPTED);
         let body = read_body(&mut response, &ended, &cut).await?;
         let code = std::str::from_utf8(&body).ok().and_then(error_code);
@@ -113,6 +142,9 @@ async fn read_open(
                 .is_none_or(|want| code.as_deref() == Some(want))
         });
         if matched {
+            let gateway_code = header_code.as_deref().or(code.as_deref());
+            let pre_dispatch =
+                no_worker && gateway_code.is_some_and(|code| PRE_DISPATCH_CODES.contains(&code));
             return Ok(if pre_dispatch {
                 Outcome::PreDispatch
             } else {

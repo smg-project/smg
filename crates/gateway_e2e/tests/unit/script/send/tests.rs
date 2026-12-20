@@ -759,7 +759,7 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use crate::bed::tests::gateway_of;
+    use crate::bed::tests::{gateway_of, writing};
 
     let client = http::client().unwrap();
 
@@ -835,18 +835,73 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
         idle_reads.load(Ordering::SeqCst) >= 4,
         "must wait for the remaining dispatched request to arrive"
     );
+    assert_eq!(seen.open_arrived.get("mixed"), Some(&1));
     open.abort_all();
 
-    for (header_line, body, send_yaml) in [
+    let all_413 = writing(|_| {
+        let body = r#"{"error":{"code":"request_body_too_large"}}"#;
+        format!(
+            "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+             x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut refused_bed = bed();
+    *gateway_of(&mut refused_bed) = all_413;
+    with_admin(
+        &mut refused_bed,
+        "idle",
+        &idle_admin("http:7001", 0),
+        "http:7001",
+    );
+    with_admin(
+        &mut refused_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let oversize: SendStep =
+        serde_yaml::from_str("{ as: oversize, count: 2, open: true, ends: [{ status: 413 }] }")
+            .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    run(&oversize, &mut refused_bed, &client, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(seen.open_arrived.get("oversize"), Some(&0));
+    open.abort_all();
+
+    for (status_line, header_line, body, send_yaml) in [
         (
+            "503 Service Unavailable",
             "x-smg-routed-worker-id: http://127.0.0.1:7001\r\n",
             "{}",
             "{ as: routed, count: 2, open: true, ends: [{ status: 503 }] }",
         ),
         (
+            "503 Service Unavailable",
             "x-smg-preempted: true\r\n",
             r#"{"error":{"code":"policy_preempted"}}"#,
             "{ as: preempted, count: 2, open: true, ends: [{ status: 503, code: policy_preempted }] }",
+        ),
+        (
+            "500 Internal Server Error",
+            "",
+            r#"{"error":{"code":"generation_failed"}}"#,
+            "{ as: grpc_err, count: 2, open: true, ends: [{ status: 500 }] }",
         ),
     ] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -861,7 +916,7 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
                 let _ = stream.read(&mut buf);
                 if index == 0 {
                     let reply = format!(
-                        "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\
+                        "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\n\
                          {header_line}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
@@ -875,14 +930,29 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
                 while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
             }
         });
-        let post_reads = Arc::new(AtomicUsize::new(0));
-        let reads = Arc::clone(&post_reads);
-        let counting_idle = serving(move |_| {
-            let n = reads.fetch_add(1, Ordering::SeqCst);
-            let count = match n {
-                0 => 0,
-                1 | 2 => 1,
-                _ => 2,
+        let step: SendStep = serde_yaml::from_str(send_yaml).unwrap();
+        let open_ended = OpenEnded::default();
+        let ended_watch = Arc::clone(&open_ended);
+        let polls_after_end = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::clone(&polls_after_end);
+        let send_name = step.name.clone();
+        let counting_idle = serving(move |read| {
+            let ended_any = ended_watch
+                .lock()
+                .unwrap()
+                .get(&send_name)
+                .is_some_and(|slots| slots.iter().any(Option::is_some));
+            let count = if read == 0 {
+                0
+            } else if !ended_any {
+                1
+            } else {
+                let after = polls.fetch_add(1, Ordering::SeqCst);
+                if after == 0 {
+                    1
+                } else {
+                    2
+                }
             };
             json!({ "workers": [{ "worker": "http:7001", "requests": count }] })
         });
@@ -891,11 +961,9 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
         with_admin(&mut post_bed, "idle", &counting_idle, "http:7001");
         with_admin(&mut post_bed, "busy", &idle_admin("http:7002", 0), "http:7002");
         let mut open = JoinSet::new();
-        let open_ended = OpenEnded::default();
         let mut own = BTreeMap::new();
         let mut held = None;
         let mut seen = Seen::default();
-        let step: SendStep = serde_yaml::from_str(send_yaml).unwrap();
         let mut state = State {
             started: Instant::now(),
             open: &mut open,
@@ -909,9 +977,108 @@ async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals(
             .await
             .unwrap();
         assert!(
-            post_reads.load(Ordering::SeqCst) >= 4,
+            polls_after_end.load(Ordering::SeqCst) >= 2,
             "post-dispatch ending must not reduce expected arrivals ({send_yaml})"
         );
         open.abort_all();
     }
+}
+
+#[tokio::test]
+async fn non_held_open_send_does_not_discount_upstream_504_timeout_in_queued_batch() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::bed::tests::gateway_of;
+
+    let client = http::client().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for index in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            if index == 0 {
+                let body = r#"{"error":{"code":"call_upstream_timeout"}}"#;
+                let reply = format!(
+                    "HTTP/1.1 504 Gateway Timeout\r\ncontent-type: application/json\r\n\
+                     x-smg-error-code: call_upstream_timeout\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            } else {
+                held.push(stream);
+            }
+        }
+        for mut stream in held {
+            let mut buf = [0_u8; 16];
+            while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        }
+    });
+    let step: SendStep =
+        serde_yaml::from_str("{ as: queued_504, count: 3, open: true, ends: [{ status: 504 }] }")
+            .unwrap();
+    let open_ended = OpenEnded::default();
+    let ended_watch = Arc::clone(&open_ended);
+    let polls_after_end = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::clone(&polls_after_end);
+    let counting_idle = serving(move |read| {
+        let ended_any = ended_watch
+            .lock()
+            .unwrap()
+            .get("queued_504")
+            .is_some_and(|slots| slots.iter().any(Option::is_some));
+        let count = if read == 0 {
+            0
+        } else if !ended_any {
+            2
+        } else {
+            let after = polls.fetch_add(1, Ordering::SeqCst);
+            if after == 0 {
+                2
+            } else {
+                3
+            }
+        };
+        json!({ "workers": [{ "worker": "http:7001", "requests": count }] })
+    });
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = addr;
+    with_admin(&mut live_bed, "idle", &counting_idle, "http:7001");
+    with_admin(
+        &mut live_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    run(&step, &mut live_bed, &client, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        polls_after_end.load(Ordering::SeqCst) >= 2,
+        "upstream 504 timeout must not discount the queued third request"
+    );
+    assert_eq!(seen.open_arrived.get("queued_504"), Some(&3));
+    open.abort_all();
 }

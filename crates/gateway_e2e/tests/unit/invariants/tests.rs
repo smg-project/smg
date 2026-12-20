@@ -3401,3 +3401,56 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
         "{findings:?}"
     );
 }
+
+#[test]
+fn all_pre_dispatch_open_send_does_not_require_legacy_rate_limit_allowed_row() {
+    let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let cell = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 0)]),
+        open_arrived: BTreeMap::from([("oversize".to_string(), 0)]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    let multi = rate_cell(
+        "gateways: [g1, g2]\ngateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, via: g1, open: true, count: 2, ends: [{ status: 413 }] }\n\
+         \x20 - send: { as: mixed, via: g2, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, of: g1, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let multi_seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 1)]),
+        open_arrived: BTreeMap::from([("oversize".to_string(), 0), ("mixed".to_string(), 1)]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &multi,
+        &spec,
+        &multi_seen,
+        &[("g1", &[]), ("g2", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].starts_with("`g2`: rate limit:")
+            && findings[0].contains("shows no `smg_http_rate_limit_total`"),
+        "{findings:?}"
+    );
+}

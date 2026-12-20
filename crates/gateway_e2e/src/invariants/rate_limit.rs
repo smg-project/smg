@@ -241,7 +241,7 @@ fn check_with_specs(
             return findings;
         }
         let all_steps = 0..cell.script.len();
-        let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
+        let traffic = script_traffic(cell, all_steps.clone(), seen, &tenant_cfg, fill);
         let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
         let routed = |steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill);
         let by_process: Vec<_> = steps_by_process(cell).into_iter().map(routed).collect();
@@ -286,7 +286,7 @@ fn check_with_specs(
     );
     if let Some(gw) = gw_limit {
         let all_steps = 0..cell.script.len();
-        let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
+        let traffic = script_traffic(cell, all_steps.clone(), seen, &tenant_cfg, fill);
         let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
         check_gateway_limits(
             gw,
@@ -437,7 +437,7 @@ fn check_edited_policy_intervals(
             )
         };
         let steps = step_start..step_end;
-        let mut traffic = script_traffic(cell, steps.clone(), tenant_cfg, fill);
+        let mut traffic = script_traffic(cell, steps.clone(), seen, tenant_cfg, fill);
         let (_, mut by_gateway) = routed_intervals(cell, steps, seen, tenant_cfg, fill);
         let tenants = traffic
             .by_gateway_tenants
@@ -1236,6 +1236,7 @@ fn rate_limit_metric(page: &[Sample], admission: &str, index: usize, result: &st
 fn script_traffic(
     cell: &Cell,
     steps: Range<usize>,
+    seen: &Seen,
     tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> ScriptTraffic {
@@ -1251,8 +1252,14 @@ fn script_traffic(
         }
         let via = send.via.as_ref().and_then(Option::as_deref).or(default);
         if send.open && !send.held {
-            if let Some(via) = via {
-                traffic.open_placed.insert(via.to_string());
+            let placed = match seen.open_arrived.get(&send.name) {
+                Some(&count) => count > 0,
+                None => send.ends.is_none(),
+            };
+            if placed {
+                if let Some(via) = via {
+                    traffic.open_placed.insert(via.to_string());
+                }
             }
         }
         if !counted(send.path.as_deref().unwrap_or(CHAT)) {

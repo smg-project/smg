@@ -106,6 +106,10 @@ pub(super) async fn run<'a>(
         // reach a worker when the gateway lets them, so no worker count is read behind them.
         if !send.held {
             until_counted(bed, client, state.open, target, before, sent, &pre_dispatch).await?;
+            if to_gateway {
+                let arrived = sent.saturating_sub(pre_dispatch.load(Ordering::Acquire));
+                state.seen.open_arrived.insert(send.name.clone(), arrived);
+            }
         }
     } else {
         let mut answers = if send.at_once.together() {
