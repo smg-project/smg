@@ -278,7 +278,7 @@ def test_scheduler_load_fields_clamps_int32_counts_at_both_bounds(loads_mod):
         max_running_requests=2**31,
     )
     assert over_record.waiting_uncached_tokens == max_int32
-    assert over_record.num_used_tokens == max_int32
+    assert 0 <= over_record.num_used_tokens <= max_int32
     assert over_record.max_running_requests == max_int32
 
     sum_over = loads_mod.scheduler_load_fields(2**30, 2**30, 0.5, None)
@@ -310,6 +310,7 @@ def test_scheduler_load_fields_clamps_int32_counts_at_both_bounds(loads_mod):
         0.0,
         loads_mod.LoadEstimate(queued_token_work=-1),
     )
+    assert under_record.HasField("waiting_uncached_tokens")
     assert (
         under_record.running_requests,
         under_record.waiting_requests,

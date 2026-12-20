@@ -42,11 +42,11 @@ from smg_grpc_servicer.load_record import engine_load_from
 
 THROUGHPUT_WINDOW = 2.0
 HIT_RATE_SAMPLES = 64
-_MAX_INT32 = 2**31 - 1
+MAX_INT32 = 2**31 - 1
 
 
 def _clamp_int32(value: int) -> int:
-    return min(max(0, int(value)), _MAX_INT32)
+    return min(max(0, int(value)), MAX_INT32)
 
 
 class LoadEstimate(NamedTuple):
@@ -250,7 +250,7 @@ def scheduler_load_fields(
     max_total = _clamp_int32(max_total_num_tokens)
     if max_total > 0:
         fields["max_total_num_tokens"] = max_total
-        fields["num_used_tokens"] = _clamp_int32(round(min(kv_usage * max_total, _MAX_INT32)))
+        fields["num_used_tokens"] = _clamp_int32(round(min(kv_usage * max_total, MAX_INT32)))
     max_running = _clamp_int32(max_running_requests)
     if max_running > 0:
         fields["max_running_requests"] = max_running
