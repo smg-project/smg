@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use arc_swap::ArcSwap;
 pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, WorkerGroups};
 use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
@@ -295,6 +296,8 @@ struct ModelIndex {
     lanes: usize,
 }
 
+pub(crate) type BlockSizesSnapshot = (u32, FxHashMap<Box<str>, u32>);
+
 #[derive(Default)]
 struct Table {
     lanes: FxHashMap<WorkerId, Entry>,
@@ -332,6 +335,7 @@ pub struct KvTables {
     /// Bumped inside `table` lock on every `block_sizes` change so [`super::kv::KvAdapter`] skips
     /// `learn()` and [`Self::block_sizes`] reads `(epoch, sizes)` atomically.
     block_sizes_epoch: AtomicU32,
+    sizes_view: ArcSwap<BlockSizesSnapshot>,
 }
 
 impl KvTables {
@@ -576,6 +580,10 @@ impl KvTables {
     /// engines' widest stored block; registrations then no longer move it. `None` where none was
     /// named.
     pub fn block_size(&self, model: &str) -> Option<u32> {
+        self.block_sizes_snapshot().1.get(model).copied()
+    }
+
+    pub(super) fn block_size_direct(&self, model: &str) -> Option<u32> {
         self.table.lock().block_sizes.get(model).copied()
     }
 
@@ -589,10 +597,30 @@ impl KvTables {
         (self.block_sizes_epoch.load(Ordering::Acquire), sizes)
     }
 
+    pub(crate) fn block_sizes_snapshot(&self) -> Arc<BlockSizesSnapshot> {
+        let (epoch, view) = (self.block_sizes_epoch(), self.sizes_view.load_full());
+        if view.0 == epoch {
+            return view;
+        }
+        self.publish_block_sizes()
+    }
+
     /// Monotonic counter bumped whenever `block_sizes` is updated or cleared.
     #[inline]
     pub(crate) fn block_sizes_epoch(&self) -> u32 {
         self.block_sizes_epoch.load(Ordering::Acquire)
+    }
+
+    #[cold]
+    fn publish_block_sizes(&self) -> Arc<BlockSizesSnapshot> {
+        let table = self.table.lock();
+        let (epoch, view) = (self.block_sizes_epoch(), self.sizes_view.load_full());
+        if view.0 == epoch {
+            return view;
+        }
+        let sizes = table.block_sizes.iter().map(|(m, &s)| (Box::from(&**m), s));
+        self.sizes_view.store(Arc::new((epoch, sizes.collect())));
+        self.sizes_view.load_full()
     }
 
     pub(super) fn set_block_size(&self, model: &str, size: u32) {

@@ -1,0 +1,381 @@
+use smg_worker::registry::WorkerRegistry;
+
+use super::*;
+use crate::{
+    service::controller::frame_block_sizes::{MAX_MODELS, MAX_STATED_PER_MODEL},
+    tests::logs::CapturedLogs,
+    worker_host::tests::block_size_of_record,
+};
+
+const MISMATCH_LINE: &str = "is not this model's block size of record";
+const CAP_LINE: &str = "reached the controller's tracking bound";
+
+fn sized_frame(
+    model: &str,
+    id: u8,
+    hash_kind: proto::HashKind,
+    block_size: u32,
+) -> proto::DecideRequest {
+    let mut request = frame_for(model, id, u64::from(id));
+    let facts = request.facts.as_mut().expect("the case's frame has facts");
+    facts.hash_kind = hash_kind.into();
+    facts.block_size = block_size;
+    facts.block_hashes = vec![1, 2];
+    facts.prompt_tokens = 32;
+    request
+}
+
+fn answer(decider: &mut Deciding, bed: &Bed, request: proto::DecideRequest, gateway: GatewayId) {
+    let handed = decider.answer(checked(request), gateway, bed.script.taken);
+    assert!(
+        matches!(handed, wire::Decided::Decision { .. }),
+        "expected a decision, got {handed:?}"
+    );
+}
+
+#[test]
+fn a_frame_stating_16_against_recorded_256_warns_once_and_256_warns_never() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 1, proto::HashKind::Token, 256),
+        GATEWAY,
+    );
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 2, proto::HashKind::Token, 0),
+        GATEWAY,
+    );
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 3, proto::HashKind::Text, 64),
+        GATEWAY,
+    );
+    let before = logs.text();
+    assert_eq!(before.matches(MISMATCH_LINE).count(), 0, "{before}");
+
+    for id in 4..=9 {
+        answer(
+            &mut decider,
+            &bed,
+            sized_frame(MODEL, id, proto::HashKind::Token, 16),
+            GATEWAY,
+        );
+    }
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 10, proto::HashKind::Token, 256),
+        GATEWAY,
+    );
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 11, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+
+    let after = logs.text();
+    assert_eq!(after.matches(MISMATCH_LINE).count(), 1, "{after}");
+    assert_eq!(after.matches(" WARN ").count(), 1, "{after}");
+    assert!(
+        after.contains("model=model-a")
+            && after.contains("frame_block_size=16")
+            && after.contains("recorded_block_size=256"),
+        "{after}"
+    );
+}
+
+#[test]
+fn two_gateways_stating_two_mismatched_sizes_warn_once_each() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    for round in 1..=20u8 {
+        answer(
+            &mut decider,
+            &bed,
+            sized_frame(MODEL, round * 2, proto::HashKind::Token, 16),
+            GATEWAY,
+        );
+        answer(
+            &mut decider,
+            &bed,
+            sized_frame(MODEL, round * 2 + 1, proto::HashKind::Token, 64),
+            OTHER,
+        );
+    }
+
+    let text = logs.text();
+    assert_eq!(text.matches(MISMATCH_LINE).count(), 2, "{text}");
+    assert_eq!(
+        text.matches("frame_block_size=16 recorded_block_size=256")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("frame_block_size=64 recorded_block_size=256")
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_size_of_record_that_moves_or_leaves_and_returns_warns_anew() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 1, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 0);
+
+    block_size_of_record(&tables, MODEL, Some(64));
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 2, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 1);
+
+    block_size_of_record(&tables, MODEL, Some(256));
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 3, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 4, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 2);
+
+    block_size_of_record(&tables, "model-b", Some(128));
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 5, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 2);
+
+    block_size_of_record(&tables, MODEL, None);
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 6, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 2);
+
+    block_size_of_record(&tables, MODEL, Some(256));
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 7, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), 3);
+}
+
+#[test]
+fn distinct_mismatched_sizes_past_the_per_model_cap_stop_warning() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    block_size_of_record(&tables, "model-b", Some(128));
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    let total = u32::try_from(MAX_STATED_PER_MODEL + 10).expect("small cap");
+    for pass in 0..2 {
+        for size in 1..=total {
+            let id = u8::try_from(pass * 64 + size).expect("fits in u8");
+            answer(
+                &mut decider,
+                &bed,
+                sized_frame(MODEL, id, proto::HashKind::Token, size),
+                GATEWAY,
+            );
+        }
+    }
+
+    let text = logs.text();
+    assert_eq!(
+        text.matches(MISMATCH_LINE).count(),
+        MAX_STATED_PER_MODEL,
+        "{text}"
+    );
+    assert_eq!(text.matches(CAP_LINE).count(), 1, "{text}");
+
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame("model-b", 200, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(
+        logs.text().matches(MISMATCH_LINE).count(),
+        MAX_STATED_PER_MODEL + 1
+    );
+
+    block_size_of_record(&tables, MODEL, Some(512));
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(MODEL, 201, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(
+        logs.text().matches(MISMATCH_LINE).count(),
+        MAX_STATED_PER_MODEL + 2
+    );
+}
+
+#[test]
+fn models_past_the_model_cap_stop_warning_until_a_model_leaves() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    for index in 0..(MAX_MODELS + 5) {
+        block_size_of_record(&tables, &format!("m-{index}"), Some(256));
+    }
+    let mut decider = deciding(&bed);
+    let logs = CapturedLogs::start();
+
+    for _ in 0..2 {
+        for index in 0..(MAX_MODELS + 5) {
+            let id = u8::try_from(index % 200 + 1).expect("fits in u8");
+            answer(
+                &mut decider,
+                &bed,
+                sized_frame(&format!("m-{index}"), id, proto::HashKind::Token, 16),
+                GATEWAY,
+            );
+        }
+    }
+
+    let text = logs.text();
+    assert_eq!(text.matches(MISMATCH_LINE).count(), MAX_MODELS, "{text}");
+    assert_eq!(text.matches(CAP_LINE).count(), 1, "{text}");
+
+    block_size_of_record(&tables, "m-0", None);
+    let overflow = format!("m-{MAX_MODELS}");
+    answer(
+        &mut decider,
+        &bed,
+        sized_frame(&overflow, 210, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    assert_eq!(logs.text().matches(MISMATCH_LINE).count(), MAX_MODELS + 1);
+}
+
+#[test]
+fn two_deciders_sharing_state_warn_only_once_for_the_same_mismatch() {
+    let bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = bed.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    let mut first = deciding(&bed);
+    let mut second = deciding(&bed);
+    second.shared = Arc::clone(&first.shared);
+    let logs = CapturedLogs::start();
+
+    answer(
+        &mut first,
+        &bed,
+        sized_frame(MODEL, 1, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+    answer(
+        &mut second,
+        &bed,
+        sized_frame(MODEL, 2, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+
+    let text = logs.text();
+    assert_eq!(text.matches(MISMATCH_LINE).count(), 1, "{text}");
+}
+
+#[test]
+fn undecided_frames_and_objects_without_kv_tables_do_not_warn() {
+    let logs = CapturedLogs::start();
+
+    let not_leader = bed(Some(preset("cache_aware", 1)), false, (1, 8), []);
+    let tables = not_leader
+        .reads
+        .objects
+        .kv_tables()
+        .expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    let mut decider = deciding(&not_leader);
+    let handed = decider.answer(
+        checked(sized_frame(MODEL, 1, proto::HashKind::Token, 16)),
+        GATEWAY,
+        not_leader.script.taken,
+    );
+    assert_eq!(busy(&handed.frame()), Reason::NotLeader);
+
+    let no_spec = bed(None, true, (1, 8), []);
+    let tables = no_spec.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    let mut decider = deciding(&no_spec);
+    let handed = decider.answer(
+        checked(sized_frame(MODEL, 2, proto::HashKind::Token, 16)),
+        GATEWAY,
+        no_spec.script.taken,
+    );
+    assert_eq!(busy(&handed.frame()), Reason::Unspecified);
+
+    let leading = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let tables = leading.reads.objects.kv_tables().expect("tables attached");
+    block_size_of_record(&tables, MODEL, Some(256));
+    let mut decider = deciding(&leading);
+    let encode = phased(
+        sized_frame(MODEL, 3, proto::HashKind::Token, 16),
+        proto::Phase::Encode,
+    );
+    let handed = decider.answer(checked(encode), GATEWAY, leading.script.taken);
+    assert_eq!(busy(&handed.frame()), Reason::Unspecified);
+    let expired = budgeted(
+        sized_frame(MODEL, 4, proto::HashKind::Token, 16),
+        Duration::ZERO,
+    );
+    let handed = decider.answer(checked(expired), GATEWAY, leading.script.taken);
+    assert_eq!(busy(&handed.frame()), Reason::BudgetGoneOnArrival);
+
+    let bare = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let mut bare_decider = deciding(&leading);
+    bare_decider.reads.objects = bare;
+    bare_decider.block_sizes = FrameBlockSizes::of(None);
+    answer(
+        &mut bare_decider,
+        &leading,
+        sized_frame(MODEL, 5, proto::HashKind::Token, 16),
+        GATEWAY,
+    );
+
+    let text = logs.text();
+    assert_eq!(text.matches(MISMATCH_LINE).count(), 0, "{text}");
+}

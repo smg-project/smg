@@ -610,7 +610,7 @@ impl KvAdapter {
         // Seqlock order: capture the epoch ahead of validating `block_size` so any external
         // update landing after validation forces a re-check instead of being folded into the cache.
         let epoch = self.tables.block_sizes_epoch();
-        let of_record = self.tables.block_size(model);
+        let of_record = self.tables.block_size_direct(model);
         let differs = of_record != Some(word);
         if differs {
             // The tables' setter only raises, so a wider size that no stored block named goes

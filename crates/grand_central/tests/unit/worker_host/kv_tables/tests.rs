@@ -1146,6 +1146,67 @@ fn block_sizes_and_its_epoch_are_read_under_one_lock() {
 }
 
 #[test]
+fn block_size_reads_without_taking_the_table_lock() {
+    use std::{sync::mpsc, time::Duration};
+
+    let tables = KvTables::default();
+    tables.set_block_size("m", 256);
+    assert_eq!(tables.block_size("m"), Some(256));
+    let held = tables.table.lock();
+    let (tx, rx) = mpsc::channel();
+    let found = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = tx.send((tables.block_size("m"), tables.block_size("other")));
+        });
+        let found = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        found
+    });
+    assert_eq!(
+        found,
+        Ok((Some(256), None)),
+        "block_size must read without taking the table lock"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn block_sizes_snapshot_and_epoch_move_together() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    let tables = KvTables::default();
+    let start = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..5_000 {
+                tables.set_block_size("m", 64);
+                tables.forget_block_size("m");
+            }
+            done.store(true, Ordering::Release);
+        });
+        start.wait();
+        for read in 0..50_000 {
+            let snap = tables.block_sizes_snapshot();
+            let expected = (snap.0 % 2 == 1).then_some(64);
+            assert_eq!(
+                snap.1.get("m").copied(),
+                expected,
+                "snapshot epoch {} disagreed with sizes",
+                snap.0
+            );
+            if done.load(Ordering::Acquire) && read >= 100 {
+                break;
+            }
+        }
+    });
+}
+
+#[test]
 fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
     let store = Kept::new();
     let row = publishing(&store, "w", 0);
