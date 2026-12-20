@@ -817,8 +817,8 @@ fn resolve_wire_id<'s, 'r>(
     }
 }
 
-/// Base IDs that SMG's gRPC routers turn into `text` by appending pair, sub-request, UUID, encode
-/// or batch suffixes.
+/// Non-empty base IDs that SMG's gRPC routers turn into `text` by appending pair, sub-request,
+/// UUID, encode or batch suffixes; `resolve_wire_id` also tries the empty base.
 pub(crate) fn derived_bases(text: &str) -> Vec<&str> {
     wire_bases(text, false)
 }
