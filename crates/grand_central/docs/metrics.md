@@ -100,7 +100,7 @@ A spec source adds the four spec series.
 | `smg_grand_central_start_time_seconds` | Startup time since the Unix epoch. |
 | `smg_grand_central_replication_synced` | 1 for a synced standby. |
 | `smg_grand_central_replication_off` | 1 on a replica under a shared lease that follows no leader and copies nothing from it. |
-| `smg_grand_central_settings_mismatches` | Open gateway and replication streams whose settings differed from the controller's when they connected. |
+| `smg_grand_central_settings_mismatches` | Open gateway and replication streams whose settings differed from the controller's when they connected and have not converged. |
 | `smg_grand_central_replication_lag_seconds` | Seconds since the standby last applied a frame and stood at the head its leader stated, as a rule. 0 when leading or before such a frame. |
 | `smg_grand_central_replication_restores_asked_total` | Standby's restore requests. |
 | `smg_grand_central_lease_takeovers_total` | Takes of another replica's lease, by `synced`: the standby's sync as of first seeing the record or its loss; no standby counts unsynced. Fresh and own leases go uncounted. |
@@ -218,6 +218,9 @@ For Consul the digest includes the resolved service URL, datacenter and check in
 The controller skips peers that send no digest, including older peers and clients without a running engine.
 A host that never names its breaker settings (`Link::state_breaker_settings`) sends none either; a keeper names them from its `Objects`.
 Each mismatch logs one warning naming the peer and counts until the stream ends.
+
+A mismatch in the spec alone clears once a gateway accepts the standing generation or a standby acknowledges it.
+Only peers running no spec or one of the last 64 specs this controller ran or keeps on file clear this way.
 While the gauge is positive, `/readiness` includes the same count as `settings_mismatches`.
 The stream stays open and the readiness status stays the same.
 
