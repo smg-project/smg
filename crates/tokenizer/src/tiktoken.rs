@@ -4001,14 +4001,20 @@ mod tests {
         ]
         .concat();
         assert_eq!(dec_ids, want_dec);
+    }
 
+    #[test]
+    fn a_builtin_encoding_builds_the_special_set_once() {
         let oai = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
         assert!(oai.native.is_none());
         let (oai_enc, oai_builds) =
             special_tokens_builds_during(|| oai.encode("hello<|endoftext|>world", false).unwrap());
         assert_eq!(oai_builds, 1, "builtin cl100k_base encode");
         assert_eq!(oai_enc.token_ids(), &[15339, 100257, 14957]);
+    }
 
+    #[test]
+    fn a_prefix_special_vocabulary_builds_the_special_set_once() {
         let prefix_cfg = serde_json::json!({
             "added_tokens_decoder": {
                 "300": {"content": "<|s|>", "special": true},
