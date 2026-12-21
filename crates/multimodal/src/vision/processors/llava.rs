@@ -2977,7 +2977,7 @@ mod tests {
         let huge = 1_400_000_000u32;
         proc.base.image_size = huge;
         proc.base.transforms.crop_size = None;
-        proc.base.transforms.size = None;
+        proc.base.transforms.target_size = None;
         proc.image_grid_pinpoints = vec![(huge, huge)];
         let img = DynamicImage::ImageRgb8(gradient(64, 64, 7));
         assert!(matches!(
