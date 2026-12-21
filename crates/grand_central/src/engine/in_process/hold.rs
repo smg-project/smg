@@ -99,8 +99,7 @@ pub(super) struct Booking<'m> {
     pools: u8,
     /// The order's model while this booking holds a turn on `pools`.
     turn: Option<Arc<str>>,
-    /// Reserved deferred head seek run in `end_turn` after `keep` records the pick, or released
-    /// with an owed wake in `drop_turn` on unwind.
+    /// Reserved head seek: runs in `end_turn` after `keep`; releases and owes in `drop_turn`.
     seek: Option<Box<(Arc<Tickets>, u64, Instant)>>,
     /// Bit flags: `TURN` (booked turn), `AGED` (starved headroom), `PAID` (owns top `TAKEN` entry),
     /// `SEEK` (keeps `flags != 0` so `end`/`Drop` run `end_turn`/`drop_turn` for `seek`).
@@ -123,8 +122,7 @@ impl Booking<'_> {
     fn drop_turn(&mut self) {
         self.finish_paid(true);
         if let Some(s) = self.seek.take() {
-            s.0.release_reserved(s.1);
-            self.load_limits.owe();
+            s.0.release_reserved(s.1, self.load_limits);
         }
         if self.turn.take().is_none() {
             return;
@@ -228,8 +226,9 @@ impl Booking<'_> {
             }
             self.finish_paid(false);
             if let Some(s) = self.seek.take() {
+                let (r, u) = (&**self.load_limits, own.document.thread_keeps_under);
                 let at = tokio::time::Instant::now().into_std().max(s.2);
-                s.0.seek_reserved(s.1, own.document.thread_keeps_under, self.load_limits, at);
+                s.0.seek_id(Some(s.1), r, (u, at, true));
             }
             return;
         }
@@ -809,9 +808,10 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let (mut defer, d, t) = (None, own.document, &own.tickets);
+    let t = &own.tickets;
+    let mut defer = tickets::Reserved((t, load_limits), None);
     let slot = load_limits.prices_sends().then_some(&mut defer);
-    let (admitted, extra) = t.admit_with_aged(&asked, room, d, now, slot);
+    let (admitted, extra) = t.admit_with_aged(&asked, room, own.document, now, slot);
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {
@@ -855,9 +855,9 @@ fn filed<'m>(
                 None,
             );
             let mut step = with_paid(step, taken_paid);
-            if let (Some(id), Step::Booked(b)) = (defer, &mut step) {
+            if let (Step::Booked(b), Some(id)) = (&mut step, defer.1) {
                 let s = Box::new((Arc::clone(&own.object.tickets), id, now));
-                (b.seek, b.flags) = (Some(s), b.flags | SEEK);
+                (defer.1, b.seek, b.flags) = (None, Some(s), b.flags | SEEK);
             }
             step
         }

@@ -3659,6 +3659,115 @@ async fn filter_panic_on_arrived_caller_drains_owed_wake_for_promoted_head() {
     drop((s_placed, v0, w0, v1, w1, v2, w2));
 }
 
+#[tokio::test]
+async fn arrived_reservation_released_and_owed_when_old_order_seek_panics() {
+    use std::task::Wake;
+
+    struct PanicWaker;
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            panic!("old order victim waker panic");
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            panic!("old order victim waker panic");
+        }
+    }
+
+    let load_limits = json!({
+        "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let queues = json!([
+        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.5 },
+        { "priority": -3, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 1_000 },
+        { "priority": -5, "size": 4, "timeout_ms": 60_000, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 60_000, "preemptible": "before_first_byte" },
+    ]);
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&queued(document, queues), &catalog, &[]).expect("spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let old_workers: Arc<[Arc<dyn Worker>]> = ["http://old0", "http://old1"]
+        .into_iter()
+        .map(|u| ready_worker(u, "old"))
+        .collect();
+    let members_old = PublishedList::new(old_workers);
+    let members = PublishedList::new(pool(2));
+    let place_on = |list: &PublishedList, model: &'static str, at: usize| {
+        let worker = &list.workers()[at];
+        let rule = |candidate: &dyn Worker| candidate.url() == worker.url();
+        let (placed, wait) = engine.preemptible(|| {
+            let mut ask = PlaceRequest {
+                admits: Some(&rule),
+                ..request(-100, 0, None, WorkerLists::Single(list.lent()))
+            };
+            ask.model = model;
+            engine.place(&ask).map(Placement::kept)
+        });
+        (placed.expect("victim"), wait.expect("listed"))
+    };
+    let (vo0, wo0) = place_on(&members_old, "old", 0);
+    let (vo1, wo1) = place_on(&members_old, "old", 0);
+    let (vo2, wo2) = place_on(&members_old, "old", 1);
+    let (vo3, wo3) = place_on(&members_old, "old", 1);
+    let (v0, w0) = place_on(&members, MODEL, 0);
+    let (v1, w1) = place_on(&members, MODEL, 0);
+    let (v2, w2) = place_on(&members, MODEL, 1);
+    let (v3, w3) = place_on(&members, MODEL, 1);
+
+    let queue_at =
+        |list: &PublishedList, model: &'static str, priority: i32, seed: u64, at: Instant| {
+            let mut req = stated();
+            req.facts.model = model;
+            req.facts.priority = priority;
+            req.facts.seed = seed;
+            let ask = Asks::of(req, Some(list));
+            match engine
+                .decide_at(&ask, || at)
+                .expect("decision")
+                .whole()
+                .expect("whole")
+                .0
+                .decision
+            {
+                Decision::Queue(queue) => Ticket {
+                    id: queue.ticket,
+                    max_wait_micros: queue.max_wait_micros,
+                },
+                other => panic!("expected Queue: {other:?}"),
+            }
+        };
+
+    let t0 = Instant::now() - Duration::from_secs(10);
+    let a1 = queue_at(&members_old, "old", -3, 1, t0);
+    let a2 = queue_at(&members_old, "old", -5, 2, t0);
+    let s = queue_at(&members, MODEL, -3, 3, t0);
+    let h = queue_at(&members, MODEL, -5, 4, t0);
+    assert!(put_out(&w3).is_none());
+
+    let fault = {
+        let waker = Waker::from(Arc::new(PanicWaker));
+        let mut cx = Context::from_waker(&waker);
+        let mut old_wait = pin!(wo3.preempted());
+        assert!(old_wait.as_mut().poll(&mut cx).is_pending());
+        let ask = request(-1, 0, Some(a1), WorkerLists::Single(members.lent()));
+        engine.place(&ask)
+    };
+    assert!(
+        matches!(fault, Err(Unplaced::Refused(DecisionRefused::Faulted))),
+        "expected Unplaced::Refused(Faulted): {fault:?}"
+    );
+    assert!(
+        put_out(&w3).is_some(),
+        "unwind in old-order seek must release new-order Arrived reservation and drain owed wake"
+    );
+
+    let s_placed = single_on(engine, &members, 0, -3, Some(s)).expect("s takes turn on w0");
+    drop((v3, w3));
+    assert_eq!(engine.turn(h).await, Turn::Now);
+    drop((a2, s_placed, vo0, wo0, vo1, wo1, vo2, wo2, vo3, wo3));
+    drop((v0, w0, v1, w1, v2, w2));
+}
+
 fn list_standing(engine: &InProcess) -> usize {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted().expect("an admission");
