@@ -6,6 +6,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap},
     fmt::{Display, Write as _},
+    ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
@@ -307,67 +308,59 @@ impl WorkerSeries {
     pub fn render_into(&self, out: &mut String) {
         let descriptions = self.descriptions.read();
 
-        let mut counters: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
-        self.registry.visit_counters(|key, counter| {
-            let sample = (label_text(key), counter.load(Ordering::Acquire));
-            gather(&mut counters, key.name(), sample);
-        });
-        for (name, mut series) in counters {
-            series.sort_by(|a, b| a.0.cmp(&b.0));
-            write_family(out, &name, "counter", descriptions.get(&name));
-            for (labels, value) in &series {
-                write_sample(out, &name, None, labels, None, value);
-            }
-            out.push('\n');
-        }
+        let mut bytes = 0;
+        self.registry
+            .visit_counters(|key, _| bytes += label_bytes(key));
+        let mut counters = Families::sized(bytes);
+        self.registry
+            .visit_counters(|key, counter| counters.add(key, counter.load(Ordering::Acquire)));
+        counters.write_into(out, "counter", &descriptions);
 
-        let mut gauges: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+        let mut bytes = 0;
+        self.registry
+            .visit_gauges(|key, _| bytes += label_bytes(key));
+        let mut gauges = Families::sized(bytes);
         self.registry.visit_gauges(|key, gauge| {
-            let sample = (
-                label_text(key),
-                f64::from_bits(gauge.load(Ordering::Acquire)),
-            );
-            gather(&mut gauges, key.name(), sample);
+            gauges.add(key, f64::from_bits(gauge.load(Ordering::Acquire)));
         });
-        for (name, mut series) in gauges {
-            series.sort_by(|a, b| a.0.cmp(&b.0));
-            write_family(out, &name, "gauge", descriptions.get(&name));
-            for (labels, value) in &series {
-                write_sample(out, &name, None, labels, None, value);
-            }
-            out.push('\n');
-        }
+        gauges.write_into(out, "gauge", &descriptions);
 
         self.run_upkeep();
         let distributions = self.distributions.lock();
-        let mut by_name: BTreeMap<String, Vec<(String, Folded<'_>)>> = BTreeMap::new();
+        let mut bytes = distributions.keys().map(label_bytes).sum();
+        self.registry.visit_histograms(|key, samples| {
+            if matches!(samples, Samples::Cells(_)) {
+                bytes += label_bytes(key);
+            }
+        });
+        let mut families = Families::sized(bytes);
         for (key, distribution) in distributions.iter() {
-            let series = (label_text(key), Folded::Kept(distribution));
-            gather(&mut by_name, key.name(), series);
+            families.add(key, Folded::Kept(distribution));
         }
         self.registry.visit_histograms(|key, samples| {
             if let Samples::Cells(cells) = samples {
-                let series = (label_text(key), Folded::Cells(Arc::clone(cells)));
-                gather(&mut by_name, key.name(), series);
+                families.add(key, Folded::Cells(Arc::clone(cells)));
             }
         });
-        for (name, mut series) in by_name {
+        let label_text = families.label_text;
+        for (name, mut series) in families.by_name {
             let kind = self.distribution_builder.get_distribution_type(&name);
             if kind == "native_histogram" {
                 // Only the protobuf exposition carries native histograms.
                 continue;
             }
-            series.sort_by(|a, b| a.0.cmp(&b.0));
+            series.sort_by_key(|(labels, _)| &label_text[labels.clone()]);
             write_family(out, &name, kind, descriptions.get(&name));
             let mut series = series.into_iter().peekable();
             while let Some((labels, folded)) = series.next() {
+                let labels = &label_text[labels];
                 let (sum, count) = match folded {
                     Folded::Cells(cells) => {
                         // The keys that clean to this family and these labels are one series, as
                         // the exporter folds them: their cells add up.
                         let mut alike = Vec::new();
                         while let Some((_, Folded::Cells(more))) = series.next_if(|(next, more)| {
-                            *next == labels && matches!(more, Folded::Cells(_))
+                            label_text[next.clone()] == *labels && matches!(more, Folded::Cells(_))
                         }) {
                             alike.push(more);
                         }
@@ -382,7 +375,7 @@ impl WorkerSeries {
                                 out,
                                 &name,
                                 Some("bucket"),
-                                &labels,
+                                labels,
                                 Some(("le", le)),
                                 &count,
                             );
@@ -392,7 +385,7 @@ impl WorkerSeries {
                             out,
                             &name,
                             Some("bucket"),
-                            &labels,
+                            labels,
                             Some(("le", &"+Inf")),
                             &count,
                         );
@@ -408,7 +401,7 @@ impl WorkerSeries {
                                 out,
                                 &name,
                                 None,
-                                &labels,
+                                labels,
                                 Some(("quantile", &quantile)),
                                 &value,
                             );
@@ -421,7 +414,7 @@ impl WorkerSeries {
                                 out,
                                 &name,
                                 Some("bucket"),
-                                &labels,
+                                labels,
                                 Some(("le", &le)),
                                 &count,
                             );
@@ -430,7 +423,7 @@ impl WorkerSeries {
                             out,
                             &name,
                             Some("bucket"),
-                            &labels,
+                            labels,
                             Some(("le", &"+Inf")),
                             &histogram.count(),
                         );
@@ -438,8 +431,8 @@ impl WorkerSeries {
                     }
                     Folded::Kept(Distribution::NativeHistogram(_)) => continue,
                 };
-                write_sample(out, &name, Some("sum"), &labels, None, &sum);
-                write_sample(out, &name, Some("count"), &labels, None, &count);
+                write_sample(out, &name, Some("sum"), labels, None, &sum);
+                write_sample(out, &name, Some("count"), labels, None, &count);
             }
             out.push('\n');
         }
@@ -704,28 +697,65 @@ fn label_value_char(_: usize, c: char) -> bool {
     !matches!(c, '\n' | '"' | '\\')
 }
 
-fn gather<V>(families: &mut BTreeMap<String, Vec<V>>, name: &str, sample: V) {
-    let name = cleaned(name, metric_name_char, sanitize_metric_name);
-    match families.get_mut(name.as_ref()) {
-        Some(family) => family.push(sample),
-        None => {
-            families.insert(name.into_owned(), vec![sample]);
+/// The samples of one kind, by family. Their label texts stand in one buffer.
+struct Families<V> {
+    label_text: String,
+    by_name: BTreeMap<String, Vec<(Range<usize>, V)>>,
+}
+
+impl<V> Families<V> {
+    /// Takes the sum of [`label_bytes`] over the keys to come, so the buffer is allocated once.
+    fn sized(label_bytes: usize) -> Self {
+        Self {
+            label_text: String::with_capacity(label_bytes),
+            by_name: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, key: &Key, value: V) {
+        let sample = (push_labels(&mut self.label_text, key), value);
+        let name = cleaned(key.name(), metric_name_char, sanitize_metric_name);
+        match self.by_name.get_mut(name.as_ref()) {
+            Some(family) => family.push(sample),
+            None => {
+                self.by_name.insert(name.into_owned(), vec![sample]);
+            }
         }
     }
 }
 
-/// A cleaned pair ends with its closing quote and quotes inside values are escaped, so samples sort
-/// by this text as by their list of pairs.
-fn label_text(key: &Key) -> String {
-    let pairs = key.labels();
-    let mut text = String::with_capacity(
-        pairs
-            .clone()
-            .map(|label| label.key().len() + label.value().len() + 4)
-            .sum(),
-    );
-    for label in pairs {
-        if !text.is_empty() {
+impl<V: Display> Families<V> {
+    fn write_into(
+        self,
+        out: &mut String,
+        kind: &str,
+        descriptions: &HashMap<String, SharedString>,
+    ) {
+        for (name, mut series) in self.by_name {
+            series.sort_by_key(|(labels, _)| &self.label_text[labels.clone()]);
+            write_family(out, &name, kind, descriptions.get(&name));
+            for (labels, value) in &series {
+                let labels = &self.label_text[labels.clone()];
+                write_sample(out, &name, None, labels, None, value);
+            }
+            out.push('\n');
+        }
+    }
+}
+
+/// At least what [`push_labels`] writes for `key`, as long as no label needs cleaning.
+fn label_bytes(key: &Key) -> usize {
+    key.labels()
+        .map(|label| label.key().len() + label.value().len() + 4)
+        .sum()
+}
+
+/// Appends the labels of `key` and gives their range. A cleaned pair ends with its closing quote
+/// and quotes inside values are escaped, so samples sort by this text as by their list of pairs.
+fn push_labels(text: &mut String, key: &Key) -> Range<usize> {
+    let start = text.len();
+    for label in key.labels() {
+        if text.len() > start {
             text.push(',');
         }
         text.push_str(&cleaned(label.key(), label_key_char, sanitize_label_key));
@@ -737,7 +767,7 @@ fn label_text(key: &Key) -> String {
         ));
         text.push('"');
     }
-    text
+    start..text.len()
 }
 
 fn write_family(out: &mut String, name: &str, kind: &str, description: Option<&SharedString>) {
@@ -989,6 +1019,25 @@ mod tests {
             Some("health{worker=\"http://w\\\"1\\\\\",note=\"a\\nb\"} 1"),
             "{workers}"
         );
+    }
+
+    #[test]
+    fn the_label_text_of_a_scrape_is_allocated_once() {
+        let keys: Vec<Key> = (0..500)
+            .map(|i| {
+                let worker = Label::new(WORKER_LABEL, format!("http://10.0.0.{i}:8000"));
+                Key::from_parts("requests_total", vec![worker, Label::new("model", "m")])
+            })
+            .collect();
+        let bytes = keys.iter().map(label_bytes).sum();
+        let mut families = Families::sized(bytes);
+        let allocated = families.label_text.capacity();
+        for key in &keys {
+            families.add(key, 1_u64);
+        }
+        assert_eq!(families.label_text.capacity(), allocated, "no growth");
+        let spare = bytes - families.label_text.len();
+        assert_eq!(spare, keys.len(), "the comma no first label has");
     }
 
     #[test]

@@ -288,7 +288,7 @@ async fn subscribe_with_deadline(
 pub(super) struct Rounds;
 
 impl Rounds {
-    async fn remove_from_sink<S>(sink: Arc<S>, id: S::Id, worker_url: &str)
+    async fn remove_from_sink<S>(sink: Arc<S>, id: S::Id, worker_url: &str) -> usize
     where
         S: KvEventSink + 'static,
     {
@@ -297,20 +297,25 @@ impl Rounds {
                 worker_url = %Endpoint::redacted_str(worker_url),
                 "Index cleanup semaphore closed"
             );
-            return;
+            return 1;
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            sink.removed(id);
+            sink.removed_count(id)
         })
         .await;
 
-        if let Err(error) = result {
-            error!(
-                worker_url = %Endpoint::redacted_str(worker_url),
-                %error,
-                "Index worker cleanup task failed"
-            );
+        match result {
+            Ok(released) => released,
+            Err(error) => {
+                error!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    %error,
+                    "Index worker cleanup task failed"
+                );
+                // Unknown after a panic: wake one waiter as before, not none.
+                1
+            }
         }
     }
 
@@ -336,7 +341,7 @@ impl Rounds {
         shutdown_rx: &mut oneshot::Receiver<()>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         backoff: &mut Backoff,
-        freed: impl FnOnce(),
+        freed: impl FnOnce(usize),
     ) -> bool
     where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
@@ -371,8 +376,8 @@ impl Rounds {
         .await;
         let events = feed.is_some();
         if let Some((sink, id)) = feed {
-            Self::remove_from_sink(sink, id, &worker_url).await;
-            freed();
+            let released = Self::remove_from_sink(sink, id, &worker_url).await;
+            freed(released);
         }
         let end = match ended {
             Ok(end) => end,
@@ -1069,7 +1074,7 @@ mod tests {
                 &mut leaving,
                 None,
                 &mut backoff,
-                || {},
+                |_| {},
             )
             .await;
         });
@@ -1081,6 +1086,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         applied: u64,
         admit_panics: bool,
+        removed_panics: bool,
         in_admit: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
@@ -1133,6 +1139,7 @@ mod tests {
 
         fn removed(&self, id: u8) {
             self.note(format!("removed {id}"));
+            assert!(!self.removed_panics, "the sink panics inside removed");
         }
 
         fn block_size(&self, _: &str) -> Option<u32> {
@@ -1748,7 +1755,7 @@ mod tests {
                 &mut leaving,
                 None,
                 &mut backoff,
-                || {},
+                |_| {},
             )
             .await;
         });
@@ -1876,6 +1883,15 @@ mod tests {
         let sink = Arc::new(Said::default());
         Rounds::remove_from_sink(Arc::clone(&sink), 7, "grpc://w1:9000").await;
         assert_eq!(sink.calls(), ["removed 7"]);
+    }
+
+    #[tokio::test]
+    async fn remove_from_sink_returns_one_when_cleanup_panics() {
+        let sink = Arc::new(Said {
+            removed_panics: true,
+            ..Said::default()
+        });
+        assert_eq!(Rounds::remove_from_sink(sink, 7, "grpc://w1:9000").await, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
