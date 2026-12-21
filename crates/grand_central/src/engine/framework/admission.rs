@@ -1592,6 +1592,16 @@ impl Held {
         self.samples.clear();
         self.cells = SignalCells::default();
         self.needs_restate = true;
+        for member in &self.of {
+            let reads_report = member
+                .load_limits
+                .rules
+                .iter()
+                .any(|rule| rule.pool == member.pool && rule.reads_report());
+            if reads_report {
+                member.since.load.over.fetch_or(UNREPORTED, SeqCst);
+            }
+        }
     }
 
     fn read(

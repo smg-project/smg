@@ -13,12 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::{routing::get, Json, Router};
 use smg_worker::{
     identity::basic::Worker,
-    load::state::{one_rank_load_reqs_only, LoadSnapshot},
-    test_support::{panicking_readiness, ready_worker, WorkerMonitor, WorkerRegistry},
-    worker::{LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot},
+    load::state::{one_rank_load_reqs_only, LoadSnapshot, LoadUpdate},
+    test_support::{panicking_readiness, ready_worker, LoadReaders, WorkerMonitor, WorkerRegistry},
+    worker::{LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
+use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
     expiring_queued_rule, load_limit, on_join_runtime_state, worker_id, Admitted, CostTerm,
@@ -26,6 +28,7 @@ use super::{
     COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
 };
 
+/// A queue depth without `held`, so this worker sets no deadline in `Admitted::valid_through`.
 struct PlainQueuedSample(i32);
 
 impl LoadRecord for PlainQueuedSample {
@@ -337,127 +340,264 @@ fn readiness_panic_does_not_leak_zero_valid_through_onto_unrelated_model() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn persistent_readiness_panic_does_not_block_unrelated_worker_publications() {
-    let registry = Arc::new(WorkerRegistry::new());
-    let panic_a = Arc::new(AtomicBool::new(false));
+    for (initial_a, saved_a, before_sweep, after_sweep) in [
+        (10, 0, Some(true), Some(false)),
+        (0, 10, Some(false), Some(true)),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let panic_a = Arc::new(AtomicBool::new(false));
+        let worker_a = panicking_readiness(
+            ready_worker("http://rp-persist-a:8000", MODEL),
+            Some(Arc::clone(&panic_a)),
+            None,
+        );
+        let worker_b = ready_worker("http://rp-persist-b:8000", "model-b");
+        assert!(registry.register(Arc::clone(&worker_a)).is_some());
+        assert!(registry.register(Arc::clone(&worker_b)).is_some());
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+
+        let mut admitted = Admitted::new(2);
+        let plain_rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+        let expiring_rule = expiring_queued_rule(&mut admitted, 5.0);
+        admitted.admit("model-a", (i32::MIN, -1), vec![plain_rule], COUNT_ONLY, [0]);
+        admitted.admit(
+            "model-b",
+            (i32::MIN, -1),
+            vec![expiring_rule],
+            COUNT_ONLY,
+            [1],
+        );
+        let lim_a = admitted.load_limits(0, MODEL).expect("model-a");
+        let lim_b = admitted.load_limits(1, "model-b").expect("model-b");
+        let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+        let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_b)]);
+        let id_a = worker_id(&*worker_a);
+        let id_b = worker_id(&*worker_b);
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+
+        monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(initial_a), t0);
+        monitor.apply_pushed_load(&worker_b, 0, &QueuedSample(0), t0);
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+        admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), Some(&s0), &clock, t0);
+        admitted.staffed(&lim_b, 0, (&list_b, &[id_b], None), Some(&s0), &clock, t0);
+        admitted.reported(&s0, &clock, t0);
+        assert_eq!(overloaded(&admitted, &lim_a, id_a), before_sweep);
+        assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(false));
+        assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
+        let deadline_t0 = admitted.valid_through.load(Relaxed);
+        assert!(deadline_t0 > clock.micros(t0) && deadline_t0 <= clock.micros(t0 + MAX_AGE));
+
+        let t1 = t0 + Duration::from_secs(1);
+        monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(saved_a), t1);
+        monitor.flush_pushed_for_test();
+        let s1 = monitor.load_snapshot();
+        panic_a.store(true, SeqCst);
+        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
+        assert!(res.is_err(), "worker_a readiness panic must unwind");
+        assert_eq!(overloaded(&admitted, &lim_a, id_a), before_sweep);
+        assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
+
+        // Keep worker_a armed while worker_b crosses its overload limit.
+        let t2 = t1 + Duration::from_secs(1);
+        monitor.apply_pushed_load(&worker_b, 0, &QueuedSample(10), t2);
+        monitor.flush_pushed_for_test();
+        let s2 = monitor.load_snapshot();
+        let replayed: Vec<&str> = s2
+            .changed_since(s0.cursor())
+            .expect("incremental replay window must stay in range")
+            .collect();
+        assert_eq!(replayed, vec![worker_a.url(), worker_b.url()]);
+
+        admitted.reported(&s2, &clock, t2);
+        assert_eq!(
+            overloaded(&admitted, &lim_b, id_b),
+            Some(true),
+            "incremental publication must apply worker_b crossing overload while worker_a stays armed"
+        );
+        assert_eq!(
+            admitted.kept.lock().last_cursor,
+            s2.cursor(),
+            "incremental publication must advance last_cursor past the skipped dirty worker"
+        );
+        let deadline_t2 = admitted.valid_through.load(Relaxed);
+        assert!(
+            deadline_t2 > deadline_t0 && deadline_t2 <= clock.micros(t2 + MAX_AGE),
+            "incremental publication must publish worker_b's refreshed deadline: {deadline_t2}"
+        );
+        assert_eq!(overloaded(&admitted, &lim_a, id_a), before_sweep);
+
+        // Also verify incremental recovery and full-walk publication while worker_a stays armed.
+        let t3 = t2 + Duration::from_secs(1);
+        monitor.apply_pushed_load(&worker_b, 0, &QueuedSample(0), t3);
+        monitor.flush_pushed_for_test();
+        let s3 = monitor.load_snapshot();
+        admitted.reported(&s3, &clock, t3);
+        assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(false));
+        assert_eq!(admitted.kept.lock().last_cursor, s3.cursor());
+        let deadline_t3 = admitted.valid_through.load(Relaxed);
+        assert!(deadline_t3 > deadline_t2 && deadline_t3 <= clock.micros(t3 + MAX_AGE));
+
+        let t4 = t3 + Duration::from_secs(1);
+        let s4 = queued_snapshot(&worker_b, 10, t4, true);
+        admitted.reported(&s4, &clock, t4);
+        assert_eq!(
+            overloaded(&admitted, &lim_b, id_b),
+            Some(true),
+            "full-walk publication must apply worker_b while worker_a stays armed"
+        );
+        let deadline_t4 = admitted.valid_through.load(Relaxed);
+        assert!(deadline_t4 > deadline_t3 && deadline_t4 <= clock.micros(t4 + MAX_AGE));
+
+        panic_a.store(false, SeqCst);
+        let t5 = t4 + Duration::from_secs(1);
+        admitted.swept(&clock, t5);
+        assert_eq!(
+            overloaded(&admitted, &lim_a, id_a),
+            after_sweep,
+            "initial_a={initial_a} saved_a={saved_a}: next sweep must apply worker_a's saved report once its readiness panic clears"
+        );
+        assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(true));
+    }
+}
+
+#[tokio::test]
+async fn withdrawn_report_followed_by_readiness_panic_clears_veto_on_replay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let serve_empty = Arc::new(AtomicBool::new(false));
+    let serve_empty_route = Arc::clone(&serve_empty);
+    let routes = Router::new().route(
+        "/v1/loads",
+        get(move || {
+            let empty = serve_empty_route.load(SeqCst);
+            async move {
+                if empty {
+                    Json(WorkerLoadResponse::default())
+                } else {
+                    Json(one_rank_load_reqs_only(10, 0.0, 0.0))
+                }
+            }
+        }),
+    );
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
     let worker_a = panicking_readiness(
-        ready_worker("http://rp-persist-a:8000", MODEL),
-        Some(Arc::clone(&panic_a)),
-        None,
+        ready_worker(&url, MODEL),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
     );
-    let worker_b = ready_worker("http://rp-persist-b:8000", "model-b");
+    let registry = Arc::new(WorkerRegistry::new());
     assert!(registry.register(Arc::clone(&worker_a)).is_some());
-    assert!(registry.register(Arc::clone(&worker_b)).is_some());
-    let monitor = Arc::new(WorkerMonitor::with_sink(
-        registry,
-        Arc::new(IncrementalSink),
-        60,
-        false,
-        false,
-    ));
-
-    let mut admitted = Admitted::new(2);
-    let plain_rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
-    let expiring_rule = expiring_queued_rule(&mut admitted, 5.0);
-    admitted.admit("model-a", (i32::MIN, -1), vec![plain_rule], COUNT_ONLY, [0]);
-    admitted.admit(
-        "model-b",
-        (i32::MIN, -1),
-        vec![expiring_rule],
-        COUNT_ONLY,
-        [1],
+    let monitor = Arc::new(
+        WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Aware),
+            3600,
+            false,
+            false,
+        )
+        .with_interval(Duration::from_millis(10)),
     );
-    let lim_a = admitted.load_limits(0, MODEL).expect("model-a");
-    let lim_b = admitted.load_limits(1, "model-b").expect("model-b");
-    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
-    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_b)]);
-    let id_a = worker_id(&*worker_a);
-    let id_b = worker_id(&*worker_b);
-    let clock = DecisionClock::new();
-    let t0 = Instant::now();
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
 
-    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(10), t0);
-    monitor.apply_pushed_load(&worker_b, 0, &QueuedSample(0), t0);
-    monitor.flush_pushed_for_test();
-    let s0 = monitor.load_snapshot();
-    admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), Some(&s0), &clock, t0);
-    admitted.staffed(&lim_b, 0, (&list_b, &[id_b], None), Some(&s0), &clock, t0);
-    admitted.reported(&s0, &clock, t0);
-    assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(true));
-    assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(false));
-    assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
-    let deadline_t0 = admitted.valid_through.load(Relaxed);
-    assert!(deadline_t0 > clock.micros(t0) && deadline_t0 <= clock.micros(t0 + MAX_AGE));
+    let mut s0 = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap
+            .report_for(&worker_a)
+            .is_some_and(|(r, _)| r.total_waiting_reqs() == 10)
+        {
+            break snap;
+        }
+        feed.changed().await.expect("initial overloaded snapshot");
+    };
+    serve_empty.store(true, SeqCst);
+    let s1 = loop {
+        let snap = feed.borrow_and_update().clone();
+        if matches!(snap.update_for(&worker_a), Some(LoadUpdate::Withdrawn(_))) {
+            break snap;
+        }
+        if snap
+            .report_for(&worker_a)
+            .is_some_and(|(r, _)| r.total_waiting_reqs() == 10)
+        {
+            s0 = snap;
+        }
+        feed.changed().await.expect("withdrawn snapshot");
+    };
+    monitor.stop().await;
+    server.abort_all();
 
-    let t1 = t0 + Duration::from_secs(1);
-    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(0), t1);
-    monitor.flush_pushed_for_test();
-    let s1 = monitor.load_snapshot();
-    panic_a.store(true, SeqCst);
-    let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
-    assert!(res.is_err(), "worker_a readiness panic must unwind");
-    assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(true));
-    assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
-
-    // Keep worker_a armed while worker_b crosses its overload limit.
-    let t2 = t1 + Duration::from_secs(1);
-    monitor.apply_pushed_load(&worker_b, 0, &QueuedSample(10), t2);
-    monitor.flush_pushed_for_test();
-    let s2 = monitor.load_snapshot();
-    let replayed: Vec<&str> = s2
+    let replayed: Vec<&str> = s1
         .changed_since(s0.cursor())
-        .expect("incremental replay window must stay in range")
+        .expect("withdrawal must stay in incremental replay window")
         .collect();
-    assert_eq!(replayed, vec![worker_a.url(), worker_b.url()]);
+    assert_eq!(replayed, vec![worker_a.url()]);
 
-    admitted.reported(&s2, &clock, t2);
-    assert_eq!(
-        overloaded(&admitted, &lim_b, id_b),
-        Some(true),
-        "incremental publication must apply worker_b crossing overload while worker_a stays armed"
-    );
-    assert_eq!(
-        admitted.kept.lock().last_cursor,
-        s2.cursor(),
-        "incremental publication must advance last_cursor past the skipped dirty worker"
-    );
-    let deadline_t2 = admitted.valid_through.load(Relaxed);
-    assert!(
-        deadline_t2 > deadline_t0 && deadline_t2 <= clock.micros(t2 + MAX_AGE),
-        "incremental publication must publish worker_b's refreshed deadline: {deadline_t2}"
-    );
-    assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(true));
+    for panic_flag in [&panic_rs, &panic_st] {
+        let mut admitted = Admitted::new(1);
+        let rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+        admitted.admit("report-only", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+        let lim_a = admitted.load_limits(0, MODEL).expect("admission");
+        let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+        let id_a = worker_id(&*worker_a);
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t1 + Duration::from_secs(1);
+        let t3 = t2 + Duration::from_secs(1);
 
-    // Also verify incremental recovery and full-walk publication while worker_a stays armed.
-    let t3 = t2 + Duration::from_secs(1);
-    monitor.apply_pushed_load(&worker_b, 0, &QueuedSample(0), t3);
-    monitor.flush_pushed_for_test();
-    let s3 = monitor.load_snapshot();
-    admitted.reported(&s3, &clock, t3);
-    assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(false));
-    assert_eq!(admitted.kept.lock().last_cursor, s3.cursor());
-    let deadline_t3 = admitted.valid_through.load(Relaxed);
-    assert!(deadline_t3 > deadline_t2 && deadline_t3 <= clock.micros(t3 + MAX_AGE));
+        admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), Some(&s0), &clock, t0);
+        admitted.reported(&s0, &clock, t0);
+        assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(true));
+        assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+        assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
 
-    let t4 = t3 + Duration::from_secs(1);
-    let s4 = queued_snapshot(&worker_b, 10, t4, true);
-    admitted.reported(&s4, &clock, t4);
-    assert_eq!(
-        overloaded(&admitted, &lim_b, id_b),
-        Some(true),
-        "full-walk publication must apply worker_b while worker_a stays armed"
-    );
-    let deadline_t4 = admitted.valid_through.load(Relaxed);
-    assert!(deadline_t4 > deadline_t3 && deadline_t4 <= clock.micros(t4 + MAX_AGE));
+        panic_flag.store(true, SeqCst);
+        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
+        assert!(res.is_err(), "readiness panic after withdrawal must unwind");
+        assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
+        assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+        let veto_after_panic = overloaded(&admitted, &lim_a, id_a);
 
-    panic_a.store(false, SeqCst);
-    let t5 = t4 + Duration::from_secs(1);
-    admitted.swept(&clock, t5);
-    assert_eq!(
-        overloaded(&admitted, &lim_a, id_a),
-        Some(false),
-        "next sweep must revalidate worker_a once its readiness panic clears"
-    );
-    assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(true));
+        panic_flag.store(false, SeqCst);
+        admitted.reported(&s1, &clock, t2);
+        assert_eq!(
+            admitted.kept.lock().last_cursor,
+            s1.cursor(),
+            "replay must advance last_cursor"
+        );
+        assert_eq!(
+            overloaded(&admitted, &lim_a, id_a),
+            Some(false),
+            "replay after withdrawal and readiness panic must clear obsolete report veto without waiting for a sweep"
+        );
+        assert_eq!(
+            veto_after_panic,
+            Some(false),
+            "withdrawal must mask report-dependent veto before readiness read panics"
+        );
+        assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+        let s2 = queued_snapshot(&worker_a, 10, t3, false);
+        admitted.reported(&s2, &clock, t3);
+        assert_eq!(
+            overloaded(&admitted, &lim_a, id_a),
+            Some(true),
+            "subsequent overloaded report must clear UNREPORTED and restore overload veto"
+        );
+    }
 }
 
 #[test]
