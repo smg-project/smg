@@ -16,13 +16,14 @@ use crate::engine::{
         hold::Step,
         made::AskFlags,
         overlap,
+        overlap::Column,
         pair::{
             count_sides, issued, not_decided, undecided, NoStep, PairStep, Room, SidesSaid, StepBy,
         },
         single, Loaded, PoolMembers,
     },
     records::with_shadow::Lends,
-    view::{AffinityFacts, Constraints, RequestFacts, SessionCountedUnder},
+    view::{Constraints, RequestFacts, SessionCountedUnder},
     TokenKey,
 };
 
@@ -218,14 +219,11 @@ pub(super) fn asked_sizing<'m>(
 #[cold]
 #[inline(never)]
 pub(super) fn sized_unleased<'m>(
-    (own, lists, loads, now): (
-        Loaded<'_, '_>,
-        &EncodeLists<'m>,
-        Option<&Arc<LoadSnapshot>>,
-        Instant,
-    ),
-    request: &Request<'_>,
-    items: &EncodeItems<'_>,
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'m>,
+    (request, items): (&Request<'_>, &EncodeItems<'_>),
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
 ) -> Option<SizedRoad<'m>> {
     let pair = lists.asked(own);
     if left_to_its_pair(&request.constraints) || declined_ahead(own, lists, pair, request, items) {
@@ -796,7 +794,7 @@ fn decided_sizing<'p>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &Column, cx: &Constraints<'_>| {
             super::super::hold::once(&mut taken, || {
                 let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills, cx);
                 super::super::hold::sized_step(own, load_limits, facts, road, late, now, left)

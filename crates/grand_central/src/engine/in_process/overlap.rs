@@ -1903,6 +1903,7 @@ impl Table {
             self.by_address.rows_at(workers, address, |row| {
                 if let Some(entry) = column.write(row) {
                     entry.predicted_blocks = blocks;
+                    column.deepest = column.deepest.max(blocks);
                 }
             });
         }
@@ -1964,7 +1965,7 @@ impl Table {
         if let Some(index) = index.filter(|_| tokens && self.heard_any) {
             index.deepest_into(
                 facts.block_hashes,
-                facts.block_size,
+                facts.block_size_or(self.block),
                 &self.within,
                 self.column.len(),
                 &mut |_| 0,
@@ -1977,6 +1978,7 @@ impl Table {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
+                    column.deepest = column.deepest.max(blocks);
                 }
             }
         }
@@ -1989,6 +1991,7 @@ impl Table {
             };
             if let Some(entry) = column.write(row) {
                 entry.predicted_blocks = blocks;
+                column.deepest = column.deepest.max(blocks);
             }
         }
         Some(PrefixRead { read })
@@ -2053,6 +2056,7 @@ pub(super) struct Column {
     read: usize,
     later: u32,
     wrote: Vec<u32>,
+    deepest: u32,
     shown: bool,
 }
 
@@ -2064,6 +2068,7 @@ impl Column {
             read: 0,
             later: 0,
             wrote: Vec::new(),
+            deepest: 0,
             shown: false,
         }
     }
@@ -2076,13 +2081,30 @@ impl Column {
         }
     }
 
+    pub(super) fn deepest_among(&self, places: Option<&[u32]>) -> u32 {
+        let (true, Some(places)) = (self.shown, places) else {
+            return if self.shown { self.deepest } else { 0 };
+        };
+        self.wrote.iter().fold(0, |best, &r| {
+            let e = self.entries[r as usize];
+            let d = e.overlap_blocks.max(e.predicted_blocks);
+            if d > best && places.binary_search(&r).is_ok() {
+                d
+            } else {
+                best
+            }
+        })
+    }
+
     pub(super) fn rest(&mut self) {
         self.shown = false;
+        self.deepest = 0;
     }
 
     #[inline(always)]
     fn stand(&mut self, serial: u64, table: &[AffinityFacts], rows: usize, later: u32) {
         self.shown = true;
+        self.deepest = 0;
         let stands = self.of == serial && self.entries.len() == rows && self.later <= later;
         if stands {
             let aged = self.later;
@@ -2753,16 +2775,16 @@ fn walk_side<'w>(
     column: &mut Column,
     decided: &mut Option<Decision>,
     address: impl Fn(&Decision) -> Option<&'w str>,
-    next: impl FnOnce(&[AffinityFacts], &mut Option<Decision>),
+    next: impl FnOnce(&Column, &mut Option<Decision>),
 ) {
     let Some(((table, sent), key)) = walks else {
-        return next(column.rows(), decided);
+        return next(column, decided);
     };
     sent.match_and_insert_with(&key.tokens, |found| {
         let (matched, _) = tokens_behind(sent, key, found);
         let blocks = table.blocks_of(matched, facts);
         table.fill_sent(&found.matched_tenants, blocks, workers, facts, column);
-        next(column.rows(), decided);
+        next(column, decided);
         decided.as_ref().and_then(&address)
     });
 }
@@ -2804,7 +2826,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
-    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
+    mut decide: impl FnMut(&mut S, &Column, &[AffinityFacts], &mut Decision),
     mut turn: impl FnMut(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
@@ -2856,10 +2878,10 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             let at = sent_for(decision, Side::Decode)?.pair?.decode_position as usize;
             Some(decode_workers.get(at)?.url())
         };
-        let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
+        let mut decide_over = |prefills: &Column, decodes: &[AffinityFacts]| {
             let mut decision = undecided();
             decide(scratch, prefills, decodes, &mut decision);
-            turn(scratch, &mut decision, prefills, decodes);
+            turn(scratch, &mut decision, prefills.rows(), decodes);
             decision
         };
         let mut decided = None;
@@ -2878,12 +2900,12 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
                     decode_column,
                     decided,
                     decode_address,
-                    |decodes, decided| *decided = Some(decide_over(prefills, decodes)),
+                    |decodes, decided| *decided = Some(decide_over(prefills, decodes.rows())),
                 );
             },
         );
         let (prefills, decodes) = (prefill_column.rows(), decode_column.rows());
-        let decision = decided.unwrap_or_else(|| decide_over(prefills, decodes));
+        let decision = decided.unwrap_or_else(|| decide_over(prefill_column, decodes));
         if let (Some(read), Some(list)) = (prefill_read, prefill_list) {
             if let Some(sent) = sent_for(&decision, Side::Prefill) {
                 record_by_column(list.pool, Phase::Prefill, listed, read, prefills, sent.id);
@@ -2938,7 +2960,7 @@ pub(super) fn decide_by_columns<'a, S>(
     columns: &mut [Column; 2],
     scratch: &mut S,
     sends_to: impl Fn(&Target) -> bool,
-    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
+    decide: impl FnOnce(&mut S, &Column, &[AffinityFacts], &mut Decision),
     turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
     room: &mut Decision,
 ) {
@@ -2959,8 +2981,9 @@ pub(super) fn decide_by_columns<'a, S>(
     } else {
         None
     };
-    let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
+    let decode_column = decode_column.rows();
     decide(scratch, prefill_column, decode_column, room);
+    let prefill_column = prefill_column.rows();
     turn(scratch, room, prefill_column, decode_column);
     let decision = &*room;
     let told = |side| lease_events::stages_hear(decision, side);

@@ -1139,7 +1139,7 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
             r#"{{
               "apiVersion": "smg.policy/v1",
               "view": {{ "headers": ["x-long", "x-short", "x-session", "x-user"] }},
-              "profiles": {{ "cold": {cold}, "warm": {warm} }},
+              "profiles": {{ "cold": {cold}, "warm": {warm}, "plain": {{ "filter": ["healthy"], "pick": "best" }} }},
               "sessions": {{
                 "long": {{ "sticky_header": "x-long" }},
                 "short": {{ "sticky_header": "x-short" }},
@@ -1210,6 +1210,37 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
     );
     assert_eq!(
         checked([near, wide], &pair("cold", "cold"), &pair("warm", "warm")),
+        unlike()
+    );
+
+    let epd = |e: &str, p: &str, d: &str| {
+        format!(
+            r#""plan": "epd", "profile": {{ "encode": "{e}", "prefill": "{p}", "decode": "{d}" }}"#
+        )
+    };
+    let keyed_ring = r#""score": ["consistent-hash"],"#;
+    assert_eq!(
+        checked(
+            [keyed_ring, keyed_ring],
+            &epd("cold", "cold", "cold"),
+            &epd("warm", "warm", "warm")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        checked(
+            ["", keyed_ring],
+            &epd("cold", "cold", "cold"),
+            &epd("warm", "cold", "cold")
+        ),
+        unlike()
+    );
+    assert_eq!(
+        checked(
+            [keyed_ring, near],
+            &epd("cold", "plain", "plain"),
+            &epd("warm", "plain", "plain")
+        ),
         unlike()
     );
 }
@@ -1300,6 +1331,31 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     assert_eq!(
         checked("", least, "", "", named),
         told("bindings[1].override", name)
+    );
+
+    let epd_alone: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {
+            "enc": { "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" },
+            "plain": { "filter": ["healthy"], "pick": "best" }
+          },
+          "bindings": [{
+            "match": { "model": "m", "uncached_tokens": { "max": 2048 } },
+            "plan": "epd",
+            "profile": { "encode": "enc", "prefill": "plain", "decode": "plain" }
+          }]
+        }"#,
+    )
+    .expect("a policy document");
+    let refused = epd_alone.validate_in(&served, &[]).err();
+    assert!(
+        matches!(
+            refused,
+            Some(SpecError::NotInBuild { ref path, what })
+                if path == "bindings[0].profile" && what == ring
+        ),
+        "epd encode ring alone under max must be refused: {refused:?}"
     );
 }
 

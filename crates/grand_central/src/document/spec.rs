@@ -1722,9 +1722,8 @@ pub struct LoadLimitMetric {
     /// and a request at its estimate of that) and `sent.in_flight` (every
     /// worker load guard the host holds on that worker, under a host that
     /// says `counting_worker_load`). A load limit of the `prefill` or
-    /// `decode` role takes `sent.uncached_tokens` too in a host's own
-    /// process, where `pd-pair` and `epd` bindings alone name its admission:
-    /// the standalone service refuses it there. A decode worker prefills
+    /// `decode` role takes `sent.uncached_tokens` too, where `pd-pair` and
+    /// `epd` bindings alone name its admission. A decode worker prefills
     /// nothing, so `sent.uncached_tokens` reads whole tokens in that role.
     pub name: String,
     /// What one unit of the value counts: a number above zero, at most

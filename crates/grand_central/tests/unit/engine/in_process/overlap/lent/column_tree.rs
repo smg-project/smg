@@ -427,7 +427,8 @@ fn a_request_asked_alone_at_a_sides_phase_walks_the_tree_the_pairs_side_walks() 
             &mut decided,
             |decision| decision.pick().map(|_| bed.workers[2].url()),
             |rows, decided| {
-                seen = held(rows);
+                seen = held(rows.rows());
+                assert_eq!(rows.deepest_among(None), 4);
                 *decided = Some(picked(2, bed.ids[2]));
             },
         );

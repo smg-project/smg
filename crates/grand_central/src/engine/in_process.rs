@@ -1800,11 +1800,11 @@ impl Loaded<'_, '_> {
                         own.document.pair_beside,
                         PairBeside::Judges | PairBeside::Holds
                     );
-                    let sized = (admits && own.document.sizes)
+                    if let Some(limits) = (admits && own.document.sizes)
                         .then(|| admitted::pair_sides(own, &lists, request.constraints.wire_modes))
                         .flatten()
-                        .and_then(|s| hold::pair_inside(own, &request.facts, s, None, loads, now));
-                    if let Some(limits) = sized {
+                        .and_then(|s| hold::pair_inside(own, &request.facts, s, None, loads, now))
+                    {
                         let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
                         let by = (own, limits, hold::PAIR, now);
                         let d =
@@ -1814,15 +1814,13 @@ impl Loaded<'_, '_> {
                                 let room = sides.filter(|_| o.document.any_shadow).map(|s| (s, l));
                                 let (mut d, no, held) =
                                     (pair::undecided(), overlap::no_list, (None, None));
-                                let (tok, send, cnt) = (
-                                    |p| maker.token_key(p),
-                                    |t: &_| maker.sends_to(t),
-                                    || maker.session_counted_under(),
-                                );
-                                let step = pair::StepBy(f);
+                                let tok = |p| maker.token_key(p);
+                                let send = |t: &_| maker.sends_to(t);
+                                let cnt = || maker.session_counted_under();
+                                let (none, step) = (made::AskFlags::NONE, pair::StepBy(f));
                                 pair::decide_with(
                                     o, &lists, r, held, loads, now, tok, no, send, cnt, room,
-                                    false, false, step, &mut d,
+                                    false, none, step, &mut d,
                                 );
                                 d
                             });

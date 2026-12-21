@@ -191,7 +191,7 @@ impl EncodeLists<'_> {
         // Under `enforce` the step reads as taken from the start.
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, cx: &Constraints<'_>| {
                 super::hold::once(&mut taken, || {
                     let left = super::hold::pair_estimate(engine, load_limits, facts, prefills, cx);
                     super::hold::sized_step(engine, load_limits, facts, road, None, now, left)
@@ -543,7 +543,7 @@ impl EncodeLists<'_> {
             };
             let placed = RefCell::new(&mut *placed);
             let over_columns = |scratch: &mut Scratch,
-                                prefill_column: &[AffinityFacts],
+                                prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
                                 answer: &mut Decision| {
                 if let Some(answered) = stepped.take(facts, prefill_column, prefill_cx) {
@@ -551,6 +551,7 @@ impl EncodeLists<'_> {
                     *answer = answered;
                     return;
                 }
+                let prefill_column = prefill_column.rows();
                 let pools = PairPools {
                     prefills,
                     decodes,
@@ -747,42 +748,23 @@ impl Loaded<'_, '_> {
             let spec = &self.document.spec;
             let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
             if asks_its_admission(self, lists, &request.facts) {
-                let sized = self
+                if let Some((limits, road)) = self
                     .document
                     .sizes_encode
-                    .then(|| sized_unleased((self, lists, loads, now), request, &items))
-                    .flatten();
-                if let Some((limits, road)) = sized {
-                    let room = sides
-                        .filter(|_| self.document.any_shadow)
-                        .map(|s| (s, lends));
-                    let d = super::hold::sized_unleased(
-                        (self, limits, road, now),
-                        request,
-                        (true, asker),
-                        |o, r, f| {
-                            let mut d = undecided();
-                            let (tok, s, enc, cnt) = (token_key, sends_to, encoder, counted);
-                            decide(
-                                o,
-                                lists,
-                                r,
-                                items,
-                                loads,
-                                placed,
-                                now,
-                                tok,
-                                s,
-                                enc,
-                                cnt,
-                                room,
-                                None,
-                                StepBy(f),
-                                &mut d,
-                            );
-                            d
-                        },
-                    );
+                    .then_some(())
+                    .and_then(|()| sized_unleased(self, lists, (request, &items), loads, now))
+                {
+                    let (any, by) = (self.document.any_shadow, (self, limits, road, now));
+                    let room = sides.filter(|_| any).map(|s| (s, lends));
+                    let d = super::hold::sized_unleased(by, request, (true, asker), |o, r, f| {
+                        let (mut d, step) = (undecided(), StepBy(f));
+                        let (tok, s, enc, cnt) = (token_key, sends_to, encoder, counted);
+                        decide(
+                            o, lists, r, items, loads, placed, now, tok, s, enc, cnt, room, None,
+                            step, &mut d,
+                        );
+                        d
+                    });
                     if d.pick().is_none() {
                         placed.clear();
                     }

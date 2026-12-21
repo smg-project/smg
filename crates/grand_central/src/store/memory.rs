@@ -3241,13 +3241,7 @@ impl MemoryStore {
             return Listed::Sent([own, decode]);
         }
         let known = leases.remembered.get(&key, now);
-        let known = known.map(|kept| {
-            (
-                kept.sides,
-                kept.keyed,
-                (kept.canary, kept.prefill_row, kept.held_tokens),
-            )
-        });
+        let known = known.map(|k| (k.sides, k.keyed, (k.canary, k.prefill_row, k.held_tokens)));
         let (mut found, keyed, said) = known.unwrap_or((page, true, UNSAID));
         let Some([own, decode]) = listed_places(&found, &page) else {
             return Listed::Refused;

@@ -3524,16 +3524,18 @@ impl Engine {
             bindings.position(|entry| std::ptr::eq(entry, taker))
         };
         let takers = self.takers(model, phase);
-        let (mut admission, mut every, mut any) = (None, true, false);
-        for (taker, _) in takers {
+        let (mut admission, mut every, mut any, mut catches) = (None, true, false, false);
+        for (taker, asks) in takers {
             let name = at_of(taker).and_then(named);
             let held = name.map(|name| (name, taker.labels));
+            catches |= asks.is_none();
             (admission, every, any) = (admission.or(held), every && name.is_some(), true);
         }
         if !any {
             let at = self.binding_position(model, phase)?;
             admission = named(at as usize).map(|name| (name, self.labels_at(at)));
         }
+        every &= !any || catches;
         let (admission, labels) = admission?;
         Some((admission, every, labels))
     }

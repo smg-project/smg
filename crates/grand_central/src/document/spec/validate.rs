@@ -1163,14 +1163,17 @@ fn check_estimated_alike(
         let place = positions.get(name).copied()?;
         Some((place, rings.get(usize::from(place))?.as_ref()?))
     };
-    let binding_ring = |binding: &BindingSpec| {
-        let profile = binding.profile.as_ref()?;
-        profile.one().and_then(ring).or_else(|| {
-            ["prefill", "decode"]
-                .into_iter()
-                .filter_map(|side| profile.of(side))
-                .find_map(ring)
-        })
+    let binding_ring = |b: &BindingSpec| {
+        let p = b.profile.as_ref()?;
+        p.one()
+            .and_then(ring)
+            .or_else(|| p.of("prefill").and_then(ring))
+            .or_else(|| p.of("decode").and_then(ring))
+    };
+    let encode_ring = |b: &BindingSpec| b.profile.as_ref()?.of("encode").and_then(ring);
+    let rings_alike = |a: Option<(u16, &RingRead)>, b: Option<(u16, &RingRead)>| {
+        matches!((a, b), (None, None))
+            || matches!((a, b), (Some((i, r1)), Some((j, r2))) if i == j || r1.alike(r2))
     };
     let mut sources = BindingSources::of(document);
     for (first, earlier) in specs.iter().enumerate() {
@@ -1181,13 +1184,13 @@ fn check_estimated_alike(
             return Err(refused);
         }
         let own = sources.of_binding(earlier);
-        let first_ring = binding_ring(earlier);
+        let (first_ring, first_encode) = (binding_ring(earlier), encode_ring(earlier));
         if most != u32::MAX && beside.leaves_to_none(first) {
             let key = own.as_ref().map(|_| match document.view.routing_key {
                 Some(_) => "view.routing_key".to_owned(),
                 None => format!("bindings[{first}].sessions"),
             });
-            check_estimated_alone(first, key, first_ring.is_some())?;
+            check_estimated_alone(first, key, first_ring.is_some() || first_encode.is_some())?;
         }
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
         let behind = specs.iter().enumerate().take(last + 1).skip(first + 1);
@@ -1206,12 +1209,9 @@ fn check_estimated_alike(
             if own != sources.of_binding(later) {
                 return differs(at.field("sessions"), KEY_BY_ESTIMATE);
             }
-            let alike = match (first_ring, binding_ring(later)) {
-                (None, None) => true,
-                (Some((one, r1)), Some((other, r2))) => one == other || r1.alike(r2),
-                _ => false,
-            };
-            if !alike {
+            if !rings_alike(first_ring, binding_ring(later))
+                || !rings_alike(first_encode, encode_ring(later))
+            {
                 return differs(at.field("profile"), RING_BY_ESTIMATE);
             }
         }

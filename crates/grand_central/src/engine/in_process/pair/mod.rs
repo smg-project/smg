@@ -534,7 +534,7 @@ impl<'a> PairLists<'a> {
         }
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, cx: &Constraints<'_>| {
                 hold::once(&mut taken, || {
                     let left = hold::pair_estimate(engine, load_limits, facts, prefills, cx);
                     hold::pair_step(engine, load_limits, facts, None, now, left)
@@ -906,11 +906,11 @@ impl<'a> PairLists<'a> {
                 ..PairPools::default()
             };
             let over_columns = |scratch: &mut Scratch,
-                                prefill_column: &[AffinityFacts],
+                                prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
                                 room: &mut Decision| {
                 let pools = PairPools {
-                    prefill_affinity: prefill_column,
+                    prefill_affinity: prefill_column.rows(),
                     decode_affinity: decode_column,
                     table: self.classes.table(),
                     first: self.classes.first(),
@@ -1037,7 +1037,7 @@ pub(super) trait PairStep {
     fn take(
         &mut self,
         facts: &RequestFacts<'_>,
-        prefills: &[AffinityFacts],
+        prefills: &overlap::Column,
         cx: &Constraints<'_>,
     ) -> Option<Decision>;
 
@@ -1054,7 +1054,7 @@ impl PairStep for NoStep {
     fn take(
         &mut self,
         _: &RequestFacts<'_>,
-        _: &[AffinityFacts],
+        _: &overlap::Column,
         _: &Constraints<'_>,
     ) -> Option<Decision> {
         None
@@ -1065,13 +1065,13 @@ pub(super) struct StepBy<F>(pub(super) F);
 
 impl<F> PairStep for StepBy<F>
 where
-    F: FnMut(&RequestFacts<'_>, &[AffinityFacts], &Constraints<'_>) -> Option<Decision>,
+    F: FnMut(&RequestFacts<'_>, &overlap::Column, &Constraints<'_>) -> Option<Decision>,
 {
     #[inline(always)]
     fn take(
         &mut self,
         facts: &RequestFacts<'_>,
-        prefills: &[AffinityFacts],
+        prefills: &overlap::Column,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
         (self.0)(facts, prefills, cx)
@@ -2004,7 +2004,7 @@ fn decided_sizing<'p, 'h>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &overlap::Column, cx: &Constraints<'_>| {
             hold::once(&mut taken, || {
                 let left = hold::pair_estimate(own, load_limits, facts, prefills, cx);
                 hold::pair_step(own, load_limits, facts, late, now, left)

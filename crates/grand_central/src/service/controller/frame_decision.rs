@@ -388,7 +388,7 @@ fn decide_at(
 }
 
 thread_local! {
-    /// `0` where no [`decide_estimated`] took an estimate since the last [`estimate_taken`].
+    /// `0` where no decision of this thread took an estimate since the last [`estimate_taken`].
     static HELD_TOKENS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -411,20 +411,6 @@ fn estimate_held(
     held
 }
 
-#[cold]
-#[inline(never)]
-fn decide_estimated(
-    front: Loaded<'_, '_>,
-    members: &PoolMembers,
-    asked: (&Checked, &FrameLists<'_>, usize),
-    maker: EntryRequest<'_>,
-    asker: &Asker,
-    now: Instant,
-) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
-    let held = estimate_held(front, members, asked, asker, now);
-    front.decide_without_lease_asked(&maker.estimated(held), asker, now)
-}
-
 /// A deciding thread that keeps a sample takes it twice: ahead of the decision, so nothing of an
 /// earlier frame waits, and behind it.
 pub(super) fn estimate_taken() -> u32 {
@@ -444,7 +430,8 @@ fn decide_apart(
     let engine = front.deciding_spec().engine();
     let decide = || {
         if engine.matches_by_estimate() {
-            decide_estimated(front, members, asked, maker, asker, now)
+            let held = estimate_held(front, members, asked, asker, now);
+            front.decide_without_lease_asked(&maker.estimated(held), asker, now)
         } else {
             front.decide_without_lease_asked(&maker, asker, now)
         }
@@ -483,10 +470,14 @@ fn ring_under<'a, const HEADS: bool>(
     generation: &'a Members,
     spec: &AppliedSpec,
     (frame, read): (&Checked, &FrameLists<'_>),
-    phase: Phase,
+    (phase, held_tokens): (Phase, u32),
 ) -> Option<&'a dyn LentRing> {
     let engine = spec.engine();
-    let profiles = engine.ring_profiles_of(frame.model(), phase, || frame.facts(read, 0, 0));
+    let profiles = engine.ring_profiles_of(frame.model(), phase, || {
+        let mut facts = frame.facts(read, 0, 0);
+        facts.held_tokens = held_tokens;
+        facts
+    });
     let by_heads = || HEADS && engine.head_rule_of(profiles).is_some();
     if !engine.key_place_of(profiles) && !by_heads() {
         return None;
@@ -511,7 +502,7 @@ fn lent_ring<'a>(
     if frame.names_profile() {
         return named_ring(world, objects, generation, spec, asked, phase);
     }
-    ring_under::<true>(objects, generation, spec, asked, phase)
+    ring_under::<true>(objects, generation, spec, asked, (phase, 0))
 }
 
 #[cold]
@@ -528,9 +519,9 @@ fn named_ring<'a>(
     let (frame, read) = asked;
     let profiles = own.ring_profiles_of(frame.model(), phase, || frame.facts(read, 0, 0));
     if own.key_place_of(profiles) {
-        return ring_under::<false>(objects, generation, spec, asked, phase);
+        return ring_under::<false>(objects, generation, spec, asked, (phase, 0));
     }
-    ring_under::<true>(objects, generation, spec, asked, phase)
+    ring_under::<true>(objects, generation, spec, asked, (phase, 0))
 }
 
 fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
@@ -884,11 +875,25 @@ fn decide_sides(
                         } else {
                             maker
                         };
+                        let (asker, mut maker) = (taken.asker(), maker);
+                        let front = front.for_ticket(asker.ticket, asker.gateway);
+                        let named = || {
+                            let f = || found_by(spec, frame, &read, Phase::Prefill);
+                            sides_named(spec, frame, f).0 == [false; 2]
+                        };
+                        if spec.engine().matches_by_estimate()
+                            && frame.named_worker().is_none_or(|_| named())
+                        {
+                            let m = front.members_of(prefill);
+                            held_tokens =
+                                estimate_held(front, m, (frame, &read, depth), &asker, now);
+                            maker = maker.estimated(held_tokens);
+                        }
                         let three = three.map(|three| {
                             let of = (frame, &read);
                             let ring = keyed
                                 .then(|| {
-                                    let at = Phase::Encode;
+                                    let at = (Phase::Encode, held_tokens);
                                     ring_under::<false>(objects, generation, spec, of, at)
                                 })
                                 .flatten();
@@ -900,20 +905,6 @@ fn decide_sides(
                                 ..three
                             }
                         });
-                        let asker = taken.asker();
-                        let front = front.for_ticket(asker.ticket, asker.gateway);
-                        let maker = if spec.engine().matches_by_estimate()
-                            && frame.named_worker().is_none_or(|_| {
-                                let find = || found_by(spec, frame, &read, Phase::Prefill);
-                                sides_named(spec, frame, find).0 == [false; 2]
-                            }) {
-                            let members = front.members_of(prefill);
-                            held_tokens =
-                                estimate_held(front, members, (frame, &read, depth), &asker, now);
-                            maker.estimated(held_tokens)
-                        } else {
-                            maker
-                        };
                         match (three, frame.named_worker()) {
                             (None, None) => {
                                 let room = Some(&mut said);
@@ -1223,10 +1214,8 @@ pub(crate) fn names_decode(
     };
     let find = || {
         let (read, _) = buffers.read(frame);
-        let facts = RequestFacts {
-            held_tokens,
-            ..frame.facts(&read, 0, 0)
-        };
+        let mut facts = frame.facts(&read, 0, 0);
+        facts.held_tokens = held_tokens;
         spec.engine().binding_position_of(&facts, Phase::Prefill)
     };
     sides_named(spec, frame, find).0[1]
@@ -1277,9 +1266,9 @@ pub(crate) fn decide_decode(
     } = placement;
     let (prefill, prefill_row) = (held_pair.prefill, held_pair.prefill_row);
     let (claimed, issued_micros) = (held_pair.claimed, held_pair.issued_micros);
-    let held_tokens = held_pair.held_tokens;
-    if held_tokens != 0 {
-        HELD_TOKENS.set(held_tokens);
+    let est = held_pair.held_tokens;
+    if est != 0 {
+        HELD_TOKENS.set(est);
     }
     let decode_placing = if held_pair.untold {
         DecodePlacing::RULE_UNTOLD
@@ -1297,8 +1286,7 @@ pub(crate) fn decide_decode(
         }),
         ..Target::default()
     };
-    let over_none =
-        || FrameRequest::new(frame, &read, left, WorkerLists::None).estimated(held_tokens);
+    let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None).estimated(est);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
@@ -1345,7 +1333,7 @@ pub(crate) fn decide_decode(
                         decode_held: decodes.held,
                     };
                     let maker = FrameRequest::new(frame, &read, left, WorkerLists::Pair(pair))
-                        .estimated(held_tokens);
+                        .estimated(est);
                     // The call states its pair's one place again, and the
                     // word asked is the pair's, at its prefill.
                     let ring = lent_ring(

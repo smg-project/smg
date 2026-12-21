@@ -156,11 +156,7 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> RequestMaker
 
     fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
         let mut made = self.made(self.frame.hashes_read(spec));
-        if self.held_tokens != 0 {
-            let facts = &mut made.facts;
-            facts.block_size = facts.block_size_or(spec.block_size());
-            facts.held_tokens = self.held_tokens;
-        }
+        made.facts.held_tokens = self.held_tokens;
         made
     }
 

@@ -5,7 +5,7 @@ use crate::{
     engine::{AdmissionResult, HashSeeds, PromptHashes},
     service::controller::{frame_decision::decide_encode, workers::worker_objects::WorkerObjects},
     store::{EncodeHandoff, EncodeOffer, Signals},
-    worker_host::tests::stored_chain,
+    worker_host::tests::{stored_chain, stored_state_group},
 };
 
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
@@ -584,7 +584,7 @@ fn a_sized_pair_with_a_token_rate_limit_charges_and_books_at_its_estimate() {
       },
       "admissions": {
         "batch": {
-          "rate_limits": [{ "tokens_per_minute": 60000, "burst_s": 60 }],
+          "rate_limits": [{ "shared": true, "mode": "enforce", "tokens_per_minute": 10000, "burst_s": 60 }],
           "load_limits": {
             "prefill": [{ "limit": 16384, "metrics": [{ "name": "sent.uncached_tokens" }] }],
             "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
@@ -610,10 +610,18 @@ fn a_sized_pair_with_a_token_rate_limit_charges_and_books_at_its_estimate() {
     let hand = open(store, GATEWAY);
 
     let mut frame = pair_prompt_of(1, true, None, false);
-    frame.body_tokens = 1_000;
+    frame.body_tokens = 9_000;
     let lease = pair_leased(&bed, frame, false);
     assert_eq!(lease.booked, prefill);
     assert_eq!(booked_on(store), (vec![LEFT, WHOLE], 1));
+
+    let mut second = pair_prompt_of(2, true, None, false);
+    second.body_tokens = 9_000;
+    let refused = pair_answered(&bed, second, false);
+    assert!(
+        matches!(refused, Decision::Shed(ref s) if s.reason == ShedReason::FlowLimit),
+        "token rate debit must block a second request before settlement: {refused:?}"
+    );
 
     let prefill_sent = sent(&lease, proto::Side::Prefill, 0);
     lifecycle::dispatched(store, &hand, &prefill_sent, Instant::now()).expect("the frame reads");
@@ -630,4 +638,213 @@ fn a_sized_pair_with_a_token_rate_limit_charges_and_books_at_its_estimate() {
     };
     completed(store, &hand, &decode_end).expect("the frame reads");
     assert_eq!(swept(store).0[0], 0.0);
+
+    let mut third = pair_prompt_of(3, true, None, false);
+    third.body_tokens = 9_000;
+    let settled = pair_answered(&bed, third, false);
+    assert!(
+        settled.pick().is_some(),
+        "completion settlement must restore token rate room: {settled:?}"
+    );
+}
+
+#[test]
+fn an_unmatched_pair_request_is_declined_not_held_on_a_saturated_limit() {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "profiles": {
+        "p": {
+          "score": [
+            { "least-load": { "mean_prefill_tokens": 64 } },
+            { "prefix-affinity": { "spill": { "uncached_credit": false } } }
+          ],
+          "pick": "best"
+        },
+        "d": { "pick": "round-robin" }
+      },
+      "admissions": {
+        "batch": {
+          "load_limits": {
+            "prefill": [{ "limit": 4096, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+            "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
+          },
+          "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
+          }
+        }
+      },
+      "bindings": [{
+        "match": { "model": "model-http", "uncached_tokens": { "max": 4096 } },
+        "plan": "pd-pair",
+        "profile": { "prefill": "p", "decode": "d" },
+        "admission": "batch"
+      }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let served = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &served, &[]).expect("validates");
+    let (bed, _, _) = pair_holding_head(spec, false);
+
+    let _first = pair_leased(&bed, pair_prompt_of(1, true, None, false), false);
+    assert!(
+        matches!(
+            pair_answered(&bed, pair_prompt_of(2, true, None, false), false),
+            Decision::Queue(_)
+        ),
+        "matched warm request queues on saturated prefill limit"
+    );
+    let cold = pair_answered(&bed, pair_prompt_of(3, false, None, false), false);
+    assert!(
+        matches!(cold, Decision::Shed(_)),
+        "unmatched cold request must be declined, not queued: {cold:?}"
+    );
+}
+
+#[test]
+fn a_pair_frame_of_no_stated_block_size_is_sized_over_a_cache_group() {
+    let spec = pair_sizing_spec("pd-pair", "enforce", 16_384, 32_768);
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(spec).expect("above the unbound start");
+    let add = |name: &str, role: Role| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let prefill = add("p0", Role::Prefill);
+    let _decode = add("d0", Role::Decode);
+    let head: Vec<u64> = (1..=HEAD).collect();
+    assert_eq!(
+        stored_chain(&tables, prefill, 1, &head),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        stored_state_group(&tables, prefill, 2, (1, &head), 4 * BLOCK, &[200]),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+
+    let mut frame = pair_prompt_of(1, true, None, false);
+    frame.facts.as_mut().expect("facts").block_size = 0;
+    let bed = (Arc::clone(&store), objects);
+    let lease = pair_leased(&bed, frame, false);
+    assert_eq!(lease.booked, prefill);
+    let expected_left = f64::from((u32::try_from(PROMPT).expect("prompt") - 200) * BLOCK);
+    assert_eq!(
+        booked_on(&store),
+        (vec![expected_left, WHOLE], 1),
+        "omitted block_size must use spec default for grouped cache lookup"
+    );
+}
+
+#[test]
+fn a_pair_sizing_step_ignores_an_ineligible_cached_prefill() {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "view": { "labels": ["tier=fast"] },
+      "profiles": {
+        "p": {
+          "score": [
+            { "least-load": { "mean_prefill_tokens": 64 } },
+            { "prefix-affinity": { "spill": { "uncached_credit": false } } }
+          ],
+          "pick": "best"
+        },
+        "d": { "pick": "round-robin" }
+      },
+      "admissions": {
+        "batch": {
+          "load_limits": {
+            "prefill": [{ "limit": 16384, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+            "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
+          },
+          "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
+          }
+        }
+      },
+      "bindings": [{
+        "plan": "pd-pair",
+        "labels": ["tier=fast"],
+        "profile": { "prefill": "p", "decode": "d" },
+        "admission": "batch"
+      }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let served = Controller::served_catalog(StageRegistry::builtin())
+        .holding_requests()
+        .holding_labels();
+    let spec = AppliedSpec::validate_in(&document, &served, &[]).expect("validates");
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(spec).expect("above the unbound start");
+    let add = |name: &str, role: Role, fast: bool| {
+        let key = format!("http://{name}:8000");
+        let labels = if fast {
+            [("tier".to_owned(), "fast".to_owned())].into()
+        } else {
+            Default::default()
+        };
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            labels,
+            dp_size: 1,
+            max_running: Some(4),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let cached = add("p0", Role::Prefill, false);
+    let cold = add("p1", Role::Prefill, true);
+    let _decode = add("d0", Role::Decode, true);
+    let head: Vec<u64> = (1..=HEAD).collect();
+    assert_eq!(
+        stored_chain(&tables, cached, 1, &head),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+
+    let bed = (Arc::clone(&store), objects);
+    let lease = pair_leased(&bed, pair_prompt_of(1, true, None, false), false);
+    assert_eq!(lease.booked, cold);
+    assert_eq!(
+        booked_on(&store),
+        (vec![WHOLE, WHOLE], 1),
+        "ineligible cached prefill must not reduce sized booking"
+    );
 }

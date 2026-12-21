@@ -669,3 +669,93 @@ fn an_encode_frame_is_decided_by_the_binding_its_estimate_finds() {
         "decode_again keeps dpart"
     );
 }
+
+#[test]
+fn an_encode_ring_lookup_reads_the_estimated_held_tokens() {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "profiles": {
+        "enc_warm": { "score": ["consistent-hash"], "pick": "best" },
+        "enc_cold": { "score": [{ "consistent-hash": { "prefix_tokens": 256 } }], "pick": "best" },
+        "plain": { "pick": "round-robin" }
+      },
+      "bindings": [
+        {
+          "match": { "model": "model-http", "uncached_tokens": { "max": 4096 } },
+          "plan": "epd",
+          "profile": { "encode": "enc_warm", "prefill": "plain", "decode": "plain" }
+        },
+        {
+          "match": { "model": "model-http" },
+          "plan": "epd",
+          "profile": { "encode": "enc_cold", "prefill": "plain", "decode": "plain" }
+        }
+      ]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a policy document");
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let (bed, _, _) = pair_bed_with_head(spec, true);
+    let (store, objects, _) = &bed;
+    for extra in 1..4 {
+        let key = format!("http://e{extra}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role: Role::Encode,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            encode: EncodeOffer {
+                handoff: EncodeHandoff::Push,
+                producer: true,
+                consumer: false,
+                connector: Some("a".to_owned()),
+                references: false,
+                contract: None,
+            },
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(store, objects, facts);
+    }
+    let placed_for = |id: u8, blocks: u64| {
+        let mut frame = pair_prompt(id, blocks, false, true);
+        frame.encode.as_mut().expect("encode").keys = (0..8)
+            .map(|i| proto::Identity {
+                form: Some(proto::identity::Form::Plain(format!("item-{i}"))),
+            })
+            .collect();
+        let request = Checked::new(frame).expect("checked");
+        let now = Instant::now();
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let (decision, _) = store
+            .deciding(|world| {
+                decide_encode(store, world, objects, &taken, &mut frames, &loads, &own)
+            })
+            .expect("the engine decides");
+        assert!(decision.pick().is_some(), "epd pick: {decision:?}");
+        frames
+            .placement
+            .placed
+            .encoders()
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>()
+    };
+    let short = placed_for(1, 256);
+    let warm = placed_for(2, 512);
+    assert_eq!(
+        warm, short,
+        "warm epd request must lend the same encoder ring as a short request matching enc_warm"
+    );
+}

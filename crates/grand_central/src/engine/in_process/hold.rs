@@ -23,9 +23,8 @@ use super::{
 };
 use crate::{
     engine::{
-        affinity_feed::Feed,
         decision::{
-            Decision, LimitAmount, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION,
+            Decision, LimitAmount, Overlap, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION,
             ADMISSION_CLOSED,
         },
         decision_engine::{DecideOutcome, Request, RequestMaker},
@@ -39,7 +38,7 @@ use crate::{
         },
         lease_events,
         records::DecisionClock,
-        view::{AffinityFacts, Constraints, Phase, RequestFacts},
+        view::{Constraints, Phase, RequestFacts},
     },
     store::GatewayId,
     tracking::lease::{Lease, LeaseId, Side},
@@ -1431,13 +1430,13 @@ pub(super) fn pair_estimate(
     own: Loaded<'_, '_>,
     load_limits: &LoadLimits,
     facts: &RequestFacts<'_>,
-    prefills: &[AffinityFacts],
+    prefills: &overlap::Column,
     cx: &Constraints<'_>,
 ) -> u32 {
     let stated = facts.prompt_size();
     let blocks = facts.blocks(own.document.spec.block_size());
-    let deepest = overlap::deepest(Feed::Column(prefills), cx.places, blocks);
-    load_limits.left(stated, deepest.share().held_of(stated))
+    let share = Overlap::of(prefills.deepest_among(cx.places), true, blocks, false).share();
+    load_limits.left(stated, share.held_of(stated))
 }
 
 pub(super) const PAIR: u8 = FIRST | DECODES;
@@ -1541,51 +1540,47 @@ pub(super) fn sized_unleased(
     run: impl FnOnce(
         Loaded<'_, '_>,
         &mut Request<'_>,
-        &mut dyn FnMut(&RequestFacts<'_>, &[AffinityFacts], &Constraints<'_>) -> Option<Decision>,
+        &mut dyn FnMut(&RequestFacts<'_>, &overlap::Column, &Constraints<'_>) -> Option<Decision>,
     ) -> Decision,
 ) -> Decision {
     let f = &request.facts;
     let word = if let Some(a) = asker.filter(|_| holds && own.document.settles) {
         match admitted::charge_keeping(own, f, a.body_tokens, PAIR, None, Some(a), now) {
-            Ok(word) => Some(word),
-            Err(refused) => return refused,
+            Ok(w) => Some(w),
+            Err(r) => return r,
         }
-    } else if let Some(refused) = admitted::charged_first(own, f, None, asker, now) {
-        return refused;
+    } else if let Some(r) = admitted::charged_first(own, f, None, asker, now) {
+        return r;
     } else {
         None
     };
     let (enforces, holds) = (limits.hold().enforce, holds && asker.is_some());
     let own = if enforces && holds {
         match prepare_ticket(own, limits, f, road, None, asker, now) {
-            Ok(own) => own,
-            Err(decision) => return decision,
+            Ok(o) => o,
+            Err(d) => return d,
         }
     } else {
         own
     };
     let (keeps, who) = (limits.hold().keeps(), holds.then_some(asker).flatten());
     let mut taken = (enforces && !holds).then_some(Step::Go);
-    let take = |f: &RequestFacts<'_>, left| {
-        step_as(own, limits, f, road, None, who, now, keeps, Some(left))
-    };
-    let mut step_fn = |f: &RequestFacts<'_>, p: &[AffinityFacts], cx: &Constraints<'_>| {
+    let take =
+        |f: &RequestFacts<'_>, l| step_as(own, limits, f, road, None, who, now, keeps, Some(l));
+    let mut step_fn = |f: &RequestFacts<'_>, p: &overlap::Column, cx: &Constraints<'_>| {
         once(&mut taken, || take(f, pair_estimate(own, limits, f, p, cx)))
     };
-    let mut decision = run(own, request, &mut step_fn);
-    let step = taken.unwrap_or_else(|| {
-        let whole = limits.left(request.facts.prompt_size(), 0);
-        take(&request.facts, whole)
-    });
-    let booking = match step {
+    let mut d = run(own, request, &mut step_fn);
+    let whole = || take(&request.facts, limits.left(request.facts.prompt_size(), 0));
+    let booking = match taken.unwrap_or_else(whole) {
         Step::Answer(answer) => return answer,
         Step::Go => None,
         Step::Booked(booked) => holds.then_some(booked),
     };
     if let Some(unfiled) = Unfiled::of(booking, word) {
-        unfiled.keep(own, &mut decision);
+        unfiled.keep(own, &mut d);
     }
-    decision
+    d
 }
 
 pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
