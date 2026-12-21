@@ -120,8 +120,9 @@ pub struct CreateMessageRequest {
     pub other: Map<String, Value>,
 }
 
-/// Overwrites an empty (`None`) slot, skipping a dead drop check without
-/// `unsafe`.
+/// Overwrites a heap-free default slot (`String::new()`, `Vec::new()`, or
+/// `None`) that the seen-field bitmask proves has not been written yet,
+/// skipping a dead drop check without `unsafe`.
 #[inline(always)]
 fn write_fresh_field<T>(slot: &mut T, value: T) {
     std::mem::forget(std::mem::replace(slot, value));
@@ -180,77 +181,68 @@ macro_rules! create_message_optional_fields {
 
         const _: () = assert!(CreateMessageField::COUNT <= u32::BITS as usize);
 
+        #[inline(always)]
+        fn mark_seen<E: de::Error>(seen: &mut u32, field: CreateMessageField) -> Result<(), E> {
+            let bit = field.bit();
+            if *seen & bit != 0 {
+                return Err(de::Error::duplicate_field(field.name()));
+            }
+            *seen |= bit;
+            Ok(())
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn missing_required_messages_field<E: de::Error>(seen: u32) -> E {
+            if seen & CreateMessageField::Model.bit() == 0 {
+                de::Error::missing_field("model")
+            } else if seen & CreateMessageField::Messages.bit() == 0 {
+                de::Error::missing_field("messages")
+            } else {
+                de::Error::missing_field("max_tokens")
+            }
+        }
+
         #[inline(never)]
         fn finish_create_message_request_with_optional_fields<'de, A: de::MapAccess<'de>>(
+            req: &mut CreateMessageRequest,
+            mut seen: u32,
             mut field: CreateMessageField,
             mut map: A,
-            mut model: Option<String>,
-            mut messages: Option<Vec<InputMessage>>,
-            mut max_tokens: Option<u32>,
-            mut other: Option<Map<String, Value>>,
-        ) -> Result<CreateMessageRequest, A::Error> {
-            let mut seen: u32 = field.bit();
-            if model.is_some() {
-                seen |= CreateMessageField::Model.bit();
-            }
-            if messages.is_some() {
-                seen |= CreateMessageField::Messages.bit();
-            }
-            if max_tokens.is_some() {
-                seen |= CreateMessageField::MaxTokens.bit();
-            }
-            $( let mut $field = None; )*
+        ) -> Result<u32, A::Error> {
+            seen |= field.bit();
             let mut unknown_key: Option<String> = None;
 
             loop {
                 match field {
                     CreateMessageField::Model => {
-                        write_fresh_field(&mut model, Some(map.next_value()?));
+                        write_fresh_field(&mut req.model, map.next_value()?);
                     }
                     CreateMessageField::Messages => {
-                        write_fresh_field(&mut messages, Some(map.next_value()?));
+                        write_fresh_field(&mut req.messages, map.next_value()?);
                     }
                     CreateMessageField::MaxTokens => {
-                        max_tokens = Some(map.next_value()?);
+                        req.max_tokens = map.next_value_seed(InlineU32Seed::<1>)?;
                     }
                     $(
                         CreateMessageField::$variant => {
-                            write_fresh_field(&mut $field, map.next_value()?);
+                            write_fresh_field(&mut req.$field, map.next_value()?);
                         }
                     )*
                 }
                 loop {
                     let Some(next) = map.next_key_seed(OptionalKeySeed(&mut unknown_key))? else {
-                        let Some(model) = model else {
-                            return Err(de::Error::missing_field("model"));
-                        };
-                        let Some(messages) = messages else {
-                            return Err(de::Error::missing_field("messages"));
-                        };
-                        let Some(max_tokens) = max_tokens else {
-                            return Err(de::Error::missing_field("max_tokens"));
-                        };
-                        return Ok(CreateMessageRequest {
-                            model,
-                            messages,
-                            max_tokens,
-                            $( $field, )*
-                            other: other.unwrap_or_else(Map::new),
-                        });
+                        return Ok(seen);
                     };
                     match next {
                         Some(known) => {
-                            let bit = known.bit();
-                            if seen & bit != 0 {
-                                return Err(de::Error::duplicate_field(known.name()));
-                            }
-                            seen |= bit;
+                            mark_seen(&mut seen, known)?;
                             field = known;
                             break;
                         }
                         None => {
                             insert_unknown_messages_field(
-                                other.get_or_insert_with(Map::new),
+                                &mut req.other,
                                 &mut unknown_key,
                                 &mut map,
                             )?;
@@ -272,16 +264,17 @@ macro_rules! create_message_optional_fields {
             } = req;
         };
 
-        /// Hand-written `Deserialize` for [`CreateMessageRequest`]: parses the
-        /// three required fields directly into the return value, transitions
-        /// once on any optional field, and inserts unknown keys directly into
-        /// `other` without `#[serde(flatten)]`'s `Content` buffer.
+        /// Hand-written `Deserialize` for [`CreateMessageRequest`]: initializes
+        /// a heap-free request in a local slot, fills fields in place via a
+        /// `Visitor<Value = ()>` with a `u32` bitmask, and inserts unknown
+        /// keys directly into `other` without flattening.
         impl<'de> Deserialize<'de> for CreateMessageRequest {
+            #[inline(always)]
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct CreateMessageRequestVisitor;
+                struct CreateMessageRequestVisitor<'a>(&'a mut CreateMessageRequest, &'a mut bool);
 
-                impl<'de> Visitor<'de> for CreateMessageRequestVisitor {
-                    type Value = CreateMessageRequest;
+                impl<'de> Visitor<'de> for CreateMessageRequestVisitor<'_> {
+                    type Value = ();
 
                     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                         formatter.write_str("struct CreateMessageRequest")
@@ -293,11 +286,14 @@ macro_rules! create_message_optional_fields {
                     fn visit_map<A: de::MapAccess<'de>>(
                         self,
                         mut map: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        let mut model: Option<String> = None;
-                        let mut messages: Option<Vec<InputMessage>> = None;
-                        let mut max_tokens: Option<u32> = None;
-                        let mut other: Option<Map<String, Value>> = None;
+                    ) -> Result<(), A::Error> {
+                        const REQUIRED_MASK: u32 = CreateMessageField::Model.bit()
+                            | CreateMessageField::Messages.bit()
+                            | CreateMessageField::MaxTokens.bit();
+
+                        let req = self.0;
+                        let has_extra = self.1;
+                        let mut seen: u32 = 0;
                         let mut unknown_key: Option<String> = None;
 
                         while let Some(field) =
@@ -305,31 +301,28 @@ macro_rules! create_message_optional_fields {
                         {
                             match field {
                                 Some(CreateMessageField::Model) => {
-                                    if model.is_some() {
-                                        return Err(de::Error::duplicate_field("model"));
-                                    }
-                                    write_fresh_field(&mut model, Some(map.next_value()?));
+                                    mark_seen(&mut seen, CreateMessageField::Model)?;
+                                    write_fresh_field(&mut req.model, map.next_value()?);
                                 }
                                 Some(CreateMessageField::Messages) => {
-                                    if messages.is_some() {
-                                        return Err(de::Error::duplicate_field("messages"));
-                                    }
-                                    write_fresh_field(&mut messages, Some(map.next_value()?));
+                                    mark_seen(&mut seen, CreateMessageField::Messages)?;
+                                    write_fresh_field(&mut req.messages, map.next_value()?);
                                 }
                                 Some(CreateMessageField::MaxTokens) => {
-                                    if max_tokens.is_some() {
-                                        return Err(de::Error::duplicate_field("max_tokens"));
-                                    }
-                                    max_tokens = Some(map.next_value()?);
+                                    mark_seen(&mut seen, CreateMessageField::MaxTokens)?;
+                                    req.max_tokens = map.next_value_seed(InlineU32Seed::<0>)?;
                                 }
                                 Some(optional) => {
-                                    return finish_create_message_request_with_optional_fields(
-                                        optional, map, model, messages, max_tokens, other,
-                                    );
+                                    *has_extra = true;
+                                    seen = finish_create_message_request_with_optional_fields(
+                                        req, seen, optional, map,
+                                    )?;
+                                    break;
                                 }
                                 None => {
+                                    *has_extra = true;
                                     insert_unknown_messages_field(
-                                        other.get_or_insert_with(Map::new),
+                                        &mut req.other,
                                         &mut unknown_key,
                                         &mut map,
                                     )?;
@@ -337,26 +330,33 @@ macro_rules! create_message_optional_fields {
                             }
                         }
 
-                        let Some(model) = model else {
-                            return Err(de::Error::missing_field("model"));
-                        };
-                        let Some(messages) = messages else {
-                            return Err(de::Error::missing_field("messages"));
-                        };
-                        let Some(max_tokens) = max_tokens else {
-                            return Err(de::Error::missing_field("max_tokens"));
-                        };
-                        Ok(CreateMessageRequest {
-                            model,
-                            messages,
-                            max_tokens,
-                            $( $field: None, )*
-                            other: other.unwrap_or_else(Map::new),
-                        })
+                        if seen & REQUIRED_MASK != REQUIRED_MASK {
+                            return Err(missing_required_messages_field(seen));
+                        }
+                        Ok(())
                     }
                 }
 
-                deserializer.deserialize_map(CreateMessageRequestVisitor)
+                let mut req = CreateMessageRequest {
+                    model: String::new(),
+                    messages: Vec::new(),
+                    max_tokens: 0,
+                    $( $field: None, )*
+                    other: Map::new(),
+                };
+                let mut has_extra = false;
+                if let Err(err) =
+                    deserializer.deserialize_map(CreateMessageRequestVisitor(&mut req, &mut has_extra))
+                {
+                    // Skip dropping untouched heap-free default slots when only required fields ran.
+                    if !has_extra {
+                        drop(std::mem::take(&mut req.model));
+                        drop(std::mem::take(&mut req.messages));
+                        std::mem::forget(req);
+                    }
+                    return Err(err);
+                }
+                Ok(req)
             }
         }
     };
@@ -380,6 +380,40 @@ create_message_optional_fields! {
     Rid => rid,
     OutputConfig => output_config,
     OutputFormat => output_format,
+}
+
+struct InlineU32Seed<const SLOT: u8>;
+
+impl<'de, const SLOT: u8> de::DeserializeSeed<'de> for InlineU32Seed<SLOT> {
+    type Value = u32;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<u32, D::Error> {
+        d.deserialize_u32(self)
+    }
+}
+
+impl<const SLOT: u8> Visitor<'_> for InlineU32Seed<SLOT> {
+    type Value = u32;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("u32")
+    }
+
+    #[inline(always)]
+    fn visit_u32<E: de::Error>(self, v: u32) -> Result<u32, E> {
+        Ok(v)
+    }
+
+    #[inline(always)]
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<u32, E> {
+        u32::try_from(v).map_err(|_| de::Error::invalid_value(de::Unexpected::Unsigned(v), &self))
+    }
+
+    #[inline]
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<u32, E> {
+        u32::try_from(v).map_err(|_| de::Error::invalid_value(de::Unexpected::Signed(v), &self))
+    }
 }
 
 #[cold]
