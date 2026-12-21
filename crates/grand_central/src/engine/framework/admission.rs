@@ -60,12 +60,11 @@ pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
 pub(crate) use worker::Verdicts;
 
-/// Highest level (full mark). Bands under a reserve use their own bit in [`crossed_for`].
+/// Highest level (full mark). Queues with `limit_percent < 100` use their own bit in [`crossed_for`].
 const CROSSED: u64 = 1;
 /// Held bands seeing this bit must enter the queue without passing any waiting ticket.
 const WAITS: u64 = 1 << BandEntries::LEVELS;
-/// A reserve or a right to evict keeps this bit set for the limits' lifetime, so bands are checked
-/// even when every level is open.
+/// A lowered `limit_percent` or eviction right keeps this bit set so bands are checked even when open.
 const BANDED: u64 = WAITS << 1;
 const BEFORE_COUNT: u64 = BANDED << 1;
 /// Each publication advances the high bits, even a close over an already closed level.

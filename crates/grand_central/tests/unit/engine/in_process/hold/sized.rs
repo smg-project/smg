@@ -821,12 +821,16 @@ async fn a_send_that_states_more_than_its_pick_booked_overloads_its_worker_at_it
 #[tokio::test]
 async fn a_reserve_holds_a_band_at_its_mark_of_the_tokens_left_to_prefill() {
     let queues = json!([
-        { "priority": -11, "size": 8, "timeout_ms": 1000 },
+        {
+            "priority": -11,
+            "size": 8,
+            "timeout_ms": 1000,
+            "limit_percent": 50,
+        },
         {
             "priority": -1,
             "size": 8,
             "timeout_ms": 1000,
-            "reserved_share": 0.5,
         },
     ]);
     let limit = limit_of(4 * PROMPT);
