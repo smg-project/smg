@@ -105,10 +105,7 @@ impl LoadLimits {
         } else {
             self.latch.fetch_and(!WAITS, SeqCst)
         };
-        if self.takes_ends
-            && ((was & WAITS != 0) != any)
-            && self.pools.iter().any(|p| p.sizing.is_some())
-        {
+        if self.sized_ends && ((was & WAITS != 0) != any) {
             self.owes.1.fetch_add(if any { 1 } else { -1 }, SeqCst);
         }
     }
@@ -322,7 +319,7 @@ pub(crate) trait Booked: Copy {
 impl LoadLimits {
     /// Where `steady`, it says yes only of a worker no restate moved inside the reads: a restate
     /// under way holds its sends in neither the tally nor what it states.
-    fn takes(
+    pub(super) fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
@@ -403,7 +400,7 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
-        sizing.any_member(self, asked.0, |m| self.takes(m, pool, asked, steady))
+        sizing.any_member(self, (pool, asked.0, asked.1, steady))
     }
 }
 

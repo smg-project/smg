@@ -522,6 +522,7 @@ impl Since {
             self.moved_by(booked, sent);
         } else {
             self.load.sent.add(sent.0, sent.1);
+            self.mark_sizing_dirty();
         }
     }
 

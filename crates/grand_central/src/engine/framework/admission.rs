@@ -463,8 +463,7 @@ struct PoolRoom {
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
-    /// Only sized ticket orders consult the members. Weak links let a pool
-    /// and its workers go together when their document leaves.
+    /// Only sized ticket orders consult the members; `Since::gone` or `Member::drop` unregisters.
     sizing: Option<Box<Sizing>>,
 }
 
@@ -588,6 +587,7 @@ pub(crate) struct LoadLimits {
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
+    sized_ends: bool,
     /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
     members: [AtomicU32; POOLS],
     floor: u32,
@@ -640,9 +640,8 @@ impl LoadLimits {
             queue_pools |= pool;
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
-                pools[rule.pool].sizing.get_or_insert_with(|| {
-                    Box::new(Sizing::new(hold.entries.levels(), rule.pool, rules))
-                });
+                let s = &mut pools[rule.pool].sizing;
+                s.get_or_insert_with(|| Sizing::of(&hold, rule.pool, rules));
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
@@ -650,7 +649,8 @@ impl LoadLimits {
         let takes_ends = rules
             .iter()
             .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
-        if takes_ends && pools.iter().any(|p| p.sizing.is_some()) {
+        let sized_ends = takes_ends && pools.iter().any(|p| p.sizing.is_some());
+        if sized_ends {
             owes.1.fetch_add(1, SeqCst);
         }
         Self {
@@ -667,6 +667,7 @@ impl LoadLimits {
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             takes_ends,
+            sized_ends,
             members: Default::default(),
             floor,
             hold,
@@ -986,7 +987,7 @@ impl LoadLimits {
 
 impl Drop for LoadLimits {
     fn drop(&mut self) {
-        if self.takes_ends && self.pools.iter().any(|p| p.sizing.is_some()) {
+        if self.sized_ends {
             self.owes.1.fetch_sub(1, SeqCst);
         }
     }
@@ -1652,7 +1653,8 @@ impl Held {
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
                 .map_or(0, |(_, a)| a);
-            load.report_at.store(at, SeqCst);
+            let mut sizing_dirty = load.report_at.swap(at, SeqCst) != at;
+            let prev_if = (member.last_in_flight, load.load_panicked.load(SeqCst));
             let mut try_live = true;
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
@@ -1672,7 +1674,8 @@ impl Held {
             } else {
                 0
             };
-            load.on.less(load.sent.take());
+            let drained = load.sent.take();
+            load.on.less(drained);
             #[cfg(test)]
             tests::look::run_the_look_step();
             let mut is = if ready { 0 } else { NOT_READY };
@@ -1687,6 +1690,7 @@ impl Held {
                 if at < prev_parts.len() {
                     prev_parts[at] = part.map(|(u, c, _)| (u, c));
                 }
+                let prev = (*part, stated.reported.load(SeqCst));
                 *part = rule.part(
                     id,
                     ranks,
@@ -1695,6 +1699,7 @@ impl Held {
                     now_micros,
                     stated,
                 );
+                sizing_dirty |= rule.reads_sends() && (*part, stated.reported.load(SeqCst)) != prev;
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
@@ -1795,13 +1800,18 @@ impl Held {
             }
             let mut cleared = since.restated(was, is);
             drop(turn);
-            since.mark_sizing_dirty();
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
                 cleared |= since.rejudged();
+            }
+            if let Some(sizing) = load_limits.sizing(pool) {
+                let moved = sizing_dirty || drained != (0, 0, 0) || recheck || was != is;
+                if moved || (member.last_in_flight, load.load_panicked.load(SeqCst)) != prev_if {
+                    sizing.refresh_slot(load_limits, since.sizing_slot);
+                }
             }
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
@@ -1873,12 +1883,11 @@ impl Held {
                 load_panicked: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            let sizing_slot = load_limits
-                .sizing(pool)
-                .map_or(sizing::NO_SLOT, |sizing| sizing.register(&load));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
+            let s = load_limits.sizing(pool);
+            let sizing_slot = s.map_or(sizing::NO_SLOT, |s| s.register(&load, unobservable));
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
                 pool,

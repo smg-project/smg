@@ -501,3 +501,51 @@ fn sizing_index_concurrent_picks_releases_restates_and_fits() {
     assert_eq!(room.load_limits.measure(0).room, 1000.0);
     assert!(room.load_limits.fits(of(1000), FIRST));
 }
+
+#[test]
+fn sizing_index_clears_double_count_after_equal_size_went() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_rule = Arc::clone(&tally);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                1000.0,
+                Some(&tally_rule),
+            )]
+        },
+        1,
+    );
+    room.load_limits.waits(true);
+    restated(&room);
+
+    let start = Instant::now();
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let l1 = Lease {
+        issued_micros: room.clock.micros(start),
+        tokens: 100,
+        ..Lease::default()
+    };
+    assert!(room.pick(1, 0, of(100)));
+    tally.dispatched(&l1, &target, Side::Single, 0, || true);
+    room.admitted
+        .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (of(100), None));
+    assert_eq!(room.load_limits.measure(0).room, 900.0);
+
+    let l2 = Lease {
+        issued_micros: room.clock.micros(start),
+        tokens: 400,
+        ..Lease::default()
+    };
+    assert!(room.pick(2, 0, of(400)));
+    tally.dispatched(&l2, &target, Side::Single, 0, || true);
+    assert_eq!(room.load_limits.measure(0).room, 100.0);
+
+    room.admitted
+        .sent_booked(Key::Seed(2), FIRST, (room.ids[0], 0), (of(400), None));
+    assert_eq!(room.load_limits.measure(0).room, 500.0);
+}
