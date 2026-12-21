@@ -386,3 +386,37 @@ fn json_schema_distinguishes_optional_non_null_fields_from_required_nullable_nam
             .contains(&json!("name")));
     }
 }
+
+#[test]
+fn validation_counts_unicode_scalars_and_collects_multi_field_errors() {
+    for (id, ok) in [
+        ("é".repeat(128), true),
+        ("é".repeat(129), false),
+        ("😀".repeat(128), true),
+        ("😀".repeat(129), false),
+    ] {
+        let req: DecisionsRequest = serde_json::from_value(json!({
+            "model": "m",
+            "input": "ok",
+            "safety_identifier": id,
+            "questions": [{"type": "predicate", "instructions": "q"}]
+        }))
+        .unwrap();
+        assert_eq!(req.validate().is_ok(), ok);
+    }
+
+    let mut multi: DecisionsRequest = serde_json::from_value(json!({
+        "model": "m",
+        "safety_identifier": "x".repeat(129),
+        "input": [{"role": "user", "content": [{"type": "input_image", "image_url": "bad"}]}],
+        "questions": [{"type": "predicate", "instructions": "q"}]
+    }))
+    .unwrap();
+    multi.model = "m".repeat(1_048_577);
+    let errs = multi.validate().unwrap_err();
+    let fields = errs.field_errors();
+    assert_eq!(fields["model"][0].code, "length");
+    assert_eq!(fields["safety_identifier"][0].code, "length");
+    assert_eq!(fields["input"][0].code, "invalid_image_url");
+    assert!(!fields.contains_key("questions"));
+}

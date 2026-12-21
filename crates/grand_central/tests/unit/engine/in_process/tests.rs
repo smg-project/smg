@@ -28,16 +28,11 @@ impl InProcess {
 }
 
 thread_local! {
-    static LOOKUPS: Cell<u32> = const { Cell::new(0) };
     static KEEPING_ADMITTED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn looked_up() {
-    LOOKUPS.with(|count| count.set(count.get() + 1));
-}
-
 pub(super) fn lookups() -> u32 {
-    LOOKUPS.with(Cell::get)
+    booked::tests::lookups()
 }
 
 pub(super) fn run_keeping_admitted() {
