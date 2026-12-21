@@ -1,6 +1,6 @@
 //! Direct reads of tagged lists: `ChatCompletionRequest` messages by `role`,
 //! `ResponsesRequest` content parts and reasoning elements by `type`, and
-//! `InputContent`/`DocumentContent` blocks by `type`. While a [`DirectGuard`]
+//! `InputContent`/`DocumentContent`/`ToolResultContent` blocks by `type`. While a [`DirectGuard`]
 //! from [`enter_direct`] is live, object items read straight into their variant
 //! (buffering pre-tag keys) and sequence items read their leading tag directly.
 //! Reads outside a guard use the derived read; both accept and refuse the same
@@ -126,8 +126,7 @@ pub(crate) trait ByKind: Sized {
     fn of_kind<'de, D: Deserializer<'de>>(kind: Self::Kind, rest: D) -> Result<Self, D::Error>;
 }
 
-type Entry<'de> = Option<(Cow<'de, str>, Held<'de>)>;
-type Before<'de> = Vec<Entry<'de>>;
+type Before<'de> = Vec<(Cow<'de, str>, Held<'de>)>;
 
 /// Bounds capacity preallocation from an untrusted `size_hint` at 1 MiB,
 /// matching serde's cautious preallocation cap.
@@ -146,44 +145,38 @@ fn cautious_capacity<T>(hint: Option<usize>) -> usize {
 /// monomorphization.
 trait Pass<'de> {
     const FIT: bool;
-
-    fn next_value<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
-        map: &mut A,
-        seed: V,
+    fn val<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        m: &mut A,
+        s: V,
     ) -> Result<V::Value, A::Error>;
-
     fn of_seq<T: ByKind, A: SeqAccess<'de>>(kind: T::Kind, seq: &mut A) -> Result<T, A::Error>;
 }
 
 struct Outer;
-
 impl<'de> Pass<'de> for Outer {
     const FIT: bool = false;
-
-    fn next_value<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
-        map: &mut A,
-        seed: V,
+    #[inline]
+    fn val<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        m: &mut A,
+        s: V,
     ) -> Result<V::Value, A::Error> {
-        map.next_value_seed(Strict(seed))
+        m.next_value_seed(Strict(s))
     }
-
     fn of_seq<T: ByKind, A: SeqAccess<'de>>(kind: T::Kind, seq: &mut A) -> Result<T, A::Error> {
         T::of_kind(kind, Strict(SeqAccessDeserializer::new(seq)))
     }
 }
 
 struct Nested;
-
 impl<'de> Pass<'de> for Nested {
     const FIT: bool = true;
-
-    fn next_value<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
-        map: &mut A,
-        seed: V,
+    #[inline]
+    fn val<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        m: &mut A,
+        s: V,
     ) -> Result<V::Value, A::Error> {
-        map.next_value_seed(seed)
+        m.next_value_seed(s)
     }
-
     fn of_seq<T: ByKind, A: SeqAccess<'de>>(kind: T::Kind, seq: &mut A) -> Result<T, A::Error> {
         T::of_kind(kind, SeqAccessDeserializer::new(seq))
     }
@@ -216,20 +209,67 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P
 
 struct Item<'a, 'de, T, P = Outer>(&'a mut Before<'de>, PhantomData<(T, P)>);
 
-const MAX_RETAINED_SCRATCH_BYTES: usize = 4096;
+const MAX_RETAINED_SCRATCH_ENTRIES: usize = 4096 / size_of::<(Cow<'static, str>, Held<'static>)>();
 
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> DeserializeSeed<'de> for Item<'_, 'de, T, P> {
     type Value = T;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
         self.0.clear();
-        let out =
-            deserializer.deserialize_newtype_struct(T::KEY, Item::<T, P>(self.0, PhantomData));
-        if self.0.capacity() * size_of::<Entry<'de>>() > MAX_RETAINED_SCRATCH_BYTES {
-            *self.0 = Vec::new();
+        if P::FIT {
+            deserializer.deserialize_newtype_struct(T::KEY, self)
+        } else {
+            deserializer.deserialize_any(self)
         }
-        out
     }
+}
+
+#[cold]
+#[inline(never)]
+fn visit_late_tag_map<'de, T: ByKind, P: Pass<'de>, A: MapAccess<'de>>(
+    buf: &mut Before<'de>,
+    first: Cow<'de, str>,
+    mut map: A,
+) -> Result<T, A::Error> {
+    let out = (|| {
+        let mut slots: [(Cow<'de, str>, Held<'de>); 3] =
+            std::array::from_fn(|_| (Cow::Borrowed(""), Held::Null));
+        let (mut key, mut n) = (Some(first), 0usize);
+        while let Some(k) = key {
+            if k == T::KEY {
+                let before = if n > 3 { &mut buf[..] } else { &mut slots[..n] };
+                let kind = map.next_value_seed(TagSeed::<T::Kind>(PhantomData))?;
+                return T::of_kind(
+                    kind,
+                    MapAccessDeserializer::new(Rest::<_, T, P> {
+                        before,
+                        at: 0,
+                        held: false,
+                        of: PhantomData,
+                        map,
+                    }),
+                );
+            }
+            let entry = (k, map.next_value_seed(Hold)?);
+            if n < 3 {
+                slots[n] = entry;
+            } else {
+                if n == 3 {
+                    let hint = map.size_hint().map(|h| h.saturating_add(3));
+                    buf.reserve_exact(cautious_capacity::<(Cow<'de, str>, Held<'de>)>(hint));
+                    buf.extend(slots.iter_mut().map(std::mem::take));
+                }
+                buf.push(entry);
+            }
+            n += 1;
+            key = map.next_key_seed(KEY)?;
+        }
+        Err(de::Error::missing_field(T::KEY))
+    })();
+    if buf.capacity() > MAX_RETAINED_SCRATCH_ENTRIES {
+        *buf = Vec::new();
+    }
+    out
 }
 
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for Item<'_, 'de, T, P> {
@@ -259,62 +299,23 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for Item<'_, 
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
-        let mut key = map.next_key_seed(Key)?;
-        let mut inline: Option<[Entry<'de>; 3]> = None;
-        let before: &mut [Entry<'de>] = if key.as_deref() == Some(T::KEY) {
-            &mut []
-        } else if key.is_none() {
-            return Err(de::Error::missing_field(T::KEY));
-        } else {
-            let slots = inline.insert([None, None, None]);
-            let mut n = 0usize;
-            loop {
-                match key {
-                    None => return Err(de::Error::missing_field(T::KEY)),
-                    Some(key) if key == T::KEY => break,
-                    Some(key) => {
-                        let entry = Some((key, map.next_value_seed(Hold)?));
-                        if n < slots.len() {
-                            slots[n] = entry;
-                        } else {
-                            if n == slots.len() {
-                                let want = cautious_capacity::<Entry<'de>>(
-                                    map.size_hint().map(|h| h.saturating_add(slots.len())),
-                                );
-                                if self.0.capacity() < want {
-                                    self.0.reserve_exact(want);
-                                }
-                                self.0.extend(slots.iter_mut().map(Option::take));
-                            }
-                            self.0.push(entry);
-                        }
-                        n += 1;
-                    }
-                }
-                key = map.next_key_seed(Key)?;
-            }
-            if n > slots.len() {
-                self.0.as_mut_slice()
-            } else {
-                &mut slots[..n]
-            }
-        };
+        let key = map.next_key_seed(Key::<T>(PhantomData))?;
+        if key.as_deref() != Some(T::KEY) {
+            return match key {
+                Some(first) => visit_late_tag_map::<T, P, _>(self.0, first, map),
+                None => Err(de::Error::missing_field(T::KEY)),
+            };
+        }
         let kind = map.next_value_seed(PhantomData::<T::Kind>)?;
         T::of_kind(
             kind,
-            MapAccessDeserializer::new(Rest::<_, T, P> {
-                before,
-                at: 0,
-                held: false,
-                of: PhantomData,
-                map,
-            }),
+            MapAccessDeserializer::new(FastRest::<_, T, P>(map, PhantomData)),
         )
     }
 }
 
-/// Reads an outer sequence-form kind tag without relaxing `deserialize_identifier`
-/// and with a distinct `Deserializer` type so `Item::visit_map` keeps its
+/// Reads a cold-path kind tag without relaxing `deserialize_identifier` and
+/// with a distinct `Deserializer` type so `Item::visit_map` keeps its
 /// single-caller inline of `T::Kind::deserialize`.
 struct TagSeed<K>(PhantomData<K>);
 
@@ -347,27 +348,33 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for TagOnly<D> {
 }
 
 /// A key of an item, borrowed from the body where it holds no escape.
-pub(crate) struct Key;
+pub(crate) struct Key<T = ()>(PhantomData<T>);
 
-impl<'de> DeserializeSeed<'de> for Key {
+pub(crate) const KEY: Key = Key(PhantomData);
+
+impl<'de, T> DeserializeSeed<'de> for Key<T> {
     type Value = Cow<'de, str>;
 
+    #[inline]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl<'de> Visitor<'de> for Key {
+impl<'de, T> Visitor<'de> for Key<T> {
     type Value = Cow<'de, str>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a string key")
     }
 
+    #[inline]
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
         Ok(Cow::Borrowed(v))
     }
 
+    #[cold]
+    #[inline(never)]
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
         Ok(match v {
             "type" => Cow::Borrowed("type"),
@@ -391,9 +398,33 @@ fn hand_key<'de, K: DeserializeSeed<'de>, E: de::Error>(
     }
 }
 
+/// Fast tag-first map pass with no pre-tag buffer; a second kind key is refused.
+struct FastRest<A, T, P>(A, PhantomData<(T, P)>);
+
+impl<'de, A: MapAccess<'de>, T: ByKind, P: Pass<'de>> MapAccess<'de> for FastRest<A, T, P> {
+    type Error = A::Error;
+
+    #[inline]
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        match self.0.next_key_seed(Key::<T>(PhantomData))? {
+            None => Ok(None),
+            Some(key) if key == T::KEY => Err(de::Error::duplicate_field(T::KEY)),
+            Some(key) => hand_key(seed, key).map(Some),
+        }
+    }
+
+    #[inline]
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        P::val(&mut self.0, seed)
+    }
+}
+
 /// A second kind key is refused as the derived read refuses it.
 struct Rest<'a, 'de, A, T, P> {
-    before: &'a mut [Entry<'de>],
+    before: &'a mut [(Cow<'de, str>, Held<'de>)],
     at: usize,
     held: bool,
     of: PhantomData<(T, P)>,
@@ -407,7 +438,7 @@ impl<'de, A: MapAccess<'de>, T: ByKind, P: Pass<'de>> MapAccess<'de> for Rest<'_
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, A::Error> {
-        if let Some((key, _)) = self.before.get(self.at).and_then(Option::as_ref) {
+        if let Some((key, _)) = self.before.get(self.at) {
             self.held = true;
             return match *key {
                 Cow::Borrowed(key) => seed.deserialize(BorrowedStrDeserializer::new(key)),
@@ -415,7 +446,7 @@ impl<'de, A: MapAccess<'de>, T: ByKind, P: Pass<'de>> MapAccess<'de> for Rest<'_
             }
             .map(Some);
         }
-        match self.map.next_key_seed(Key)? {
+        match self.map.next_key_seed(KEY)? {
             None => Ok(None),
             Some(key) if key == T::KEY => Err(de::Error::duplicate_field(T::KEY)),
             Some(key) => hand_key(seed, key).map(Some),
@@ -424,14 +455,13 @@ impl<'de, A: MapAccess<'de>, T: ByKind, P: Pass<'de>> MapAccess<'de> for Rest<'_
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
         if !self.held {
-            return P::next_value(&mut self.map, seed);
+            return P::val(&mut self.map, seed);
         }
         self.held = false;
         let value = self
             .before
             .get_mut(self.at)
-            .and_then(Option::take)
-            .map(|(_, value)| value);
+            .map(|(_, value)| std::mem::take(value));
         self.at += 1;
         seed.deserialize(Replayed(value.unwrap_or_default(), PhantomData))
     }
@@ -511,7 +541,7 @@ impl<'de> Visitor<'de> for Hold {
         let mut entries = Vec::with_capacity(cautious_capacity::<(Cow<'de, str>, Held<'de>)>(
             map.size_hint(),
         ));
-        while let Some(key) = map.next_key_seed(Key)? {
+        while let Some(key) = map.next_key_seed(KEY)? {
             entries.push((key, map.next_value_seed(Hold)?));
         }
         Ok(Held::Map(entries))
@@ -1806,6 +1836,17 @@ mod tests {
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":"bad","error_code":"unavailable"}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[123],"error_code":"unavailable"}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference"}],"error_code":"unavailable"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference","tool_name":"a"},{"type":"tool_reference"},{"type":"tool_reference","tool_name":"b"}],"error_code":"unavailable","error_message":"down"}}"#,
+            r#"{"type":"document","source":["base64","application/pdf","AA=="]}"#,
+            r#"{"type":"document","source":["text","hello"]}"#,
+            r#"{"type":"document","source":["url","https://example.com/a.pdf"]}"#,
+            r#"{"type":"document","source":["file","file_2"]}"#,
+            r#"{"type":"document","source":["content","doc text"]}"#,
+            r#"{"type":"document","source":[1,"plain"]}"#,
+            r#"{"source":["content",[{"source":["content",[{"text":"leaf","type":"text"}]],"type":"document"}]],"type":"document"}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"ok"},{"text":"late","type":"text"},{"type":"tool_reference","tool_name":"get_weather"},{"type":"document","source":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"leaf"}]}],"type":"content"}}]}"#,
+            r#"{"content":[{"source":{"content":[{"content":[{"text":"leaf","type":"text"}],"tool_use_id":"t2","type":"tool_result"}],"type":"content"},"type":"document"}],"tool_use_id":"t1","type":"tool_result"}"#,
+            r#"{"type":"mcp_tool_result","tool_use_id":"m1","content":[{"type":"document","source":{"content":[{"type":"mcp_tool_result","tool_use_id":"m2","content":[{"type":"text","text":"leaf"}]}],"type":"content"}}]}"#,
             r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":["direct"]}"#,
             r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":["code_execution_20250825","t1"]}"#,
             r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":[1,"x",{"a":2}]}"#,
@@ -1864,6 +1905,16 @@ mod tests {
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":null,"extra":null}}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{}}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":0}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference","tool_name":"a"},{"type":"tool_reference"},"\udc00"],"error_code":"unavailable"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[["tool_reference","a",null,null,"extra","\udc00"]],"error_code":"unavailable"}}"#,
+            r#"{"type":"document","source":[]}"#,
+            r#"{"type":"document","source":["unknown","x"]}"#,
+            r#"{"type":"document","source":["base64","application/pdf"]}"#,
+            r#"{"type":"document","source":["base64","application/pdf","AA==","extra"]}"#,
+            r#"{"type":"document","source":["text","hello","\udc00"]}"#,
+            r#"{"type":"document","source":["content","doc text","extra"]}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"unknown"}]}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"text":"a","type":"text","type":"text"}]}"#,
         ];
         let read = |block: &str, direct_road: bool| {
             let body = format!(
@@ -1895,6 +1946,31 @@ mod tests {
             assert_eq!(direct.is_ok(), derived.is_ok(), "{block}");
         }
         assert!(misplaced.is_empty(), "in the wrong list: {misplaced:#?}");
+
+        let drained_body = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference","tool_name":"a"},{"type":"tool_reference"},{"type":"tool_reference","tool_name":"b"}],"error_code":"unavailable","error_message":"down"}}]}]}"#;
+        let drained = direct::<CreateMessageRequest, _>(|| {
+            serde_json::from_str::<CreateMessageRequest>(drained_body)
+        })
+        .expect("draining valid-invalid-valid tool_references preserves error fallback");
+        assert!(matches!(
+            &drained.messages[0].content,
+            crate::messages::InputContent::Blocks(blocks)
+                if matches!(
+                    blocks.as_slice(),
+                    [crate::messages::InputContentBlock::ToolSearchToolResult(
+                        crate::messages::ToolSearchToolResultBlock {
+                            content: crate::messages::ToolSearchToolResultContent::Error(
+                                crate::messages::ToolSearchToolResultError {
+                                    error_type,
+                                    error_code: crate::messages::ToolSearchToolResultErrorCode::Unavailable,
+                                    error_message: Some(msg),
+                                }
+                            ),
+                            ..
+                        }
+                    )] if error_type == "tool_search_tool_result_error" && msg == "down"
+                )
+        ));
     }
 
     /// Through `ValidatedJson`, accepted and refused `InputContentBlock` bodies
@@ -2517,9 +2593,7 @@ mod tests {
                 .expect("small pre-tag block parses");
             assert!(matches!(block, InputContentBlock::Text(_)));
             assert!(
-                before.capacity() > 0
-                    && before.capacity() * size_of::<super::Entry<'_>>()
-                        <= super::MAX_RETAINED_SCRATCH_BYTES
+                before.capacity() > 0 && before.capacity() <= super::MAX_RETAINED_SCRATCH_ENTRIES
             );
 
             let block = super::Item::<InputContentBlock, super::Outer>(&mut before, PhantomData)
