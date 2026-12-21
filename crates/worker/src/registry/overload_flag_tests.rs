@@ -268,109 +268,11 @@ fn register_and_replace_install_entering_overload_under_lock() {
 fn register_replace_and_remove_do_not_call_worker_is_overloaded_without_runtime() {
     use std::sync::atomic::AtomicUsize;
 
-    use crate::{
-        connection::engine::EngineConnection,
-        health::resilience::ResolvedResilience,
-        identity::{error::WorkerResult, metadata::WorkerMetadata},
-    };
-
-    #[derive(Debug)]
-    struct CountingOverloadWorker {
-        inner: Arc<dyn Worker>,
-        reads: Arc<AtomicUsize>,
-    }
-
-    #[async_trait::async_trait]
-    impl Worker for CountingOverloadWorker {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn url(&self) -> &str {
-            self.inner.url()
-        }
-        fn api_key(&self) -> Option<&String> {
-            self.inner.api_key()
-        }
-        fn worker_type(&self) -> &WorkerType {
-            self.inner.worker_type()
-        }
-        fn connection_mode(&self) -> &ConnectionMode {
-            self.inner.connection_mode()
-        }
-        fn status(&self) -> WorkerStatus {
-            self.inner.status()
-        }
-        fn set_status(&self, status: WorkerStatus) {
-            self.inner.set_status(status);
-        }
-        fn load(&self) -> usize {
-            self.inner.load()
-        }
-        fn increment_load(&self) {
-            self.inner.increment_load();
-        }
-        fn decrement_load(&self) {
-            self.inner.decrement_load();
-        }
-        fn routing_key_load(&self) -> usize {
-            self.inner.routing_key_load()
-        }
-        fn routing_key_inflight(&self, routing_key: &str) -> usize {
-            self.inner.routing_key_inflight(routing_key)
-        }
-        fn increment_routing_key_load(&self, routing_key: &str) {
-            self.inner.increment_routing_key_load(routing_key);
-        }
-        fn decrement_routing_key_load(&self, routing_key: &str) {
-            self.inner.decrement_routing_key_load(routing_key);
-        }
-        fn processed_requests(&self) -> usize {
-            self.inner.processed_requests()
-        }
-        fn increment_processed(&self) {
-            self.inner.increment_processed();
-        }
-        fn metadata(&self) -> &WorkerMetadata {
-            self.inner.metadata()
-        }
-        fn circuit_breaker_state(&self) -> CircuitState {
-            self.inner.circuit_breaker_state()
-        }
-        fn circuit_breaker_can_execute(&self) -> bool {
-            self.inner.circuit_breaker_can_execute()
-        }
-        fn record_circuit_breaker_outcome(&self, success: bool) {
-            self.inner.record_circuit_breaker_outcome(success);
-        }
-        fn resilience(&self) -> &ResolvedResilience {
-            self.inner.resilience()
-        }
-        fn http_client(&self) -> Arc<reqwest::Client> {
-            self.inner.http_client()
-        }
-        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
-            self.inner.http_client_handle_if_initialized()
-        }
-        async fn check_health_async(&self) -> WorkerResult<()> {
-            self.inner.check_health_async().await
-        }
-        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
-            self.inner.engine_connection().await
-        }
-        fn is_overloaded(&self) -> bool {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-    }
+    use crate::test_support::counting_overload_reads;
 
     let registry = WorkerRegistry::new();
     let reads = Arc::new(AtomicUsize::new(0));
-    let wrap = |url: &str| -> Arc<dyn Worker> {
-        Arc::new(CountingOverloadWorker {
-            inner: ready_worker(url, "m"),
-            reads: Arc::clone(&reads),
-        })
-    };
+    let wrap = |url: &str| counting_overload_reads(ready_worker(url, "m"), Arc::clone(&reads));
 
     let id = registry
         .register(wrap("http://127.0.0.1:9735"))
@@ -384,4 +286,38 @@ fn register_replace_and_remove_do_not_call_worker_is_overloaded_without_runtime(
 
     assert!(registry.remove(&id).is_some());
     assert_eq!(reads.load(Ordering::Relaxed), 0, "remove read veto");
+}
+
+#[test]
+fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::test_support::count_worker_reads;
+
+    let registry = WorkerRegistry::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let pre_seeded = |url: &str| {
+        let worker = ready_worker(url, "m");
+        worker
+            .runtime_state()
+            .expect("runtime")
+            .set_overloaded(true);
+        count_worker_reads(worker, Arc::clone(&reads))
+    };
+
+    let id = registry
+        .register(pre_seeded("http://127.0.0.1:9736"))
+        .expect("registers");
+    assert_eq!(registry.overloaded_worker_count("m"), 1);
+    assert!(registry.remove(&id).is_some());
+    assert_eq!(registry.overloaded_worker_count("m"), 0);
+    assert!(!registry.model_overloaded.contains_key("m"));
+
+    registry
+        .register(pre_seeded("http://127.0.0.1:9737"))
+        .expect("registers");
+    assert_eq!(registry.overloaded_worker_count("m"), 1);
+    registry.register_or_replace(ready_worker("http://127.0.0.1:9737", "m"));
+    assert_eq!(registry.overloaded_worker_count("m"), 0);
+    assert!(!registry.model_overloaded.contains_key("m"));
 }
