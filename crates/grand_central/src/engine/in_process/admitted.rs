@@ -21,7 +21,7 @@ use super::{
     pair::{self, PairLists},
     request::PlaceRequest,
     short_eq::eq as str_eq,
-    tickets::{Rooms, TRUED_UP},
+    tickets::{Rooms, Wake, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::{
@@ -29,8 +29,8 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                self, booked::Reopened, AdmissionCount, AdmissionLoadLimitUse, Admitted,
-                LoadLimits, Verdicts, DECODES, ENCODERS, FIRST,
+                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts,
+                DECODES, ENCODERS, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
@@ -326,10 +326,17 @@ impl<'d> Loaded<'_, 'd> {
         if admitted.refresh(&self.clock, now) {
             self.object.tickets.reported(self.document, now);
         }
-        if limits.needs_unobservable_recheck()
-            && (admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed())
-        {
-            self.object.tickets.reported(self.document, now);
+        if limits.needs_unobservable_recheck() {
+            let wake = admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed();
+            let withheld = limits.set_unobservable_withheld(false);
+            if wake {
+                self.object.tickets.reported(self.document, now);
+            } else if withheld && limits.has_waiters() {
+                let on = (limits, limits.model());
+                self.object
+                    .tickets
+                    .wake_one(on, Wake::Checked, self.document, now);
+            }
         }
         Some((admitted, limits))
     }
@@ -1060,10 +1067,10 @@ impl InProcess {
         document: &InForce,
         room: &Arc<LoadLimits>,
         model: &str,
-        members: Option<Reopened>,
+        refresh: Wake,
     ) {
         let now = tokio::time::Instant::now().into_std();
-        let wake = || self.tickets.wake_one((room, model), members, document, now);
+        let wake = || self.tickets.wake_one((room, model), refresh, document, now);
         pair::keeping_turns(document.spec.engine(), wake);
     }
 }

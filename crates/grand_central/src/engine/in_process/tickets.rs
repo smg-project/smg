@@ -213,6 +213,13 @@ impl<P: Deref<Target: Room>> Room for P {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Wake {
+    Full,
+    Keyed(Reopened),
+    Checked,
+}
+
 struct Handed<'r> {
     room: &'r LoadLimits,
     left: Cell<bool>,
@@ -230,7 +237,7 @@ impl Room for Handed<'_> {
                 (self.entries().level_of(b), self.entries().sizes(b))
             });
             let u = Under { part, level };
-            return (!sized || (self.room.candidate_with(u, Some(v)) && self.room.fits(u, pools)))
+            return (!sized || self.room.fits_with(u, pools, Some(v)))
                 && self.room.book_with(u, pools, Some(v));
         }
         let booked = self.left.get() && Room::book(self.room, part, pools, band);
@@ -244,8 +251,11 @@ impl Room for Handed<'_> {
         if let Some(v) = self.verified {
             let level = self.entries().level_of(band);
             let u = Under { part, level };
-            return self.room.candidate_with(u, Some(v))
-                && (!self.entries().sizes(band) || self.room.fits(u, pools));
+            return if self.entries().sizes(band) {
+                self.room.fits_with(u, pools, Some(v))
+            } else {
+                self.room.candidate_with(u, Some(v))
+            };
         }
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
@@ -281,7 +291,11 @@ impl Room for Handed<'_> {
     }
 
     fn unbooking_closed(&self) -> bool {
-        Room::unbooking_closed(self.room)
+        if self.verified.is_some() {
+            LoadLimits::unbooking_closed(self.room)
+        } else {
+            Room::unbooking_closed(self.room)
+        }
     }
 
     fn unstaffed(&self) -> bool {
@@ -3390,12 +3404,12 @@ impl Tickets {
     }
 
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
-    /// When `members` is `Some`, revalidates only its pool-0 key and excludes other unobservable
-    /// members' cached capacity while turns are out, deferring ambiguous grants and seeks.
+    /// `Wake::Keyed` revalidates only its pool-0 key and excludes other unobservable members'
+    /// cached capacity until reconciliation; `Wake::Checked` reuses a prior check.
     pub(crate) fn wake_one(
         &self,
         (room, model): (&Arc<LoadLimits>, &str),
-        members: Option<Reopened>,
+        refresh: Wake,
         rooms: &impl Rooms,
         at: Instant,
     ) {
@@ -3413,10 +3427,14 @@ impl Tickets {
             let admission = room.name();
             let mut has_waiting = file.order_has_waiting(admission, model);
             let mut verified = Verified::default();
-            if has_waiting && room.needs_unobservable_recheck() {
-                file.unlocked(|| match members {
-                    Some(m) => verified = rooms.refresh_unobservable_member(room, m),
-                    None => rooms.refresh_unobservable_limits(room),
+            let need_refresh = match refresh {
+                Wake::Checked => room.unobservable_partial(),
+                _ => room.needs_unobservable_recheck(),
+            };
+            if has_waiting && need_refresh {
+                file.unlocked(|| match refresh {
+                    Wake::Keyed(m) => verified = rooms.refresh_unobservable_member(room, m),
+                    Wake::Full | Wake::Checked => rooms.refresh_unobservable_limits(room),
                 });
                 if under != file.under || !room.has_waiters() {
                     return;
@@ -3428,18 +3446,32 @@ impl Tickets {
                 return;
             }
             let ages = room.entries().ages();
-            if members.is_some() && room.needs_unobservable_recheck() {
+            let was_partial = matches!(refresh, Wake::Keyed(_)) && room.unobservable_partial();
+            let wake_and_defer = |file: &mut File, r: &dyn Room| {
+                file.wake(admission, model, r, ages, under, at);
+                file.deferred_for(admission, model, &**room, under, at)
+                    .map(|id| DeferredSeek(id, under, Arc::clone(room)))
+            };
+            if was_partial {
                 let handed = Handed {
                     room,
                     left: Cell::new(true),
                     verified: Some(&verified),
                 };
-                file.wake(admission, model, &handed, ages, under, at);
-                None
+                let mut deferred = wake_and_defer(&mut file, &handed);
+                let skipped = deferred.is_none()
+                    && file
+                        .deferred_for(admission, model, &handed, under, at)
+                        .is_some();
+                if (verified.1.get() || skipped) && file.order_has_waiting(admission, model) {
+                    let _ = room.set_unobservable_withheld(true);
+                    if !room.unobservable_partial() && room.set_unobservable_withheld(false) {
+                        deferred = wake_and_defer(&mut file, &**room);
+                    }
+                }
+                deferred
             } else {
-                file.wake(admission, model, &**room, ages, under, at);
-                file.deferred_for(admission, model, &**room, under, at)
-                    .map(|id| DeferredSeek(id, under, Arc::clone(room)))
+                wake_and_defer(&mut file, &**room)
             }
         };
         self.seek_deferred(deferred, at);
@@ -3638,6 +3670,7 @@ impl Rooms for InForce {
         }
         if let Some(admitted) = self.spec.engine().admitted() {
             let _ = admitted.recheck_unobservable_in_flight(room);
+            let _ = room.set_unobservable_withheld(false);
         }
     }
 

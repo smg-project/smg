@@ -17,7 +17,7 @@ use super::{
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, Asked, Tickets},
+    tickets::{self, Asked, Tickets, Wake},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -204,7 +204,7 @@ impl Booking<'_> {
         );
         if reopened.woke && self.load_limits.has_waiters() {
             let l = self.load_limits;
-            own.wake_one(own.document, l, l.model(), Some(reopened));
+            own.wake_one(own.document, l, l.model(), Wake::Keyed(reopened));
         }
     }
 
@@ -220,8 +220,8 @@ impl Booking<'_> {
     fn end_turn(mut self, own: Loaded<'_, '_>, reopened: Reopened) {
         if self.turn.is_none() {
             if reopened.woke && self.load_limits.has_waiters() {
-                let model = self.load_limits.model();
-                own.wake_one(own.document, self.load_limits, model, Some(reopened));
+                let l = self.load_limits;
+                own.wake_one(own.document, l, l.model(), Wake::Keyed(reopened));
             }
             return self.finish_paid(false);
         }
@@ -236,7 +236,8 @@ impl Booking<'_> {
             held: false,
         };
         if let Some(admitted) = admitted {
-            reopened |= admitted.recheck_unobservable_in_flight(load_limits);
+            reopened |= admitted.recheck_unobservable_in_flight(load_limits)
+                | load_limits.set_unobservable_withheld(false);
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
         let Some(model) = self.turn.take() else {
@@ -244,11 +245,12 @@ impl Booking<'_> {
         };
         let released = load_limits.unbook_quiet(self.pools);
         if let Some(admitted) = admitted {
-            reopened |= admitted.recheck_unobservable_in_flight(load_limits);
+            reopened |= admitted.recheck_unobservable_in_flight(load_limits)
+                | load_limits.set_unobservable_withheld(false);
         }
         let lifted = hold.finish();
         if (released || lifted || reopened) && load_limits.has_waiters() {
-            own.wake_one(own.document, load_limits, &model, None);
+            own.wake_one(own.document, load_limits, &model, Wake::Full);
         }
         self.finish_paid(false);
     }

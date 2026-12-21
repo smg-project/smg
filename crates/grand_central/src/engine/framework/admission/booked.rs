@@ -2,6 +2,7 @@
 //! part on the picked workers before any turn is given back.
 
 use std::{
+    cell::Cell,
     collections::hash_map::{Entry, OccupiedEntry},
     sync::{
         atomic::{
@@ -168,7 +169,7 @@ impl LoadLimits {
         let level = part.level();
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
-        let mut stands = true;
+        let (mut stands, mut raw) = (true, true);
         for (pool, room) in self.pools.iter().enumerate() {
             let bit = 1 << pool;
             if enforced & bit == 0 {
@@ -182,8 +183,12 @@ impl LoadLimits {
             #[cfg(test)]
             super::tests::run_the_set_step();
             let unbooking = self.unbooking_closed();
-            let free = self.available_free(pool, level, i64::from(out), v);
-            stands &= !unbooking && free > i64::from(out);
+            let (avail, full) = self.available_free(pool, level, v);
+            raw &= !unbooking && full > i64::from(out);
+            stands &= !unbooking && avail > i64::from(out);
+        }
+        if raw && !stands {
+            self.note_withheld(v);
         }
         if stands && self.before_count() {
             stands = self.first.take(self.number);
@@ -216,40 +221,66 @@ impl LoadLimits {
         }
         let level = part.level();
         let enforced = self.enforced_queue_pools();
-        self.pools.iter().enumerate().all(|(pool, room)| {
+        let (mut stands, mut raw) = (true, true);
+        for (pool, room) in self.pools.iter().enumerate() {
             if enforced & (1 << pool) == 0 {
-                return true;
+                continue;
             }
-            let out = room.turns_out.load(SeqCst);
+            let out = i64::from(room.turns_out.load(SeqCst));
             if self.unbooking_closed() {
                 return false;
             }
-            self.available_free(pool, level, i64::from(out), v) > i64::from(out)
-        })
+            let (avail, full) = self.available_free(pool, level, v);
+            raw &= full > out;
+            stands &= avail > out;
+        }
+        if raw && !stands {
+            self.note_withheld(v);
+        }
+        stands
     }
 
     #[inline(always)]
-    fn available_free(&self, pool: usize, level: usize, out: i64, v: Option<&Verified>) -> i64 {
+    fn note_withheld(&self, v: Option<&Verified>) {
+        if let Some(v) = v {
+            v.1.set(true);
+        } else if self.has_waiters() {
+            let _ = self.set_unobservable_withheld(true);
+        }
+    }
+
+    #[inline(always)]
+    fn available_free(&self, pool: usize, level: usize, v: Option<&Verified>) -> (i64, i64) {
         let slot = self.pools[pool].free.get(level);
         let read = || i64::from(slot.map_or(0, |f| f.load(SeqCst)));
-        if pool != 0 || out <= 0 || (v.is_none() && !self.unobservable_partial.load(SeqCst)) {
-            return read();
+        if pool != 0 {
+            let free = read();
+            return (free, free);
+        }
+        if v.is_none() {
+            let g0 = self.unobservable_partial.load(SeqCst);
+            #[cfg(test)]
+            tests::run_the_partial_read_step();
+            if g0 & 1 == 0 {
+                let free = read();
+                if self.unobservable_partial.load(SeqCst) == g0 {
+                    return (free, free);
+                }
+            }
         }
         let u_slot = self.unobservable_free.get(level);
         let read_u = || i64::from(u_slot.map_or(0, |f| f.load(SeqCst)));
         let (before, free) = (read_u(), read());
         let unobs = before.max(read_u()).max(0);
         if unobs == 0 {
-            return free;
+            return (free, free);
         }
         let v_free = v.and_then(|v| v.0.as_ref()).map_or(0, |(s, checked)| {
             let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
-            let alive = w & RETIRED == 0;
-            let open = alive && has_room(*checked & q, level) && has_room(w & q, level);
+            let open = w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level);
             i64::from(open && s.unobservable)
         });
-        let unver = (unobs - v_free).max(0);
-        (free - unver).max(v_free).min(free)
+        ((free - (unobs - v_free).max(0)).max(v_free).min(free), free)
     }
 
     /// Ends a turn on the pools of `pools`: the request's placing call
@@ -450,8 +481,13 @@ impl LoadLimits {
 
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
+        self.fits_with(part, pools, None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn fits_with(&self, part: impl Booked, pools: u8, v: Option<&Verified>) -> bool {
         let on = pools & self.enforced_queue_pools();
-        self.candidate(part)
+        self.candidate_with(part, v)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
                 .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))
@@ -526,7 +562,7 @@ impl Reopened {
 
 /// Pool-0 member checked by a keyed unobservable refresh; excludes other unobservable members.
 #[derive(Default)]
-pub(crate) struct Verified(pub(super) Option<(Arc<Since>, u64)>);
+pub(crate) struct Verified(pub(super) Option<(Arc<Since>, u64)>, pub(crate) Cell<bool>);
 
 /// One request whose part stands on the workers that its placing call
 /// picked: the member it stands on in each pool, the pools where it still

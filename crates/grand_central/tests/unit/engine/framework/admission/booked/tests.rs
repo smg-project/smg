@@ -1,16 +1,36 @@
 //! Booking and token charge counts for the hold and rate limit tests.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::{atomic::Ordering::SeqCst, Arc},
 };
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Bookings, Part, Standing, SHARDS};
+use super::{Admitted, Bookings, Part, Reopened, Standing, WorkerId, SHARDS};
 
 thread_local! {
     static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+    static PARTIAL_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn at_the_partial_read(step: impl FnOnce() + 'static) {
+    PARTIAL_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_partial_read_step() {
+    if let Some(step) = PARTIAL_READ.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+pub(crate) fn reopened_for_test(id: WorkerId, rank: u16) -> Reopened {
+    Reopened {
+        id,
+        rank,
+        has_first: true,
+        woke: true,
+    }
 }
 
 pub(super) fn looked_up() {
