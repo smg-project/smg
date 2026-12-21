@@ -1687,3 +1687,63 @@ fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
         1
     );
 }
+
+#[test]
+fn from_workers_and_by_worker_type_cover_stack_and_heap_tiers() {
+    use crate::test_support::without_runtime_state;
+
+    let part_of = |worker_type| match worker_type {
+        WorkerType::Regular => 0,
+        WorkerType::Prefill => 1,
+        WorkerType::Decode => 2,
+        WorkerType::Encode => 3,
+    };
+    for size in [70usize, 520] {
+        let mut workers: Vec<Arc<dyn Worker>> = (0..size)
+            .map(|i| {
+                let wt = if i % 4 == 0 {
+                    WorkerType::Prefill
+                } else {
+                    WorkerType::Regular
+                };
+                let w: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new(format!("http://tier-{size}-{i}:8000"))
+                        .worker_type(wt)
+                        .health_config(no_health_check())
+                        .build(),
+                );
+                w.set_status(WorkerStatus::Ready);
+                w
+            })
+            .collect();
+        let all = PoolRoutingSummary::from_workers(&workers).expect("all basic");
+        assert_eq!(all.len(), size);
+        assert!(all.all_available());
+        drop(all);
+
+        let [regs, prefs, decs, encs] = PoolRoutingSummary::by_worker_type(&workers, part_of);
+        let pref_count = size.div_ceil(4);
+        assert_eq!(regs.as_ref().map(|s| s.len()), Some(size - pref_count));
+        assert_eq!(prefs.as_ref().map(|s| s.len()), Some(pref_count));
+        assert!(decs.is_none() && encs.is_none());
+        drop((regs, prefs));
+
+        // Tail custom worker rejects its part (and whole from_workers) without attaching earlier workers.
+        let tail = Arc::clone(&workers[size - 1]);
+        workers[size - 1] = without_runtime_state(tail);
+        assert!(PoolRoutingSummary::from_workers(&workers).is_none());
+        let first_rt = workers[0].runtime_state().expect("first runtime");
+        assert_eq!(first_rt.live_routing_summary_count(), 0);
+        let [regs, prefs, _, _] = PoolRoutingSummary::by_worker_type(&workers, part_of);
+        assert!(regs.is_none(), "part with tail custom worker returns None");
+        assert_eq!(prefs.as_ref().map(|s| s.len()), Some(pref_count));
+        assert_eq!(first_rt.live_routing_summary_count(), 1);
+        assert_eq!(
+            workers[1]
+                .runtime_state()
+                .expect("reg runtime")
+                .live_routing_summary_count(),
+            0
+        );
+    }
+}

@@ -76,6 +76,19 @@ impl Generation for Members {
         Some(Self::uninitialized(Arc::clone(members)))
     }
 
+    fn of_single_model_fleet(
+        sole: &Arc<Self>,
+        _: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            members: Arc::clone(&sole.members),
+            #[cfg(feature = "in-process")]
+            summaries: sole.summaries.clone(),
+            #[cfg(feature = "in-process")]
+            by_role: OnceLock::new(),
+        }))
+    }
+
     fn again(&self) -> Self {
         Self {
             members: Arc::clone(&self.members),

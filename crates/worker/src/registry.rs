@@ -180,6 +180,20 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         None
     }
 
+    /// Build the fleet value from `sole` when every registered worker belongs to one indexed model.
+    /// Return `None` to fall back to [`Self::of_fleet`] / [`Self::of`]; runs under the fleet
+    /// publication guard: take no blocking lock and call nothing of the registry.
+    fn of_single_model_fleet(
+        sole: &Arc<Self>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Arc<Self>>
+    where
+        Self: Sized,
+    {
+        let _ = (sole, aliases);
+        None
+    }
+
     /// Build a replacement for [`WorkerRegistry::publish_again`] over unchanged members and cards.
     /// Called under the same guard rules as [`Self::of`].
     ///
@@ -300,6 +314,7 @@ struct FleetUpdate {
     batch: Option<ThreadId>,
     changed: bool,
     cards_changed: bool,
+    cards_in_flight: usize,
     shown: FxHashSet<String>,
     events: Vec<MonitorEvent>,
     held_aliases: Vec<String>,
@@ -2096,6 +2111,16 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.models() == models {
             return false;
         }
+        struct CardRefreshGuard<'a, G: Generation>(&'a WorkerRegistry<G>, bool);
+        impl<G: Generation> Drop for CardRefreshGuard<'_, G> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let mut update = self.0.global_routing_update.lock();
+                    update.cards_in_flight = update.cards_in_flight.saturating_sub(1);
+                }
+            }
+        }
+        let mut refresh_guard = CardRefreshGuard(self, false);
         let empty = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
@@ -2106,7 +2131,9 @@ impl<G: Generation> WorkerRegistry<G> {
             let mut publication = self.global_routing_update.lock();
             worker.set_models(models);
             publication.cards_changed = true;
+            publication.cards_in_flight += 1;
             drop(publication);
+            refresh_guard.1 = true;
             worker
                 .is_overloaded()
                 .then(|| self.update_overload_counts(&mut edge, worker, true))
@@ -2125,7 +2152,10 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         drop(previous);
-        self.publish_global(self.global_routing_update.lock());
+        let mut update = self.global_routing_update.lock();
+        update.cards_in_flight = update.cards_in_flight.saturating_sub(1);
+        refresh_guard.1 = false;
+        self.publish_global(update);
         true
     }
 
@@ -2716,25 +2746,63 @@ impl<G: Generation> WorkerRegistry<G> {
         drop(previous);
     }
 
+    fn sole_model_generation(&self, update: &FleetUpdate, member_count: usize) -> Option<Arc<G>> {
+        if update.cards_in_flight > 0 || member_count == 0 || update.shown.len() != 1 {
+            return None;
+        }
+        let model_id = update.shown.iter().next()?;
+        let sole = self
+            .model_index
+            .get(model_id)
+            .map(|entry| Arc::clone(&entry))?;
+        (sole.members().len() == member_count).then_some(sole)
+    }
+
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
-        let members = if update.changed {
-            self.workers
-                .iter()
-                .map(|entry| Arc::clone(entry.value()))
-                .collect()
+        let sole = if update.cards_changed {
+            None
         } else {
-            Arc::clone(self.global_routing_snapshot.load().members())
+            self.sole_model_generation(&update, self.workers.len())
+                .filter(|sole| {
+                    update.changed
+                        || Arc::ptr_eq(
+                            sole.members(),
+                            self.global_routing_snapshot.load().members(),
+                        )
+                })
         };
-        update.shown = models_shown_by(&members);
+        let (sole, members) = if let Some(sole) = sole {
+            let members = Arc::clone(sole.members());
+            (Some(sole), members)
+        } else {
+            let members: Arc<[Arc<dyn Worker>]> = if update.changed {
+                self.workers
+                    .iter()
+                    .map(|entry| Arc::clone(entry.value()))
+                    .collect()
+            } else {
+                Arc::clone(self.global_routing_snapshot.load().members())
+            };
+            update.shown = models_shown_by(&members);
+            let sole = self
+                .sole_model_generation(&update, members.len())
+                .filter(|sole| update.changed || Arc::ptr_eq(sole.members(), &members));
+            (sole, members)
+        };
         let models = update.shown.len();
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
         // `model_count` is never told fewer models than the fleet shows.
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
-        let next = match G::of_fleet(&members, || self.active_aliases(&update)) {
-            Some(generation) => generation,
-            None => G::of(members),
-        };
-        let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        let next = sole
+            .as_ref()
+            .and_then(|sole| G::of_single_model_fleet(sole, || self.active_aliases(&update)))
+            .unwrap_or_else(|| {
+                Arc::new(
+                    G::of_fleet(&members, || self.active_aliases(&update))
+                        .unwrap_or_else(|| G::of(members)),
+                )
+            });
+        let previous = self.global_routing_snapshot.swap(next);
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(&mut update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);

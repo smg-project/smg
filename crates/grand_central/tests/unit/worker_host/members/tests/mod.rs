@@ -599,8 +599,8 @@ fn a_generations_summaries_are_built_once_and_shared_by_a_republish() {
             .map(|state| state.live_routing_summary_count())
             .collect()
     };
-    // The model's generation and the fleet's each built one, ahead of any lend.
-    assert_eq!(attached(), [2; 3], "built with the generations");
+    // Single-model fleet shares the model's summaries, built ahead of any lend.
+    assert_eq!(attached(), [1; 3], "built with the generations");
 
     replica.objects.registry().publish_again();
     let uncut = replica.generation();
@@ -635,7 +635,7 @@ fn a_generations_summaries_are_built_once_and_shared_by_a_republish() {
         assert!(Arc::ptr_eq(&singles, again), "the summary shared");
         last = next;
     }
-    assert_eq!(attached(), [2; 3], "no republish attached a summary");
+    assert_eq!(attached(), [1; 3], "no republish attached a summary");
     for state in &states {
         assert_eq!(state.routing_summary_overflow_len(), 0);
     }
@@ -1049,6 +1049,72 @@ fn direct_registry_removal_and_status_restore_leaves_no_staged_entry() {
         replica.objects.staged_len(),
         0,
         "status-only restore after direct registry remove must unstage displaced object"
+    );
+}
+
+#[test]
+fn single_model_fleet_shares_summaries_with_model_generation_and_splits_on_second_model() {
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(PREFILL, Role::Prefill, false);
+
+    let model = replica.generation();
+    let fleet = replica.objects.registry().global_generation();
+    assert!(!Arc::ptr_eq(&model, &fleet), "distinct generation handles");
+    assert!(!fleet.is_cut(), "fleet generation stays lazy");
+
+    let states: Vec<_> = model
+        .members()
+        .iter()
+        .map(|m| m.runtime_state().expect("runtime"))
+        .collect();
+    assert_eq!(
+        states
+            .iter()
+            .map(|rt| rt.live_routing_summary_count())
+            .collect::<Vec<_>>(),
+        vec![1, 1],
+        "single-model fleet must share summaries with the sole model generation"
+    );
+
+    let model_single = replica.objects.lent(&model, Role::Single);
+    let fleet_single = replica.objects.lent(&fleet, Role::Single);
+    assert!(!ptr::eq(model_single.cell, fleet_single.cell));
+    assert!(Arc::ptr_eq(
+        model_single.summary().expect("model summary"),
+        fleet_single.summary().expect("fleet summary"),
+    ));
+
+    let second = WorkerFacts {
+        key: SINGLE_1.to_string(),
+        engine: SINGLE_1.to_string(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec!["other-model".into()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    replica
+        .objects
+        .upsert(&replica.store, second, Registrant::Control)
+        .expect("second model upsert");
+    assert_eq!(
+        states
+            .iter()
+            .map(|rt| rt.live_routing_summary_count())
+            .collect::<Vec<_>>(),
+        vec![2, 2],
+        "multi-model fleet builds its own summaries"
+    );
+
+    replica.remove(SINGLE_1);
+    assert_eq!(
+        states
+            .iter()
+            .map(|rt| rt.live_routing_summary_count())
+            .collect::<Vec<_>>(),
+        vec![1, 1],
+        "returning to one model shares summaries again"
     );
 }
 

@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use rustc_hash::FxHashMap;
 
-use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
+use super::{ConnectionMode, Generation, PublishedModelAlias, RuntimeType, Worker, WorkerType};
 use crate::{
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     runtime::PoolRoutingSummary,
@@ -70,7 +70,7 @@ impl RoutingPool {
 
 /// Counts of one inference pool's regular HTTP and gRPC workers, and whether the pool shows more
 /// than one model.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct InferencePoolCounts {
     http: usize,
     grpc: usize,
@@ -253,6 +253,27 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
+        }
+    }
+
+    fn of_single_model_fleet(
+        sole: &Arc<Self>,
+        _aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Arc<Self>> {
+        Some(Arc::clone(sole))
+    }
+
+    fn again(&self) -> Self {
+        Self {
+            members: Arc::clone(&self.members),
+            pools: self.pools.clone(),
+            pool_summaries: self.pool_summaries.clone(),
+            on_wire: self.on_wire.clone(),
+            ranks: self.ranks.clone(),
+            empty: Arc::clone(&self.empty),
+            sglang_grpc: self.sglang_grpc,
+            scoped: self.scoped.clone(),
+            several_models: self.several_models,
         }
     }
 
@@ -718,8 +739,8 @@ mod tests {
             .expect("gen1 summary");
         assert_eq!(sum1.len(), 1);
         assert!(sum1.all_available());
-        // 1 summary from model snapshot + 1 from global snapshot.
-        assert_eq!(rt1.live_routing_summary_count(), 2);
+        // Single-model fleet shares the sole model's summary.
+        assert_eq!(rt1.live_routing_summary_count(), 1);
 
         let id2 = registry.register(Arc::clone(&w2)).expect("register w2");
         let gen2 = registry.generation("m");
@@ -740,7 +761,7 @@ mod tests {
         );
         assert!(!sum1.all_available());
         drop(gen1);
-        assert_eq!(rt1.live_routing_summary_count(), 2);
+        assert_eq!(rt1.live_routing_summary_count(), 1);
 
         registry.remove(&id1).expect("remove w1");
         let gen3 = registry.generation("m");

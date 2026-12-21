@@ -2112,3 +2112,103 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
     let g_after = registry.external_readiness_generation(scope);
     assert!(g_after > g0);
 }
+
+#[test]
+fn single_model_fleet_shares_routing_snapshot_across_lifecycle() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let w1 = ready_worker("http://sm-1:8000", "m");
+    let w2 = ready_worker("http://sm-2:8000", "m");
+    let rt1 = w1.runtime_state().expect("rt1");
+    let rt2 = w2.runtime_state().expect("rt2");
+
+    registry.register(Arc::clone(&w1)).expect("register w1");
+    registry.register(Arc::clone(&w2)).expect("register w2");
+    let model = registry.model_generation("m").expect("model m");
+    let fleet = registry.global_generation();
+    assert!(
+        Arc::ptr_eq(&model, &fleet),
+        "single-model fleet must share the sole model RoutingSnapshot"
+    );
+    assert_eq!(rt1.live_routing_summary_count(), 1);
+    assert_eq!(rt2.live_routing_summary_count(), 1);
+
+    registry.publish_again();
+    let model_again = registry.model_generation("m").expect("model again");
+    let fleet_again = registry.global_generation();
+    assert!(!Arc::ptr_eq(&model, &model_again));
+    assert!(!Arc::ptr_eq(&fleet, &fleet_again));
+    assert!(Arc::ptr_eq(
+        model_again
+            .pool_summary(RoutingPool::HttpRegular)
+            .expect("model summary"),
+        fleet_again
+            .pool_summary(RoutingPool::HttpRegular)
+            .expect("fleet summary"),
+    ));
+    assert_eq!(rt1.live_routing_summary_count(), 1);
+    assert_eq!(rt2.live_routing_summary_count(), 1);
+
+    let other = ready_worker("http://sm-other:8000", "n");
+    let other_id = registry.register(other).expect("register other");
+    assert_eq!(rt1.live_routing_summary_count(), 2);
+    assert!(registry.global_generation().several_models());
+
+    registry.remove(&other_id).expect("remove other");
+    let model_back = registry.model_generation("m").expect("model back");
+    let fleet_back = registry.global_generation();
+    assert!(Arc::ptr_eq(&model_back, &fleet_back));
+    assert_eq!(rt1.live_routing_summary_count(), 1);
+    assert!(!fleet_back.several_models());
+
+    // Refreshing cards while keeping one model preserves member Arc identity and sharing.
+    let before_refresh = registry.global_generation();
+    assert!(registry.refresh_models(&w1, a_changed_card()));
+    let after_refresh = registry.global_generation();
+    assert!(Arc::ptr_eq(
+        before_refresh.members(),
+        after_refresh.members()
+    ));
+    assert!(Arc::ptr_eq(
+        &registry.model_generation("m").expect("model refreshed"),
+        &after_refresh
+    ));
+    drop((
+        model,
+        fleet,
+        model_again,
+        fleet_again,
+        model_back,
+        fleet_back,
+        before_refresh,
+    ));
+    assert_eq!(rt1.live_routing_summary_count(), 1);
+
+    // Concurrent publish_again during refresh_models pause must not reuse stale model generation.
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    registry.transition_test_hooks.lock().after_card_write = Some((reached, paused));
+    thread::scope(|scope| {
+        let refresh = scope.spawn(|| {
+            registry.refresh_models(&w1, vec![ModelCard::new("m"), ModelCard::new("extra")])
+        });
+        at_pause
+            .recv_timeout(Duration::from_secs(10))
+            .expect("refresh paused");
+        registry.publish_again();
+        let mid = registry.global_generation();
+        assert!(mid.several_models());
+        assert_eq!(registry.model_count(), 2);
+        resume.send(()).expect("resume refresh");
+        assert!(refresh.join().expect("refresh join"));
+    });
+    assert!(registry.global_generation().several_models());
+
+    // Shrinking cards back to one model without a membership change keeps fleet member slice Arc.
+    let before_shrink = registry.global_generation();
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m")]));
+    let after_shrink = registry.global_generation();
+    assert!(Arc::ptr_eq(before_shrink.members(), after_shrink.members()));
+    assert!(!after_shrink.several_models());
+}

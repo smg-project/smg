@@ -1288,3 +1288,51 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .summary()
         .is_none());
 }
+
+#[test]
+fn single_model_fleet_shares_routing_summaries_with_distinct_cells_and_served_models() {
+    use smg_worker::model_card::ModelCard;
+
+    let registry = WorkerRegistry::new();
+    let w1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://sm-gw-1:8000")
+            .model(ModelCard::new("llama-3").with_alias("llama-alias"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .build(),
+    );
+    w1.set_status(WorkerStatus::Ready);
+    let rt1 = w1.runtime_state().expect("rt1");
+    registry.register(Arc::clone(&w1)).expect("register w1");
+
+    let model = registry.get_routing_snapshot("llama-3");
+    let fleet = registry.global_generation();
+    assert!(!Arc::ptr_eq(&model, &fleet));
+    assert_eq!(
+        rt1.live_routing_summary_count(),
+        1,
+        "single-model fleet must share RoutingSnapshot summaries"
+    );
+
+    let model_lent = model.lent(RoutingPool::GrpcPipelineRegular);
+    let fleet_lent = fleet.lent(RoutingPool::GrpcPipelineRegular);
+    assert!(!std::ptr::eq(model_lent.cell, fleet_lent.cell));
+    assert!(Arc::ptr_eq(
+        model_lent.summary().expect("model summary"),
+        fleet_lent.summary().expect("fleet summary"),
+    ));
+    assert!(model.served_models.is_none());
+    assert!(fleet.served_models.is_some());
+    let served = format!("{:?}", registry.served_models());
+    assert!(served.contains("llama-3") && served.contains("llama-alias"));
+
+    registry.publish_again();
+    assert_eq!(rt1.live_routing_summary_count(), 1);
+
+    let w2 = ready_grpc_worker("grpc://sm-gw-2:8000", "other-model", WorkerType::Regular);
+    let id2 = registry.register(w2).expect("register w2");
+    assert_eq!(rt1.live_routing_summary_count(), 2);
+
+    registry.remove(&id2).expect("remove w2");
+    assert_eq!(rt1.live_routing_summary_count(), 1);
+}
