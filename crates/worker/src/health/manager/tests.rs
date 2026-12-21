@@ -5914,6 +5914,195 @@ async fn test_profile_all_url_filter_without_match() {
     assert!(result.message.contains("No worker matching"));
 }
 
+#[tokio::test]
+async fn unmatched_profile_urls_mask_userinfo_without_breaking_dp_ranks() {
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://worker:8000")
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(1, 2)
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://dpuser:dpsecret@cred-dp:8000")
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(1, 2)
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://q-dp:8000?token=qdpsecret")
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(1, 2)
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            <builder::BasicWorkerBuilder>::new("grpc://registeredtok@2130706433")
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        ))
+        .unwrap();
+
+    let options = ProfileOptions::default();
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("http://absent:1", "http://absent:1", &[]),
+        (
+            "http://secret:pass@host:8000",
+            "http://***@host:8000",
+            &["secret", "pass"],
+        ),
+        (
+            "http://secret:pass@host:8000/v1?token=qtok#frag",
+            "http://***@host:8000/v1",
+            &["secret", "pass", "qtok", "frag"],
+        ),
+        ("http://secret@2130706433", "http://***", &["secret"]),
+        ("grpc://user@2130706433", "grpc://***", &["user"]),
+        (
+            "http://secret:1234@2130706433",
+            "http://***",
+            &["secret", "1234"],
+        ),
+        ("http://secret:8000@0", "http://***", &["secret", "8000"]),
+        (
+            "http://user:p@ssword@2130706433",
+            "http://***",
+            &["user", "p@ssword", "ssword"],
+        ),
+        ("secret@2130706433", "***", &["secret"]),
+        (
+            "http://user:pass@2130706433",
+            "http://***@2130706433",
+            &["user", "pass"],
+        ),
+        (
+            "http://worker:8000?token=qtok@1234",
+            "http://worker:8000",
+            &["qtok", "1234"],
+        ),
+        (
+            "http://worker:8000#frag@5678",
+            "http://worker:8000",
+            &["frag", "5678"],
+        ),
+        ("http://worker:8000@0", "http://worker:8000@0", &[]),
+        ("http://worker:8000@00", "http://worker:8000@00", &[]),
+        ("http://other-dp:8000@0", "http://***", &["other-dp"]),
+        (
+            "http://dpuser:dpsecret@cred-dp:8000@0",
+            "http://***",
+            &["dpuser", "dpsecret", "cred-dp"],
+        ),
+        (
+            "http://dpuser:wrong@cred-dp:8000@0",
+            "http://***",
+            &["dpuser", "wrong", "cred-dp"],
+        ),
+        (
+            "http://q-dp:8000?token=qdpsecret@0",
+            "http://q-dp:8000",
+            &["qdpsecret", "@0"],
+        ),
+        (
+            "http://q-dp:8000?token=wrong@0",
+            "http://q-dp:8000",
+            &["wrong", "@0"],
+        ),
+        ("ipc:///tmp/w.sock@0", "ipc:///tmp/w.sock@0", &[]),
+        ("http://proxy:8000/v1@0", "http://proxy:8000/v1@0", &[]),
+        (
+            "http://secret:pass@proxy:8000/v1@0",
+            "http://***@proxy:8000/v1@0",
+            &["secret", "pass"],
+        ),
+        (
+            "ws://secret:pass@host:8000",
+            "<unparsable address>",
+            &["secret", "pass"],
+        ),
+    ];
+
+    for &(input, expected_shown, forbidden) in cases {
+        let expected_message = format!("No worker matching url '{expected_shown}'");
+        for (label, result) in [
+            (
+                "start_profile",
+                WorkerManager::start_profile_all(&registry, &options, Some(input)).await,
+            ),
+            (
+                "stop_profile",
+                WorkerManager::stop_profile_all(&registry, Some(input)).await,
+            ),
+        ] {
+            assert_eq!(result.total_workers, 0, "{label} for {input}");
+            assert!(result.successful.is_empty(), "{label} for {input}");
+            assert!(result.failed.is_empty(), "{label} for {input}");
+            for &secret in forbidden {
+                assert!(
+                    !result.message.contains(secret),
+                    "{label} for {input}: 404 message leaked `{secret}`: {}",
+                    result.message
+                );
+            }
+            assert_eq!(result.message, expected_message, "{label} for {input}");
+
+            #[cfg(feature = "axum")]
+            {
+                use axum::response::IntoResponse;
+
+                let response = result.into_response();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "{label} for {input}"
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+                for &secret in forbidden {
+                    assert!(
+                        !raw_text.contains(secret),
+                        "{label} for {input}: 404 body leaked `{secret}`: {raw_text}"
+                    );
+                }
+                let body: serde_json::Value = serde_json::from_str(&raw_text).unwrap();
+                assert_eq!(body["message"], expected_message, "{label} for {input}");
+            }
+        }
+    }
+
+    for (label, result) in [
+        (
+            "start_profile matched digit-host",
+            WorkerManager::start_profile_all(
+                &registry,
+                &options,
+                Some("grpc://registeredtok@2130706433"),
+            )
+            .await,
+        ),
+        (
+            "stop_profile matched digit-host",
+            WorkerManager::stop_profile_all(&registry, Some("grpc://registeredtok@2130706433"))
+                .await,
+        ),
+    ] {
+        assert_eq!(result.total_workers, 1, "{label}");
+        assert!(result.successful.is_empty(), "{label}");
+        assert_eq!(result.failed.len(), 1, "{label}");
+        assert_eq!(result.failed[0].0, "grpc://***@2130706433", "{label}");
+        assert!(!result.failed[0].1.contains("registeredtok"), "{label}");
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ProfiledEngine {
     starts: Arc<AtomicUsize>,

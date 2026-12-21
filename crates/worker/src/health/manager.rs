@@ -1807,15 +1807,27 @@ impl WorkerManager {
             .collect()
     }
 
-    fn admin_target_workers<G: Generation>(
-        worker_registry: &WorkerRegistry<G>,
-        url_filter: Option<&str>,
-    ) -> Vec<Arc<dyn Worker>> {
-        let workers = worker_registry.get_all();
-        match url_filter {
-            Some(url) => workers.into_iter().filter(|w| w.url() == url).collect(),
-            None => workers,
+    /// Mask an unmatched profile target without misreading `userinfo@<digits>` as a DP rank; only
+    /// an already-registered, credential-free DP base keeps its `@rank` suffix.
+    fn redact_unmatched_profile_url(all_workers: &[Arc<dyn Worker>], url: &str) -> String {
+        let trimmed = url.trim();
+        if let Some((base, rank)) = trimmed.rsplit_once('@') {
+            let valid_rank =
+                rank.bytes().all(|b| b.is_ascii_digit()) && rank.parse::<usize>().is_ok();
+            if valid_rank && !base.contains(['?', '#']) {
+                if let Ok(base_endpoint) = Endpoint::parse_unranked(base) {
+                    if !base_endpoint.has_credentials()
+                        && all_workers.iter().any(|w| {
+                            let spec = &w.metadata().spec;
+                            spec.url_is_ranked() && spec.dp_base_url.as_deref() == Some(base)
+                        })
+                    {
+                        return format!("{}@{rank}", base_endpoint.redacted());
+                    }
+                }
+            }
         }
+        Endpoint::redacted_str_unmatched(url)
     }
 
     /// Flush the cache on every worker that takes it (a ZMQ worker without admin calls is skipped);
@@ -2214,7 +2226,21 @@ impl WorkerManager {
         Z: Fn(Arc<dyn EngineConnection>) -> ZFut,
         ZFut: Future<Output = Result<AdminAnswer, tonic::Status>>,
     {
-        let workers = Self::admin_target_workers(worker_registry, worker_url);
+        let mut workers = worker_registry.get_all();
+        if let Some(url) = worker_url {
+            if !workers.iter().any(|w| w.url() == url) {
+                return ProfileResult {
+                    successful: vec![],
+                    failed: vec![],
+                    total_workers: 0,
+                    message: format!(
+                        "No worker matching url '{}'",
+                        Self::redact_unmatched_profile_url(&workers, url)
+                    ),
+                };
+            }
+            workers.retain(|w| w.url() == url);
+        }
         let total_workers = workers.len();
 
         if workers.is_empty() {
@@ -2222,12 +2248,7 @@ impl WorkerManager {
                 successful: vec![],
                 failed: vec![],
                 total_workers,
-                message: match worker_url {
-                    Some(url) => {
-                        format!("No worker matching url '{}'", Endpoint::redacted_str(url))
-                    }
-                    None => "No workers available for profiling".to_string(),
-                },
+                message: "No workers available for profiling".to_string(),
             };
         }
 
