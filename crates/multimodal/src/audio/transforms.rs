@@ -1021,14 +1021,30 @@ fn bandlimited_resample_exact_with_strip(
         let mid = s_end.saturating_sub(s_start);
         if mid > 0 {
             let dst = &mut quantized[lead..lead + mid];
+            let max_abs_scaled = f64::from(peak) * sample_scale.abs();
             #[cfg(target_arch = "x86_64")]
             if kernel.limbs {
-                quantize_exact_strip_limbs(&samples[s_start..s_end], sample_scale, dst);
+                quantize_exact_strip_limbs_bounded(
+                    &samples[s_start..s_end],
+                    sample_scale,
+                    max_abs_scaled,
+                    dst,
+                );
             } else {
-                quantize_exact_strip(&samples[s_start..s_end], sample_scale, dst);
+                quantize_exact_strip_bounded(
+                    &samples[s_start..s_end],
+                    sample_scale,
+                    max_abs_scaled,
+                    dst,
+                );
             }
             #[cfg(not(target_arch = "x86_64"))]
-            quantize_exact_strip(&samples[s_start..s_end], sample_scale, dst);
+            quantize_exact_strip_bounded(
+                &samples[s_start..s_end],
+                sample_scale,
+                max_abs_scaled,
+                dst,
+            );
         }
         quantized[lead + mid..q_padded].fill(0);
 
@@ -1161,13 +1177,36 @@ fn unpack_limbs(packed: i64, bits: u32) -> i128 {
 }
 
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+/// Exact IEEE-754 double bias `3 * 2^51` for ties-to-even `f64 -> i64` conversion. For any
+/// finite `|x| <= 2^51 - 1` under the default round-to-nearest-even mode, `x + 3 * 2^51` lands in
+/// `[2^52 + 1, 2^53 - 1]` (ULP = 1), so subtracting `MAGIC_F64.to_bits()` yields exact `i64`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_QUANT_MAGIC_F64: f64 = 6_755_399_441_055_744.0;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_QUANT_MAGIC_BITS: i64 = EXACT_QUANT_MAGIC_F64.to_bits() as i64;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_QUANT_MAGIC_LIMIT: f64 = ((1_u64 << 51) - 1) as f64;
+
+#[cfg(all(test, target_arch = "x86_64", not(target_feature = "avx2")))]
+thread_local! {
+    static EXACT_QUANT_MAGIC_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXACT_QUANT_FALLBACK_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
-fn quantize_exact_strip_avx2<const PACK_LIMBS: bool>(src: &[f32], scale: f64, dst: &mut [i64]) {
+fn quantize_exact_strip_avx2<const PACK_LIMBS: bool>(
+    src: &[f32],
+    scale: f64,
+    max_abs_scaled: f64,
+    dst: &mut [i64],
+) {
     use std::arch::x86_64::{
-        _mm256_and_si256, _mm256_castpd256_pd128, _mm256_cvtps_pd, _mm256_extractf128_pd,
-        _mm256_mul_pd, _mm256_or_si256, _mm256_round_pd, _mm256_set1_epi64x, _mm256_set1_pd,
-        _mm256_slli_epi64, _mm256_srli_epi64, _mm_cvtsd_f64, _mm_round_sd, _mm_set_sd, _mm_setr_ps,
-        _mm_unpackhi_pd, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+        _mm256_add_pd, _mm256_and_si256, _mm256_castpd256_pd128, _mm256_castpd_si256,
+        _mm256_cvtps_pd, _mm256_extractf128_pd, _mm256_mul_pd, _mm256_or_si256, _mm256_round_pd,
+        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_slli_epi64, _mm256_srli_epi64, _mm256_sub_epi64,
+        _mm_cvtsd_f64, _mm_round_sd, _mm_set_sd, _mm_setr_ps, _mm_unpackhi_pd, _MM_FROUND_NO_EXC,
+        _MM_FROUND_TO_NEAREST_INT,
     };
 
     const NEAREST_EVEN: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
@@ -1176,27 +1215,50 @@ fn quantize_exact_strip_avx2<const PACK_LIMBS: bool>(src: &[f32], scale: f64, ds
     let n = src.len().min(dst.len());
     let (s_chunks, s_rem) = src[..n].as_chunks::<4>();
     let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<4>();
-    for (&[a, b, c, d], out) in s_chunks.iter().zip(d_chunks) {
-        let v = _mm256_mul_pd(_mm256_cvtps_pd(_mm_setr_ps(a, b, c, d)), sc);
-        let r = _mm256_round_pd::<NEAREST_EVEN>(v);
-        let lo = _mm256_castpd256_pd128(r);
-        let hi = _mm256_extractf128_pd::<1>(r);
-        let q = [
-            _mm_cvtsd_f64(lo) as i64,
-            _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)) as i64,
-            _mm_cvtsd_f64(hi) as i64,
-            _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi)) as i64,
-        ];
-        if PACK_LIMBS {
-            let vq: __m256i = bytemuck::must_cast(q);
-            // Logical `>> 20` followed by `<< 32` matches arithmetic shift bit-for-bit.
-            let packed = _mm256_or_si256(
-                _mm256_and_si256(vq, mask),
-                _mm256_slli_epi64::<32>(_mm256_srli_epi64::<20>(vq)),
-            );
-            *out = bytemuck::must_cast(packed);
-        } else {
-            *out = q;
+    if max_abs_scaled <= EXACT_QUANT_MAGIC_LIMIT {
+        #[cfg(test)]
+        EXACT_QUANT_MAGIC_CHUNKS.with(|c| c.set(c.get() + s_chunks.len()));
+        let magic = _mm256_set1_pd(EXACT_QUANT_MAGIC_F64);
+        let magic_bits = _mm256_set1_epi64x(EXACT_QUANT_MAGIC_BITS);
+        for (&[a, b, c, d], out) in s_chunks.iter().zip(d_chunks) {
+            let v = _mm256_mul_pd(_mm256_cvtps_pd(_mm_setr_ps(a, b, c, d)), sc);
+            let biased = _mm256_add_pd(v, magic);
+            let vq = _mm256_sub_epi64(_mm256_castpd_si256(biased), magic_bits);
+            if PACK_LIMBS {
+                // Logical `>> 20` followed by `<< 32` matches arithmetic shift bit-for-bit.
+                let packed = _mm256_or_si256(
+                    _mm256_and_si256(vq, mask),
+                    _mm256_slli_epi64::<32>(_mm256_srli_epi64::<20>(vq)),
+                );
+                *out = bytemuck::must_cast(packed);
+            } else {
+                *out = bytemuck::must_cast(vq);
+            }
+        }
+    } else {
+        #[cfg(test)]
+        EXACT_QUANT_FALLBACK_CHUNKS.with(|c| c.set(c.get() + s_chunks.len()));
+        for (&[a, b, c, d], out) in s_chunks.iter().zip(d_chunks) {
+            let v = _mm256_mul_pd(_mm256_cvtps_pd(_mm_setr_ps(a, b, c, d)), sc);
+            let r = _mm256_round_pd::<NEAREST_EVEN>(v);
+            let lo = _mm256_castpd256_pd128(r);
+            let hi = _mm256_extractf128_pd::<1>(r);
+            let q = [
+                _mm_cvtsd_f64(lo) as i64,
+                _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)) as i64,
+                _mm_cvtsd_f64(hi) as i64,
+                _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi)) as i64,
+            ];
+            if PACK_LIMBS {
+                let vq: __m256i = bytemuck::must_cast(q);
+                let packed = _mm256_or_si256(
+                    _mm256_and_si256(vq, mask),
+                    _mm256_slli_epi64::<32>(_mm256_srli_epi64::<20>(vq)),
+                );
+                *out = bytemuck::must_cast(packed);
+            } else {
+                *out = q;
+            }
         }
     }
     for (slot, &sample) in d_rem.iter_mut().zip(s_rem) {
@@ -1218,19 +1280,31 @@ fn quantize_exact_strip_scalar<const PACK_LIMBS: bool>(src: &[f32], scale: f64, 
     }
 }
 
-/// Scales finite samples onto the `2^40` grid using explicit ties-to-even (`vroundpd $0x08`).
+/// Scales finite samples onto the `2^40` grid using magic-bias ties-to-even when `max_abs_scaled <= 2^51 - 1`.
 #[cfg_attr(
     all(target_arch = "x86_64", not(target_feature = "avx2")),
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
-fn quantize_exact_strip(src: &[f32], scale: f64, dst: &mut [i64]) {
+fn quantize_exact_strip_bounded(src: &[f32], scale: f64, max_abs_scaled: f64, dst: &mut [i64]) {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     multiversion::target::match_target! {
-        "x86_64+avx2" => quantize_exact_strip_avx2::<false>(src, scale, dst),
-        _ => quantize_exact_strip_scalar::<false>(src, scale, dst),
+        "x86_64+avx2" => quantize_exact_strip_avx2::<false>(src, scale, max_abs_scaled, dst),
+        _ => {
+            let _ = max_abs_scaled;
+            quantize_exact_strip_scalar::<false>(src, scale, dst);
+        }
     }
     #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
-    quantize_exact_strip_scalar::<false>(src, scale, dst);
+    {
+        let _ = max_abs_scaled;
+        quantize_exact_strip_scalar::<false>(src, scale, dst);
+    }
+}
+
+#[cfg(test)]
+fn quantize_exact_strip(src: &[f32], scale: f64, dst: &mut [i64]) {
+    let max_abs_scaled = peak_abs_if_finite(src).map_or(f64::NAN, |p| f64::from(p) * scale.abs());
+    quantize_exact_strip_bounded(src, scale, max_abs_scaled, dst);
 }
 
 /// Scales finite samples onto the `2^40` grid and packs base-2^20 `(s0, s1)` limbs.
@@ -1239,14 +1313,31 @@ fn quantize_exact_strip(src: &[f32], scale: f64, dst: &mut [i64]) {
     not(target_feature = "avx2"),
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
-fn quantize_exact_strip_limbs(src: &[f32], scale: f64, dst: &mut [i64]) {
+fn quantize_exact_strip_limbs_bounded(
+    src: &[f32],
+    scale: f64,
+    max_abs_scaled: f64,
+    dst: &mut [i64],
+) {
     #[cfg(not(target_feature = "avx2"))]
     multiversion::target::match_target! {
-        "x86_64+avx2" => quantize_exact_strip_avx2::<true>(src, scale, dst),
-        _ => quantize_exact_strip_scalar::<true>(src, scale, dst),
+        "x86_64+avx2" => quantize_exact_strip_avx2::<true>(src, scale, max_abs_scaled, dst),
+        _ => {
+            let _ = max_abs_scaled;
+            quantize_exact_strip_scalar::<true>(src, scale, dst);
+        }
     }
     #[cfg(target_feature = "avx2")]
-    quantize_exact_strip_scalar::<true>(src, scale, dst);
+    {
+        let _ = max_abs_scaled;
+        quantize_exact_strip_scalar::<true>(src, scale, dst);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+fn quantize_exact_strip_limbs(src: &[f32], scale: f64, dst: &mut [i64]) {
+    let max_abs_scaled = peak_abs_if_finite(src).map_or(f64::NAN, |p| f64::from(p) * scale.abs());
+    quantize_exact_strip_limbs_bounded(src, scale, max_abs_scaled, dst);
 }
 
 /// Bit-exact IEEE-754 round-to-nearest-even `i128` to `f64`, matching `x as f64` for all `i128`.
@@ -2646,6 +2737,203 @@ mod tests {
         assert!(super::peak_abs_if_finite(&[0.5, f32::NAN, 0.2]).is_none());
         assert!(super::peak_abs_if_finite(&[0.5, f32::INFINITY]).is_none());
         assert!(super::peak_abs_if_finite(&[0.5, f32::NEG_INFINITY]).is_none());
+    }
+
+    #[test]
+    fn exact_quantize_strip_magic_bias_matches_scalar_edges_and_random() {
+        let check_slice = |tag: &str, src: &[f32], scale: f64| {
+            let mut plain = vec![0x5A5A_5A5A_5A5A_5A5A_i64; src.len() + 4];
+            let mut scalar_plain = vec![0x5A5A_5A5A_5A5A_5A5A_i64; src.len() + 4];
+            super::quantize_exact_strip(src, scale, &mut plain);
+            super::quantize_exact_strip_scalar::<false>(src, scale, &mut scalar_plain);
+            for (i, &s) in src.iter().enumerate() {
+                let want = (f64::from(s) * scale).round_ties_even() as i64;
+                assert_eq!(plain[i], want, "{tag} plain[{i}] s={s:?} scale={scale}");
+                assert_eq!(plain[i], scalar_plain[i], "{tag} plain!=scalar[{i}]");
+            }
+            assert!(
+                plain[src.len()..]
+                    .iter()
+                    .all(|&g| g == 0x5A5A_5A5A_5A5A_5A5A),
+                "{tag} plain wrote past dst tail"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut limbs = vec![0x5A5A_5A5A_5A5A_5A5A_i64; src.len() + 4];
+                let mut scalar_limbs = vec![0x5A5A_5A5A_5A5A_5A5A_i64; src.len() + 4];
+                super::quantize_exact_strip_limbs(src, scale, &mut limbs);
+                super::quantize_exact_strip_scalar::<true>(src, scale, &mut scalar_limbs);
+                for (i, &s) in src.iter().enumerate() {
+                    let q = (f64::from(s) * scale).round_ties_even() as i64;
+                    let want = super::pack_sample_limbs(q);
+                    assert_eq!(limbs[i], want, "{tag} limbs[{i}] s={s:?} scale={scale}");
+                    assert_eq!(limbs[i], scalar_limbs[i], "{tag} limbs!=scalar[{i}]");
+                }
+                assert!(
+                    limbs[src.len()..]
+                        .iter()
+                        .all(|&g| g == 0x5A5A_5A5A_5A5A_5A5A),
+                    "{tag} limbs wrote past dst tail"
+                );
+            }
+        };
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        let (magic_before, fb_before) = (
+            super::EXACT_QUANT_MAGIC_CHUNKS.with(std::cell::Cell::get),
+            super::EXACT_QUANT_FALLBACK_CHUNKS.with(std::cell::Cell::get),
+        );
+
+        // Ties at ±0.5, ±1.5, ±2.5, ±(2^40 - 0.5), ±2^40, -0.0, subnormals, asymmetric lanes, tails 0..=7.
+        let tie_vals = [
+            0.0_f32,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+        ];
+        for len in 0..=7 {
+            check_slice(&format!("tail_{len}"), &tie_vals[..len], 1.0);
+        }
+        check_slice("ties_full", &tie_vals, 1.0);
+        // ±(2^40 - 0.5) and ±2^40 via scale = 2^40 - 0.5 and 2^40 with ±1.0 in every lane position.
+        for rot in 0..4 {
+            let mut lane_src = [1.0_f32, -1.0, 0.5, -0.5];
+            lane_src.rotate_left(rot);
+            check_slice(
+                &format!("2p40_half_rot{rot}"),
+                &lane_src,
+                (1_u64 << 40) as f64 - 0.5,
+            );
+            check_slice(
+                &format!("2p40_exact_rot{rot}"),
+                &lane_src,
+                (1_u64 << 40) as f64,
+            );
+        }
+
+        // Exact fallback boundary: at MAGIC_LIMIT (2^51 - 1) takes magic road; first above (2^51)
+        // and beyond (2^51 + 2, which breaks if bound is doubled) take the fallback road.
+        let bound_at = ((1_u64 << 51) - 1) as f64;
+        let bound_first_above = (1_u64 << 51) as f64;
+        let bound_above = (1_u64 << 51) as f64 + 2.0;
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        let at_magic_before = super::EXACT_QUANT_MAGIC_CHUNKS.with(std::cell::Cell::get);
+        check_slice("at_magic_limit", &[1.0, -1.0, 0.5, -0.5], bound_at);
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            assert!(
+                super::EXACT_QUANT_MAGIC_CHUNKS.with(std::cell::Cell::get) > at_magic_before,
+                "exact MAGIC_LIMIT input must take magic-bias AVX2 road"
+            );
+        }
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        let first_fb_before = super::EXACT_QUANT_FALLBACK_CHUNKS.with(std::cell::Cell::get);
+        check_slice(
+            "first_above_magic_limit",
+            &[1.0, -1.0, 0.5, -0.5],
+            bound_first_above,
+        );
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            assert!(
+                super::EXACT_QUANT_FALLBACK_CHUNKS.with(std::cell::Cell::get) > first_fb_before,
+                "first value above MAGIC_LIMIT (2^51) must take AVX2 fallback road"
+            );
+        }
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        let above_fb_before = super::EXACT_QUANT_FALLBACK_CHUNKS.with(std::cell::Cell::get);
+        check_slice("above_magic_limit", &[1.0, -1.0, 0.5, -0.5], bound_above);
+        check_slice(
+            "nan_and_inf",
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0],
+            1.0,
+        );
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            assert!(
+                super::EXACT_QUANT_FALLBACK_CHUNKS.with(std::cell::Cell::get) > above_fb_before,
+                "above MAGIC_LIMIT and NaN/Inf inputs must take AVX2 fallback road"
+            );
+        }
+
+        // 2,000,000 seeded random inputs inside the bound + 200,000 straddling the bound.
+        let mut rng = 0x736f_6d65_7073_6575_u64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let mut buf = [0.0_f32; 1024];
+        let mut out_p = [0_i64; 1024];
+        #[cfg(target_arch = "x86_64")]
+        let mut out_l = [0_i64; 1024];
+        for batch in 0..2_000_usize {
+            let scale = 2_f64.powi((batch % 41) as i32) * (1.0 + (batch % 7) as f64 * 0.125);
+            for slot in &mut buf {
+                let raw = ((next() >> 40) as i32 - (1 << 23)) as f32 / (1 << 23) as f32;
+                *slot = raw;
+            }
+            // 1,000 samples per batch * 2,000 batches = 2,000,000 random samples inside bound.
+            super::quantize_exact_strip(&buf[..1000], scale, &mut out_p[..1000]);
+            #[cfg(target_arch = "x86_64")]
+            super::quantize_exact_strip_limbs(&buf[..1000], scale, &mut out_l[..1000]);
+            for i in 0..1000 {
+                let want = (f64::from(buf[i]) * scale).round_ties_even() as i64;
+                assert_eq!(out_p[i], want, "rand_in[{batch}][{i}]");
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(
+                    out_l[i],
+                    super::pack_sample_limbs(want),
+                    "rand_in_l[{batch}][{i}]"
+                );
+            }
+        }
+        // 200,000 random samples straddling MAGIC_LIMIT (200 batches x 1,000 samples).
+        for batch in 0..200_usize {
+            let scale = if batch % 2 == 0 {
+                bound_at
+            } else {
+                bound_above + (batch as f64) * 4.0
+            };
+            for slot in &mut buf[..1000] {
+                let raw = ((next() >> 40) as i32 - (1 << 23)) as f32 / (1 << 23) as f32;
+                *slot = raw;
+            }
+            super::quantize_exact_strip(&buf[..1000], scale, &mut out_p[..1000]);
+            #[cfg(target_arch = "x86_64")]
+            super::quantize_exact_strip_limbs(&buf[..1000], scale, &mut out_l[..1000]);
+            for i in 0..1000 {
+                let want = (f64::from(buf[i]) * scale).round_ties_even() as i64;
+                assert_eq!(out_p[i], want, "rand_straddle[{batch}][{i}]");
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(
+                    out_l[i],
+                    super::pack_sample_limbs(want),
+                    "rand_straddle_l[{batch}][{i}]"
+                );
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            assert!(
+                super::EXACT_QUANT_MAGIC_CHUNKS.with(std::cell::Cell::get) > magic_before,
+                "magic-bias AVX2 road did not run on an AVX2 host"
+            );
+            assert!(
+                super::EXACT_QUANT_FALLBACK_CHUNKS.with(std::cell::Cell::get) > fb_before,
+                "fallback AVX2 road did not run on out-of-bound inputs"
+            );
+        }
     }
 
     /// Strip boundaries inside the kernel's reach match whole-clip quantization bit-for-bit,
