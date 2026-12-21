@@ -49,12 +49,13 @@ mod load_gates;
 pub(super) mod load_panics;
 pub(super) mod look;
 mod measure;
+mod own_ceiling;
 mod ranks;
-mod reserved;
 mod shared;
 mod signals;
 mod starting;
 mod window;
+pub(super) use index::run_the_rebind_step;
 pub(super) use interleaved::run_the_crossing_step;
 
 const MODEL: &str = "model-a";

@@ -1321,6 +1321,233 @@ fn chat_response_and_stream_direct_serialize_matches_wire_layout_and_roundtrips(
     );
 }
 
+#[cfg(feature = "axum")]
+#[test]
+fn chat_message_direct_by_kind_matches_derived_across_all_roles_and_edges() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use openai_protocol::validated::ValidatedJson;
+    use tokio::runtime::Builder;
+
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let extract = |body: String| {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            req,
+            &(),
+        ))
+    };
+
+    let accepted = [
+        ("m", r#"{"role":"user","content":"hello"}"#),
+        ("m", r#"{"role":"user","content":"hello","name":"u1"}"#),
+        (
+            "m",
+            r#"{"role":"user","content":"hello","name":null,"tools":null}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"user","content":"hello","unknown":1,"unknown":2,"nested":{"a":[1,null]}}"#,
+        ),
+        ("m", r#"{"content":"role last","name":"u2","role":"user"}"#),
+        (
+            "m",
+            r#"{"\u0072ole":"\u0075ser","\u0063ontent":"escaped","\u006eame":"n"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"user","content":[{"type":"text","text":"part"}]}"#,
+        ),
+        ("m", r#"{"role":"system","content":"be brief"}"#),
+        ("m", r#"{"role":"system"}"#),
+        (
+            "m",
+            r#"{"role":"system","name":"sys","content":"x","tools":null}"#,
+        ),
+        (
+            "kimi-k3",
+            r#"{"role":"system","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+        ),
+        (
+            "m",
+            r#"{"tools":7,"role":"system","content":"x","extra":true}"#,
+        ),
+        ("m", r#"{"role":"assistant"}"#),
+        (
+            "m",
+            r#"{"role":"assistant","content":"hi","refusal":null,"name":"a"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","content":null,"audio":{"id":"a1"},"function_call":{"name":"f","arguments":"{}"},"tools":{"k":1}}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":"why"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","reasoning_content":"","reasoning":"why"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}"#,
+        ),
+        ("m", r#"{"role":"tool","content":"ok","tool_call_id":"c1"}"#),
+        (
+            "m",
+            r#"{"tool_call_id":"c1","content":[{"type":"text","text":"p"}],"role":"tool","zz":1}"#,
+        ),
+        ("m", r#"["tool","result","c1"]"#),
+        ("m", r#"{"role":"function","name":"fn1","content":"res"}"#),
+        ("m", r#"{"role":"function","name":"fn1","content":null}"#),
+        ("m", r#"{"role":"function","name":"fn1"}"#),
+        ("m", r#"["function","text","f"]"#),
+        ("m", r#"{"role":"developer","content":"rules","name":"d"}"#),
+        (
+            "kimi-k3",
+            r#"{"role":"developer","content":"","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+        ),
+        ("minimax-m3", r#"{"role":"root","content":"top"}"#),
+        (
+            "minimax-m3",
+            r#"{"role":"root","content":"top","name":"r","current_date":"2026-12-21","current_location":"NYC"}"#,
+        ),
+        (
+            "minimax-m3",
+            r#"{"role":"root","content":"top","current_date":123,"current_location":true}"#,
+        ),
+        ("minimax-m3", r#"["root","r","n"]"#),
+    ];
+
+    for (model, msg) in accepted {
+        let body = format!(r#"{{"model":"{model}","messages":[{msg}]}}"#);
+        let mut derived: ChatCompletionRequest = serde_json::from_str(&body).unwrap();
+        derived.normalize();
+        let direct = extract(body)
+            .unwrap_or_else(|_| panic!("direct read rejected {msg}"))
+            .0;
+        assert_eq!(
+            serde_json::to_value(&direct.messages).unwrap(),
+            serde_json::to_value(&derived.messages).unwrap(),
+            "direct vs derived mismatch for {msg}"
+        );
+    }
+
+    let refused = [
+        r#"{"role":"nobody","content":"x"}"#,
+        r#"{"content":"x","role":"nobody"}"#,
+        r#"{"content":"x"}"#,
+        "{}",
+        r#"{"role":1,"content":"x"}"#,
+        r#"{"role":null,"content":"x"}"#,
+        r#"{"role":"user"}"#,
+        r#"{"role":"user","content":5}"#,
+        r#"{"role":"user","content":"a","content":"b"}"#,
+        r#"{"role":"user","name":null,"name":null,"content":"a"}"#,
+        r#"{"role":"user","tools":null,"tools":null,"content":"a"}"#,
+        r#"{"role":"user","role":"user","content":"x"}"#,
+        r#"{"content":"x","role":"user","role":"user"}"#,
+        r#"{"role":"system","content":"a","content":"b"}"#,
+        r#"{"role":"system","name":null,"name":null}"#,
+        r#"{"role":"system","tools":null,"tools":null}"#,
+        r#"{"role":"developer"}"#,
+        r#"{"role":"developer","content":"a","content":"b"}"#,
+        r#"{"role":"assistant","reasoning":"a","reasoning_content":"b"}"#,
+        r#"{"role":"assistant","content":null,"content":null}"#,
+        r#"{"role":"tool","content":"x"}"#,
+        r#"{"role":"tool","tool_call_id":"c1"}"#,
+        r#"{"role":"tool","content":"a","content":"b","tool_call_id":"c1"}"#,
+        r#"{"role":"function","content":"x"}"#,
+        r#"{"role":"root"}"#,
+        r#"["user","x"]"#,
+        r#"["system","x"]"#,
+        r#"["assistant","x"]"#,
+        r#"["developer","x"]"#,
+        r#"["tool","only_one"]"#,
+        r#"["tool","a","b","extra"]"#,
+    ];
+
+    for msg in refused {
+        let body = format!(r#"{{"model":"m","messages":[{msg}]}}"#);
+        assert!(
+            serde_json::from_str::<ChatCompletionRequest>(&body).is_err(),
+            "derived unexpectedly accepted {msg}"
+        );
+        assert!(extract(body).is_err(), "direct unexpectedly accepted {msg}");
+    }
+}
+
+#[test]
+fn chat_request_in_place_visitor_preserves_defaults_owned_keys_and_cross_loop_handoff() {
+    // Minimal re-serialization pins every field's wire default in `wire_default_chat_request`.
+    let minimal: ChatCompletionRequest =
+        serde_json::from_str(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#)
+            .expect("minimal request deserializes");
+    let min_val = serde_json::to_value(&minimal).unwrap();
+    let mut keys: Vec<&str> = min_val
+        .as_object()
+        .expect("serialized object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["logprobs", "messages", "model", "stream"]);
+    assert_eq!(min_val["logprobs"], json!(false));
+    assert_eq!(min_val["stream"], json!(false));
+
+    // Rust `Default::default()` stays distinct from wire defaults.
+    let rust_default = ChatCompletionRequest::default();
+    assert!(!rust_default.skip_special_tokens);
+    assert!(!rust_default.separate_reasoning);
+    assert!(!rust_default.stream_reasoning);
+
+    // Owned `Value` keys with an unknown key before any optional field exercise
+    // `ChatRequestKeySeed::<true>::visit_string` and `lookup_optional_or_store_owned_chat_key`.
+    let from_val: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "x_custom": 7,
+        "temperature": 0.5
+    }))
+    .expect("from_value keys deserialize through visit_string");
+    assert_eq!(from_val.model, "m");
+    assert_eq!(from_val.messages.len(), 1);
+    assert_eq!(from_val.temperature, Some(0.5));
+    assert_eq!(from_val.other.get("x_custom"), Some(&json!(7)));
+
+    // Duplicate required keys crossing from the fast loop into `finish_chat_request_with_optional_fields`
+    // must be refused against the handed-off `seen` mask, and type errors after allocated fields still fail.
+    for (body, expected_substr) in [
+        (
+            r#"{"model":"m","stream":true,"model":"m2","messages":[{"role":"user","content":"hi"}]}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1.0,"model":"m2"}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1.0,"messages":[]}"#,
+            "duplicate field `messages`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":"hot"}"#,
+            "invalid type",
+        ),
+    ] {
+        let err = serde_json::from_str::<ChatCompletionRequest>(body)
+            .expect_err("invalid input must error");
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected `{expected_substr}` in `{err}` for `{body}`"
+        );
+    }
+}
+
 #[test]
 fn tool_choice_direct_deserialize_covers_strings_objects_fallbacks_and_refusals() {
     use openai_protocol::common::{ToolChoice, ToolChoiceValue, ToolReference};
@@ -1449,6 +1676,10 @@ fn function_direct_deserialize_covers_fields_extras_nulls_duplicates_and_paths()
     assert_eq!(f.parameters, Some(json!({"type": "object"})));
     assert_eq!(f.strict, Some(true));
     assert_eq!(f.extra.len(), 2);
+    assert_eq!(
+        f.extra.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["vendor_a", "ext_b"]
+    );
     assert_eq!(f.extra.get("vendor_a"), Some(&json!(2)));
     assert_eq!(f.extra.get("ext_b"), Some(&json!("ok")));
 
