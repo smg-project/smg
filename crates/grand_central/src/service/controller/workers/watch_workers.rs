@@ -445,11 +445,16 @@ impl Watching {
         let At::Start(Start::After(place)) = self.at else {
             return false;
         };
-        if self.source.role.has_changed().is_err()
-            || self.source.term.is_some_and(|term| {
-                self.source.role.borrow().is_none()
-                    || self.source.fence.leader_term(Instant::now()) != Some(term)
-            })
+        let role_left = match self.source.role.has_changed() {
+            Ok(false) => false,
+            Ok(true) => self.source.role.borrow().is_none() && self.source.term.is_some(),
+            Err(_) => true,
+        };
+        if role_left
+            || self
+                .source
+                .term
+                .is_some_and(|term| self.source.fence.leader_term(Instant::now()) != Some(term))
             || self.source.unsynced().is_some()
             || !self.source.feed.holds(place)
         {

@@ -200,3 +200,66 @@ fn a_leave_lowers_the_flag_and_writes_the_entry_under_one_hold() {
         assert_eq!(registry.overloaded_worker_count("old"), 0, "{row}");
     }
 }
+
+#[test]
+fn register_and_replace_install_entering_overload_under_lock() {
+    use crate::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let registry = WorkerRegistry::new();
+
+    let fresh = ready_worker("http://127.0.0.1:9731", "m");
+    fresh.runtime_state().expect("runtime").set_overloaded(true);
+    let fresh_id = registry.register(Arc::clone(&fresh)).expect("registers");
+    assert_eq!(fresh.status(), WorkerStatus::Ready);
+    assert!(fresh.is_overloaded());
+    assert!(!fresh.is_available());
+    assert_eq!(registry.overloaded_worker_count("m"), 1);
+    assert_eq!(registry.overload_edges(), 1);
+    let gauges = handle.render();
+    assert!(
+        gauges
+            .lines()
+            .any(|line| line == "smg_workers_overloaded{model=\"m\"} 1"),
+        "{gauges}"
+    );
+    assert!(registry.remove(&fresh_id).is_some());
+    assert_eq!(registry.overloaded_worker_count("m"), 0);
+    assert_eq!(registry.overload_edges(), 2);
+
+    let clear = ready_worker("http://127.0.0.1:9732", "old");
+    registry.register(Arc::clone(&clear)).expect("registers");
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        clear.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(clear.circuit_breaker_state(), CircuitState::Open);
+
+    let replacement = ready_worker("http://127.0.0.1:9732", "new");
+    replacement
+        .runtime_state()
+        .expect("runtime")
+        .set_overloaded(true);
+    registry.register_or_replace(Arc::clone(&replacement));
+    assert_eq!(replacement.status(), WorkerStatus::Ready);
+    assert!(replacement.is_overloaded());
+    assert!(!replacement.is_available());
+    assert_eq!(replacement.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(registry.overloaded_worker_count("old"), 0);
+    assert_eq!(registry.overloaded_worker_count("new"), 1);
+    assert_eq!(registry.overload_edges(), 3);
+
+    let carried = ready_worker("http://127.0.0.1:9732", "final");
+    carried
+        .runtime_state()
+        .expect("runtime")
+        .set_overloaded(true);
+    registry.register_or_replace(Arc::clone(&carried));
+    assert_eq!(carried.status(), WorkerStatus::Ready);
+    assert!(carried.is_overloaded());
+    assert_eq!(carried.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(registry.overloaded_worker_count("new"), 0);
+    assert_eq!(registry.overloaded_worker_count("final"), 1);
+    assert_eq!(registry.overload_edges(), 3, "carry adds no edge");
+}

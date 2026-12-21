@@ -992,14 +992,13 @@ impl<G: Generation> Objects<G> {
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
         let mut handed = false;
-        let mut stood = None;
         if let Some(other) = self.standing(&id).filter(others) {
             if old == OldLife::Ends {
                 self.end(other.row);
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
                 handed = true;
-                stood = {
+                let stood = {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
@@ -1060,32 +1059,24 @@ impl<G: Generation> Objects<G> {
         };
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
-        let mut carried = false;
         let follows = self.follows_published_overload();
-        let effective_overload =
-            follows && self.overload_from_row(row.facts.overload, row.overloaded);
-        let previous = if follows {
-            effective_overload
-                .then(|| standing.as_ref().or(stood.as_ref()))
-                .flatten()
-        } else {
-            #[cfg(feature = "controller")]
-            {
-                standing.as_ref().filter(|old| {
-                    self.judges_overload(object.as_ref()) && same_thresholds(&old.object, &object)
-                })
+        if follows && self.overload_from_row(row.facts.overload, row.overloaded) {
+            if let Some(state) = object.runtime_state() {
+                state.set_overloaded(true);
             }
-            #[cfg(not(feature = "controller"))]
-            None
-        };
-        if let Some(old) = previous {
+        }
+        #[cfg(feature = "controller")]
+        if let Some(old) = standing.as_ref().filter(|old| {
+            !follows
+                && self.judges_overload(object.as_ref())
+                && same_thresholds(&old.object, &object)
+        }) {
             let previous = &old.object;
             // Read under the old object's mutation lock: a verdict being written on it lands first.
             let carry = |worker: &Arc<dyn Worker>| {
                 if Arc::ptr_eq(worker, previous) && worker.is_overloaded() {
                     if let Some(state) = object.runtime_state() {
                         state.set_overloaded(true);
-                        carried = true;
                     }
                 }
                 ((), None)
@@ -1093,19 +1084,13 @@ impl<G: Generation> Objects<G> {
             self.registry
                 .apply_if_revision(&id, previous.revision(), carry);
         }
-        let hold_pending = !carried && effective_overload && object.status() == ObjectStatus::Ready;
-        if hold_pending {
-            if let Some(state) = object.runtime_state() {
-                state.set_status(ObjectStatus::Pending);
-            }
-        }
         #[cfg(feature = "in-process")]
         let _staged = self.enter_staged(
             standing.as_ref().map(|old| place_of(&old.object)),
             Some((&object, stated)),
         );
         let laid_over = Arc::clone(&object);
-        if old == OldLife::HandsOnAnew || hold_pending {
+        if old == OldLife::HandsOnAnew {
             self.registry
                 .register_or_replace_starting_anew(laid_over, clear_drain);
         } else if clear_drain {

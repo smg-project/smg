@@ -1225,6 +1225,10 @@ The controller also records it on the served worker's circuit breaker, under a l
 - Resume from a term and sequence.
   A position outside the retained history can require a new snapshot.
 
+- On a held resume with no pending event to send, the response carries `x-smg-watch-caught-up`.
+  A watcher may then treat its held rows as current.
+  Older controllers never send it, so quiet reconnects keep copied vetoes lowered until an event or snapshot lands.
+
 - The service refuses `with_needs`.
 
 - A replica whose first take finds no row leads an unproven worker list.

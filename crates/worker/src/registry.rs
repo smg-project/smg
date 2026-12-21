@@ -2475,6 +2475,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // falls between the fleet's read of them and the index's.
         let (model_ids, alias_claims) = registration_models(&worker);
         let self_hosted = is_self_hosted(worker.as_ref());
+        let mut edge = worker.is_overloaded().then(|| self.hold_overload_edge());
         let mut update = self.global_routing_update.lock();
 
         // A removal between the id read and these locks gave the URL up; a worker laid under that
@@ -2485,6 +2486,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .is_none_or(|bound| *bound != worker_id)
         {
             drop(update);
+            drop(edge);
             drop(_guard);
             self.forget_lock_of_missing(&worker_id, lock);
             return self.register_inner(worker, origin, use_reservation);
@@ -2498,10 +2500,16 @@ impl<G: Generation> WorkerRegistry<G> {
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.before_worker_insert);
 
+        let empty = edge.as_mut().map(|edge| {
+            self.overload_edges.fetch_add(1, Ordering::Relaxed);
+            self.update_overload_counts(edge, &worker, true)
+        });
         // Record origin before the worker becomes visible: a visible worker with no origin would be
         // treated as mesh-imported.
         self.worker_origins.insert(worker_id.clone(), origin);
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        drop(edge);
+        self.forget_emptied_overload_counts(empty);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
         Metrics::worker_registered(worker.url());
@@ -3552,7 +3560,7 @@ pub struct WorkerRegistryStats {
 /// A worker leaves `workers` only in [`WorkerRegistry::leave_with_flag_lowered`],
 /// under the hold of the overload edge lock that lowered its flag.
 mod overload_edge {
-    use std::sync::Arc;
+    use std::sync::{atomic::Ordering, Arc};
 
     use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -3613,14 +3621,24 @@ mod overload_edge {
             parking_lot::MutexGuard<'_, FleetUpdate>,
         ) {
             let mut edge = self.hold_overload_edge();
-            let veto = |w: &Arc<dyn Worker>| w.runtime_state().filter(|r| r.is_overloaded());
-            let pair = leaving.and_then(veto).zip(entering.as_ref().and_then(veto));
-            let independent = pair.is_some_and(|(a, b)| !Arc::ptr_eq(&a, &b));
-            let empty = match &entering {
-                Some(w) if independent => Some(self.update_overload_counts(&mut edge, w, true)),
+            let same_runtime = leaving
+                .and_then(|w| w.runtime_state())
+                .zip(entering.as_ref().and_then(|w| w.runtime_state()))
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b));
+            let leaving_veto = leaving.is_some_and(|w| w.is_overloaded());
+            let entering_veto =
+                !same_runtime && entering.as_ref().is_some_and(|w| w.is_overloaded());
+            let mut empty = match (&entering, leaving_veto, entering_veto) {
+                (Some(w), true, true) => Some(self.update_overload_counts(&mut edge, w, true)),
+                (_, _, true) => None,
                 _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
             };
             prepare();
+            if let Some(w) = entering.as_ref().filter(|_| !leaving_veto && entering_veto) {
+                w.set_overloaded(true);
+                self.overload_edges.fetch_add(1, Ordering::Relaxed);
+                empty = Some(self.update_overload_counts(&mut edge, w, true));
+            }
             let (left, update) = self.write_worker_entry(&edge, worker_id, entering);
             drop(edge);
             self.forget_emptied_overload_counts(empty);

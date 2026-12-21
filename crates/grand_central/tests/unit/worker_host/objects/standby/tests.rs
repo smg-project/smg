@@ -7,6 +7,7 @@ use std::{
 };
 
 use smg_worker::{
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
     identity::basic::Worker,
     kv_events::port::BatchOutcome,
     load::inflight::WorkerLoadGuard,
@@ -1763,7 +1764,7 @@ fn a_watch_propagates_published_overload_and_keeps_a_controller_standbys_objects
 }
 
 #[test]
-fn a_resnapshot_keeps_a_newly_discovered_overloaded_worker_pending_until_its_veto_lands() {
+fn a_resnapshot_installs_veto_on_a_newly_discovered_overloaded_worker_before_publication() {
     let leader = Replica::new();
     leader.upsert(facts(1, "gold"));
     let mut cut = leader.objects.checkpoint(&leader.store);
@@ -1777,11 +1778,13 @@ fn a_resnapshot_keeps_a_newly_discovered_overloaded_worker_pending_until_its_vet
     assert!(store.watch_handed(cut.clone(), Vec::new()));
     objects.reconcile(&cut.rows, Vec::new(), OldLife::HandsOn);
     let mid = objects.object_of(id).expect("registered object");
+    assert_eq!(mid.status(), ObjectStatus::Ready);
+    assert!(mid.is_overloaded());
     assert!(
         !mid.is_available(),
-        "new overloaded worker must not be Ready and unvetoed before copy_status_dated"
+        "new overloaded worker must be vetoed before copy_status_dated"
     );
-    assert_eq!(mid.status(), ObjectStatus::Pending);
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
 
     objects.copy_status_dated(store, id, Since::anew);
     assert_eq!(mid.status(), ObjectStatus::Ready);
@@ -1852,7 +1855,7 @@ fn pausing_followed_overload_clears_vetoes_and_a_resumed_event_restores_all_rows
 }
 
 #[test]
-fn a_resnapshot_with_a_clear_same_url_predecessor_keeps_the_replacement_pending_until_veto() {
+fn a_resnapshot_with_a_clear_same_url_predecessor_installs_veto_without_readmitting_open_breaker() {
     let leader = Replica::new();
     leader.upsert(facts(1, "gold"));
     let mut clear_cut = leader.objects.checkpoint(&leader.store);
@@ -1866,6 +1869,10 @@ fn a_resnapshot_with_a_clear_same_url_predecessor_keeps_the_replacement_pending_
     let before = objects.object_of(old_id).expect("initial clear worker");
     assert_eq!(before.status(), ObjectStatus::Ready);
     assert!(!before.is_overloaded());
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        before.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(before.circuit_breaker_state(), CircuitState::Open);
 
     let mut replaced = clear_cut;
     replaced.at.seq += 1;
@@ -1880,41 +1887,43 @@ fn a_resnapshot_with_a_clear_same_url_predecessor_keeps_the_replacement_pending_
     assert!(store.watch_handed(replaced.clone(), dropped));
     objects.reconcile(&replaced.rows, vec![old_id], OldLife::HandsOn);
     let mid = objects.object_of(new_id).expect("replaced object");
-    assert_eq!(
-        mid.status(),
-        ObjectStatus::Pending,
-        "same-URL replacement of clear Ready worker must be Pending before copy_status_dated"
-    );
+    assert_eq!(mid.status(), ObjectStatus::Ready);
+    assert!(mid.is_overloaded());
     assert!(!mid.is_available());
+    assert_eq!(mid.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
 
     objects.copy_status_dated(store, new_id, Since::anew);
     assert_eq!(mid.status(), ObjectStatus::Ready);
     assert!(mid.is_overloaded());
+    assert_eq!(mid.circuit_breaker_state(), CircuitState::Open);
     assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
 }
 
 #[cfg(feature = "controller")]
 #[test]
-fn a_resumed_relabel_demotes_inherited_runtime_and_leaks_no_pending_state_metric() {
+fn a_resumed_relabel_installs_veto_on_inherited_runtime_and_leaks_no_pending_state_metric() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    cut.rows[0].status = WorkerStatus::Ready;
+    cut.rows[0].overloaded = true;
+    let a = cut.rows[0].id;
+
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
-        let leader = Replica::new();
-        leader.upsert(facts(1, "gold"));
-        let mut cut = leader.objects.checkpoint(&leader.store);
-        cut.rows[0].status = WorkerStatus::Ready;
-        cut.rows[0].overloaded = true;
-        let a = cut.rows[0].id;
-
         let watcher = Replica::new();
         let (store, objects) = (&watcher.store, &watcher.objects);
         assert!(objects.watch_from(store, cut));
         objects.pause_followed_overload();
-        assert_eq!(
-            objects.object_of(a).expect("A").status(),
-            ObjectStatus::Ready
-        );
-        assert!(!objects.object_of(a).expect("A").is_overloaded());
+        let before = objects.object_of(a).expect("A");
+        assert_eq!(before.status(), ObjectStatus::Ready);
+        assert!(!before.is_overloaded());
+        for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+            before.record_circuit_breaker_outcome(false);
+        }
+        assert_eq!(before.circuit_breaker_state(), CircuitState::Open);
 
         let mut relabel_a = objects.told_row(store, a).expect("row A");
         relabel_a
@@ -1936,16 +1945,16 @@ fn a_resumed_relabel_demotes_inherited_runtime_and_leaks_no_pending_state_metric
         objects.put(&relabel_a, built, OldLife::Ends);
 
         let mid = objects.object_of(a).expect("relabelled A");
-        assert_eq!(
-            mid.status(),
-            ObjectStatus::Pending,
-            "resumed relabel must demote inherited Ready runtime before reconcile"
-        );
+        assert_eq!(mid.status(), ObjectStatus::Ready);
+        assert!(mid.is_overloaded());
         assert!(!mid.is_available());
+        assert_eq!(mid.circuit_breaker_state(), CircuitState::Open);
+        assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
 
         objects.reconcile_followed_overload(store, true);
         assert_eq!(mid.status(), ObjectStatus::Ready);
         assert!(mid.is_overloaded());
+        assert_eq!(mid.circuit_breaker_state(), CircuitState::Open);
         assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
 
         let rendered = handle.render();
@@ -1965,4 +1974,51 @@ fn a_resumed_relabel_demotes_inherited_runtime_and_leaks_no_pending_state_metric
             "overloaded state gauge must read 1:\n{rendered}"
         );
     });
+}
+
+#[test]
+fn a_resumed_relabel_keeps_an_open_circuit_breaker_open_while_installing_veto() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    cut.rows[0].status = WorkerStatus::Ready;
+    cut.rows[0].overloaded = true;
+    let a = cut.rows[0].id;
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    assert!(objects.watch_from(store, cut));
+    objects.pause_followed_overload();
+
+    let before = objects.object_of(a).expect("A");
+    assert_eq!(before.status(), ObjectStatus::Ready);
+    assert!(!before.is_overloaded());
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        before.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(before.circuit_breaker_state(), CircuitState::Open);
+
+    let mut relabel_a = objects.told_row(store, a).expect("row A");
+    relabel_a
+        .facts
+        .labels
+        .insert("tier".to_owned(), "iron".to_owned());
+    relabel_a.revision += 1;
+    assert!(hand(
+        &watcher,
+        1,
+        MembershipChange::Relabelled { id: a },
+        Some(relabel_a)
+    ));
+
+    let after = objects.object_of(a).expect("relabelled A");
+    assert_eq!(after.status(), ObjectStatus::Ready);
+    assert!(after.is_overloaded());
+    assert!(!after.is_available());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+    assert_eq!(
+        after.circuit_breaker_state(),
+        CircuitState::Open,
+        "resumed relabel must not synthesize a Pending->Ready transition that readmits an open breaker"
+    );
 }
