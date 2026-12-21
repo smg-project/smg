@@ -1408,7 +1408,16 @@ impl BasicWorker {
             }
         };
         time::timeout(timeout, probe).await.unwrap_or_else(|_| {
-            tracing::warn!("gRPC health timed out for {}", self.metadata.redacted_url);
+            let phase = if self.engine_connection.load_full().get().is_some() {
+                "awaiting the health RPC"
+            } else {
+                "connecting"
+            };
+            tracing::warn!(
+                "gRPC health timed out after {}s {phase} for {}",
+                timeout.as_secs(),
+                self.metadata.redacted_url
+            );
             Ok(false)
         })
     }

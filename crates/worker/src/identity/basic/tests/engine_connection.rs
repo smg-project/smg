@@ -437,11 +437,24 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
 
 enum DialStep {
     Hang,
-    Delay { dial: Duration, rpc: Duration },
+    Delay {
+        dial: Duration,
+        rpc: Duration,
+    },
+    Fail {
+        after: Duration,
+        reason: &'static str,
+    },
+    RpcError {
+        dial: Duration,
+        rpc: Duration,
+        status: tonic::Status,
+    },
 }
 
 struct DelayedHealthEngine {
     rpc_delay: Duration,
+    rpc_err: Option<tonic::Status>,
     health_calls: Arc<AtomicUsize>,
 }
 
@@ -459,6 +472,9 @@ impl EngineConnection for DelayedHealthEngine {
         self.health_calls.fetch_add(1, Ordering::SeqCst);
         if !self.rpc_delay.is_zero() {
             tokio::time::sleep(self.rpc_delay).await;
+        }
+        if let Some(status) = &self.rpc_err {
+            return Err(status.clone());
         }
         Ok(HealthAnswer {
             healthy: true,
@@ -588,6 +604,23 @@ impl EngineConnector for TimedHealthConnector {
                 }
                 Ok(Arc::new(DelayedHealthEngine {
                     rpc_delay: rpc,
+                    rpc_err: None,
+                    health_calls: Arc::clone(&self.health_calls),
+                }))
+            }
+            DialStep::Fail { after, reason } => {
+                if !after.is_zero() {
+                    tokio::time::sleep(after).await;
+                }
+                Err(reason.to_string())
+            }
+            DialStep::RpcError { dial, rpc, status } => {
+                if !dial.is_zero() {
+                    tokio::time::sleep(dial).await;
+                }
+                Ok(Arc::new(DelayedHealthEngine {
+                    rpc_delay: rpc,
+                    rpc_err: Some(status),
                     health_calls: Arc::clone(&self.health_calls),
                 }))
             }
@@ -775,27 +808,28 @@ async fn grpc_health_check_dial_timeout_unblocks_queued_engine_connection() {
     );
     let worker = probed_grpc_worker(Arc::clone(&connector), 5).build();
 
-    let (probe, queued) = tokio::join!(
-        async {
-            let started = Instant::now();
-            let outcome =
-                tokio::time::timeout(Duration::from_secs(10), worker.check_health_async()).await;
-            (started.elapsed(), outcome)
-        },
-        async {
-            entered.notified().await;
-            let started = Instant::now();
-            let conn = worker.engine_connection().await;
-            (started.elapsed(), conn)
-        }
-    );
+    let (probe, queued) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            async {
+                let started = Instant::now();
+                let outcome = worker.check_health_async().await;
+                (started.elapsed(), outcome)
+            },
+            async {
+                entered.notified().await;
+                let started = Instant::now();
+                let conn = worker.engine_connection().await;
+                (started.elapsed(), conn)
+            }
+        )
+    })
+    .await
+    .expect("probe and queued caller must not hang");
 
     let (probe_elapsed, probe_outcome) = probe;
     assert_eq!(probe_elapsed, Duration::from_secs(5));
     assert!(matches!(
-        probe_outcome
-            .expect("probe must not hang")
-            .expect_err("timed-out dial fails the probe"),
+        probe_outcome.expect_err("timed-out dial fails the probe"),
         WorkerError::HealthCheckFailed { .. }
     ));
 
@@ -869,4 +903,91 @@ async fn grpc_health_check_dial_timeout_records_failed_probe_in_health_manager()
     assert_eq!(connector.health_calls(), 1);
     assert!(worker.engine_connection_if_initialized().is_some());
     manager.shutdown().await;
+}
+
+#[tracing_test::traced_test]
+#[tokio::test(start_paused = true)]
+async fn grpc_health_check_timeout_warning_distinguishes_dial_and_rpc_phase() {
+    let dial_timeout = TimedHealthConnector::new([DialStep::Delay {
+        dial: Duration::from_secs(6),
+        rpc: Duration::ZERO,
+    }]);
+    let worker = probed_grpc_worker(Arc::clone(&dial_timeout), 5).build();
+    let err = worker
+        .check_health_async()
+        .await
+        .expect_err("6 s dial must fail a 5 s health probe");
+    assert!(
+        matches!(err, WorkerError::HealthCheckFailed { .. }),
+        "{err:?}"
+    );
+    assert!(logs_contain(
+        "gRPC health timed out after 5s connecting for"
+    ));
+    assert!(!logs_contain("awaiting the health RPC"));
+
+    let rpc_timeout = TimedHealthConnector::new([DialStep::Delay {
+        dial: Duration::from_secs(3),
+        rpc: Duration::from_secs(3),
+    }]);
+    let worker = probed_grpc_worker(Arc::clone(&rpc_timeout), 5).build();
+    let err = worker
+        .check_health_async()
+        .await
+        .expect_err("3 s dial + 3 s RPC must fail a 5 s health probe");
+    assert!(
+        matches!(err, WorkerError::HealthCheckFailed { .. }),
+        "{err:?}"
+    );
+    assert!(logs_contain(
+        "gRPC health timed out after 5s awaiting the health RPC for"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn grpc_health_check_surfaces_dial_failure_and_rpc_status_within_budget() {
+    let dial_fail = TimedHealthConnector::new([DialStep::Fail {
+        after: Duration::from_secs(1),
+        reason: "GRPC_CONNECT_FAILED: connection refused",
+    }]);
+    let worker = probed_grpc_worker(Arc::clone(&dial_fail), 5).build();
+    let started = Instant::now();
+    let err = worker
+        .check_health_async()
+        .await
+        .expect_err("dial error within budget must surface");
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert!(
+        matches!(
+            &err,
+            WorkerError::ConnectionFailed { url, reason }
+                if url == "grpc://engine:50051"
+                    && reason.contains("GRPC_CONNECT_FAILED: connection refused")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(dial_fail.connects(), 1);
+    assert_eq!(dial_fail.in_flight(), 0);
+    assert_eq!(dial_fail.health_calls(), 0);
+    assert!(worker.engine_connection_if_initialized().is_none());
+
+    let rpc_fail = TimedHealthConnector::new([DialStep::RpcError {
+        dial: Duration::from_secs(1),
+        rpc: Duration::from_secs(1),
+        status: tonic::Status::unavailable("engine warming up"),
+    }]);
+    let worker = probed_grpc_worker(Arc::clone(&rpc_fail), 5).build();
+    let started = Instant::now();
+    let err = worker
+        .check_health_async()
+        .await
+        .expect_err("health RPC status error must fail the probe");
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+    assert!(
+        matches!(err, WorkerError::HealthCheckFailed { .. }),
+        "{err:?}"
+    );
+    assert_eq!(rpc_fail.connects(), 1);
+    assert_eq!(rpc_fail.health_calls(), 1);
+    assert!(worker.engine_connection_if_initialized().is_some());
 }
