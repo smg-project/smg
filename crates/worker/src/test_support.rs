@@ -674,6 +674,7 @@ struct UnobservableWorker {
     url_reads: Option<Arc<AtomicUsize>>,
     hide_runtime: bool,
     reads: Option<Arc<AtomicUsize>>,
+    overload_reads: Option<Arc<AtomicUsize>>,
 }
 
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
@@ -682,6 +683,7 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         url_reads: None,
         hide_runtime: true,
         reads: None,
+        overload_reads: None,
     })
 }
 
@@ -691,6 +693,7 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         url_reads: Some(reads),
         hide_runtime: false,
         reads: None,
+        overload_reads: None,
     })
 }
 
@@ -700,6 +703,20 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         url_reads: None,
         hide_runtime: false,
         reads: Some(reads),
+        overload_reads: None,
+    })
+}
+
+pub fn counting_overload_reads(
+    worker: Arc<dyn Worker>,
+    reads: Arc<AtomicUsize>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: true,
+        reads: None,
+        overload_reads: Some(reads),
     })
 }
 
@@ -742,6 +759,13 @@ impl Worker for UnobservableWorker {
         } else {
             self.inner.runtime_state()
         }
+    }
+
+    fn is_overloaded(&self) -> bool {
+        self.overload_reads.as_ref().is_some_and(|reads| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            true
+        })
     }
 
     fn published_available(&self) -> bool {

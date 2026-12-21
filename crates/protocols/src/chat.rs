@@ -2450,7 +2450,250 @@ fn check_custom_copy<T: Copy + Serialize>(
     }
 }
 
+#[inline(never)]
+fn is_valid_chat_logit_bias(bias: &HashMap<String, f32>) -> bool {
+    const SMALL_BIAS_KEYS: usize = 16;
+    if bias.len() <= SMALL_BIAS_KEYS {
+        let mut seen = [0i32; SMALL_BIAS_KEYS];
+        for (len, (key, &val)) in bias.iter().enumerate() {
+            let Some(id) = key.parse::<i32>().ok().filter(|&id| id >= 0) else {
+                return false;
+            };
+            if val > 100.0 || val < -100.0 || seen[..len].contains(&id) {
+                return false;
+            }
+            seen[len] = id;
+        }
+        return true;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(bias.len());
+    for (key, &val) in bias {
+        let Some(id) = key.parse::<i32>().ok().filter(|&id| id >= 0) else {
+            return false;
+        };
+        if val > 100.0 || val < -100.0 || !seen.insert(id) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(never)]
+fn is_valid_chat_stop(stop: &StringOrArray) -> bool {
+    match stop {
+        StringOrArray::String(s) => {
+            !s.is_empty() && s.len() <= crate::common::MAX_STOP_SEQUENCE_BYTES
+        }
+        StringOrArray::Array(arr) => {
+            arr.len() <= 4
+                && arr
+                    .iter()
+                    .all(|s| !s.is_empty() && s.len() <= crate::common::MAX_STOP_SEQUENCE_BYTES)
+        }
+    }
+}
+
+#[inline(never)]
+fn is_valid_json_schema_format(fmt: &ResponseFormat) -> bool {
+    match fmt {
+        ResponseFormat::JsonSchema { json_schema } => {
+            validate_json_schema_shape(&json_schema.name, &json_schema.schema).is_ok()
+        }
+        _ => true,
+    }
+}
+
+#[inline(never)]
+fn is_valid_non_trivial_tool_choice(
+    req: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    tool_choice: &ToolChoice,
+) -> bool {
+    validate_non_trivial_tool_choice(req, provider, tool_choice).is_ok()
+}
+
+#[inline]
+fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
+    if req.messages.is_empty() {
+        return false;
+    }
+    if let Some(v) = req.frequency_penalty {
+        if !v.validate_range(Some(-2.0), Some(2.0), None, None) {
+            return false;
+        }
+    }
+    if let Some(bias) = &req.logit_bias {
+        if !is_valid_chat_logit_bias(bias) {
+            return false;
+        }
+    }
+    #[expect(deprecated, reason = "validating the deprecated max_tokens field")]
+    if let Some(v) = req.max_tokens {
+        if v < 1 {
+            return false;
+        }
+    }
+    if let Some(v) = req.max_completion_tokens {
+        if v < 1 {
+            return false;
+        }
+    }
+    if let Some(v) = req.n {
+        if !(1..=128).contains(&v) {
+            return false;
+        }
+    }
+    if let Some(v) = req.presence_penalty {
+        if !v.validate_range(Some(-2.0), Some(2.0), None, None) {
+            return false;
+        }
+    }
+    if let Some(stop) = &req.stop {
+        if !is_valid_chat_stop(stop) {
+            return false;
+        }
+    }
+    if let Some(v) = req.temperature {
+        if !v.validate_range(Some(0.0), Some(2.0), None, None) {
+            return false;
+        }
+    }
+    if let Some(v) = req.top_logprobs {
+        if v > 20 || !req.logprobs {
+            return false;
+        }
+    }
+    if let Some(v) = req.top_p {
+        if v > 1.0 || v <= 0.0 || v.is_nan() {
+            return false;
+        }
+    }
+    if let Some(v) = &req.verbosity {
+        if !matches!(v.as_str(), "low" | "medium" | "high") {
+            return false;
+        }
+    }
+    if let Some(v) = req.top_k {
+        if v != -1 && v < 1 {
+            return false;
+        }
+    }
+    if let Some(v) = req.min_p {
+        if !v.validate_range(Some(0.0), Some(1.0), None, None) {
+            return false;
+        }
+    }
+    if let Some(v) = req.repetition_penalty {
+        if !v.validate_range(Some(0.0), Some(2.0), None, None) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_valid_chat_cross_parameters(
+    req: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    generic_has_root: Option<bool>,
+) -> bool {
+    if req.stream_options.is_some() && !req.stream {
+        return false;
+    }
+    if let (Some(min), Some(max)) = (req.min_tokens, req.output_token_cap()) {
+        if min > max {
+            return false;
+        }
+    }
+    if let Some(fmt) = &req.response_format {
+        let has_format_constraint = matches!(
+            fmt,
+            ResponseFormat::JsonObject
+                | ResponseFormat::JsonSchema { .. }
+                | ResponseFormat::StructuralTag { .. }
+        );
+        if has_format_constraint && (req.regex.is_some() || req.ebnf.is_some()) {
+            return false;
+        }
+        if !is_valid_json_schema_format(fmt) {
+            return false;
+        }
+    }
+    if req.regex.is_some() && req.ebnf.is_some() {
+        return false;
+    }
+    if let Some(tools) = req.tools.as_deref() {
+        for tool in tools {
+            if tool.function.name.is_empty()
+                || tool
+                    .function
+                    .parameters
+                    .as_ref()
+                    .is_some_and(|schema| !schema.is_object())
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(tool_choice) = &req.tool_choice {
+        if !matches!(
+            tool_choice,
+            ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
+        ) && !is_valid_non_trivial_tool_choice(req, provider, tool_choice)
+        {
+            return false;
+        }
+    }
+    if req.continue_final_message && req.add_generation_prompt == Some(true) {
+        return false;
+    }
+    match generic_has_root {
+        Some(has_root) => !has_root,
+        None if provider == ProviderProfile::Generic => !req
+            .messages
+            .iter()
+            .any(|m| matches!(m, ChatMessage::Root { .. })),
+        None => provider.is_valid_non_generic_chat(req),
+    }
+}
+
 impl ChatCompletionRequest {
+    #[cold]
+    #[inline(never)]
+    fn collect_validation_errors(&self, provider: ProviderProfile) -> Result<(), ValidationErrors> {
+        let mut errors = None;
+        self.validate_fields(&mut errors);
+        if let Some(errors) = errors {
+            return Err(errors);
+        }
+        validate_chat_cross_parameters(self, provider).map_err(schema_validation_error)
+    }
+
+    #[inline(never)]
+    fn fill_default_tool_choice(&mut self, tools_empty: bool) {
+        let choice_value = if tools_empty {
+            ToolChoiceValue::None
+        } else {
+            ToolChoiceValue::Auto
+        };
+        self.tool_choice = Some(ToolChoice::Value(choice_value));
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        deprecated,
+        reason = "the migration of deprecated functions and function_call fields"
+    )]
+    fn migrate_deprecated_fields(&mut self) {
+        if self.functions.is_some() && self.tools.is_none() {
+            self.migrate_deprecated_functions();
+        }
+        if self.function_call.is_some() && self.tool_choice.is_none() {
+            self.migrate_deprecated_function_call();
+        }
+    }
+
     #[inline]
     fn validate_fields(&self, e: &mut Option<ValidationErrors>) {
         check_custom(e, "messages", self.messages.as_slice(), validate_messages);
@@ -2507,22 +2750,46 @@ impl ChatCompletionRequest {
         &self,
         provider: impl FnOnce() -> ProviderProfile,
     ) -> Result<(), ValidationErrors> {
-        let mut errors = None;
-        self.validate_fields(&mut errors);
-        if let Some(errors) = errors {
-            return Err(errors);
+        if is_valid_chat_fields(self) {
+            let provider = provider();
+            if is_valid_chat_cross_parameters(self, provider, None) {
+                return Ok(());
+            }
+            return self.collect_validation_errors(provider);
         }
-        validate_chat_cross_parameters(self, provider()).map_err(schema_validation_error)
+        self.collect_validation_errors(provider())
     }
 
     /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:
-    /// `normalize_with_profile` never mutates `self.model`.
+    /// no normalization step below mutates `self.model`.
     #[cfg(feature = "axum")]
     #[inline]
     pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ValidationErrors> {
         let provider = ProviderProfile::for_model(&self.model);
-        self.normalize_with_profile(provider);
-        self.validate_with(|| provider)
+        #[expect(
+            deprecated,
+            reason = "checking deprecated functions and function_call fields"
+        )]
+        if self.functions.is_some() || self.function_call.is_some() {
+            self.migrate_deprecated_fields();
+        }
+        let generic_has_root = if provider == ProviderProfile::Generic {
+            Some(crate::profile::normalize_generic_chat_and_check_root(self))
+        } else {
+            provider.normalize_non_generic_chat(self);
+            None
+        };
+        if let Some(tools) = &self.tools {
+            if self.tool_choice.is_none() {
+                self.fill_default_tool_choice(tools.is_empty());
+            }
+        }
+        if is_valid_chat_fields(self)
+            && is_valid_chat_cross_parameters(self, provider, generic_has_root)
+        {
+            return Ok(());
+        }
+        self.collect_validation_errors(provider)
     }
 }
 impl Normalizable for ChatCompletionRequest {
@@ -2551,30 +2818,17 @@ impl ChatCompletionRequest {
     fn normalize_with_profile(&mut self, provider: ProviderProfile) {
         #[expect(
             deprecated,
-            reason = "the migration of the deprecated functions to tools"
+            reason = "checking deprecated functions and function_call fields"
         )]
-        if self.functions.is_some() && self.tools.is_none() {
-            self.migrate_deprecated_functions();
-        }
-
-        #[expect(
-            deprecated,
-            reason = "the migration of the deprecated function_call to tool_choice"
-        )]
-        if self.function_call.is_some() && self.tool_choice.is_none() {
-            self.migrate_deprecated_function_call();
+        if self.functions.is_some() || self.function_call.is_some() {
+            self.migrate_deprecated_fields();
         }
 
         provider.normalize_chat(self);
 
         if let Some(tools) = &self.tools {
             if self.tool_choice.is_none() {
-                let choice_value = if tools.is_empty() {
-                    ToolChoiceValue::None
-                } else {
-                    ToolChoiceValue::Auto
-                };
-                self.tool_choice = Some(ToolChoice::Value(choice_value));
+                self.fill_default_tool_choice(tools.is_empty());
             }
         }
     }
