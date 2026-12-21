@@ -60,6 +60,7 @@ pub(super) struct Slots<T> {
     /// Each member's slot, by the member's URL: a URL has one member.
     keys: HashMap<String, String>,
     pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
+    waiting_count: usize,
 }
 
 impl<T> Default for Slots<T> {
@@ -68,6 +69,7 @@ impl<T> Default for Slots<T> {
             engines: HashMap::new(),
             keys: HashMap::new(),
             leaving: HashMap::new(),
+            waiting_count: 0,
         }
     }
 }
@@ -98,6 +100,7 @@ impl<T> Slots<T> {
     /// Empty every slot: the members are dropped and the tasks handed out.
     pub(super) fn drain(&mut self) -> Vec<(String, T)> {
         self.keys.clear();
+        self.waiting_count = 0;
         self.engines
             .drain()
             .filter_map(|(key, slot)| Some((key, slot.task?)))
@@ -129,26 +132,43 @@ impl<T> Slots<T> {
         }
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
-        slot.members.insert(worker.url().to_string(), member)
+        let old = slot.members.insert(worker.url().to_string(), member);
+        self.waiting_count -= usize::from(old.as_ref().is_some_and(|m| m.waiting_for_place));
+        old
     }
 
     pub(super) fn member(&self, key: &str, url: &str) -> Option<&Member> {
         self.engines.get(key)?.members.get(url)
     }
 
-    pub(super) fn member_mut(&mut self, key: &str, url: &str) -> Option<&mut Member> {
-        self.engines.get_mut(key)?.members.get_mut(url)
+    pub(super) fn refuse(&mut self, key: &str, url: &str) {
+        if let Some(m) = self
+            .engines
+            .get_mut(key)
+            .and_then(|s| s.members.get_mut(url))
+        {
+            self.waiting_count -= usize::from(std::mem::replace(&mut m.waiting_for_place, false));
+            m.refused = true;
+        }
     }
 
     pub(super) fn set_waiting(&mut self, key: &str, url: &str, waiting: bool) -> bool {
-        self.member_mut(key, url).is_some_and(|m| {
-            m.waiting_for_place = waiting && !m.refused && m.kind == SubscriptionKind::Events;
-            m.waiting_for_place
-        })
+        let Some(m) = self
+            .engines
+            .get_mut(key)
+            .and_then(|s| s.members.get_mut(url))
+        else {
+            return false;
+        };
+        let next = waiting && !m.refused && m.kind == SubscriptionKind::Events;
+        self.waiting_count = self.waiting_count + usize::from(next)
+            - usize::from(std::mem::replace(&mut m.waiting_for_place, next));
+        next
     }
 
     pub(super) fn leave(&mut self, key: &str, worker_url: &str) -> Option<Member> {
         let left = self.engines.get_mut(key)?.members.remove(worker_url)?;
+        self.waiting_count -= usize::from(left.waiting_for_place);
         self.keys.remove(worker_url);
         self.prune(key);
         Some(left)
@@ -191,10 +211,7 @@ impl<T> Slots<T> {
     }
 
     pub(super) fn any_waiting(&self) -> bool {
-        self.engines
-            .values()
-            .flat_map(|s| s.members.values())
-            .any(|m| !m.refused && m.kind == SubscriptionKind::Events && m.waiting_for_place)
+        self.waiting_count > 0
     }
 
     /// Whether the slot's member under `worker`'s URL is this object (the
@@ -448,13 +465,13 @@ mod tests {
 
         assert!(slots.set_waiting(ENGINE, events.url(), true));
         assert!(slots.any_waiting());
+        assert_eq!(slots.waiting_count, 1);
         assert!(slots
             .member(ENGINE, events.url())
             .is_some_and(|m| m.waiting_for_place));
-        let m = slots.member_mut(ENGINE, events.url()).unwrap();
-        m.refused = true;
-        m.waiting_for_place = false;
+        slots.refuse(ENGINE, events.url());
         assert!(!slots.any_waiting());
+        assert_eq!(slots.waiting_count, 0);
         assert!(slots
             .member(ENGINE, events.url())
             .is_some_and(|m| m.refused));
@@ -471,5 +488,42 @@ mod tests {
         slots.join(ENGINE, &again, "m".to_string(), Events);
         assert!(!slots.member(ENGINE, again.url()).is_some_and(|m| m.refused));
         assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
+    }
+
+    #[test]
+    fn waiting_count_tracks_set_replace_move_leave_refuse_and_drain() {
+        let mut slots = Slots::<u8>::default();
+        let (r0, r1, r2) = (rank_worker(0), rank_worker(1), rank_worker(2));
+        slots.join(ENGINE, &r0, "m".to_string(), Events);
+        slots.join(ENGINE, &r1, "m".to_string(), Events);
+        slots.join(ENGINE, &r2, "m".to_string(), Loads);
+        assert!(!slots.any_waiting());
+
+        assert!(!slots.set_waiting(ENGINE, r2.url(), true));
+        assert_eq!(slots.waiting_count, 0);
+
+        assert!(slots.set_waiting(ENGINE, r0.url(), true));
+        assert!(slots.set_waiting(ENGINE, r0.url(), true));
+        assert!(slots.set_waiting(ENGINE, r1.url(), true));
+        assert_eq!(slots.waiting_count, 2);
+        assert!(slots.any_waiting());
+
+        let r0_v2 = rank_worker(0);
+        slots.join(ENGINE, &r0_v2, "m".to_string(), Events);
+        assert_eq!(slots.waiting_count, 1);
+
+        let r1_moved = rank_worker(1);
+        slots.join("grpc://other:9000", &r1_moved, "m".to_string(), Events);
+        assert_eq!(slots.waiting_count, 0);
+        assert!(!slots.any_waiting());
+
+        assert!(slots.set_waiting(ENGINE, r0_v2.url(), true));
+        assert!(slots.set_waiting("grpc://other:9000", r1_moved.url(), true));
+        assert_eq!(slots.waiting_count, 2);
+        slots.leave(ENGINE, r0_v2.url());
+        assert_eq!(slots.waiting_count, 1);
+        slots.drain();
+        assert_eq!(slots.waiting_count, 0);
+        assert!(!slots.any_waiting());
     }
 }

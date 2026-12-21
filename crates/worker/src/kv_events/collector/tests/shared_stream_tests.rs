@@ -1068,6 +1068,7 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
                 done,
                 join_error: metrics::Counter::noop(),
                 ended: false,
+                streamless: false,
             }),
         );
     }
@@ -1139,6 +1140,7 @@ async fn a_mid_join_retirement_reaps_an_aborted_task_and_restarts_the_stream() {
                 done,
                 join_error: metrics::Counter::noop(),
                 ended: false,
+                streamless: false,
             }),
         );
     }
@@ -1204,6 +1206,7 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
                 done,
                 join_error: metrics::Counter::noop(),
                 ended: false,
+                streamless: false,
             }),
         );
     }
@@ -1266,6 +1269,7 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
                 done,
                 join_error: metrics::Counter::noop(),
                 ended: false,
+                streamless: false,
             }),
         );
     }
@@ -3428,4 +3432,186 @@ fn a_same_url_non_carrier_swap_preserves_the_degraded_ranks_gauge() {
             collector.stop().await;
         });
     });
+}
+
+#[test]
+fn a_same_url_non_carrier_swap_initializes_kv_counters_without_resetting_degraded_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let base = "grpc://shared-swap-counters:9000";
+    let engine = ScriptedEngine::new(Script::Open);
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(host);
+    let rank0 = engine.rank_worker(base, 0, 4);
+    let rank1 = engine.rank_worker(base, 1, 4);
+    runtime.block_on(async {
+        for worker in [&rank0, &rank1] {
+            collector
+                .on_worker_added(worker, SubscriptionKind::Events)
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+            .await
+            .expect("carrier subscribes");
+    });
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            Metrics::set_kv_event_degraded_ranks(rank1.url(), 1);
+            let replacement = engine.rank_worker(base, 1, 4);
+            collector
+                .on_worker_added(&replacement, SubscriptionKind::Events)
+                .await;
+            let rendered = handle.render();
+            let degraded = format!(
+                "smg_kv_event_degraded_ranks{{worker=\"{}\"}} 1",
+                rank1.url()
+            );
+            let missed = format!(
+                "smg_kv_event_missed_batches_total{{worker=\"{}\"}} 0",
+                rank1.url()
+            );
+            assert!(
+                rendered.lines().any(|line| line == degraded),
+                "same-URL swap must keep degraded gauge; got:\n{rendered}"
+            );
+            assert!(
+                rendered.lines().any(|line| line == missed),
+                "same-URL swap must initialize KV counter baselines; got:\n{rendered}"
+            );
+            collector.stop().await;
+        });
+    });
+}
+
+#[tokio::test]
+async fn a_replacement_joining_streamless_loads_only_wait_retires_inherited_wedge() {
+    use crate::health::liveness;
+
+    struct ToggleLoadsOnlyHost(AtomicBool);
+
+    impl KvEventHost for ToggleLoadsOnlyHost {
+        type Sink = NullSink;
+        type Ticket = ();
+
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<NullSink>> {
+            Some((Arc::new(NullSink), ()))
+        }
+
+        fn open_stream(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> KvEventOpen<NullSink> {
+            if self.0.load(Ordering::Acquire) {
+                KvEventOpen::LoadsOnly
+            } else {
+                KvEventOpen::Feed((Arc::new(NullSink), ()))
+            }
+        }
+    }
+
+    let base = "grpc://shared-streamless-wedge:9000";
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::Refuse(Status::unimplemented("no stream")),
+        Script::Open,
+    ]));
+    let host = Arc::new(ToggleLoadsOnlyHost(AtomicBool::new(true)));
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+
+    let rank0 = engine.rank_worker(base, 0, 4);
+    let old1 = engine.rank_worker(base, 1, 4);
+    registry.register(Arc::clone(&rank0)).expect("rank0");
+    registry.register(Arc::clone(&old1)).expect("old1");
+
+    let rt0 = rank0.runtime_state().expect("rank0 runtime");
+    let rt1 = old1.runtime_state().expect("rank1 runtime");
+    liveness::on_load_report(
+        &rank0,
+        Some(rt0.as_ref()),
+        0,
+        Some(Duration::from_secs(5)),
+        true,
+        None,
+    );
+    liveness::on_load_report(
+        &old1,
+        Some(rt1.as_ref()),
+        0,
+        Some(Duration::from_secs(5)),
+        true,
+        None,
+    );
+    assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+    assert_eq!(old1.stall_reason(), Some(StallReason::Wedged));
+
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    collector
+        .on_worker_added(&old1, SubscriptionKind::Events)
+        .await;
+
+    let new1 = engine.rank_worker(base, 1, 4);
+    registry.register_or_replace(Arc::clone(&new1));
+    let new1_rt = new1.runtime_state().expect("new1 runtime");
+    assert_eq!(new1.stall_reason(), Some(StallReason::Wedged));
+    assert!(new1_rt.engine_stalled());
+
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("loads-only fallback attempted SubscribeKvEvents");
+    wait_until("carrier retired rank0's stall on UNIMPLEMENTED", || {
+        rank0.stall_reason().is_none() && !rt0.engine_stalled()
+    })
+    .await;
+    assert_eq!(new1.stall_reason(), Some(StallReason::Wedged));
+    assert!(new1_rt.engine_stalled());
+
+    collector
+        .on_worker_added(&new1, SubscriptionKind::Events)
+        .await;
+    liveness::on_load_poll(&new1, Some(new1_rt.as_ref()), 0);
+    assert_eq!(
+        new1.stall_reason(),
+        None,
+        "replacement joining streamless LoadsOnly wait must retire inherited Wedged veto"
+    );
+    assert!(!new1_rt.engine_stalled());
+
+    host.0.store(false, Ordering::Release);
+    let _ = collector
+        .freed_places
+        .send((Arc::from(UNKNOWN_MODEL_ID), Arc::default()));
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("carrier opened live Events stream at freed place");
+
+    liveness::on_load_report(
+        &new1,
+        Some(new1_rt.as_ref()),
+        0,
+        Some(Duration::from_secs(5)),
+        true,
+        None,
+    );
+    assert_eq!(new1.stall_reason(), Some(StallReason::Wedged));
+    let new1_v2 = engine.rank_worker(base, 1, 4);
+    registry.register_or_replace(Arc::clone(&new1_v2));
+    collector
+        .on_worker_added(&new1_v2, SubscriptionKind::Events)
+        .await;
+    assert_eq!(
+        new1_v2.stall_reason(),
+        Some(StallReason::Wedged),
+        "replacement joining a live stream reopened from streamless wait keeps its Wedged veto"
+    );
+    assert!(new1_v2.runtime_state().unwrap().engine_stalled());
+    collector.stop().await;
 }
