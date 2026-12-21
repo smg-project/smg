@@ -5916,6 +5916,10 @@ pub(crate) fn resize_bicubic_torch_aa_into(
         .and_then(|pixels| pixels.checked_mul(3));
     assert_eq!(Some(out.len()), want, "destination length mismatch");
     let (in_w, in_h, data) = rgb_bytes(image);
+    if in_w == out_w as usize && in_h == out_h as usize {
+        out.copy_from_slice(&data);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     resize_pil_bytes_into::<3>(
         &data,

@@ -1125,7 +1125,7 @@ impl LlavaNextProcessor {
     fn samples(&self, images: &[&DynamicImage]) -> Result<NextSamples, TransformError> {
         TransformError::if_empty(images)?;
 
-        let mut per_image = Vec::with_capacity(images.len());
+        let mut per_image: Vec<Vec<DynamicImage>> = Vec::with_capacity(images.len());
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
 
@@ -1137,16 +1137,9 @@ impl LlavaNextProcessor {
         for image in images {
             let original_size = image.dimensions();
             item_sizes.push(original_size);
-            feature_token_counts.push(self.calculate_num_tokens(original_size.0, original_size.1)?);
 
             let best_resolution = self.select_best_resolution(original_size);
-            let resized = padded_placement(original_size, best_resolution).0;
-            for (size, what) in [
-                (resized, "LLaVA-NeXT resize"),
-                ((target_size, target_size), "LLaVA-NeXT overview"),
-            ] {
-                checked_rgb_len(size, resize_pixel_bytes(image, size, filter), what)?;
-            }
+            feature_token_counts.push(self.validate_image_tokens(image, best_resolution)?);
             let image_padded = self.resize_and_pad_image(image, best_resolution);
             let image_original_resize =
                 resize_as_reference(image, target_size, target_size, filter).into_owned();
@@ -1163,23 +1156,45 @@ impl LlavaNextProcessor {
         })
     }
 
+    fn validate_image_tokens(
+        &self,
+        image: &DynamicImage,
+        best: (u32, u32),
+    ) -> Result<usize, TransformError> {
+        let size = image.dimensions();
+        let pixel_bytes = u64::from(image.color().bytes_per_pixel());
+        let side = self.base.target_side();
+        if self.base.transforms.filter != FilterType::CatmullRom && pixel_bytes > RGB_PIXEL_BYTES {
+            let resized = padded_placement(size, best).0;
+            let what = if resized == best {
+                "LLaVA-NeXT canvas"
+            } else {
+                "LLaVA-NeXT resize"
+            };
+            for (dst, label) in [((side, side), "LLaVA-NeXT overview"), (resized, what)] {
+                if size != dst {
+                    check_pixel_limit(dst, pixel_bytes, label)?;
+                }
+            }
+        }
+        self.calculate_num_tokens(size.0, size.1)
+    }
+
     fn plan_direct_batch(
         &self,
         images: &[&DynamicImage],
     ) -> Result<Option<NextDirectBatch>, TransformError> {
         TransformError::if_empty(images)?;
-        let transforms = &self.base.transforms;
         let side = self.base.target_side();
-        if !transforms.do_resize || side == 0 || self.sample_crop() != (side, side) {
+        if !self.base.transforms.do_resize || side == 0 || self.sample_crop() != (side, side) {
             return Ok(None);
         }
         let mut plans = Vec::with_capacity(images.len());
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut max_patches = 0usize;
         for image in images {
-            let size = image.dimensions();
-            feature_token_counts.push(self.calculate_num_tokens(size.0, size.1)?);
-            let target = self.select_best_resolution(size);
+            let target = self.select_best_resolution(image.dimensions());
+            feature_token_counts.push(self.validate_image_tokens(image, target)?);
             let (tw, th) = target;
             if tw == 0 || th == 0 || !tw.is_multiple_of(side) || !th.is_multiple_of(side) {
                 return Ok(None);
@@ -1292,35 +1307,22 @@ impl LlavaNextProcessor {
             let side = batch.side as usize;
             let splitter = RgbSplitter::detect();
             let mut scratch = [[0u8; PLANES_STRIP_PIXELS]; 3];
-            return self.write_direct_wire(images, batch, W::DTYPE, |dst, rgb, plan| match plan {
-                None => {
+            return self.write_direct_wire(images, batch, W::DTYPE, |dst, rgb, plan| {
+                let (canvas_w, grid) =
+                    plan.map_or((side, (1, 1)), |p| (p.target.0 as usize, p.grid));
+                let patch_bytes = dst.len() / (grid.0 * grid.1);
+                for (index, slot) in dst.chunks_exact_mut(patch_bytes).enumerate() {
+                    let origin = ((index % grid.0) * side, (index / grid.0) * side);
                     #[cfg(test)]
                     striped_planes::count_plane(W::DTYPE);
-                    striped_planes::write_rgb_planes_striped(
-                        dst,
-                        rgb,
+                    striped_planes::write_rgb_tile_planes_striped(
+                        slot,
+                        (rgb, canvas_w, origin, side),
                         splitter,
                         &mut scratch,
                         writer,
                         &transforms.table,
                     );
-                }
-                Some(plan) => {
-                    let canvas_w = plan.target.0 as usize;
-                    let patch_bytes = dst.len() / (plan.grid.0 * plan.grid.1);
-                    for (index, slot) in dst.chunks_exact_mut(patch_bytes).enumerate() {
-                        let origin = ((index % plan.grid.0) * side, (index / plan.grid.0) * side);
-                        #[cfg(test)]
-                        striped_planes::count_plane(W::DTYPE);
-                        striped_planes::write_rgb_tile_planes_striped(
-                            slot,
-                            (rgb, canvas_w, origin, side),
-                            splitter,
-                            &mut scratch,
-                            writer,
-                            &transforms.table,
-                        );
-                    }
                 }
             });
         }
@@ -1546,9 +1548,9 @@ impl VisionPreProcessor for LlavaNextProcessor {
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         let side = self.base.target_side();
-        checked_rgb_len((side, side), RGB_PIXEL_BYTES, "LLaVA-NeXT overview")?;
+        check_pixel_limit((side, side), RGB_PIXEL_BYTES, "LLaVA-NeXT overview")?;
         let best = self.select_best_resolution((width, height));
-        checked_rgb_len(best, RGB_PIXEL_BYTES, "LLaVA-NeXT canvas")?;
+        check_pixel_limit(best, RGB_PIXEL_BYTES, "LLaVA-NeXT canvas")?;
         let ((sample_rows, sample_columns), (grid_rows, grid_columns)) =
             self.feature_grid((width, height), best);
 
@@ -1693,24 +1695,21 @@ fn resize_and_pad_image(
     ))
 }
 
-fn checked_rgb_len(size: (u32, u32), bpp: u64, what: &str) -> Result<usize, TransformError> {
+fn check_pixel_limit(size: (u32, u32), pixel_bytes: u64, what: &str) -> Result<(), TransformError> {
     if let Some((bytes, limit)) =
-        buffer_over_decoder_limit(u64::from(size.0), u64::from(size.1), bpp)
+        buffer_over_decoder_limit(u64::from(size.0), u64::from(size.1), pixel_bytes)
     {
         return Err(TransformError::ShapeError(format!(
             "{what} ({}x{}) needs {bytes} bytes, above the {limit} bytes decoder limit",
             size.0, size.1
         )));
     }
-    batch_len(&[size.0 as usize, size.1 as usize], 3, what)
+    Ok(())
 }
 
-fn resize_pixel_bytes(image: &DynamicImage, size: (u32, u32), filter: FilterType) -> u64 {
-    if filter != FilterType::CatmullRom && image.dimensions() != size {
-        u64::from(image.color().bytes_per_pixel()).max(RGB_PIXEL_BYTES)
-    } else {
-        RGB_PIXEL_BYTES
-    }
+fn checked_rgb_len(size: (u32, u32), what: &str) -> Result<usize, TransformError> {
+    check_pixel_limit(size, RGB_PIXEL_BYTES, what)?;
+    batch_len(&[size.0 as usize, size.1 as usize], 3, what)
 }
 
 fn take_pooled(len: usize, what: &str) -> Result<Vec<u8>, TransformError> {
@@ -1724,8 +1723,7 @@ fn resize_to_rgb_pooled<'a>(
     filter: FilterType,
     what: &str,
 ) -> Result<RgbBuf<'a>, TransformError> {
-    let pixel_bytes = resize_pixel_bytes(image, (width, height), filter);
-    let bytes = checked_rgb_len((width, height), pixel_bytes, what)?;
+    let bytes = checked_rgb_len((width, height), what)?;
     if image.dimensions() == (width, height) {
         if let DynamicImage::ImageRgb8(rgb) = image {
             return Ok(RgbBuf::Borrowed(&rgb.as_raw()[..bytes]));
@@ -1749,8 +1747,7 @@ fn resize_and_pad_canvas(
     target: (u32, u32),
     filter: FilterType,
 ) -> Result<RgbBuf<'_>, TransformError> {
-    let target_w = target.0;
-    let canvas_bytes = checked_rgb_len(target, RGB_PIXEL_BYTES, "LLaVA-NeXT canvas")?;
+    let canvas_bytes = checked_rgb_len(target, "LLaVA-NeXT canvas")?;
     let ((new_w, new_h), (paste_x, paste_y)) = padded_placement(image.dimensions(), target);
     if paste_x == 0 && paste_y == 0 && (new_w, new_h) == target {
         return resize_to_rgb_pooled(image, target, filter, "LLaVA-NeXT canvas");
@@ -1760,12 +1757,9 @@ fn resize_and_pad_canvas(
         canvas.fill(0);
         return Ok(RgbBuf::Recycled(canvas));
     }
-    let (row_bytes, top_bytes, pic_bytes) = (
-        target_w as usize * 3,
-        paste_y as usize * target_w as usize * 3,
-        new_h as usize * target_w as usize * 3,
-    );
-    let mut canvas = if paste_x == 0 && new_w == target_w && filter == FilterType::CatmullRom {
+    let row_bytes = target.0 as usize * 3;
+    let (top_bytes, pic_bytes) = (paste_y as usize * row_bytes, new_h as usize * row_bytes);
+    let mut canvas = if paste_x == 0 && new_w == target.0 && filter == FilterType::CatmullRom {
         let mut canvas = take_pooled(canvas_bytes, "LLaVA-NeXT canvas")?;
         let dst = &mut canvas[top_bytes..top_bytes + pic_bytes];
         resize_bicubic_torch_aa_into(image, new_w, new_h, dst);
@@ -2904,7 +2898,7 @@ mod tests {
     fn llava_next_direct_canvas_refuses_wrapping_target_before_allocation() {
         static REFUSAL_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         let img = DynamicImage::ImageRgb8(gradient(64, 64, 1));
-        assert!(checked_rgb_len((13_377, 13_377), RGB_PIXEL_BYTES, "decoder limit").is_ok());
+        assert!(checked_rgb_len((13_377, 13_377), "decoder limit").is_ok());
         let mut at_limit = LlavaNextProcessor::new();
         at_limit.image_grid_pinpoints = vec![(13_377, 13_377)];
         assert!(
@@ -2912,7 +2906,7 @@ mod tests {
             "13_377x13_377 must pass token preflight"
         );
         assert!(matches!(
-            checked_rgb_len((13_378, 13_378), RGB_PIXEL_BYTES, "decoder limit"),
+            checked_rgb_len((13_378, 13_378), "decoder limit"),
             Err(TransformError::ShapeError(_))
         ));
         buffer_pool::with_pool(&REFUSAL_POOL, || {
@@ -3024,7 +3018,7 @@ mod tests {
     }
 
     #[test]
-    fn llava_next_direct_canvas_non_bicubic_source_layout_cap_refuses_and_recycles_pool() {
+    fn llava_next_non_bicubic_source_layout_cap_refuses_before_pool_use() {
         static SOURCE_CAP_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         let rgb8 = DynamicImage::ImageRgb8(gradient(64, 64, 3));
         let rgba8 = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
@@ -3032,101 +3026,157 @@ mod tests {
             64,
             image::Rgba([10, 20, 30, 128]),
         ));
+        let rgba8_rect = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            63,
+            image::Rgba([10, 20, 30, 128]),
+        ));
         let rgb16 = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
             64,
             64,
             Rgb([100u16, 200, 300]),
         ));
-        // Threshold checks without allocating hundreds of megabytes:
-        assert!(checked_rgb_len(
-            (11_760, 11_760),
-            resize_pixel_bytes(&rgb8, (11_760, 11_760), FilterType::Triangle),
-            "rgb8 bilinear"
-        )
-        .is_ok());
-        assert!(checked_rgb_len(
-            (11_760, 11_760),
-            resize_pixel_bytes(&rgba8, (11_760, 11_760), FilterType::CatmullRom),
-            "rgba8 bicubic"
-        )
-        .is_ok());
-        assert!(checked_rgb_len(
-            (11_585, 11_585),
-            resize_pixel_bytes(&rgba8, (11_585, 11_585), FilterType::Triangle),
-            "rgba8 at limit"
-        )
-        .is_ok());
-        assert!(matches!(
-            checked_rgb_len(
-                (11_586, 11_586),
-                resize_pixel_bytes(&rgba8, (11_586, 11_586), FilterType::Triangle),
-                "rgba8 over limit"
-            ),
-            Err(TransformError::ShapeError(_))
+        let rgba16 = DynamicImage::ImageRgba16(image::ImageBuffer::from_pixel(
+            64,
+            64,
+            image::Rgba([100u16, 200, 300, 400]),
         ));
-        assert!(checked_rgb_len(
-            (9_459, 9_459),
-            resize_pixel_bytes(&rgb16, (9_459, 9_459), FilterType::Triangle),
-            "rgb16 at limit"
-        )
-        .is_ok());
+
+        // Exact 512 MiB limit (8,192^2 * 8 == 536,870,912) must pass; +1 px must refuse.
+        assert!(check_pixel_limit((8_192, 8_192), 8, "rgba16 exact limit").is_ok());
         assert!(matches!(
-            checked_rgb_len(
-                (9_460, 9_460),
-                resize_pixel_bytes(&rgb16, (9_460, 9_460), FilterType::Triangle),
-                "rgb16 over limit"
-            ),
+            check_pixel_limit((8_193, 8_193), 8, "rgba16 over limit"),
             Err(TransformError::ShapeError(_))
         ));
 
-        let mut proc = LlavaNextProcessor::new().with_preprocessor_config(&PreProcessorConfig {
-            resampling: Some(2),
-            ..reference_config()
-        });
-        proc.image_grid_pinpoints = vec![(11_760, 11_760)];
+        let bilinear = |side: u32, pinpoints: Vec<(u32, u32)>| {
+            let mut proc =
+                LlavaNextProcessor::new().with_preprocessor_config(&PreProcessorConfig {
+                    resampling: Some(2),
+                    ..reference_config()
+                });
+            proc.base.image_size = side;
+            proc.base.transforms.target_size = Some((side, side));
+            proc.base.transforms.crop_size = Some((side, side));
+            proc.image_grid_pinpoints = pinpoints;
+            proc
+        };
+
+        let bicubic = {
+            let mut proc = LlavaNextProcessor::new();
+            proc.image_grid_pinpoints = vec![(11_760, 11_760)];
+            proc
+        };
+        assert!(bicubic
+            .validate_image_tokens(&rgba8, (11_760, 11_760))
+            .is_ok());
+        assert!(bilinear(336, vec![(11_760, 11_760)])
+            .validate_image_tokens(&rgb8, (11_760, 11_760))
+            .is_ok());
+        assert!(bilinear(336, vec![(11_585, 11_585)])
+            .validate_image_tokens(&rgba8, (11_585, 11_585))
+            .is_ok());
+        assert!(matches!(
+            bilinear(336, vec![(11_586, 11_586)]).validate_image_tokens(&rgba8, (11_586, 11_586)),
+            Err(TransformError::ShapeError(_))
+        ));
+        assert!(bilinear(336, vec![(9_459, 9_459)])
+            .validate_image_tokens(&rgb16, (9_459, 9_459))
+            .is_ok());
+        assert!(matches!(
+            bilinear(336, vec![(9_460, 9_460)]).validate_image_tokens(&rgb16, (9_460, 9_460)),
+            Err(TransformError::ShapeError(_))
+        ));
+        assert!(bilinear(336, vec![(8_192, 8_192)])
+            .validate_image_tokens(&rgba16, (8_192, 8_192))
+            .is_ok());
+        assert!(matches!(
+            bilinear(336, vec![(8_193, 8_193)]).validate_image_tokens(&rgba16, (8_193, 8_193)),
+            Err(TransformError::ShapeError(_))
+        ));
+
+        let site_cases: [(&str, LlavaNextProcessor, &DynamicImage, &str); 5] = [
+            (
+                "overview_rgba8",
+                bilinear(11_760, vec![(336, 336)]),
+                &rgba8,
+                "LLaVA-NeXT overview",
+            ),
+            (
+                "overview_rgb16",
+                bilinear(11_760, vec![(336, 336)]),
+                &rgb16,
+                "LLaVA-NeXT overview",
+            ),
+            (
+                "canvas_rgba8",
+                bilinear(336, vec![(11_760, 11_760)]),
+                &rgba8,
+                "LLaVA-NeXT canvas",
+            ),
+            (
+                "canvas_rgb16",
+                bilinear(336, vec![(11_760, 11_760)]),
+                &rgb16,
+                "LLaVA-NeXT canvas",
+            ),
+            (
+                "padded_resize_rgba8",
+                bilinear(336, vec![(12_096, 12_096)]),
+                &rgba8_rect,
+                "LLaVA-NeXT resize",
+            ),
+        ];
+
         buffer_pool::with_pool(&SOURCE_CAP_POOL, || {
-            let sentinel = buffer_pool::try_take(512 * 1024).unwrap();
-            let sentinel_cap = sentinel.capacity();
-            buffer_pool::recycle(sentinel);
-            for (label, img) in [("rgba8", &rgba8), ("rgb16", &rgb16)] {
-                assert!(
-                    matches!(
-                        resize_to_rgb_pooled(img, (11_760, 11_760), FilterType::Triangle, "resize"),
-                        Err(TransformError::ShapeError(_))
-                    ),
-                    "{label}: resize_to_rgb_pooled must refuse"
-                );
-                assert!(
-                    matches!(
-                        resize_and_pad_canvas(img, (11_760, 11_760), FilterType::Triangle),
-                        Err(TransformError::ShapeError(_))
-                    ),
-                    "{label}: resize_and_pad_canvas must refuse"
-                );
-                assert!(
-                    matches!(proc.preprocess(&[img]), Err(TransformError::ShapeError(_))),
-                    "{label}: preprocess must refuse"
-                );
-                assert_eq!(
-                    SOURCE_CAP_POOL.held(),
-                    sentinel_cap,
-                    "{label}: table-road refusal must leave pool unchanged"
-                );
-                assert!(
-                    matches!(
-                        proc.preprocess_wire(&[img], EncoderDtype::BFloat16),
-                        Some(Err(TransformError::ShapeError(_)))
-                    ),
-                    "{label}: direct-road preprocess_wire must refuse with ShapeError"
-                );
-                assert_eq!(
-                    SOURCE_CAP_POOL.held(),
-                    sentinel_cap,
-                    "{label}: direct-road refusal must recycle wire and leave pool unchanged"
-                );
+            for warm in [false, true] {
+                let expected_held = if warm {
+                    let sentinel = buffer_pool::try_take(512 * 1024).unwrap();
+                    let cap = sentinel.capacity();
+                    buffer_pool::recycle(sentinel);
+                    cap
+                } else {
+                    0
+                };
+                for (name, proc, img, want_label) in &site_cases {
+                    let pre_msg = match proc.preprocess(&[*img]) {
+                        Err(TransformError::ShapeError(msg)) => msg,
+                        other => panic!("{name}: preprocess expected ShapeError, got {other:?}"),
+                    };
+                    assert!(
+                        pre_msg.contains(want_label),
+                        "{name}: preprocess label {pre_msg:?} missing {want_label:?}"
+                    );
+                    assert_eq!(
+                        SOURCE_CAP_POOL.held(),
+                        expected_held,
+                        "{name} warm={warm}: preprocess refusal changed pool held"
+                    );
+                    for dtype in [
+                        EncoderDtype::BFloat16,
+                        EncoderDtype::Float16,
+                        EncoderDtype::Float32,
+                    ] {
+                        let wire_msg = match proc.preprocess_wire(&[*img], dtype) {
+                            Some(Err(TransformError::ShapeError(msg))) => msg,
+                            other => panic!(
+                                "{name} {dtype}: preprocess_wire expected ShapeError, got {other:?}"
+                            ),
+                        };
+                        assert_eq!(
+                            wire_msg, pre_msg,
+                            "{name} {dtype}: preprocess_wire message differed from preprocess"
+                        );
+                        assert_eq!(
+                            SOURCE_CAP_POOL.held(),
+                            expected_held,
+                            "{name} {dtype} warm={warm}: preprocess_wire refusal changed pool held"
+                        );
+                    }
+                }
+                let _ = SOURCE_CAP_POOL.trim_if_quiet() + SOURCE_CAP_POOL.trim_if_quiet();
+                assert_eq!(SOURCE_CAP_POOL.held(), 0);
             }
-            let _ = SOURCE_CAP_POOL.trim_if_quiet() + SOURCE_CAP_POOL.trim_if_quiet();
-            assert_eq!(SOURCE_CAP_POOL.held(), 0);
         });
     }
 

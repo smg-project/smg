@@ -3342,31 +3342,101 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
             "{label}: uint8 decline allocated: {u8_count:?}"
         );
     }
-    let bilinear_config = PreProcessorConfig {
-        resampling: Some(2),
-        ..Default::default()
-    };
-    let model = serde_json::json!({
-        "model_type": "llava_next",
-        "image_grid_pinpoints": [[11_760, 11_760]]
-    });
-    let metadata = ModelMetadata {
-        model_id: "llava-next",
-        tokenizer: &NoTokenizer,
-        config: &model,
-    };
-    let bilinear = ModelRegistry::new()
-        .lookup(&metadata)
-        .expect("llava_next spec")
-        .vision_processor(&model, &bilinear_config, Modality::Image)
-        .expect("bilinear llava_next processor");
     let rgba = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 64, Rgba([9, 18, 27, 128])));
-    let (rgba_pre, rgba_count) = counted(|| bilinear.preprocess(&[&rgba]));
-    assert!(matches!(rgba_pre, Err(TransformError::ShapeError(_))));
-    assert_eq!(
-        rgba_count.large, 0,
-        "bilinear rgba8 11760 table refusal allocated: {rgba_count:?}"
-    );
+    let rgba_rect = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 63, Rgba([9, 18, 27, 128])));
+    let bilinear_cases: [(&str, serde_json::Value, PreProcessorConfig, &DynamicImage); 3] = [
+        (
+            "bilinear_rgba8_11760_canvas",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[11_760, 11_760]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                ..Default::default()
+            },
+            &rgba,
+        ),
+        (
+            "bilinear_rgba8_11760_overview",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[336, 336]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                size: Some(std::collections::HashMap::from([(
+                    "shortest_edge".to_string(),
+                    11_760,
+                )])),
+                crop_size: Some(std::collections::HashMap::from([
+                    ("height".to_string(), 11_760),
+                    ("width".to_string(), 11_760),
+                ])),
+                ..Default::default()
+            },
+            &rgba,
+        ),
+        (
+            "bilinear_rgba8_12096_padded_resize",
+            serde_json::json!({
+                "model_type": "llava_next",
+                "image_grid_pinpoints": [[12_096, 12_096]]
+            }),
+            PreProcessorConfig {
+                resampling: Some(2),
+                ..Default::default()
+            },
+            &rgba_rect,
+        ),
+    ];
+    for (case_label, model, cfg, img) in &bilinear_cases {
+        let metadata = ModelMetadata {
+            model_id: "llava-next",
+            tokenizer: &NoTokenizer,
+            config: model,
+        };
+        let bilinear = ModelRegistry::new()
+            .lookup(&metadata)
+            .expect("llava_next spec")
+            .vision_processor(model, cfg, Modality::Image)
+            .expect("bilinear llava_next processor");
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (pre_res, pre_count) = counted(|| bilinear.preprocess(&[*img]));
+        assert!(
+            matches!(pre_res, Err(TransformError::ShapeError(_))),
+            "{case_label}: preprocess expected ShapeError"
+        );
+        assert_eq!(
+            pre_count.large, 0,
+            "{case_label}: preprocess refusal allocated: {pre_count:?}"
+        );
+        assert_eq!(
+            buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+            0,
+            "{case_label}: preprocess refusal left pooled bytes"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let (wire_res, wire_count) = counted(|| bilinear.preprocess_wire(&[*img], dtype));
+            assert!(
+                matches!(wire_res, Some(Err(TransformError::ShapeError(_)))),
+                "{case_label} {dtype}: preprocess_wire expected ShapeError"
+            );
+            assert_eq!(
+                wire_count.large, 0,
+                "{case_label} {dtype}: preprocess_wire refusal allocated: {wire_count:?}"
+            );
+            assert_eq!(
+                buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+                0,
+                "{case_label} {dtype}: preprocess_wire refusal left pooled bytes"
+            );
+        }
+    }
 }
 
 #[test]
