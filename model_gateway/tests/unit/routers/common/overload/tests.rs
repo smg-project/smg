@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use axum::http::StatusCode;
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_worker::identity::basic::{ConnectionMode, WorkerType};
@@ -8,6 +10,18 @@ use crate::routers::{
     error::extract_error_code_from_response,
     grpc::backend_client::BasicWorkerBuilder,
 };
+
+thread_local! {
+    static SELECTION_OVERLOADED_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn note_selection_scan_step() {
+    SELECTION_OVERLOADED_SCAN_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+pub(crate) fn take_selection_overloaded_scan_steps() -> usize {
+    SELECTION_OVERLOADED_SCAN_STEPS.with(|steps| steps.replace(0))
+}
 
 fn worker(url: &str, model_id: &str) -> Arc<dyn Worker> {
     Arc::new(
@@ -422,4 +436,330 @@ fn evaluate_veto_miss_returns_all_outcomes() {
             VetoOutcome::Unavailable
         ));
     }
+}
+
+#[test]
+fn refusal_verdict_reads_summary_without_scanning_workers() {
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::registry::RoutingPool;
+
+    use crate::routers::common::{
+        placement::{single_failure, PlacementFailure, SingleMiss},
+        snapshot::WorkerRegistry,
+    };
+
+    let registry = WorkerRegistry::new();
+    let workers: Vec<Arc<dyn Worker>> = (0..64)
+        .map(|i| worker(&format!("http://127.0.0.1:{}", 19000 + i), "m"))
+        .collect();
+    for w in &workers {
+        w.set_overloaded(true);
+        registry.register(Arc::clone(w)).expect("register");
+    }
+    registry.set_overload_shed(true);
+
+    let _ = take_selection_overloaded_scan_steps();
+    for _ in 0..10 {
+        assert!(matches!(
+            single_failure(
+                &registry,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                SingleMiss::UNSAID,
+            ),
+            PlacementFailure::AllOverloaded(_)
+        ));
+    }
+    assert_eq!(
+        take_selection_overloaded_scan_steps(),
+        0,
+        "all-overloaded refusal verdict must not scan the 64-worker pool"
+    );
+
+    for w in &workers {
+        w.set_status(WorkerStatus::NotReady);
+    }
+    for _ in 0..10 {
+        assert!(matches!(
+            single_failure(
+                &registry,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                SingleMiss::UNSAID,
+            ),
+            PlacementFailure::Unavailable
+        ));
+    }
+    assert_eq!(
+        take_selection_overloaded_scan_steps(),
+        0,
+        "all-unready refusal verdict must not scan the 64-worker pool"
+    );
+}
+
+#[test]
+fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_scanning() {
+    use std::time::Duration;
+
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::{
+        health::circuit_breaker::CircuitBreakerConfig, identity::basic::RuntimeType,
+        pd::pairing::PdPairingMode, registry::RoutingPool,
+    };
+
+    use crate::routers::common::{
+        pair_index::PdWire,
+        placement::{
+            miss_failure, single_failure, PipelinePin, PlacementFailure, SingleMiss, WireConstraint,
+        },
+        snapshot::{WorkerRegistry, WorkerRegistryExt},
+    };
+
+    // Membership updates and generation swaps preserve O(1) parity without locking summaries.
+    let registry = WorkerRegistry::new();
+    let workers: Vec<Arc<dyn Worker>> = (0..16)
+        .map(|i| worker(&format!("http://127.0.0.1:{}", 19200 + i), "m"))
+        .collect();
+    for w in &workers {
+        w.set_overloaded(true);
+        registry.register(Arc::clone(w)).expect("register");
+    }
+    registry.set_overload_shed(true);
+    let _ = take_selection_overloaded_scan_steps();
+
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    {
+        let _guards: Vec<_> = runtimes
+            .iter()
+            .map(|rt| rt.lock_routing_summaries_for_test())
+            .collect();
+        assert!(matches!(
+            single_failure(
+                &registry,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                SingleMiss::UNSAID,
+            ),
+            PlacementFailure::AllOverloaded(_)
+        ));
+    }
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+
+    let fresh = worker("http://127.0.0.1:19299", "m");
+    let fresh_id = registry
+        .register(Arc::clone(&fresh))
+        .expect("register fresh");
+    assert!(matches!(
+        single_failure(
+            &registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::Unavailable
+    ));
+    assert!(matches!(
+        single_failure(
+            &registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            SingleMiss::Shed("not-overloaded"),
+        ),
+        PlacementFailure::AllOverloaded(_)
+    ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+
+    registry.remove(&fresh_id).expect("remove fresh");
+    assert!(matches!(
+        single_failure(
+            &registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::AllOverloaded(_)
+    ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+
+    // Mixed-wire gRPC pool: wire-pinned refusal reads its own wire summary in O(1).
+    let grpc_reg = WorkerRegistry::new();
+    grpc_reg.set_overload_shed(true);
+    let grpc = |url: &str, runtime: RuntimeType, wtype: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("g"))
+                .worker_type(wtype)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(runtime)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    for i in 0..8 {
+        let s = grpc(
+            &format!("grpc://127.0.0.1:{}", 19300 + i),
+            RuntimeType::Sglang,
+            WorkerType::Regular,
+        );
+        s.set_overloaded(true);
+        grpc_reg.register(s).expect("register sglang");
+        let v = grpc(
+            &format!("grpc://127.0.0.1:{}", 19400 + i),
+            RuntimeType::Vllm,
+            WorkerType::Regular,
+        );
+        grpc_reg.register(v).expect("register vllm");
+    }
+    let wire = |runtime| {
+        Some(WireConstraint {
+            runtime,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: false,
+            pipeline: PipelinePin::Any,
+            hints: false,
+            detail: false,
+        })
+    };
+    let _ = take_selection_overloaded_scan_steps();
+    assert!(matches!(
+        single_failure(
+            &grpc_reg,
+            "g",
+            RoutingPool::GrpcPipelineRegular,
+            wire(RuntimeType::Sglang),
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::AllOverloaded(_)
+    ));
+    assert!(matches!(
+        single_failure(
+            &grpc_reg,
+            "g",
+            RoutingPool::GrpcPipelineRegular,
+            wire(RuntimeType::Vllm),
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::Unavailable
+    ));
+    assert!(matches!(
+        single_failure(
+            &grpc_reg,
+            "g",
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::Unavailable
+    ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+
+    // PD pair summaries answer prefill/decode refusals and availability in O(1).
+    let pd_reg = WorkerRegistry::new();
+    pd_reg.set_overload_shed(true);
+    for i in 0..4 {
+        let p = grpc(
+            &format!("grpc://127.0.0.1:{}", 19500 + i),
+            RuntimeType::Sglang,
+            WorkerType::Prefill,
+        );
+        p.set_overloaded(true);
+        pd_reg.register(p).expect("register prefill");
+        let d = grpc(
+            &format!("grpc://127.0.0.1:{}", 19600 + i),
+            RuntimeType::Sglang,
+            WorkerType::Decode,
+        );
+        pd_reg.register(d).expect("register decode");
+    }
+    let snap = pd_reg.get_routing_snapshot("g");
+    let pairs = snap.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
+    let _ = take_selection_overloaded_scan_steps();
+    assert!(!any_available_with(
+        &pairs.prefill,
+        pairs.side_summary(false)
+    ));
+    assert!(any_available_with(
+        &pairs.decode_pool,
+        pairs.side_summary(true)
+    ));
+    assert!(matches!(
+        miss_failure(
+            SingleMiss::UNSAID,
+            &pairs.prefill,
+            pairs.side_summary(false),
+            "g",
+            true,
+        ),
+        PlacementFailure::AllOverloaded(_)
+    ));
+    assert!(matches!(
+        miss_failure(
+            SingleMiss::UNSAID,
+            &pairs.decode_pool,
+            pairs.side_summary(true),
+            "g",
+            true,
+        ),
+        PlacementFailure::Unavailable
+    ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+
+    // Expired open breaker falls back once to half-open, then stays O(1).
+    let exp_reg = WorkerRegistry::new();
+    exp_reg.set_overload_shed(true);
+    let exp: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:19700")
+            .model(ModelCard::new("e"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration: Duration::ZERO,
+                ..Default::default()
+            })
+            .build(),
+    );
+    exp.set_status(WorkerStatus::Ready);
+    exp.set_overloaded(true);
+    exp.record_circuit_breaker_outcome(false);
+    exp_reg.register(Arc::clone(&exp)).expect("register exp");
+    let _ = take_selection_overloaded_scan_steps();
+    assert!(matches!(
+        single_failure(
+            &exp_reg,
+            "e",
+            RoutingPool::HttpRegular,
+            None,
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::AllOverloaded(_)
+    ));
+    assert!(take_selection_overloaded_scan_steps() > 0);
+    assert!(matches!(
+        single_failure(
+            &exp_reg,
+            "e",
+            RoutingPool::HttpRegular,
+            None,
+            SingleMiss::UNSAID,
+        ),
+        PlacementFailure::AllOverloaded(_)
+    ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
 }

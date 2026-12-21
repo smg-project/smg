@@ -13,6 +13,8 @@ type Workers = Arc<[Arc<dyn Worker>]>;
 
 type Wire = (RuntimeType, ConnectionMode);
 
+type WirePool = (Workers, Option<Arc<PoolRoutingSummary>>);
+
 type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
 
 /// A request that names no model is placed under the primary model even where its cards leave that
@@ -134,7 +136,7 @@ pub struct RoutingSnapshot {
     members: Workers,
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
-    on_wire: FxHashMap<(RoutingPool, Wire), Workers>,
+    on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
@@ -229,7 +231,23 @@ impl Generation for RoutingSnapshot {
         }
         let on_wire = parts
             .into_iter()
-            .map(|((pool, wire), part)| ((pool, wire), part_of(part, &pools[pool.index()])))
+            .map(|((pool, wire), part)| {
+                let list = part_of(part, &pools[pool.index()]);
+                let summary = (0..RoutingPool::COUNT)
+                    .find(|&j| {
+                        Arc::ptr_eq(&pools[j], &list)
+                            || (pools[j].len() == list.len()
+                                && pools[j]
+                                    .iter()
+                                    .zip(list.iter())
+                                    .all(|(a, b)| Arc::ptr_eq(a, b)))
+                    })
+                    .map_or_else(
+                        || PoolRoutingSummary::from_workers(&list),
+                        |j| pool_summaries[j].clone(),
+                    );
+                ((pool, wire), (list, summary))
+            })
             .collect();
         let ranks = ranks.map(|engines| {
             engines
@@ -282,7 +300,19 @@ impl RoutingSnapshot {
     ) -> &Workers {
         self.on_wire
             .get(&(pool, (runtime, connection)))
-            .unwrap_or(&self.empty)
+            .map_or(&self.empty, |(workers, _)| workers)
+    }
+
+    /// O(1) routing-state summary for `pool` on `(runtime, connection)`, built once for this generation.
+    pub fn pool_on_summary(
+        &self,
+        pool: RoutingPool,
+        runtime: RuntimeType,
+        connection: ConnectionMode,
+    ) -> Option<&Arc<PoolRoutingSummary>> {
+        self.on_wire
+            .get(&(pool, (runtime, connection)))
+            .and_then(|(_, summary)| summary.as_ref())
     }
 
     /// The wire [`Self::pool_on`] files `worker` under: its runtime and its transport.
@@ -768,5 +798,84 @@ mod tests {
             .generation("m")
             .pool_summary(RoutingPool::GrpcPipelineRegular)
             .is_none());
+    }
+
+    #[test]
+    fn routing_snapshot_builds_and_deduplicates_wire_pool_summaries() {
+        use crate::worker::WorkerStatus;
+
+        let make = |url: &str, runtime: RuntimeType| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(runtime)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let sgl = make("grpc://sgl:8000", RuntimeType::Sglang);
+        let single = RoutingSnapshot::of(Arc::from([Arc::clone(&sgl)]));
+        let pool_sum = single
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .expect("pool summary");
+        let wire_sum = single
+            .pool_on_summary(
+                RoutingPool::GrpcPipelineRegular,
+                RuntimeType::Sglang,
+                ConnectionMode::Grpc,
+            )
+            .expect("wire summary");
+        assert!(Arc::ptr_eq(pool_sum, wire_sum));
+        assert!(single
+            .pool_on_summary(
+                RoutingPool::GrpcPipelineRegular,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+            )
+            .is_none());
+
+        let vllm = make("grpc://vllm:8000", RuntimeType::Vllm);
+        let mixed = RoutingSnapshot::of(Arc::from([Arc::clone(&sgl), Arc::clone(&vllm)]));
+        let sgl_sum = mixed
+            .pool_on_summary(
+                RoutingPool::GrpcPipelineRegular,
+                RuntimeType::Sglang,
+                ConnectionMode::Grpc,
+            )
+            .expect("sglang wire summary");
+        let vllm_sum = mixed
+            .pool_on_summary(
+                RoutingPool::GrpcPipelineRegular,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+            )
+            .expect("vllm wire summary");
+        assert!(!Arc::ptr_eq(sgl_sum, vllm_sum));
+        assert!(sgl.set_overloaded(true));
+        assert_eq!(
+            sgl_sum
+                .try_snapshot()
+                .expect("sgl")
+                .selection_overloaded(false),
+            Some(true)
+        );
+        assert_eq!(
+            vllm_sum
+                .try_snapshot()
+                .expect("vllm")
+                .selection_overloaded(false),
+            Some(false)
+        );
+        assert_eq!(
+            mixed
+                .pool_summary(RoutingPool::GrpcPipelineRegular)
+                .expect("pool")
+                .try_snapshot()
+                .expect("pool snap")
+                .selection_overloaded(false),
+            Some(false)
+        );
     }
 }

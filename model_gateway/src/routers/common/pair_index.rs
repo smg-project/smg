@@ -5,6 +5,7 @@ use smg_worker::{
     identity::basic::Worker,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
     registry::RoutingSnapshot,
+    runtime::PoolRoutingSummary,
 };
 
 use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
@@ -149,11 +150,16 @@ impl PdPairIndex {
                 decode: pairing_keys(&decode_pool),
                 mismatches: pairing_mismatches(&prefill_pool, &decode_pool, wire, mode),
             });
+        let prefill: Workers = if prefill.len() == prefill_pool.len() {
+            Arc::clone(&prefill_pool)
+        } else {
+            prefill.into()
+        };
         Self {
             wire,
             prefill_pool,
             decode_pool,
-            prefill: prefill.into(),
+            prefill,
             partners,
             refusal,
             generation,
@@ -163,6 +169,17 @@ impl PdPairIndex {
 
     pub(crate) fn generation(&self) -> &RoutingSnapshot {
         &self.generation
+    }
+
+    pub(crate) fn side_summary(&self, decode: bool) -> Option<&PoolRoutingSummary> {
+        let (kind, pool) = if decode {
+            (self.wire.pools().1, &self.decode_pool)
+        } else {
+            (self.wire.pools().0, &self.prefill)
+        };
+        Arc::ptr_eq(self.generation.pool(kind), pool)
+            .then(|| self.generation.pool_summary(kind).map(Arc::as_ref))
+            .flatten()
     }
 
     /// Build once per index on first use by the engine. Concurrent callers wait for initialization.

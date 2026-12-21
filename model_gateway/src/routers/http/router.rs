@@ -103,7 +103,9 @@ use crate::{
                 is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
                 request_timeout_response, RetryExecutor,
             },
-            snapshot::{BodyFacts, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{
+                BodyFacts, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
+            },
             stream::GuardedStream,
             worker_selection::{SelectWorkerRequest, WorkerSelector},
         },
@@ -1150,7 +1152,8 @@ impl Router {
             _ => miss,
         };
         let shedding = self.worker_registry.overload_shed_enabled();
-        let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
+        let (slice, sum) = (pool.as_slice(), pool.summary());
+        let failure = match placement::classify_miss(miss, slice, sum, named, shedding) {
             MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,
             MissVerdict::Other(failure) => failure,
         };
@@ -1797,7 +1800,7 @@ impl Router {
         if inputs.hold.is_some_and(placement::RequestHold::waits) {
             return Err(placement::decision_failed(model_id));
         }
-        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, scope, miss))
+        placed.map_err(|miss| self.transcription_refusal(model_id, &snapshot, pool, scope, miss))
     }
 
     async fn ask_transcription_worker(
@@ -1858,7 +1861,7 @@ impl Router {
             return Err(placement::decision_failed(model_id));
         }
         placed.map_err(|miss| {
-            self.transcription_refusal(model_id, snapshot.pool(pool), attempt.scope, miss)
+            self.transcription_refusal(model_id, &snapshot, pool, attempt.scope, miss)
         })
     }
 
@@ -1897,10 +1900,12 @@ impl Router {
     fn transcription_refusal(
         &self,
         model_id: &str,
-        all_workers: &[Arc<dyn Worker>],
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> Response {
+        let all_workers = snapshot.pool(pool);
         let scoped_workers: Option<Vec<Arc<dyn Worker>>> = if let Some(pool) = scope {
             let filtered: Vec<Arc<dyn Worker>> = all_workers
                 .iter()
@@ -1921,8 +1926,12 @@ impl Router {
             None
         };
         let candidates = scoped_workers.as_deref().unwrap_or(all_workers);
+        let summary = scoped_workers
+            .is_none()
+            .then(|| snapshot.routing().pool_summary(pool).map(Arc::as_ref))
+            .flatten();
         let unavailable = || {
-            if candidates.iter().any(|w| w.is_available()) {
+            if overload::any_available_with(candidates, summary) {
                 "Policy returned no eligible worker"
             } else {
                 "All workers are unavailable (circuit breaker open or unhealthy)"
@@ -1931,6 +1940,7 @@ impl Router {
         let resp = match placement::miss_failure(
             miss,
             candidates,
+            summary,
             model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {

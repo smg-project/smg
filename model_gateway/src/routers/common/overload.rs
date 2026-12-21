@@ -18,7 +18,7 @@ use smg_worker::{
         STAGE_PD_ADMISSION, STAGE_SELECTION,
     },
     identity::basic::Worker,
-    runtime::RoutingState,
+    runtime::{PoolRoutingSnapshot, PoolRoutingSummary, RoutingState},
 };
 use tracing::debug;
 
@@ -53,18 +53,41 @@ pub(crate) fn routable_but_for_veto(worker: &dyn Worker) -> bool {
 /// worker-type / connection-mode filter selection used. Unhealthy or circuit-blocked workers must
 /// not suppress the verdict on the ready pool.
 pub fn all_overloaded(candidates: &[Arc<dyn Worker>]) -> bool {
-    selection_overloaded(candidates, false)
+    selection_overloaded(candidates, None, false)
 }
 
 pub(crate) fn selection_overloaded(
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     saturated_by_policy: bool,
 ) -> bool {
+    debug_assert!(summary.is_none_or(|s| s.len() == candidates.len()));
+    if let Some(verdict) = summary
+        .and_then(PoolRoutingSummary::try_snapshot)
+        .and_then(|snap| snap.selection_overloaded(saturated_by_policy))
+    {
+        return verdict;
+    }
     let mut ready = candidates
         .iter()
+        .inspect(|_| {
+            #[cfg(test)]
+            tests::note_selection_scan_step();
+        })
         .filter(|w| routable_but_for_veto(w.as_ref()))
         .peekable();
     ready.peek().is_some() && (saturated_by_policy || ready.all(|w| w.is_overloaded()))
+}
+
+pub(crate) fn any_available_with(
+    candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
+) -> bool {
+    debug_assert!(summary.is_none_or(|s| s.len() == candidates.len()));
+    summary
+        .and_then(PoolRoutingSummary::try_snapshot)
+        .and_then(PoolRoutingSnapshot::has_available)
+        .unwrap_or_else(|| candidates.iter().any(|w| w.is_available()))
 }
 
 /// `None` when not all-overloaded or shedding is off; the caller then steers through

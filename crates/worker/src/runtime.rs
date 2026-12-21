@@ -142,6 +142,8 @@ const _: () = assert!(matches!(
 const PENDING_CODE: u8 = 2;
 const DRAINING_CODE: u8 = 5;
 const OVERLOADED_CODE: u8 = 6;
+const UNREACHABLE_CODE: u8 = 7;
+const WEDGED_CODE: u8 = 8;
 const _: () = {
     let s = ROUTING_STATE_SERIES;
     assert!(matches!(
@@ -156,6 +158,8 @@ const _: () = {
         s[OVERLOADED_CODE as usize - 1].1.as_bytes(),
         b"overloaded"
     ));
+    assert!(matches!(s[6].1.as_bytes(), b"unreachable"));
+    assert!(matches!(s[7].1.as_bytes(), b"wedged"));
 };
 
 /// Set by a retired instance when a fact it still writes moves; a stale code answers no routing
@@ -179,6 +183,21 @@ pub enum PublishedRouting {
     Other = 3,
 }
 
+const SUMMARY_BUCKETS: usize = 6;
+
+#[inline]
+const fn classify_summary_bucket(code: u8) -> u8 {
+    match code {
+        AVAILABLE_CODE => 0,
+        OVERLOADED_CODE => 1,
+        c if c & STALE_BIT != 0 => 5,
+        c if matches!(c & SERIES_MASK, PENDING_CODE..=DRAINING_CODE) => 2,
+        c if c == (OVERLOADED_CODE | BREAKER_OPEN_BIT) => 3,
+        UNREACHABLE_CODE | WEDGED_CODE => 4,
+        _ => 5,
+    }
+}
+
 #[inline]
 const fn classify_published_state(code: u8) -> PublishedRouting {
     match code {
@@ -198,14 +217,20 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolRoutingSnapshot {
     len: usize,
-    counts: [usize; 4],
+    counts: [usize; SUMMARY_BUCKETS],
 }
 
 impl PoolRoutingSnapshot {
     /// Number of pool members in `state` at the snapshot instant.
     #[inline]
     pub const fn count(self, state: PublishedRouting) -> usize {
-        self.counts[state as usize]
+        let [avail, over, not_ready, over_open, stalled, other] = self.counts;
+        match state {
+            PublishedRouting::Available => avail,
+            PublishedRouting::Overloaded => over,
+            PublishedRouting::Unavailable => not_ready + over_open,
+            PublishedRouting::Other => stalled + other,
+        }
     }
 
     /// Whether every member is [`PublishedRouting::Available`] (true if empty).
@@ -220,6 +245,16 @@ impl PoolRoutingSnapshot {
         self.count(PublishedRouting::Available) > 0
     }
 
+    /// Definite O(1) availability verdict, or `None` when an open-breaker or stale member needs a live check.
+    #[inline]
+    pub const fn has_available(self) -> Option<bool> {
+        match self.counts {
+            [avail, ..] if avail != 0 => Some(true),
+            [.., 0] => Some(false),
+            _ => None,
+        }
+    }
+
     /// `Unavailable` members are allowed because health and breaker filters exclude them before
     /// overload checks.
     #[inline]
@@ -227,6 +262,23 @@ impl PoolRoutingSnapshot {
         self.count(PublishedRouting::Overloaded) > 0
             && self.count(PublishedRouting::Available) == 0
             && self.count(PublishedRouting::Other) == 0
+    }
+
+    /// Definite O(1) verdict for `selection_overloaded`, or `None` when an open-breaker or stale member needs a live check.
+    #[inline]
+    pub const fn selection_overloaded(self, saturated_by_policy: bool) -> Option<bool> {
+        let [avail, over, _, over_open, stalled, other] = self.counts;
+        if self.len == 0 {
+            return Some(false);
+        }
+        match saturated_by_policy {
+            true if avail | over | stalled != 0 => Some(true),
+            true if over_open | other == 0 => Some(false),
+            false if avail | stalled != 0 => Some(false),
+            false if over != 0 && other == 0 => Some(true),
+            false if over | over_open | other == 0 => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -241,7 +293,7 @@ const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
 #[derive(Debug)]
 pub struct PoolRoutingSummary {
     len: usize,
-    counts: [AtomicUsize; 4],
+    counts: [AtomicUsize; SUMMARY_BUCKETS],
     seq: AtomicU64,
     pending_init: AtomicUsize,
 }
@@ -262,7 +314,7 @@ impl PoolRoutingSummary {
         }
     }
 
-    fn finish_initial(&self, initial: [usize; 4]) {
+    fn finish_initial(&self, initial: [usize; SUMMARY_BUCKETS]) {
         if self.len == 0 {
             return;
         }
@@ -276,7 +328,7 @@ impl PoolRoutingSummary {
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
         let summary = Self::new_empty(runtimes.len());
-        let mut initial = [0usize; 4];
+        let mut initial = [0usize; SUMMARY_BUCKETS];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
@@ -297,7 +349,7 @@ impl PoolRoutingSummary {
             return None;
         }
         let summary = Self::new_empty(workers.len());
-        let mut initial = [0usize; 4];
+        let mut initial = [0usize; SUMMARY_BUCKETS];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
             if let Some(state) = runtime.attach_routing_summary(&summary) {
@@ -469,12 +521,7 @@ impl RoutingSummaries {
         replaced
     }
 
-    fn notify(
-        &mut self,
-        before: PublishedRouting,
-        after: PublishedRouting,
-        publish: impl FnOnce(),
-    ) {
+    fn notify(&mut self, before: u8, after: u8, publish: impl FnOnce()) {
         let mut inline = [const { None }; 4];
         let mut n = 0;
         for slot in &mut self.inline {
@@ -1186,7 +1233,7 @@ impl WorkerRuntime {
         let Some(mut node) = self.pending_summaries.swap(None) else {
             return;
         };
-        let state = classify_published_state(self.published_state.load(Ordering::Relaxed));
+        let state = classify_summary_bucket(self.published_state.load(Ordering::Relaxed));
         loop {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
@@ -1217,16 +1264,13 @@ impl WorkerRuntime {
         }
     }
 
-    fn attach_routing_summary(
-        &self,
-        summary: &Arc<PoolRoutingSummary>,
-    ) -> Option<PublishedRouting> {
+    fn attach_routing_summary(&self, summary: &Arc<PoolRoutingSummary>) -> Option<u8> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
             let replaced = guard.push(summary);
             let code = self.published_state.load(Ordering::Relaxed);
             self.unlock_and_drain(guard);
             drop(replaced);
-            return Some(classify_published_state(code));
+            return Some(classify_summary_bucket(code));
         }
         self.attach_routing_summary_deferred(summary);
         None
@@ -1260,8 +1304,8 @@ impl WorkerRuntime {
             return previous;
         };
         let (before, after) = (
-            classify_published_state(previous),
-            classify_published_state(code),
+            classify_summary_bucket(previous),
+            classify_summary_bucket(code),
         );
         let store = || self.published_state.store(code, Ordering::Release);
         if before == after {
@@ -2772,5 +2816,18 @@ mod tests {
         assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
         runtime.pd_dequeue(p);
         assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn summary_bucket_classification_matches_published_routing_for_all_codes() {
+        for code in 0..=u8::MAX {
+            let expected = match classify_summary_bucket(code) {
+                0 => PublishedRouting::Available,
+                1 => PublishedRouting::Overloaded,
+                2 | 3 => PublishedRouting::Unavailable,
+                _ => PublishedRouting::Other,
+            };
+            assert_eq!(classify_published_state(code), expected, "code={code:#x}");
+        }
     }
 }

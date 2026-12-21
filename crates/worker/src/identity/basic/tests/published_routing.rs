@@ -1687,3 +1687,112 @@ fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
         1
     );
 }
+
+#[test]
+fn selection_overloaded_and_has_available_match_live_scan_across_states() {
+    use crate::health::circuit_breaker::CircuitBreakerConfig;
+
+    let make = |url: &str, timeout_secs: u64| {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: std::time::Duration::from_secs(timeout_secs),
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let live_selection_overloaded = |workers: &[Arc<BasicWorker>], saturated: bool| {
+        let mut ready = workers
+            .iter()
+            .filter(|w| w.is_healthy() && w.circuit_breaker_can_execute())
+            .peekable();
+        ready.peek().is_some() && (saturated || ready.all(|w| w.is_overloaded()))
+    };
+    let live_has_available =
+        |workers: &[Arc<BasicWorker>]| workers.iter().any(|w| w.is_available());
+
+    let empty = PoolRoutingSummary::from_runtimes(&[]);
+    let empty_snap = empty.try_snapshot().expect("empty");
+    assert_eq!(empty_snap.selection_overloaded(false), Some(false));
+    assert_eq!(empty_snap.selection_overloaded(true), Some(false));
+    assert_eq!(empty_snap.has_available(), Some(false));
+
+    let a = make("http://so-a:8000", 3600);
+    let b = make("http://so-b:8000", 3600);
+    let workers = [Arc::clone(&a), Arc::clone(&b)];
+    let summary = summary_of(&workers);
+
+    let check = |expected_false: Option<bool>,
+                 expected_true: Option<bool>,
+                 expected_avail: Option<bool>| {
+        let snap = summary.try_snapshot().expect("quiescent");
+        assert_eq!(snap.selection_overloaded(false), expected_false);
+        assert_eq!(snap.selection_overloaded(true), expected_true);
+        assert_eq!(snap.has_available(), expected_avail);
+        if let Some(v) = expected_false {
+            assert_eq!(v, live_selection_overloaded(&workers, false));
+        }
+        if let Some(v) = expected_true {
+            assert_eq!(v, live_selection_overloaded(&workers, true));
+        }
+        if let Some(v) = expected_avail {
+            assert_eq!(v, live_has_available(&workers));
+        }
+    };
+
+    // Unpublished workers fall back.
+    check(None, None, None);
+
+    // All NotReady -> definite false for all verdicts.
+    a.set_status(WorkerStatus::NotReady);
+    b.set_status(WorkerStatus::Draining);
+    check(Some(false), Some(false), Some(false));
+
+    // All Overloaded + NotReady -> definite true for selection_overloaded, false for available.
+    a.set_status(WorkerStatus::Ready);
+    assert!(a.set_overloaded(true));
+    check(Some(true), Some(true), Some(false));
+
+    // Overloaded + OverloadedBreakerOpen -> definite true for selection_overloaded, false for available.
+    b.set_status(WorkerStatus::Ready);
+    assert!(b.set_overloaded(true));
+    b.record_circuit_breaker_outcome(false);
+    check(Some(true), Some(true), Some(false));
+
+    // Only OverloadedBreakerOpen + NotReady -> must fall back so an expired breaker can half-open.
+    a.set_status(WorkerStatus::NotReady);
+    check(None, None, Some(false));
+
+    // Ready + StalledRoutable + Overloaded -> definite false (saturated=false), true (saturated=true), false (available).
+    a.set_status(WorkerStatus::Ready);
+    assert!(a.set_overloaded(false));
+    assert!(a.set_stall(Some(StallReason::Wedged)));
+    check(Some(false), Some(true), Some(false));
+
+    // Stalled + breaker open (Other) alongside Overloaded -> must fall back for saturated=false.
+    b.reset_circuit_breaker();
+    a.record_circuit_breaker_outcome(false);
+    check(None, Some(true), None);
+
+    // One Available + one Overloaded -> definite false (saturated=false), true (saturated=true), true (available).
+    a.reset_circuit_breaker();
+    assert!(a.set_stall(None));
+    check(Some(false), Some(true), Some(true));
+
+    // Expired open breaker on overloaded worker is caught via None fallback when no other worker is Overloaded.
+    let exp = make("http://so-exp:8000", 0);
+    exp.set_status(WorkerStatus::Ready);
+    assert!(exp.set_overloaded(true));
+    exp.record_circuit_breaker_outcome(false);
+    let exp_sum = summary_of(&[Arc::clone(&exp)]);
+    let snap = exp_sum.try_snapshot().expect("quiescent");
+    assert_eq!(snap.selection_overloaded(false), None);
+    assert_eq!(snap.selection_overloaded(true), None);
+    assert!(live_selection_overloaded(&[Arc::clone(&exp)], false));
+    let after = exp_sum.try_snapshot().expect("quiescent after half-open");
+    assert_eq!(after.selection_overloaded(false), Some(true));
+    assert_eq!(after.selection_overloaded(true), Some(true));
+}

@@ -682,7 +682,7 @@ fn an_overload_refusal_does_not_need_a_worker_flag() {
     let registry = http_registry(&["http://h:1", "http://h:2"]);
     let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
     let saturated = SingleMiss::of(&shed(ShedReason::Saturated, "has-capacity", 1));
-    let refusal = match miss_failure(saturated, pool.as_slice(), MODEL, false) {
+    let refusal = match miss_failure(saturated, pool.as_slice(), pool.summary(), MODEL, false) {
         PlacementFailure::AllOverloaded(refusal) => refusal,
         other => panic!("{other:?}"),
     };

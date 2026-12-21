@@ -2347,6 +2347,23 @@ impl WorkerSelectionStage {
         scope: Option<&InferencePoolScope>,
     ) -> Response {
         let media = media.with_wire(wire);
+        if media == MediaDemands::NONE && scope.is_none() && !partition.any() {
+            let snapshot = self.canonical_snapshot(model_id);
+            let pool = RoutingPool::GrpcPipelineRegular;
+            let drawn = placement::Candidates::of(&snapshot, pool, wire);
+            if !drawn.as_slice().is_empty()
+                && context.left_by(&snapshot, &[pool], model_id).binds_nobody()
+            {
+                let verdict = placement::miss_failure(
+                    miss,
+                    drawn.as_slice(),
+                    drawn.summary(),
+                    model_id,
+                    self.worker_registry.overload_shed_enabled(),
+                );
+                return Self::regular_miss_response(verdict, model_id);
+            }
+        }
         // Membership, not health: a large worker that is down must not turn a 503 into a 400.
         let mut capable = self.capable_regular(model_id, wire, media, scope);
         if capable.is_empty() {
@@ -2374,12 +2391,18 @@ impl WorkerSelectionStage {
             .filter(|worker| context.admits(worker.as_ref(), model_id))
             .cloned()
             .collect();
-        match placement::miss_failure(
+        let verdict = placement::miss_failure(
             miss,
             &fitting,
+            None,
             model_id,
             self.worker_registry.overload_shed_enabled(),
-        ) {
+        );
+        Self::regular_miss_response(verdict, model_id)
+    }
+
+    fn regular_miss_response(verdict: PlacementFailure, model_id: &str) -> Response {
+        match verdict {
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
             | PlacementFailure::DecisionFailed(refusal)
@@ -2439,8 +2462,10 @@ impl WorkerSelectionStage {
                             self.worker_registry.overload_shed_enabled(),
                         )
                     } else {
-                        placement::failure_from(
+                        placement::miss_failure(
+                            placement::SingleMiss::UNSAID,
                             drawn.as_slice(),
+                            drawn.summary(),
                             model_id,
                             self.worker_registry.overload_shed_enabled(),
                         )
@@ -2783,6 +2808,16 @@ impl WorkerSelectionStage {
         pool: RoutingPool,
         wire: Option<WireConstraint>,
     ) -> PlacementFailure {
+        if wire.is_none() {
+            let snapshot = self.canonical_snapshot(model_id);
+            return placement::miss_failure(
+                placement::SingleMiss::UNSAID,
+                snapshot.pool(pool),
+                snapshot.routing().pool_summary(pool).map(Arc::as_ref),
+                model_id,
+                self.worker_registry.overload_shed_enabled(),
+            );
+        }
         let candidates: Vec<Arc<dyn Worker>> = self
             .canonical_snapshot(model_id)
             .pool(pool)

@@ -46,6 +46,7 @@ use smg_worker::{
         ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerLoadGuard, WorkerType,
     },
     registry::RoutingSnapshot,
+    runtime::PoolRoutingSummary,
 };
 use tracing::{debug, warn};
 
@@ -179,7 +180,7 @@ impl<'a> PlacementInputs<'a> {
 }
 
 pub(crate) enum Candidates {
-    Shared(Arc<[Arc<dyn Worker>]>),
+    Shared(Arc<[Arc<dyn Worker>]>, Option<Arc<PoolRoutingSummary>>),
     Pinned(Vec<Arc<dyn Worker>>),
 }
 
@@ -189,20 +190,36 @@ impl Candidates {
         pool: RoutingPool,
         wire: Option<WireConstraint>,
     ) -> Self {
-        Self::Shared(Arc::clone(drawn_list(snapshot, pool, wire)))
+        let summary = match wire {
+            None => snapshot.routing().pool_summary(pool),
+            Some(w) => snapshot
+                .routing()
+                .pool_on_summary(pool, w.runtime, w.connection),
+        };
+        Self::Shared(
+            Arc::clone(drawn_list(snapshot, pool, wire)),
+            summary.cloned(),
+        )
     }
 
     pub(crate) fn as_slice(&self) -> &[Arc<dyn Worker>] {
         match self {
-            Self::Shared(shared) => shared,
+            Self::Shared(shared, _) => shared,
             Self::Pinned(pinned) => pinned,
+        }
+    }
+
+    pub(crate) fn summary(&self) -> Option<&PoolRoutingSummary> {
+        match self {
+            Self::Shared(_, summary) => summary.as_deref(),
+            Self::Pinned(_) => None,
         }
     }
 
     #[cfg(test)]
     fn shared(&self) -> Option<&Arc<[Arc<dyn Worker>]>> {
         match self {
-            Self::Shared(shared) => Some(shared),
+            Self::Shared(shared, _) => Some(shared),
             Self::Pinned(_) => None,
         }
     }
@@ -1504,6 +1521,7 @@ pub(crate) fn single_failure(
     miss_failure(
         miss,
         candidates.as_slice(),
+        candidates.summary(),
         model_id,
         registry.overload_shed_enabled(),
     )
@@ -1517,11 +1535,12 @@ pub(crate) enum MissVerdict {
 pub(crate) fn miss_failure(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
     use MissVerdict::{AllOverloaded, Other};
-    match classify_miss(miss, candidates, model_id, shedding) {
+    match classify_miss(miss, candidates, summary, model_id, shedding) {
         AllOverloaded => PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
         Other(failure) => failure,
     }
@@ -1532,6 +1551,7 @@ pub(crate) fn miss_failure(
 pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     model_id: &str,
     shedding: bool,
 ) -> MissVerdict {
@@ -1547,7 +1567,8 @@ pub(crate) fn classify_miss(
         );
     }
     let by_pool = |stage: Option<&'static str>, saturated: bool| {
-        if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
+        if (saturated || shedding) && overload::selection_overloaded(candidates, summary, saturated)
+        {
             AllOverloaded
         } else {
             Other(stage.map_or(Unavailable, ShedUnder))
@@ -1575,7 +1596,7 @@ pub(crate) fn failure_from(
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
-    miss_failure(SingleMiss::UNSAID, candidates, model_id, shedding)
+    miss_failure(SingleMiss::UNSAID, candidates, None, model_id, shedding)
 }
 
 /// A pacing hint, not a recovery estimate: the breaker timeout and the health interval are far
@@ -3423,12 +3444,15 @@ fn pair_unplaced(
     if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, details)) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
+    let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref())
             && inputs
                 .candidate_filter
                 .is_none_or(|accepts| accepts(worker.as_ref()))
     };
+    let any_admitted =
+        |pool: &[Arc<dyn Worker>]| (!pool.is_empty() && unfiltered) || pool.iter().any(admitted);
     match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
@@ -3445,8 +3469,8 @@ fn pair_unplaced(
         }
         // A side with no worker the request may use is a lasting gap, answered ahead of overload.
         _ if refuses_overloaded(unplaced)
-            && pairs.prefill.iter().any(admitted)
-            && pairs.decode_pool.iter().any(admitted) =>
+            && any_admitted(&pairs.prefill)
+            && any_admitted(&pairs.decode_pool) =>
         {
             let role = named.unwrap_or(WorkerRole::Decode);
             row(role);
@@ -3455,10 +3479,31 @@ fn pair_unplaced(
         }
         _ => {}
     }
-    let available = |pool: &[Arc<dyn Worker>]| pool.iter().any(|w| admitted(w) && w.is_available());
-    let prefill_available = available(&pairs.prefill);
-    let both_open = (prefill_available && available(&pairs.decode_pool))
-        || pairs_over_vetoes(registry, pairs, admitted);
+    let shedding = registry.overload_shed_enabled();
+    let (prefill_summary, decode_summary) = if unfiltered {
+        (pairs.side_summary(false), pairs.side_summary(true))
+    } else {
+        (None, None)
+    };
+    let available = |pool: &[Arc<dyn Worker>], s| {
+        if unfiltered {
+            overload::any_available_with(pool, s)
+        } else {
+            pool.iter().any(|w| admitted(w) && w.is_available())
+        }
+    };
+    let prefill_available = available(&pairs.prefill, prefill_summary);
+    let none_stands = |s: Option<&PoolRoutingSummary>| {
+        s.and_then(PoolRoutingSummary::try_snapshot)
+            .is_some_and(|n| {
+                n.selection_overloaded(true) == Some(false)
+                    || (shedding && n.selection_overloaded(false) == Some(true))
+            })
+    };
+    let both_open = (prefill_available && available(&pairs.decode_pool, decode_summary))
+        || (!none_stands(decode_summary)
+            && !none_stands(prefill_summary)
+            && pairs_over_vetoes(registry, pairs, admitted));
     let role = if !both_open && !prefill_available {
         WorkerRole::Prefill
     } else if !both_open {
@@ -3473,14 +3518,17 @@ fn pair_unplaced(
         let verdict = PlacementFailure::DecisionFailed(decision_failed(model_id));
         return fail(WorkerRole::Single, verdict);
     }
-    let pool = if role == WorkerRole::Decode {
-        &pairs.decode_pool
+    let (pool, summary) = if role == WorkerRole::Decode {
+        (&pairs.decode_pool, decode_summary)
     } else {
-        &pairs.prefill
+        (&pairs.prefill, prefill_summary)
     };
-    let judged = admitted_pool(pool, wire, inputs);
-    let shedding = registry.overload_shed_enabled();
-    let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
+    let failure = if unfiltered {
+        miss_failure(SingleMiss::UNSAID, pool, summary, model_id, shedding)
+    } else {
+        failure_from(&admitted_pool(pool, wire, inputs), model_id, shedding)
+    };
+    let verdict = match (failure, unplaced) {
         (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
             PlacementFailure::ShedUnder(emptied_by)
         }
