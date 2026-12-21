@@ -1732,3 +1732,315 @@ fn cross_tier_host_device_reattachment_syncs_rootedness_with_per_tier_liveness()
         );
     }
 }
+
+#[test]
+fn nameless_non_main_group_store_does_not_authorize_gpu_or_cpu_wide_continuations() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let wide_ints =
+        |tokens: &[u64]| Value::Array(tokens.iter().copied().map(Value::from).collect());
+    for layout in [Layout::Map, Layout::Array] {
+        let h = Hash::Signed;
+        let nameless = |medium: &'static str,
+                        block_hashes: Vec<Hash>,
+                        parent: Option<Hash>,
+                        tokens: Vec<u32>,
+                        salt: Option<&'static str>| {
+            VllmStored {
+                medium: Some(medium),
+                group_idx: None,
+                spec_kind: Some("sliding_window"),
+                extra_keys: salt.map(|s| vec![Some(vec![Value::from(s)])]),
+                ..VllmStored::gpu(block_hashes, parent, tokens)
+            }
+            .wire(layout)
+        };
+        let encoded = batch(
+            1_700_000_000.0,
+            0,
+            vec![
+                SglangStored::gpu(vec![h(11)], Some(h(10)), &[5, 6, 7, 8]).wire(layout),
+                nameless(
+                    "CPU_PINNED",
+                    vec![h(10), h(11)],
+                    None,
+                    vec![1, 2, 3, 4, 5, 6, 7, 8],
+                    Some("ignored"),
+                ),
+                SglangStored {
+                    tokens: wide_ints(&[9, 10, 11, 12, pad, 14, 15, 16]),
+                    ..SglangStored::gpu(vec![h(12), h(13)], Some(h(11)), &[])
+                }
+                .wire(layout),
+                SglangStored {
+                    medium: Some("CPU_PINNED"),
+                    tokens: wide_ints(&[13, 14, 15, 16, pad, 18, 19, 20]),
+                    ..SglangStored::gpu(vec![h(14), h(15)], Some(h(11)), &[])
+                }
+                .wire(layout),
+                nameless("GPU", vec![h(20)], None, vec![21, 22, 23, 24], None),
+                SglangStored {
+                    tokens: wide_ints(&[25, 26, 27, 28, pad, 30, 31, 32]),
+                    ..SglangStored::gpu(vec![h(21), h(22)], Some(h(20)), &[])
+                }
+                .wire(layout),
+                SglangStored::gpu(vec![h(30)], None, &[31, 32, 33, 34]).wire(layout),
+                nameless("GPU", vec![h(30)], Some(h(999)), vec![31, 32, 33, 34], None),
+                SglangStored {
+                    tokens: wide_ints(&[35, 36, 37, 38, pad, 40, 41, 42]),
+                    ..SglangStored::gpu(vec![h(31), h(32)], Some(h(30)), &[])
+                }
+                .wire(layout),
+            ],
+        );
+        let decoded = rmp_serde::from_slice::<TrailingTolerant<WireBatch>>(&encoded)
+            .expect("decodes")
+            .0;
+        let mut normalizer = Normalizer::new();
+        let mut event_id = 0;
+        let out = normalizer.normalize_batch(decoded, 0, &mut event_id);
+        let forwarded: Vec<(Option<i64>, Vec<i64>)> = out
+            .events
+            .iter()
+            .map(|e| match &e.data {
+                Some(kv_cache_event::Data::Stored(s)) => (
+                    s.parent_block_hash,
+                    s.blocks.iter().map(|b| b.block_hash).collect(),
+                ),
+                other => panic!("expected stored: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            forwarded,
+            vec![
+                (Some(10), vec![11]),
+                (None, vec![10, 11]),
+                (None, vec![20]),
+                (None, vec![30]),
+                (Some(999), vec![30]),
+                (Some(30), vec![31]),
+            ],
+            "{}: GroupNameless stores must not authorize or revoke wide continuations",
+            layout.name()
+        );
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(super::super::DropReason::WideToken),
+            4,
+            "{}: three dropped wide stores plus one truncated store",
+            layout.name()
+        );
+    }
+}
+
+#[test]
+fn cross_tier_host_device_reattachment_syncs_namespace_and_prefix_depth() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let wide_ints =
+        |tokens: &[u64]| Value::Array(tokens.iter().copied().map(Value::from).collect());
+    for layout in [Layout::Map, Layout::Array] {
+        let h = Hash::Signed;
+        let vllm_cpu = |block_hashes: Vec<Hash>,
+                        parent: Option<Hash>,
+                        tokens: Vec<u32>,
+                        lora: Option<&'static str>,
+                        salt: Option<&'static str>| {
+            VllmStored {
+                medium: Some("CPU_PINNED"),
+                group_idx: None,
+                spec_kind: None,
+                lora_name: lora,
+                extra_keys: salt.map(|s| vec![Some(vec![Value::from(s)])]),
+                ..VllmStored::gpu(block_hashes, parent, tokens)
+            }
+            .wire(layout)
+        };
+        let encoded = batch(
+            1_700_000_000.0,
+            0,
+            vec![
+                SglangStored::gpu(vec![h(11)], Some(h(10)), &[5, 6, 7, 8]).wire(layout),
+                vllm_cpu(
+                    vec![h(10), h(11)],
+                    None,
+                    vec![1, 2, 3, 4, 5, 6, 7, 8],
+                    Some("adapter"),
+                    Some("tenant-a"),
+                ),
+                VllmStored {
+                    group_idx: None,
+                    spec_kind: None,
+                    lora_name: Some("adapter"),
+                    extra_keys: Some(vec![Some(vec![Value::from("tenant-a")])]),
+                    ..VllmStored::gpu(vec![h(10)], None, vec![1, 2, 3, 4])
+                }
+                .wire(layout),
+                SglangStored {
+                    tokens: wide_ints(&[9, 10, 11, 12, pad, 14, 15, 16]),
+                    ..SglangStored::gpu(vec![h(12), h(13)], Some(h(11)), &[])
+                }
+                .wire(layout),
+                SglangStored {
+                    cache_salt: Some("stale"),
+                    ..SglangStored::gpu(vec![h(21)], Some(h(20)), &[25, 26, 27, 28])
+                }
+                .wire(layout),
+                vllm_cpu(
+                    vec![h(20), h(21)],
+                    None,
+                    vec![21, 22, 23, 24, 25, 26, 27, 28],
+                    None,
+                    None,
+                ),
+                SglangStored {
+                    tokens: wide_ints(&[29, 30, 31, 32, pad, 34, 35, 36]),
+                    ..SglangStored::gpu(vec![h(22), h(23)], Some(h(21)), &[])
+                }
+                .wire(layout),
+                VllmStored {
+                    group_idx: None,
+                    spec_kind: None,
+                    extra_keys: Some(vec![Some(vec![Value::from("tenant-b")]), None]),
+                    ..VllmStored::gpu(
+                        vec![h(30), h(31)],
+                        None,
+                        vec![41, 42, 43, 44, 45, 46, 47, 48],
+                    )
+                }
+                .wire(layout),
+                vllm_cpu(vec![h(31)], Some(h(30)), vec![45, 46, 47, 48], None, None),
+                SglangStored {
+                    tokens: wide_ints(&[49, 50, 51, 52, pad, 54, 55, 56]),
+                    ..SglangStored::gpu(vec![h(32), h(33)], Some(h(31)), &[])
+                }
+                .wire(layout),
+                SglangStored {
+                    medium: Some("CPU_PINNED"),
+                    tokens: wide_ints(&[57, 58, 59, 60, pad, 62, 63, 64]),
+                    ..SglangStored::gpu(vec![h(34), h(35)], Some(h(31)), &[])
+                }
+                .wire(layout),
+            ],
+        );
+        let decoded = rmp_serde::from_slice::<TrailingTolerant<WireBatch>>(&encoded)
+            .expect("decodes")
+            .0;
+        let mut normalizer = Normalizer::new();
+        let mut event_id = 0;
+        let out = normalizer.normalize_batch(decoded, 0, &mut event_id);
+        let forwarded: Vec<(Vec<i64>, Option<&str>, Option<&str>)> = out
+            .events
+            .iter()
+            .map(|e| match &e.data {
+                Some(kv_cache_event::Data::Stored(s)) => (
+                    s.blocks.iter().map(|b| b.block_hash).collect(),
+                    s.lora_name.as_deref(),
+                    s.cache_salt.as_deref(),
+                ),
+                other => panic!("expected stored: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            forwarded[3],
+            (vec![12], Some("adapter"), Some("tenant-a")),
+            "{}: wide GPU child of host-reattached block 11 must inherit synced LoRA and salt",
+            layout.name()
+        );
+        assert_eq!(
+            forwarded[6],
+            (vec![22], None, None),
+            "{}: unsalted host reattachment of 21 must clear stale GPU salt",
+            layout.name()
+        );
+        assert_eq!(
+            forwarded[8],
+            (vec![31], None, Some("tenant-b")),
+            "{}: CPU offload of 31 under GPU-only parent 30 must inherit salt",
+            layout.name()
+        );
+        assert_eq!(forwarded[9], (vec![32], None, Some("tenant-b")));
+        assert_eq!(forwarded[10], (vec![34], None, Some("tenant-b")));
+
+        let mut indexer = ReferenceIndexer::new();
+        for event in &out.events {
+            if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
+                let seed =
+                    namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
+                let converted: Vec<StoredBlock> = stored
+                    .blocks
+                    .iter()
+                    .map(|b| StoredBlock {
+                        seq_hash: SequenceHash::from(b.block_hash),
+                        content_hash: content_hash_with_seed(&b.token_ids, seed),
+                    })
+                    .collect();
+                let parent = stored.parent_block_hash.map(SequenceHash::from);
+                if let Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) =
+                    indexer.apply_stored(0, &converted, parent)
+                {
+                    indexer
+                        .apply_stored(0, &converted, None)
+                        .expect("parentless fallback applies");
+                }
+            }
+        }
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &namespaced_request_content_hashes(
+                    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                    4,
+                    Some("adapter"),
+                    Some("tenant-a"),
+                )
+            ),
+            3,
+            "{}: salted+LoRA prefix depth must reach wide GPU child 12",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(
+                    &[21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32],
+                    4
+                )
+            ),
+            3,
+            "{}: unsalted prefix depth must reach wide GPU child 22 after stale salt cleared",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &namespaced_request_content_hashes(
+                    &[41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52],
+                    4,
+                    None,
+                    Some("tenant-b"),
+                )
+            ),
+            3,
+            "{}: GPU wide child 32 must stay under tenant-b after unsalted CPU offload of 31",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &namespaced_request_content_hashes(
+                    &[41, 42, 43, 44, 45, 46, 47, 48, 57, 58, 59, 60],
+                    4,
+                    None,
+                    Some("tenant-b"),
+                )
+            ),
+            3,
+            "{}: CPU wide child 34 must inherit tenant-b through offloaded 31",
+            layout.name()
+        );
+    }
+}

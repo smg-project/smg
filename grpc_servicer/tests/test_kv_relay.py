@@ -1039,6 +1039,109 @@ def test_cross_tier_host_device_reattachment_syncs_rootedness_with_per_tier_live
     assert counts.dropped == {"wide_token": 6}
 
 
+def test_nameless_non_main_group_store_does_not_authorize_wide_continuations():
+    pad = 750_437_259_385_834_976
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([11], [5, 6, 7, 8], parent_block_hash=10),
+                    _store(
+                        [10, 11],
+                        [1, 2, 3, 4, 5, 6, 7, 8],
+                        medium="CPU_PINNED",
+                        kv_cache_spec_kind="sliding_window",
+                        cache_salt="ignored",
+                    ),
+                    _store([12, 13], [9, 10, 11, 12, pad, 14, 15, 16], parent_block_hash=11),
+                    _store(
+                        [14, 15],
+                        [13, 14, 15, 16, pad, 18, 19, 20],
+                        parent_block_hash=11,
+                        medium="CPU_PINNED",
+                    ),
+                    _store([20], [21, 22, 23, 24], kv_cache_spec_kind="sliding_window"),
+                    _store([21, 22], [25, 26, 27, 28, pad, 30, 31, 32], parent_block_hash=20),
+                    _store([30], [31, 32, 33, 34]),
+                    _store(
+                        [30],
+                        [31, 32, 33, 34],
+                        parent_block_hash=999,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store([31, 32], [35, 36, 37, 38, pad, 40, 41, 42], parent_block_hash=30),
+                ],
+                rank=0,
+            )
+        ]
+    )
+    forwarded = [
+        (
+            e.stored.parent_block_hash if e.stored.HasField("parent_block_hash") else None,
+            [b.block_hash for b in e.stored.blocks],
+        )
+        for e in batches[0].events
+    ]
+    assert forwarded == [
+        (10, [11]),
+        (None, [10, 11]),
+        (None, [20]),
+        (None, [30]),
+        (999, [30]),
+        (30, [31]),
+    ]
+    assert counts.dropped == {"wide_token": 4}
+
+
+def test_cross_tier_host_device_reattachment_syncs_namespace():
+    pad = 750_437_259_385_834_976
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([11], [5, 6, 7, 8], parent_block_hash=10),
+                    _store(
+                        [10, 11],
+                        [1, 2, 3, 4, 5, 6, 7, 8],
+                        medium="CPU_PINNED",
+                        lora_name="adapter",
+                        cache_salt="tenant-a",
+                    ),
+                    _store([10], [1, 2, 3, 4], lora_name="adapter", cache_salt="tenant-a"),
+                    _store([12, 13], [9, 10, 11, 12, pad, 14, 15, 16], parent_block_hash=11),
+                    _store([21], [25, 26, 27, 28], parent_block_hash=20, cache_salt="stale"),
+                    _store([20, 21], [21, 22, 23, 24, 25, 26, 27, 28], medium="CPU_PINNED"),
+                    _store([22, 23], [29, 30, 31, 32, pad, 34, 35, 36], parent_block_hash=21),
+                    _store([30, 31], [41, 42, 43, 44, 45, 46, 47, 48], cache_salt="tenant-b"),
+                    _store([31], [45, 46, 47, 48], parent_block_hash=30, medium="CPU_PINNED"),
+                    _store([32, 33], [49, 50, 51, 52, pad, 54, 55, 56], parent_block_hash=31),
+                    _store(
+                        [34, 35],
+                        [57, 58, 59, 60, pad, 62, 63, 64],
+                        parent_block_hash=31,
+                        medium="CPU_PINNED",
+                    ),
+                ],
+                rank=0,
+            )
+        ]
+    )
+    forwarded = [
+        (
+            [b.block_hash for b in e.stored.blocks],
+            e.stored.lora_name if e.stored.HasField("lora_name") else None,
+            e.stored.cache_salt if e.stored.HasField("cache_salt") else None,
+        )
+        for e in batches[0].events
+    ]
+    assert forwarded[3] == ([12], "adapter", "tenant-a")
+    assert forwarded[6] == ([22], None, None)
+    assert forwarded[8] == ([31], None, "tenant-b")
+    assert forwarded[9] == ([32], None, "tenant-b")
+    assert forwarded[10] == ([34], None, "tenant-b")
+    assert counts.dropped == {"wide_token": 4}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

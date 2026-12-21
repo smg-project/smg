@@ -656,17 +656,25 @@ impl DropReason {
         | Self::WideToken => 9,
     };
 
-    pub(crate) const ALL: [Self; Self::COUNT] = [
-        Self::UnknownType,
-        Self::UnsupportedOwnership,
-        Self::NonLocalLocality,
-        Self::UnknownMedium,
-        Self::UnalignedBlocks,
-        Self::SelfReferencingHashes,
-        Self::Placeholder,
-        Self::Malformed,
-        Self::WideToken,
-    ];
+    pub(crate) const ALL: [Self; Self::COUNT] = {
+        let all = [
+            Self::UnknownType,
+            Self::UnsupportedOwnership,
+            Self::NonLocalLocality,
+            Self::UnknownMedium,
+            Self::UnalignedBlocks,
+            Self::SelfReferencingHashes,
+            Self::Placeholder,
+            Self::Malformed,
+            Self::WideToken,
+        ];
+        let mut i = 0;
+        while i < all.len() {
+            assert!(all[i] as usize == i);
+            i += 1;
+        }
+        all
+    };
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -682,14 +690,6 @@ impl DropReason {
         }
     }
 }
-
-const _: () = {
-    let mut i = 0;
-    while i < DropReason::ALL.len() {
-        assert!(DropReason::ALL[i] as usize == i);
-        i += 1;
-    }
-};
 
 /// What one stream has forwarded and dropped, by reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -776,6 +776,13 @@ struct RankState {
 impl RankState {
     fn main_seen(&self) -> bool {
         self.main_seen
+    }
+
+    fn commit_main(&mut self) {
+        self.main_seen = true;
+        if std::mem::take(&mut self.window_provisional) {
+            self.tiers.clear();
+        }
     }
 }
 
@@ -935,24 +942,48 @@ impl Normalizer {
     }
 
     fn drop(&mut self, reason: DropReason, event_id: u64) -> DropReason {
-        self.record_drop(reason, event_id, false)
+        self.record_drop(reason, event_id, "not forwarded")
     }
 
-    fn record_drop(&mut self, reason: DropReason, event_id: u64, truncated: bool) -> DropReason {
+    fn record_drop(&mut self, reason: DropReason, event_id: u64, action: &str) -> DropReason {
         let count = self.counts.dropped.entry(reason).or_insert(0);
         *count += 1;
-        if let Some(metrics) = self.metrics.as_ref().and_then(|cell| cell.get()) {
-            metrics.kv_events_dropped(reason, 1);
+        if let Some(m) = self.metrics.as_deref().and_then(OnceLock::get) {
+            m.kv_events_dropped(reason, 1);
         }
-        if *count <= 3 {
-            let action = if truncated {
-                "prefix-truncated"
-            } else {
-                "not forwarded"
-            };
+        if *count <= 3 && event_id != 0 {
             debug!(event_id, reason = reason.as_str(), "KV event {action}");
         }
         reason
+    }
+
+    fn batch_forwards_main(rank: i32, s: &RankState, events: &[WireEvent]) -> bool {
+        let is_main = |e: &_| matches!(e, WireEvent::BlockStored(b) if establishes_main(&b.tail));
+        if !events.iter().any(is_main) {
+            return false;
+        }
+        let mut probe = Normalizer::new();
+        let ps = probe.ranks.entry(rank).or_default();
+        (ps.main_seen, ps.groups) = (true, s.groups.clone());
+        if !s.window_provisional && !s.tiers.is_empty() {
+            for e in events {
+                let (hs, p) = match e {
+                    WireEvent::BlockStored(b) => (&b.block_hashes[..], b.parent_block_hash),
+                    WireEvent::BlockRemoved(b) => (&b.block_hashes[..], None),
+                    _ => continue,
+                };
+                for (&t, ts) in &s.tiers {
+                    let dst = &mut ps.tiers.entry(t).or_default().copies;
+                    let keep = |h: &BlockHash| Some((h.0, *ts.copies.get(&h.0)?));
+                    dst.extend(hs.iter().chain(&p).filter_map(keep));
+                }
+            }
+        }
+        events.iter().any(|e| {
+            !matches!(e, WireEvent::Unknown | WireEvent::Malformed(_))
+                && probe.normalize(e.clone(), Some(rank), 0).is_ok()
+                && is_main(e)
+        })
     }
 
     /// `event_id` advances once per event whether or not it is forwarded, so ids stay monotonic.
@@ -965,39 +996,27 @@ impl Normalizer {
         // Learn the batch's group kinds first. A window store can precede the rank's first
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
-        let mut has_non_main = false;
         for event in &batch.events {
             if let WireEvent::BlockStored(stored) = event {
                 if let (Some(group), Some(kind)) = (
                     stored.tail.group_idx,
                     stored.tail.kv_cache_spec_kind.as_deref(),
                 ) {
-                    let main = MAIN_ATTENTION_KINDS.contains(&kind);
-                    has_non_main |= !main;
                     self.ranks
                         .entry(rank)
                         .or_default()
                         .groups
-                        .insert(group, main);
+                        .insert(group, MAIN_ATTENTION_KINDS.contains(&kind));
                 }
             }
         }
-        if has_non_main
-            && !self.ranks.get(&rank).is_some_and(RankState::main_seen)
-            && batch.events.iter().any(|e| {
-                matches!(e, WireEvent::BlockStored(s)
-                    if establishes_main(&s.tail) && !is_residency_agent(s.tail.ownership.as_deref())
-                        && !s.block_hashes.is_empty()
-                        && matches!(s.token_ids, WireTokens::Ids(_) | WireTokens::Bigrams(_))
-                        && usize::try_from(s.block_size).ok().is_some_and(|w| {
-                            w > 0 && i32::try_from(w).is_ok()
-                                && s.block_hashes.len().checked_mul(w) == Some(s.token_ids.len())
-                        })
-                        && locality_of(s.tail.locality.as_deref()).is_ok()
-                        && tier_of(s.tail.medium.as_deref()).is_some())
-            })
-        {
-            self.ranks.entry(rank).or_default().main_seen = true;
+        if let Some(s) = self.ranks.get_mut(&rank) {
+            if !s.main_seen
+                && (s.window_provisional || s.groups.values().any(|&m| !m))
+                && Self::batch_forwards_main(rank, s, &batch.events)
+            {
+                s.commit_main();
+            }
         }
         let mut events = Vec::with_capacity(batch.events.len());
         for event in batch.events {
@@ -1020,7 +1039,6 @@ impl Normalizer {
         let rank = dp_rank.unwrap_or(-1);
         if let Some(state) = self.ranks.get_mut(&rank) {
             state.tiers.clear();
-            state.window_provisional = false;
         }
     }
 
@@ -1228,27 +1246,29 @@ impl Normalizer {
             }
         }
         let main_store = !window_only && establishes_main(&stored.tail);
+        let nameless = stored.tail.group_idx.is_none() && !main_store;
         let sibling = match tier {
             KvCacheTier::Device => Some(KvCacheTier::Host as i32),
             KvCacheTier::Host => Some(KvCacheTier::Device as i32),
             _ => None,
         };
-        let rooted = |t: i32, p: i64| {
-            self.ranks
-                .get(&rank)
-                .filter(|s| !(main_store && s.window_provisional))
-                .and_then(|s| s.tiers.get(&t)?.copies.get(&p))
-                .is_some_and(|&e| e & ROOTED_BIT != 0)
-        };
-        let p = stored.parent_block_hash;
-        let parent_rooted = p.is_none_or(|p| rooted(tier as i32, p.0));
-        let placed_rooted = parent_rooted || sibling.zip(p).is_some_and(|(t, p)| rooted(t, p.0));
+        let rs = self.ranks.get(&rank);
+        let rs = rs.filter(|s| !(main_store && s.window_provisional));
+        let p = stored.parent_block_hash.map(|h| h.0);
+        let own = p.and_then(|h| rs?.tiers.get(&(tier as i32))?.copies.get(&h));
+        let parent_rooted = p.is_none() || own.is_some_and(|&e| e & ROOTED_BIT != 0);
+        let sib = sibling.and_then(|t| rs?.tiers.get(&t));
+        let sib_copy = p.and_then(|h| sib?.copies.get(&h));
+        let placed_rooted = parent_rooted || sib_copy.is_some_and(|&e| e & ROOTED_BIT != 0);
+        let sib_ns = p
+            .and_then(|h| (!nameless).then(|| sib?.namespaces.get(&h))?)
+            .cloned();
         let (token_ids, bigram_words, wide_dropped) = stored.token_ids.take_tokens(start, width);
         if wide_dropped {
             if token_ids.is_empty() || !parent_rooted {
                 return Err(self.drop(DropReason::WideToken, event_id));
             }
-            self.record_drop(DropReason::WideToken, event_id, true);
+            self.record_drop(DropReason::WideToken, event_id, "prefix-truncated");
             stored.block_hashes.truncate(token_ids.len() / width);
         }
         let bigrams = bigram_words.is_some();
@@ -1263,11 +1283,11 @@ impl Normalizer {
             cache_salt,
         };
         if main_store {
-            let state = self.ranks.entry(rank).or_default();
-            state.main_seen = true;
-            if std::mem::take(&mut state.window_provisional) {
-                state.tiers.clear();
-            }
+            self.ranks.entry(rank).or_default().commit_main();
+        }
+        if let Some(ns) = sib_ns {
+            namespace.lora_name = namespace.lora_name.or_else(|| ns.lora_name.clone());
+            namespace.cache_salt = namespace.cache_salt.or_else(|| ns.cache_salt.clone());
         }
         let blocks_state = self
             .ranks
@@ -1295,8 +1315,10 @@ impl Normalizer {
         }
         let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
         let rooted_bit = if placed_rooted { ROOTED_BIT } else { 0 };
-        let mut all_seen = true;
-        for hash in &stored.block_hashes {
+        let hashes = &stored.block_hashes;
+        let tracked = if nameless { &[][..] } else { hashes };
+        let mut all_seen = !tracked.is_empty();
+        for hash in tracked {
             match blocks_state.copies.get_mut(&hash.0) {
                 Some(entry) => {
                     let count = (*entry & COPIES_MASK).saturating_add(1).min(COPIES_CAP_U8);
@@ -1325,7 +1347,7 @@ impl Normalizer {
         if tail_aligned {
             self.counts.tail_aligned_stores += 1;
         }
-        if let Some(check) = self.hash_check {
+        if let Some(check) = self.hash_check.filter(|_| !nameless) {
             verify_hashes(
                 check,
                 blocks_state,
@@ -1343,9 +1365,14 @@ impl Normalizer {
             );
         }
         if let Some(other) = sibling.and_then(|t| self.ranks.get_mut(&rank)?.tiers.get_mut(&t)) {
-            for hash in &stored.block_hashes {
+            for hash in tracked {
                 if let Some(entry) = other.copies.get_mut(&hash.0) {
                     *entry = (*entry & COPIES_MASK) | rooted_bit;
+                    if let Some(ns) = &stored_namespace {
+                        other.namespaces.insert(hash.0, Arc::clone(ns));
+                    } else if !other.namespaces.is_empty() {
+                        other.namespaces.remove(&hash.0);
+                    }
                 }
             }
         }

@@ -908,6 +908,7 @@ struct Shared {
     failed: Option<String>,
     subscribed: usize,
     snapshot_build: Weak<SnapshotBuild>,
+    metrics: Arc<OnceLock<Arc<ServicerMetrics>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1157,7 +1158,6 @@ pub struct KvEventRelay {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
-    metrics: Arc<OnceLock<Arc<ServicerMetrics>>>,
 }
 
 impl Drop for KvEventRelay {
@@ -1217,13 +1217,13 @@ impl KvEventRelay {
                 failed: None,
                 subscribed: 0,
                 snapshot_build: Weak::new(),
+                metrics: Arc::new(OnceLock::new()),
             })),
             config: Arc::new(config),
             live,
             tasks: Mutex::new(Vec::new()),
             prime_requests,
             load_source: Arc::new(OnceLock::new()),
-            metrics: Arc::new(OnceLock::new()),
         })
     }
 
@@ -1232,7 +1232,7 @@ impl KvEventRelay {
     }
 
     pub(crate) fn set_metrics(&self, metrics: Arc<ServicerMetrics>) {
-        let _ = self.metrics.set(metrics);
+        let _ = lock(&self.shared).metrics.set(metrics);
     }
 
     pub(crate) fn for_publisher(
@@ -1335,20 +1335,11 @@ impl KvEventRelay {
             let live = self.live.clone();
             let prime_request = Arc::clone(prime_request);
             let load_source = Arc::clone(&self.load_source);
-            let metrics = Arc::clone(&self.metrics);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
             )]
-            let handle = tokio::spawn(run(
-                config,
-                index,
-                shared,
-                live,
-                prime_request,
-                load_source,
-                metrics,
-            ));
+            let handle = tokio::spawn(run(config, index, shared, live, prime_request, load_source));
             tasks.push(handle);
         }
     }
@@ -2118,7 +2109,6 @@ async fn run(
     live: broadcast::Sender<Live>,
     prime_request: Arc<Notify>,
     load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
-    metrics: Arc<OnceLock<Arc<ServicerMetrics>>>,
 ) {
     let source = &config.sources[index];
     let topic = source.topic.as_deref().unwrap_or(&config.topic);
@@ -2135,6 +2125,7 @@ async fn run(
             return;
         }
     };
+    let metrics = Arc::clone(&lock(&shared).metrics);
     let mut relay = Relaying {
         config: &config,
         source,
@@ -2143,7 +2134,6 @@ async fn run(
         live: &live,
         normalizer: Normalizer::from_env().with_metrics(Arc::clone(&metrics)),
         progress: &load_source,
-        metrics: &metrics,
     };
     if index == 0 {
         if let Some(check) = relay.normalizer.hash_check() {
@@ -2300,7 +2290,6 @@ struct Relaying<'a> {
     live: &'a broadcast::Sender<Live>,
     normalizer: Normalizer,
     progress: &'a OnceLock<Arc<dyn LoadSource>>,
-    metrics: &'a Arc<OnceLock<Arc<ServicerMetrics>>>,
 }
 
 impl Relaying<'_> {
@@ -2510,8 +2499,8 @@ impl Relaying<'_> {
                              stale prefix"
                         );
                         let _ = self.live.send(Live::Restart { generation });
-                        self.normalizer =
-                            Normalizer::from_env().with_metrics(Arc::clone(self.metrics));
+                        self.normalizer = Normalizer::from_env()
+                            .with_metrics(Arc::clone(&lock(self.shared).metrics));
                         return false;
                     }
                     None => {

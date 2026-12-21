@@ -1757,3 +1757,279 @@ fn groupless_main_store_permanently_establishes_main_attention() {
     assert_eq!(same_norm.counts().window_only_stores, 0);
     assert_eq!(same_norm.counts().group_stores, 1);
 }
+
+#[test]
+fn wide_main_store_in_first_batch_routes_window_store_to_group_lane_in_both_orders() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let hash_only_window = with(window(&[10], None, &[]), "block_size", json!(4));
+    let wide_main = with(
+        store(&[10, 11], None, &[]),
+        "token_ids",
+        json!([1, 2, 3, 4, pad, 6, 7, 8]),
+    );
+
+    let (win_first, win_norm) = {
+        let (logs, _guard) = crate::testing::thread_logs(tracing::Level::DEBUG);
+        let res = normalize_all(vec![one(vec![hash_only_window.clone(), wide_main.clone()])]);
+        assert_eq!(
+            logs.lines_containing("KV event prefix-truncated").len(),
+            1,
+            "probe must not duplicate debug drop logs"
+        );
+        res
+    };
+    assert_eq!(
+        win_first[0].events.len(),
+        2,
+        "hash-only window store preceding a forwardable wide main store must route to Lane::Group"
+    );
+    assert!(stored(&win_first[0].events[0]).blocks[0]
+        .token_ids
+        .is_empty());
+    assert_eq!(stored(&win_first[0].events[1]).blocks.len(), 1);
+    assert_eq!(stored(&win_first[0].events[1]).blocks[0].block_hash, 10);
+    assert_eq!(
+        stored(&win_first[0].events[1]).blocks[0].token_ids,
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(win_norm.counts().group_stores, 1);
+    assert_eq!(win_norm.counts().window_only_stores, 0);
+    assert_eq!(win_norm.counts().dropped(DropReason::WideToken), 1);
+
+    let (main_first, main_norm) =
+        normalize_all(vec![one(vec![wide_main, hash_only_window.clone()])]);
+    assert_eq!(main_first[0].events.len(), 2);
+    assert_eq!(stored(&main_first[0].events[0]).blocks[0].block_hash, 10);
+    assert!(stored(&main_first[0].events[1]).blocks[0]
+        .token_ids
+        .is_empty());
+    assert_eq!(main_norm.counts().group_stores, 1);
+    assert_eq!(main_norm.counts().window_only_stores, 0);
+    assert_eq!(main_norm.counts().dropped(DropReason::WideToken), 1);
+
+    let all_wide_main = with(store(&[20], None, &[]), "token_ids", json!([pad, 2, 3, 4]));
+    let (dropped, drop_norm) = normalize_all(vec![
+        one(vec![hash_only_window.clone(), all_wide_main]),
+        one(vec![window(&[21], None, &[5, 6, 7, 8])]),
+    ]);
+    assert!(dropped[0].events.is_empty());
+    assert_eq!(
+        stored(&dropped[1].events[0]).blocks[0].token_ids,
+        vec![5, 6, 7, 8]
+    );
+    assert_eq!(drop_norm.counts().window_only_stores, 1);
+    assert_eq!(drop_norm.counts().group_stores, 0);
+
+    let kindless_root = json!({
+        "type": "BlockStored",
+        "block_hashes": [30],
+        "parent_block_hash": null,
+        "token_ids": [1, 2, 3, 4],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "group_idx": 0,
+    });
+    let wide_child_of_30 = with(
+        store(&[31, 32], Some(30), &[]),
+        "token_ids",
+        json!([5, 6, 7, 8, pad, 10, 11, 12]),
+    );
+    let (evicted, ev_norm) = normalize_all(vec![
+        one(vec![kindless_root.clone()]),
+        one(vec![
+            remove(&[30]),
+            window(&[40], None, &[9, 10, 11, 12]),
+            wide_child_of_30.clone(),
+        ]),
+    ]);
+    assert_eq!(evicted[1].events.len(), 2);
+    assert_eq!(
+        stored(&evicted[1].events[1]).blocks[0].token_ids,
+        vec![9, 10, 11, 12]
+    );
+    assert_eq!(ev_norm.counts().window_only_stores, 1);
+    assert_eq!(ev_norm.counts().group_stores, 0);
+
+    let (chained, ch_norm) = normalize_all(vec![one(vec![
+        hash_only_window,
+        kindless_root,
+        wide_child_of_30,
+    ])]);
+    assert_eq!(chained[0].events.len(), 3);
+    assert!(stored(&chained[0].events[0]).blocks[0].token_ids.is_empty());
+    assert_eq!(stored(&chained[0].events[2]).blocks[0].block_hash, 31);
+    assert_eq!(ch_norm.counts().group_stores, 1);
+    assert_eq!(ch_norm.counts().window_only_stores, 0);
+}
+
+#[test]
+fn self_referencing_and_duplicate_hash_main_stores_do_not_establish_main_attention() {
+    let groupless = |hashes: &[i64], parent: Option<i64>, tokens: &[u32]| {
+        json!({
+            "type": "BlockStored",
+            "block_hashes": hashes,
+            "parent_block_hash": parent,
+            "token_ids": tokens,
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        })
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            window(&[7], None, &[1, 2, 3, 4]),
+            groupless(&[90], Some(90), &[5, 6, 7, 8]),
+        ]),
+        one(vec![window(&[8], Some(7), &[9, 10, 11, 12])]),
+    ]);
+    assert_eq!(batches[0].events.len(), 1);
+    assert_eq!(
+        stored(&batches[0].events[0]).blocks[0].token_ids,
+        vec![1, 2, 3, 4],
+        "self-referencing groupless store must not flip a window-only rank to Lane::Group"
+    );
+    assert_eq!(
+        stored(&batches[1].events[0]).blocks[0].token_ids,
+        vec![9, 10, 11, 12]
+    );
+    assert_eq!(normalizer.counts().window_only_stores, 2);
+    assert_eq!(normalizer.counts().group_stores, 0);
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::SelfReferencingHashes),
+        1
+    );
+
+    let (dup_batches, dup_norm) = normalize_all(vec![
+        one(vec![
+            window(&[7], None, &[1, 2, 3, 4]),
+            groupless(&[91, 91], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        ]),
+        one(vec![window(&[8], Some(7), &[9, 10, 11, 12])]),
+    ]);
+    assert_eq!(
+        stored(&dup_batches[0].events[0]).blocks[0].token_ids,
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        stored(&dup_batches[1].events[0]).blocks[0].token_ids,
+        vec![9, 10, 11, 12]
+    );
+    assert_eq!(dup_norm.counts().window_only_stores, 2);
+    assert_eq!(dup_norm.counts().group_stores, 0);
+    assert_eq!(
+        dup_norm.counts().dropped(DropReason::SelfReferencingHashes),
+        1
+    );
+}
+
+#[test]
+fn same_batch_main_store_excludes_provisional_window_parents_for_kindless_continuations() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let kindless = |group: u32, hashes: &[i64], parent: Option<i64>, tokens: Value| {
+        json!({
+            "type": "BlockStored",
+            "block_hashes": hashes,
+            "parent_block_hash": parent,
+            "token_ids": tokens,
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": group,
+        })
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![window(&[7], None, &[1, 2, 3, 4])]),
+        one(vec![
+            kindless(0, &[8, 9], Some(7), json!([5, 6, 7, 8, pad, 10, 11, 12])),
+            store(&[10], None, &[13, 14, 15, 16]),
+        ]),
+    ]);
+    assert_eq!(
+        batches[1].events.len(),
+        1,
+        "kindless wide child of provisional window parent 7 must drop when a later main store in the batch restarts the worker: {:?}",
+        batches[1].events
+    );
+    assert_eq!(stored(&batches[1].events[0]).blocks[0].block_hash, 10);
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 1);
+
+    let (root_batches, _) = normalize_all(vec![
+        one(vec![window(&[7], None, &[1, 2, 3, 4])]),
+        one(vec![
+            kindless(0, &[20], None, json!([1, 2, 3, 4])),
+            store(&[10], None, &[13, 14, 15, 16]),
+            with(
+                store(&[21, 22], Some(20), &[]),
+                "token_ids",
+                json!([5, 6, 7, 8, pad, 10, 11, 12]),
+            ),
+        ]),
+    ]);
+    assert_eq!(root_batches[1].events.len(), 3);
+    assert_eq!(stored(&root_batches[1].events[2]).blocks[0].block_hash, 21);
+
+    let (no_restart, no_restart_norm) = normalize_all(vec![
+        one(vec![window(&[7], None, &[1, 2, 3, 4])]),
+        one(vec![
+            kindless(0, &[8, 9], Some(7), json!([5, 6, 7, 8, pad, 10, 11, 12])),
+            with(
+                store(&[10, 11], Some(7), &[]),
+                "token_ids",
+                json!([9, 10, 11, 12, pad, 14, 15, 16]),
+            ),
+        ]),
+    ]);
+    assert_eq!(no_restart[1].events.len(), 1);
+    assert_eq!(stored(&no_restart[1].events[0]).blocks[0].block_hash, 8);
+    assert_eq!(no_restart_norm.counts().dropped(DropReason::WideToken), 2);
+}
+
+#[test]
+fn window_provisional_persists_across_clear_until_forwarded_main_store() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let kindless = |group: u32, hashes: &[i64], parent: Option<i64>, tokens: &[u32]| {
+        json!({
+            "type": "BlockStored",
+            "block_hashes": hashes,
+            "parent_block_hash": parent,
+            "token_ids": tokens,
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": group,
+        })
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![window(&[7], None, &[1, 2, 3, 4])]),
+        one(vec![json!({"type": "AllBlocksCleared"})]),
+        one(vec![kindless(2, &[30], None, &[5, 6, 7, 8])]),
+        one(vec![with(
+            store(&[31, 32], Some(30), &[]),
+            "token_ids",
+            json!([9, 10, 11, 12, pad, 14, 15, 16]),
+        )]),
+        one(vec![
+            store(&[40], None, &[17, 18, 19, 20]),
+            with(
+                store(&[41, 42], Some(40), &[]),
+                "token_ids",
+                json!([21, 22, 23, 24, pad, 26, 27, 28]),
+            ),
+        ]),
+    ]);
+    assert_eq!(batches[2].events.len(), 1);
+    assert!(
+        batches[3].events.is_empty(),
+        "first full_attention store after clear still restarts a window-signal worker and must not use pre-restart parent 30: {:?}",
+        batches[3].events
+    );
+    assert_eq!(batches[4].events.len(), 2);
+    assert_eq!(stored(&batches[4].events[1]).blocks[0].block_hash, 41);
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 2);
+}

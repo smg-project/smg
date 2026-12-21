@@ -505,11 +505,10 @@ class Normalizer:
         self._event_id = 0
         self.hash_check = _hash_check_name(hash_check)
 
-    def _drop(self, reason: str, event_id: int, *, truncated: bool = False) -> None:
+    def _drop(self, reason: str, event_id: int, action: str = "not forwarded") -> None:
         count = self.counts.dropped.get(reason, 0) + 1
         self.counts.dropped[reason] = count
         if count <= 3:
-            action = "prefix-truncated" if truncated else "not forwarded"
             logger.debug("KV event %d %s: %s", event_id, action, reason)
 
     def normalize_batch(
@@ -611,10 +610,9 @@ class Normalizer:
 
         parent, state = event.parent_block_hash, self.ranks.get(rank)
         tiers, sibling = (state.tiers if state else {}), _SIBLING_TIER.get(tier)
+        sib_rec = None if sibling is None or parent is None else tiers.get(sibling, {}).get(parent)
         parent_rooted = parent is None or bool((r := tiers.get(tier, {}).get(parent)) and r[3])
-        placed_rooted = parent_rooted or (
-            sibling is not None and bool((r := tiers.get(sibling, {}).get(parent)) and r[3])
-        )
+        placed_rooted = parent_rooted or bool(sib_rec and sib_rec[3])
 
         bw = event.bigram_words
         words = bw if bw is not None else event.token_ids
@@ -624,7 +622,7 @@ class Normalizer:
             if keep == 0 or not parent_rooted:
                 self._drop("wide_token", event_id)
                 return None
-            self._drop("wide_token", event_id, truncated=True)
+            self._drop("wide_token", event_id, "prefix-truncated")
             event = replace(
                 event,
                 block_hashes=event.block_hashes[:keep],
@@ -637,14 +635,17 @@ class Normalizer:
             event.extra_keys, lora_name
         )
         blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
+        kind = event.kv_cache_spec_kind
+        nameless = event.group_idx is None and kind is not None and kind not in MAIN_ATTENTION_KINDS
         if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
-            parent = blocks_state.get(event.parent_block_hash)
+            parent = blocks_state.get(event.parent_block_hash) or (None if nameless else sib_rec)
             if parent is not None:
                 lora_name = lora_name if lora_name is not None else parent[0][0]
                 cache_salt = cache_salt if cache_salt is not None else parent[0][1]
         namespace = (lora_name, cache_salt)
-        all_seen = True
-        for block_hash in event.block_hashes:
+        tracked = () if nameless else event.block_hashes
+        all_seen = bool(tracked)
+        for block_hash in tracked:
             record = blocks_state.get(block_hash)
             if record is None:
                 all_seen = False
@@ -654,14 +655,14 @@ class Normalizer:
                 copies = min(record[2] + 1, COPIES_CAP)
                 blocks_state[block_hash] = (namespace, record[1], copies, placed_rooted)
         if sibling is not None and (other_state := self.ranks[rank].tiers.get(sibling)):
-            for block_hash in event.block_hashes:
+            for block_hash in tracked:
                 if (other := other_state.get(block_hash)) is not None:
-                    other_state[block_hash] = (*other[:3], placed_rooted)
+                    other_state[block_hash] = (namespace, other[1], other[2], placed_rooted)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
             self.counts.bigram_stores += 1
-        if self.hash_check is not None:
+        if self.hash_check is not None and not nameless:
             self._verify_hashes(blocks_state, event, width, lora_name, cache_salt)
 
         cache_level = _CACHE_LEVEL[tier]
