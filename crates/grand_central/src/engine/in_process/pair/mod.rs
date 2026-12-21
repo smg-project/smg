@@ -1556,6 +1556,7 @@ fn issue_decode_apart(
         } else {
             hold::decode_kept(own, first, lease);
         }
+        own.wake_owed(document);
     }
     issued
 }
@@ -1822,7 +1823,7 @@ fn judged_first<'m>(
     if let Some(sized) = inside {
         return Road::Sizing(sized, kept);
     }
-    if own.document.holds_band(facts.priority) {
+    if own.document.pair_beside == PairBeside::Holds {
         return Road::Holding;
     }
     Road::On
@@ -1918,8 +1919,13 @@ fn decided_holding<'p, 'h>(
     late: Option<&Made<'_, '_>>,
     answer: &mut DecideOutcome,
 ) {
-    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-    let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
+    let step = if own.document.holds_band(request.facts.priority) {
+        let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+        hold::pair(own, &request.facts, sides, late, None, loads, now)
+    } else {
+        Step::Go
+    };
+    let booking = match step {
         Step::Go => None,
         Step::Answer(decision) => {
             answer.decision = decision;
@@ -1950,6 +1956,7 @@ fn decided_holding<'p, 'h>(
         let later = request.constraints.decode_later;
         booking.keep_pair(own, later, answer);
     }
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -2043,6 +2050,7 @@ fn decided_sizing<'p, 'h>(
             hold::keep_pair_charged(own, booking, later, answer, word);
         }
     }
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -2095,6 +2103,7 @@ fn decided_settling<'p, 'h>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     hold::keep_pair_charged(own, booking, later, answer, word);
+    own.wake_owed(own.document);
 }
 
 #[inline(always)]
