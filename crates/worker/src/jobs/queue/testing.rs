@@ -29,7 +29,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
     pub fn recording(host: &Arc<H>) -> (Arc<JobQueue<H>>, impl FnMut() -> Option<H::Job>) {
         let config = super::JobQueueConfig::default();
         let (tx, mut rx) = mpsc::channel::<Queued<H::Job>>(config.queue_capacity);
-        let queue = Arc::new(JobQueue {
+        let queue = Arc::new_cyclic(|this| JobQueue {
+            this: this.clone(),
             tx,
             host: Arc::downgrade(host),
             status_map: Arc::default(),
@@ -69,7 +70,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim(status_map, None, url, job_type).is_some()
+        JobQueue::<H>::claim(status_map, None, url, job_type, false).is_some()
     }
 
     pub fn claim_unless_in_flight(

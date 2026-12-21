@@ -177,7 +177,7 @@ async fn a_registration_is_refused_while_one_is_in_flight() {
 async fn the_hosts_registration_type_name_guards_its_key() {
     let script = ScriptQueue::new(false);
     let job = Work::Other("registration");
-    assert!(script.queue.claim_if_idle(&job));
+    let _claim = script.queue.claim_status_if_idle(&job).unwrap();
     assert_eq!(script.queue.submit_unless_registering(job).await, Ok(false));
 }
 
@@ -246,6 +246,10 @@ async fn a_kept_removal_runs_before_a_kept_job_of_another_kind() {
     assert!(matches!(next(&mut started).await, Work::Other("kept")));
 }
 
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
 #[tokio::test(start_paused = true)]
 async fn a_claim_dropped_before_its_slot_leaves_no_pending_record() {
     let script = ScriptQueue::new(false);
@@ -316,6 +320,10 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     assert!(queue.kept.contains_key("one-key"));
 }
 
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
 #[tokio::test(start_paused = true)]
 async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_slot() {
     let mut script = ScriptQueue::<WorkerJob>::new(false);
@@ -664,12 +672,14 @@ async fn the_port_states_the_callers_asker_on_the_job() {
     ));
 
     let remove_many = "http://remove-many:8000";
-    assert!(queue.claim_if_idle(&WorkerJob::Add {
-        spec: Box::new(WorkerSpec::new(remove_many)),
-        mode: WorkerRegistrationMode::Upsert,
-        asker: WorkerJobAsker::Discovery,
-        expected_pool_tls_digest: None,
-    }));
+    let _claim = queue
+        .claim_status_if_idle(&WorkerJob::Add {
+            spec: Box::new(WorkerSpec::new(remove_many)),
+            mode: WorkerRegistrationMode::Upsert,
+            asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
+        })
+        .unwrap();
     jobs.remove_workers_at(
         remove_many.to_string(),
         vec![(id, 8)],
@@ -964,20 +974,32 @@ async fn a_late_failed_job_does_not_overwrite_a_retrys_in_flight_status() {
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
     let key = Work::Other("first").key();
 
-    assert!(queue.claim_if_idle(&Work::Other("first")));
-    queue.submit_claimed(Work::Other("first")).await.unwrap();
+    let first_claim = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("first claims");
+    queue
+        .submit_with_claim(Work::Other("first"), first_claim)
+        .await
+        .unwrap();
     assert_eq!(next(&mut started).await, "first");
 
-    assert!(queue.claim_if_idle(&Work::Removal("cleanup")));
+    let cleanup_claim = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("cleanup claims");
     queue
-        .submit_claimed(Work::Removal("cleanup"))
+        .submit_with_claim(Work::Removal("cleanup"), cleanup_claim)
         .await
         .unwrap();
     assert_eq!(next(&mut started).await, "cleanup");
     wait_status_cleared(&queue, key).await;
 
-    assert!(queue.claim_if_idle(&Work::Other("retry")));
-    queue.submit_claimed(Work::Other("retry")).await.unwrap();
+    let retry_claim = queue
+        .claim_status_if_idle(&Work::Other("retry"))
+        .expect("retry claims");
+    queue
+        .submit_with_claim(Work::Other("retry"), retry_claim)
+        .await
+        .unwrap();
     assert_eq!(next(&mut started).await, "retry");
 
     first_tx.send(()).unwrap();
@@ -989,7 +1011,7 @@ async fn a_late_failed_job_does_not_overwrite_a_retrys_in_flight_status() {
         ("Other", "processing")
     );
     assert!(
-        !queue.claim_if_idle(&Work::Other("third")),
+        queue.claim_status_if_idle(&Work::Other("third")).is_none(),
         "third claim must be rejected while retry is in flight"
     );
 
@@ -1006,20 +1028,32 @@ async fn a_late_failed_job_does_not_resurrect_status_after_retry_completes() {
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
     let key = Work::Other("first").key();
 
-    assert!(queue.claim_if_idle(&Work::Other("first")));
-    queue.submit_claimed(Work::Other("first")).await.unwrap();
+    let first_claim = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("first claims");
+    queue
+        .submit_with_claim(Work::Other("first"), first_claim)
+        .await
+        .unwrap();
     assert_eq!(next(&mut started).await, "first");
 
-    assert!(queue.claim_if_idle(&Work::Removal("cleanup")));
+    let cleanup_claim = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("cleanup claims");
     queue
-        .submit_claimed(Work::Removal("cleanup"))
+        .submit_with_claim(Work::Removal("cleanup"), cleanup_claim)
         .await
         .unwrap();
     assert_eq!(next(&mut started).await, "cleanup");
     wait_status_cleared(&queue, key).await;
 
-    assert!(queue.claim_if_idle(&Work::Other("retry")));
-    queue.submit_claimed(Work::Other("retry")).await.unwrap();
+    let retry_claim = queue
+        .claim_status_if_idle(&Work::Other("retry"))
+        .expect("retry claims");
+    queue
+        .submit_with_claim(Work::Other("retry"), retry_claim)
+        .await
+        .unwrap();
     assert_eq!(next(&mut started).await, "retry");
     retry_tx.send(()).unwrap();
     wait_status_cleared(&queue, key).await;
@@ -1054,16 +1088,23 @@ async fn a_late_failed_kept_job_does_not_overwrite_a_retrys_in_flight_status() {
     holder_tx.send(()).unwrap();
     assert_eq!(next(&mut started).await, "first");
 
-    assert!(queue.claim_if_idle(&Work::Removal("cleanup")));
+    let cleanup_claim = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("cleanup claims");
     queue
-        .submit_claimed(Work::Removal("cleanup"))
+        .submit_with_claim(Work::Removal("cleanup"), cleanup_claim)
         .await
         .unwrap();
     assert_eq!(next(&mut started).await, "cleanup");
     wait_status_cleared(&queue, key).await;
 
-    assert!(queue.claim_if_idle(&Work::Other("retry")));
-    queue.submit_claimed(Work::Other("retry")).await.unwrap();
+    let retry_claim = queue
+        .claim_status_if_idle(&Work::Other("retry"))
+        .expect("retry claims");
+    queue
+        .submit_with_claim(Work::Other("retry"), retry_claim)
+        .await
+        .unwrap();
     assert_eq!(next(&mut started).await, "retry");
 
     first_tx.send(()).unwrap();
@@ -1074,7 +1115,7 @@ async fn a_late_failed_kept_job_does_not_overwrite_a_retrys_in_flight_status() {
         (status.job_type.as_str(), status.status.as_str()),
         ("Other", "processing")
     );
-    assert!(!queue.claim_if_idle(&Work::Other("third")));
+    assert!(queue.claim_status_if_idle(&Work::Other("third")).is_none());
 
     retry_tx.send(()).unwrap();
     wait_status_cleared(&queue, key).await;
@@ -1105,7 +1146,7 @@ async fn submit_with_claim_prevents_toctou_between_claim_and_submit() {
     let retry_claim = queue
         .claim_status_if_idle(&Work::Other("retry"))
         .expect("retry claims");
-    assert_ne!(first_claim, retry_claim);
+    assert_ne!(first_claim.claim_id, retry_claim.claim_id);
     queue
         .submit_with_claim(Work::Other("retry"), retry_claim)
         .await
@@ -1133,8 +1174,8 @@ async fn submit_with_claim_prevents_toctou_between_claim_and_submit() {
 
 #[tokio::test(start_paused = true)]
 async fn a_dropped_superseded_claim_leaves_the_newer_same_type_claim() {
-    let script = ScriptQueue::new(false);
-    let queue = &script.queue;
+    let mut script = ScriptQueue::new(false);
+    let queue = script.queue.clone();
     let key = Work::Other("first").key();
     let held = queue.tx.reserve().await.unwrap();
 
@@ -1146,11 +1187,10 @@ async fn a_dropped_superseded_claim_leaves_the_newer_same_type_claim() {
         .await
         .is_err());
 
-    assert!(queue
+    let cleanup = queue
         .claim_status_if_idle(&Work::Removal("cleanup"))
-        .is_some());
-    queue.status_map.remove(key);
-    queue.status_claims.ids.remove(key);
+        .expect("cleanup claims");
+    drop(cleanup);
     let retry_claim = queue
         .claim_status_if_idle(&Work::Other("retry"))
         .expect("retry claims");
@@ -1161,8 +1201,29 @@ async fn a_dropped_superseded_claim_leaves_the_newer_same_type_claim() {
         (status.job_type.as_str(), status.status.as_str()),
         ("Other", "pending")
     );
-    assert_eq!(queue.current_claim_id(key, "Other"), Some(retry_claim.0));
+    assert_eq!(
+        queue.status_claims.ids.get(key).map(|entry| entry.0),
+        Some(retry_claim.claim_id)
+    );
+
     drop(held);
+    queue
+        .submit_with_claim(Work::Other("retry"), retry_claim)
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut script.started).await,
+        Work::Other("retry")
+    ));
+    let status = queue
+        .get_status(key)
+        .expect("retry transitions to processing");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    script.release.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1175,6 +1236,7 @@ async fn cleanup_old_statuses_removes_expired_claim_ids_and_keeps_in_flight_ones
         Some(&queue.status_claims),
         "expired",
         "Other",
+        false,
     )
     .unwrap();
     let mut failed = JobStatus::failed("Other", "expired", "boom".to_string());
@@ -1191,6 +1253,7 @@ async fn cleanup_old_statuses_removes_expired_claim_ids_and_keeps_in_flight_ones
         Some(&queue.status_claims),
         "active",
         "Other",
+        false,
     )
     .unwrap();
 
@@ -1200,7 +1263,296 @@ async fn cleanup_old_statuses_removes_expired_claim_ids_and_keeps_in_flight_ones
     assert!(queue.status_claims.ids.get("expired").is_none());
     assert!(queue.status_map.get("active").is_some());
     assert_eq!(
-        queue.status_claims.ids.get("active").map(|id| *id),
+        queue.status_claims.ids.get("active").map(|entry| entry.0),
         Some(active_id)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_newer_submit_unless_registering_keeps_the_older_job_tracked() {
+    let mut script = ScriptQueue::<WorkerJob>::new(true);
+    let queue = script.queue.clone();
+    let url = "http://dp-group:8000";
+    let update = || WorkerJob::Update {
+        url: url.to_string(),
+        update: Box::new(serde_json::from_str("{}").unwrap()),
+        asker: WorkerJobAsker::Api,
+    };
+    let held = queue.tx.reserve().await.unwrap();
+
+    let mut first = Box::pin(queue.submit_unless_registering(update()));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut first)
+        .await
+        .is_err());
+
+    let mut second = Box::pin(queue.submit_unless_registering(update()));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut second)
+        .await
+        .is_err());
+
+    drop(second);
+    assert!(queue.get_status(url).is_none());
+
+    drop(held);
+    assert_eq!(first.await, Ok(true));
+    assert!(matches!(
+        next(&mut script.started).await,
+        WorkerJob::Update { .. }
+    ));
+
+    let status = queue
+        .get_status(url)
+        .expect("older accepted job must keep tracking status");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("UpdateWorker", "processing")
+    );
+
+    script.release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(url)
+            .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("older job records terminal failure");
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_pending_with_real_claims_restores_vacant_handoff_and_leaves_other_claims_alone() {
+    type Queue = JobQueue<Script<Work>>;
+    let ScriptQueue { queue, .. } = ScriptQueue::<Work>::new(false);
+    let key = Work::Other("first").key();
+
+    let other_claim = queue
+        .claim_status_if_idle(&Work::Other("other"))
+        .expect("other claims");
+    let skipped = Queue::write_pending(
+        &queue.status_map,
+        Some(&queue.status_claims),
+        key,
+        "Removal",
+        Some(999),
+    );
+    assert_eq!(skipped, 999);
+    let status = queue.get_status(key).expect("other claim stays");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "pending")
+    );
+
+    drop(other_claim);
+    queue.status_map.remove(key);
+    queue.status_claims.ids.remove(key);
+
+    let restored = Queue::write_pending(
+        &queue.status_map,
+        Some(&queue.status_claims),
+        key,
+        "Removal",
+        Some(999),
+    );
+    assert_ne!(restored, 0);
+    let status = queue
+        .get_status(key)
+        .expect("vacant handoff restores pending ownership");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Removal", "pending")
+    );
+    assert!(queue
+        .claim_status_if_idle(&Work::Removal("second"))
+        .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_an_unpolled_submit_with_claim_future_releases_the_claim_and_runs_kept_jobs() {
+    let mut script = ScriptQueue::<WorkerJob>::new(false);
+    let queue = script.queue.clone();
+    let url = "http://unpolled:8000";
+    let add = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url)),
+        mode: WorkerRegistrationMode::CreateOnly,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+    let removal = WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+
+    let claim = queue.claim_status_if_idle(&add).expect("first claims");
+    assert_eq!(queue.submit_or_defer(removal).await, Ok(false));
+    let submit = queue.submit_with_claim(add.clone(), claim);
+    drop(submit);
+
+    assert!(matches!(
+        next(&mut script.started).await,
+        WorkerJob::Remove { .. }
+    ));
+    script.release.send(()).unwrap();
+    wait_status_cleared(&queue, url).await;
+
+    let standalone = queue.claim_status_if_idle(&add).expect("reclaims key");
+    assert_eq!(queue.get_status(url).unwrap().status, "pending");
+    drop(standalone);
+    assert!(queue.get_status(url).is_none());
+}
+
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
+#[tokio::test(start_paused = true)]
+async fn legacy_submit_claimed_cannot_steal_a_pending_status_claim() {
+    let mut script = ScriptQueue::<Work>::new(false);
+    let queue = script.queue.clone();
+    let key = Work::Other("first").key();
+    let held = queue.tx.reserve().await.unwrap();
+
+    assert!(queue.claim_if_idle(&Work::Other("first")));
+    let cleanup = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("cleanup claims");
+    drop(cleanup);
+    queue.status_map.remove(key);
+    queue.status_claims.ids.remove(key);
+
+    let retry_claim = queue
+        .claim_status_if_idle(&Work::Other("retry"))
+        .expect("retry claims");
+
+    let mut legacy_submit = Box::pin(queue.submit_claimed(Work::Other("first")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut legacy_submit)
+            .await
+            .is_err()
+    );
+    drop(legacy_submit);
+
+    let status = queue
+        .get_status(key)
+        .expect("cancelled legacy submit_claimed must not remove retry pending claim");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "pending")
+    );
+
+    drop(held);
+    queue
+        .submit_with_claim(Work::Other("retry"), retry_claim)
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut script.started).await,
+        Work::Other("retry")
+    ));
+    script.release.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
+}
+
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
+#[tokio::test(start_paused = true)]
+async fn legacy_submit_claimed_on_vacant_key_tracks_status_at_handoff() {
+    let mut script = ScriptQueue::<Work>::new(true);
+    let queue = script.queue.clone();
+    let key = Work::Other("vacant").key();
+
+    queue.submit_claimed(Work::Other("vacant")).await.unwrap();
+    assert!(matches!(
+        next(&mut script.started).await,
+        Work::Other("vacant")
+    ));
+
+    let status = queue
+        .get_status(key)
+        .expect("vacant legacy submit_claimed tracks processing status");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+
+    script.release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(key)
+            .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("vacant legacy submit_claimed records terminal failure");
+}
+
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
+#[tokio::test(start_paused = true)]
+async fn second_legacy_submit_claimed_cannot_steal_an_already_submitted_legacy_claim() {
+    let script = ScriptQueue::<Work>::new(false);
+    let queue = script.queue.clone();
+    let key = Work::Other("first").key();
+    let held = queue.tx.reserve().await.unwrap();
+
+    assert!(queue.claim_if_idle(&Work::Other("first")));
+    let mut first = Box::pin(queue.submit_claimed(Work::Other("first")));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut first)
+        .await
+        .is_err());
+
+    let mut stray = Box::pin(queue.submit_claimed(Work::Other("stray")));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut stray)
+        .await
+        .is_err());
+    drop(stray);
+
+    let status = queue
+        .get_status(key)
+        .expect("stray legacy submit_claimed must not drop first caller's pending claim");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "pending")
+    );
+    drop(first);
+    assert!(queue.get_status(key).is_none());
+    drop(held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mismatched_status_claim_is_rejected_and_releases_its_own_key() {
+    let script_a = ScriptQueue::<Work>::new(false);
+    let script_b = ScriptQueue::<Work>::new(false);
+    let key = Work::Other("first").key();
+
+    let wrong_type = script_a
+        .queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("claims key");
+    assert!(script_a
+        .queue
+        .submit_with_claim(Work::Removal("mismatch"), wrong_type)
+        .await
+        .is_err());
+    assert!(script_a.queue.get_status(key).is_none());
+
+    let wrong_queue = script_a
+        .queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("claims on queue A");
+    assert!(script_b
+        .queue
+        .submit_with_claim(Work::Other("first"), wrong_queue)
+        .await
+        .is_err());
+    assert!(script_a.queue.get_status(key).is_none());
+    assert!(script_b.queue.get_status(key).is_none());
 }

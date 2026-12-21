@@ -185,7 +185,9 @@ async fn an_addition_waiting_for_a_queue_slot_holds_its_urls_claim() {
 
     assert!(jobs.job_in_flight(url), "the waiting addition is in flight");
     assert!(
-        !queue.claim_if_idle(&registration(url, WorkerRegistrationMode::CreateOnly)),
+        queue
+            .claim_status_if_idle(&registration(url, WorkerRegistrationMode::CreateOnly))
+            .is_none(),
         "the waiting addition holds its URL: a POST of it is told to poll"
     );
 }

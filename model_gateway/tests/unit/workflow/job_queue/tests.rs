@@ -2234,6 +2234,10 @@ async fn a_cleanup_behind_a_removal_of_other_workers_keeps_its_own_pins() {
     );
 }
 
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
 #[tokio::test]
 async fn a_failed_claimed_submission_releases_its_claim() {
     let queue = JobQueue::new(JobQueueConfig::default(), Weak::new());
@@ -2349,10 +2353,9 @@ async fn an_update_submitted_unless_registering_leaves_a_registrations_entry() {
         registration_mode: WorkerRegistrationMode::CreateOnly,
         expected_pool_tls_digest: None,
     };
-    assert!(
-        queue.claim_if_idle(&registration),
-        "the registration takes the entry"
-    );
+    let _claim = queue
+        .claim_status_if_idle(&registration)
+        .expect("the registration takes the entry");
     QueueTest::record_job_completion(
         "UpdateWorker",
         url,
@@ -2412,6 +2415,10 @@ async fn a_full_one_slot_queue(context: &Arc<AppContext>) -> Arc<JobQueue> {
     queue
 }
 
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
 #[tokio::test]
 async fn a_claimed_submission_dropped_in_its_slot_wait_leaves_no_entry() {
     use crate::app_context::testing::create_test_app_context;
