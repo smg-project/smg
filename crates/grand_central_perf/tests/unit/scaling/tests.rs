@@ -1136,3 +1136,71 @@ fn user_instructions_only_head_lists_builtin_512_over_8_rules_as_not_judged() {
     );
     assert!(!md.contains("`rate-limit`"), "{md}");
 }
+
+#[test]
+fn direct_serde_deserialization_resolves_growth_rule_kind() {
+    let parsed: Growth = toml::from_str(
+        "[[growth]]\n\
+         cell = \"least-load\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.02\n\
+         kind = \"per-candidate\"\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.growth[0].kind, GrowthKind::PerCandidate);
+    let head: &[(&str, &[f64])] = &[
+        (
+            "least-load/64/valgrind_instructions_per_decision",
+            &[30_000.0],
+        ),
+        (
+            "least-load/512/valgrind_instructions_per_decision",
+            &[244_800.0],
+        ),
+    ];
+    let rows = Scaling::of(&results(&[], head)).judge(&parsed);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, GrowthKind::PerCandidate);
+    assert!((rows[0].ratio - 1.02).abs() < 1e-9, "{rows:?}");
+    assert_eq!(rows[0].verdict, GrowthVerdict::Within);
+
+    let inferred: Growth = toml::from_str(
+        "per_candidate_under = 1.02\n\
+         full_pass = [\"least-load\"]\n\
+         [[growth]]\n\
+         cell = \"least-load\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.02\n",
+    )
+    .unwrap();
+    assert_eq!(inferred.growth[0].kind, GrowthKind::PerCandidate);
+
+    assert!(toml::from_str::<Growth>(
+        "per_candidate_under = 1.02\n\
+         full_pass = [\"least-load\"]\n\
+         [[growth]]\n\
+         cell = \"least-load\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.02\n\
+         kind = \"flat\"\n",
+    )
+    .is_err());
+
+    assert!(toml::from_str::<Growth>(
+        "flat_under = 1.02\n\
+         [[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.02\n\
+         kind = \"per-candidate\"\n",
+    )
+    .is_err());
+}

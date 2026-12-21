@@ -2085,7 +2085,230 @@ fn a_run_refuses_an_explicit_growth_rule_whose_sizes_or_metric_are_not_measured(
         .check_run(
             &["admitted"],
             &[8, 64, 512],
-            Some(Counter::Valgrind.metric())
+            Some(Counter::Valgrind.metric()),
+            "",
         )
         .is_ok());
+}
+
+#[test]
+fn mixed_metric_explicit_growth_file_runs_under_either_counter_and_marks_other_not_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mixed_path = dir.path().join("mixed-growth.toml");
+    let mixed_toml = "\
+        [[growth]]\n\
+        cell = \"plain\"\n\
+        metric = \"valgrind_instructions_per_decision\"\n\
+        from = 8\n\
+        to = 512\n\
+        under = 1.02\n\
+        [[growth]]\n\
+        cell = \"plain\"\n\
+        metric = \"user_instructions_per_decision\"\n\
+        from = 8\n\
+        to = 512\n\
+        under = 1.02\n";
+    fs::write(&mixed_path, mixed_toml).unwrap();
+    let mixed = Growth::parse(mixed_toml).unwrap();
+
+    assert!(mixed
+        .check_run(&["plain"], &[8, 64, 512], Some(Counter::Perf.metric()), "")
+        .is_ok());
+    assert!(mixed
+        .check_run(
+            &["plain"],
+            &[8, 64, 512],
+            Some(Counter::Valgrind.metric()),
+            "",
+        )
+        .is_ok());
+
+    let no_counter_err = mixed
+        .check_run(&["plain"], &[8, 64, 512], None, "perf is not installed")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        no_counter_err.contains("perf is not installed"),
+        "{no_counter_err}"
+    );
+
+    let mismatched_sizes = Growth::parse(
+        "[[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n\
+         [[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"user_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.02\n",
+    )
+    .unwrap();
+    assert!(mismatched_sizes
+        .check_run(&["plain"], &[8, 64, 512], Some(Counter::Perf.metric()), "")
+        .is_err());
+
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let perf_run = report::tests::results(
+        &[],
+        &[
+            ("plain/8/user_instructions_per_decision", &[2_300.0]),
+            ("plain/64/user_instructions_per_decision", &[2_310.0]),
+            ("plain/512/user_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let perf_rows = Scaling::of(&perf_run).judge(&mixed);
+    assert_eq!(perf_rows.len(), 2, "{perf_rows:?}");
+    assert_eq!(
+        perf_rows
+            .iter()
+            .find(|r| r.metric == "user_instructions_per_decision")
+            .unwrap()
+            .verdict,
+        crate::scaling::GrowthVerdict::Within
+    );
+    assert_eq!(
+        perf_rows
+            .iter()
+            .find(|r| r.metric == "valgrind_instructions_per_decision")
+            .unwrap()
+            .verdict,
+        crate::scaling::GrowthVerdict::NotJudged
+    );
+    let perf_pages = report::pages(
+        &perf_run,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&mixed_path),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(perf_pages.code, 0, "{}", perf_pages.failures);
+    assert!(
+        perf_pages.scaling.contains("### Growth gate: PASS")
+            && perf_pages.scaling.contains("Not judged:")
+            && perf_pages
+                .scaling
+                .contains("`plain` (512/8, valgrind_instructions_per_decision):")
+            && !perf_pages.scaling.contains("(FAIL missing)"),
+        "{}",
+        perf_pages.scaling
+    );
+
+    let valgrind_run = report::tests::results(
+        &[],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_310.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let valgrind_pages = report::pages(
+        &valgrind_run,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&mixed_path),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(valgrind_pages.code, 0, "{}", valgrind_pages.failures);
+    assert!(
+        valgrind_pages.scaling.contains("### Growth gate: PASS")
+            && valgrind_pages
+                .scaling
+                .contains("`plain` (512/8, user_instructions_per_decision):")
+            && !valgrind_pages.scaling.contains("(FAIL missing)"),
+        "{}",
+        valgrind_pages.scaling
+    );
+
+    let uncounted_run = report::tests::results(
+        &[],
+        &[
+            ("plain/8/allocation_calls_per_decision", &[1.0]),
+            ("plain/64/allocation_calls_per_decision", &[1.0]),
+            ("plain/512/allocation_calls_per_decision", &[1.0]),
+        ],
+    );
+    let uncounted_pages = report::pages(
+        &uncounted_run,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&mixed_path),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(uncounted_pages.code, 1, "{}", uncounted_pages.scaling);
+    assert!(
+        uncounted_pages.scaling.contains("(FAIL missing)"),
+        "{}",
+        uncounted_pages.scaling
+    );
+}
+
+#[test]
+fn a_run_with_unavailable_counter_includes_counters_note_in_growth_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let make_side = |name: &'static str, folder: &Path| {
+        fs::create_dir_all(folder).unwrap();
+        let head = "sizes = [8, 64, 512]\ncounts = [100, 300]\n\
+                    [program.engine]\npackage = \"p\"\nbench = \"b\"\ncounted = \"decisions\"\n\
+                    allocations = \"allocations_per_decision\"\nnanos = \"ns_per_decision\"\n";
+        fs::write(folder.join("cells.toml"), format!("{head}{table_cells}")).unwrap();
+        fs::write(folder.join("engine"), &program).unwrap();
+        fs::set_permissions(folder.join("engine"), Permissions::from_mode(0o755)).unwrap();
+        Side::open(name, folder).unwrap()
+    };
+    let base = make_side("base", &dir.path().join("base"));
+    let head = make_side("pr", &dir.path().join("head"));
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("must not measure") };
+    let rule = dir.path().join("rule.toml");
+    fs::write(
+        &rule,
+        "[[growth]]\ncell = \"plain\"\nmetric = \"user_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let loaded = Growth::load_for_run(Some(&rule), &head.table).unwrap();
+
+    for (note, expected) in [
+        ("perf is not installed", "perf is not installed"),
+        (
+            "instructions not counted, by request",
+            "instructions not counted, by request",
+        ),
+        ("", "no counter available"),
+    ] {
+        let out = dir.path().join(format!("out-{}", expected.len()));
+        let asked = Settings {
+            repeats: 1,
+            counters: None,
+            counters_note: note.to_string(),
+            ..settings(&out, base.clone(), head.clone())
+        };
+        let err = format!(
+            "{:#}",
+            run_cells_with(&asked, &gates, &bars, &loaded, &no_counts).unwrap_err()
+        );
+        assert!(
+            err.contains("user_instructions_per_decision")
+                && err.contains(expected)
+                && !err.contains("(none)"),
+            "note={note:?} -> {err:?}"
+        );
+        assert!(!out.exists());
+    }
 }
