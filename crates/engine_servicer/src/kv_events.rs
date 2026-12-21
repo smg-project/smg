@@ -1644,6 +1644,7 @@ impl KvEventRelay {
         let subscriber = Subscriber {
             snapshot,
             replay: replay.into(),
+            pending_live: None,
             rx,
             generation,
             sent,
@@ -1891,6 +1892,7 @@ type Item = Result<common::KvEventBatch, Status>;
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
+    pending_live: Option<Arc<LiveBatch>>,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
@@ -1964,9 +1966,10 @@ impl Subscriber {
                 }
             }
         }
-        let record = self.record(rank, sample.record, false, false, now);
+        let stamped_at = tokio::time::Instant::now();
+        let record = self.record(rank, sample.record, false, false, stamped_at);
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
-            clock.sent(&record, sample.sampled_at, now);
+            clock.sent(&record, sample.sampled_at, stamped_at);
         }
         batch.load = Some(record);
         add_queue_age(&mut batch, sample.measured_at);
@@ -2156,7 +2159,9 @@ impl Subscriber {
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 return Some(Ok(self.stamped(batch)));
             }
-            let received = if self.source.is_some() {
+            let received = if let Some(live) = self.pending_live.take() {
+                Ok(Live::Batch(live))
+            } else if self.source.is_some() {
                 let wake = self.next_wake();
                 let sleep = self
                     .tick_sleep
@@ -2191,6 +2196,10 @@ impl Subscriber {
                         .is_some_and(|&last| live.sequence <= last)
                     {
                         live.pass();
+                        continue;
+                    }
+                    if self.queue_overdue_refreshes(live.rank) {
+                        self.pending_live = Some(live);
                         continue;
                     }
                     let Some(batch) = live.claim() else {

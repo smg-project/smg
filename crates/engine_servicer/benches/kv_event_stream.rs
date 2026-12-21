@@ -6,7 +6,7 @@
     reason = "benchmark binary stops on broken setup and prints summary counts"
 )]
 
-use std::time::Duration;
+use std::{ops::RangeInclusive, time::Duration};
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use engine_servicer::{ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer};
@@ -58,6 +58,7 @@ struct BurstCounts {
     received: u64,
     stamped: u64,
     load_only: u64,
+    last_stamped: bool,
 }
 
 struct Bed {
@@ -177,7 +178,7 @@ impl Bed {
         })
     }
 
-    async fn run_burst(&mut self, count: u64) -> Result<BurstCounts, String> {
+    async fn run_burst(&mut self, count: u64, attr_start: u64) -> Result<BurstCounts, String> {
         const CHUNK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
         let start = self.next_seq;
         let end = start + count - 1;
@@ -185,6 +186,7 @@ impl Bed {
         let mut received = 0u64;
         let mut stamped = 0u64;
         let mut load_only = 0u64;
+        let mut last_stamped = false;
         let mut seq = start;
         while seq <= end {
             let chunk_end = (seq + 63).min(end);
@@ -219,10 +221,13 @@ impl Bed {
                          (chunk {seq}..={chunk_end})"
                     ));
                 };
-                if batch.events.is_empty() {
-                    if batch.load.is_some() {
+                if batch.load.as_ref().is_some_and(|load| load.load_only) {
+                    if (attr_start..=end).contains(&batch.sequence_number) {
                         load_only += 1;
                     }
+                    continue;
+                }
+                if batch.events.is_empty() {
                     continue;
                 }
                 if batch.sequence_number >= start {
@@ -235,7 +240,8 @@ impl Bed {
                     }
                     expected_seq += 1;
                     received += 1;
-                    if batch.load.is_some() {
+                    last_stamped = batch.load.is_some();
+                    if last_stamped {
                         stamped += 1;
                     }
                 }
@@ -246,7 +252,33 @@ impl Bed {
             received,
             stamped,
             load_only,
+            last_stamped,
         })
+    }
+
+    async fn settle_load_only(
+        &mut self,
+        range: RangeInclusive<u64>,
+        last_stamped: bool,
+    ) -> Result<u64, String> {
+        if last_stamped {
+            return Ok(0);
+        }
+        const TAIL_SETTLE_TIMEOUT: Duration = Duration::from_millis(100);
+        let deadline = tokio::time::Instant::now() + TAIL_SETTLE_TIMEOUT;
+        let mut settled = 0u64;
+        while let Ok(message) = tokio::time::timeout_at(deadline, self.stream.message()).await {
+            let batch = message
+                .map_err(|status| format!("stream error settling trailing refresh: {status}"))?
+                .ok_or_else(|| "stream closed while settling trailing refresh".to_string())?;
+            if batch.load.as_ref().is_some_and(|load| load.load_only)
+                && range.contains(&batch.sequence_number)
+            {
+                settled += 1;
+                break;
+            }
+        }
+        Ok(settled)
     }
 
     fn stop(self) {
@@ -265,9 +297,14 @@ fn bench_kv_event_stream(c: &mut Criterion) {
         .build()
         .expect("runtime");
     let mut bed = runtime.block_on(Bed::start()).expect("bench bed starts");
-    let warm = runtime
-        .block_on(bed.run_burst(BURST_BATCHES))
+    let warm_start = bed.next_seq;
+    let mut warm = runtime
+        .block_on(bed.run_burst(BURST_BATCHES, warm_start))
         .expect("warmup burst succeeds");
+    let warm_end = bed.next_seq - 1;
+    warm.load_only += runtime
+        .block_on(bed.settle_load_only(warm_start..=warm_end, warm.last_stamped))
+        .expect("warmup tail settles");
     let warm_records = warm.stamped + warm.load_only;
     eprintln!(
         "kv_event_stream burst: received={} load_stamps={} refreshed={} total_records={} ({:.2}%)",
@@ -278,23 +315,32 @@ fn bench_kv_event_stream(c: &mut Criterion) {
         (warm_records as f64 / warm.received as f64) * 100.0
     );
 
+    let measured_start = bed.next_seq;
     let mut total_rx = 0u64;
     let mut total_stamped = 0u64;
     let mut total_load_only = 0u64;
+    let mut last_stamped = true;
     let mut group = c.benchmark_group("kv_event_stream");
     group.throughput(Throughput::Elements(BURST_BATCHES));
     group.sample_size(20);
     group.bench_function("live_burst_1000_batches", |b| {
         b.iter(|| {
             let counts = runtime
-                .block_on(bed.run_burst(BURST_BATCHES))
+                .block_on(bed.run_burst(BURST_BATCHES, measured_start))
                 .expect("burst succeeds");
             total_rx += counts.received;
             total_stamped += counts.stamped;
             total_load_only += counts.load_only;
+            last_stamped = counts.last_stamped;
         });
     });
     group.finish();
+    if total_rx > 0 {
+        let measured_end = bed.next_seq - 1;
+        total_load_only += runtime
+            .block_on(bed.settle_load_only(measured_start..=measured_end, last_stamped))
+            .expect("measured tail settles");
+    }
     let total_records = total_stamped + total_load_only;
     eprintln!(
         "kv_event_stream total: received={total_rx} load_stamps={total_stamped} \

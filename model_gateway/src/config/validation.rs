@@ -1890,15 +1890,25 @@ impl ConfigValidator {
                 bounds::ANSWER_WAIT_REQUIREMENT,
             ));
         }
+        const CERT: &str = "grand_central_client_cert_path";
+        const KEY: &str = "grand_central_client_key_path";
+        let tls_paths = (
+            config.grand_central_ca_cert_path.as_deref(),
+            config.grand_central_client_cert_path.as_deref(),
+            config.grand_central_client_key_path.as_deref(),
+        );
         let Some(address) = &config.grand_central_address else {
-            return match &config.grand_central_ca_cert_path {
-                Some(path) => Err(ConfigError::invalid_value(
-                    "grand_central_ca_cert_path",
-                    path,
-                    "the file proves a controller's certificate: set --grand-central-address",
-                )),
-                None => Ok(()),
+            let (field, path) = match tls_paths {
+                (Some(p), _, _) => ("grand_central_ca_cert_path", p),
+                (_, Some(p), _) => (CERT, p),
+                (_, _, Some(p)) => (KEY, p),
+                (None, None, None) => return Ok(()),
             };
+            return Err(ConfigError::invalid_value(
+                field,
+                path,
+                "controller TLS requires --grand-central-address",
+            ));
         };
         let refuse = |reason: &str| {
             Err(ConfigError::invalid_value(
@@ -1946,7 +1956,17 @@ impl ConfigValidator {
                 "the controller supplies the workers: remove --service-discovery and --discovery-provider",
             );
         }
-        Ok(())
+        let (field, val, req) = match tls_paths {
+            (_, Some(c), None) => (CERT, c, "--grand-central-client-key-path"),
+            (_, None, Some(k)) => (KEY, k, "--grand-central-client-cert-path"),
+            (None, Some(c), Some(_)) => (CERT, c, "--grand-central-ca-cert-path"),
+            _ => return Ok(()),
+        };
+        Err(ConfigError::invalid_value(
+            field,
+            val,
+            format!("requires {req}"),
+        ))
     }
 
     pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
