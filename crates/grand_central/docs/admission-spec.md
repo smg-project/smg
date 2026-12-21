@@ -12,7 +12,7 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 |---|---|
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
 | Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
-| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states under a gateway that runs alone, and a controller refuses the key. | Named tenants may override any of the six amounts under a controller too. Requests with no tenant share one budget. |
+| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded` and their `mode` are main's. |
 
 The target design also adds a block `refusal` and a queue's `limit_percent` and `preemptible`.
@@ -77,7 +77,6 @@ It also refuses these:
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
 | `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
-| `admissions.NAME.rate_limits[N].tenants` | Any entry in an admission that is on, under the standalone controller. |
 | `admissions.NAME.rate_limits[N].tenants.ID` | An entry that states no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `signals.NAME.max_age_ms` | Left unset while a load limit reads that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
