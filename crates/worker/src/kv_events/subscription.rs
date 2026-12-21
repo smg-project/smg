@@ -434,7 +434,7 @@ impl Rounds {
         let val = f64::from(u8::from(unavailable));
         let _guard = avail.lock();
         let snap = roster.load();
-        for (i, m) in snap.all().iter().enumerate() {
+        for (m, gauge) in snap.members() {
             let hit = match m.runtime_state() {
                 Some(s) if s.kv_event_totals().is_some_and(|t| t.events_subscribed) => {
                     s.set_kv_events_unavailable(unavailable);
@@ -444,7 +444,7 @@ impl Rounds {
                 _ => false,
             };
             if hit {
-                if let Some(Some(g)) = snap.gauges.get(i) {
+                if let Some(g) = gauge {
                     g.set(val);
                 }
             }

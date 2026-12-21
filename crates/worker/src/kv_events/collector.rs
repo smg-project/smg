@@ -636,16 +636,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// Who a stream of the slot reaches: its members that the registry holds.
     fn roster(handles: &Slots<Slot>, start: &Start<'_, H>, key: &str) -> EngineRoster {
         let workers = handles.workers(key, &|worker| Self::still_held(start, worker));
-        let mut roster = EngineRoster::from_workers(&workers);
-        roster.gauges = workers
-            .iter()
-            .map(|w| {
-                handles
-                    .member(key, w.url())
-                    .and_then(|m| m.unavailable.clone())
-            })
-            .collect();
-        roster
+        EngineRoster::from_entries(workers.iter().map(|w| {
+            let g = handles
+                .member(key, w.url())
+                .and_then(|m| m.unavailable.clone());
+            (w, g)
+        }))
     }
 
     /// Start the stream that the slot under `key` wants ([`Slots::wants`])

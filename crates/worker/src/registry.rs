@@ -344,6 +344,8 @@ struct TransitionTestHooks {
     #[cfg(test)]
     before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
+    after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
 
@@ -2501,10 +2503,12 @@ impl<G: Generation> WorkerRegistry<G> {
         // Record origin before the worker becomes visible: a visible worker with no origin would be
         // treated as mesh-imported.
         self.worker_origins.insert(worker_id.clone(), origin);
+        Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        #[cfg(test)]
+        self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
-        Metrics::worker_registered(worker.url());
         worker.publish_series();
         worker.republish_state();
         self.pool_sizes.entered(worker.as_ref());

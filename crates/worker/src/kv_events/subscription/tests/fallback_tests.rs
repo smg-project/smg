@@ -684,3 +684,46 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
         Ok(())
     });
 }
+
+#[test]
+fn single_cell_roster_writes_unavailable_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    let url = "grpc://single-cell-roster-gauge:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    worker.runtime_state().unwrap().init_kv_event_stats(true);
+    let avail = parking_lot::Mutex::new(());
+
+    let value = metrics::with_local_recorder(&recorder, || {
+        let roster = EngineRoster::single_cell(&worker);
+        Rounds::set_unavailable(url, &roster, &avail, true);
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        let prefix = format!("smg_kv_events_unavailable{{worker=\"{url}\"}}");
+        rendered
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .and_then(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+    });
+    series.retire(url, Arc::downgrade(&worker));
+    drop(worker);
+    series.run_upkeep();
+
+    assert_eq!(
+        value,
+        Some(1.0),
+        "single_cell roster must pair its worker with an availability gauge"
+    );
+}
