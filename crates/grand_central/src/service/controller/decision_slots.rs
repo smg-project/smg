@@ -415,7 +415,7 @@ impl DecideStats {
     }
 }
 
-pub(crate) const QUEUE_DEPTH: usize = 128;
+pub(crate) const QUEUE_DEPTH: usize = 1_024;
 
 const LOOK_FLOOR: Duration = Duration::from_millis(1);
 

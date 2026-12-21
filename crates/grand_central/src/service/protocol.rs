@@ -28,6 +28,15 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
 #[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const HTTP2_STREAM_WINDOW: u32 = 4 << 20;
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const HTTP2_CONNECTION_WINDOW: u32 = 16 << 20;
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const HTTP2_MAX_FRAME_SIZE: u32 = 256 << 10;
+
+#[cfg(any(feature = "follower", feature = "controller"))]
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/", env!("GRAND_CENTRAL_BUILD"));
 
 #[cfg(any(feature = "follower", feature = "controller"))]
