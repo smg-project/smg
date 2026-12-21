@@ -227,8 +227,7 @@ impl Booking<'_> {
             self.finish_paid(false);
             if let Some(s) = self.seek.take() {
                 let (r, u) = (&**self.load_limits, own.document.thread_keeps_under);
-                let at = tokio::time::Instant::now().into_std().max(s.2);
-                s.0.seek_id(Some(s.1), r, (u, at, true));
+                s.0.seek_id(Some(s.1), r, (u, s.2, true));
             }
             return;
         }

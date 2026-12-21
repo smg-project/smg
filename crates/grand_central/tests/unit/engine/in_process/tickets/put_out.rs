@@ -804,7 +804,7 @@ fn waiting_tickets_promoted_to_head_seek_once_across_turn_cancel_timeout_and_sta
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -812,7 +812,7 @@ fn waiting_tickets_promoted_to_head_seek_once_across_turn_cancel_timeout_and_sta
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -953,7 +953,7 @@ fn expired_promoted_head_does_not_seek_when_earlier_ticket_times_out() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -961,7 +961,7 @@ fn expired_promoted_head_does_not_seek_when_earlier_ticket_times_out() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -1013,7 +1013,7 @@ fn promoted_head_past_its_own_starvation_threshold_still_seeks() {
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -1021,7 +1021,7 @@ fn promoted_head_past_its_own_starvation_threshold_still_seeks() {
             starvation_threshold_ms: 1_000,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -1073,7 +1073,7 @@ fn starved_exit_with_arrived_caller_seeks_unblocked_deferred_head() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-20, -11),
@@ -1081,7 +1081,7 @@ fn starved_exit_with_arrived_caller_seeks_unblocked_deferred_head() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -21),
@@ -1089,7 +1089,7 @@ fn starved_exit_with_arrived_caller_seeks_unblocked_deferred_head() {
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -1128,7 +1128,7 @@ fn non_fifo_lines_up_and_full_queue_starved_exit_promote_deferred_head_once() {
             starvation_threshold_ms: 10_000,
             queue_size: 8,
             queue_order: QueueOrder::BestFit,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -1136,7 +1136,7 @@ fn non_fifo_lines_up_and_full_queue_starved_exit_promote_deferred_head_once() {
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -1340,7 +1340,7 @@ fn non_fifo_and_ageing_arrivals_behind_turns_out_head_do_not_rescan() {
                 starvation_threshold_ms: 10_000,
                 queue_size: 8,
                 queue_order: order,
-                reserved_share: 0.0,
+                limit_percent: 100,
             },
             BandTerms {
                 bands: (-100, -11),
@@ -1348,7 +1348,7 @@ fn non_fifo_and_ageing_arrivals_behind_turns_out_head_do_not_rescan() {
                 starvation_threshold_ms: 5_000,
                 queue_size: 8,
                 queue_order: QueueOrder::Fifo,
-                reserved_share: 0.0,
+                limit_percent: 100,
             },
         ])
         .putting_out([
@@ -1401,7 +1401,7 @@ fn older_term_retained_ticket_unblocking_starved_queue_seeks_head() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -1409,7 +1409,7 @@ fn older_term_retained_ticket_unblocking_starved_queue_seeks_head() {
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -1591,7 +1591,7 @@ fn wake_during_claimed_turns_out_retries_even_while_second_turn_remains() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -1599,7 +1599,7 @@ fn wake_during_claimed_turns_out_retries_even_while_second_turn_remains() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -1782,7 +1782,7 @@ fn wake_crossing_starvation_threshold_while_claimed_retries_as_aged() {
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::FirstFit,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -1790,7 +1790,7 @@ fn wake_crossing_starvation_threshold_while_claimed_retries_as_aged() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -1944,7 +1944,7 @@ fn retained_id_displacing_starved_queue_does_not_rescan_turns_out_head() {
             starvation_threshold_ms: 10_000,
             queue_size: 8,
             queue_order: QueueOrder::FirstFit,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -1952,7 +1952,7 @@ fn retained_id_displacing_starved_queue_does_not_rescan_turns_out_head() {
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -2120,7 +2120,7 @@ fn release_while_starved_retries_turns_out_head_when_retained_id_unblocks() {
             starvation_threshold_ms: 10_000,
             queue_size: 8,
             queue_order: QueueOrder::FirstFit,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -2128,7 +2128,7 @@ fn release_while_starved_retries_turns_out_head_when_retained_id_unblocks() {
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -2300,7 +2300,7 @@ fn cross_order_refile_unwind_in_old_order_seek_does_not_strand_new_head() {
             starvation_threshold_ms: 500,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-10, -4),
@@ -2308,7 +2308,7 @@ fn cross_order_refile_unwind_in_old_order_seek_does_not_strand_new_head() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
         BandTerms {
             bands: (-100, -11),
@@ -2316,7 +2316,7 @@ fn cross_order_refile_unwind_in_old_order_seek_does_not_strand_new_head() {
             starvation_threshold_ms: 0,
             queue_size: 8,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         },
     ])
     .putting_out([
@@ -2538,7 +2538,7 @@ fn cross_order_refile_does_not_evict_new_head_canceled_by_old_order_seek() {
                 starvation_threshold_ms: 500,
                 queue_size: 8,
                 queue_order: QueueOrder::Fifo,
-                reserved_share: 0.0,
+                limit_percent: 100,
             },
             BandTerms {
                 bands: (-10, -4),
@@ -2546,7 +2546,7 @@ fn cross_order_refile_does_not_evict_new_head_canceled_by_old_order_seek() {
                 starvation_threshold_ms: 0,
                 queue_size: 8,
                 queue_order: QueueOrder::Fifo,
-                reserved_share: 0.0,
+                limit_percent: 100,
             },
             BandTerms {
                 bands: (-100, -11),
@@ -2554,7 +2554,7 @@ fn cross_order_refile_does_not_evict_new_head_canceled_by_old_order_seek() {
                 starvation_threshold_ms: 0,
                 queue_size: 8,
                 queue_order: QueueOrder::Fifo,
-                reserved_share: 0.0,
+                limit_percent: 100,
             },
         ])
         .putting_out([
@@ -2641,5 +2641,595 @@ fn cross_order_refile_does_not_evict_new_head_canceled_by_old_order_seek() {
         for id in [a2, b_starved] {
             let _ = tickets.give_up(id, &spec, later);
         }
+    }
+}
+
+#[test]
+fn cross_order_refile_does_not_evict_new_head_expiring_during_old_order_seek() {
+    struct DelayRoom<'a> {
+        pool: &'a Pool,
+        wait_until: Option<Instant>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for DelayRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            if let Some(until) = self.wait_until {
+                while Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct DelayRooms<'a> {
+        spec: &'a Spec,
+        wait_until: Instant,
+        calls_a: &'a Cell<usize>,
+        calls_b: &'a Cell<usize>,
+    }
+
+    impl Rooms for DelayRooms<'_> {
+        type Room<'a>
+            = DelayRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            let is_a = model == MODEL;
+            Some(DelayRoom {
+                pool,
+                wait_until: is_a.then_some(self.wait_until),
+                calls: if is_a { self.calls_a } else { self.calls_b },
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.1
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    for holds in [true, false] {
+        let entries = BandEntries::of([
+            BandTerms {
+                bands: (-3, -1),
+                queue_timeout_ms: 10_000,
+                starvation_threshold_ms: 1,
+                queue_size: 8,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-10, -4),
+                queue_timeout_ms: 10_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -11),
+                queue_timeout_ms: 10_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+        ])
+        .putting_out([
+            (false, QueuePreemptible::Never),
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]);
+        let pool_a = Pool {
+            entries,
+            terms: Terms {
+                queue_size: 8,
+                ..TERMS
+            },
+            number: 1,
+            ..Pool::with_room(0)
+        };
+        let pool_b = Pool {
+            entries,
+            terms: Terms {
+                queue_size: 8,
+                ..TERMS
+            },
+            number: 2,
+            ..Pool::with_room(0)
+        };
+        let spec = Spec::default()
+            .with(ADMISSION, MODEL, pool_a)
+            .with(ADMISSION, "b", pool_b);
+        let (tickets, t0) = (Tickets::default(), Instant::now());
+        let (calls_a, calls_b) = (Cell::new(0), Cell::new(0));
+        let later = t0 + Duration::from_millis(5);
+        let wait_until = t0 + Duration::from_millis(85);
+
+        let a1 = held(tickets.admit(&asked(-3, 1), &spec.0[&(ADMISSION, MODEL)], &spec, t0));
+        let a2 = held(tickets.admit(&asked(-5, 2), &spec.0[&(ADMISSION, MODEL)], &spec, t0));
+        let b_starved = held(tickets.admit(
+            &Asked {
+                model: "b",
+                ..asked(-3, 3)
+            },
+            &spec.0[&(ADMISSION, "b")],
+            &spec,
+            t0,
+        ));
+        let b_head = held(tickets.admit(
+            &Asked {
+                model: "b",
+                wait_left: Some(Duration::from_millis(80)),
+                ..asked(-5, 4)
+            },
+            &spec.0[&(ADMISSION, "b")],
+            &spec,
+            t0,
+        ));
+
+        let rooms = DelayRooms {
+            spec: &spec,
+            wait_until,
+            calls_a: &calls_a,
+            calls_b: &calls_b,
+        };
+        let room_b = DelayRoom {
+            pool: &spec.0[&(ADMISSION, "b")],
+            wait_until: None,
+            calls: &calls_b,
+        };
+        spec.0[&(ADMISSION, "b")].free.set(1);
+        let reask = Asked {
+            model: "b",
+            ticket: Some(a1),
+            holds,
+            ..asked(-5, 5)
+        };
+        let _ = tickets.admit(&reask, &room_b, &rooms, later);
+        assert_eq!(calls_a.get(), 1, "old order seek ran (holds={holds})");
+        assert_eq!(
+            calls_b.get(),
+            0,
+            "destination head expiring during deferred_left must not evict (holds={holds})"
+        );
+        for id in [a2, b_starved, b_head] {
+            let _ = tickets.give_up(id, &spec, wait_until);
+        }
+    }
+}
+
+#[test]
+fn seek_all_does_not_evict_second_order_head_expiring_during_first_seek() {
+    struct MultiDelayRoom<'a> {
+        pool: &'a Pool,
+        wait_until: Instant,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for MultiDelayRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            while Instant::now() < self.wait_until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct MultiDelayRooms<'a> {
+        spec: &'a Spec,
+        wait_until: Instant,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Rooms for MultiDelayRooms<'_> {
+        type Room<'a>
+            = MultiDelayRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(MultiDelayRoom {
+                pool,
+                wait_until: self.wait_until,
+                calls: self.calls,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.1
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let make_pool = |number| Pool {
+        entries,
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        number,
+        ..Pool::with_room(0)
+    };
+    let spec =
+        Spec::default()
+            .with(ADMISSION, MODEL, make_pool(1))
+            .with(ADMISSION, "b", make_pool(2));
+    let (tickets, t0) = (Tickets::default(), Instant::now());
+    let wait_until = t0 + Duration::from_millis(85);
+    let calls = Cell::new(0);
+    let rooms = MultiDelayRooms {
+        spec: &spec,
+        wait_until,
+        calls: &calls,
+    };
+
+    // File heads on both orders while unbooking is closed so both stay Seek::Deferred for seek_all.
+    spec.0[&(ADMISSION, MODEL)].unbooking.set(true);
+    spec.0[&(ADMISSION, "b")].unbooking.set(true);
+    let a2 = held(tickets.admit(
+        &Asked {
+            wait_left: Some(Duration::from_millis(80)),
+            ..asked(-5, 2)
+        },
+        &spec.0[&(ADMISSION, MODEL)],
+        &spec,
+        t0,
+    ));
+    let b2 = held(tickets.admit(
+        &Asked {
+            model: "b",
+            wait_left: Some(Duration::from_millis(80)),
+            ..asked(-5, 4)
+        },
+        &spec.0[&(ADMISSION, "b")],
+        &spec,
+        t0,
+    ));
+    spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
+    spec.0[&(ADMISSION, "b")].unbooking.set(false);
+
+    tickets.reported(&rooms, t0 + Duration::from_millis(5));
+    assert_eq!(
+        calls.get(),
+        1,
+        "second order head expiring during first order's seek_all callback must not evict"
+    );
+    for id in [a2, b2] {
+        let _ = tickets.give_up(id, &spec, wait_until);
+    }
+}
+
+#[test]
+fn routine_sweep_and_non_turn_leave_do_not_rearm_turns_out_head_before_retained_id_unblock() {
+    struct SweepTurnsOutRoom<'a> {
+        pool: &'a Pool,
+        turns_out: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for SweepTurnsOutRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn has_turns_out(&self) -> bool {
+            self.turns_out.get()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            if self.turns_out.get() {
+                PutOut::TurnsOut
+            } else {
+                PutOut::Evicted(-50)
+            }
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct SweepTurnsOutRooms<'a> {
+        spec: &'a Spec,
+        turns_out: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Rooms for SweepTurnsOutRooms<'_> {
+        type Room<'a>
+            = SweepTurnsOutRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(SweepTurnsOutRoom {
+                pool,
+                turns_out: self.turns_out,
+                calls: self.calls,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.1
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 10_000,
+            queue_size: 8,
+            queue_order: QueueOrder::FirstFit,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let turns_out = Cell::new(true);
+    let calls = Cell::new(0);
+    let room = SweepTurnsOutRoom {
+        pool: spec.pool(),
+        turns_out: &turns_out,
+        calls: &calls,
+    };
+    let rooms = SweepTurnsOutRooms {
+        spec: &spec,
+        turns_out: &turns_out,
+        calls: &calls,
+    };
+    let term2 = 2_u64 << LeaseId::MINTED_UNDER;
+    let older_1 = (1_u64 << LeaseId::MINTED_UNDER) | 2;
+    let older_2 = (1_u64 << LeaseId::MINTED_UNDER) | 1;
+    let ask = |band: i32, seed: u64, ticket: Option<u64>| Asked {
+        minted_under: term2,
+        ticket,
+        ..asked(band, seed)
+    };
+
+    let head = held(tickets.admit(&ask(-5, 1, None), &room, &rooms, now));
+    assert_eq!(calls.get(), 1);
+    let low = held(tickets.admit(&ask(-50, 2, None), &room, &rooms, now));
+    let low_2 = held(tickets.admit(&ask(-50, 3, None), &room, &rooms, now));
+
+    // Routine sweep, routine load publication, and non-turn leave while `low` is starved must not
+    // rearm `TurnsOut`.
+    let later = now + Duration::from_millis(500);
+    tickets.sweep(&rooms, later);
+    tickets.wake_orders(&rooms, later, (true, false));
+    assert!(tickets.give_up(low_2, &rooms, later));
+    assert_eq!(calls.get(), 1);
+
+    let retained_1 = held(tickets.admit(&ask(-50, 4, Some(older_1)), &room, &rooms, later));
+    assert_eq!(retained_1, older_1);
+    assert_eq!(
+        calls.get(),
+        1,
+        "routine sweep and non-turn leave must not rearm TurnsOut head before retained-ID unblock"
+    );
+
+    // An actual owed release wake while `older_1` is starved retries once when unblocked.
+    let later_2 = later + Duration::from_millis(500);
+    tickets.woken(&rooms, later_2);
+    assert_eq!(calls.get(), 1);
+    let retained_2 = held(tickets.admit(&ask(-50, 5, Some(older_2)), &room, &rooms, later_2));
+    assert_eq!(retained_2, older_2);
+    assert_eq!(
+        calls.get(),
+        2,
+        "owed release wake while starved must still retry TurnsOut head when unblocked"
+    );
+    for id in [head, retained_2, retained_1, low] {
+        assert!(tickets.give_up(id, &rooms, later_2));
     }
 }

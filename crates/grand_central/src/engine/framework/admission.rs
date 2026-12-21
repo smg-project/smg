@@ -3005,7 +3005,7 @@ impl Admitted {
         }
         self.latched(known);
         self.valid_through.store(through, Release);
-        reopened | self.takes_owed()
+        reopened | (!matches!(update, Update::Publication | Update::Sweep) && self.takes_owed())
     }
 
     fn restate_expired(

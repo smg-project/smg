@@ -2687,7 +2687,9 @@ impl DecisionEngine for InProcess {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
         let _deferred = self.admitted_swept(now);
-        self.tickets.sweep(&*self.in_force(), now);
+        let document = self.in_force();
+        self.tickets.sweep(&*document, now);
+        self.wake_owed(&document);
         self.listings.swept();
         #[cfg(feature = "follower")]
         self.asked_swept(now);

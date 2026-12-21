@@ -3204,9 +3204,9 @@ async fn aged_promoted_head_evicts_by_whole_ceiling_without_sizing() {
 
     let document2 = holding(stock("round_robin"), 1, load_limits, 8);
     let queues2 = json!([
-        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
-        { "priority": -5, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20, "can_preempt": true },
-        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+        { "priority": -1, "size": 4, "timeout_ms": 5000 },
+        { "priority": -5, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "starvation_threshold_ms": 20, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "preemptible": "before_first_byte" },
     ]);
     let engine2 = hosted(&queued(document2, queues2));
     let members2 = PublishedList::new(pool(1));
@@ -3266,10 +3266,10 @@ async fn starved_exit_with_reserved_capacity_arrived_caller_evicts_for_promoted_
                 .push(FilterSpec::Name("reject_all".to_owned()));
         }
         let queues = json!([
-            { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
-            { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
-            { "priority": -5, "size": 4, "timeout_ms": 5000, "can_preempt": true },
-            { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+            { "priority": -1, "size": 4, "timeout_ms": 5000 },
+            { "priority": -3, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "starvation_threshold_ms": 20 },
+            { "priority": -5, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "can_preempt": true },
+            { "priority": -11, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "preemptible": "before_first_byte" },
         ]);
         let reject = Arc::new(AtomicBool::new(false));
         let mut catalog = StageRegistry::builtin().holding_requests();
@@ -3402,10 +3402,10 @@ async fn dropping_starved_turn_during_arrived_filtering_does_not_evict_before_pi
             .push(FilterSpec::Name("drop_turn_once".to_owned()));
     }
     let queues = json!([
-        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
-        { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
-        { "priority": -5, "size": 4, "timeout_ms": 5000, "can_preempt": true },
-        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+        { "priority": -1, "size": 4, "timeout_ms": 5000 },
+        { "priority": -3, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "starvation_threshold_ms": 20 },
+        { "priority": -5, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "preemptible": "before_first_byte" },
     ]);
     let target = Arc::new(Mutex::new(None));
     let pre_pick_evicted = Arc::new(AtomicBool::new(false));
@@ -3504,10 +3504,10 @@ async fn promoted_head_expiring_during_arrived_filtering_does_not_evict() {
             .push(FilterSpec::Name("delay_once".to_owned()));
     }
     let queues = json!([
-        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
-        { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
-        { "priority": -5, "size": 4, "timeout_ms": 40, "can_preempt": true },
-        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+        { "priority": -1, "size": 4, "timeout_ms": 5000 },
+        { "priority": -3, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "starvation_threshold_ms": 20 },
+        { "priority": -5, "size": 4, "timeout_ms": 40, "limit_percent": 50, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "preemptible": "before_first_byte" },
     ]);
     let armed = Arc::new(AtomicBool::new(false));
     let mut catalog = StageRegistry::builtin().holding_requests();
@@ -3586,10 +3586,10 @@ async fn filter_panic_on_arrived_caller_drains_owed_wake_for_promoted_head() {
             .push(FilterSpec::Name("panic_once".to_owned()));
     }
     let queues = json!([
-        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
-        { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
-        { "priority": -5, "size": 4, "timeout_ms": 5000, "can_preempt": true },
-        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+        { "priority": -1, "size": 4, "timeout_ms": 5000 },
+        { "priority": -3, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "starvation_threshold_ms": 20 },
+        { "priority": -5, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "limit_percent": 50, "preemptible": "before_first_byte" },
     ]);
     let armed = Arc::new(AtomicBool::new(false));
     let mut catalog = StageRegistry::builtin().holding_requests();
@@ -3678,10 +3678,10 @@ async fn arrived_reservation_released_and_owed_when_old_order_seek_panics() {
     });
     let document = holding(stock("round_robin"), 1, load_limits, 8);
     let queues = json!([
-        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.5 },
-        { "priority": -3, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 1_000 },
-        { "priority": -5, "size": 4, "timeout_ms": 60_000, "can_preempt": true },
-        { "priority": -11, "size": 4, "timeout_ms": 60_000, "preemptible": "before_first_byte" },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
+        { "priority": -3, "size": 4, "timeout_ms": 60_000, "limit_percent": 50, "starvation_threshold_ms": 1_000 },
+        { "priority": -5, "size": 4, "timeout_ms": 60_000, "limit_percent": 50, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 60_000, "limit_percent": 50, "preemptible": "before_first_byte" },
     ]);
     let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&queued(document, queues), &catalog, &[]).expect("spec");
