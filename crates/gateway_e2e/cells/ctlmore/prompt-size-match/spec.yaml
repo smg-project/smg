@@ -1,0 +1,17 @@
+# A request of 4096 prompt tokens or more takes the first binding, held by
+# its labels to the worker of one context length; every other request
+# takes the second, held to the other worker. A text prompt is sized by
+# its bytes over four.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*", prompt_tokens: { min: 4096 } }
+    labels: [max_model_len=65536]
+    profile: rr
+  - match: { model: "*" }
+    labels: [max_model_len=32768]
+    profile: rr

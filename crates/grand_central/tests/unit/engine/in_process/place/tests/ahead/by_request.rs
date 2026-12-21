@@ -1,14 +1,9 @@
-//! When request matching is the only obstacle to one pick per single place,
-//! `picked_by_request` can select a plain request's binding without making the request.
-//! The caller still sees `InTheWay::RequestMatch`.
-
 use super::{
     super::bare::{of_tokens, stated},
     *,
 };
 use crate::engine::{decision::BINDING, framework::InTheWay};
 
-/// At eight tokens or more, `long` takes precedence over the preset's binding.
 fn by_size(short: &str, long: &str) -> PolicySpec {
     let mut document = PolicySpec::preset(short).expect("a built-in preset");
     document.generation = 1;
@@ -24,7 +19,6 @@ fn by_size(short: &str, long: &str) -> PolicySpec {
     document
 }
 
-/// Only `long` uses [`ByTurn`], so the budgets count its whole decisions alone.
 fn turning(hears: EventSet) -> (&'static InProcess, Budgets) {
     turning_at(hears, false)
 }
@@ -91,13 +85,16 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
         own.pick = "best".into();
         assert_eq!(asked_under(&scored), decided, "{profile} scores");
     }
-    // Mixing a draw and a pick rules out both shortcuts.
     let drawn = by_size("passthrough", "power_of_two");
     assert_eq!(asked_under(&drawn), decided, "a drawn place");
-    // A visible header requires building the header list for the match.
+    // View headers no longer disable early picks; bindings read headers on demand.
     let mut shown = by_size("passthrough", "round_robin");
     shown.view.headers = vec!["x-team".to_owned()];
-    assert_eq!(asked_under(&shown), decided, "a header in the view");
+    assert_eq!(
+        asked_under(&shown),
+        (SingleFirst::Place, true),
+        "a header in the view"
+    );
     let mut sampled = by_size("passthrough", "round_robin");
     sampled.explain.sample = 1;
     assert_eq!(asked_under(&sampled), decided, "a sample kept");
@@ -106,8 +103,6 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     let (silent, _) = turning(EventSet::NONE);
     assert_eq!(asked_first(silent), (SingleFirst::Place, true));
 
-    // With binding-specific keys, a session rule on either binding needs lease events.
-    // A request stating its key belongs to that rule, so the first ask is a key or a decision.
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let hosted_by_binding = |document: &PolicySpec| {
         let spec = AppliedSpec::validate_in(document, &by_binding, &[]);
@@ -144,7 +139,6 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     );
 }
 
-/// With multiple workers, the sequence distinguishes the bindings even without the label.
 #[test]
 fn a_plain_request_beside_a_request_field_is_picked_under_the_binding_it_finds() {
     let (engine, budgets) = turning(EventSet::NONE);
@@ -182,8 +176,6 @@ fn a_plain_request_beside_a_request_field_is_picked_under_the_binding_it_finds()
     assert_eq!(ids(), before, "no lease takes an id");
 }
 
-/// Both paths must advance the list once per rotation request. An unready turn
-/// falls back to the passing workers' rotation, or sheds if none pass.
 #[test]
 fn the_places_picked_under_a_requests_binding_are_the_places_its_decisions_answer() {
     let (long, short) = ([7_u32; 8], [7_u32; 7]);
@@ -300,8 +292,6 @@ fn a_draw_under_a_requests_binding_takes_every_worker_that_passes_and_no_other()
     }
 }
 
-/// A ruled request skips the pick ahead of its maker. A retry needs a list word
-/// to pick alone, which this model lacks because its binding depends on request facts.
 #[test]
 fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
     let (engine, budgets) = turning(EventSet::NONE);
@@ -340,8 +330,6 @@ fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
     }
 }
 
-/// On a miss round robin returns its turn for the decision to draw. Once workers are
-/// ready again, the next request must start at the resulting turn.
 #[test]
 fn a_pick_under_a_requests_binding_that_keeps_nobody_is_asked_its_decision() {
     let document = by_size("passthrough", "round_robin");
@@ -401,8 +389,6 @@ fn a_pick_under_a_requests_binding_that_panics_costs_its_request_alone() {
     assert_eq!(budgets.lock().len(), 0, "no decision behind a fault");
 }
 
-/// If the list's word yields no worker, go straight to the decision without a second
-/// pick by request facts.
 #[test]
 fn a_model_one_binding_takes_whole_is_picked_by_its_lists_word() {
     let mut document = by_size("round_robin", "passthrough");
@@ -430,7 +416,6 @@ fn a_model_one_binding_takes_whole_is_picked_by_its_lists_word() {
     assert_eq!(stepped, 17, "one turn, by the decision behind the pick");
 }
 
-/// If no binding matches the prompt or none covers the model, the decision declines.
 #[test]
 fn a_request_no_binding_takes_is_declined_as_under_any_document() {
     let mut untaken = by_size("passthrough", "round_robin");

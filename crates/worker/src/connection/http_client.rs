@@ -1,9 +1,3 @@
-//! Shared worker-directed HTTP clients.
-//!
-//! One `reqwest::Client` per distinct effective connection config instead of
-//! one per worker: a uniform fleet shares a single connector, pool, and DNS
-//! cache regardless of worker count.
-
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -34,23 +28,14 @@ use crate::{
 pub const STALE_POOL_TLS_POLICY: &str =
     "InferencePool BackendTLSPolicy rotated or removed; stale worker TLS client invalidated";
 
-/// Default pool settings for worker-directed HTTP clients.
 const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 500;
 /// The connect timeout every gateway HTTP client starts from (worker clients and the shared
 /// external-provider client), clamped below the request timeout by [`connect_timeout_secs_below`].
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 
-/// The connect timeout a client may use under `request_timeout_secs`: the requested
-/// `connect_timeout_secs`, clamped to one second below the request timeout.
-///
-/// A total timeout that runs out while the connect is pending reads as the request's own
-/// (`retry::is_request_timeout`: terminal for the retry layer), so a host that has gone dark must
-/// fail as a connect timeout first, which the retry layer routes around. The defaults (10 s
-/// against 1800 s) are unchanged. Whole seconds cannot go below one: a request timeout of 1 s (or
-/// 0) keeps a 1 s connect timeout, and the two timers race there. Every client the gateway builds
-/// with a request timeout takes its connect timeout from here (worker clients via
-/// [`WorkerHttpClientCache`], the external-provider client in the gateway's
-/// `AppContext::with_client`), so the two cannot drift.
+/// Clamped to one second below the request timeout but not under one second: a total timeout
+/// during connect reads as terminal for the retry layer, so a dead host must fail as a connect
+/// timeout first.
 pub const fn connect_timeout_secs_below(
     connect_timeout_secs: u64,
     request_timeout_secs: u64,
@@ -64,25 +49,18 @@ pub const fn connect_timeout_secs_below(
     }
 }
 
-/// Longest idle timeout a pool is given: thirty years, which no process outlives. The pool's idle
-/// sweeper adds the timeout to the clock, and a sum the clock cannot hold panics the sweeper's
-/// task.
+/// The pool's idle sweeper adds the timeout to the clock, and a sum the clock cannot hold panics
+/// the sweeper's task.
 const MAX_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
-/// The idle timeout a pool is built with for `secs`: zero keeps idle connections indefinitely,
-/// and a timeout longer than thirty years is thirty years. Every client the gateway builds with an
-/// idle timeout takes it from here (worker clients via [`WorkerHttpClientCache`], the
-/// external-provider client in the gateway's `AppContext::with_client`), so the bound stands in
-/// one place.
+/// The idle timeout a pool is built with for `secs`: zero keeps idle connections indefinitely, and
+/// a timeout longer than thirty years is thirty years.
 pub fn pool_idle_timeout(secs: u64) -> Option<Duration> {
     (secs != 0).then(|| Duration::from_secs(secs).min(MAX_POOL_IDLE_TIMEOUT))
 }
 
-/// HTTP/2 tuning for `--upstream-http2`, applied to every worker client under the flag; only the
-/// prior-knowledge bucket forces h2 on cleartext. Everything to a worker shares one connection and
-/// the default 64KB flow-control windows would let concurrent token streams throttle each other,
-/// so start large and let the adaptive window take over; PING keepalives detect dead peers under
-/// long-lived streams.
+/// The default 64KB flow-control windows would let concurrent token streams on one connection
+/// throttle each other; PING keepalives detect dead peers.
 fn tune_http2(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     builder
         .http2_initial_stream_window_size(2 * 1024 * 1024)
@@ -93,44 +71,25 @@ fn tune_http2(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         .http2_keep_alive_while_idle(true)
 }
 
-/// The `HttpPoolConfig` settings reqwest only honors client-wide, with the host's defaults
-/// applied, plus the HTTP version spoken to the worker and the active TLS digest.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ClientKey {
-    /// Below `timeout_secs` where whole seconds allow ([`connect_timeout_secs_below`]), so the
-    /// connect times out as a connect failure; under a 1 s request timeout the two timers race.
     connect_timeout_secs: u64,
     pool_max_idle_per_host: usize,
-    /// `0` keeps idle connections indefinitely.
     pool_idle_timeout_secs: u64,
-    /// Client default; a call site's `RequestBuilder::timeout` overrides it.
     timeout_secs: u64,
-    /// HTTP/2 prior knowledge (h2c on cleartext, ALPN pinned to h2 on TLS).
     http2: bool,
-    /// BLAKE3 digest of the TLS configuration in force: [`BackendTlsPolicyConfig::digest`] when
-    /// `backend_tls_policy` is `true`, else the host-level `host_tls_digest`.
     tls_digest: [u8; 32],
     /// `Some(generation)` for host-TLS clients, `None` for per-backend policies; prevents an
     /// A -> B -> A rollback from upgrading a still-draining retired pool from an earlier one.
     tls_generation: Option<u64>,
-    /// Distinguishes per-backend [`BackendTlsPolicyConfig`] entries (`true`)
-    /// from host-level entries (`false`).
     backend_tls_policy: bool,
-    /// Pinned backend socket addresses for `resolve_to_addrs` SNI dialing;
-    /// empty for unpinned clients.
     pinned_addrs: Vec<SocketAddr>,
 }
 
-/// Host-level client identity and CA certificates for worker-directed HTTP
-/// clients, replaced atomically on TLS hot reload.
 struct HostTlsState {
-    /// Monotonically increasing generation bumped on every accepted reload.
     generation: u64,
-    /// Domain-separated BLAKE3 digest of `(client_identity, ca_certificates)`.
     digest: [u8; 32],
-    /// PEM client certificate and key presented to workers, when set.
     client_identity: Option<Vec<u8>>,
-    /// PEM CA certificate bundles trusted for worker connections.
     ca_certificates: Vec<Vec<u8>>,
 }
 
@@ -150,9 +109,6 @@ impl HostTlsState {
     }
 }
 
-/// Domain-separated BLAKE3 digest over the host's worker TLS identity and CA
-/// bundles. Included in [`ClientKey`] so rotating certs/CAs builds a fresh
-/// shared `reqwest::Client` while old pools drain.
 fn host_tls_digest(client_identity: Option<&[u8]>, ca_certificates: &[Vec<u8>]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"smg-worker-host-tls-v1\0");
@@ -217,18 +173,12 @@ fn parse_ca_certificates(ca_certificates: &[Vec<u8>]) -> Result<Vec<reqwest::Cer
     Ok(parsed)
 }
 
-/// What the host fixes for every worker-directed client. A worker's pool settings may replace
-/// the two timeouts.
+/// The settings the host sets once for every worker-directed HTTP client.
 pub struct WorkerHttpClientSettings {
-    /// PEM client certificate and key presented to workers, when set.
     pub client_identity: Option<Vec<u8>>,
-    /// PEM CA certificates trusted for worker connections.
     pub ca_certificates: Vec<Vec<u8>>,
-    /// Whether every client is tuned for HTTP/2 upstreams.
     pub upstream_http2: bool,
-    /// Total request timeout of a client, in seconds.
     pub request_timeout_secs: u64,
-    /// Idle timeout of a pooled connection, in seconds; zero keeps idle connections indefinitely.
     pub pool_idle_timeout_secs: u64,
 }
 
@@ -237,11 +187,7 @@ struct WorkerHttpClientCacheInner {
     request_timeout_secs: u64,
     pool_idle_timeout_secs: u64,
     tls: ArcSwap<HostTlsState>,
-    /// Atomic mirror of `tls.generation`: live [`LazyHttpClient`] slots detect a rotation with
-    /// one atomic load on the hot path.
     tls_generation: AtomicU64,
-    /// Serializes [`WorkerHttpClientCache::reload_tls`], so concurrent reloads never race on
-    /// generation bumps.
     reload_lock: Mutex<()>,
     clients: Mutex<HashMap<ClientKey, Weak<reqwest::Client>>>,
 }
@@ -323,12 +269,9 @@ impl WorkerHttpClientCacheInner {
         }
     }
 
-    /// Shared pool, timeout, TCP, and HTTP/2 settings applied to every client
-    /// built by this cache.
     fn base_builder(&self, key: &ClientKey) -> reqwest::ClientBuilder {
-        // Idle pooled connections must expire before the backend server's keep-alive closes them
-        // (a common engine default: 5s), or checkout races the server's FIN and non-idempotent
-        // sends fail.
+        // Idle pooled connections must expire before the backend's keep-alive closes them, or
+        // checkout races the server's FIN and non-idempotent sends fail.
         let pool_idle_timeout = pool_idle_timeout(key.pool_idle_timeout_secs);
         let mut builder = worker_client_builder()
             .pool_max_idle_per_host(key.pool_max_idle_per_host)
@@ -388,11 +331,9 @@ impl WorkerHttpClientCacheInner {
         let rustls_config = build_client_config(tls, key.http2)
             .map_err(|err| format!("Failed to build backend TLS config: {err}"))?;
 
-        // No system proxy for any policy client:
-        // - reqwest clones the preconfigured rustls ClientConfig onto HTTPS proxy connections,
-        //   which would present a backend mTLS identity and custom verifier to the proxy;
-        // - for pinned clients, a proxy would receive `CONNECT <sni>:<port>` and resolve the
-        //   name itself, bypassing the pin.
+        // No system proxy: reqwest clones the rustls config onto HTTPS proxy connections, exposing
+        // the backend mTLS identity, and a proxy resolves the pinned name itself, bypassing the
+        // pin.
         let mut builder = self
             .base_builder(key)
             .https_only(true)
@@ -421,18 +362,11 @@ struct DefaultSlotState {
 
 /// Cache of worker-directed HTTP clients, keyed by effective client-level config (including the
 /// active TLS digest).
-///
-/// Entries are weak: a client lives exactly as long as some worker holds its handle, dead entries
-/// are pruned on the next build, and the map is bounded by live distinct configs (pool settings
-/// can be worker-supplied), so a churning fleet cannot grow it. Host-level client identity and CA
-/// certificates can be rotated at runtime via [`Self::reload_tls`]; workers created from
-/// [`Self::slot`] lazily re-fetch shared clients on their next use while existing pools drain.
 #[derive(Clone)]
 pub struct WorkerHttpClientCache {
     inner: Arc<WorkerHttpClientCacheInner>,
-    /// Lazily materialized default probe slot (HTTP/1.1) shared by gateway-initiated probes. Kept
-    /// outside [`WorkerHttpClientCacheInner`] so the slot's strong reference to `inner` cannot
-    /// form an `Arc` cycle that leaks pools and TLS key material on drop.
+    /// Kept outside [`WorkerHttpClientCacheInner`] so the slot's strong reference to `inner` cannot
+    /// form an `Arc` cycle that leaks pools and TLS key material.
     default_slot: Arc<Mutex<DefaultSlotState>>,
 }
 
@@ -459,20 +393,14 @@ impl WorkerHttpClientCache {
         self.inner.upstream_http2
     }
 
-    /// Current host-level TLS generation, incremented on each accepted
-    /// [`Self::reload_tls`] that changes the active identity or CA bundles.
+    /// Current host-level TLS generation, incremented on each accepted [`Self::reload_tls`] that
+    /// changes the active identity or CA bundles.
     pub fn tls_generation(&self) -> u64 {
         self.inner.tls_generation.load(Ordering::Acquire)
     }
 
-    /// Validate and atomically replace the host-level worker TLS identity and CA certificates.
-    ///
-    /// Fails closed before mutating any state if the client identity PEM, any CA bundle PEM, or
-    /// the resulting rustls client config is invalid (including mismatched cert/key pairs or empty
-    /// CA bundles): the previous TLS config and live client pools remain in force.
-    ///
-    /// Returns `Ok(true)` if the TLS material changed and the generation was bumped, or
-    /// `Ok(false)` if the validated material is byte-for-byte identical to what is active.
+    /// Returns `Ok(false)` if the validated material is identical to what is active; on error the
+    /// previous TLS config and pools remain in force.
     pub fn reload_tls(
         &self,
         client_identity: Option<Vec<u8>>,
@@ -487,9 +415,6 @@ impl WorkerHttpClientCache {
         let next_gen = current.generation.saturating_add(1);
         let candidate = HostTlsState::new(next_gen, client_identity, ca_certificates);
 
-        // Validate every certificate PEM block (leaf, intermediates, CA bundles) and build a probe
-        // client (which checks cert/key pairing in rustls) before swapping, so invalid or
-        // mismatched files never replace a working config.
         validate_host_tls(&candidate)?;
         let probe_key = self.inner.key(
             &HttpPoolConfig::default(),
@@ -507,7 +432,6 @@ impl WorkerHttpClientCache {
         self.inner.tls.store(Arc::new(candidate));
         self.inner.tls_generation.store(next_gen, Ordering::Release);
 
-        // Opportunistically drop already-dead entries from earlier generations.
         let mut clients = self
             .inner
             .clients
@@ -521,8 +445,8 @@ impl WorkerHttpClientCache {
         Ok(true)
     }
 
-    /// The shared client for a worker's effective pool config and HTTP version, rebuilt when no
-    /// live worker holds it anymore.
+    /// The shared client for a worker's effective pool config and HTTP version under the active
+    /// host TLS; a new one is built when no live holder keeps the previous one.
     pub fn get(
         &self,
         pool_config: &HttpPoolConfig,
@@ -533,12 +457,8 @@ impl WorkerHttpClientCache {
             .map(|(_, client)| client)
     }
 
-    /// A hot-reloadable [`LazyHttpClient`] bound to this cache for a worker's effective pool
-    /// config and HTTP version.
-    ///
-    /// Builds the initial shared client eagerly so configuration errors surface during
-    /// registration, and re-fetches from this cache on the next use whenever
-    /// [`Self::reload_tls`] advances the generation.
+    /// A hot-reloadable [`LazyHttpClient`] bound to this cache for a worker's effective pool config
+    /// and HTTP version.
     pub fn slot(
         &self,
         pool_config: &HttpPoolConfig,
@@ -569,8 +489,8 @@ impl WorkerHttpClientCache {
         Ok(slot)
     }
 
-    /// Override the request timeout used by [`Self::default_slot`], without altering
-    /// worker-client defaults or pinned custom clients.
+    /// Override the request timeout used by [`Self::default_slot`], without altering worker-client
+    /// defaults or pinned custom clients.
     pub fn set_default_request_timeout_secs(&self, timeout_secs: u64) {
         let mut guard = self
             .default_slot
@@ -593,21 +513,8 @@ impl WorkerHttpClientCache {
         guard.pinned = true;
     }
 
-    /// The shared client for a worker's effective pool config, HTTP version, and per-backend
-    /// TLS/mTLS policy, keyed by [`BackendTlsPolicyConfig::digest`].
-    ///
-    /// HTTPS-only (`https_only(true)`), no redirects (`Policy::none()`) and no system proxies
-    /// (`no_proxy()`), so direct `http://` URLs, HTTPS-to-HTTP downgrade redirects and HTTPS proxy
-    /// handshakes can never bypass the TLS policy or expose a backend mTLS client identity to an
-    /// egress proxy.
-    ///
-    /// `reqwest` takes wire SNI from the request URL host (`rustls::ClientConfig` cannot override
-    /// it). Callers with DNS URLs whose host matches [`BackendTlsPolicyConfig::sni_hostname`] (or
-    /// policies without an SNI requirement) may use this method. Callers dialing IP-addressed
-    /// endpoints (such as Pod IPs) that require wire SNI must use
-    /// [`Self::get_or_build_with_tls_for_addrs`] with [`BackendTlsPolicyConfig::sni_origin`].
-    /// A rotated CA bundle, identity, SNI hostname or SAN allowlist changes the digest: a new
-    /// client is built, and callers holding the previous one are undisturbed.
+    /// reqwest takes wire SNI from the URL host; IP-addressed endpoints that need wire SNI must use
+    /// [`Self::get_or_build_with_tls_for_addrs`].
     pub fn get_or_build_with_tls(
         &self,
         pool_config: &HttpPoolConfig,
@@ -618,27 +525,8 @@ impl WorkerHttpClientCache {
         self.inner.get_or_insert_with_tls(key, tls, &[])
     }
 
-    /// The shared client for a worker's effective pool config, HTTP version, per-backend TLS/mTLS
-    /// policy, and pinned backend socket address(es), keyed by
-    /// `(pool/http2 settings, tls.digest(), addrs)`.
-    ///
-    /// Configures `resolve_to_addrs(sni_hostname, addrs)` with system proxies disabled, so
-    /// requests to [`BackendTlsPolicyConfig::sni_origin`] (`https://<sni_hostname>:<port>/...`)
-    /// dial the pinned Pod IP(s) directly over TCP while presenting `sni_hostname` as the wire
-    /// TLS SNI, even when `HTTPS_PROXY` is set. Like [`Self::get_or_build_with_tls`], the client
-    /// is HTTPS-only, follows no redirect and uses no system proxy.
-    ///
-    /// # Errors
-    ///
-    /// Fails closed on:
-    /// - an empty `addrs` slice;
-    /// - a policy without [`BackendTlsPolicyConfig::sni_hostname`] (no name to pin the addresses
-    ///   to, so the pin could never take effect);
-    /// - a pinned address with port `0`, or `addrs` with mixed ports. `resolve_to_addrs` uses the
-    ///   request URL's explicit non-default port when present and otherwise keeps the non-zero
-    ///   port of the pinned address, so every pinned address must share one non-zero port and
-    ///   callers must pass `addrs[0].port()` to [`BackendTlsPolicyConfig::sni_origin`];
-    /// - a backend TLS config or a client that fails to build.
+    /// Every pinned address must share one non-zero port, and callers must pass `addrs[0].port()`
+    /// to [`BackendTlsPolicyConfig::sni_origin`].
     pub fn get_or_build_with_tls_for_addrs(
         &self,
         pool_config: &HttpPoolConfig,
@@ -676,7 +564,6 @@ impl WorkerHttpClientCache {
         self.inner.get_or_insert_with_tls(key, tls, addrs)
     }
 
-    /// Effective cache key for test inspection.
     #[cfg(test)]
     fn key(&self, pool_config: &HttpPoolConfig, http2: bool) -> ClientKey {
         let tls = self.inner.tls.load();
@@ -684,7 +571,6 @@ impl WorkerHttpClientCache {
             .key(pool_config, http2, tls.digest, Some(tls.generation), false)
     }
 
-    /// Live + not-yet-pruned dead entries (test observation of bounds).
     #[cfg(test)]
     fn cached_len(&self) -> usize {
         self.inner
@@ -695,15 +581,8 @@ impl WorkerHttpClientCache {
     }
 }
 
-/// Build a `reqwest` client, tolerating a host without a native CA root store when the gateway
-/// has no TLS configuration of its own.
-///
-/// `reqwest`'s rustls backend loads the platform's root certificates at build time and refuses to
-/// build when it finds none (a minimal container image without `ca-certificates`, for example).
-/// With no client identity or CA bundle configured, the client is rebuilt without the platform
-/// store (HTTPS upstreams then fail at the handshake with an unknown issuer, which the warning
-/// explains) instead of refusing to start. With TLS configured the error is returned with its
-/// full cause chain, which `reqwest`'s top-level message ("builder error") omits.
+/// Build a `reqwest` client, tolerating a host without a native CA root store when the gateway has
+/// no TLS configuration of its own.
 pub fn build_client(
     make_builder: impl Fn() -> reqwest::ClientBuilder,
     tls_configured: bool,
@@ -717,11 +596,8 @@ pub fn build_client(
     )
 }
 
-/// [`build_client`] for a client that `build` finishes from the builder (a library that completes
-/// the client it fetches with), with the same tolerance of a host without a root store: `build`
-/// is tried on the builder, then, with no TLS configured, on the builder without the platform
-/// store. An error of `build`'s own (not the client's) fails the same way both times and is
-/// reported as it is.
+/// Finish a client with `build` from `make_builder()`, retrying once without the platform root
+/// store when the first try fails and `tls_configured` is false.
 pub fn build_with<T, E: std::error::Error + 'static>(
     make_builder: impl Fn() -> reqwest::ClientBuilder,
     tls_configured: bool,
@@ -741,10 +617,6 @@ pub fn build_with<T, E: std::error::Error + 'static>(
     Ok(client)
 }
 
-/// The two tries of [`build_with`], also taken by [`fallback_client`]: `build` on the builder,
-/// then, with no TLS configured, on the builder without the platform store. A client of the
-/// second try comes with the first try's error; what it is to its host, and how often the
-/// warning is written, is its caller's to say.
 fn two_tries<T, E: std::error::Error + 'static>(
     make_builder: impl Fn() -> reqwest::ClientBuilder,
     tls_configured: bool,
@@ -767,8 +639,6 @@ fn two_tries<T, E: std::error::Error + 'static>(
     }
 }
 
-/// `reqwest::Error` displays its kind alone ("builder error"); the cause is in its source chain.
-/// Spell the chain out and, when it is the missing platform root store, say what to do about it.
 fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
@@ -786,18 +656,11 @@ fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
-/// What the fallback client is called in its log lines and in its failure.
 const FALLBACK: &str = "the fallback worker HTTP client";
 
-/// Why the slot of [`LazyHttpClient::unbuildable`] has no client.
 #[cfg(test)]
 pub(crate) const NO_CLIENT: &str = "no client builds in this case";
 
-/// The fallback client of a worker built with none: the factory's worker builder as it stands
-/// (the factory's headers, no redirect followed, no total timeout, no TLS setting and none of the
-/// cache's host settings), finished by [`two_tries`], so a host with no root certificate gets a
-/// client with no root store. Its warning is written once a process: every slot builds the same
-/// client, and a fleet of them on one host is one fact.
 fn fallback_client() -> Result<reqwest::Client, String> {
     static WARNED: AtomicBool = AtomicBool::new(false);
     let (client, without_roots) = two_tries(
@@ -821,9 +684,6 @@ fn fallback_client() -> Result<reqwest::Client, String> {
     Ok(client)
 }
 
-/// Says once a process that a fallback client did not build, with why. A
-/// fleet of slots on one host is one fact, and each worker's own state says
-/// the rest: its failed probes, its load reads that bring no report.
 fn say_unbuilt(cause: &str) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
@@ -834,8 +694,6 @@ fn say_unbuilt(cause: &str) {
     }
 }
 
-/// Bounded backoff after a failed [`CachedSlot`] refresh, so a transient build error (such as a
-/// briefly unavailable native CA store) can recover without a per-request retry storm.
 const REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 
 struct VersionedClient {
@@ -904,10 +762,8 @@ impl CachedSlot {
                     retry_after_secs = backoff.as_secs(),
                     "failed to rebuild worker HTTP client after TLS reload; keeping previous client"
                 );
-                // Keep the installed client's true generation unchanged, so a transient build
-                // error (e.g. native CA store momentarily unavailable) retries after the backoff
-                // expires or on the next reload generation. Measure retry_after after the failed
-                // build returns, so a slow build cannot expire its own backoff window.
+                // Measure retry_after after the failed build returns, so a slow build cannot expire
+                // its own backoff window.
                 *state = Some(RefreshBackoff {
                     failed_generation: live_gen,
                     retry_after: clock() + backoff,
@@ -920,9 +776,6 @@ impl CachedSlot {
 
 struct StaticSlot {
     cell: OnceLock<Arc<reqwest::Client>>,
-    /// How the slot's one build of the fallback client ended: the client, or why none built.
-    /// Kept beside the cell, which holds a client alone, so the read of a built slot is the
-    /// cell's one test.
     fallback: OnceLock<Result<Arc<reqwest::Client>, String>>,
 }
 
@@ -943,29 +796,14 @@ impl StaticSlot {
 }
 
 enum LazyHttpClientInner {
-    /// Cache-backed hot-reloadable slot: checks the cache's TLS generation on each access and
-    /// swaps to a newly shared client after rotation.
     Cached(CachedSlot),
-    /// Deferred fallback or fixed pre-built slot.
     Static(StaticSlot),
 }
 
 /// A worker's HTTP client handle, materialized on first use or backed by a hot-reloadable
 /// [`WorkerHttpClientCache`] slot.
-///
-/// Registration hands in a cache-backed slot, so rotating `--client-cert-path`,
-/// `--client-key-path` or `--ca-cert-paths` refreshes live workers on their next use while old
-/// pools drain. A worker built without one builds its fallback client only when a caller asks: one
-/// whose connection mode never speaks HTTP (ZMQ) would otherwise pay for a connector and idle pool
-/// it can never use. The fallback is built as the cache's clients are on a host with no TLS of its
-/// own ([`build_client`]): with no root certificate it has no root store and reaches plaintext
-/// workers alone. A slot builds once. Where no client builds at all the slot keeps the cause: its
-/// worker's health probe, load monitor reads and admin posts answer it as their failure,
-/// [`Self::client`] panics with it, and no ask builds again.
 pub struct LazyHttpClient {
     inner: LazyHttpClientInner,
-    /// Live freshness guard for `https://` `InferencePool` workers built from
-    /// `PoolBackendTlsRegistry`; when stale, [`Self::try_client`] refuses the superseded client.
     policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
@@ -1007,8 +845,7 @@ impl LazyHttpClient {
         }
     }
 
-    /// Wrap an already-built fixed client. The strong handle keeps the client's shared cache
-    /// entry alive for the worker's lifetime.
+    /// Wrap an already-built fixed client.
     pub fn ready(client: Arc<reqwest::Client>) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(client);
@@ -1043,8 +880,8 @@ impl LazyHttpClient {
         }
     }
 
-    /// Defer HTTP client construction while carrying a live [`PoolTlsPolicyGuard`] (for example
-    /// on a gRPC `InferencePool` worker whose policy freshness still gates engine connections).
+    /// Defer HTTP client construction while carrying a live [`PoolTlsPolicyGuard`] (for example on
+    /// a gRPC `InferencePool` worker whose policy freshness still gates engine connections).
     pub fn deferred_with_policy_guard(guard: PoolTlsPolicyGuard) -> Self {
         Self {
             inner: LazyHttpClientInner::Static(StaticSlot {
@@ -1055,12 +892,10 @@ impl LazyHttpClient {
         }
     }
 
-    /// Attach (or replace) this slot's live `InferencePool` TLS policy guard.
     pub(crate) fn set_policy_guard(&mut self, guard: PoolTlsPolicyGuard) {
         self.policy_guard = Some(guard);
     }
 
-    /// Return a slot backed by the same client/cache with `guard` attached.
     pub(crate) fn with_policy_guard(&self, guard: PoolTlsPolicyGuard) -> Self {
         let inner = match &self.inner {
             LazyHttpClientInner::Cached(slot) => {
@@ -1104,9 +939,6 @@ impl LazyHttpClient {
             .is_none_or(PoolTlsPolicyGuard::is_current)
     }
 
-    /// A deferred slot no client builds for: its one build ran and failed with [`NO_CLIENT`]
-    /// through [`StaticSlot::fallback`], which every ask builds through, so an ask runs what an
-    /// ask behind a real failure runs and reads the cause the slot kept.
     #[cfg(test)]
     pub(crate) fn unbuildable() -> Self {
         let slot = StaticSlot {
@@ -1121,7 +953,6 @@ impl LazyHttpClient {
     }
 
     /// Whether a client has been materialized in this slot (cache-backed or already built).
-    /// Never forces a deferred slot.
     pub fn is_initialized(&self) -> bool {
         match &self.inner {
             LazyHttpClientInner::Cached(_) => true,
@@ -1135,28 +966,14 @@ impl LazyHttpClient {
         !self.is_initialized()
     }
 
-    /// The client, building the fallback one on first use or refreshing from the cache when host
-    /// TLS settings rotated.
-    ///
-    /// # Panics
-    ///
-    /// Where no fallback client builds at all: at every ask, with the cause
-    /// the slot kept from its one build.
+    /// Panics: where no fallback client builds at all, at every ask, with the cause the slot kept
+    /// from its one build.
     pub fn client(&self) -> Arc<reqwest::Client> {
         self.init(fallback_client)
     }
 
-    /// [`Self::client`] for an ask that can answer a failure: the client, or why the slot's one
-    /// build ended with none.
-    ///
     /// An ask inside a loop, and an ask whose answer already names a failure, take this one, so a
-    /// slot that cannot build ends no loop and fails no call by a panic: the health probe, the
-    /// load monitor's HTTP reads and the admin posts of the worker holding the slot. An ask that
-    /// hands the client back to its caller keeps [`Self::client`], as does the metrics fan-out (a
-    /// request's own task whose answer holds the HTTP library's error alone). The crate asks
-    /// another implementation of the trait by that implementation's own accessor, never by this
-    /// function: one that forwards its accessor to a worker holding this slot reaches
-    /// [`Self::client`] there, and one that holds a client of its own reaches neither.
+    /// slot that cannot build ends no loop and fails no call by a panic.
     pub(crate) fn try_client(&self) -> Result<Arc<reqwest::Client>, &str> {
         if !self.is_policy_current() {
             return Err(STALE_POOL_TLS_POLICY);
@@ -1164,9 +981,8 @@ impl LazyHttpClient {
         self.try_init(fallback_client)
     }
 
-    /// A strong handle to the client if one was materialized, for a replacement worker or caller
-    /// to adopt. Never forces a deferred slot: a worker that never spoke HTTP hands its
-    /// replacement a still-deferred slot.
+    /// A strong handle to the client if one was materialized, for a replacement worker or caller to
+    /// adopt.
     pub fn handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
         match &self.inner {
             LazyHttpClientInner::Cached(slot) => Some(slot.client()),
@@ -1174,9 +990,6 @@ impl LazyHttpClient {
         }
     }
 
-    /// [`Self::client`] with `build` making the fallback client. The slot's two accessors pass
-    /// [`fallback_client`]; a test passes its own build, and the slot keeps how it ended as it
-    /// keeps a real one's end.
     #[expect(
         clippy::panic,
         reason = "the accessor's form admits no error: where no client builds at all it panics, as its doc says"
@@ -1196,8 +1009,6 @@ impl LazyHttpClient {
         }
     }
 
-    /// [`Self::try_client`] with `build` making the fallback client, as
-    /// [`Self::init`] takes it.
     fn try_init(
         &self,
         build: impl FnOnce() -> Result<reqwest::Client, String>,
@@ -1209,19 +1020,14 @@ impl LazyHttpClient {
                     return Ok(Arc::clone(client));
                 }
                 let client = slot.fallback(build)?;
-                // The cell takes the client the build left, so every later ask and a replacement's
-                // adoption read the cell alone. The build's once is done by now: no ask waits on
-                // the cell while it holds the build.
                 Ok(Arc::clone(slot.cell.get_or_init(|| Arc::clone(client))))
             }
         }
     }
 }
 
-/// Test support: run one `#[test]` of this binary in a child process whose certificate
-/// environment names no root certificate at all. This only removes native roots on platforms
-/// using the file-based verifier; Apple, Windows and Android use their system trust APIs and
-/// ignore these variables.
+/// Only removes native roots on platforms using the file-based verifier; Apple, Windows and Android
+/// ignore `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 #[cfg(any(test, feature = "test-util"))]
 pub mod no_root_store {
     use std::process::Command;
@@ -1237,9 +1043,8 @@ pub mod no_root_store {
         format!("{module}::{test}")
     }
 
-    /// Run `test` in a child process with `SSL_CERT_FILE` naming an empty bundle and
-    /// `SSL_CERT_DIR` an empty directory, so the platform verifier finds no root certificate, and
-    /// assert that it ran and passed.
+    /// Run `test` in a child process whose platform verifier finds no root certificate, and assert
+    /// that it ran and passed.
     #[expect(
         clippy::expect_used,
         reason = "test support: a setup that fails must fail the test that called it"
@@ -1281,8 +1086,6 @@ mod tests {
     use super::*;
     use crate::connection::client_factory::http_client_builder;
 
-    /// A host's settings with no TLS, HTTP/1 and the gateway's default timeouts; a case replaces
-    /// the fields it is about.
     fn settings() -> WorkerHttpClientSettings {
         WorkerHttpClientSettings {
             client_identity: None,
@@ -1304,7 +1107,6 @@ mod tests {
         })
     }
 
-    /// A throwaway self-signed certificate with its key, as a client identity.
     fn self_signed_identity_pem() -> Vec<u8> {
         use openssl::{
             asn1::Asn1Time,
@@ -1335,8 +1137,6 @@ mod tests {
         pem
     }
 
-    /// The one line of this process's log that holds `text`, a line said
-    /// once a process, or how many lines hold it.
     fn said_once(lines: &[&str], text: &str) -> Result<String, String> {
         let said: Vec<&str> = lines
             .iter()
@@ -1349,8 +1149,6 @@ mod tests {
         }
     }
 
-    /// Child-process body of the root-store tests below (see `no_root_store`); a no-op unless the
-    /// case variable is set. A process of its own, so a line written once a process counts here.
     #[test]
     #[tracing_test::traced_test]
     fn child_builds_without_native_roots() {
@@ -1358,9 +1156,6 @@ mod tests {
             return;
         };
         match case.as_str() {
-            // Two slots, one asked by the crate's own ask and one by the public accessor: each
-            // builds a client with no root store, a plaintext listener answers it, and the two
-            // write one warning.
             "fallback" => {
                 let asked = LazyHttpClient::deferred();
                 asked
@@ -1395,17 +1190,10 @@ mod tests {
                     Ok(())
                 });
             }
-            // A process whose TLS provider offers no cipher suite: the factory's builder builds no
-            // client there, by either try, which the arm asks of the builder first. Two slots
-            // nothing stands in for: the first is asked by the crate's own ask ahead of the public
-            // accessor, the second the other way. Each keeps the cause of its own build: the ask
-            // answers it and the accessor panics with it. The cause is the second try's error
-            // spelled whole, and the two slots write one error.
             "unbuilt" => {
                 use rustls::crypto::{ring, CryptoProvider};
 
-                // The provider is the process's: the arm runs in a child
-                // that runs this one case, never beside the other cases.
+                // The provider is the process's: the arm runs in a child that runs this one case.
                 assert!(
                     std::env::args().any(|argument| argument == "--exact"),
                     "this arm installs a TLS provider: it runs in a child of its own"
@@ -1454,10 +1242,6 @@ mod tests {
                     }
                 });
             }
-            // A slot handed a client, on a host with no root certificate: neither ask builds a
-            // fallback client, so the fallback client's warning is not written. The case's own
-            // client says the host holds no root certificate: it took the second try, and its
-            // warning stands in the log.
             "handed" => {
                 let client = build_client(http_client_builder, false, "the case's client")
                     .expect("a client with no root store");
@@ -1519,8 +1303,6 @@ mod tests {
         );
     }
 
-    /// On a host with no root certificate, a worker built with no client reaches a plaintext
-    /// worker by either ask, and the process says so once.
     #[test]
     #[cfg_attr(
         any(target_vendor = "apple", windows, target_os = "android"),
@@ -1533,9 +1315,6 @@ mod tests {
         );
     }
 
-    /// With no cipher suite (both tries fail), a slot answers the cause to the crate's own ask and
-    /// the public accessor panics with it, whichever asks first; one error a process, whatever its
-    /// certificates.
     #[test]
     fn slots_that_cannot_build_write_one_error_a_process() {
         no_root_store::run(
@@ -1544,8 +1323,6 @@ mod tests {
         );
     }
 
-    /// A slot handed a client builds no fallback client, whichever ask reads it: on a host with
-    /// no root certificate the fallback client's warning is not written.
     #[test]
     #[cfg_attr(
         any(target_vendor = "apple", windows, target_os = "android"),
@@ -1558,7 +1335,6 @@ mod tests {
         );
     }
 
-    /// The text a panic of `ask` carries, where it was made with a format.
     fn panic_of<T: std::fmt::Debug>(ask: impl FnOnce() -> T) -> String {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
         let payload = caught.expect_err("the ask panics where no client builds");
@@ -1568,9 +1344,6 @@ mod tests {
             .clone()
     }
 
-    /// A slot that cannot build builds once and keeps the cause: the crate's own ask answers it and
-    /// the accessor panics with it, whichever asks first, and the slot stays empty, so a
-    /// replacement adopts nothing.
     #[test]
     fn a_slot_that_cannot_build_keeps_the_cause_of_its_one_build() {
         use std::sync::atomic::AtomicUsize;
@@ -1607,9 +1380,6 @@ mod tests {
         }
     }
 
-    /// The crate's own ask leaves its client in the slot as the public accessor does: both asks
-    /// read it, a replacement adopts it, and a slot handed a client answers it to the crate's own
-    /// ask.
     #[test]
     fn a_slot_built_by_the_crates_own_ask_hands_its_client_on() {
         let slot = LazyHttpClient::deferred();
@@ -1625,8 +1395,6 @@ mod tests {
         assert!(Arc::ptr_eq(&read, &adopted));
     }
 
-    /// The fallback client is the factory's: it names `identity` as the one
-    /// content coding it accepts, as every client of the factory does.
     #[tokio::test]
     async fn the_fallback_client_sends_the_factorys_headers() {
         let url = spawn_echo_server().await.replace("/probe", "/coding");
@@ -1635,8 +1403,6 @@ mod tests {
         assert_eq!(answer.text().await.expect("body"), "identity");
     }
 
-    /// The address a redirect case names: it answers 200 and counts the
-    /// requests that reach it, and of those the ones that carry `x-api-key`.
     async fn spawn_redirect_target() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let reached = Arc::new(AtomicUsize::new(0));
         let keyed = Arc::new(AtomicUsize::new(0));
@@ -1667,8 +1433,6 @@ mod tests {
         (format!("http://{addr}/target"), reached, keyed)
     }
 
-    /// An address that answers every request with `status` and a `Location`
-    /// naming `target`.
     async fn spawn_redirect(status: http::StatusCode, target: String) -> String {
         let app = axum::Router::new().fallback(move || {
             let target = target.clone();
@@ -1688,8 +1452,6 @@ mod tests {
         format!("http://{addr}/moved")
     }
 
-    /// A worker client follows no redirect, the cache's client and a slot's fallback client
-    /// alike: the redirect answer reaches the caller, and nothing reaches its `Location`.
     #[tokio::test]
     async fn a_redirect_answer_reaches_the_caller_and_is_not_followed() {
         let (target, reached, _) = spawn_redirect_target().await;
@@ -1705,9 +1467,6 @@ mod tests {
         assert_eq!(reached.load(Ordering::SeqCst), 0);
     }
 
-    /// A key header a request carries through a worker client never reaches the address a
-    /// redirect names: a 308 keeps the method, body and every header but authorization ones on a
-    /// hop to another address.
     #[tokio::test]
     async fn a_key_header_does_not_reach_the_address_a_redirect_names() {
         let (target, _, keyed) = spawn_redirect_target().await;
@@ -1726,8 +1485,6 @@ mod tests {
         assert_eq!(keyed.load(Ordering::SeqCst), 0);
     }
 
-    /// The builder the gateway's shared client and its upstream model listing
-    /// take is the one the worker clients take: it follows no redirect.
     #[tokio::test]
     async fn the_builder_for_workers_and_upstreams_follows_no_redirect() {
         let (target, reached, _) = spawn_redirect_target().await;
@@ -1738,8 +1495,6 @@ mod tests {
         assert_eq!(reached.load(Ordering::SeqCst), 0);
     }
 
-    /// First asks of one slot at once run one build, and each reads the one client: a request,
-    /// the health loop and the load monitor meet at a worker's first round.
     #[test]
     fn first_asks_at_once_run_one_build() {
         use std::sync::atomic::AtomicUsize;
@@ -1773,10 +1528,6 @@ mod tests {
             while asking.load(Ordering::SeqCst) < 3 || BUILDS.load(Ordering::SeqCst) == 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            // Every asker has started: the two beside the builder get the time to reach the once
-            // before the build ends. The case does not pin where an asker stood when the build
-            // ended: with the build outside the once, an asker that reached the slot in time
-            // builds for itself.
             std::thread::sleep(Duration::from_millis(100));
             RELEASED.store(true, Ordering::SeqCst);
             asks.map(|ask| ask.join().expect("an ask")).to_vec()
@@ -1787,8 +1538,6 @@ mod tests {
         assert_eq!(Arc::as_ptr(&kept) as usize, clients[0]);
     }
 
-    /// The two tries hand the caller of a second try the first try's error as it stands, unspelled:
-    /// so a slot behind the first of a process, which writes no warning, spells none.
     #[test]
     fn the_two_tries_hand_the_first_error_on_unspelled() {
         use std::{fmt, sync::atomic::AtomicUsize};
@@ -1816,8 +1565,6 @@ mod tests {
         assert_eq!(SPELLED.load(Ordering::SeqCst), 0, "nobody spelled it out");
     }
 
-    /// Loopback echo server; axum::serve accepts HTTP/1.1 and prior-knowledge h2c on one listener,
-    /// like a dual-protocol engine. `/coding` answers the content codings the request accepts.
     async fn spawn_echo_server() -> String {
         let app = axum::Router::new()
             .route("/probe", axum::routing::get(|| async { "ok" }))
@@ -1851,9 +1598,6 @@ mod tests {
         format!("http://{addr}/probe")
     }
 
-    /// The connect timeout stays below the request timeout where whole seconds allow: a 2 s request
-    /// timeout clamps the default 10 s to 1 s and an explicit 3 s the same way, a worker's own 30 s
-    /// leaves it, and 1 s keeps the 1 s floor.
     #[test]
     fn connect_timeout_stays_below_the_request_timeout() {
         assert_eq!(connect_timeout_secs_below(10, 1800), 10);
@@ -1937,7 +1681,6 @@ mod tests {
         let a = cache
             .get(&HttpPoolConfig::default(), false)
             .expect("client");
-        // Explicit values equal to the defaults are the same effective config.
         let b = cache
             .get(
                 &HttpPoolConfig {
@@ -1966,7 +1709,6 @@ mod tests {
             )
             .expect("client");
         assert!(!Arc::ptr_eq(&default, &overridden));
-        // The override bucket is itself cached.
         let again = cache
             .get(
                 &HttpPoolConfig {
@@ -2047,7 +1789,6 @@ mod tests {
             "last worker drop releases the entry"
         );
 
-        // The dead entry cannot be upgraded, so the next get rebuilds.
         let rebuilt = cache
             .get(&HttpPoolConfig::default(), false)
             .expect("client");
@@ -2076,8 +1817,6 @@ mod tests {
         assert_eq!(cache.cached_len(), 1);
     }
 
-    /// The pool's idle sweeper adds the idle timeout to the clock; the cap on the largest
-    /// timeout a worker's pool settings carry keeps that sum valid.
     #[tokio::test]
     async fn the_largest_idle_timeout_leaves_the_pools_sweeper_running() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2107,7 +1846,6 @@ mod tests {
             .expect("client");
         let resp = client.get(&url).send().await.expect("response");
         assert_eq!(resp.text().await.expect("body"), "ok");
-        // The connection is idle now: give the sweeper it started its first poll.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         std::panic::set_hook(Box::new(move |info| previous(info)));
@@ -2121,9 +1859,8 @@ mod tests {
     #[tokio::test]
     async fn per_request_timeout_overrides_client_default() {
         let url = spawn_echo_server().await;
-        // A zero client-level total timeout fails every request that relies
-        // on the client default. Aim it at the hanging route: a fast local
-        // response can otherwise win the race against a zero-duration timer.
+        // Aim at the hanging route: a fast local response can otherwise win the race against a
+        // zero-duration timer.
         let hang_url = url.replace("/probe", "/hang");
         let client = cache(WorkerHttpClientSettings {
             request_timeout_secs: 0,
@@ -2137,7 +1874,6 @@ mod tests {
             .await
             .expect_err("default applies");
         assert!(err.is_timeout());
-        // ...while a per-request timeout replaces it entirely.
         let resp = client
             .get(&url)
             .timeout(Duration::from_secs(5))
@@ -2180,7 +1916,6 @@ mod tests {
         assert_eq!(resp.text().await.expect("body"), "ok");
     }
 
-    /// Generate a self-signed `(cert_pem, key_pem)` pair with the given CN.
     fn self_signed_cert_and_key(cn: &str) -> (Vec<u8>, Vec<u8>) {
         use openssl::{
             asn1::Asn1Time,
@@ -2251,7 +1986,6 @@ mod tests {
                 .http_client_slot(Arc::clone(&slot_1))
                 .build(),
         );
-        // `carrying` must preserve the hot-reloadable slot, not downgrade to a fixed client.
         let carried: Arc<dyn Worker> =
             Arc::new(BasicWorkerBuilder::<NoConnector>::carrying(&worker_a).build());
 
@@ -2260,7 +1994,6 @@ mod tests {
         assert!(Arc::ptr_eq(&old_client, &carried.http_client()));
         let old_probe = Arc::downgrade(&old_client);
 
-        // Reloading byte-for-byte identical material is a no-op (no generation bump).
         let changed = cache
             .reload_tls(Some(id_a), vec![cert_a])
             .expect("unchanged reload");
@@ -2268,7 +2001,6 @@ mod tests {
         assert_eq!(cache.tls_generation(), 0);
         assert!(Arc::ptr_eq(&old_client, &worker_a.http_client()));
 
-        // Reloading rotated material bumps generation and swaps lazily on next use.
         let changed = cache
             .reload_tls(Some(id_b), vec![cert_b])
             .expect("rotated reload");
@@ -2282,8 +2014,6 @@ mod tests {
         assert!(Arc::ptr_eq(&new_a, &new_carried));
         assert!(Arc::ptr_eq(&new_a, &new_slot_2));
 
-        // Dropping our local handle releases the old pool cleanly; the next
-        // cache insert prunes its dead weak entry.
         drop(old_client);
         assert!(
             old_probe.upgrade().is_none(),
@@ -2320,28 +2050,24 @@ mod tests {
         let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
         let initial = slot.client();
 
-        // 1. Corrupt/truncated client identity PEM.
         assert!(cache
             .reload_tls(Some(b"not a pem".to_vec()), vec![cert_a.clone()])
             .is_err());
         assert_eq!(cache.tls_generation(), 0);
         assert!(Arc::ptr_eq(&initial, &slot.client()));
 
-        // 2. Mismatched client cert + key pair.
         assert!(cache
             .reload_tls(Some(mismatched), vec![cert_a.clone()])
             .is_err());
         assert_eq!(cache.tls_generation(), 0);
         assert!(Arc::ptr_eq(&initial, &slot.client()));
 
-        // 3. Corrupt CA PEM.
         assert!(cache
             .reload_tls(Some(id_a.clone()), vec![b"not a ca cert".to_vec()])
             .is_err());
         assert_eq!(cache.tls_generation(), 0);
         assert!(Arc::ptr_eq(&initial, &slot.client()));
 
-        // 4. Empty CA PEM bundle.
         assert!(cache
             .reload_tls(Some(id_a), vec![b"   \n".to_vec()])
             .is_err());
@@ -2391,19 +2117,16 @@ mod tests {
         let gen0_client = slot_1.client();
         assert!(Arc::ptr_eq(&gen0_client, &slot_2.client()));
 
-        // Rotate A -> B (gen 1) while slot_1 is still holding gen 0 (draining).
         assert!(cache
             .reload_tls(Some(id_b), vec![cert_b])
             .expect("rotate to B"));
         assert_eq!(cache.tls_generation(), 1);
 
-        // Roll back B -> A (gen 2) while gen0_client is still strongly referenced.
         assert!(cache
             .reload_tls(Some(id_a), vec![cert_a])
             .expect("rollback to A"));
         assert_eq!(cache.tls_generation(), 2);
 
-        // slot_2 at gen 2 must get a fresh client, not reuse the retired gen-0 pool.
         let gen2_client = slot_2.client();
         assert!(
             !Arc::ptr_eq(&gen0_client, &gen2_client),
@@ -2417,7 +2140,6 @@ mod tests {
         let (cert_a, key_a) = self_signed_cert_and_key("chain-leaf");
         let id_a = combine_pem(cert_a.clone(), &key_a);
 
-        // Append a corrupt intermediate CERTIFICATE block after the valid leaf.
         let mut corrupt_chain = cert_a.clone();
         corrupt_chain.extend_from_slice(
             b"\n-----BEGIN CERTIFICATE-----\nZm9vYmFy\n-----END CERTIFICATE-----\n",
@@ -2458,8 +2180,6 @@ mod tests {
         let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
         let gen0_client = slot.client();
 
-        // Simulate a transient build failure at generation 1 by temporarily
-        // installing an unbuildable HostTlsState (bypassing reload_tls's probe).
         cache.inner.tls.store(Arc::new(HostTlsState::new(
             1,
             Some(b"not a valid pem".to_vec()),
@@ -2472,7 +2192,6 @@ mod tests {
         };
         let t0 = Instant::now();
         let backoff = Duration::from_secs(5);
-        // First refresh fails at t0: installed client and generation stay at 0.
         let during_fault = cached.refresh_with_clock(|| t0, backoff);
         assert!(Arc::ptr_eq(&gen0_client, &during_fault));
         assert_eq!(
@@ -2481,8 +2200,6 @@ mod tests {
             "failed refresh must not advance installed client generation"
         );
 
-        // Retry at t1 = t0 + backoff while still broken, simulating a slow 6s
-        // build (pre-build check sees t1, post-build failure sees t2 = t1 + 6s).
         let t1 = t0 + backoff;
         let t2 = t1 + Duration::from_secs(6);
         let mut ticks = [t1, t2].into_iter();
@@ -2500,15 +2217,11 @@ mod tests {
             "failed retry must sample the clock both before and after the build"
         );
 
-        // Now heal generation 1 with valid TLS material.
         cache
             .inner
             .tls
             .store(Arc::new(HostTlsState::new(1, Some(id_b), vec![cert_b])));
 
-        // At t1 + backoff (which would have expired if retry_after were taken
-        // before the slow build) and just before t2 + backoff, the slot stays
-        // in backoff without rebuilding.
         let after_pre_build_window = cached.refresh_with_clock(|| t1 + backoff, backoff);
         assert!(Arc::ptr_eq(&gen0_client, &after_pre_build_window));
         assert_eq!(cached.current.load().generation, 0);
@@ -2518,7 +2231,6 @@ mod tests {
         assert!(Arc::ptr_eq(&gen0_client, &before_expiry));
         assert_eq!(cached.current.load().generation, 0);
 
-        // Once the post-failure backoff expires, the slot retries and installs generation 1.
         let recovered = cached.refresh_with_clock(|| t2 + backoff, backoff);
         assert!(
             !Arc::ptr_eq(&gen0_client, &recovered),
@@ -2584,8 +2296,6 @@ mod tests {
             .expect("custom client");
         client_cache.pin_default_client(Arc::clone(&custom));
 
-        // Changing the default timeout after pinning must NOT discard the
-        // caller's pinned custom client.
         client_cache.set_default_request_timeout_secs(42);
         let slot = client_cache.default_slot().expect("default slot");
         assert!(
@@ -2593,8 +2303,6 @@ mod tests {
             "pinned default client must be preserved across set_default_request_timeout_secs"
         );
 
-        // On an unpinned cache, set_default_request_timeout_secs resets the
-        // cached default slot so the next access rebuilds with the new timeout.
         let unpinned = cache(settings());
         let before = unpinned.default_slot().expect("initial slot").client();
         unpinned.set_default_request_timeout_secs(42);

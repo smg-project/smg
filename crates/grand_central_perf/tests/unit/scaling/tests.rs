@@ -81,7 +81,6 @@ fn a_spread_is_said_of_two_figures_or_more() {
 
 #[test]
 fn a_repeat_with_a_count_of_zero_or_less_or_not_finite_gives_no_ratio() {
-    // A cell each: its 64 and its 512 figure, and its ratio if the pair counts.
     let cases: &[(&str, [f64; 2], Option<&str>)] = &[
         ("counted", [1000.0, 8000.0], Some("1.0000")),
         ("zero-at-64", [0.0, 8000.0], None),
@@ -146,11 +145,24 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
     let (growth, table) = (Growth::builtin().unwrap(), Table::current().unwrap());
     assert_eq!(growth.flat_under, Some(1.02));
     assert_eq!(growth.per_candidate_under, Some(1.02));
-    assert_eq!(growth.allow.len(), 14);
+    assert_eq!(growth.bound.len(), 1);
+    assert_eq!(growth.allow.len(), 12);
     for cell in &growth.full_pass {
         assert!(
             table.cell(cell).is_some(),
             "full_pass cell {cell:?} not in cells.toml"
+        );
+    }
+    for entry in &growth.bound {
+        assert!(
+            table.cell(&entry.cell).is_some(),
+            "bound cell {:?} not in cells.toml",
+            entry.cell
+        );
+        assert!(
+            !entry.note.is_empty(),
+            "bound entry {} has no note",
+            entry.cell
         );
     }
     for entry in &growth.allow {
@@ -165,11 +177,18 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
             entry.cell
         );
     }
-    for flat_cell in ["ticket", "scheduler-pass", "rate-limit-refused"] {
+    for flat_cell in [
+        "pick-best",
+        "ticket",
+        "scheduler-pass",
+        "rate-limit-refused",
+    ] {
         assert!(
-            growth
-                .allow_for(flat_cell, "valgrind_instructions_per_decision")
-                .is_none(),
+            !growth.full_pass.iter().any(|cell| cell == flat_cell)
+                && growth.bound_for(flat_cell).is_none()
+                && growth
+                    .allow_for(flat_cell, "valgrind_instructions_per_decision")
+                    .is_none(),
             "{flat_cell} must stay covered by the growth gate"
         );
     }
@@ -186,6 +205,30 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
             .unwrap();
         assert_eq!(allow.issue, "#12016", "{cell}");
     }
+    assert!(growth
+        .allow_for("cache-aware-held", "valgrind_instructions_per_decision")
+        .is_none());
+    assert_eq!(
+        growth
+            .bound_for("cache-aware-held")
+            .map(|bound| bound.under),
+        Some(1.12)
+    );
+    for flat_cell in [
+        "pick-best-sample",
+        "compose-least-load-sample",
+        "cache-aware",
+        "cache-aware-no-holder",
+    ] {
+        assert!(
+            !growth.full_pass.iter().any(|cell| cell == flat_cell)
+                && growth.bound_for(flat_cell).is_none()
+                && growth
+                    .allow_for(flat_cell, "valgrind_instructions_per_decision")
+                    .is_none(),
+            "{flat_cell} must stay covered by the flat growth gate"
+        );
+    }
 }
 
 #[test]
@@ -200,6 +243,22 @@ fn a_growth_file_is_refused_by_what_is_wrong_in_it() {
         ("full_pass = [\"\"]\n", "invalid cell"),
         ("full_pass = [\"pick-best \"]\n", "invalid cell"),
         ("full_pass = [\"a\", \"a\"]\n", "stands twice"),
+        ("[[bound]]\ncell = \"\"\nunder = 1.12\n", "invalid cell"),
+        (
+            "[[bound]]\ncell = \"pick-best \"\nunder = 1.12\n",
+            "invalid cell",
+        ),
+        ("[[bound]]\ncell = \"a\"\nunder = 0\n", "over zero"),
+        ("[[bound]]\ncell = \"a\"\nunder = nan\n", "over zero"),
+        ("[[bound]]\ncell = \"a\"\nunder = inf\n", "over zero"),
+        (
+            "[[bound]]\ncell = \"a\"\nunder = 1.12\n[[bound]]\ncell = \"a\"\nunder = 1.15\n",
+            "stands twice",
+        ),
+        (
+            "flat_under = 1.02\n[[bound]]\ncell = \"a\"\nunder = 1.12\n[[allow]]\ncell = \"a\"\nissue = \"#1\"\n",
+            "also stands in `bound`",
+        ),
         ("[[allow]]\ncell = \"\"\nissue = \"#1\"\n", "invalid cell"),
         ("[[allow]]\ncell = \"   \"\nissue = \"#1\"\n", "invalid cell"),
         ("[[allow]]\ncell = \"a\"\nissue = \"123\"\n", "#<digits>"),
@@ -286,11 +345,11 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
             &[250_000.0, 250_000.0],
         ),
         (
-            "canary-half/64/valgrind_instructions_per_decision",
+            "pair/64/valgrind_instructions_per_decision",
             &[3_890.0, 3_890.0],
         ),
         (
-            "canary-half/512/valgrind_instructions_per_decision",
+            "pair/512/valgrind_instructions_per_decision",
             &[5_915.0, 5_915.0],
         ),
     ];
@@ -303,8 +362,8 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
     assert_eq!(by_cell("scheduler-pass").verdict, GrowthVerdict::Over);
     assert_eq!(by_cell("all-overloaded").verdict, GrowthVerdict::Within);
     assert_eq!(by_cell("pick-best").verdict, GrowthVerdict::Over);
-    assert_eq!(by_cell("canary-half").verdict, GrowthVerdict::Allowed);
-    assert_eq!(by_cell("canary-half").allowed.as_deref(), Some("#11831"));
+    assert_eq!(by_cell("pair").verdict, GrowthVerdict::Allowed);
+    assert_eq!(by_cell("pair").allowed.as_deref(), Some("#11332"));
 
     let md = growth_markdown(&rows);
     assert!(md.starts_with("### Growth gate: FAIL"), "{md}");
@@ -313,7 +372,9 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
         "{md}"
     );
     assert!(
-        md.contains("| canary-half | flat | 3,890.0 | 5,915.0 | 1.5206 | 0.0000 | <= 1.02 | allowed (#11831) |"),
+        md.contains(
+            "| pair | flat | 3,890.0 | 5,915.0 | 1.5206 | 0.0000 | <= 1.02 | allowed (#11332) |"
+        ),
         "{md}"
     );
     assert!(
@@ -373,6 +434,10 @@ fn a_growth_file_with_no_usable_rule_is_refused() {
             "[[allow]]\ncell = \"plain\"\nissue = \"#1\"\n",
             "flat_under",
         ),
+        (
+            "[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n[[allow]]\ncell = \"plain\"\nissue = \"#1\"\n",
+            "flat_under",
+        ),
     ];
     for (text, word) in cases {
         let error = format!("{:#}", Growth::parse(text).unwrap_err());
@@ -403,11 +468,11 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
             &[3_070.914_025, 3_070.914_025],
         ),
         (
-            "pick-best/64/valgrind_instructions_per_decision",
+            "filter-healthy/64/valgrind_instructions_per_decision",
             &[3_010.7, 3_010.7],
         ),
         (
-            "pick-best/512/valgrind_instructions_per_decision",
+            "filter-healthy/512/valgrind_instructions_per_decision",
             &[24_567.312, 24_567.312],
         ),
         (
@@ -441,7 +506,7 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
     let verdict = |cell: &str| rows.iter().find(|row| row.cell == cell).unwrap().verdict;
     assert_eq!(verdict("plain"), GrowthVerdict::Within);
     assert_eq!(verdict("admitted"), GrowthVerdict::Over);
-    assert_eq!(verdict("pick-best"), GrowthVerdict::Within);
+    assert_eq!(verdict("filter-healthy"), GrowthVerdict::Within);
     assert_eq!(verdict("all-overloaded"), GrowthVerdict::Over);
     assert_eq!(verdict("plugins-1"), GrowthVerdict::Within);
     assert_eq!(verdict("plugins-4"), GrowthVerdict::Over);
@@ -493,4 +558,97 @@ fn exact_two_percent_growth_through_per_decision_at_custom_counted_lengths() {
     let verdict = |cell: &str| rows.iter().find(|row| row.cell == cell).unwrap().verdict;
     assert_eq!(verdict("plain"), GrowthVerdict::Within);
     assert_eq!(verdict("admitted"), GrowthVerdict::Over);
+}
+
+#[test]
+fn cache_aware_held_passes_at_1_11_and_fails_past_1_12() {
+    let growth = Growth::builtin().unwrap();
+    let judge = |large: &[f64]| {
+        let head: &[(&str, &[f64])] = &[
+            (
+                "cache-aware-held/64/valgrind_instructions_per_decision",
+                &[33_842.0, 33_842.0],
+            ),
+            (
+                "cache-aware-held/512/valgrind_instructions_per_decision",
+                large,
+            ),
+        ];
+        Scaling::of(&results(&[], head)).judge(&growth)
+    };
+
+    let within = judge(&[37_602.0, 37_602.0]);
+    assert_eq!(within[0].verdict, GrowthVerdict::Within);
+    assert_eq!(within[0].under, 1.12);
+    assert_eq!(within[0].allowed, None);
+    let md = growth_markdown(&within);
+    assert!(
+        md.contains("`[[bound]]` replaces the default of its kind"),
+        "{md}"
+    );
+    assert!(
+        md.contains(
+            "| cache-aware-held | flat | 33,842.0 | 37,602.0 | 1.1111 | 0.0000 | <= 1.12 | within |"
+        ),
+        "{md}"
+    );
+
+    let exact = judge(&[37_903.04, 37_903.04]);
+    assert_eq!(exact[0].verdict, GrowthVerdict::Within);
+
+    let suspect = judge(&[37_602.0, 38_500.0]);
+    assert_eq!(suspect[0].verdict, GrowthVerdict::Suspect);
+
+    let over = judge(&[38_000.0, 38_000.0]);
+    assert_eq!(over[0].verdict, GrowthVerdict::Over);
+    assert!(
+        over[0].failure_line().contains(
+            "- `cache-aware-held` (flat, 512/64): 64 workers 33,842.0, 512 workers 38,000.0, ratio 1.1229 over bound 1.12"
+        ),
+        "{}",
+        over[0].failure_line()
+    );
+}
+
+#[test]
+fn a_bound_judges_its_cell_alone_and_replaces_a_full_pass_cells_per_candidate_bound() {
+    let standalone =
+        Growth::parse("[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n").unwrap();
+    assert!(standalone.is_enabled());
+    let mixed: &[(&str, &[f64])] = &[
+        (
+            "cache-aware-held/64/valgrind_instructions_per_decision",
+            &[33_842.0],
+        ),
+        (
+            "cache-aware-held/512/valgrind_instructions_per_decision",
+            &[37_602.0],
+        ),
+        ("plain/64/valgrind_instructions_per_decision", &[3_000.0]),
+        ("plain/512/valgrind_instructions_per_decision", &[3_900.0]),
+    ];
+    let rows = Scaling::of(&results(&[], mixed)).judge(&standalone);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cell, "cache-aware-held");
+    assert_eq!(rows[0].verdict, GrowthVerdict::Within);
+
+    let full_custom = Growth::parse(
+        "per_candidate_under = 1.02\nfull_pass = [\"least-load\"]\n\
+         [[bound]]\ncell = \"least-load\"\nunder = 1.05\n",
+    )
+    .unwrap();
+    let full_head: &[(&str, &[f64])] = &[
+        (
+            "least-load/64/valgrind_instructions_per_decision",
+            &[10_000.0],
+        ),
+        (
+            "least-load/512/valgrind_instructions_per_decision",
+            &[84_000.0],
+        ),
+    ];
+    let full_rows = Scaling::of(&results(&[], full_head)).judge(&full_custom);
+    assert_eq!(full_rows[0].kind, GrowthKind::PerCandidate);
+    assert_eq!(full_rows[0].under, 1.05);
+    assert_eq!(full_rows[0].verdict, GrowthVerdict::Within);
 }

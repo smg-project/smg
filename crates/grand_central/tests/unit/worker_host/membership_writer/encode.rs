@@ -41,7 +41,6 @@ fn encoding(tier: &str, connector: Option<&str>) -> Arc<dyn Worker> {
     under(built, WorkerType::Encode, connector)
 }
 
-/// `last` sets one padding label's length in bytes without changing the producer labels.
 fn filled(kind: WorkerType, last: usize) -> Arc<dyn Worker> {
     let mut built = <BasicWorkerBuilder>::new(URL)
         .model(ModelCard::new("m"))
@@ -65,9 +64,6 @@ fn a_registration_whose_labels_move_the_encode_end_is_written_in_place() {
     check_moved_end_is_written_in_place(local_door).expect("the row and its registrations");
 }
 
-/// Upserts, in-place updates and replacements by id take the encoder's offer from its runtime
-/// and labels. Changing those labels or correcting just the offer preserves the row id here.
-/// A repeat with equal facts leaves the row unchanged.
 fn check_moved_end_is_written_in_place(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let (_, door) = open();
@@ -141,8 +137,6 @@ fn an_add_tried_again_over_a_row_of_another_encode_end_is_refused() {
     check_add_again_over_another_end(local_door).expect("the ranks and their writes");
 }
 
-/// Retrying a partial add requires matching facts, including the existing rank's encode offer.
-/// An offer mismatch rejects the whole retry. An upsert can fix it in place and add the rest.
 fn check_add_again_over_another_end(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let maker = Registrant::Control;
@@ -152,7 +146,6 @@ fn check_add_again_over_another_end(open: Open) -> Result<(), &'static str> {
             .dp_config(at, 2);
         under(built, WorkerType::Encode, connector)
     };
-    // Simulate an add that lost leadership after writing rank 0.
     let cut = |connector: Option<&str>, stood: EncodeOffer| {
         let (store, door) = open();
         let bare = rank(0, connector);
@@ -172,7 +165,6 @@ fn check_add_again_over_another_end(open: Open) -> Result<(), &'static str> {
         door.found_rows(&maker, Precondition::Absent, ranks, None)
     };
 
-    // The stored offer can omit a labelled role or claim one absent from the labels.
     let others = [(Some("a"), EncodeOffer::default()), (None, end(Some("a")))];
     for (connector, stood) in others {
         let (_, door, old) = cut(connector, stood)?;

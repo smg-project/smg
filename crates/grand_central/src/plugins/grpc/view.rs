@@ -1,6 +1,3 @@
-//! Each gRPC frame owns its message because the stream takes it whole. Identity and header
-//! exposure follows the WebAssembly rules. [`shown_hashes`] applies the plugin's declared needs.
-
 use crate::{
     document::spec::Needs,
     engine::{
@@ -154,7 +151,6 @@ fn identity(id: &Identity<'_>, reveal: Reveal) -> Option<proto::Identity> {
     exposed(id, reveal, || id.hash)
 }
 
-/// Call `hash` only for the hash form. Plain exposure falls back to it if only a hash exists.
 fn exposed(
     id: &Identity<'_>,
     reveal: Reveal,
@@ -255,7 +251,6 @@ fn pool(p: &PoolFacts<'_>) -> proto::PoolFacts {
     }
 }
 
-/// At send time, add combined scores for pick-only requests and [`stamp`] the stages and budgets.
 pub(crate) fn decide(
     decision_id: u64,
     facts: &RequestFacts<'_>,
@@ -295,12 +290,8 @@ pub(crate) fn stamp(
     }
 }
 
-// --- the lifecycle ---------------------------------------------------------
-
 fn lease(l: &Lease, exposure: &Exposure) -> proto::Lease {
-    // Gateway-minted lease IDs set OWN and carry no term. Controller IDs encode the minting term.
-    // The minter gives the origin only because controllers don't re-mint gateway
-    // fallbacks. A re-minted fallback would still have LOCAL origin.
+    // Gateway-minted lease IDs set OWN and carry no term; controller IDs encode the minting term.
     let (origin, term) = if l.id.0 & LeaseId::OWN == 0 {
         (
             proto::LeaseOrigin::Controller,
@@ -387,7 +378,6 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
         leases: vec![lease(l, exposure)],
         outcome: Some(outcome),
         trace: Some(t.wire()),
-        // A controller's answer states it: the lifecycle shows none.
         would_refuse: proto::LimitAmount::Unspecified as i32,
     }
 }
@@ -416,7 +406,6 @@ pub(crate) fn dispatched(
     })
 }
 
-/// Both plugin kinds use the same completion record, omitting the cached count.
 /// Adding a field to a module's record requires a new minor contract version.
 pub(crate) fn completed(l: &Lease, o: &Outcome) -> proto::lifecycle_event::Event {
     proto::lifecycle_event::Event::Completed(proto::Completed {
@@ -512,8 +501,6 @@ pub(crate) fn signal(s: &Signal<'_>, now_micros: u64) -> proto::lifecycle_event:
     })
 }
 
-// --- the answer ------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Invalid {
     DeclinedAndAnswered,
@@ -537,21 +524,15 @@ impl std::fmt::Display for Invalid {
     }
 }
 
-/// Stages share the result of one [`read`].
 #[derive(Debug, Default)]
 pub(crate) struct Answer {
-    /// Requested stages explicitly declined or left unanswered, as bits.
     pub(crate) declined: u32,
-    /// A valid budget decline counts as Busy without a plugin failure.
     pub(crate) busy: bool,
-    /// The survivors as bits over the candidates, when the filter answered.
     pub(crate) mask: Vec<u64>,
     pub(crate) mask_set: bool,
-    /// One clamped score per candidate if the scorer answered.
     pub(crate) scores: Vec<f32>,
     pub(crate) band: Option<f32>,
     pub(crate) pick: Option<u32>,
-    /// The counter increments by declared id.
     pub(crate) counters: Vec<proto::CounterDelta>,
 }
 
@@ -560,15 +541,8 @@ pub(crate) fn bit(mask: &[u64], position: u32) -> bool {
         .is_some_and(|word| word & (1 << (position % 64)) != 0)
 }
 
-/// An invalid answer counts against the breaker and triggers fallback for the whole frame.
-/// Check counters first so the deciding thread handles at most `declared` increments after waiting.
-/// A requested stage cannot both decline and answer. For a requested filter without an explicit
-/// decline, a missing survivor list means decline and an empty list means shed.
-/// A requested scorer's tie band requires scores and must be finite and in `0..=1`.
-/// Check a requested pick against the plugin's survivors if its filter answered in this frame,
-/// or the candidate count otherwise. The picker also checks the profile's survivors. The caller
-/// must reject a pick-only reply that picks a row shown as dropped. If the profile's filters
-/// later remove a valid whole-view pick, the picker falls back without fault.
+/// Check counters first so the deciding thread handles at most `declared` increments; the caller
+/// must reject a pick-only reply that picks a row shown as dropped.
 pub(crate) fn read(
     d: proto::PluginDecision,
     asked: u32,

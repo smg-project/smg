@@ -1,6 +1,3 @@
-//! A pushed document and its answer on the link,
-//! and the generation a hello states.
-
 use super::*;
 
 fn pushed(generation: u64, document: &str) -> controller_frame::Frame {
@@ -12,8 +9,6 @@ fn pushed(generation: u64, document: &str) -> controller_frame::Frame {
     })
 }
 
-/// The holder's answer to the push of `generation`: taken where
-/// `refusal` is empty.
 fn acked(generation: u64, refusal: &str) -> gateway_frame::Frame {
     gateway_frame::Frame::SpecAck(SpecAck {
         generation,
@@ -22,8 +17,6 @@ fn acked(generation: u64, refusal: &str) -> gateway_frame::Frame {
     })
 }
 
-/// A controller pushes its document over the session. The holder reads
-/// the last push, and its answer rides the session that stands.
 #[tokio::test]
 async fn a_pushed_document_reaches_the_holder_and_its_answer_rides_the_session() {
     let mut peer = Peer::new(1);
@@ -41,7 +34,6 @@ async fn a_pushed_document_reaches_the_holder_and_its_answer_rides_the_session()
     let said = within(peer.reports.next()).await.expect("the answer");
     assert_eq!(said.frame, Some(acked(7, "")));
 
-    // Two pushes between two reads: the holder reads the later one.
     peer.controller(WELCOME_TERM, Some(pushed(8, "second")));
     peer.controller(WELCOME_TERM + 1, Some(pushed(9, "third")));
     peer.at_term(WELCOME_TERM + 1).await;
@@ -52,14 +44,11 @@ async fn a_pushed_document_reaches_the_holder_and_its_answer_rides_the_session()
     let said = within(peer.reports.next()).await.expect("the answer");
     assert_eq!(said.frame, Some(acked(9, "no such stage")));
 
-    // A reader that comes late reads the last push first.
     let mut late = peer.link.spec_pushes();
     let push = within(late.next()).await.expect("the last push");
     assert_eq!(push.generation, 9);
 }
 
-/// Every hello of the link states the generation its holder took last.
-/// A refused push moves nothing.
 #[tokio::test]
 async fn a_hello_states_the_generation_the_holder_took_last() {
     let mut peer = Peer::patient(1);
@@ -71,8 +60,6 @@ async fn a_hello_states_the_generation_the_holder_took_last() {
     assert_eq!(stated(&mut peer).await, 7);
 }
 
-/// An answer made with no session standing is not sent and does not
-/// wait: the next hello states what the holder runs.
 #[tokio::test]
 async fn an_answer_with_no_session_does_not_wait_for_the_next_one() {
     let mut peer = Peer::patient(1);
@@ -89,8 +76,6 @@ async fn an_answer_with_no_session_does_not_wait_for_the_next_one() {
     assert_eq!(link.frames_dropped(), 0);
 }
 
-/// An answer that meets a full queue ends the session, as a report
-/// does. The next hello states the generation.
 #[tokio::test]
 async fn an_answer_that_meets_a_full_queue_ends_the_session() {
     let mut peer = Peer::patient(1);

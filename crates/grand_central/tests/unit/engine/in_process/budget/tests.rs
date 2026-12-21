@@ -1,6 +1,6 @@
-//! The gateway's own routing sets no selection budget and has no stage that reads one, so it
-//! skips no request for lack of time. A plugin can read zero as time spent, so stages here
-//! see `u32::MAX` for an unspecified budget and the stated microseconds otherwise.
+//! The gateway's own routing sets no selection budget and has no stage that reads one, so it skips
+//! no request for lack of time. A plugin can read zero as time spent, so stages here see `u32::MAX`
+//! for an unspecified budget.
 
 use std::{sync::Arc, time::Instant};
 
@@ -27,12 +27,10 @@ use crate::{
 
 const MODEL: &str = "model-a";
 
-/// A budget a host states, in microseconds.
 const STATED: u32 = 25_000;
 
 type Noted = Arc<Mutex<Vec<u32>>>;
 
-/// Observe the budget at scope open, as a plugin stage does.
 #[derive(Debug)]
 struct Notes(Noted);
 
@@ -60,7 +58,6 @@ impl Filter for Notes {
     }
 }
 
-/// Encode stages with scopes aren't called, so observe each row instead.
 #[derive(Debug)]
 struct NotesRows(Noted);
 
@@ -82,7 +79,6 @@ fn noting(document: PolicySpec) -> (InProcess, Noted) {
     (engine, noted)
 }
 
-/// Returns the engine, budgets at scope open, and separate per-row budgets for `encode`.
 fn noting_each_side(mut document: PolicySpec) -> (InProcess, Noted, Noted) {
     let (noted, rows) = (Noted::default(), Noted::default());
     let (kept, kept_rows) = (Arc::clone(&noted), Arc::clone(&rows));
@@ -109,7 +105,6 @@ fn noting_each_side(mut document: PolicySpec) -> (InProcess, Noted, Noted) {
     (engine, noted, rows)
 }
 
-/// Consumes observations so one entry cannot satisfy the next check.
 #[track_caller]
 fn all_shown(noted: &Noted, shown: u32, entry: &str) {
     let seen = std::mem::take(&mut *noted.lock());
@@ -262,8 +257,6 @@ fn a_pair_with_no_budget_shows_each_side_the_widest_at_both_kinds_of_entry() {
     }
 }
 
-/// Direct list calls update the host's request in place. Only the pair runs when there are
-/// neither items nor a decode image requirement.
 #[test]
 fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
     let preset = "power_of_two";
@@ -287,7 +280,6 @@ fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
         decode_stalled: &[],
         decode_held: &[],
     };
-    // Each encoder hands to both prefills.
     let hands = [EncoderFacts {
         class: 1,
         ..EncoderFacts::default()

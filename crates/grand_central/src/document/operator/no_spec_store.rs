@@ -1,10 +1,5 @@
-//! The spec store's place on a target that has none.
-//!
-//! The spec store keeps its generations in a directory, through file calls
-//! Linux and macOS give. Every other target compiles this module in its
-//! place: the names the door reads, and no value of [`SpecStore`]. A door
-//! there has no store to bind, as a host's door in process has none on any
-//! target: its writes are refused by name, and no call below ever runs.
+//! The spec store's place on targets other than Linux and macOS: it has no value of [`SpecStore`],
+//! so no call below ever runs.
 
 use std::{io, time::SystemTime};
 
@@ -15,14 +10,12 @@ use super::Format;
 #[cfg(feature = "in-process")]
 pub(crate) const NOT_A_FILE: &str = "the path leads to no regular file";
 
-/// One generation on file, as the store's own module names it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Persisted {
     pub(crate) generation: u64,
     pub(crate) format: Format,
 }
 
-/// The spec store. It has no value on this target.
 pub(crate) enum SpecStore {}
 
 impl SpecStore {

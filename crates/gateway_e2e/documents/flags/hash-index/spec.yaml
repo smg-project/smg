@@ -3,7 +3,7 @@ generation: 1
 view:
   headers: []
   boundaries: [512, 2048]
-  max_block_hashes: 256
+  max_block_hashes: 4096
 index:
   "*": { kind: hash, ttl_s: 90, max_size: 67108864, sweep_s: 120 }
 profiles:

@@ -51,7 +51,6 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
     }
 }
 
-/// `seq` tracks the controller's last watch event.
 struct Told {
     store: MemoryStore,
     seq: u64,
@@ -69,7 +68,6 @@ impl Told {
         self.store.row(id).expect("the row")
     }
 
-    /// For a replacement or removal, pass the previous row as `before`.
     fn event(
         &mut self,
         change: MembershipChange,
@@ -117,8 +115,6 @@ impl Told {
     }
 }
 
-/// Controller and watcher must agree on the epoch and each row's ID, facts, status and revision.
-/// Admission instants travel as ages.
 type Held = (u64, Vec<(WorkerId, WorkerFacts, WorkerStatus, u64)>);
 
 fn plain((epoch, mut rows): (u64, Vec<WorkerRow>)) -> Held {
@@ -138,12 +134,10 @@ fn held(store: &MemoryStore) -> Held {
     (epoch, rows)
 }
 
-/// The holder supplies watched rows. The watcher's store keeps none of them.
 fn watched(watcher: &Watcher<Members>) -> Held {
     plain(watcher.objects().all_rows(watcher.store()))
 }
 
-/// The watcher's own writes populate the holder. No separate task follows the store here.
 fn over(store: Arc<MemoryStore>) -> Watcher<Members> {
     let objects = Objects::new(Arc::new(WorkerRegistry::new()));
     Watcher::new(store, Arc::new(objects))
@@ -178,7 +172,6 @@ fn watching(told: &Told, rows: usize) -> Watcher<Members> {
     watcher
 }
 
-/// On return from the last page and each change, the objects must already match the watched rows.
 #[test]
 fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     let mut told = Told::new();
@@ -218,7 +211,6 @@ fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     let change = told.store.remove(b, last.revision);
     follows(&mut told, change.expect("a removal"), Some(&last));
 
-    // A generation's needs write no row, and their place is taken.
     told.seq += 2;
     let needs = Event::Needs(proto::NeedsSummary::default());
     let needs = worker_wire::event(needs, told.seq, MemoryStore::epoch(&told.store), TERM);
@@ -231,7 +223,6 @@ fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     assert!(request.models.is_empty(), "every model");
 }
 
-/// The replacement keeps the address's registry ID and counts the request until its guard drops.
 #[test]
 fn a_told_next_life_takes_the_place_of_the_object_a_request_runs_on() {
     const URL: &str = "grpc://10.0.0.1:8000";
@@ -269,8 +260,6 @@ fn a_told_next_life_takes_the_place_of_the_object_a_request_runs_on() {
     assert_eq!((after.load(), before.load()), (0, 0), "its end");
 }
 
-/// The skipped change leaves an epoch gap. The rejected registration installs no object,
-/// and the next snapshot reuses the unchanged row's object.
 #[test]
 fn a_change_that_does_not_land_loses_the_place_and_a_snapshot_restores_it() {
     let mut told = Told::new();
@@ -342,8 +331,6 @@ fn a_lease_filed_between_watch_snapshots_stays_on_file() {
     assert!(leases.get(gateway, lease).is_some());
 }
 
-/// The tail requires a complete snapshot. Reject pages with mismatched positions or epochs
-/// and pages received while holding a resume position.
 #[test]
 fn the_controllers_word_and_an_event_out_of_its_order_lose_the_place() {
     let mut told = Told::new();
@@ -474,7 +461,6 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
     assert_eq!(watched(&watcher), held(&told.store), "the rows stand");
 }
 
-/// After losing position, reject the remaining pages so a partial snapshot cannot change the store.
 #[test]
 fn a_stream_that_lost_the_place_tells_nothing_more() {
     let told = Told::new();
@@ -512,14 +498,12 @@ fn a_stream_that_lost_the_place_tells_nothing_more() {
     assert_eq!(watched(&watcher), held(&told.store));
 }
 
-/// Journal refusal must leave the store's rows intact.
 #[test]
 fn a_snapshot_a_stores_journal_refuses_loses_the_place() {
     let told = Told::new();
     told.store.upsert(facts("grpc://10.0.0.1:8000", 1));
     let store = Arc::new(MemoryStore::journaled(Arc::new(Log::new(8))));
     let mut watcher = over(Arc::clone(&store));
-    // A place under no term, which a log takes from nobody.
     let mut page = told.pages(8).remove(0);
     page.term = 0;
     assert_eq!(
@@ -541,8 +525,6 @@ fn followed() -> (Told, Watcher<Members>, proto::WorkerEvent) {
     (told, watcher, event)
 }
 
-/// Tail sequences must increase and terms cannot decrease. Even at a later sequence,
-/// a membership change must advance the epoch.
 #[test]
 fn a_place_not_past_the_last_and_an_epoch_held_already_lose_the_place() {
     let now = Instant::now();
@@ -602,7 +584,6 @@ fn watching_as(told: &Told, rows: usize, own: GatewayId) -> Watcher<Members> {
     watcher
 }
 
-/// Routes read this model's list of local worker objects.
 fn dialed(watcher: &Watcher<Members>) -> Vec<String> {
     let list = watcher.objects().registry().get_by_model("m");
     let mut urls: Vec<_> = list.iter().map(|worker| worker.url().to_owned()).collect();
@@ -610,7 +591,6 @@ fn dialed(watcher: &Watcher<Members>) -> Vec<String> {
     urls
 }
 
-/// Watching hosts copy even a row only one gateway reaches. Only that gateway can get the pick.
 #[test]
 fn a_hosts_own_engine_places_no_request_on_a_row_another_gateway_alone_reaches() {
     use crate::{
@@ -632,8 +612,6 @@ fn a_hosts_own_engine_places_no_request_on_a_row_another_gateway_alone_reaches()
     }
     let watcher = watching_as(&told, 2, OWN);
 
-    // If the controller gives no answer, local routing must exclude the other gateway's socket
-    // even though the registry reserves an ID for its address.
     let objects = watcher.objects();
     let reserved = objects.object(theirs.expect("the first row"));
     let reserved = reserved.expect("the row's entry stands");
@@ -733,7 +711,6 @@ fn a_row_that_turns_to_its_host_takes_its_object_and_one_that_turns_away_loses_i
     turns(&mut told, anyones, facts(ANYONES, 3), &[ANYONES]);
 }
 
-/// A holder given no gateway identity keeps objects even for gateway-only rows.
 #[test]
 fn a_row_that_names_its_host_gets_its_object_and_a_snapshot_keeps_an_entry_alone() {
     let mut told = Told::new();
@@ -787,7 +764,6 @@ fn object_of(watcher: &Watcher<Members>, row: WorkerId) -> Arc<dyn Worker> {
     watcher.objects().object_of(row).expect("the row's object")
 }
 
-/// Open a closed breaker with the default number of consecutive failures.
 fn opens(watcher: &Watcher<Members>, row: WorkerId) {
     let object = object_of(watcher, row);
     for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
@@ -832,7 +808,6 @@ fn silent(peer: &mut Peer) -> bool {
     poll(pin!(peer.reports.next())).is_pending()
 }
 
-/// A failed trial reopens the breaker, so the link can send a veto for the new window.
 #[tokio::test]
 async fn a_told_status_that_puts_the_breaker_on_trial_lifts_the_links_veto() {
     let (mut told, mut watcher, mut peer, [refused, other]) = lifting(true).await;
@@ -865,7 +840,6 @@ async fn a_told_status_that_puts_the_breaker_on_trial_lifts_the_links_veto() {
     assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
 }
 
-/// Once the host resets the breaker, a status change in either direction can lift its veto.
 #[tokio::test]
 async fn a_lay_lifts_no_veto_of_another_worker_and_says_none_the_link_does_not_hold() {
     let (mut told, mut watcher, mut peer, [first, second]) = lifting(true).await;
@@ -904,7 +878,6 @@ async fn a_lay_lifts_no_veto_of_another_worker_and_says_none_the_link_does_not_h
     assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&second));
 }
 
-/// With breaker reporting disabled, entering half-open leaves the host's explicit veto in place.
 #[tokio::test]
 async fn a_link_that_was_not_told_lifts_no_veto() {
     let (mut told, mut watcher, mut peer, [refused, _]) = lifting(false).await;
@@ -926,7 +899,6 @@ async fn a_link_that_was_not_told_lifts_no_veto() {
     assert!(silent(&mut peer) && link.breaker_vetoes().contains(&refused));
 }
 
-/// The watcher missed the return to Ready. Earlier snapshot pages apply no statuses.
 #[tokio::test]
 async fn a_snapshots_last_page_lifts_the_veto_of_a_worker_it_puts_on_trial() {
     let (mut told, mut watcher, mut peer, [refused, other]) = lifting(true).await;
@@ -969,8 +941,6 @@ async fn a_snapshots_last_page_lifts_the_veto_of_a_worker_it_puts_on_trial() {
     assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&refused));
 }
 
-/// The link retains recent key fingerprints because leases or pins may name departed rows.
-/// A snapshot updates the link's keys on its last page only.
 #[tokio::test]
 async fn a_lay_tells_the_link_the_key_of_each_row_that_enters_the_list_or_leaves_it() {
     let (mut told, mut watcher, peer, [first, second]) = lifting(false).await;

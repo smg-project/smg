@@ -1,13 +1,3 @@
-//! An embeddings (or classify) request whose `input` is a batch: one engine
-//! call per input, in the request's order, answered as one list with each
-//! vector at its input's index and the usage summed. An input given as token
-//! ids reaches the engine as given, with no encode and no text. The shapes
-//! the contract has no form for, an empty input or member, and an id past
-//! the vocabulary are refused by name before any worker is spoken to. The
-//! engine is a scripted stub of the vLLM wire: it records the ids and the
-//! text of every `Embed` call and answers a vector that names the call
-//! (`[ids.len(), ids[0]]`), its `prompt_tokens` the ids' count.
-
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex, PoisonError,
@@ -23,35 +13,21 @@ use vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer};
 use super::*;
 use crate::routers::grpc::common::stages::request_execution::MAX_IN_FLIGHT_EMBED_CALLS;
 
-/// The engine's answer to one call: the ids' count and the first id, as two
-/// dimensions a test reads the call back from.
 fn vector_of(ids: &[u32]) -> Vec<f32> {
     vec![ids.len() as f32, ids.first().copied().unwrap_or(0) as f32]
 }
 
-/// The vLLM-wire stub: `Embed` recorded and answered per call, the rest of
-/// the wire unused.
 #[derive(Clone, Default)]
 struct EmbedStub {
     seen_ids: Arc<Mutex<Vec<Vec<u32>>>>,
     seen_texts: Arc<Mutex<Vec<String>>>,
-    /// The call whose ids are this list is failed with UNAVAILABLE.
     fail_ids: Option<Vec<u32>>,
-    /// The call whose ids are this list is refused with INVALID_ARGUMENT: the
-    /// input's own fault, which says nothing about the worker.
     reject_ids: Option<Vec<u32>>,
-    /// The call whose ids are this list answers late (a sibling still in
-    /// flight when another call fails).
     slow_ids: Option<Vec<u32>>,
-    /// The ids of every call that ran to its answer, in the order they ended.
     finished: Arc<Mutex<Vec<Vec<u32>>>>,
-    /// The calls held at the gate now, and the most there were at once.
     in_flight: Arc<AtomicUsize>,
     most_in_flight: Arc<AtomicUsize>,
-    /// While it reads `false`, every call waits where it arrived.
     gate: Option<watch::Receiver<bool>>,
-    /// The call whose ids are the list waits past the gate until the test
-    /// lets it go.
     held: Option<(Vec<u32>, watch::Receiver<bool>)>,
 }
 
@@ -189,14 +165,11 @@ impl VllmEngine for EmbedStub {
     }
 }
 
-/// One route's pipeline over one stub worker of the vLLM wire, the mock
-/// tokenizer loaded for the model and the stub's record of the calls.
 struct Bed {
     pipeline: RequestPipeline,
     components: Arc<SharedComponents>,
     tokenizer: Arc<dyn Tokenizer>,
     stub: EmbedStub,
-    /// The one registered worker, for its circuit breaker's counts.
     worker: Arc<dyn Worker>,
 }
 
@@ -210,7 +183,6 @@ impl Bed {
         Self::placed_by(endpoint, stub, policies).await
     }
 
-    /// [`Self::over`] with the registry that places the bed's requests.
     async fn placed_by(endpoint: Endpoint, stub: EmbedStub, policies: Arc<PolicyRegistry>) -> Self {
         let router = Server::builder().add_service(VllmEngineServer::new(stub.clone()));
         let port = serve_on_loopback(router).await.0.port();
@@ -248,7 +220,6 @@ impl Bed {
         }
     }
 
-    /// The worker's circuit breaker counts so far: (failures, successes).
     fn breaker_counts(&self) -> (u64, u64) {
         let worker = self
             .worker
@@ -259,7 +230,6 @@ impl Bed {
         (breaker.total_failures(), breaker.total_successes())
     }
 
-    /// The pipeline's answer to a `/v1/embeddings` `body`: its status and its JSON.
     async fn embed(&self, body: Value) -> (http::StatusCode, Value) {
         let request: Arc<EmbeddingRequest> =
             Arc::new(serde_json::from_value(body).expect("embedding request"));
@@ -279,7 +249,6 @@ impl Bed {
         json_of(response).await
     }
 
-    /// The pipeline's answer to a `/v1/classify` `body`: its status and its JSON.
     async fn classify(&self, body: Value) -> (http::StatusCode, Value) {
         let request: Arc<ClassifyRequest> =
             Arc::new(serde_json::from_value(body).expect("classify request"));
@@ -299,8 +268,6 @@ impl Bed {
         json_of(response).await
     }
 
-    /// The ids the gateway's tokenizer gives `text`, as the stage encodes an
-    /// input (with the model's special tokens).
     fn ids_of(&self, text: &str) -> Vec<u32> {
         self.tokenizer
             .encode(text, true)
@@ -317,7 +284,6 @@ impl Bed {
             .clone()
     }
 
-    /// The ids of the calls that ran to their answer, in the order they ended.
     fn finished_ids(&self) -> Vec<Vec<u32>> {
         self.stub
             .finished
@@ -345,7 +311,6 @@ async fn json_of(response: Response) -> (http::StatusCode, Value) {
     (status, json)
 }
 
-/// The `(index, embedding)` of every item of an embeddings answer, in order.
 fn items(body: &Value) -> Vec<(u64, Vec<f32>)> {
     body["data"]
         .as_array()
@@ -392,9 +357,6 @@ async fn a_batch_of_texts_is_one_call_per_text_answered_in_order() {
     let total: usize = expected_ids.iter().map(Vec::len).sum();
     assert_eq!(body["usage"]["prompt_tokens"], json!(total), "{body}");
     assert_eq!(body["usage"]["total_tokens"], json!(total), "{body}");
-    // The calls are in flight together, so the stub's arrival order is not
-    // the inputs' order: the calls are read as a set (the response's order is
-    // asserted above).
     assert_eq!(
         sorted(bed.seen_ids()),
         sorted(expected_ids),
@@ -407,24 +369,16 @@ async fn a_batch_of_texts_is_one_call_per_text_answered_in_order() {
     );
 }
 
-/// A batch past the window keeps the window's count of calls in flight and
-/// never one more, and is answered in the inputs' order. The stub holds every
-/// call where it arrived, so its count is every call the gateway has open. A
-/// call that is slow to answer holds its own slot and no other.
 #[tokio::test]
 async fn a_batch_past_the_window_keeps_the_window_of_calls_in_flight() {
     let (open, gate) = watch::channel(false);
     let (let_go, held) = watch::channel(false);
     let stub = EmbedStub {
         gate: Some(gate),
-        // The first input's call answers last, so the answers reach the
-        // gateway out of the inputs' order.
         held: Some((vec![1], held)),
         ..EmbedStub::default()
     };
     let bed = Bed::over(Endpoint::Embeddings, stub).await;
-    // Each input's vector (`[len, first id]`) is its own, so the answers' order
-    // is read back past the window too.
     let inputs: Vec<Vec<u32>> = (0..MAX_IN_FLIGHT_EMBED_CALLS + 44)
         .map(|i| vec![(i % 9) as u32 + 1; i / 9 + 1])
         .collect();
@@ -435,23 +389,17 @@ async fn a_batch_past_the_window_keeps_the_window_of_calls_in_flight() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
-        // A window narrower than its constant is a failure here, not a hang.
         tokio::time::timeout(Duration::from_secs(10), full)
             .await
             .expect("the window fills");
-        // The window is full and no call ends: one past it arrives now.
+        // The window is full and no call ends: a call past it would arrive now.
         tokio::time::sleep(Duration::from_millis(50)).await;
         open.send(true).expect("the stub holds the gate");
-        // The first input's call is still held: every other call, the ones
-        // past the window too, runs to its answer meanwhile. A window that
-        // waits for its oldest call never sends those, and fails here.
         let others_end = async {
             while bed.finished_ids().len() < inputs.len() - 1 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
-        // Half the bed's budget for the answer: a window that waits for its
-        // oldest call fails here, in these words, before that budget does.
         tokio::time::timeout(Duration::from_secs(5), others_end)
             .await
             .expect("every other call ends while the first input's call is held");
@@ -611,8 +559,6 @@ async fn a_failed_call_fails_the_whole_request() {
         "the failing input was called: {:?}",
         bed.seen_ids()
     );
-    // The late sibling ran to its answer before the request failed: a failure
-    // never drops a call the worker already admitted.
     assert!(
         bed.finished_ids().contains(&vec![4]),
         "the slow sibling ran to its end: {:?}",
@@ -620,15 +566,6 @@ async fn a_failed_call_fails_the_whole_request() {
     );
 }
 
-/// A batch answered by several calls is one breaker sample for the request,
-/// read from every answer: a worker failure on one input charges the worker
-/// whatever its place in the batch, so a rejection of an earlier input (the
-/// request's own fault, which the breaker does not charge) hides nothing and
-/// the successes beside it credit nothing. One request, one sample. The
-/// client's answer stays the first failing input's in input order (the
-/// rejection, a 400, with the refused input first; the failure, a 5xx, with
-/// the failed one first), so the sample and the answer come from different
-/// inputs.
 #[tokio::test]
 async fn a_mixed_batch_is_one_breaker_sample_and_it_is_the_worker_failure() {
     for (input, client_fault) in [
@@ -662,14 +599,6 @@ async fn a_mixed_batch_is_one_breaker_sample_and_it_is_the_worker_failure() {
     }
 }
 
-/// An embeddings request opens no stream, so the execution stage tells
-/// Grand Central the request's one sample: a good answer as the worker's
-/// 200, and a batch the worker failed one input of by that failure's
-/// status, whatever its place in the batch. A batch of inputs is one
-/// placement, and the engine hears one end. A good end states its
-/// answers' prompt tokens summed, the count of the usage in the body here,
-/// and no output, for a classification as for an embedding. A failed end
-/// states none.
 #[tokio::test]
 async fn the_engine_hears_an_embedding_by_its_one_sample() {
     use crate::routers::common::placement::tests::hearing_engine_on;

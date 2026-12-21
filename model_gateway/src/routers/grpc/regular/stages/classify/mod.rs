@@ -1,8 +1,5 @@
-//! Pipeline stages for classify requests.
-//!
-//! Classify reuses embedding stages for preparation and request building,
-//! as the scheduler treats classify as an embedding request and returns logits.
-//! Only response processing is classify-specific (softmax + label mapping).
+//! Classify reuses the embedding stages except response processing, as the scheduler treats
+//! classify as an embedding request and returns logits.
 
 pub(crate) mod response_processing;
 

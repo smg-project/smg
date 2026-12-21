@@ -1,0 +1,34 @@
+# One worker may carry one request. One queue orders its waiting tickets from
+# the smallest up. A second load limit reads sent.uncached_tokens, so a
+# ticket's size is its estimate of them: its prompt's tokens less what a
+# worker holds of them, and never under the floor, the mean prefill of the
+# profile's least-load, 16. prefix-affinity names the worker that holds a
+# prompt, from the prompts sent. That second load limit is never full here.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - prefix-affinity
+      - least-load: { mean_prefill_tokens: 16 }
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+        - limit: 4096
+          metrics: [{ name: sent.uncached_tokens }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          starvation_threshold_ms: 50000
+          order: smallest-first
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

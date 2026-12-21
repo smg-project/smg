@@ -1287,8 +1287,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 `InProcess::apply` puts a spec in force on an engine that stays.
 
-- A worker list's cell keeps one value for each spec that asked the list, until the host publishes the list again.
-  A read passes the values made ahead of its spec's: as a rule the newest spec's read passes the older ones.
+- A host must publish each worker list again after `InProcess::apply`, as the gateway and controller do with `WorkerRegistry::publish_again`.
+  Without republishing, each apply appends a value to the cell's chain, and old values stay allocated and walked past until the list is published again.
 
 - A dispatch can be said behind a new spec for a decision made under an earlier one.
   Where that decision holds a lease, every tally of sends in force counts it once, whether the tally stands since that spec or was built since.
@@ -1334,8 +1334,12 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   Among them it tells those that hear an issue.
   It tells none where a sessions rule keeps the side from the profile.
 
-- A profile's name in a spec is kept for the life of the process, and so is the name of a header that a key source reads.
-  The exception is a profile named `<preset>:<model id>`, the id not empty, that places that model's single requests: the preset's name labels it.
+- Up to 1,024 custom profile names per process (at most 256 bytes each) are kept for the life of the process.
+  Overflow or longer names collapse to `other`, shared with a profile named `other`.
+  Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
+
+- A profile named `<preset>:<model id>`, the id not empty, that places that model's single requests is labelled by its preset's name.
+  The name of a header that a key source reads is kept for the life of the process.
 
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so.
   Neither may call `forget`, `joined` or `apply`.

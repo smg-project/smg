@@ -1,10 +1,3 @@
-//! What the decode of a publisher batch allocates for the keys of its
-//! events: nothing. vLLM and SGLang publish an event as a tagged map
-//! (`{"type": "BlockStored", ...}`); the relay tells each key in place, so
-//! an event costs what its values cost, however many keys it carries.
-//! Pinned by reading one store in two spellings, so the pin holds no figure
-//! of a dependency; the counts of a full event are printed beside it. A
-//! separate executable, so it can declare the counting allocator.
 #![expect(
     clippy::expect_used,
     clippy::print_stderr,
@@ -20,7 +13,6 @@ use serde_json::{json, Value};
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The allocation calls of decoding one batch of `events` copies of `event`.
 fn calls_to_decode(event: &Value, events: usize) -> usize {
     let list: Vec<_> = (0..events).map(|_| event.clone()).collect();
     let bytes = rmp_serde::to_vec_named(&json!([1_700_000_000.0, list, 0])).expect("encodes");
@@ -33,15 +25,12 @@ fn calls_to_decode(event: &Value, events: usize) -> usize {
 
 #[test]
 fn a_key_of_a_tagged_map_event_allocates_nothing() {
-    // The fields a store carries, and nothing else.
     let bare = json!({
         "type": "BlockStored",
         "block_hashes": [11, 12, 13, 14],
         "token_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         "block_size": 4,
     });
-    // The same store under six more keys whose values allocate nothing:
-    // three named fields, two of the tail and one the relay ignores.
     let mut keyed = bare.clone();
     for (key, value) in [
         ("parent_block_hash", Value::Null),
@@ -53,7 +42,6 @@ fn a_key_of_a_tagged_map_event_allocates_nothing() {
     ] {
         keyed[key] = value;
     }
-    // A store as an engine publishes it, for the printed counts.
     let full = json!({
         "type": "BlockStored",
         "block_hashes": [11, 12, 13, 14],

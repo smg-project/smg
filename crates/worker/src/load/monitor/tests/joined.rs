@@ -1,12 +1,8 @@
-//! The first publication of a registration and the answers that can replace it.
-
 use tokio::time;
 
 use super::*;
 use crate::test_support::RefusedAddress;
 
-/// The starting record stands, for admission alone, by the time the
-/// engine of the worker that joined is asked.
 #[tokio::test]
 async fn a_worker_that_joins_starts_idle_until_its_engine_answers() {
     let (registry, monitor) = build_monitor();
@@ -24,7 +20,6 @@ async fn a_worker_that_joins_starts_idle_until_its_engine_answers() {
     assert!(snapshot.report_or_kept(worker.url()).is_none());
 }
 
-/// Lag recovery preserves samples. Only a stop ends the monitor's run.
 #[tokio::test]
 async fn each_ready_worker_holds_a_sample_after_a_start_or_a_rebuild() {
     let (registry, monitor) = build_monitor();
@@ -346,7 +341,6 @@ async fn an_empty_poll_publishes_only_the_ranks_the_sink_keeps() {
     assert_eq!(sampled_at, at - PUSHED_ONE_WAY_MARGIN);
 }
 
-/// An omitted rank joins the poll's publication only while its push is unpublished or newer.
 #[tokio::test(start_paused = true)]
 async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() {
     let now = time::Instant::now().into_std();
@@ -363,7 +357,6 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     let polled = Some(vec![(0, 0), (1, 7)]);
     let answered = Some(vec![(1, 0), (2, 7)]);
     let rank_one = Some(vec![(1, 7)]);
-    // Rank 0 is published. The host's sink, the answer, rank 1's receipt, the publication.
     let cases = [
         (false, &partial, before, polled.clone()),
         (false, &partial, now, polled.clone()),
@@ -417,7 +410,6 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     }
 }
 
-/// A host's overload writer that counts the readings it is given.
 #[derive(Default)]
 struct CountedWriter(AtomicU64);
 
@@ -444,7 +436,6 @@ impl LoadConsumer for CountedWriter {
     }
 }
 
-/// A poll that drops a rank from the verdict judges again; a writer needs a polled row.
 #[tokio::test(start_paused = true)]
 async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush_order() {
     let now = time::Instant::now().into_std();
@@ -458,8 +449,6 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
     let mut alone = answer_of(1, 0);
     alone.loads[0].max_total_num_tokens = 100;
     let saturated = || pushed(0).token_usage(1.0);
-    // The pushed rank, record and receipt, the polled answer, the veto after
-    // the poll, and whether a writer takes the poll as a reading.
     let cases = [
         (
             1,
@@ -570,10 +559,10 @@ async fn an_unflushed_push_omitted_by_a_partial_poll_carries_its_exclusion() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replaying_a_push_preserves_the_engines_wedged_veto() {
+async fn a_poll_preserves_the_engines_wedged_veto() {
     let now = time::Instant::now().into_std();
     let later = now + Duration::from_millis(1);
-    for (answered_rank, asked, wedged) in [(0, now, true), (1, now, true), (1, later, false)] {
+    for (answered_rank, asked, replayed) in [(0, now, true), (1, now, true), (1, later, false)] {
         let (registry, monitor) = build_monitor();
         let worker = overload_member("http://engine:8000", Some(1));
         registry.register(Arc::clone(&worker)).expect("registered");
@@ -585,15 +574,152 @@ async fn replaying_a_push_preserves_the_engines_wedged_veto() {
         let members = std::slice::from_ref(&worker);
         let poll = open_poll(&monitor, members, asked, Some(answer_of(answered_rank, 2)));
         finish_poll(&monitor, poll).await;
-        assert_eq!(worker.stall_reason(), wedged.then_some(StallReason::Wedged));
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(worker.runtime_state().unwrap().engine_stalled());
         let snapshot = monitor.load_snapshot();
         let report = snapshot.get(worker.url()).expect("rank 1");
-        assert_eq!(rows(report), vec![(1, if wedged { 7 } else { 2 })]);
-        if wedged {
+        assert_eq!(rows(report), vec![(1, if replayed { 7 } else { 2 })]);
+        if replayed {
             assert_pushed(report);
         }
         monitor.flush_pushed();
         assert!(Arc::ptr_eq(&monitor.load_snapshot(), &snapshot));
+        record.engine_silence = Some(Duration::ZERO);
+        monitor.apply_pushed_load(&worker, 1, &record, later + Duration::from_millis(1));
+        assert_eq!(worker.stall_reason(), None);
+        assert!(!worker.runtime_state().unwrap().engine_stalled());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_preserves_the_engines_wedged_veto_with_a_fresh_tracked_dispatch() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let worker = overload_member("http://engine:8000", Some(1));
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let mut record = pushed(7);
+    record.engine_silence = Some(Duration::from_secs(5));
+    record.reports_every_step = true;
+    monitor.apply_pushed_load(&worker, 1, &record, now);
+    assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+    worker.increment_load();
+    worker.runtime_state().unwrap().note_tracked_started();
+    let members = std::slice::from_ref(&worker);
+    let poll = open_poll(&monitor, members, later, Some(answer_of(1, 2)));
+    finish_poll(&monitor, poll).await;
+    assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+    assert!(worker.runtime_state().unwrap().engine_stalled());
+    liveness::on_token_progress_at(&worker, liveness::now_ms());
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!worker.runtime_state().unwrap().engine_stalled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grpc_to_http_replacement_retires_the_predecessors_engine_wedge() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let make = |mode: ConnectionMode| -> Arc<dyn Worker> {
+        let worker = BasicWorkerBuilder::new("grpc://engine:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(mode)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    let grpc = make(ConnectionMode::Grpc);
+    registry.register(Arc::clone(&grpc)).expect("registered");
+    let mut record = pushed(7);
+    record.engine_silence = Some(Duration::from_secs(5));
+    record.reports_every_step = true;
+    monitor.apply_pushed_load(&grpc, 1, &record, now);
+    assert_eq!(grpc.stall_reason(), Some(StallReason::Wedged));
+    assert!(grpc.runtime_state().unwrap().engine_stalled());
+
+    let same_grpc = make(ConnectionMode::Grpc);
+    registry.register_or_replace(Arc::clone(&same_grpc));
+    assert_eq!(same_grpc.stall_reason(), Some(StallReason::Wedged));
+    assert!(same_grpc.runtime_state().unwrap().engine_stalled());
+
+    let http = make(ConnectionMode::Http);
+    registry.register_or_replace(Arc::clone(&http));
+    assert!(Arc::ptr_eq(
+        &same_grpc.runtime_state().unwrap(),
+        &http.runtime_state().unwrap(),
+    ));
+    monitor.apply_pushed_load(&grpc, 1, &record, later);
+    let members = std::slice::from_ref(&http);
+    let poll = open_poll(&monitor, members, later, Some(answer_of(1, 2)));
+    finish_poll(&monitor, poll).await;
+    liveness::sweep_with(
+        &http,
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+        Duration::from_secs(15),
+    );
+    assert_eq!(http.stall_reason(), None);
+    assert!(!http.runtime_state().unwrap().engine_stalled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeating_upsert_of_the_same_worker_keeps_liveness_reports_active() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let worker = overload_member("grpc://engine:8000", Some(1));
+    registry.register_or_replace(Arc::clone(&worker));
+    registry.register_or_replace(Arc::clone(&worker));
+
+    let mut record = pushed(7);
+    record.engine_silence = Some(Duration::from_secs(5));
+    record.reports_every_step = true;
+    monitor.apply_pushed_load(&worker, 1, &record, now);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Wedged),
+        "re-upserting the current Arc must not suppress load liveness reports"
+    );
+    assert!(worker.runtime_state().unwrap().engine_stalled());
+
+    record.engine_silence = Some(Duration::ZERO);
+    monitor.apply_pushed_load(&worker, 1, &record, later);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!worker.runtime_state().unwrap().engine_stalled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresher_poll_calls_liveness_while_a_replayed_push_skips_it() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    for (asked, replayed) in [(now, true), (later, false)] {
+        let (registry, monitor) = build_monitor();
+        let worker = overload_member("http://engine:8000", Some(1));
+        registry.register(Arc::clone(&worker)).expect("registered");
+        monitor.apply_pushed_load(&worker, 1, &pushed(7), now);
+        assert!(worker.set_stall(Some(StallReason::Wedged)));
+        worker
+            .runtime_state()
+            .unwrap()
+            .note_token_progress_at(liveness::now_ms());
+        let poll = open_poll(
+            &monitor,
+            std::slice::from_ref(&worker),
+            asked,
+            Some(answer_of(1, 2)),
+        );
+        finish_poll(&monitor, poll).await;
+        assert_eq!(
+            worker.stall_reason(),
+            replayed.then_some(StallReason::Wedged)
+        );
     }
 }
 
@@ -903,7 +1029,6 @@ async fn a_push_at_the_end_of_a_tick_outlasts_every_poll_outcome() {
     }
 }
 
-/// The reset comes from another thread, or from the callback itself as a restart.
 #[tokio::test(start_paused = true)]
 async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_next() {
     enum During {
@@ -984,7 +1109,6 @@ async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_nex
     }
 }
 
-/// A routing side whose first trim restarts the monitor.
 #[derive(Default)]
 struct RestartsAtTrim(Mutex<Option<Weak<WorkerMonitor>>>);
 
@@ -1030,10 +1154,8 @@ async fn a_restart_from_a_trim_leaves_no_rank_load_of_the_run_it_ended() {
     monitor.stop().await;
 }
 
-/// Two groups of a two-model engine: one loop of the run claims all its ranks at once.
 #[tokio::test(start_paused = true)]
 async fn one_loop_of_the_run_asks_an_engine_for_all_its_ranks() {
-    // Whether the run ends between the asks, and whether the second asks inside the first.
     for (restarted, inside) in [(false, false), (false, true), (true, false)] {
         let (registry, monitor, sink) =
             build_recording(PollMode::Poll, PolledRanks::default(), true, false);
@@ -1125,8 +1247,6 @@ async fn a_poll_from_a_stopped_run_cannot_publish_before_or_after_restart() {
     }
 }
 
-/// Whether `worker` comes to hold no record (`None`) or a sample that is a
-/// starting record or not (`Some`), within a minute.
 async fn comes_to(loads: &mut LoadReceiver, worker: &Arc<dyn Worker>, held: Option<bool>) -> bool {
     let holds = |loads: &Arc<LoadSnapshot>| loads.sample_for(worker).map(|s| s.starting) == held;
     let changed = loads.wait_for(holds);
@@ -1136,8 +1256,6 @@ async fn comes_to(loads: &mut LoadReceiver, worker: &Arc<dyn Worker>, held: Opti
     )
 }
 
-/// A worker that turns `Ready` holding no record, after failed first
-/// probes or a leave that evicted its record, starts idle.
 #[tokio::test(start_paused = true)]
 async fn a_worker_that_turns_ready_holding_no_record_starts_idle() {
     for left in [WorkerStatus::Failed, WorkerStatus::NotReady] {
@@ -1162,4 +1280,558 @@ async fn a_worker_that_turns_ready_holding_no_record_starts_idle() {
         );
         monitor.stop().await;
     }
+}
+
+#[tokio::test]
+async fn a_polled_report_is_sampled_when_the_poll_begins_not_when_its_answer_arrives() {
+    use axum::{http::StatusCode, routing::get, Router};
+    use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
+
+    let (loads_tx, loads_rx) = oneshot::channel::<()>();
+    let (loads_done_tx, loads_done_rx) = oneshot::channel::<()>();
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let loads_entered = Arc::new(Mutex::new(Some(loads_tx)));
+    let loads_release = Arc::new(tokio::sync::Mutex::new(Some(loads_done_rx)));
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let app = Router::new()
+        .route(
+            "/loads",
+            get(move || {
+                let entered = Arc::clone(&loads_entered);
+                let release = Arc::clone(&loads_release);
+                async move {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        )
+        .route(
+            "/v1/loads",
+            get(move || {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                async move {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    r#"{"dp_rank_count":1,"loads":[{"dp_rank":0,"num_running_reqs":3,"num_total_reqs":3}]}"#
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let mut server = JoinSet::new();
+    server.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (registry, monitor) = build_monitor();
+    let url = format!("http://{addr}");
+    let worker = ready_worker(&url, "m");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let key = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(10);
+    let tick = time::Instant::now().into_std();
+    let poll = poll_group_once(&monitor, &key, interval, tick);
+    tokio::pin!(poll);
+
+    // Socket I/O runs on the live clock; pause only while each handler blocks.
+    tokio::select! {
+        () = &mut poll => panic!("poll finished before reaching /loads"),
+        res = loads_rx => res.expect("discovery /loads reached worker"),
+    }
+    time::pause();
+    time::advance(Duration::from_secs(2)).await;
+    let before_v1_loads = time::Instant::now().into_std();
+    time::resume();
+    let _ = loads_done_tx.send(());
+
+    let after_read = tokio::select! {
+        () = &mut poll => panic!("poll finished before reaching /v1/loads"),
+        res = entered_rx => {
+            res.expect("poll reached worker");
+            let after_read = time::Instant::now().into_std();
+            time::pause();
+            time::advance(Duration::from_millis(15)).await;
+            time::resume();
+            let _ = release_tx.send(());
+            after_read
+        }
+    };
+    poll.await;
+    let sampled_at = monitor
+        .load_snapshot()
+        .sample_for(&worker)
+        .expect("published sample")
+        .sampled_at;
+    server.abort_all();
+    assert!(
+        sampled_at >= before_v1_loads && sampled_at <= after_read,
+        "poll sampled_at ({sampled_at:?}) must lie in [{before_v1_loads:?}, {after_read:?}]"
+    );
+}
+
+#[tokio::test]
+async fn a_fallback_gauge_poll_is_sampled_when_the_fallback_begins_not_when_native_probing_started()
+{
+    use axum::{http::StatusCode, routing::get, Router};
+    use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
+
+    let (native_tx, native_rx) = oneshot::channel::<()>();
+    let (native_done_tx, native_done_rx) = oneshot::channel::<()>();
+    let (metrics_tx, metrics_rx) = oneshot::channel::<()>();
+    let (metrics_done_tx, metrics_done_rx) = oneshot::channel::<()>();
+    let native_entered = Arc::new(Mutex::new(Some(native_tx)));
+    let native_release = Arc::new(tokio::sync::Mutex::new(Some(native_done_rx)));
+    let metrics_entered = Arc::new(Mutex::new(Some(metrics_tx)));
+    let metrics_release = Arc::new(tokio::sync::Mutex::new(Some(metrics_done_rx)));
+
+    let app = Router::new()
+        .route(
+            "/v1/loads",
+            get(move || {
+                let entered = Arc::clone(&native_entered);
+                let release = Arc::clone(&native_release);
+                async move {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
+        .route(
+            "/metrics",
+            get(move || {
+                let entered = Arc::clone(&metrics_entered);
+                let release = Arc::clone(&metrics_release);
+                async move {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    "vllm:num_requests_running 2.0\nvllm:kv_cache_usage_perc 0.4\n"
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let mut server = JoinSet::new();
+    server.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (registry, monitor) = build_monitor();
+    let url = format!("http://{addr}");
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let key = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(10);
+    let tick = time::Instant::now().into_std();
+    let poll = poll_group_once(&monitor, &key, interval, tick);
+    tokio::pin!(poll);
+
+    tokio::select! {
+        () = &mut poll => panic!("poll finished before reaching /v1/loads"),
+        res = native_rx => res.expect("native probe reached worker"),
+    }
+    time::pause();
+    time::advance(Duration::from_secs(2)).await;
+    let before_fallback = time::Instant::now().into_std();
+    time::resume();
+    let _ = native_done_tx.send(());
+
+    let after_metrics_read = tokio::select! {
+        () = &mut poll => panic!("poll finished before reaching /metrics"),
+        res = metrics_rx => {
+            res.expect("fallback /metrics reached worker");
+            let after_read = time::Instant::now().into_std();
+            time::pause();
+            time::advance(Duration::from_millis(15)).await;
+            time::resume();
+            let _ = metrics_done_tx.send(());
+            after_read
+        }
+    };
+    poll.await;
+
+    let sampled_at = monitor
+        .load_snapshot()
+        .sample_for(&worker)
+        .expect("published fallback sample")
+        .sampled_at;
+    server.abort_all();
+    assert!(
+        sampled_at >= before_fallback && sampled_at <= after_metrics_read,
+        "fallback sampled_at ({sampled_at:?}) must lie in [{before_fallback:?}, {after_metrics_read:?}]"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fallback_poll_replaying_an_unchanged_push_preserves_its_publication() {
+    for (host, verified) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (registry, monitor) = if host {
+            let ranks = PolledRanks {
+                newer: vec![0],
+                leaving: Vec::new(),
+            };
+            let (registry, monitor, _) = build_recording(PollMode::Poll, ranks, true, false);
+            (registry, monitor)
+        } else {
+            build_monitor()
+        };
+        let worker = overload_worker("http://w:1");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let asked = time::Instant::now().into_std();
+        let received = asked + Duration::from_millis(1);
+        if verified {
+            let record = crate::common_proto::EngineLoad {
+                running_requests: 3,
+                dp_rank_count: Some(1),
+                ..Default::default()
+            };
+            monitor.apply_pushed_load(&worker, 0, &record, received);
+        } else {
+            monitor.apply_pushed_load(&worker, 0, &pushed(3), received);
+        }
+        monitor.flush_pushed();
+        let before = monitor
+            .load_snapshot()
+            .scored_for(worker.as_ref())
+            .expect("flushed push")
+            .0
+            .publication;
+        let members = std::slice::from_ref(&worker);
+        finish_poll(
+            &monitor,
+            open_poll(&monitor, members, asked, Some(answer_of(0, 9))),
+        )
+        .await;
+        let snapshot = monitor.load_snapshot();
+        let (after, _) = snapshot.scored_for(worker.as_ref()).expect("replayed push");
+        assert_eq!(
+            after.load.total_running_reqs(),
+            3,
+            "host={host}, verified={verified}"
+        );
+        assert_eq!(
+            after.publication, before,
+            "unchanged replay must keep publication (host={host}, verified={verified})"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn real_refreshes_and_metadata_changes_still_advance_publication() {
+    let pub_of = |monitor: &WorkerMonitor, worker: &Arc<dyn Worker>| {
+        monitor
+            .load_snapshot()
+            .scored_for(worker.as_ref())
+            .expect("scored sample")
+            .0
+            .publication
+    };
+
+    // (a) Starting -> first push -> racing replay keeps pub -> newer poll & second push advance.
+    let (registry, monitor) = build_monitor();
+    let worker = overload_worker("http://w1:1");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    monitor.publish_ready(vec![Arc::clone(&worker)], false);
+    assert!(monitor
+        .load_snapshot()
+        .scored_for(worker.as_ref())
+        .is_none());
+    let t0 = time::Instant::now().into_std();
+    let members = std::slice::from_ref(&worker);
+
+    // Unpublished push carried by a fallback poll advances publication; a second replay keeps it.
+    monitor.apply_pushed_load(&worker, 0, &pushed(3), t0 + Duration::from_millis(1));
+    finish_poll(
+        &monitor,
+        open_poll(&monitor, members, t0, Some(answer_of(0, 9))),
+    )
+    .await;
+    let first_push = pub_of(&monitor, &worker);
+    finish_poll(
+        &monitor,
+        open_poll(&monitor, members, t0, Some(answer_of(0, 9))),
+    )
+    .await;
+    assert_eq!(
+        pub_of(&monitor, &worker),
+        first_push,
+        "second replay keeps pub"
+    );
+
+    // A second push with identical running count still advances publication.
+    monitor.apply_pushed_load(&worker, 0, &pushed(3), t0 + Duration::from_millis(2));
+    monitor.flush_pushed();
+    let second_push = pub_of(&monitor, &worker);
+    assert!(second_push > first_push, "new push advances publication");
+
+    // A genuinely newer poll (asked > received) with identical counts advances publication.
+    let later = t0 + Duration::from_millis(5);
+    finish_poll(
+        &monitor,
+        open_poll(&monitor, members, later, Some(answer_of(0, 3))),
+    )
+    .await;
+    let after_poll = pub_of(&monitor, &worker);
+    assert!(after_poll > second_push, "newer poll advances publication");
+
+    // Two consecutive identical polls without pushes each advance publication.
+    let later2 = later + Duration::from_millis(5);
+    finish_poll(
+        &monitor,
+        open_poll(&monitor, members, later2, Some(answer_of(0, 3))),
+    )
+    .await;
+    let after_poll2 = pub_of(&monitor, &worker);
+    assert!(after_poll2 > after_poll, "second poll advances publication");
+
+    // Failed poll retires to KeptForScoring (same publication); a succeeding replay restores Live.
+    monitor.apply_pushed_load(&worker, 0, &pushed(3), later2 + Duration::from_millis(1));
+    monitor.flush_pushed();
+    let live_push = pub_of(&monitor, &worker);
+    finish_poll(&monitor, open_poll(&monitor, members, later2, None)).await;
+    assert_eq!(
+        pub_of(&monitor, &worker),
+        live_push,
+        "failed poll retains pub"
+    );
+    finish_poll(
+        &monitor,
+        open_poll(&monitor, members, later2, Some(answer_of(0, 9))),
+    )
+    .await;
+    let restored = pub_of(&monitor, &worker);
+    assert!(
+        restored > live_push,
+        "restoring Live from KeptForScoring advances pub"
+    );
+
+    // Changed rank-count metadata (poll widens dp_rank_count from 1 to 2) advances publication.
+    let mut wider = answer_of(0, 9);
+    wider.dp_rank_count = 2;
+    finish_poll(&monitor, open_poll(&monitor, members, later2, Some(wider))).await;
+    let widened = pub_of(&monitor, &worker);
+    assert!(
+        widened > restored,
+        "dp_rank_count change advances publication"
+    );
+
+    // (b) Multi-rank cases: mixed pushed+polled, excluded rank, re-enabled rank, departed rank.
+    let (registry, monitor) = build_monitor();
+    let multi = overload_worker("http://w2:1");
+    registry.register(Arc::clone(&multi)).expect("registered");
+    let members = std::slice::from_ref(&multi);
+    monitor.apply_pushed_load(&multi, 0, &pushed(2), t0 + Duration::from_millis(2));
+    monitor.apply_pushed_load(&multi, 1, &pushed(4), t0);
+    monitor.flush_pushed();
+    let both_pushed = pub_of(&monitor, &multi);
+
+    // Mixed poll: rank 0 kept from push (received=t0+2ms), rank 1 refreshed by poll (asked=t0+1ms).
+    let mut two_ranks = answer_of(0, 9);
+    two_ranks.dp_rank_count = 2;
+    two_ranks.loads.push(answer_of(1, 5).loads.remove(0));
+    finish_poll(
+        &monitor,
+        open_poll(
+            &monitor,
+            members,
+            t0 + Duration::from_millis(1),
+            Some(two_ranks),
+        ),
+    )
+    .await;
+    let after_mixed = pub_of(&monitor, &multi);
+    assert!(after_mixed > both_pushed, "mixed poll advances publication");
+
+    // Omitting rank 1 excludes it and advances publication; re-pushing rank 1 advances again.
+    monitor.apply_pushed_load(&multi, 0, &pushed(2), t0 + Duration::from_millis(10));
+    monitor.apply_pushed_load(&multi, 1, &pushed(4), t0 + Duration::from_millis(8));
+    monitor.flush_pushed();
+    let refreshed = pub_of(&monitor, &multi);
+    let mut only_r0 = answer_of(0, 9);
+    only_r0.dp_rank_count = 2;
+    finish_poll(
+        &monitor,
+        open_poll(
+            &monitor,
+            members,
+            t0 + Duration::from_millis(9),
+            Some(only_r0),
+        ),
+    )
+    .await;
+    let after_exclude = pub_of(&monitor, &multi);
+    assert!(
+        after_exclude > refreshed,
+        "excluding omitted rank advances pub"
+    );
+
+    monitor.apply_pushed_load(&multi, 1, &pushed(4), t0 + Duration::from_millis(11));
+    monitor.flush_pushed();
+    let after_reenable = pub_of(&monitor, &multi);
+    assert!(
+        after_reenable > after_exclude,
+        "re-enabled rank advances pub"
+    );
+
+    // Departed rank (host sink reports rank 1 leaving) advances publication.
+    let ranks = PolledRanks {
+        newer: vec![0],
+        leaving: vec![1],
+    };
+    let (registry, monitor, _) = build_recording(PollMode::Poll, ranks, true, false);
+    let leaving = overload_worker("http://w3:1");
+    registry.register(Arc::clone(&leaving)).expect("registered");
+    let members = std::slice::from_ref(&leaving);
+    monitor.apply_pushed_load(&leaving, 0, &pushed(2), t0 + Duration::from_millis(2));
+    monitor.apply_pushed_load(&leaving, 1, &pushed(4), t0);
+    monitor.flush_pushed();
+    let before_leave = pub_of(&monitor, &leaving);
+    finish_poll(
+        &monitor,
+        open_poll(
+            &monitor,
+            members,
+            t0 + Duration::from_millis(1),
+            Some(answer_of(0, 9)),
+        ),
+    )
+    .await;
+    let after_leave = pub_of(&monitor, &leaving);
+    assert!(
+        after_leave > before_leave,
+        "departed rank advances publication"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reversed_rank_fallback_poll_replay_preserves_publication_and_cursor() {
+    let (registry, monitor) = build_monitor();
+    let worker = overload_worker("http://w-rev:1");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let asked = time::Instant::now().into_std();
+    let received = asked + Duration::from_millis(1);
+    monitor.apply_pushed_load(&worker, 0, &pushed(2), received);
+    monitor.apply_pushed_load(&worker, 1, &pushed(4), received);
+    monitor.flush_pushed();
+    let before = monitor.load_snapshot();
+    let before_pub = before
+        .scored_for(worker.as_ref())
+        .expect("flushed push")
+        .0
+        .publication;
+    let before_cursor = before.cursor();
+    let before_rows = monitor.poll_totals().rows;
+
+    let mut reversed = answer_of(1, 9);
+    reversed.dp_rank_count = 2;
+    reversed.loads.push(answer_of(0, 8).loads.remove(0));
+    finish_poll(
+        &monitor,
+        open_poll(
+            &monitor,
+            std::slice::from_ref(&worker),
+            asked,
+            Some(reversed),
+        ),
+    )
+    .await;
+
+    let after = monitor.load_snapshot();
+    let after_pub = after
+        .scored_for(worker.as_ref())
+        .expect("replayed push")
+        .0
+        .publication;
+    assert_eq!(after_pub, before_pub);
+    assert_eq!(after.cursor(), before_cursor);
+    assert_eq!(monitor.poll_totals().rows, before_rows);
+}
+
+#[tokio::test(start_paused = true)]
+async fn suppressed_replays_do_not_increment_published_poll_rows() {
+    let ranks = PolledRanks {
+        newer: vec![0],
+        leaving: Vec::new(),
+    };
+    let (registry, monitor, sink) = build_recording(PollMode::Poll, ranks, true, false);
+    let replayed = overload_worker("http://w-rep:1");
+    let fresh = overload_worker("http://w-fresh:1");
+    registry
+        .register(Arc::clone(&replayed))
+        .expect("registered");
+    let asked = time::Instant::now().into_std();
+    let received = asked + Duration::from_millis(1);
+    monitor.apply_pushed_load(&replayed, 0, &pushed(3), received);
+    monitor.flush_pushed();
+
+    let before_rows = monitor.poll_totals().rows;
+    let single = std::slice::from_ref(&replayed);
+    finish_poll(
+        &monitor,
+        open_poll(&monitor, single, asked, Some(answer_of(0, 9))),
+    )
+    .await;
+    assert_eq!(monitor.poll_totals().rows, before_rows);
+
+    registry.register(Arc::clone(&fresh)).expect("registered");
+    sink.said.lock().clear();
+    let run = monitor.polls.lock().run;
+    let members = [Arc::clone(&replayed), Arc::clone(&fresh)];
+    let mut fresh_load = answer_of(0, 5);
+    fresh_load.dp_rank_count = 2;
+    fresh_load.loads.push(answer_of(1, 6).loads.remove(0));
+    let answers = vec![
+        PollAnswer::new(
+            asked,
+            None,
+            vec![(Arc::clone(&replayed), Some(answer_of(0, 9)))],
+        ),
+        PollAnswer::new(asked, None, vec![(Arc::clone(&fresh), Some(fresh_load))]),
+    ];
+    assert!(monitor.publish_polled(run, replayed.model_id(), &members, answers));
+    assert_eq!(monitor.poll_totals().rows, before_rows + 2);
+    assert!(sink.said.lock().iter().any(|event| matches!(
+        event,
+        Said::Tick(2, reports) if reports.len() == 2
+    )));
 }

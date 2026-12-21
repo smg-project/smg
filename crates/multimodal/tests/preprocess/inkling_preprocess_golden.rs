@@ -1,5 +1,3 @@
-//! Inkling audio and vision preprocessing regression checks.
-
 #![allow(clippy::expect_used, clippy::panic)]
 
 use image::{DynamicImage, Rgb, RgbImage};

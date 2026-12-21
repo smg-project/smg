@@ -1,6 +1,3 @@
-//! Exercise Grand Central's lent trees with the gateway's `Host` implementations of
-//! classic eviction, placement sweeps, logging and metrics.
-
 use std::{
     sync::{Arc, OnceLock},
     thread,
@@ -26,7 +23,6 @@ use crate::{
 
 const MODEL: &str = "llama";
 
-/// `max_tree_size` counts tokens. `every_secs` gives the pass interval in seconds.
 fn document(max_tree_size: usize, every_secs: u64) -> PolicySpec {
     let config = RouterConfig {
         policy: PolicyConfig::cache_aware(0.5, 32, 1.1, every_secs, max_tree_size),
@@ -36,7 +32,6 @@ fn document(max_tree_size: usize, every_secs: u64) -> PolicySpec {
 }
 
 /// Calls to this helper run outside a runtime, so no task follows the registry.
-/// Each page holds 16 tokens.
 fn owner(document: PolicySpec) -> Arc<LentTrees> {
     LentTrees::lend(&OnceLock::new(), &document, 16, &WorkerRegistry::new())
 }
@@ -45,7 +40,6 @@ fn cell(trees: Option<Arc<LentTrees>>) -> Arc<OnceLock<Arc<LentTrees>>> {
     Arc::new(trees.map_or_else(OnceLock::new, OnceLock::from))
 }
 
-/// `max_size` is in tokens and `sweep_s` in seconds.
 fn entry(max_size: u64, sweep_s: u32) -> IndexSpec {
     let mut index = IndexSpec::default();
     index.max_size = max_size;
@@ -66,7 +60,6 @@ fn filled(trees: &LentTrees, model: &str) -> Arc<TokenTree> {
 /// The string tree counts 64 characters plus 1,024 for the node each text creates.
 const TEXT_NODE: usize = 1_088;
 
-/// Distinct first characters force a separate node for each text.
 fn worded(trees: &LentTrees, model: &str) -> Arc<StringTree> {
     let tree = trees.string_tree(model);
     for text in 0..8_u32 {
@@ -76,8 +69,6 @@ fn worded(trees: &LentTrees, model: &str) -> Arc<StringTree> {
     tree
 }
 
-/// At `sweep_s = u32::MAX` no size pass runs. If `max_size < u64::MAX`, the store's first
-/// token tree warns once, listing exactly the tree entries with those settings.
 #[test]
 fn a_size_no_pass_holds_is_said_when_its_trees_are_lent() {
     use crate::observability::logging::test_support::every_line;
@@ -120,7 +111,6 @@ fn a_size_no_pass_holds_is_said_when_its_trees_are_lent() {
     });
 }
 
-/// Retirement must zero the gauges because the store's pass stops refreshing them.
 #[test]
 fn a_store_that_is_let_go_leaves_its_models_gauges_at_nothing() {
     use crate::observability::metrics::test_support::render_with_recorder;
@@ -188,7 +178,6 @@ fn the_monitors_index_and_block_size_are_read_through_the_one_object() {
     assert_eq!(caches.block_size("another"), None);
 }
 
-/// Holder lifetime and sweep interval are in seconds.
 fn hashed(ttl_s: u32, sweep_s: u32) -> IndexSpec {
     let mut index = IndexSpec::default();
     index.kind = IndexKind::Hash;
@@ -197,7 +186,6 @@ fn hashed(ttl_s: u32, sweep_s: u32) -> IndexSpec {
     index
 }
 
-/// A prompt of 32 tokens no other `prompt` begins with.
 fn head(prompt: u32) -> Vec<u32> {
     (prompt * 1_000..prompt * 1_000 + 32).collect()
 }
@@ -215,7 +203,6 @@ fn placed(map: &PlacementMap, prompt: u32, worker: &str, at: Instant) {
     );
 }
 
-/// Read all holders at the same 16-token boundary as `placed`, including expired ones.
 fn held(map: &PlacementMap, prompt: u32) -> Vec<String> {
     let key = (16, hash_token_head(None::<[u32; 2]>, &head(prompt)[..16]));
     let names = map.get(&key).map(|holders| {
@@ -226,8 +213,6 @@ fn held(map: &PlacementMap, prompt: u32) -> Vec<String> {
     names.unwrap_or_default()
 }
 
-/// At `sweep_s = u32::MAX` the first map warns once per unswept store, listing exactly the
-/// hash entries with its TTL and cadence. Classic `with_config` skips sweeps silently at zero.
 #[test]
 fn a_store_no_sweep_bounds_is_said_when_its_first_map_is_lent() {
     use crate::observability::logging::test_support::every_line;
@@ -267,7 +252,6 @@ fn a_store_no_sweep_bounds_is_said_when_its_first_map_is_lent() {
     });
 }
 
-/// The classic pass measures token trees in tokens and string trees in characters plus node cost.
 #[test]
 fn a_stores_timer_holds_its_trees_to_size_by_the_classic_pass() {
     let trees = owner(document(128, 1));
@@ -318,7 +302,6 @@ fn the_empty_model_name_is_kept_under_the_classic_policys_name() {
     assert!(Arc::ptr_eq(&map, &trees.placement_map(UNKNOWN_MODEL_ID)));
 }
 
-/// The owner emits `NoRuntime` itself. Inject `PurgePanicked` without making a gateway pass panic.
 #[test]
 fn the_owners_other_words_are_this_gateways_lines_at_their_levels() {
     use crate::observability::logging::test_support::every_line;
@@ -339,7 +322,6 @@ fn the_owners_other_words_are_this_gateways_lines_at_their_levels() {
 }
 
 /// Overflow the channel before the owner's task wakes so both listeners miss the same events.
-/// The blocking thread that logs the purge keeps the test subscriber for its lifetime.
 #[test]
 fn events_that_went_unheard_are_this_gateways_line_with_their_count() {
     use tokio::sync::broadcast::error::TryRecvError;

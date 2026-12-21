@@ -1,13 +1,3 @@
-//! Concurrency harness for `ChainIndex`: many event lanes writing shared chains at once while
-//! readers look them up, then the end state against the `ReferenceIndexer`.
-//!
-//! Lanes own one worker each and replay random stores, extensions, tail and middle evictions,
-//! clears and worker replacements over a shared pool of conversations, so runs are joined, split,
-//! truncated and unlinked by different threads at the same time. Every lane logs what it applied;
-//! after the lanes stop, the logs are replayed in application order into the reference, which
-//! must hold exactly the same blocks and score every pool chain the same way. Readers run
-//! throughout and check the invariants that hold under any interleaving: no score exceeds the
-//! request, early-exit scores are 1, and nothing panics.
 #![expect(clippy::expect_used)]
 
 use std::{
@@ -28,8 +18,6 @@ use kv_index::{
 mod common;
 use common::{blocks_of, content, Rng};
 
-/// A shared pool of conversations: a few prompts, each continued by several turns, with sibling
-/// turns branching off at various depths.
 fn pool(rng: &mut Rng) -> Vec<Vec<ContentHash>> {
     let mut chains: Vec<Vec<ContentHash>> = Vec::new();
     let mut stream = 1u64;
@@ -82,9 +70,6 @@ struct Lane<'a> {
 }
 
 impl Lane<'_> {
-    /// The index credits this worker with exactly the blocks its lane map names. A holding the
-    /// index drops behind the map's back (or keeps after the map forgot it) shows here, at the
-    /// step that caused it, not at the end state or at a later store under the block.
     fn check_count(&self, when: &str) {
         let credited = self.index.worker_block_count(self.worker);
         assert!(
@@ -141,7 +126,6 @@ impl Lane<'_> {
         self.check_count("after a store");
     }
 
-    /// Remove a contiguous range of the blocks this lane holds on a pool chain.
     fn remove_some(&mut self, contents: &[ContentHash]) {
         let blocks = blocks_of(contents);
         let held: Vec<usize> = (0..blocks.len())
@@ -168,8 +152,6 @@ impl Lane<'_> {
 
     fn step(&mut self) {
         let chain = self.pool[self.rng.below(self.pool.len())].clone();
-        // Worker replacement is part of every run, not a rare roll: each lane swaps its worker
-        // every 97 steps (so lanes do it at different times) besides the random 1%.
         self.steps += 1;
         if self.steps.is_multiple_of(97) {
             self.replace_worker();
@@ -186,7 +168,6 @@ impl Lane<'_> {
             }
             550..=899 => self.remove_some(&chain),
             900..=984 => {
-                // Walk a chain in two turns: a prefix now, the rest right after (decode extension).
                 let cut = self.rng.range(1, chain.len());
                 self.store(&chain[..cut]);
                 self.store(&chain);
@@ -200,7 +181,6 @@ impl Lane<'_> {
         }
     }
 
-    /// Remove this lane's worker and intern a fresh one (its slot may come back reused).
     fn replace_worker(&mut self) {
         let map = std::mem::take(&mut self.map);
         // Sequenced before the removal: another lane may intern the freed slot and store under
@@ -228,16 +208,13 @@ fn scores(
 }
 
 const READERS: usize = 4;
-/// The run normally ends within seconds; past this the watchdog reports every thread's progress
-/// to the process's stderr and aborts, so a wedged run fails instead of holding a gate.
 const DEADLINE: Duration = Duration::from_secs(300);
 const PHASE_LANES: u8 = 0;
 const PHASE_READERS: u8 = 1;
 const PHASE_DONE: u8 = 2;
 
-/// Write straight to the process's stderr: the test harness holds the test thread's printed
-/// output back until the test ends (its capture sits under the print macros, not under a raw
-/// write), and a report that precedes an abort must come out before it.
+/// Write straight to stderr: the test harness holds back print-macro output until the test ends,
+/// and a report before an abort must come out first.
 fn shout(message: &str) {
     let line = format!("{message}\n");
     let _ = std::io::stderr().write_all(line.as_bytes());
@@ -264,15 +241,11 @@ fn concurrent_lanes_and_readers_end_in_the_reference_state() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(1usize);
-    // Lanes intern their workers round robin over the shards, so with two shards every
-    // other lane writes the other index and every lookup merges both.
     let index = ShardedChainIndex::new(shards, 64);
     let clock = AtomicU64::new(0);
     let stop = Arc::new(AtomicBool::new(false));
     let logs: Mutex<Vec<Logged>> = Mutex::new(Vec::new());
     let reader_lookups = Arc::new(AtomicU64::new(0));
-    // What the watchdog reports if the run overstays its deadline: steps done per lane, rounds
-    // done per reader and the phase the run is in.
     let lane_steps: Arc<Vec<AtomicU32>> = Arc::new((0..lanes).map(|_| AtomicU32::new(0)).collect());
     let reader_rounds: Arc<Vec<AtomicU64>> =
         Arc::new((0..READERS).map(|_| AtomicU64::new(0)).collect());
@@ -366,13 +339,8 @@ fn concurrent_lanes_and_readers_end_in_the_reference_state() {
                 }
             }));
         }
-        // Termination is unconditional. The lanes are finite and joined first; a panic among
-        // them is kept rather than raised here, because raising it would leave the readers
-        // running under a scope that waits for them (a lane's failed assertion then showed as
-        // a hang, its message held back by the test harness's output capture). The readers are
-        // told to stop and joined, and only then is the first panic re-raised. The log length
-        // is not a completion signal: a removal that finds nothing held logs nothing and the
-        // two-turn store logs twice.
+        // A lane panic is kept, not raised, until the readers are stopped and joined; raising it
+        // early leaves the scope waiting on the readers and shows as a hang.
         let mut first_panic = None;
         for (lane, handle) in lane_threads.into_iter().enumerate() {
             if let Err(payload) = handle.join() {

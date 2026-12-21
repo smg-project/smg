@@ -4,7 +4,6 @@ use serde_json::json;
 
 use super::*;
 
-/// A cell file that uses every word once.
 const CELL: &str = r#"
 shows: A sentence that says what the cell shows.
 gateway:
@@ -39,13 +38,11 @@ expect:
   - metric: { name: smg_worker_requests_total, labels: { worker: "${idle}" }, is: 20 }
 "#;
 
-/// The base cell's step that waits for a report the gateway reads.
 const REPORT_READ: &str = "  - until:
       report_read: { worker: busy, running: 1, waiting: { min: 5 } }
       within_ms: 2000
 ";
 
-/// A whole cell whose one send is held.
 const HELD: &str = "shows: A held send.
 workers: [{ name: a }]
 script:
@@ -56,13 +53,11 @@ expect:
   - metric: { name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }
 ";
 
-/// The cell file with one text of it replaced.
 fn edited(from: &str, to: &str) -> String {
     assert!(CELL.contains(from), "the cell file holds no `{from}`");
     CELL.replacen(from, to, 1)
 }
 
-/// The refusal of a cell file, as one line.
 fn refusal(text: &str) -> String {
     format!("{:#}", parse(text).expect_err("the cell file is refused"))
 }
@@ -201,8 +196,6 @@ expect: [{ answers: { of: one, status: 200 } }]
     };
     assert_eq!(answers.status, Statuses::Every(200));
 
-    // A body that is written is sent as written, a `null` among them: the
-    // default chat stands for a body that is not written, and for no other.
     let written = parse(&text.replace("as: one }", "as: one, body: null }")).unwrap();
     let Step::Send(send) = &written.script[0] else {
         panic!("the step is a send");
@@ -235,7 +228,6 @@ fn a_word_the_file_format_does_not_have_is_refused_by_name() {
     }
 }
 
-/// Cells written before the rename keep running.
 #[test]
 fn a_wait_on_gateway_reads_reads_as_report_read() {
     let old = parse(&edited("report_read:", "gateway_reads:")).unwrap();
@@ -336,7 +328,6 @@ fn a_name_that_nothing_defines_is_refused_where_it_stands() {
             "the placeholder `${gone}`",
         ),
         ("key-${n}", "key-${gone}", "the placeholder `${gone}`"),
-        // A request's number fills a request's own text, and no label of a metric.
         (
             "worker: \"${idle}\" }, is: 20",
             "worker: \"${n}\" }, is: 20",
@@ -398,7 +389,11 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "- received: { idle: ~ }",
             "a count, or a map of `min` and `max`",
         ),
-        (", is: 20 }", " }", "has none of `is`, `min` and `max`"),
+        (
+            ", is: 20 }",
+            " }",
+            "has none of `is`, `min`, `max` and `rose`",
+        ),
         (
             "prompt_tokens: 16000, open: true",
             "prompt_tokens: 16000, open: true, held: true",
@@ -427,7 +422,7 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
         (
             "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
             "metric: { name: smg_held }",
-            "step 2 of the script: the metric `smg_held` has none of `is`, `min` and `max`",
+            "step 2 of the script: the metric `smg_held` has none of `is`, `min`, `max` and `rose`",
         ),
         (
             "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
@@ -444,8 +439,6 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "retry-after: { min: .nan }",
             "the header `retry-after` is bound by a value that is no number",
         ),
-        // An expectation that holds of every answer: a count with no side,
-        // wherever a count stands, and a header's rule of no word.
         (
             "worker: { idle: { min: 18 } }",
             "worker: { idle: {} }",
@@ -456,7 +449,6 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "- received: { idle: {} }",
             "a count with neither `min` nor `max` holds of every number",
         ),
-        // A count of answers from none up holds of every number too.
         (
             "- received: { idle: 20 }",
             "- received: { idle: { min: 0 } }",
@@ -498,8 +490,6 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "path: \"@other.example/v1/completions\"",
             "does not begin with `/`",
         ),
-        // A header that no request can carry, by its name: such a request
-        // would never leave.
         (
             "headers: { x-key: \"key-${n}\" }",
             "headers: { \"x key\": \"key-${n}\" }",
@@ -509,8 +499,7 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
         let refusal = refusal(&edited(from, to));
         assert!(refusal.contains(said), "{to}: {refusal}");
     }
-    // And by its value, which the refusal does not repeat: it may be a
-    // credential.
+    // The refusal does not repeat a header's value, which may be a credential.
     let by_value = refusal(&edited(
         "headers: { x-key: \"key-${n}\" }",
         "headers: { authorization: \"a word kept close\\n\" }",
@@ -520,8 +509,6 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
         "{by_value}"
     );
     assert!(!by_value.contains("kept close"), "{by_value}");
-    // An entry that states no status would pass whatever the answers carry,
-    // and so would a read send that no entry reads.
     let no_status = "
 shows: A cell.
 workers: [{ name: only }]
@@ -542,10 +529,6 @@ expect: [{ answers: { of: one, one_worker: true } }, { answers: { of: two, statu
 
 #[test]
 fn a_send_to_a_worker_and_a_count_stand_behind_an_open_send_to_the_gateway() {
-    // An open send's step ends when its requests have arrived, so nothing
-    // of the gateway is on its way behind it: a worker's count tells the
-    // script's own requests, and what the script's end reads has settled.
-    // So the cell file asks for no step between them.
     let text = "
 shows: A cell.
 gateway: { args: [--log-level, debug] }
@@ -561,11 +544,8 @@ expect:
     let cell = parse(text).unwrap();
     assert_eq!((cell.script.len(), cell.expect.len()), (2, 3));
 
-    // The arrival of such requests is read off the workers' counts, where
-    // a request tried again at a second worker would count twice: the
-    // harness holds the gateway of this cell to one attempt itself. The
-    // cell may turn the retries off in the gateway's other word, and it
-    // names no attempt limit of its own, which would stand there twice.
+    // Arrival is read off the workers' counts, where a retry at a second worker would count twice,
+    // so the harness holds the gateway to one attempt.
     assert!(cell.opens_to_gateway());
     let with = |words: &str| text.replace("--log-level, debug", words);
     assert!(parse(&with("--disable-retries"))
@@ -580,15 +560,11 @@ expect:
             ),
             "{words}: {refused}"
         );
-        // A cell whose open requests go to a worker itself keeps the
-        // retries its own words name.
         let to_a_worker = with(words).replace("count: 2, open", "to: only, count: 2, open");
         assert!(!parse(&to_a_worker).unwrap().opens_to_gateway(), "{words}");
     }
 }
 
-/// The harness sets one attempt for a cell that opens requests to the
-/// gateway and its tokenizer for a cell of gRPC workers.
 #[test]
 fn the_gateway_flags_the_harness_sets_follow_the_cell() {
     let text = |wire: &str, steps: &str| {
@@ -619,8 +595,6 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
     }
 }
 
-/// What the harness sets for a cell is its alone: a word of the cell's own
-/// that sets it too is refused, on the gateway or on a worker.
 #[test]
 fn a_cell_names_nothing_that_sets_what_the_harness_sets_for_it() {
     let text = |wire: &str, gateway: &str, worker: &str| {
@@ -673,7 +647,6 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
                 "the worker `only` names in its `args` `--tokenizer`: the harness sets {tokenizer}"
             )),
         ),
-        // A flag that only begins like one, and an HTTP cell's own tokenizer.
         (grpc, "--model-alias, x", "", None),
         ("", "--model-path, /t", "--tokenizer, /t", None),
     ];
@@ -688,8 +661,6 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
 
 #[test]
 fn a_count_from_none_up_is_read_where_it_says_something() {
-    // Among a send's statuses it says that a status may be carried, and in
-    // a step that waits it says that a report was read.
     let cell = parse(
         "
 shows: A cell.
@@ -771,7 +742,6 @@ expect: [{ answers: { of: one, status: 200 } }]
         .collect();
     assert_eq!(names, ["limits/deep/one", "plans/pair", "plans/single"]);
 
-    // A cell with no spec beside it is refused; with one it is read, under its folder's name.
     let single = root.path().join("plans/single");
     let refusal = format!("{:#}", load(root.path(), &single).unwrap_err());
     assert!(
@@ -783,16 +753,11 @@ expect: [{ answers: { of: one, status: 200 } }]
     assert_eq!(loaded.name, "plans/single");
     assert_eq!(loaded.spec(), single.join(SPEC_FILE));
 
-    // A cell file that is refused is named by its path.
     fs::write(single.join(CELL_FILE), "shows: 1\nworkers: []\n").unwrap();
     let refusal = format!("{:#}", load(root.path(), &single).unwrap_err());
     assert!(refusal.contains("plans/single/cell.yaml"), "{refusal}");
 }
 
-/// A cell file that stands but is no file to read fails the search by its
-/// path: a link that leads to nothing, and a folder of that name. Left out,
-/// its cell would be missing from a run of every cell, and the run would
-/// pass.
 #[test]
 fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
     use std::os::unix::fs::symlink;
@@ -816,14 +781,10 @@ fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
         format!("the cell file {} is no file", file.display())
     );
 
-    // With the folder gone, nothing stands there: the folder holds no cell.
     fs::remove_dir(&file).unwrap();
     assert!(find(root.path()).unwrap().is_empty());
 }
 
-/// A link that leads to nothing where a cell folder could stand fails the
-/// search by its path: a run of every cell would leave out what it stands
-/// for. A link that leads to a file is no folder, and is passed over.
 #[test]
 fn a_link_to_nothing_among_the_cell_folders_fails_the_search_by_its_path() {
     use std::os::unix::fs::symlink;
@@ -844,8 +805,6 @@ fn a_link_to_nothing_among_the_cell_folders_fails_the_search_by_its_path() {
     );
 }
 
-/// A link to a folder above it would have the search find the same cells
-/// again and again: the search fails and names the folder.
 #[test]
 fn a_link_that_leads_back_up_its_own_path_fails_the_search() {
     use std::os::unix::fs::symlink;
@@ -865,7 +824,6 @@ fn a_link_that_leads_back_up_its_own_path_fails_the_search() {
         )
     );
 
-    // A link to a folder beside its path is no cycle: the search ends.
     fs::remove_file(&back).unwrap();
     symlink(&single, root.path().join("again")).unwrap();
     assert_eq!(find(root.path()).unwrap().len(), 2);
@@ -885,14 +843,11 @@ expect: [{ answers: { of: one, status: 200 } }]
     fs::write(only.join(CELL_FILE), cell_file).unwrap();
     fs::write(only.join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
 
-    // The folder is found as itself. Its cell has the folder's own name and
-    // never an empty one, which would make the run folder the cell's own.
     assert_eq!(find(&only).unwrap(), std::slice::from_ref(&only));
     assert_eq!(load(&only, &only).unwrap().name, "only-cell");
     let dotted = only.join(".");
     assert_eq!(load(&dotted, &dotted).unwrap().name, "only-cell");
 
-    // A folder outside the cells folder has no name under it.
     let refusal = format!("{:#}", load(&only.join("deeper"), &only).unwrap_err());
     assert!(refusal.contains("is not under"), "{refusal}");
 }
@@ -912,9 +867,347 @@ fn every_cell_of_the_crate_reads_and_checks() {
     }
 }
 
-/// A rule of an answer's header whose name no header can carry: no answer
-/// holds such a header, so a rule that asks for none would hold of every
-/// answer.
+fn realistic_worker_output_tokens(worker: &Worker, route: &str) -> Option<u64> {
+    if !matches!(worker.role(), Role::Single | Role::Decode) {
+        return None;
+    }
+    let mut realistic = false;
+    let mut trtllm = false;
+    let mut output_tokens = 8_u64;
+    let mut args = worker.args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--engine" => {
+                if let Some(kind) = args.next() {
+                    realistic = kind == "realistic";
+                }
+            }
+            "--grpc-wire" => {
+                if let Some(wire) = args.next() {
+                    trtllm = wire == "trtllm";
+                }
+            }
+            "--output-tokens" => {
+                if let Some(count) = args.next().and_then(|value| value.parse::<u64>().ok()) {
+                    output_tokens = count;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !realistic {
+        return None;
+    }
+    if worker.speaks_grpc() && trtllm {
+        return Some(if route == "/v1/completions" { 16 } else { 2048 });
+    }
+    Some(output_tokens)
+}
+
+fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
+    let speaks_grpc = cell.workers.iter().any(Worker::speaks_grpc);
+    let sends: BTreeMap<&str, &SendStep> = cell
+        .script
+        .iter()
+        .filter_map(|step| match step {
+            Step::Send(send) => Some((send.name.as_str(), send)),
+            _ => None,
+        })
+        .collect();
+    let mut violations = Vec::new();
+    for entry in &cell.expect {
+        let Expectation::Answers(answers) = &entry.expectation else {
+            continue;
+        };
+        let expects_ok = match (&answers.only, &answers.status) {
+            (Some(status), Statuses::Every(_)) => (200..300).contains(status),
+            (Some(status), Statuses::Counted(counts)) => {
+                (200..300).contains(status)
+                    && counts.get(status).is_none_or(|bound| bound.max != Some(0))
+            }
+            (None, Statuses::Every(status)) => (200..300).contains(status),
+            (None, Statuses::Counted(counts)) => counts
+                .iter()
+                .any(|(status, bound)| (200..300).contains(status) && bound.max != Some(0)),
+        };
+        if answers.ended_after.is_none() || !expects_ok {
+            continue;
+        }
+        let Some(send) = sends.get(answers.of.as_str()) else {
+            continue;
+        };
+        let route = send
+            .path
+            .as_deref()
+            .unwrap_or("/v1/chat/completions")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("/v1/chat/completions");
+        let fallback_tokens = match send.to.as_deref() {
+            Some(target) => cell
+                .workers
+                .iter()
+                .find(|worker| worker.name == target)
+                .and_then(|worker| realistic_worker_output_tokens(worker, route)),
+            None => cell
+                .workers
+                .iter()
+                .filter_map(|worker| realistic_worker_output_tokens(worker, route))
+                .min(),
+        };
+        let Some(fallback_tokens) = fallback_tokens else {
+            continue;
+        };
+        let Some(body) = send.body.as_ref() else {
+            continue;
+        };
+        let top_level = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| body.get(*key).and_then(Value::as_u64))
+        };
+        let body_tokens = match (speaks_grpc, route) {
+            (true, "/generate") => body
+                .get("sampling_params")
+                .and_then(|params| params.get("max_new_tokens"))
+                .and_then(Value::as_u64),
+            (true, "/v1/chat/completions") => top_level(&["max_completion_tokens", "max_tokens"]),
+            (true, "/v1/responses") => top_level(&["max_output_tokens"]),
+            (true, _) => top_level(&["max_tokens"]),
+            (false, _) => top_level(&["max_completion_tokens", "max_tokens", "max_new_tokens"]),
+        };
+        let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
+        if effective_tokens <= 1 {
+            violations.push(format!(
+                "{name}: `{}` checks `ended_after` with only {effective_tokens} output token(s)",
+                send.name
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn ended_after_on_realistic_workers_runs_a_decode_pass() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let mut violations = Vec::new();
+    for dir in find(&root).unwrap() {
+        let loaded = load(&root, &dir).unwrap_or_else(|error| panic!("{error:#}"));
+        violations.extend(ended_after_token_violations(&loaded.name, &loaded.cell));
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+
+    let inherited_one = parse(
+        "shows: Worker fallback output-tokens of 1 is caught.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("fallback", &inherited_one),
+        vec!["fallback: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let zero_ok = parse(
+        "shows: Zero-count 200 bound is excluded.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: { 200: 0, 429: 1 }, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("zero-ok", &zero_ok).is_empty());
+
+    let joined_flag = parse(
+        "shows: Invalid joined engine flag is not treated as realistic.
+workers:
+  - name: a
+    args: [--engine=realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("joined-flag", &joined_flag).is_empty());
+
+    let prefill_one_decode_default = parse(
+        "shows: Prefill worker output-tokens is ignored when decode generates eight tokens.
+workers:
+  - name: p1
+    role: prefill
+    args: [--engine, realistic, --output-tokens, \"1\"]
+  - name: d1
+    role: decode
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("pair-fallback", &prefill_one_decode_default).is_empty());
+
+    let grpc_generate_override = parse(
+        "shows: gRPC generate honors sampling_params.max_new_tokens over worker fallback.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("grpc-generate-ok", &grpc_generate_override).is_empty());
+
+    let grpc_generate_one = parse(
+        "shows: gRPC generate with sampling_params.max_new_tokens of 1 is caught.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 1 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("grpc-generate-one", &grpc_generate_one),
+        vec!["grpc-generate-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let grpc_generate_query = parse(
+        "shows: gRPC generate with a query string still honors sampling_params.max_new_tokens.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate?x=1
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("grpc-generate-query", &grpc_generate_query).is_empty());
+
+    let trtllm_generate = parse(
+        "shows: TRT-LLM supplies its own default limit instead of the worker output-tokens fallback.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, max_tokens: 2 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("trtllm-generate", &trtllm_generate).is_empty());
+
+    let grpc_chat_max_new = parse(
+        "shows: gRPC chat ignores top-level max_new_tokens and falls back to worker output-tokens.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      body: { model: mock-model, max_new_tokens: 2, messages: [{ role: user, content: hello }] }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("grpc-chat-max-new", &grpc_chat_max_new),
+        vec!["grpc-chat-max-new: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let trtllm_completions_ignored_cap = parse(
+        "shows: gRPC completions ignores max_completion_tokens so TRT-LLM uses its default of 16.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_completion_tokens: 1 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(
+        ended_after_token_violations("trtllm-completions", &trtllm_completions_ignored_cap)
+            .is_empty()
+    );
+
+    let trtllm_responses_one = parse(
+        "shows: gRPC responses reads max_output_tokens before applying the TRT-LLM default.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /v1/responses
+      body: { model: mock-model, input: hello, max_output_tokens: 1 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("trtllm-responses-one", &trtllm_responses_one),
+        vec!["trtllm-responses-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+}
+
 #[test]
 fn an_answers_header_that_no_answer_can_carry_is_refused() {
     for rule in ["{ present: false }", "\"1\""] {
@@ -929,8 +1222,6 @@ fn an_answers_header_that_no_answer_can_carry_is_refused() {
     }
 }
 
-/// A header that must be absent and is bound by a number: the bound would
-/// never be read.
 #[test]
 fn an_absent_header_bound_by_a_number_is_refused() {
     for bound in ["min: 1", "max: 15"] {
@@ -943,7 +1234,6 @@ fn an_absent_header_bound_by_a_number_is_refused() {
             "{bound}: {refused}"
         );
     }
-    // Absence alone, and a number alone, stand.
     parse(&edited(
         "retry-after: { min: 1, max: 15 }",
         "retry-after: { present: false }",
@@ -956,9 +1246,8 @@ fn an_absent_header_bound_by_a_number_is_refused() {
     .unwrap();
 }
 
-/// A worker's `args` may not name a flag the harness sets for it: the mock
-/// worker takes the last value of a flag, so the cell's would replace the
-/// harness's address, ports or listener count.
+/// The mock worker takes the last value of a flag, so the cell's would replace the harness's
+/// address, ports or listener count.
 #[test]
 fn a_workers_args_that_name_a_flag_the_harness_sets_are_refused() {
     for flag in ["--host", "--http-base-port", "--http-count", "--admin-port"] {
@@ -973,8 +1262,6 @@ fn a_workers_args_that_name_a_flag_the_harness_sets_are_refused() {
     }
 }
 
-/// A cell file over the size the harness reads whole is refused, though
-/// what it holds would parse.
 #[test]
 fn a_cell_file_over_the_size_the_harness_reads_is_refused() {
     let root = tempfile::tempdir().unwrap();
@@ -992,8 +1279,6 @@ fn a_cell_file_over_the_size_the_harness_reads_is_refused() {
     assert!(refused.contains("over 131072 bytes"), "{refused}");
 }
 
-/// A worker's `args` may not open a listener of its own or move one: its
-/// address, ports and listeners are the harness's.
 #[test]
 fn a_workers_args_that_open_or_move_a_listener_are_refused() {
     for flag in [
@@ -1014,8 +1299,6 @@ fn a_workers_args_that_open_or_move_a_listener_are_refused() {
     }
 }
 
-/// A step or an expectation that names a second kind as null is refused:
-/// the file would read as one of the two kinds alone.
 #[test]
 fn a_second_kind_written_as_null_is_refused() {
     let refused = refusal(&edited(
@@ -1030,8 +1313,6 @@ fn a_second_kind_written_as_null_is_refused() {
     assert!(refused.contains("an expectation is one of"), "{refused}");
 }
 
-/// A cell's name that is no UTF-8 is refused with its path: two such names
-/// would read as one.
 #[test]
 fn a_cell_name_that_is_no_utf8_is_refused() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
@@ -1042,8 +1323,7 @@ fn a_cell_name_that_is_no_utf8_is_refused() {
     assert!(refused.contains("is not UTF-8"), "{refused}");
 }
 
-/// A spec that is no file, a pipe here, is refused at load and does not
-/// hold the load: a pipe's open would wait for a writer.
+/// A pipe's open would wait for a writer.
 #[test]
 fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
     use std::{process::Command, sync::mpsc, thread, time::Duration};
@@ -1063,18 +1343,51 @@ fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
     assert!(refused.contains("is no file"), "{refused}");
 }
 
-/// `in_turn` reads the order of answers sent one after another: answers of
-/// a send at once come in no order, and the rule is refused there.
 #[test]
 fn in_turn_of_a_send_at_once_is_refused() {
-    let text = edited("      one_worker: true\n", "      in_turn: true\n");
+    for value in ["true", "false"] {
+        let text = edited(
+            "      one_worker: true\n",
+            &format!("      in_turn: {value}\n"),
+        );
+        assert_eq!(
+            refusal(&text),
+            "entry 1 of the expected answers: the send `burst` goes at once, so its answers are \
+             in no order for `in_turn`"
+        );
+        let one_by_one = text.replace("      at_once: true\n", "");
+        parse(&one_by_one).unwrap();
+    }
+    let null = edited("      one_worker: true\n", "      in_turn: null\n")
+        .replace("      at_once: true\n", "");
     assert_eq!(
-        refusal(&text),
-        "entry 1 of the expected answers: the send `burst` goes at once, so its answers are in \
-         no order for `in_turn`"
+        refusal(&null),
+        "entry 1 of the expected answers: `in_turn` is null: write `true` or `false`, or leave \
+         the key out"
     );
-    let one_by_one = text.replace("      at_once: true\n", "");
-    parse(&one_by_one).unwrap();
+}
+
+#[test]
+fn in_turn_false_where_turns_cannot_break_is_refused() {
+    let cell = |workers: &str, send: &str, rule: &str| {
+        format!(
+            "shows: A cell.\nworkers: {workers}\nscript:\n  - send: {{ {send} }}\nexpect:\n  \
+             - answers: {{ of: burst, status: 200, in_turn: false{rule} }}\n"
+        )
+    };
+    let two = "[{ name: a }, { name: b }]";
+    parse(&cell(two, "as: burst, count: 3", "")).unwrap();
+    let said =
+        "entry 1 of the expected answers: no order of the answers of `burst` breaks the turns";
+    for (workers, send, rule) in [
+        (two, "as: burst", ""),
+        (two, "as: burst, count: 2", ""),
+        (two, "as: burst, to: a, count: 3", ""),
+        (two, "as: burst, count: 3", ", one_worker: true"),
+        ("[{ name: a }]", "as: burst, count: 3", ""),
+    ] {
+        assert_eq!(refusal(&cell(workers, send, rule)), said);
+    }
 }
 
 #[test]
@@ -1167,14 +1480,14 @@ expect:
         );
         assert!(refused.contains(&said), "{later}: {refused}");
     }
-    let restarted = refusal(&text("  - restart: only"));
-    assert!(
-        restarted.contains(
-            "step 3 of the script: `restart` reads the worker's count and ends it, and the held \
+    for word in ["restart", "replace", "kill"] {
+        let refused = refusal(&text(&format!("  - {word}: only")));
+        let said = format!(
+            "step 3 of the script: `{word}` reads the worker's count and ends it, and the held \
              requests of step 1 may arrive at any time"
-        ),
-        "{restarted}"
-    );
+        );
+        assert!(refused.contains(&said), "{word}: {refused}");
+    }
     let counted = text("").replace("expect:\n", "expect:\n  - received: { only: 1 }\n");
     let refused = refusal(&counted);
     assert!(
@@ -1188,7 +1501,6 @@ expect:
 
 #[test]
 fn behind_a_held_send_expect_reads_only_what_a_decision_counts() {
-    // Three shapes in which a wait does not order the read at the end.
     let text = |steps: &str, read: &str| {
         format!(
             "
@@ -1258,7 +1570,7 @@ expect:
 
 #[test]
 fn behind_a_held_send_expect_reads_no_gauge_that_moves_with_time() {
-    // A gauge can fall with no request: a budget refills, a report ages.
+    // A gauge can move with no request: a budget refills, a report comes.
     for name in [
         "smg_policy_admission_rate_limit_counters",
         "smg_policy_admission_load_limit_workers",
@@ -1289,15 +1601,11 @@ expect:
     );
 }
 
-/// A leading controller and named gateways are run; a send goes `via` a
-/// gateway the cell names, and `metric.of` names a gateway, the controller or
-/// `each`.
 #[test]
 fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
     let top = "controller: { replicas: [lead] }\ngateways: [g1, g2]\nworkers:\n";
     let accepted = edited(REPORT_READ, "  - wait: { ms: 5 }\n").replacen("workers:\n", top, 1);
     parse(&accepted).unwrap();
-    // Valid `send.via` and `metric.of` across gateways, the controller and `each`.
     for (via, of) in [("g1", "g2"), ("g2", "lead"), ("g2", "each")] {
         let text = accepted
             .replacen("count: 20\n", &format!("count: 20\n      via: {via}\n"), 1)
@@ -1309,7 +1617,6 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
             );
         parse(&text).unwrap();
     }
-    // Default gateway name is `gateway`.
     parse(&edited(
         "      count: 20\n",
         "      count: 20\n      via: gateway\n",
@@ -1386,15 +1693,57 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
             top("controller: { replicas: [] }"),
             "`controller.replicas` names no replica",
         ),
-        // A null run word is told apart from a word the harness cannot run.
         (top("gateways: ~"), "`gateways` is null"),
         (top("controller:"), "`controller` is null"),
+        (top("not_under: null"), "`not_under` is null"),
+        (top("not_under: []"), "`not_under` names no spec"),
+        (
+            top("not_under: [{}]"),
+            "entry 1 of `not_under`: `not_under` entry must name `file`",
+        ),
+        (
+            top("not_under: [{ why: Only a reason. }]"),
+            "entry 1 of `not_under`: `not_under` entry must name `file`",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, mode: controller }]"),
+            "entry 1 of `not_under`: cannot combine `file` with axis keys",
+        ),
+        (
+            top("not_under: [{ file: ../other.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` must be a plain file name",
+        ),
+        (
+            top("not_under: [{ file: sub/other.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` must be a plain file name",
+        ),
+        (
+            top("not_under: [{ file: cell.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` cannot name `cell.yaml`",
+        ),
+        (
+            top("not_under: [{ file: spec.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` cannot name `spec.yaml`",
+        ),
+        (
+            top("not_under: [{ file: dup.yaml }, { file: dup.yaml }]"),
+            "entry 2 of `not_under`: `dup.yaml` is listed twice in `not_under`",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, why: \"   \" }]"),
+            "entry 1 of `not_under`: `why` says nothing",
+        ),
+        (
+            edited(REPORT_READ, "")
+                .replacen("- wait: { ms: 5 }", "- spec: { file: spec-2.yaml }", 1)
+                .replacen("workers:", "not_under: [{ file: other.yaml }]\nworkers:", 1),
+            "`not_under` cannot be combined with `spec` steps",
+        ),
     ];
     for (text, says) in refused {
         let refused = refusal(&text);
         assert!(refused.contains(says), "{says}: {refused}");
     }
-    // A held send via `g2` followed by an `until` of `g2` is accepted.
     parse(
         &held_two
             .replacen("open: true", "via: g2, open: true", 1)
@@ -1403,11 +1752,8 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
     .unwrap();
 }
 
-/// A key of the format that the harness cannot run yet is read, and refused
-/// by name where it stands, before any program starts.
 #[test]
 fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
-    // The held cell is whole: its row is refused for its controller alone.
     parse(HELD).unwrap();
     let top = |key: &str| edited("workers:\n", &format!("{key}\nworkers:\n"));
     let worker = |key: &str| edited("  - name: idle\n", &format!("  - name: idle\n    {key}\n"));
@@ -1418,7 +1764,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             condition,
         )
     };
-    let metric = |words: &str| edited("is: 20 }", &format!("is: 20, {words} }}"));
     let answers = |words: &str| {
         edited(
             "      one_worker: true\n",
@@ -1452,7 +1797,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             top("controller: { replicas: [lead], dial: ~ }"),
             "`controller.dial`",
         ),
-        // The controller, not a gateway under it, reads load and holds requests.
         (
             top("controller: { replicas: [lead] }"),
             "step 2 of the script: `until.report_read` under `controller`",
@@ -1464,6 +1808,16 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             HELD.replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
             "step 1 of the script: a held `send` under `controller`",
+        ),
+        (
+            edited(REPORT_READ, "")
+                .replacen(
+                    "- wait: { ms: 5 }",
+                    "- health: { worker: idle, serving: false }",
+                    1,
+                )
+                .replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
+            "step 2 of the script: `health` under `controller`",
         ),
         (
             edited(REPORT_READ, "")
@@ -1479,7 +1833,7 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         ),
         (
             top("not_under: [{ mode: controller, why: A reason. }]"),
-            "`not_under`",
+            "entry 1 of `not_under`: `not_under` with axis keys",
         ),
         (worker("wire: grpc"), "workers of two wires"),
         (
@@ -1491,27 +1845,39 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
                 "to: busy, count: 6, prompt_tokens: 16000",
                 "count: 6, body: {}",
             ),
-            "an open send of a `body` to a gateway of gRPC workers",
+            "an open send of a `body` without `messages` to a gateway of gRPC workers",
         ),
         (
-            worker("role: prefill"),
-            "the worker `idle`: `workers[].role`",
+            worker("role: encode"),
+            "the worker `idle`: `workers[].role` `encode`",
+        ),
+        (
+            edited("args: [--log-level, debug]", "args: [--epd-disaggregation]"),
+            "`gateway.args` `--epd-disaggregation`",
+        ),
+        (
+            edited(
+                "args: [--log-level, debug]",
+                "args: [--encode, \"http://127.0.0.1:9\"]",
+            ),
+            "`gateway.args` `--encode`",
         ),
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: openai"),
             "the worker `idle`: `workers[].provider`",
         ),
-        (step("pause: idle"), "step 3 of the script: `pause`"),
-        (step("resume: idle"), "step 3 of the script: `resume`"),
-        (step("kill: idle"), "step 3 of the script: `kill`"),
         (
-            step("kill: { process: idle, at: before-renewal }"),
-            "step 3 of the script: `kill`",
+            step("pause: idle"),
+            "step 3 of the script: `pause` of a worker",
         ),
         (
-            step("health: { worker: idle, serving: false }"),
-            "step 3 of the script: `health`",
+            step("resume: idle"),
+            "step 3 of the script: `resume` of a worker",
+        ),
+        (
+            step("kill: { process: idle, at: before-renewal }"),
+            "step 3 of the script: `kill` at a lease point",
         ),
         (
             step("reports: { worker: idle, muted: true }"),
@@ -1535,20 +1901,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited(
-                "      count: 20\n",
-                "      count: 20\n      cancel: { after_events: 40 }\n",
-            ),
-            "step 4 of the script: `send.cancel`",
-        ),
-        (
-            edited(
-                "open: true }",
-                "open: true, ends: [{ status: 503, code: policy_preempted }] }",
-            ),
-            "step 1 of the script: `send.ends`",
-        ),
-        (
             edited("at_once: true", "at_once: 512"),
             "step 4 of the script: `send.at_once` as a number",
         ),
@@ -1565,18 +1917,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             until("ended: { of: backlog, count: 2 }"),
             "step 2 of the script: `ended`",
-        ),
-        (
-            metric("since: start"),
-            "entry 3 of the expected answers: `metric.since`",
-        ),
-        (
-            metric("until: end"),
-            "entry 3 of the expected answers: `metric.until`",
-        ),
-        (
-            metric("rose: { min: 1 }"),
-            "entry 3 of the expected answers: `metric.rose`",
         ),
         (
             edited("worker: \"${idle}\" }", "policy: { not: controller } }"),
@@ -1618,9 +1958,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             received("- received: { idle: 20, fleet: 20 }"),
             "entry 2 of the expected answers: `received.fleet`",
         ),
-        // Written as `null`, a key is still written.
-        (top("not_under: null"), "`not_under`"),
-        (worker("role: ~"), "the worker `idle`: `workers[].role`"),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: ~"),
@@ -1629,26 +1966,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
-        ),
-        (
-            edited("      count: 20\n", "      count: 20\n      cancel: ~\n"),
-            "step 4 of the script: `send.cancel`",
-        ),
-        (
-            edited("open: true }", "open: true, ends: ~ }"),
-            "step 1 of the script: `send.ends`",
-        ),
-        (
-            metric("since: ~"),
-            "entry 3 of the expected answers: `metric.since`",
-        ),
-        (
-            metric("until: ~"),
-            "entry 3 of the expected answers: `metric.until`",
-        ),
-        (
-            metric("rose: ~"),
-            "entry 3 of the expected answers: `metric.rose`",
         ),
         (
             answers("stream: ~"),
@@ -1677,17 +1994,7 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
     for (text, key) in cases {
         check(text, key);
     }
-    for word in [
-        "pause",
-        "resume",
-        "kill",
-        "health",
-        "reports",
-        "load",
-        "load_rate",
-        "end_load",
-        "together",
-    ] {
+    for word in ["reports", "load", "load_rate", "end_load", "together"] {
         check(step(&format!("{word}: null")), &format!("`{word}`"));
     }
     for word in ["overloaded", "leader", "answered", "ended"] {
@@ -1696,7 +2003,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
     check(received("- peak: null"), "`peak`");
 }
 
-/// The later value would stand, and a word of the earlier one never be checked.
 #[test]
 fn a_header_or_a_label_written_twice_is_refused() {
     let headers = |rules: &str| edited("retry-after: { min: 1, max: 15 }", rules);
@@ -1760,9 +2066,474 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
 }
 
 #[test]
+fn a_cell_file_reads_mutants_and_refuses_misused_ones() {
+    let with_mutants = format!(
+        "{CELL}\nmutants:\n  - name: pick-round-robin\n    spec:\n      profiles:\n        default:\n          score: null\n          pick: round-robin\n"
+    );
+    let cell = parse(&with_mutants).unwrap();
+    assert_eq!(cell.mutants().len(), 1);
+    assert_eq!(cell.mutants()[0].name, "pick-round-robin");
+    assert_eq!(
+        cell.mutants()[0].spec["profiles"]["default"]["pick"],
+        json!("round-robin")
+    );
+    assert!(cell.mutants()[0].spec["profiles"]["default"]["score"].is_null());
+
+    let cases = [
+        ("mutants: null", "`mutants` is null"),
+        ("mutants: []", "`mutants` names no mutant"),
+        (
+            "mutants: [{ name: Bad_Name, spec: { pick: a } }]",
+            "the mutant name `Bad_Name` is not small letters, digits and dashes",
+        ),
+        (
+            "mutants: [{ name: same, spec: { a: 1 } }, { name: same, spec: { a: 2 } }]",
+            "two mutants are named `same`",
+        ),
+        (
+            "mutants: [{ name: empty, spec: {} }]",
+            "the mutant `empty`: `spec` changes nothing",
+        ),
+        (
+            "mutants: [{ name: dup, spec: { pick: a, pick: b } }]",
+            "the key `pick` is written twice",
+        ),
+        (
+            "mutants: [{ name: extra, spec: { a: 1 }, bogus: true }]",
+            "unknown field `bogus`",
+        ),
+        ("mutants: [{ name: no-spec }]", "missing field `spec`"),
+    ];
+    for (tail, expected) in cases {
+        let got = refusal(&format!("{CELL}\n{tail}\n"));
+        assert!(got.contains(expected), "{tail}: {got}");
+    }
+}
+
+#[test]
+fn answers_accepts_attempts_and_refuses_unbounded_or_shared_request_ids() {
+    let with_attempts = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    let cell = parse(&with_attempts).unwrap();
+    let Expectation::Answers(answers) = &cell.expect[0].expectation else {
+        panic!("the first expectation is of answers");
+    };
+    assert_eq!(answers.attempts, Some(Bound::exactly(1)));
+
+    let zero_attempts = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 0",
+    );
+    assert!(parse(&zero_attempts).is_ok());
+
+    let unbounded = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: { min: 0 }",
+    );
+    assert_eq!(
+        refusal(&unbounded),
+        "entry 1 of the expected answers: `attempts` holds of every count"
+    );
+
+    let shared = edited(
+        r#"headers: { x-key: "key-${n}" }"#,
+        r#"headers: { x-key: "key-${n}", x-request-id: fixed }"#,
+    )
+    .replace(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    assert!(
+        refusal(&shared).contains("sends one literal `x-request-id`"),
+        "{}",
+        refusal(&shared)
+    );
+
+    let distinct = edited(
+        r#"headers: { x-key: "key-${n}" }"#,
+        r#"headers: { x-key: "key-${n}", x-request-id: "req-${n}" }"#,
+    )
+    .replace(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    assert!(parse(&distinct).is_ok());
+}
+
+#[test]
+fn answers_attempts_refuses_duplicate_x_request_id_across_sends() {
+    for (name, yaml) in [
+        (
+            "two literal sends",
+            "
+shows: Duplicate x-request-id across sends.
+workers: [{ name: a }]
+script:
+  - send: { as: first, headers: { x-request-id: fixed } }
+  - send: { as: second, headers: { x-request-id: fixed } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+        (
+            "two templated sends",
+            r#"
+shows: Duplicate templated x-request-id across sends.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 2, headers: { x-request-id: "req-${n}" } }
+  - send: { as: second, count: 2, headers: { x-request-id: "req-${n}" } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+        (
+            "templated collides with literal",
+            r#"
+shows: Templated x-request-id collides with literal in another send.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 2, headers: { x-request-id: "req-${n}" } }
+  - send: { as: second, headers: { x-request-id: req-1 } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("x-request-id"), "{name}: {msg}");
+    }
+}
+
+#[test]
+fn answers_attempts_on_grpc_refuses_shared_or_empty_body_rid() {
+    for (name, yaml) in [
+        (
+            "single send shared literal rid",
+            "
+shows: gRPC shared rid in one send.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 2
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+",
+        ),
+        (
+            "cross-send shared rid",
+            "
+shows: gRPC shared rid across sends.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: first
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+  - send:
+      as: second
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+        (
+            "empty body rid on grpc",
+            r#"
+shows: gRPC empty rid.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      path: /generate
+      body: { model: mock-model, rid: "", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+        (
+            "rid collides with x-request-id across sends on grpc",
+            "
+shows: gRPC rid collides with another send x-request-id.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: first
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+  - send:
+      as: second
+      headers: { x-request-id: talk-1 }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("body.rid"), "{name}: {msg}");
+    }
+
+    parse(
+        r#"
+shows: gRPC distinct rids.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 2
+      path: /generate
+      body: { model: mock-model, rid: "talk-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+    )
+    .unwrap();
+    parse(
+        "
+shows: HTTP shared rid still has unique x-request-id.
+workers: [{ name: a }]
+script:
+  - send:
+      as: plain
+      count: 2
+      body: { model: mock-model, rid: talk-1, messages: [{ role: user, content: hello }] }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn answers_attempts_on_grpc_refuses_overlapping_derived_wire_ids() {
+    for (name, yaml) in [
+        (
+            "literal job vs literal job-p0",
+            "
+shows: Overlapping gRPC batch derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200 }
+",
+        ),
+        (
+            "literal job vs templated job-p${n}",
+            r#"
+shows: Overlapping templated gRPC batch derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, count: 2, headers: { x-request-id: "job-p${n}" } }
+expect:
+  - answers: { of: other, status: 200, attempts: 1 }
+  - answers: { of: batch, status: 200 }
+"#,
+        ),
+        (
+            "literal job vs literal job-prefill",
+            "
+shows: Overlapping gRPC pair derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: pair, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-prefill } }
+expect:
+  - answers: { of: pair, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200 }
+",
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("job"), "{name}: {msg}");
+    }
+
+    parse(
+        "
+shows: HTTP job and job-p0 stay distinct.
+workers: [{ name: a }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200, attempts: 1 }
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn answers_attempts_refuses_colliding_or_unverified_templates_above_expand_limit() {
+    for (name, yaml) in [
+        (
+            "cross-send collision exclusively at index 4096",
+            r#"
+shows: Two 4097-request sends colliding only at index 4096.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 4097, headers: { x-request-id: "${n}-4096" } }
+  - send: { as: second, count: 4097, headers: { x-request-id: "4096-${n}" } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+        (
+            "same-send cross-index collision exclusively at index 4096",
+            r#"
+shows: One 4097-request gRPC send colliding across indices at 4096.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 4097
+      path: /generate
+      headers: { x-request-id: "${n}-4095" }
+      body: { model: mock-model, rid: "4096-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+        (
+            "same-send cross-index collision where both indices exceed 4095",
+            r#"
+shows: One 4098-request gRPC send colliding across indices 4096 and 4097.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 4098
+      path: /generate
+      headers: { x-request-id: "${n}-4097" }
+      body: { model: mock-model, rid: "4096-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("4096"), "{name}: {msg}");
+    }
+
+    parse(
+        r#"
+shows: Disjoint small-vs-large templated sends on HTTP stay valid.
+workers: [{ name: a }]
+script:
+  - send: { as: small, count: 4, headers: { x-request-id: "a-${n}" } }
+  - send: { as: large, count: 5000, headers: { x-request-id: "b-${n}" } }
+expect:
+  - answers: { of: small, status: 200, attempts: 1 }
+  - answers: { of: large, status: 200 }
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn answers_attempts_checks_custom_request_id_headers() {
+    let err = parse(
+        "
+shows: Open and checked sends sharing a custom request-id header are refused.
+gateway:
+  args: [--request-id-headers, x-correlation-id]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: hold, open: true, headers: { x-correlation-id: alpha } }
+  - send: { as: probe, headers: { x-correlation-id: alpha } }
+expect:
+  - answers: { of: probe, status: 200, attempts: 1 }
+",
+    )
+    .expect_err("shared custom request-id header must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("alpha"), "{msg}");
+}
+
+#[test]
+fn answers_attempts_honors_harness_injected_headers_in_request_id_precedence() {
+    let err = parse(
+        "
+shows: Harness-injected content-type takes precedence over later custom request-id headers.
+gateway:
+  args: [--request-id-headers, content-type, x-correlation-id]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: hold
+      open: true
+      headers:
+        x-request-id: application/json
+        x-correlation-id: alpha
+  - send: { as: probe }
+expect:
+  - answers: { of: probe, status: 200, attempts: 1 }
+",
+    )
+    .expect_err("implicit content-type header collision must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("application/json"), "{msg}");
+}
+
+#[test]
+fn in_turn_on_a_pair_holds_request_ids_to_the_rules_of_attempts() {
+    let pair = "
+shows: A pair whose prefill turns are read from each request's receipts.
+workers:
+  - { name: p1, role: prefill, wire: grpc }
+  - { name: d1, role: decode, wire: grpc }
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, in_turn: true }
+  - answers: { of: other, status: 200 }
+";
+    let shared = "entry 1 of the expected answers: the send `batch` shares \
+                  `job-p0 (derived from `job`)` (`x-request-id`) with send `other` (`x-request-id`)";
+    assert_eq!(
+        refusal(pair),
+        format!("{shared}, so `in_turn` cannot tell their requests apart")
+    );
+    assert_eq!(
+        refusal(&pair.replace("in_turn: true", "in_turn: true, attempts: 2")),
+        format!("{shared}, so `attempts` cannot tell their requests apart")
+    );
+    // Prefill worker counts are checked in the run alone; only the run knows single-worker routes.
+    parse(&pair.replace("in_turn: true", "worker: { p1: 1 }")).unwrap();
+    // Without `in_turn: true`, or with single workers, no receipt is read.
+    parse(&pair.replace(", in_turn: true", "")).unwrap();
+    parse(
+        &pair
+            .replace("role: prefill, ", "")
+            .replace("role: decode, ", ""),
+    )
+    .unwrap();
+}
+
+#[test]
 fn membership_steps_and_joins_check_worker_lifecycle_and_mode() {
     let valid = "
-shows: A cell with join, restart and leave.
+shows: A cell with join, kill, restart, replace and leave.
 workers:
   - name: a
     joins: at-start
@@ -1772,16 +2543,61 @@ script:
   - send: { as: first }
   - join: b
   - send: { as: second, to: b, body: { prompt: \"${b}\" } }
+  - kill: b
   - restart: b
+  - state_load: { worker: b, load: { num_waiting_reqs: 1 } }
+  - kill: b
+  - replace: b
+  - send: { as: after_replace, to: b }
+  - kill: a
   - leave: a
   - send: { as: third }
 expect:
   - answers: { of: first, status: 200 }
   - answers: { of: second, status: 200 }
+  - answers: { of: after_replace, status: 200 }
   - answers: { of: third, status: 200 }
   - received: { a: 1, b: 1 }
 ";
     parse(valid).unwrap();
+
+    let valid_controller = "
+shows: Membership under controller.
+controller: { replicas: [lead] }
+workers:
+  - name: a
+  - name: b
+    joins: later
+script:
+  - join: b
+  - replace: a
+  - kill: b
+  - leave: b
+  - send: { as: s }
+expect:
+  - answers: { of: s, status: 200 }
+";
+    parse(valid_controller).unwrap();
+
+    let valid_grpc = "
+shows: Membership over gRPC.
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+    joins: later
+script:
+  - join: b
+  - replace: a
+  - kill: a
+  - restart: a
+  - leave: b
+  - send: { as: s }
+expect:
+  - answers: { of: s, status: 200 }
+";
+    parse(valid_grpc).unwrap();
 
     let cases = [
         (
@@ -1845,28 +2661,40 @@ expect:
             "step 2 of the script: the worker `b` has left",
         ),
         (
-            "shows: Later under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "`workers[].joins: later` under `controller` is not supported yet",
+            "shows: Kill twice.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { kill: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is already stopped",
         ),
         (
-            "shows: Leave under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }, { name: b }]\nscript: [{ leave: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `leave` under `controller` is not supported yet",
+            "shows: Kill before join.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ kill: b }, { join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: the worker `b` has not joined yet",
         ),
         (
-            "shows: Restart under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ restart: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` under `controller` is not supported yet",
+            "shows: Kill gateway.\nworkers: [{ name: a }]\nscript: [{ kill: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `kill` of a gateway is not supported yet",
         ),
         (
-            "shows: Later over gRPC.\nworkers: [{ name: a, wire: grpc }, { name: b, wire: grpc, joins: later }]\nscript: [{ join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "`workers[].joins: later` over gRPC is not supported yet",
+            "shows: Replace controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ replace: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `replace` of a controller replica is not supported yet",
         ),
         (
-            "shows: Leave over gRPC.\nworkers: [{ name: a, wire: grpc }, { name: b, wire: grpc }]\nscript: [{ leave: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `leave` over gRPC is not supported yet",
+            "shows: Replace gateway.\nworkers: [{ name: a }]\nscript: [{ replace: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `replace` of a gateway is not supported yet",
         ),
         (
-            "shows: Restart over gRPC.\nworkers: [{ name: a, wire: grpc }]\nscript: [{ restart: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` over gRPC is not supported yet",
+            "shows: Replace before join.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ replace: b }, { join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: the worker `b` has not joined yet",
+        ),
+        (
+            "shows: Replace after leave.\nworkers: [{ name: a }, { name: b }]\nscript: [{ leave: b }, { replace: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `b` has already left",
+        ),
+        (
+            "shows: State load after kill.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { state_load: { worker: a, load: { num_waiting_reqs: 1 } } }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is not running",
+        ),
+        (
+            "shows: Direct send after kill.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { send: { as: s, to: a } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is not running",
         ),
         (
             "shows: Null join.\nworkers: [{ name: a }]\nscript: [{ join: null }]\nexpect: [{ received: { a: 0 } }]",
@@ -1878,6 +2706,14 @@ expect:
         ),
         (
             "shows: Null restart.\nworkers: [{ name: a }]\nscript: [{ restart: null }]\nexpect: [{ received: { a: 0 } }]",
+            "a step is one of",
+        ),
+        (
+            "shows: Null replace.\nworkers: [{ name: a }]\nscript: [{ replace: null }]\nexpect: [{ received: { a: 0 } }]",
+            "a step is one of",
+        ),
+        (
+            "shows: Null kill.\nworkers: [{ name: a }]\nscript: [{ kill: null }]\nexpect: [{ received: { a: 0 } }]",
             "a step is one of",
         ),
     ];
@@ -1978,7 +2814,6 @@ expect:
     fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
     fs::write(dir.join(SPEC_FILE), b"first\n").unwrap();
     fs::write(dir.join("spec-2.yaml"), b"second\n").unwrap();
-    // Missing `bad.yaml` fails at load before anything starts.
     let missing = format!("{:#}", load(root.path(), &dir).unwrap_err());
     assert!(missing.contains("bad.yaml"), "{missing}");
 
@@ -2040,7 +2875,6 @@ fn load_refuses_a_spec_step_that_repeats_the_spec_in_force() {
         );
     }
 
-    // Returning to `spec.yaml` after an accepted edit changes the spec in force.
     write_script("  - spec: { file: spec-2.yaml }\n  - spec: { file: spec.yaml }\n");
     let loaded = load(root.path(), &dir).unwrap();
     assert_eq!(loaded.specs[SPEC_FILE], b"first\n");
@@ -2095,7 +2929,6 @@ fn load_refuses_canonical_noop_spec_edits_and_allows_malformed_refusals() {
         );
     }
 
-    // Intentionally malformed refusal fixtures stay allowed at load.
     for (file, body) in [
         ("bad-syntax.yaml", "broken: [\n"),
         (
@@ -2158,7 +2991,6 @@ fn load_normalizes_view_runtimes_alias_and_empty_optional_sections() {
         );
     }
 
-    // Specifying both `engines` and `runtimes` is a refusal fixture, not a no-op.
     fs::write(
         dir.join("both-keys.yaml"),
         "apiVersion: smg.policy/v1\nview:\n  engines: [sglang]\n  runtimes: [sglang]\nprofiles: { rr: { pick: round-robin } }\n",
@@ -2167,7 +2999,6 @@ fn load_normalizes_view_runtimes_alias_and_empty_optional_sections() {
     write_cell("both-keys.yaml", true);
     load(root.path(), &dir).unwrap_or_else(|e| panic!("both-keys.yaml should load: {e:#}"));
 
-    // An empty `view: {}` matches an omitted `view`, while an empty `profiles: {}` is refused.
     fs::write(
         dir.join(SPEC_FILE),
         b"apiVersion: smg.policy/v1\nprofiles: { rr: { pick: round-robin } }\n",
@@ -2238,8 +3069,6 @@ fn load_allows_locally_tagged_key_and_value_refusal_fixtures() {
     }
 }
 
-/// Every gateway flag the harness sets itself is refused in `gateway.args`,
-/// whether given as a single-value flag, with `=`, or as `--worker-urls`.
 #[test]
 fn a_cells_gateway_args_that_repeat_a_harness_flag_are_refused() {
     let cases = [
@@ -2296,7 +3125,6 @@ fn a_cells_gateway_args_that_repeat_a_harness_flag_are_refused() {
         let refused = refusal(&text);
         assert!(refused.contains(expected), "{args}: {refused}");
     }
-    // A flag that only begins like a harness flag stays allowed.
     let prefixed = edited(
         "args: [--log-level, debug]",
         "args: [--grand-central-answer-wait-ms, \"50\"]",
@@ -2304,9 +3132,8 @@ fn a_cells_gateway_args_that_repeat_a_harness_flag_are_refused() {
     parse(&prefixed).unwrap();
 }
 
-/// A cell's `gateway.args` cannot start with a bare word: on a standalone
-/// gateway `--worker-urls` is last before it and clap would take that word as
-/// another worker URL.
+/// On a standalone gateway `--worker-urls` is last before the cell's args, and clap would take a
+/// bare first word as another worker URL.
 #[test]
 fn a_cells_gateway_args_must_start_with_a_flag() {
     for (args, first) in [
@@ -2325,6 +3152,95 @@ fn a_cells_gateway_args_must_start_with_a_flag() {
             "`gateway.args` starts with `{first}`, not a flag: the gateway would read it as a value of the harness's last flag"
         );
         assert!(refused.contains(&expected), "{args}: {refused}");
+    }
+}
+
+#[test]
+fn not_under_accepts_neighbouring_spec_files() {
+    let text = edited(
+        "workers:",
+        "not_under:\n  - file: least-requests.yaml\n    why: Counts requests in flight rather than sessions.\n  - file: round-robin.yaml\nworkers:",
+    );
+    let cell = parse(&text).expect("`not_under` with a neighbouring spec file should parse");
+    let files: Vec<&str> = cell.not_under_files().collect();
+    assert_eq!(files, vec!["least-requests.yaml", "round-robin.yaml"]);
+    let entries = cell.not_under.flatten().expect("`not_under` entries");
+    assert_eq!(
+        entries[0].why.as_ref().and_then(Option::as_deref),
+        Some("Counts requests in flight rather than sessions.")
+    );
+    assert_eq!(entries[1].why, None);
+}
+
+#[test]
+fn not_under_specs_are_loaded_and_checked_against_spec_yaml() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("scorers/demo");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: A scorer cell.
+not_under:
+  - file: neighbor.yaml
+    why: Uses a sibling scorer.
+workers: [{ name: a }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let primary = "apiVersion: smg.policy/v1\nprofiles: { default: { score: [fewest-sessions], pick: best } }\n";
+    let neighbor = "apiVersion: smg.policy/v1\nprofiles: { default: { score: [least-requests], pick: best } }\n";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), primary).unwrap();
+    fs::write(dir.join("neighbor.yaml"), neighbor).unwrap();
+
+    let mut loaded = load(root.path(), &dir).unwrap();
+    assert_eq!(loaded.specs["neighbor.yaml"], neighbor.as_bytes());
+    assert!(loaded.files().contains(&dir.join("neighbor.yaml")));
+    loaded.check().unwrap();
+
+    loaded.specs.remove("neighbor.yaml");
+    let err = format!("{:#}", loaded.check().unwrap_err());
+    assert!(err.contains("loaded no spec file `neighbor.yaml`"), "{err}");
+
+    fs::write(dir.join("neighbor.yaml"), format!("# comment\n{primary}")).unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("matches `spec.yaml`"), "{err}");
+
+    fs::write(
+        dir.join("neighbor.yaml"),
+        "apiVersion: !bad smg.policy/v1\n",
+    )
+    .unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("not a valid YAML spec"), "{err}");
+
+    fs::remove_file(dir.join("neighbor.yaml")).unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("neighbor.yaml"), "{err}");
+}
+
+#[test]
+fn not_under_refuses_null_axis_and_why_keys() {
+    let top = |line: &str| edited("workers:", &format!("{line}\nworkers:"));
+    for (text, want) in [
+        (
+            top("not_under: [{ file: other.yaml, mode: ~ }]"),
+            "entry 1 of `not_under`: cannot combine `file` with axis keys",
+        ),
+        (
+            top("not_under: [{ mode: ~ }]"),
+            "entry 1 of `not_under`: `not_under` with axis keys is not supported yet",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, why: ~ }]"),
+            "entry 1 of `not_under`: `why` is null",
+        ),
+        (
+            top("not_under: [{ file: ~ }]"),
+            "entry 1 of `not_under`: `file` is null",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
 }
 
@@ -2411,4 +3327,759 @@ expect:
         let got = refusal(&text);
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
+}
+
+#[test]
+fn prefill_and_decode_worker_roles_are_accepted_and_validated() {
+    let valid = "
+shows: A pair cell.
+workers:
+  - name: p1
+    role: prefill
+  - name: d1
+    role: decode
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    let cell = parse(valid).unwrap();
+    assert_eq!(cell.workers[0].role, Some(Some(Role::Prefill)));
+    assert_eq!(cell.workers[1].role, Some(Some(Role::Decode)));
+
+    let explicit_single = "
+shows: Explicit single role.
+workers:
+  - name: a
+    role: single
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    assert_eq!(
+        parse(explicit_single).unwrap().workers[0].role,
+        Some(Some(Role::Single))
+    );
+
+    for (text, want) in [
+        (
+            valid.replace("role: prefill", "role: ~"),
+            "the worker `p1`: `role` is null",
+        ),
+        (
+            valid.replace("role: prefill", "role: encode"),
+            "`workers[].role` `encode` is not supported yet",
+        ),
+        (
+            valid.replace("role: prefill", "role: single"),
+            "mixes `single` with `prefill` or `decode`",
+        ),
+        (
+            valid.replace("role: decode", "role: prefill"),
+            "at least one `prefill` and at least one `decode`",
+        ),
+        (
+            valid.replace(
+                "    role: prefill",
+                "    role: prefill\n    args: [--worker-type, prefill]",
+            ),
+            "names in its `args` `--worker-type`",
+        ),
+        (
+            format!("controller: {{ replicas: [lead] }}\n{valid}"),
+            "worker roles under `controller` is not supported yet",
+        ),
+        // The harness writes no rendezvous, which a pair worker asks of every request.
+        (
+            valid.replace("{ as: one }", "{ as: one, to: p1 }"),
+            "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
+        ),
+        (
+            valid.replace("{ as: one }", "{ as: one, to: d1 }"),
+            "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn send_cancel_parses_and_refuses_where_it_does_not_apply() {
+    let cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             expect:\n  - metric: {{ name: smg_http_responses_total, min: 1 }}\n"
+        )
+    };
+    let held_cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             \x20 - until: {{ metric: {{ name: smg_policy_admission_held, is: 0 }} }}\n\
+             expect:\n  - metric: {{ name: smg_policy_admission_requests_total, labels: {{ result: held }}, is: 1 }}\n"
+        )
+    };
+    let after_ms = parse(&cell("{ as: s, open: true, cancel: { after_ms: 250 } }")).unwrap();
+    let Step::Send(send) = &after_ms.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: Some(250),
+            after_events: None,
+        }))
+    );
+
+    let held = parse(&held_cell(
+        "{ as: s, open: true, held: true, cancel: { after_ms: 500 } }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &held.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: Some(500),
+            after_events: None,
+        }))
+    );
+
+    let after_events = parse(&cell(
+        "{ as: s, open: true, body: { model: mock-model, stream: true }, cancel: { after_events: 2 } }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &after_events.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: None,
+            after_events: Some(2),
+        }))
+    );
+
+    for (text, want) in [
+        (
+            cell("{ as: s, open: true, cancel: ~ }"),
+            "step 1 of the script: `send.cancel` is null",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: {} }"),
+            "step 1 of the script: `send.cancel` states neither `after_ms` nor `after_events`",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, cancel: { after_ms: 10, after_events: 1 } }"),
+            "step 1 of the script: `send.cancel` states both `after_ms` and `after_events`",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: { after_ms: 0 } }"),
+            "step 1 of the script: `send.cancel.after_ms` is 0",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, cancel: { after_events: 0 } }"),
+            "step 1 of the script: `send.cancel.after_events` is 0",
+        ),
+        (
+            cell("{ as: s, cancel: { after_ms: 100 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, to: a, open: true, cancel: { after_ms: 100 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, to: a, open: true, body: { stream: true }, cancel: { after_events: 2 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: { after_events: 2 } }"),
+            "step 1 of the script: `send.cancel.after_events` asks for a stream",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: false }, cancel: { after_events: 2 } }"),
+            "step 1 of the script: `send.cancel.after_events` asks for a stream",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn metric_since_until_and_rose_are_validated_at_load() {
+    let valid = "
+shows: Metric marks and deltas.
+workers: [{ name: a }]
+script:
+  - mark: m1
+  - send: { as: one }
+  - mark: m2
+  - send: { as: two }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+  - metric: { name: smg_count, since: m1, rose: 2 }
+  - metric: { name: smg_count, since: m1, until: m2, rose: { min: 1, max: 2 }, is: 1 }
+  - metric: { name: smg_count, until: m2, min: 1, max: 2 }
+";
+    parse(valid).unwrap();
+
+    let held_before = "
+shows: Metric read at a mark before a held send.
+workers: [{ name: a }]
+script:
+  - send: { as: prime }
+  - mark: before-hold
+  - send: { as: q, open: true, held: true }
+  - until: { metric: { name: smg_policy_admission_held, is: 1 } }
+  - mark: after-hold
+expect:
+  - answers: { of: prime, status: 200 }
+  - metric: { name: smg_router_request_body_path_total, until: before-hold, is: 1 }
+";
+    parse(held_before).unwrap();
+
+    let ctl = "
+shows: Controller marks.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - pause: lead
+  - mark: paused
+  - resume: lead
+  - mark: running
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_count, since: paused, rose: 1 }
+  - metric: { name: smg_count, of: lead, since: running, rose: 1 }
+";
+    parse(ctl).unwrap();
+
+    let with_until_step = |words: &str| {
+        valid.replace(
+            "  - mark: m2",
+            &format!("  - until: {{ metric: {{ name: smg_count, {words} }} }}\n  - mark: m2"),
+        )
+    };
+    for (text, want) in [
+        (
+            valid.replace("since: m1, rose: 2", "since: ~, rose: 2"),
+            "`metric.since` is null",
+        ),
+        (
+            valid.replace("until: m2, min: 1", "until: ~, min: 1"),
+            "`metric.until` is null",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: ~"),
+            "`metric.rose` is null",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: {}"),
+            "has `rose` with neither `min` nor `max`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: .nan"),
+            "expects a value that is no number",
+        ),
+        (
+            valid.replace("rose: { min: 1, max: 2 }", "rose: { min: .nan, max: 2 }"),
+            "expects a value that is no number",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, is: 2"),
+            "names `since` without `rose`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "rose: 2"),
+            "names `rose` without `since`",
+        ),
+        (
+            valid.replace("until: m2, min: 1, max: 2", "until: m2"),
+            "has none of `is`, `min`, `max` and `rose`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: gone, rose: 2"),
+            "no mark is named `gone`",
+        ),
+        (
+            valid.replace("until: m2, min: 1", "until: gone, min: 1"),
+            "no mark is named `gone`",
+        ),
+        (
+            valid.replace("since: m1, until: m2", "since: m2, until: m1"),
+            "the mark `m1` stands before `m2`",
+        ),
+        (
+            valid.replace("since: m1, until: m2", "since: m1, until: m1"),
+            "`since` and `until` both name the mark `m1`",
+        ),
+        (
+            with_until_step("since: m1, rose: 1"),
+            "`metric.since` in `until` is not supported yet",
+        ),
+        (
+            with_until_step("until: m1, is: 1"),
+            "`metric.until` in `until` is not supported yet",
+        ),
+        (
+            with_until_step("rose: 1"),
+            "`metric.rose` in `until` is not supported yet",
+        ),
+        (
+            held_before.replace("until: before-hold", "until: after-hold"),
+            "at the mark `after-hold`, after step 3: name an earlier mark in `until`, or read it in an `until` step",
+        ),
+        (
+            ctl.replace("of: lead, since: running", "of: lead, since: paused"),
+            "the controller replica is not running at mark `paused`",
+        ),
+        (
+            ctl.replace(
+                "of: lead, since: running, rose: 1",
+                "of: lead, until: paused, is: 1",
+            ),
+            "the controller replica is not running at mark `paused`",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn send_ends_parses_and_refuses_where_it_does_not_apply() {
+    let cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             expect:\n  - metric: {{ name: smg_http_responses_total, min: 1 }}\n"
+        )
+    };
+    let parsed = parse(&cell(
+        "{ as: s, open: true, ends: [{ status: 503, code: policy_preempted }, { status: 429 }] }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &parsed.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.ends,
+        Some(Some(vec![
+            Ending {
+                status: 503,
+                code: Some("policy_preempted".to_string()),
+            },
+            Ending {
+                status: 429,
+                code: None,
+            },
+        ]))
+    );
+
+    let direct = parse(&cell(
+        "{ as: s, to: a, open: true, ends: [{ status: 503 }] }",
+    ))
+    .unwrap();
+    assert!(matches!(direct.script[0], Step::Send(_)));
+
+    for (text, want) in [
+        (
+            cell("{ as: s, open: true, ends: ~ }"),
+            "step 1 of the script: `send.ends` is null",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [] }"),
+            "step 1 of the script: `send.ends` names no outcome",
+        ),
+        (
+            cell("{ as: s, ends: [{ status: 503 }] }"),
+            "step 1 of the script: a send with `ends` is open",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 99 }] }"),
+            "step 1 of the script: `send.ends` names status 99",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 600 }] }"),
+            "step 1 of the script: `send.ends` names status 600",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 200 }] }"),
+            "step 1 of the script: `send.ends` names success status 200",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 503, code: \"\" }] }"),
+            "step 1 of the script: `send.ends` names an empty `code`",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn malformed_metric_names_and_empty_difference_operands_are_refused() {
+    for bad in ["jobs - errors", "jobs{} - ", "", "{} - jobs"] {
+        let text = format!(
+            "shows: Bad metric name.\nworkers: [{{ name: a }}]\nscript: [{{ mark: m1 }}]\n\
+             expect:\n  - metric: {{ name: '{bad}', since: m1, rose: 0 }}\n"
+        );
+        let got = refusal(&text);
+        assert!(
+            got.contains("is not a valid series name"),
+            "`{bad}`: got `{got}`"
+        );
+    }
+}
+
+#[test]
+fn controller_metric_rose_across_controller_restart_is_refused() {
+    let base = "
+shows: Controller restart across marks.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - mark: m1
+  - restart: lead
+  - mark: m2
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_ctl, of: lead, until: m1, is: 1 }
+  - metric: { name: smg_ctl, of: lead, since: m2, rose: 1 }
+";
+    parse(base).unwrap();
+
+    for (entry, want) in [
+        (
+            "of: lead, since: m1, rose: 1",
+            "restarted after mark `m1`: `rose` cannot span a restart",
+        ),
+        (
+            "of: lead, since: m1, until: m2, rose: 1",
+            "restarted after mark `m1`: `rose` cannot span a restart",
+        ),
+    ] {
+        let text = base.replace("of: lead, since: m2, rose: 1", entry);
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn an_open_send_of_a_chat_body_over_grpc_is_accepted() {
+    let grpc = |send: &str| {
+        format!(
+            "
+shows: Open send with body over gRPC.
+workers:
+  - name: a
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ a: 1 }}
+"
+        )
+    };
+    let chat =
+        "{ model: mock-model, n: 3, max_tokens: 4, messages: [{ role: user, content: hi }] }";
+    for send in [
+        format!("as: s, open: true, body: {chat}"),
+        format!("as: s, open: true, path: /v1/chat/completions, body: {chat}"),
+        format!("as: s, open: true, path: /v1/chat/completions?foo=1, body: {chat}"),
+    ] {
+        parse(&grpc(&send)).unwrap_or_else(|err| panic!("should accept `{send}`: {err:#}"));
+    }
+
+    let pair = |send: &str| {
+        format!(
+            "
+shows: Open send with body over disaggregated gRPC.
+workers:
+  - name: p1
+    role: prefill
+    wire: grpc
+  - name: d1
+    role: decode
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ p1: 1, d1: 1 }}
+"
+        )
+    };
+    for send in [
+        "as: s, open: true, body: { model: mock-model, messages: [{ role: user, content: hi }] }",
+        "as: s, open: true, body: { model: mock-model, n: ~, messages: [{ role: user, content: hi }] }",
+        "as: s, open: true, body: { model: mock-model, n: 1, messages: [{ role: user, content: hi }] }",
+    ] {
+        parse(&pair(send)).unwrap_or_else(|err| panic!("should accept `{send}`: {err:#}"));
+    }
+}
+
+#[test]
+fn an_open_send_of_a_single_prompt_completion_over_grpc_is_accepted() {
+    let grpc = |send: &str| {
+        format!(
+            "
+shows: Open send with single-prompt completion over gRPC.
+workers:
+  - name: a
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ a: 1 }}
+"
+        )
+    };
+    for send in [
+        "as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: hello, n: 3 }",
+        "as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [1, 2, 3] }",
+    ] {
+        parse(&grpc(send)).unwrap_or_else(|err| panic!("should accept `{send}`: {err:#}"));
+    }
+
+    let pair = |send: &str| {
+        format!(
+            "
+shows: Open send with single-prompt completion over disaggregated gRPC.
+workers:
+  - name: p1
+    role: prefill
+    wire: grpc
+  - name: d1
+    role: decode
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ p1: 1, d1: 1 }}
+"
+        )
+    };
+    for send in [
+        "as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: hello, n: 1 }",
+        "as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: hello }",
+    ] {
+        parse(&pair(send)).unwrap_or_else(|err| panic!("should accept `{send}`: {err:#}"));
+    }
+}
+
+#[test]
+fn an_open_send_of_a_batch_or_ambiguous_body_over_grpc_is_refused() {
+    let grpc = |send: &str| {
+        format!(
+            "
+shows: Open send with batch or ambiguous body over gRPC.
+workers:
+  - name: a
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ a: 1 }}
+"
+        )
+    };
+    let pair = |send: &str| {
+        format!(
+            "
+shows: Open send with multi-sample body over disaggregated gRPC.
+workers:
+  - name: p1
+    role: prefill
+    wire: grpc
+  - name: d1
+    role: decode
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ p1: 1, d1: 1 }}
+"
+        )
+    };
+    let closed = |send: &str| {
+        format!(
+            "
+shows: Closed batch send over gRPC stays accepted.
+workers:
+  - name: a
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - answers: {{ of: s, status: 200 }}
+"
+        )
+    };
+    for send in [
+        "as: s, path: /v1/completions, body: { model: mock-model, prompt: [a, b] }",
+        "as: s, path: /v1/embeddings, body: { model: mock-model, input: [a, b] }",
+    ] {
+        parse(&closed(send))
+            .unwrap_or_else(|err| panic!("closed `{send}` stays accepted: {err:#}"));
+    }
+
+    for (text, want) in [
+        (
+            grpc("as: s, open: true, body: ~"),
+            "an open send of a non-object `body` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, body: [1, 2]"),
+            "an open send of a non-object `body` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, body: hello"),
+            "an open send of a non-object `body` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, body: {}"),
+            "an open send of a `body` without `messages` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, body: { model: mock-model, messages: [] }"),
+            "an open send of a `body` without `messages` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [a, b] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions?x=1, body: { model: mock-model, prompt: [a, b] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [a] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [[1, 2], [3, 4]] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [-1, 2] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            pair("as: s, open: true, body: { model: mock-model, n: 3, messages: [{ role: user, content: hi }] }"),
+            "an open send with `n` other than 1 to disaggregated gRPC workers is not supported yet",
+        ),
+        (
+            pair("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: hi, n: 3 }"),
+            "an open send with `n` other than 1 to disaggregated gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/decisions, body: { model: mock-model, input: hi, questions: [{ name: q1 }, { name: q2 }] }"),
+            "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/responses, body: { model: mock-model, input: hi }"),
+            "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn an_open_send_on_embeddings_or_classify_over_grpc_is_refused() {
+    let want = "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet";
+    for send in [
+        "as: s, open: true, path: /v1/embeddings, body: { model: mock-model, input: hello }",
+        "as: s, open: true, path: /v1/embeddings, body: { model: mock-model, input: [1, 2, 3] }",
+        "as: s, open: true, path: /v1/embeddings, body: { model: mock-model, input: [a, b] }",
+        "as: s, open: true, path: /v1/classify, body: { model: mock-model, input: hello }",
+        "as: s, open: true, path: /v1/classify, body: { model: mock-model, input: [a, b] }",
+    ] {
+        let text = format!(
+            "shows: Refused open embed.\nworkers: [{{ name: a, wire: grpc }}]\nscript: [{{ send: {{ {send} }} }}]\nexpect: [{{ received: {{ a: 1 }} }}]\n"
+        );
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn an_open_send_on_messages_over_grpc_is_refused() {
+    let want = "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet";
+    for send in [
+        "as: s, open: true, path: /v1/messages, body: { model: mock-model, max_tokens: 0, messages: [{ role: user, content: hi }] }",
+        "as: s, open: true, path: /v1/messages, body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hi }] }",
+    ] {
+        let text = format!(
+            "shows: Refused open messages.\nworkers: [{{ name: a, wire: grpc }}]\nscript: [{{ send: {{ {send} }} }}]\nexpect: [{{ received: {{ a: 1 }} }}]\n"
+        );
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn an_open_send_on_generate_over_grpc_is_refused() {
+    let want = "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet";
+    for send in [
+        "as: s, open: true, path: /generate, body: { text: hello }",
+        "as: s, open: true, path: /generate, body: { input_ids: [1, 2, 3] }",
+        "as: s, open: true, path: /generate, body: { text: hello, sampling_params: { n: 3 } }",
+    ] {
+        let text = format!(
+            "shows: Refused open generate.\nworkers: [{{ name: a, wire: grpc }}]\nscript: [{{ send: {{ {send} }} }}]\nexpect: [{{ received: {{ a: 1 }} }}]\n"
+        );
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn send_ends_refuses_shared_request_ids_and_empty_grpc_rid() {
+    let shared = "\
+shows: A cell.
+workers: [{ name: a }]
+script:
+  - send: { as: s, open: true, count: 2, headers: { x-request-id: same }, ends: [{ status: 413 }] }
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let got = refusal(shared);
+    assert!(
+        got.contains("step 1 of the script:")
+            && got.contains("one literal `x-request-id`")
+            && got.contains("`send.ends`"),
+        "unexpected refusal: {got}"
+    );
+
+    let empty_grpc_rid = "\
+shows: A cell.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: s, open: true, count: 1, body: { model: mock-model, rid: \"\", messages: [{ role: user, content: hi }] }, ends: [{ status: 400 }] }
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let got = refusal(empty_grpc_rid);
+    assert!(
+        got.contains("step 1 of the script:")
+            && got.contains("empty `body.rid`")
+            && got.contains("`send.ends`"),
+        "unexpected refusal: {got}"
+    );
 }

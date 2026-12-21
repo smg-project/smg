@@ -1,9 +1,6 @@
-//! An `epd` canary can replace just the encode profile. Its choice must agree with the pair's.
-
 use super::{by_request::place_of, *};
 use crate::{engine::view::Header, stages::StageRegistry};
 
-/// This hard filter declares a text requirement even though it checks only the encoder ID.
 #[derive(Debug)]
 pub(super) struct RefusesFirst;
 
@@ -39,7 +36,6 @@ fn canaried(by: &str, refuses: bool) -> PolicySpec {
     spec
 }
 
-/// The host passes the pair's first decision to a later decode.
 fn built(spec: &PolicySpec) -> Engine {
     let mut catalog = StageRegistry::builtin().following_first_decisions();
     let added = catalog.filter("refuses-first", || Box::new(RefusesFirst));
@@ -48,13 +44,11 @@ fn built(spec: &PolicySpec) -> Engine {
         .expect("the document validates")
 }
 
-/// The canary's header, carried.
 pub(super) const CARRIED: [Header<'static>; 1] = [Header {
     name: 0,
     value: "on",
 }];
 
-/// Whether the pair took the canary and which encoder got the single item.
 fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u32) {
     let pick = decision.pick().expect("a pair");
     let pair = pick.targets.first().and_then(|target| target.pair);
@@ -65,7 +59,6 @@ fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u32) {
     (taken, encoder.position)
 }
 
-/// Refusing the idle encoder makes the canary's choice visible in the pick.
 fn two_encoders() -> Bed {
     let mut bed = Bed::new();
     bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 3)];
@@ -73,7 +66,6 @@ fn two_encoders() -> Bed {
     bed
 }
 
-/// The share uses the request key or, if absent, its seed. Item keys and seeds play no part.
 #[test]
 fn an_item_is_its_canarys_where_its_pair_is_by_the_requests_own_facts() {
     let engine = built(&canaried(r#""percent":50"#, true));
@@ -99,7 +91,6 @@ fn an_item_is_its_canarys_where_its_pair_is_by_the_requests_own_facts() {
     }
 }
 
-/// With items, the selected encode profile must open a prefill's class before it can pair.
 #[test]
 fn a_class_opens_by_the_encode_profile_that_decides() {
     let engine = built(&canaried(r#""header":{"name":"x-canary"}"#, true));
@@ -134,7 +125,6 @@ fn a_shed_of_the_encode_side_names_the_profile_that_decides() {
     }
 }
 
-/// Copying the base encode profile adds no new requirements to the decision, phase or model row.
 #[test]
 fn an_encode_decision_reads_its_canarys_encode_profile() {
     let reads = |refuses: bool| {

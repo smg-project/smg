@@ -1,12 +1,6 @@
-//! An arrival that may put a placed request out, in the file of tickets:
-//! where the look behind its ticket's filing has the room put one out, and
-//! what its ticket tells the room where its request takes the turn up.
-
 use super::*;
 use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
 
-/// A document whose one room has no free place and holds eight tickets at
-/// the most, under `entries`.
 fn full(entries: BandEntries) -> Spec {
     let pool = Pool {
         entries,
@@ -19,20 +13,14 @@ fn full(entries: BandEntries) -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// The bands of the arrivals that asked the room of `spec` to put a
-/// request out, in their order.
 fn seekers(spec: &Spec) -> Vec<i32> {
     spec.pool().seekers.borrow().clone()
 }
 
-/// The bands of the requests that told the room of `spec` of their turn's
-/// take-up, in their order.
 fn turns(spec: &Spec) -> Vec<i32> {
     spec.pool().turns.borrow().clone()
 }
 
-/// The request of `band` that was issued the ticket `id`, asking again
-/// with it.
 fn again(band: i32, id: u64) -> Asked<'static> {
     Asked {
         ticket: Some(id),
@@ -40,40 +28,27 @@ fn again(band: i32, id: u64) -> Asked<'static> {
     }
 }
 
-/// The ask of an arrival under entries that may put a request out, as the
-/// hold's road makes it: the file's own ask, and behind the ticket that it
-/// files the arrival's look ([`Tickets::sought`]). It answers the ticket.
 fn sought(tickets: &Tickets, asked: &Asked<'_>, spec: &Spec, now: Instant) -> u64 {
     let id = held(tickets.admit(asked, spec.pool(), spec, now));
     tickets.sought(id, spec.pool(), asked.band, now);
     id
 }
 
-/// An arrival asks its room to put a request out where its ticket stands
-/// first in its order: no ticket of its band or of a higher one waits
-/// ahead of it. It asks once, behind its filing. The file's own ask never
-/// does.
 #[test]
 fn an_arrival_whose_ticket_stands_first_asks_its_room_once() {
     let spec = full(BandEntries::NONE);
     let (tickets, now) = (Tickets::default(), Instant::now());
     sought(&tickets, &asked(-50, 1), &spec, now);
     assert_eq!(seekers(&spec), [-50], "no ticket waits: it stands first");
-    // An arrival of the band stands behind that ticket, and so does one of
-    // a lower band: the room would go to the ticket ahead.
     sought(&tickets, &asked(-50, 2), &spec, now);
     sought(&tickets, &asked(-100, 3), &spec, now);
     assert_eq!(seekers(&spec), [-50]);
-    // A higher band's ticket stands ahead of them all.
     sought(&tickets, &asked(-10, 4), &spec, now);
     assert_eq!(seekers(&spec), [-50, -10]);
     held(tickets.admit(&asked(-5, 5), spec.pool(), &spec, now));
     assert_eq!(seekers(&spec), [-50, -10], "the file's own ask asks nobody");
 }
 
-/// A ticket whose turn came between its filing and the look asks nobody:
-/// room opened for it. Its request tells the room of the take-up all the
-/// same. A number that the file holds no ticket under asks nobody either.
 #[test]
 fn a_ticket_that_waits_no_more_asks_nobody() {
     let spec = full(BandEntries::NONE);
@@ -90,11 +65,6 @@ fn a_ticket_that_waits_no_more_asks_nobody() {
     assert!(seekers(&spec).is_empty(), "the ticket left the file");
 }
 
-/// The room says what there is to do, read with no lock. Where no request
-/// stands listed that the arrival may put out, it asks for none, and its
-/// ticket tells the room of its turn all the same. Where its own request
-/// can never be listed, its ticket tells the room nothing, and it asks.
-/// Where the room says no to both, neither comes.
 #[test]
 fn an_arrival_does_what_its_room_says_there_is_to_do() {
     let spec = full(BandEntries::NONE);
@@ -102,7 +72,6 @@ fn an_arrival_does_what_its_room_says_there_is_to_do() {
     spec.pool().sought.set((true, false));
     let told = sought(&tickets, &asked(-10, 1), &spec, now);
     assert!(seekers(&spec).is_empty(), "nobody stands listed for it");
-    // A higher band's ticket stands first behind its filing.
     spec.pool().sought.set((false, true));
     let untold = sought(&tickets, &asked(-5, 2), &spec, now);
     assert_eq!(seekers(&spec), [-5], "it stands first, and asks");
@@ -119,7 +88,6 @@ fn an_arrival_does_what_its_room_says_there_is_to_do() {
     assert_eq!(turns(&spec), [-10], "the one request that may be listed");
 }
 
-/// A request asked again with its number after a take of the lead looks for nobody, yet is listed.
 #[test]
 fn a_request_asked_again_after_a_take_of_the_lead_tells_its_room_of_its_turn() {
     let entry = BandTerms {
@@ -128,7 +96,7 @@ fn a_request_asked_again_after_a_take_of_the_lead_tells_its_room_of_its_turn() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let entries = BandEntries::of([entry]).putting_out([(true, QueuePreemptible::Never)]);
     let spec = full(entries);
@@ -160,9 +128,6 @@ fn a_request_asked_again_after_a_take_of_the_lead_tells_its_room_of_its_turn() {
     assert_eq!(turns(&spec), [-100], "listed, so it can be put out");
 }
 
-/// An arrival behind a starved ticket asks nobody, whatever its band: room
-/// that opens goes to the starved ticket first. Under the threshold the
-/// lower ticket is not ahead of it, and it asks.
 #[test]
 fn an_arrival_behind_a_starved_ticket_asks_nobody() {
     let entry = BandTerms {
@@ -171,7 +136,7 @@ fn an_arrival_behind_a_starved_ticket_asks_nobody() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let spec = full(BandEntries::of([entry]));
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -188,9 +153,6 @@ fn an_arrival_behind_a_starved_ticket_asks_nobody() {
     assert_eq!(seekers(&spec), [-10], "a millisecond under the threshold");
 }
 
-/// The ticket of such an arrival tells its room where its request takes
-/// the turn up, and counts its end as any ticket does. A ticket that
-/// nobody looked for tells nothing.
 #[test]
 fn a_ticket_filed_so_tells_its_room_of_its_turns_take_up() {
     let spec = full(BandEntries::NONE);
@@ -212,9 +174,6 @@ fn a_ticket_filed_so_tells_its_room_of_its_turns_take_up() {
     assert_eq!(ends, [TicketEnd::Turn, TicketEnd::Turn]);
 }
 
-/// A turn that comes to such a ticket starved is counted as aged, and the
-/// room is told nothing of that request: the ticket keeps one word of its
-/// end.
 #[test]
 fn a_starved_turn_tells_the_room_nothing() {
     let entry = BandTerms {
@@ -223,7 +182,7 @@ fn a_starved_turn_tells_the_room_nothing() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let spec = full(BandEntries::of([entry]));
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -238,16 +197,11 @@ fn a_starved_turn_tells_the_room_nothing() {
     assert_eq!(ends, [TicketEnd::Aged]);
 }
 
-/// A turn tells the room only where its request takes it up with its part
-/// booked on that room. One that came with nothing booked, at a pool that
-/// held no worker, tells the room nothing: its request books no part there,
-/// and no arrival would free room by putting it out.
 #[test]
 fn a_turn_taken_up_with_nothing_booked_tells_the_room_nothing() {
     let spec = full(BandEntries::NONE);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let id = sought(&tickets, &asked(-50, 1), &spec, now);
-    // The pool holds no worker: the ticket's turn comes with nothing booked.
     spec.pool().unstaffed.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     let passed = tickets.admit(&again(-50, id), spec.pool(), &spec, now);
@@ -255,10 +209,6 @@ fn a_turn_taken_up_with_nothing_booked_tells_the_room_nothing() {
     assert!(turns(&spec).is_empty(), "nothing stands booked for it");
 }
 
-/// A later document may let a band's request be listed where the document
-/// that filed its ticket did not, and the other way round. A ticket that the
-/// later document keeps reads the later room's word at the apply: its
-/// request tells that room where it takes the turn up, or tells it nothing.
 #[test]
 fn a_kept_ticket_reads_the_later_documents_word_at_the_apply() {
     let before = full(BandEntries::NONE);
@@ -276,7 +226,6 @@ fn a_kept_ticket_reads_the_later_documents_word_at_the_apply() {
     );
     assert_eq!(turns(&after), [-50], "the later document says yes");
 
-    // A ticket filed under the word, kept by a document without it.
     let listed = sought(&tickets, &asked(-50, 2), &after, now);
     let last = full(BandEntries::NONE).later().later();
     last.pool().sought.set((false, false));
@@ -291,8 +240,6 @@ fn a_kept_ticket_reads_the_later_documents_word_at_the_apply() {
     assert!(turns(&last).is_empty(), "the later document says no");
 }
 
-/// An arrival lent another document than the file stands under asks no
-/// starved ticket: the push may have moved the tickets to other queues.
 #[test]
 fn an_arrival_whose_document_is_not_the_files_asks_nobody() {
     let before = full(BandEntries::NONE);
@@ -310,14 +257,8 @@ fn an_arrival_whose_document_is_not_the_files_asks_nobody() {
     assert_eq!(stands(&tickets, ahead), None, "it waits all the same");
 }
 
-/// A deferred seek claimed by an earlier `File::left` inside `let_go` or
-/// `sweep` must be dropped before releasing the file lock if a later step of
-/// the same locked pass already granted that ticket its turn.
 #[test]
 fn a_deferred_seek_turned_later_in_the_same_locked_pass_does_not_evict() {
-    // 1) `let_go` (`leave_as_given_up`): first leaving ticket claims the
-    //    deferred head while `book` loses once; second leaving ticket grants
-    //    the head its turn in the same locked pass.
     {
         let spec = full(BandEntries::NONE);
         let (tickets, now) = (Tickets::default(), Instant::now());
@@ -334,9 +275,8 @@ fn a_deferred_seek_turned_later_in_the_same_locked_pass_does_not_evict() {
         assert!(seekers(&spec).is_empty(), "deferred while unbooking");
         spec.pool().unbooking.set(false);
 
-        // Room has 1 free slot, but the first `wake` loses once (claiming
-        // `head` as deferred) before the second `left` turns `head`.
         spec.pool().free.set(1);
+        // The first booking fails, so head is handed back deferred and a later step turns it.
         spec.pool().loses.set(1);
         assert!(tickets.let_go(gateway, &spec, now));
         assert_eq!(
@@ -350,15 +290,11 @@ fn a_deferred_seek_turned_later_in_the_same_locked_pass_does_not_evict() {
         );
     }
 
-    // 2) `sweep`: a stale waiting ticket's `left` claims the deferred head
-    //    while `book` loses once, then `wake_all` in the same locked pass
-    //    grants the head its turn.
     {
         let spec = full(BandEntries::NONE);
         let (tickets, now) = (Tickets::default(), Instant::now());
         let _stale = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
 
-        // File the high-band head later so only `_stale` expires at `later`.
         let later_issue = now + Duration::from_secs(60);
         spec.pool().unbooking.set(true);
         let head = sought(&tickets, &asked(-10, 2), &spec, later_issue);
@@ -367,6 +303,7 @@ fn a_deferred_seek_turned_later_in_the_same_locked_pass_does_not_evict() {
 
         let sweep_at = now + TERMS.queue_timeout + DISPATCH_TTL;
         spec.pool().free.set(1);
+        // The first booking fails, so head is handed back deferred and a later step turns it.
         spec.pool().loses.set(1);
         tickets.sweep(&spec, sweep_at);
         assert_eq!(
@@ -381,10 +318,6 @@ fn a_deferred_seek_turned_later_in_the_same_locked_pass_does_not_evict() {
     }
 }
 
-/// In a multi-order `seek_all` pass, each deferred candidate must be
-/// revalidated under the file lock right before claiming its eviction attempt:
-/// if an earlier eviction's synchronous callback cancels, turns, or advances
-/// the document past a later candidate, that later candidate must not evict.
 #[test]
 fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_not_evict() {
     const MODEL_B: &str = "model-b";
@@ -522,7 +455,6 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         (spec, tickets, now, head_a, head_b)
     };
 
-    // (a) First eviction synchronously cancels the second order's head.
     {
         let (spec, tickets, now, head_a, head_b) = two_orders();
         let wrapped = HookRooms {
@@ -541,7 +473,6 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         );
     }
 
-    // (b) First eviction synchronously grants the second order's head its turn.
     {
         let (spec, tickets, now, head_a, head_b) = two_orders();
         let turned_other = Cell::new(0u64);
@@ -573,7 +504,6 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         );
     }
 
-    // (c) First eviction synchronously advances the applied document.
     {
         let (spec, tickets, now, _head_a, _head_b) = two_orders();
         let next = full(BandEntries::NONE).later();
@@ -593,9 +523,6 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
     }
 }
 
-/// If a later order's `refresh_unobservable` panics inside `File::wake_all`,
-/// an earlier order's `Seek::Deferred` head must remain `Deferred` (not
-/// pre-claimed) so the next `sweep` still executes its preemption attempt.
 #[test]
 fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
     const MODEL_B: &str = "model-b";
@@ -614,6 +541,10 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
 
         fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
             self.spec.room(admission, model, pools)
+        }
+
+        fn needs_unobservable_refresh(&self, _room: &Self::Room<'_>) -> bool {
+            true
         }
 
         fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
@@ -662,12 +593,10 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
     spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
     spec.0[&(ADMISSION, MODEL_B)].unbooking.set(false);
 
-    // Note: `sweep` calls `hand_owed` (2 refreshes) then `wake_all` (2 refreshes).
-    // Panic on the 4th refresh call, which is the 2nd order inside `wake_all`
-    // right after the 1st order's deferred head has been collected.
     let wrapped = PanicOnSecondRefresh {
         spec,
-        panic_on_call: Cell::new(4),
+        // Each order refreshes once in wake_all: call 2 is wake_all's second order.
+        panic_on_call: Cell::new(2),
         calls: Cell::new(0),
     };
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -686,7 +615,6 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
         .borrow()
         .is_empty());
 
-    // Subsequent sweep with panic disarmed must still execute BOTH deferred heads.
     wrapped.panic_on_call.set(0);
     tickets.sweep(&wrapped, now);
     assert_eq!(
@@ -701,10 +629,6 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
     );
 }
 
-/// If a deferred candidate fails revalidation because a higher-priority
-/// non-preempting ticket temporarily jumped ahead of it, it must stay
-/// `Seek::Deferred` rather than being permanently marked `Seek::Claimed`, so
-/// canceling the newcomer restores its unattempted preemption.
 #[test]
 fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_again() {
     const MODEL_B: &str = "model-b";
@@ -839,8 +763,6 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
     spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
     spec.0[&(ADMISSION, MODEL_B)].unbooking.set(false);
 
-    // During the first order's eviction, file a higher-priority non-preempting
-    // ticket (`-5`) ahead of the second order's deferred `-10` head.
     let newcomer = Cell::new(0u64);
     let displaced_model = Cell::new("");
     let wrapped = HookRooms {
@@ -865,8 +787,6 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         "displaced deferred head must not evict behind a higher-priority newcomer"
     );
 
-    // Cancel the higher-priority newcomer: the original `-10` head must still
-    // be `Seek::Deferred` and execute its unattempted eviction now.
     tickets.give_up(newcomer.get(), &spec, now);
     assert_eq!(
         *spec.0[&(ADMISSION, displaced)].seekers.borrow(),

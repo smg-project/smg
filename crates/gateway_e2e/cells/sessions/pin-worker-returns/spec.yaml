@@ -1,0 +1,19 @@
+# A round-robin profile over the healthy workers; the sessions rule says
+# which of a key's two pins leads once both workers are usable again.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
+profiles:
+  rr:
+    filter: [healthy]
+    pick: round-robin
+sessions:
+  sticky:
+    recovery: original
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky

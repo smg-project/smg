@@ -1,9 +1,5 @@
 use super::*;
 
-/// The encoder's copy of the prompt carries its own id, no stream, no KV
-/// transfer, one token of sampling, and one minted transfer id per media
-/// hash when the consumer has a push destination; a pull connector's copy
-/// carries an empty object.
 #[test]
 fn the_encoders_copy_of_the_prompt_mints_one_transfer_id_per_media_hash() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -43,7 +39,6 @@ fn the_encoders_copy_of_the_prompt_mints_one_transfer_id_per_media_hash() {
     assert_eq!(request.ec_transfer_params_json.as_deref(), Some("{}"));
 }
 
-/// A duplicate image retains two distinct PUSH reservations.
 fn completion(handles: &str) -> vllm::GenerateComplete {
     vllm::GenerateComplete {
         media_identity: Some(vllm::MediaIdentity {
@@ -69,7 +64,6 @@ fn completion(handles: &str) -> vllm::GenerateComplete {
     }
 }
 
-/// A request still carrying media must remain intact on failed validation.
 fn request() -> ProtoGenerateRequest {
     ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
         input: Some(vllm::generate_request::Input::Tokenized(
@@ -96,7 +90,6 @@ fn managed_rank_address() {
     assert_eq!(consumer_address(&["a".into(), "b".into()], None), None);
 }
 
-/// Missing PUSH discovery must fail before the encoder is contacted.
 #[test]
 fn mooncake_requires_a_destination() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -126,7 +119,6 @@ fn mooncake_requires_a_destination() {
     );
 }
 
-/// Malformed PULL handles must not strip the original media.
 #[test]
 fn pull_handles_are_validated_before_rewriting() {
     for handles in [
@@ -168,7 +160,6 @@ fn pull_handles_are_validated_before_rewriting() {
     );
 }
 
-/// PUSH reconstructs per-occurrence hashes without collapsing duplicate IDs.
 #[test]
 fn push_preserves_duplicate_ids_and_rejects_bad_metadata() {
     let mut params = json!({"consumer_zmq":"tcp://p:9000", "ec_items":[{"transfer_id":"one"},{"transfer_id":"two"}]});
@@ -199,10 +190,6 @@ fn push_preserves_duplicate_ids_and_rejects_bad_metadata() {
     );
 }
 
-/// The encoder's port refuses the dial under an encode call: the client's
-/// answer is that failure in the dial's own words, without the encoder's
-/// address.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_refused_dial_to_the_encoder_is_answered_without_its_address() {
     use smg_grpc_client::tokenspeed_proto as ts;
@@ -210,8 +197,8 @@ async fn a_refused_dial_to_the_encoder_is_answered_without_its_address() {
 
     // An encoder the gateway reached once and that is gone, on a port
     // that stays taken after it: the port refuses from then on.
-    let address = RefusedAddress::reserve_shared();
-    let listener = address.listen_shared();
+    let address = RefusedAddress::reserve();
+    let listener = address.listen();
     let url = format!("http://127.0.0.1:{}", address.port());
     let channel = smg_grpc_client::connect_channel(&url)
         .await
@@ -219,9 +206,7 @@ async fn a_refused_dial_to_the_encoder_is_answered_without_its_address() {
     let (connection, _) = listener.accept().await.expect("the gateway's connection");
     drop(connection);
     drop(listener);
-    // The channel's status for a failed dial is the same under any call
-    // of any client. A first call may still go out on the connection
-    // that was closed; the call after it dials.
+    // A first call may still go out on the connection that was closed; the call after it dials.
     let mut client = ts::token_speed_scheduler_client::TokenSpeedSchedulerClient::new(channel);
     let refused = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         for _ in 0..8 {
@@ -255,7 +240,6 @@ async fn a_refused_dial_to_the_encoder_is_answered_without_its_address() {
     );
 }
 
-/// Cleanup speaks the real JSON/REQ protocol and releases all TP shards.
 #[tokio::test]
 async fn dropped_push_releases_every_shard() {
     use zeromq::{Socket, SocketRecv, SocketSend};
@@ -311,9 +295,6 @@ async fn dropped_push_releases_every_shard() {
     }
 }
 
-/// The encoder's copy takes the prompt's ids and media over without copying
-/// them, and the original keeps the sampling and KV transfer params the copy
-/// replaces.
 #[test]
 fn the_encoders_copy_takes_the_ids_and_media_without_copying_them() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;

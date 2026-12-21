@@ -1,11 +1,5 @@
-//! Decide decode again under the pair's guard after sending prefill. Each target pairs
-//! that prefill with a position in the decode list supplied for this call.
-//!
-//! Walk best first. Check each decode once for readiness and admission by this call's
-//! route rule. Reuse any answers the decision obtained when checking the prompt's destination.
-//!
-//! The sent prefill is a worker object. Another registration at the same address may
-//! have different partners even though the engine would find it by the same id.
+//! The sent prefill is a worker object; another registration at the same address may have different
+//! partners even though the engine finds it by the same id.
 
 use std::{num::NonZeroU16, panic::resume_unwind, sync::Arc, time::Instant};
 
@@ -16,7 +10,7 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target, PREFILL_GONE, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
-        framework::admission::booked::Key,
+        framework::admission::booked::BookingKey,
         in_process::{
             encode::EncodeLists, hold, lists::LentList, single, InProcess, LendsLists, WorkerLists,
         },
@@ -26,30 +20,14 @@ use crate::{
     tracking::DecisionGuard,
 };
 
-/// Check only the original position. If it still holds `object`, this test misses an
-/// earlier duplicate of its id, even though the decode decision reads the earlier row.
 fn stands_at(list: LentList<'_>, place: u32, object: &Arc<dyn Worker>) -> bool {
     let held = |lent: &Arc<dyn Worker>| Arc::ptr_eq(lent, object);
     list.workers.get(place as usize).is_some_and(held)
 }
 
 impl InProcess {
-    /// Pass the pair's first decision in `held` and its original prefill object in `prefill`.
-    /// Check the turn before testing for a replacement ([`Self::prefill_replaced`]). On success
-    /// the guard holds the first sendable decode. Return its worker and any cleartext routing
-    /// key derived under the binding for this call.
-    ///
-    /// `named` identifies the profile kept by the pair, even when it was the binding's own.
-    /// `counted` identifies the key under which the host counts this request on the first
-    /// decode. Supply its fingerprint, zero for no key, or `None` to use the first decision's
-    /// key. Subtract this request from that decode's count only if this call's key matches.
-    ///
-    /// # Errors
-    ///
-    /// An out-of-turn call is refused without a decision. Propagate the decision's shed or
-    /// queue. For a pick with no sendable decode, release any issued side by name and return
-    /// [`Unplaced::NoWorkers`]. These failures leave the guard unchanged. A shed here refuses
-    /// no request and adds nothing to the refusal count in [`Self::render_series`].
+    /// Check the turn before testing for a replacement; `counted` is a key fingerprint, zero for no
+    /// key, or `None` for the first decision's key.
     pub(crate) fn decode_placed<'a>(
         held: &mut DecisionGuard<&'static Self>,
         request: &PlaceRequest<'a>,
@@ -62,10 +40,10 @@ impl InProcess {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
-        // Reuse the first call's block count. This call takes no uncached-token estimate.
+        // Reuse the first call's held tokens. This call takes no uncached-token estimate.
         let mut made = Made {
             decode_alone: true,
-            held_first: held.held_blocks(),
+            held_tokens_first: held.held_tokens(),
             ..Made::new(engine, request, &[])
         };
         let (prefills, decodes) = match request.lists {
@@ -108,11 +86,11 @@ impl InProcess {
             taken = worker.filter(sends).cloned();
             taken.is_some()
         };
-        // On a failed walk, restore any load-limit booking for the original decode.
         let stands_again = |held: &HeldDecision<'_>| {
             if let Some(key) = lease_events::booked(held.decision, held.lease) {
-                engine.decode_stands_again(key);
+                engine.decode_stands_again((held.lease.generation, key));
             }
+            engine.listings.decode_stands_again(held.lease.id.0);
         };
         let first = held.decision().trace().lifted;
         let placed = held.decode_placed_under(now, decide, walk, stands_again);
@@ -131,19 +109,17 @@ impl InProcess {
         }
     }
 
-    /// Restore the booking under the document in force.
+    /// Restore the booking in the pair's own document.
     #[cold]
     #[inline(never)]
-    fn decode_stands_again(&self, key: Key) {
-        let document = self.in_force();
+    fn decode_stands_again(&self, key: BookingKey) {
+        // A thread's kept document can trail the cell between an apply's two stores, and the
+        // pair's booking may stand in the newer one.
+        let document = self.document.load_full();
         hold::decode_stands_again(self.under(&document), key);
     }
 
-    /// Match the engine's id lookup, taking the first row when duplicates prevent an indexed
-    /// lookup. Reading the records may build them, so stay inside the engine's catch.
-    /// Let the engine handle a moved object or absent id. A different object under that id
-    /// gets the controller's prefill-side `prefill-gone` treatment under the current spec.
-    /// Run no stage and issue no side, so the pair keeps its original decode.
+    /// Reading the records may build them, so stay inside the engine's catch.
     #[cold]
     #[inline(never)]
     fn prefill_replaced(
@@ -157,9 +133,8 @@ impl InProcess {
         let own = self.under(&document);
         self.caught(|| {
             let records = own.members_of(list).records(&own.document.spec, &own.clock);
-            let named = records.place_of(first.id).map(|place| place as usize);
-            let place = named.or_else(|| records.ids().iter().position(|&id| id == first.id));
-            let lent = place.and_then(|place| list.workers.get(place));
+            let place = records.held_place(first.id, first.position);
+            let lent = place.and_then(|place| list.workers.get(place as usize));
             if lent.is_none_or(|lent| Arc::ptr_eq(lent, sent)) {
                 return Ok(None);
             }
@@ -170,11 +145,6 @@ impl InProcess {
         })
     }
 
-    /// Read the current document once. Use the document it holds for the kept profile under
-    /// this call's binding, regardless of which document placed the pair. The current document
-    /// decides if no binding takes the request, overrides are locked or both sides already
-    /// use that profile. An `override: allowed` binding that cannot take the name declines
-    /// under `PROFILE_OVERRIDE`.
     fn decode_named(
         &self,
         named: NonZeroU16,
@@ -186,8 +156,6 @@ impl InProcess {
         let document = self.in_force();
         let engine = document.spec.engine();
         let binding = match engine.binding_position(request.model, request.phase()) {
-            // When the model alone cannot select a binding, match this request's facts
-            // only if the document allows overrides somewhere.
             None if engine.names_any() && engine.matches_requests() => {
                 self.taker_by(&document, maker)?
             }

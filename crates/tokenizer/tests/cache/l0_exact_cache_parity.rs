@@ -1,14 +1,3 @@
-//! Opt-in: the L0 exact-match cache against the plain encode on recorded
-//! render prompts. `SMG_L0_PARITY_DIRS` lists `<name>=<tokenizer directory>`
-//! pairs (comma-separated), `SMG_L0_PARITY_ROOT` the fixtures root holding
-//! `<name>/render/*.jsonl` with a `reference.text` field per line, and
-//! `SMG_L0_PARITY_CASES` the prompts per vocabulary (default 300, spread over
-//! the files). Every prompt is encoded with the cache off, cold with it on (a
-//! miss that fills it), warm (a hit) and as a near twin (its last character
-//! changed: a miss that must not return the prompt's ids), under both
-//! `add_special_tokens` values, and every result is compared id for id with
-//! the inner tokenizer's plain encode. Without the environment the test
-//! passes without running.
 #![expect(
     clippy::print_stdout,
     reason = "an opt-in parity run reports per vocabulary"
@@ -26,8 +15,6 @@ const DIRS_ENV: &str = "SMG_L0_PARITY_DIRS";
 const ROOT_ENV: &str = "SMG_L0_PARITY_ROOT";
 const CASES_ENV: &str = "SMG_L0_PARITY_CASES";
 
-/// The prompt with its last character replaced: the same length (for a
-/// one-byte character) and the same text up to the end.
 fn near_twin(text: &str) -> String {
     let mut twin: String = text.chars().take(text.chars().count() - 1).collect();
     twin.push(if text.ends_with('\n') { ' ' } else { '\n' });
@@ -118,7 +105,6 @@ fn the_l0_exact_match_cache_matches_the_plain_encode_on_render_prompts() {
                 }
             }
             if let Some(stats) = on.cache_stats() {
-                // Every warm encode hit; a prompt recorded twice hits cold too.
                 assert!(
                     stats.hits >= 2 * texts.len() as u64,
                     "{name}: {} hits for {} prompts",
@@ -139,9 +125,6 @@ fn the_l0_exact_match_cache_matches_the_plain_encode_on_render_prompts() {
     println!(
         "L0-PARITY-TOTAL vocabularies {vocabularies} compared {compared} mismatches {mismatches} l0 hits {hits} misses {misses}"
     );
-    // The variable is set: something must have been compared, or the run
-    // would pass having checked nothing (a vocabulary that does not load, a
-    // wrong root, a missing render directory).
     assert!(
         vocabularies > 0 && compared > 0,
         "{DIRS_ENV} is set but no vocabulary produced prompts to compare"

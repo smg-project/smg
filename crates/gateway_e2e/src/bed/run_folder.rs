@@ -1,6 +1,3 @@
-//! The run folder of a cell: where its programs' logs and its spec's copy
-//! are written, and only once the harness owns it.
-
 use std::{
     fs,
     io::{self, ErrorKind},
@@ -11,22 +8,11 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::files;
 
-/// The file that marks a run folder as one the harness made.
 pub(crate) const RUN_MARKER: &str = ".gateway-e2e-run";
-/// The one line the marker file holds.
 const RUN_MARKER_TEXT: &str =
     "a run folder of gateway-e2e: each run removes and writes its files\n";
-/// Maximum size of a `<name>.pid` file read when checking for live survivors.
 const PID_FILE_BYTES: u64 = 64;
 
-/// Makes sure the harness owns the run folder `dir` before it removes or
-/// writes any file there. The harness owns a folder it makes here, an
-/// empty folder, and a folder that holds the marker file `RUN_MARKER` as a
-/// plain file, which an earlier run wrote. It writes the marker into a
-/// folder it made or found empty. Any other folder is refused, whatever
-/// path leads to it: a cell's folder, a folder a link leads to, or a mount
-/// of either holds files and no marker. A reused folder is also refused
-/// while any `.pid` file there names a live process.
 pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
     let marker = dir.join(RUN_MARKER);
     let refused = || {
@@ -61,8 +47,6 @@ pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
     files::publish(&marker, RUN_MARKER_TEXT.as_bytes())
 }
 
-/// Removes `path` only after verifying that any regular `.pid` file standing
-/// there names no live process. Symlinks are unlinked without following them.
 pub(crate) fn clear_stale_pid(path: &Path) -> Result<()> {
     ensure_pid_not_live(path)?;
     files::make_way(path)

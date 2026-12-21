@@ -1,5 +1,3 @@
-//! The contract between the gateway and a router for a third-party provider.
-
 use std::{any::Any, fmt::Debug, future::Future, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
@@ -18,13 +16,11 @@ use openai_protocol::{
 
 use crate::{error, tenant::TenantRequestMeta, ExternalContext};
 
-/// A router that fronts a third-party provider. Implement only the
-/// endpoints the provider serves; the rest answer 501.
+/// A router that fronts a third-party provider; endpoints it does not implement answer 501.
 #[async_trait]
 pub trait ExternalRouter: Send + Sync + Debug {
     fn as_any(&self) -> &dyn Any;
 
-    /// The name reported as the router type.
     fn router_type(&self) -> &'static str;
 
     async fn health_generate(&self, _req: Request<Body>) -> Response {
@@ -142,31 +138,22 @@ pub trait ExternalRouter: Send + Sync + Debug {
 pub type BuildFuture =
     Pin<Box<dyn Future<Output = Result<Arc<dyn ExternalRouter>, String>> + Send>>;
 
-/// How the gateway knows one external router: its identity, the providers it
-/// takes, whether this build carries it, and how to build it.
+/// How the gateway knows one external router: its identity, the providers it takes, whether this
+/// build carries it, and how to build it.
 #[derive(Debug, Clone, Copy)]
 pub struct ExternalRouterSpec {
-    /// The id the gateway registers the router under.
     pub router_id: &'static str,
-    /// The `--backend` / routing-mode name that selects this router alone.
     pub backend: &'static str,
-    /// Human name for logs and messages.
     pub label: &'static str,
-    /// The gateway Cargo feature that compiles the router in.
     pub feature: &'static str,
-    /// Whether the router takes workers of a provider.
     pub serves: fn(&ProviderType) -> bool,
-    /// Whether the router takes external workers that name no provider.
     pub fallback: bool,
-    /// Whether this build carries the router.
     pub compiled: bool,
-    /// Build the router. On a build without it, the error names the feature.
     pub build: fn(ExternalContext) -> BuildFuture,
 }
 
 impl ExternalRouterSpec {
-    /// Whether the router takes a worker of `provider` (`None`: an external
-    /// worker that names no provider).
+    /// `None`: an external worker that names no provider.
     pub fn takes(&self, provider: Option<&ProviderType>) -> bool {
         match provider {
             Some(provider) => (self.serves)(provider),
@@ -174,7 +161,12 @@ impl ExternalRouterSpec {
         }
     }
 
-    /// Why a build without this router cannot serve it.
+    /// Whether this router may accept a [`ProviderType::Custom`] worker.
+    pub fn may_take_custom_provider(&self) -> bool {
+        !matches!(self.router_id, ids::ANTHROPIC | ids::GEMINI)
+    }
+
+    /// The error message saying this build lacks the router and which Cargo feature adds it.
     pub fn not_compiled(&self) -> String {
         format!(
             "{} routing is not compiled into this build; rebuild with the `{}` Cargo feature",
@@ -190,9 +182,7 @@ pub mod ids {
     pub const GEMINI: &str = "http-gemini";
 }
 
-/// The built-in routers, known whether or not this build carries them, so
-/// admission and dispatch resolve a provider the same way and a missing
-/// router can be named.
+/// The specs of the built-in routers, whether or not this build carries them.
 pub mod known {
     use openai_protocol::worker::ProviderType;
 
@@ -204,8 +194,8 @@ pub mod known {
     #[cfg(feature = "openai")]
     use crate::openai::OpenAIRouter;
 
-    /// The OpenAI-compatible router: OpenAI, xAI and custom providers, and
-    /// the fallback for external workers that name no provider.
+    /// The OpenAI-compatible router: OpenAI, xAI and custom providers, and the fallback for
+    /// external workers that name no provider.
     pub const OPENAI: ExternalRouterSpec = ExternalRouterSpec {
         router_id: ids::OPENAI,
         backend: "openai",
@@ -318,9 +308,8 @@ pub fn spec_for_backend(backend: &str) -> Option<ExternalRouterSpec> {
     known::all().into_iter().find(|s| s.backend == backend)
 }
 
-/// The router among `specs` that takes workers of `provider`: a router that
-/// names the provider beats the fallback, so a provider-specific router can
-/// coexist with the OpenAI-compatible one taking every custom provider.
+/// A router that names the provider beats the fallback, so a provider-specific router can coexist
+/// with the OpenAI-compatible one.
 pub fn home_among(
     specs: &[ExternalRouterSpec],
     provider: Option<&ProviderType>,

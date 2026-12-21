@@ -3,7 +3,7 @@ generation: 1
 view:
   headers: []
   boundaries: []
-  max_block_hashes: 256
+  max_block_hashes: 4096
   routing_key:
     sources: [{ header: x-smg-routing-key }]
 profiles:

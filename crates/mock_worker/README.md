@@ -22,7 +22,14 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`)
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); with
+  `stream_options.include_usage: true`, chat and text completion streams (and
+  realistic or scripted `/generate`, but not canned `/generate`'s native
+  `meta_info` frame or a prefill worker's prompt-side answer) append a final
+  chunk with empty `choices` and `usage` before `[DONE]` (matching the
+  non-streaming counts, including `prompt_tokens_details.cached_tokens` in
+  realistic mode), and realistic responses carry the per-request `id` recorded
+  by `GET /admin/requests`
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
@@ -278,7 +285,13 @@ mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
 and gRPC workers, which bind and are dialed, each rank dials the frontend's
 handshake address, registers, takes `EngineCoreRequest`s and pushes
 `EngineCoreOutputs` with the engine's load as `scheduler_stats`; the admin API
-sees it as worker `zmq:<index>`. `--zmq-step-ms <ms>` has the ranks send an
+sees it as worker `zmq:<index>`. In its handshake ready response, each rank
+states its own engine limits (`max_model_len` from `--context-length`,
+`max_num_seqs` from `--max-running`, `block_size` from `--block-size`,
+`max_num_batched_tokens` from `--max-batched-tokens`, `kv_cache_size_tokens`
+from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
+`num_gpu_blocks` from the engine's block pool, or `0` when KV capacity is `0`),
+in both canned and realistic modes. `--zmq-step-ms <ms>` has the ranks send an
 engine's steps: one message per period carrying the next token of every
 running request (a request that produced faster than the period waits its
 turn, one output per step), instead of one message per token;
@@ -318,10 +331,11 @@ experiments against it transfer to engines:
 
 - **pass loop** — every pass has a token budget (`--max-batched-tokens`, 8192)
   and a sequence cap (`--max-running`, 256). Running requests go first, each
-  taking one decode token or a prefill chunk; then the queue is admitted FCFS
-  while budget and KV room remain. A queued request whose client has gone (its
-  stream closed with no abort) leaves the queue at the next pass, without a
-  prefill, as a running one does. With `--prefill-first true` (SGLang) a pass
+  taking one decode token or a prefill chunk; then, unless a running request
+  was preempted in this pass (matching vLLM's scheduler), the queue is admitted
+  FCFS while budget and KV room remain. A queued request whose client has gone
+  (its stream closed with no abort) leaves the queue at the next pass, without
+  a prefill, as a running one does. With `--prefill-first true` (SGLang) a pass
   that contains prefill runs prefill only.
 - **block-level KV pool** — `--kv-blocks`/`--kv-tokens` physical blocks of
   `--block-size` tokens, keyed by content hash with reference counts; idle
@@ -347,7 +361,13 @@ experiments against it transfer to engines:
   tokens `T` of the pass, decode `max(1, 5.74 + 54.01·u − 25.74·u²)` ms over
   the KV utilisation `u` of the decoding requests; a pass lasts prefill plus
   decode (plus any restore from the shared KV tier, below), and the first
-  token of a prefill adds no decode time.
+  token of a prefill adds no decode time. Within a busy period each pass ends
+  at an absolute monotonic deadline advanced by its modelled duration, so the
+  time the mock spends stepping, delivering and waking does not add to the
+  model. The deadline restarts from the clock after idle periods, pauses,
+  cold-shape holds, or a lag past 50 ms (or past one pass after stepping)
+  without catching up, and any pass already at or past its deadline yields to
+  the runtime instead of sleeping.
   `--timing linear` is the simpler model: prefill at `--prefill-tps` tokens/s,
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
@@ -427,8 +447,9 @@ cargo run --release -p mock-worker -- \
 ```
 
 `--timing fit:<path>` replaces the uncalibrated polynomials with a hardware
-calibration the GPU harness writes. Prefill comes either from a measured
-point table (`prefill_table_ms: [[tokens, ms], ...]`, or the harness's
+calibration written by the [`calibrate`](#calibrating-timing) binary (or any
+JSON in the same layout). Prefill comes either from a measured
+point table (`prefill_table_ms: [[tokens, ms], ...]`, or the map form
 `prefill_points_ms: {"<tokens>": {"median_ms": ..}}`), interpolated linearly
 and extrapolated with the last slope, together with a pass-total form for
 batched prefills (`prefill_pass_ms: {"intercept_ms", "ms_per_token"}`, from a
@@ -1234,7 +1255,9 @@ distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
 hit-over-oracle, per-worker request and uncached-token counts, balance) and
-`requests.csv` with one row per request.
+`requests.csv` with one row per request (ending with `trace_row`, the 0-based
+index in the trace file including `--skip`, while `row` stays the 0-based index
+inside the replayed window used by `--warmup`).
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \
@@ -1276,6 +1299,55 @@ python3 scripts/multiturn_trace.py --out trace.jsonl --duration-s 480 --sessions
 replay --trace trace.jsonl --words-per-block 64 --max-output 200 --speedup 1 --limit 0 ...
 ```
 
+### Comparing two runs (`fidelity`)
+
+The `fidelity` binary (`cargo run --release -p mock-worker --bin fidelity`)
+compares two `replay` output folders (`--reference <dir>` against
+`--candidate <dir>`) by joining their `requests.csv` files on `row` (and
+validating `trace_row`, `trace_ts_ms` and `trace_input_length` equality when
+present so runs from different traces or `--skip` windows fail with exit `2`)
+and printing one `RESULT metric=<name> value=<number> unit=<unit> noise=<number|na>`
+line per measure on stdout (row counts, dropped rows, comparability warnings
+and gate failures go to stderr):
+
+```bash
+fidelity --reference ref-out/ --candidate cand-out/ \
+  --reference-repeat ref2-out/ \
+  --max ttft_p50_rel_err=15 --max cached_tokens_mae_share=0.05
+```
+
+- **Timing** (unit `pct`, over joined rows with `status=ok` on both sides and
+  non-empty cells): `ttft_p50_rel_err`, `ttft_p90_rel_err`, `ttft_p99_rel_err`,
+  `ttft_mape`, `itl_mean_p50_rel_err`, `itl_mean_p90_rel_err`,
+  `itl_mean_p99_rel_err`, `itl_mean_mape`, `latency_p50_rel_err`,
+  `latency_p90_rel_err`, `latency_p99_rel_err`, `latency_mape`. Percentile
+  relative errors keep their sign, `(cand - ref) / ref * 100` (positive:
+  candidate is slower than reference; negative: faster); `*_mape` is the mean of
+  absolute per-row percentage errors (printing `na` if any row pairs a zero
+  reference timing with a non-zero candidate timing).
+- **Cache** (unit `ratio`, over both-ok joined rows): `cached_tokens_mae_share`
+  (mean `|cand - ref| / ref_prompt_tokens`) and `prefix_reuse_diff`
+  (`|cand_reuse - ref_reuse|` over aggregate `sum(cached) / sum(prompt)`).
+- **Mismatch** (unit `ratio`, `0` is full agreement): `prompt_tokens_mismatch`
+  and `completion_tokens_mismatch` (share of both-ok joined rows with differing
+  counts; `prompt_tokens=0` on an `ok` row counts as missing, and any prompt
+  mismatch or missing count warns on stderr for both candidate and repeat
+  because timing comparisons are then unsound), and `status_mismatch` (share of
+  all joined rows disagreeing on `status == "ok"` vs failure).
+- **Noise floor**: `--reference-repeat <dir>` runs the same measures between
+  the reference and its repeat, scoping each measure to the exact rows that
+  measure used on `--candidate` (printing `noise=na` for a measure if the
+  repeat is missing, failed, or left empty any of those rows, or when omitted)
+  and prints their absolute values as `noise=`. Every measure is zero at
+  perfection, so a candidate with `|value| <= noise` is within run-to-run
+  variance and not a real fidelity gap; investigate measures clearly above
+  `noise`.
+- **Exit codes**: `--max <metric>=<value>` (repeatable) bounds `|value|` and
+  exits `1` after printing every `RESULT` line if any named measure exceeds its
+  bound or is `na`. An unknown metric name, unreadable/malformed CSV, empty
+  join, or mismatched `trace_row`/`trace_ts_ms`/`trace_input_length` across
+  joined rows exits `2`.
+
 ### Long runs
 
 For a run of hours, keep one gateway and one fleet up and start the replayer
@@ -1286,3 +1358,30 @@ pause and resume, a cache reset) and sampling the gateway's `/metrics` once a
 minute. The memory reading that matters is the gateway allocator's live bytes
 at idle, hour over hour; its RSS shows how much the allocator keeps, not what
 is live.
+
+## Calibrating timing
+
+The `calibrate` binary (`cargo run --release -p mock-worker --bin calibrate`)
+measures an OpenAI-compatible streaming endpoint and writes a calibration JSON
+that `mock-worker --engine realistic --timing fit:<path>` loads. For each
+length in `--lengths`, it sends `--repeats` sequential streaming requests with
+unique prompts (no prefix hit) and `max_tokens` set from `--answer-tokens`
+(default `8`), recording the endpoint's reported uncached prompt tokens
+(`prompt_tokens - cached_tokens` from `usage`, falling back to the requested
+length with a stderr note when a stream carries no `usage`) and median TTFT into
+`prefill_table_ms`, together with `prefill_answer_tokens`, the default decode
+polynomial (and `--kv-capacity-tokens` when given). Asking for several
+output tokens instead of one avoids measuring the slower first-token path some
+engines take on single-token requests, while still timing only the first token
+and draining each stream before starting the next. `--answer-tokens` accepts
+any positive integer (for example `1` to reproduce single-token probing) and
+refuses `0`. For a model whose first generated token is hidden (for example a
+reasoning parser dropping an opening `<think>`), pass `--answer-tokens 1` or
+`--chat-template-kwargs '{"enable_thinking":false}'`.
+
+```bash
+target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
+  --lengths 128,512,1024,4096 --repeats 3 --out /tmp/calibration.json
+target/release/mock-worker --engine realistic --http-base-port 9001 --http-count 1 \
+  --timing fit:/tmp/calibration.json
+```

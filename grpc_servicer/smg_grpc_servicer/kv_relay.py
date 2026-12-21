@@ -63,6 +63,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -1048,6 +1049,7 @@ async def relay(
     hash_check: str | None = None,
     on_counts: Callable[[Counts], Awaitable[None] | None] | None = None,
     load_source: LoadSource | None = None,
+    load_records_before_first_batch: bool = False,
     load_tick: float = LOAD_TICK,
     heartbeat_interval: float = HEARTBEAT_INTERVAL,
     heartbeat_backoff: float = HEARTBEAT_BACKOFF,
@@ -1063,8 +1065,9 @@ async def relay(
     ``load_source`` (the servicer's ``GetLoads`` figures as a record, see
     :mod:`smg_grpc_servicer.load_record`) puts the engine's load on every
     batch and sends ``load_only`` batches while no batch flows, at the
-    intervals given; without it the stream carries cache events only and the
-    gateway keeps polling the worker.
+    intervals given (including sequence-0 batches before the first event when
+    ``load_records_before_first_batch`` is set); without it the stream carries
+    cache events only.
     """
     import zmq
     import zmq.asyncio
@@ -1094,6 +1097,8 @@ async def relay(
         load_tick=load_tick,
         heartbeat_interval=heartbeat_interval,
         heartbeat_backoff=heartbeat_backoff,
+        records_before_first_batch=load_records_before_first_batch,
+        ranks=[source.rank for source in sources],
     )
     poll_timeout = poll_timeout_for(recorder, recv_timeout)
 
@@ -1135,12 +1140,15 @@ async def relay(
         await context.send_initial_metadata(())
         sent_headers = True
 
+        next_tick = time.monotonic() + poll_timeout
         while not context.cancelled():
             ready = await poller.poll(timeout=int(poll_timeout * 1000))
-            if not ready and recorder is not None:
-                heartbeat = recorder.heartbeat()
-                if heartbeat is not None:
+            if recorder is not None and (not ready or time.monotonic() >= next_tick):
+                for heartbeat in recorder.heartbeats():
                     yield heartbeat
+                    if context.cancelled():
+                        return
+                next_tick = time.monotonic() + recorder.load_tick
             for socket, _ in ready:
                 stream = streams[socket]
                 frames = await socket.recv_multipart()

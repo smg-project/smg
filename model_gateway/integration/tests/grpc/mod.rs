@@ -1,8 +1,3 @@
-//! gRPC router integration tests, and the helpers they share: the model
-//! output cut into tokens, the awaited body of a routed request, the JSON
-//! payloads of an SSE body, one mock worker on a wire, and a regular router
-//! over it.
-
 use std::time::Duration;
 
 use axum::{body::to_bytes, http::StatusCode, response::Response};
@@ -37,7 +32,6 @@ mod return_prompt_text_test;
 mod tenant_rate_limiting_grpc_test;
 mod tool_choice_none_renders_the_tools;
 
-/// Model output as tokens: each `<|...|>` alone, other text four characters at a time.
 fn tokens(output: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut rest = output;
@@ -56,7 +50,6 @@ fn tokens(output: &str) -> Vec<String> {
     tokens
 }
 
-/// The body of a routed request answered within 30 s with status 200.
 #[expect(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
 async fn read(response: impl std::future::Future<Output = Response>) -> String {
     let response = timeout(Duration::from_secs(30), response)
@@ -69,8 +62,6 @@ async fn read(response: impl std::future::Future<Output = Response>) -> String {
     body
 }
 
-/// The port of one mock worker that serves `model` on `wire` and answers
-/// with no delay.
 async fn mock_worker_on(wire: SchedulerWire, model: &str) -> u16 {
     serve_mock_worker_with(|port| Config {
         http_count: 0,
@@ -86,8 +77,6 @@ async fn mock_worker_on(wire: SchedulerWire, model: &str) -> u16 {
     .await
 }
 
-/// A gRPC router on the regular route over one [`mock_worker_on`] that
-/// serves `model` on `wire`.
 async fn router_over_mock_worker(
     wire: SchedulerWire,
     runtime: RuntimeType,
@@ -102,7 +91,6 @@ async fn router_over_mock_worker(
     build_grpc_router(config, model, workers).await
 }
 
-/// JSON payloads of an SSE body.
 #[expect(clippy::unwrap_used, reason = "test helper")]
 fn events(body: &str) -> Vec<Value> {
     body.lines()

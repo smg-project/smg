@@ -1,5 +1,3 @@
-//! Each workflow runs on an engine typed for its data.
-
 use std::{sync::Arc, time::Duration};
 
 use wfaas::{EventSubscriber, InMemoryStore, WorkflowEngine};
@@ -41,7 +39,6 @@ pub type WasmRemovalEngine =
 
 #[derive(Clone, Debug)]
 pub struct WorkflowEngines {
-    /// Engine for unified worker registration workflows (local + external)
     pub worker_registration: Arc<WorkerRegistrationEngine>,
     pub worker_removal: Arc<WorkerRemovalEngine>,
     pub worker_update: Arc<WorkerUpdateEngine>,

@@ -10,23 +10,29 @@ use tokio::time::timeout;
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
-use crate::{
-    kv_state::CHUNK_BLOCKS,
-    kv_wire::WireBatch,
-    testing::{self, captured_logs},
-};
+use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
-/// A state the relay reads loads from: one rank's fixed record and a
-/// fresh engine link (nothing reported yet).
+mod slow_subscriber;
+
 struct FixedLoads {
     rank: i32,
     record: common::EngineLoad,
+    sampled_at: Instant,
     engine: EngineLink,
 }
 
 impl RankLoads for FixedLoads {
-    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)> {
-        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| (self.record.clone(), true))
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Sample)> {
+        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| {
+            (
+                self.record.clone(),
+                Some(crate::load_report::ReportedSample {
+                    received_at: self.sampled_at,
+                    age: Duration::ZERO,
+                    measured_at: tokio::time::Instant::now(),
+                }),
+            )
+        })
     }
 
     fn engine_link(&self) -> &EngineLink {
@@ -36,13 +42,14 @@ impl RankLoads for FixedLoads {
     fn rank_count(&self) -> usize {
         1
     }
+
+    fn managed_ranks(&self) -> std::borrow::Cow<'_, [i32]> {
+        std::borrow::Cow::Owned(vec![self.rank])
+    }
 }
 
 #[test]
 fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
-    // The state's record carries stale figures in the three liveness
-    // fields; the link has reported nothing, so the source must replace
-    // them with its `None`s.
     let state = Arc::new(FixedLoads {
         rank: 1,
         record: common::EngineLoad {
@@ -52,6 +59,7 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
             prefill_pending_tokens: Some(11),
             ..common::EngineLoad::default()
         },
+        sampled_at: Instant::now(),
         engine: EngineLink::default(),
     });
     assert_eq!(state.engine.output_silence_ms(), None, "a fresh link");
@@ -59,6 +67,7 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
     let record = source.load(Some(1)).expect("the state's record");
     assert_eq!(record.running_requests, 3);
     assert_eq!(record.dp_rank_count, Some(1));
+    assert_eq!(record.dp_rank_mask, Some(0b10));
     assert_eq!(
         record.engine_silence_ms, None,
         "the link's silence, not the stale figure"
@@ -142,11 +151,8 @@ fn relay_dialling(endpoint: &str) -> Arc<KvEventRelay> {
     })
 }
 
-/// The relay dials at the servicer's start, minutes before the engine
-/// binds its publisher: a publisher bound seconds later is joined within
-/// a second of the bind (the relay's own knock every second), not at the
-/// ZMQ crate's own back-off (50 ms doubling to 30 s), which would put the
-/// join after a planned warm-up.
+/// The relay's own knock every second joins a late-bound publisher; the ZMQ crate's back-off (50 ms
+/// doubling to 30 s) would join too late.
 #[tokio::test]
 async fn a_publisher_bound_after_the_relays_start_is_joined_within_a_second() {
     let endpoint = format!(
@@ -157,8 +163,6 @@ async fn a_publisher_bound_after_the_relays_start_is_joined_within_a_second() {
     assert!(relay.subscribed(), "nothing to wait for before the start");
     relay.start();
     assert!(!relay.subscribed(), "dialling a port nobody has bound");
-    // The engine's start: by now the crate's own back-off would be
-    // sleeping for seconds between dials.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(!relay.subscribed(), "still nobody bound");
     let mut publisher = PubSocket::new();
@@ -172,7 +176,6 @@ async fn a_publisher_bound_after_the_relays_start_is_joined_within_a_second() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The subscription is live: the publisher's first batch is relayed.
     let batch1 = golden::bytes(golden::BATCH1);
     for _ in 0..250 {
         publisher
@@ -187,8 +190,6 @@ async fn a_publisher_bound_after_the_relays_start_is_joined_within_a_second() {
     assert_eq!(relay.counts().relayed, 1, "the first batch after the join");
 }
 
-/// A relay whose dial fails for good (an endpoint no transport serves)
-/// has nothing a warm-up should wait for; its subscriptions say why.
 #[tokio::test]
 async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
     let relay = relay_dialling("bogus://nowhere");
@@ -208,8 +209,35 @@ async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
         })
         .err()
         .expect("a down relay refuses");
-    assert_eq!(refused.code(), tonic::Code::Internal);
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert!(refused.message().contains("is down"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_latched_relay_failure_returns_failed_precondition_and_stops_open_streams() {
+    let relay = relay_dialling("bogus://nowhere");
+    let request = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+    };
+    let mut open = relay
+        .subscribe(request)
+        .expect("subscribe before dial finishes");
+    let mid_stream = timeout(MOCK_DEADLINE, open.next())
+        .await
+        .expect("open stream terminates when dial fails")
+        .expect("stream yields status")
+        .expect_err("failed relay ends stream with error");
+    assert_eq!(mid_stream.code(), tonic::Code::FailedPrecondition);
+    assert!(mid_stream.message().contains("is down"), "{mid_stream}");
+
+    let later = relay
+        .subscribe(request)
+        .err()
+        .expect("a latched failed relay refuses later subscribers");
+    assert_eq!(later.code(), tonic::Code::FailedPrecondition);
+    assert!(later.message().contains("is down"), "{later}");
 }
 
 #[test]
@@ -235,9 +263,6 @@ fn endpoint_for_rank_mirrors_the_python_helper() {
     assert_eq!(endpoint_for_rank("ipc:///tmp/kv", 1), "ipc:///tmp/kv");
 }
 
-/// The sources of a data-parallel publisher are laid out as the engines
-/// lay their ranks out (and as the Python relay derives them): rank `r`
-/// on the base port plus `r`, its replay socket likewise.
 #[test]
 fn rank_sources_lay_the_ranks_out_like_the_python_relay() {
     assert_eq!(
@@ -257,7 +282,6 @@ fn rank_sources_lay_the_ranks_out_like_the_python_relay() {
             },
         ]
     );
-    // No replay socket; a width below one is one rank.
     let lone = rank_sources("tcp://*:6000", Some(""), 0);
     assert_eq!(lone.len(), 1);
     assert_eq!(
@@ -284,10 +308,6 @@ fn rank_sources_lay_the_ranks_out_like_the_python_relay() {
     assert_eq!(config.label(), "tcp://127.0.0.1:5557");
 }
 
-/// The golden batches convert to exactly what the Python relay produced
-/// for them: sha256 hashes reduced to their low 64 bits, an unaligned
-/// store skipped but its event id consumed, `lora_id` and the parent
-/// carried, `dp_rank` set only when the publisher set it.
 #[test]
 fn golden_batches_convert_like_the_python_relay() {
     let mut event_id = 0;
@@ -344,9 +364,6 @@ fn golden_batches_convert_like_the_python_relay() {
     assert_eq!(only.blocks, vec![block(42, vec![100, 101], None)]);
 }
 
-/// The batch array may omit the trailing rank and may grow new fields;
-/// an event of a type this relay does not convert is skipped on its own
-/// (consuming its event id), as the Python relay skips unknown types.
 #[test]
 fn batch_layout_tolerates_an_omitted_rank_and_trailing_fields() {
     let short = rmp_serde::to_vec(&(1.5f64, Vec::<u8>::new())).unwrap();
@@ -393,7 +410,6 @@ fn frames_are_split_like_the_python_relay() {
     short.push_back(5u64.to_be_bytes().to_vec().into());
     assert!(split_frames(&short).is_none());
 
-    // A shorter sequence frame zero-extends, as `int.from_bytes` does.
     let mut narrow = ZmqMessage::from(b"kv".to_vec());
     narrow.push_back(vec![1, 2].into());
     narrow.push_back(payload.into());
@@ -409,18 +425,14 @@ struct Lab {
     relay: Arc<KvEventRelay>,
 }
 
-/// A local publisher (and replay ROUTER when asked) with a started relay.
 async fn start_lab(history_batches: usize, with_replay: bool) -> Lab {
     let mut lab = start_lab_unanswered(history_batches, with_replay).await;
     if with_replay {
-        // The relay asks the replay socket for the publisher's start
-        // before anything else; this publisher has nothing yet.
         lab.answer_replay(0, &[]).await;
     }
     lab
 }
 
-/// [`start_lab`] leaving the relay's start replay request unanswered.
 async fn start_lab_unanswered(history_batches: usize, with_replay: bool) -> Lab {
     let mut publisher = PubSocket::new();
     let endpoint = publisher
@@ -463,12 +475,9 @@ async fn start_lab_unanswered(history_batches: usize, with_replay: bool) -> Lab 
     }
 }
 
-/// A load source the tests steer: the record the relay attaches, and how
-/// often it was asked.
 struct StubLoads {
     record: Mutex<common::EngineLoad>,
     asked: AtomicU64,
-    /// Live batches the relay reported as the engine's progress.
     progress: AtomicU64,
 }
 
@@ -498,7 +507,6 @@ impl StubLoads {
         record.waiting_requests = waiting;
     }
 
-    /// Live batches reported as the engine's progress so far.
     fn progress(&self) -> u64 {
         self.progress.load(Ordering::Relaxed)
     }
@@ -520,7 +528,6 @@ impl LoadSource for StubLoads {
     }
 }
 
-/// Wait until `loads` heard of `count` live batches.
 async fn wait_progress(loads: &StubLoads, count: u64) {
     for _ in 0..250 {
         if loads.progress() >= count {
@@ -534,8 +541,6 @@ async fn wait_progress(loads: &StubLoads, count: u64) {
     );
 }
 
-/// A relay with a load source and short record intervals (`tick`,
-/// heartbeat, backoff), primed with sequence 0.
 async fn start_lab_with_loads(
     loads: Arc<StubLoads>,
     tick: Duration,
@@ -545,7 +550,6 @@ async fn start_lab_with_loads(
     start_lab_with_loads_at(loads, tick, heartbeat, backoff, true).await
 }
 
-/// [`start_lab_with_loads`], with or without the publisher's first batch.
 async fn start_lab_with_loads_at(
     loads: Arc<StubLoads>,
     tick: Duration,
@@ -592,9 +596,6 @@ fn record_of(batch: &common::KvEventBatch) -> &common::EngineLoad {
     batch.load.as_ref().expect("a load record on the batch")
 }
 
-/// Every batch a subscriber receives, whether from the history, live or
-/// a snapshot chunk, carries the servicer's load record, numbered per
-/// stream; a relay without a source sends none.
 #[tokio::test]
 async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     let loads = StubLoads::new(3, 1);
@@ -608,7 +609,6 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     let batch2 = golden::bytes(golden::BATCH2);
     lab.publish(1, &batch2).await;
     wait_relayed(&lab.relay, 2).await;
-    // History first (0 and 1), then live (2).
     let mut stream = lab.subscribe(0).expect("history");
     let first = read(&mut stream).await;
     assert_eq!(first.sequence_number, 0);
@@ -634,8 +634,6 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     lab.publish(2, &batch2).await;
     let live = read(&mut stream).await;
     assert_eq!((live.sequence_number, record_of(&live).sample), (2, 3));
-    // On a multi-rank publisher, every rank's first record carries its own
-    // telemetry so later ranks are not starved by rank 0's initial record.
     let mut two_rank = start_rank_lab(2, 100).await;
     two_rank.relay.set_load_source(StubLoads::new(2, 0));
     two_rank.prime().await;
@@ -658,8 +656,6 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
         ),
         (Some(0), Some(4_096), Some(0), None, Some(1), Some(4_096))
     );
-    // Busy event streams refresh telemetry once `heartbeat_interval` elapses,
-    // even when events arrive continuously without a quiet heartbeat pause.
     let mut busy = start_lab_with_loads(
         StubLoads::new(4, 0),
         Duration::from_secs(10),
@@ -683,7 +679,6 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
         record_of(&read(&mut busy_stream).await).max_total_num_tokens,
         Some(4_096)
     );
-    // A snapshot chunk (the window of this second lab has no start).
     let mut rolled = start_lab_with_loads(
         StubLoads::new(1, 0),
         Duration::from_secs(10),
@@ -695,17 +690,12 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     wait_relayed(&rolled.relay, 2).await;
     let mut whole = rolled.subscribe(0).expect("history");
     assert_eq!(record_of(&read(&mut whole).await).running_requests, 1);
-    // No source: no record.
     let mut plain = start_lab(10, false).await;
     plain.prime().await;
     let mut bare = plain.subscribe(0).expect("history");
     assert!(read(&mut bare).await.load.is_none());
 }
 
-/// While the publisher is quiet the stream still speaks: a `load_only`
-/// batch (no events, the last sequence repeated) when the record moved,
-/// a heartbeat after the interval, and after two unchanged heartbeats
-/// only every backoff interval.
 #[tokio::test]
 async fn a_quiet_publishers_stream_sends_load_only_batches_and_heartbeats() {
     let loads = StubLoads::new(2, 0);
@@ -719,7 +709,6 @@ async fn a_quiet_publishers_stream_sends_load_only_batches_and_heartbeats() {
     let mut stream = lab.subscribe(0).expect("history");
     let first = read(&mut stream).await;
     assert_eq!(first.sequence_number, 0);
-    // A change with no KV event: a load-only batch within a tick or two.
     let started = Instant::now();
     loads.set(5, 2);
     let change = read(&mut stream).await;
@@ -727,14 +716,12 @@ async fn a_quiet_publishers_stream_sends_load_only_batches_and_heartbeats() {
     assert!(load_only_marker(&change), "{change:?}");
     assert_eq!((change.sequence_number, change.events.len()), (0, 0));
     assert_eq!((record.running_requests, record.waiting_requests), (5, 2));
-    // A heartbeat carries the telemetry.
     assert_eq!(record.cache_hit_rate, Some(0.5));
     assert!(
         started.elapsed() < Duration::from_millis(150),
         "the change took {:?}",
         started.elapsed()
     );
-    // Nothing changes: heartbeats at the interval, then at the backoff.
     let mut gaps = Vec::new();
     let mut last = Instant::now();
     for _ in 0..4 {
@@ -758,7 +745,6 @@ async fn a_quiet_publishers_stream_sends_load_only_batches_and_heartbeats() {
         gaps[2] >= Duration::from_millis(500) && gaps[3] >= Duration::from_millis(500),
         "backed off: {gaps:?}"
     );
-    // A real batch resets the backoff and carries the record itself.
     lab.publish(1, &golden::bytes(golden::BATCH2)).await;
     let live = read(&mut stream).await;
     assert_eq!(live.sequence_number, 1);
@@ -772,9 +758,6 @@ fn load_only_marker(batch: &common::KvEventBatch) -> bool {
     batch.load.as_ref().is_some_and(|load| load.load_only)
 }
 
-/// A tick reads the source once: the record read for the change check is
-/// the one a heartbeat carries. With the tick, the heartbeat interval and
-/// the backoff equal, every tick sends, so the reads count the ticks.
 #[tokio::test]
 async fn a_heartbeat_reads_the_source_once() {
     let loads = StubLoads::new(2, 0);
@@ -789,16 +772,12 @@ async fn a_heartbeat_reads_the_source_once() {
         assert!(load_only_marker(&beat), "{beat:?}");
     }
     let reads = loads.asked.load(Ordering::Relaxed) - before;
-    // The tick after the tenth heartbeat may have read already.
     assert!(
         (10..=11).contains(&reads),
         "{reads} reads of the source for ten heartbeats"
     );
 }
 
-/// A frozen engine's record changes in nothing but its silence; that goes
-/// out once a second, so a subscriber's wedge threshold is met within a
-/// second of the engine crossing it instead of at the heartbeat backoff.
 #[test]
 fn a_growing_engine_silence_changes_the_record_once_a_second() {
     let mut last = common::EngineLoad::default();
@@ -813,10 +792,6 @@ fn a_growing_engine_silence_changes_the_record_once_a_second() {
     assert!(load_changed(&last, &current), "the silence ending");
 }
 
-/// A batch read live off the publisher is the engine's progress and the
-/// load source hears of it once per batch; a duplicate, the relay's own
-/// `load_only` heartbeats and the batches the engine's replay gives back
-/// for a late join are not, and it hears nothing of them.
 #[tokio::test]
 async fn a_live_batch_is_the_engines_progress_a_duplicate_a_heartbeat_and_a_replay_are_not() {
     let loads = StubLoads::new(2, 0);
@@ -827,13 +802,11 @@ async fn a_live_batch_is_the_engines_progress_a_duplicate_a_heartbeat_and_a_repl
         Duration::from_millis(100),
     )
     .await;
-    // The prime's first sequence 0 was live; its repeats were duplicates.
     wait_progress(&loads, 1).await;
     let batch2 = golden::bytes(golden::BATCH2);
     lab.publish(1, &batch2).await;
     wait_relayed(&lab.relay, 2).await;
     wait_progress(&loads, 2).await;
-    // Heartbeats to a subscriber are the relay's own, not the engine's.
     let mut stream = lab.subscribe(0).expect("history");
     let mut beats = 0;
     while beats < 2 {
@@ -841,7 +814,6 @@ async fn a_live_batch_is_the_engines_progress_a_duplicate_a_heartbeat_and_a_repl
             beats += 1;
         }
     }
-    // The publisher repeating its last sequence.
     lab.publish(1, &batch2).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(lab.relay.counts().relayed, 2, "a duplicate is not relayed");
@@ -850,8 +822,6 @@ async fn a_live_batch_is_the_engines_progress_a_duplicate_a_heartbeat_and_a_repl
         2,
         "two heartbeats and a duplicate are not progress"
     );
-    // A relay that joins a publisher late fills the start from the engine's
-    // replay: those batches are history; the live one is progress.
     let late_loads = StubLoads::new(1, 0);
     let mut late = start_lab(100, true).await;
     late.relay
@@ -876,8 +846,6 @@ async fn a_live_batch_is_the_engines_progress_a_duplicate_a_heartbeat_and_a_repl
     );
 }
 
-/// A relay whose replay socket is not bound yet: the relay keeps asking
-/// for the publisher's start until it is.
 async fn start_lab_without_replay_socket_yet() -> (Lab, String) {
     let mut publisher = PubSocket::new();
     let endpoint = publisher
@@ -916,8 +884,6 @@ async fn start_lab_without_replay_socket_yet() -> (Lab, String) {
     )
 }
 
-/// Polls the relay (250 times, 20 ms apart) until it has relayed `count`
-/// batches; fails the test naming the count it saw.
 async fn wait_relayed(relay: &KvEventRelay, count: u64) {
     for _ in 0..250 {
         if relay.counts().relayed >= count {
@@ -939,8 +905,6 @@ impl Lab {
             .expect("publish");
     }
 
-    /// The subscription reaches the publisher a moment after the
-    /// connect; publish sequence 0 until the relay has it.
     async fn prime(&mut self) {
         let batch1 = golden::bytes(golden::BATCH1);
         for _ in 0..250 {
@@ -961,8 +925,6 @@ impl Lab {
         })
     }
 
-    /// [`Self::subscribe`] as a gateway that knows `load_only` does: it
-    /// asks for the records before the publisher's first batch.
     fn subscribe_from_the_start(
         &self,
         cursor: u64,
@@ -974,8 +936,6 @@ impl Lab {
         })
     }
 
-    /// Answer the next replay request as vLLM's ROUTER does, with
-    /// `replies` and the end marker; the request must ask from `start`.
     async fn answer_replay(&mut self, start: u64, replies: &[(u64, Vec<u8>)]) {
         let router = self.router.as_mut().expect("a replay socket");
         let request = timeout(MOCK_DEADLINE, router.recv())
@@ -986,9 +946,6 @@ impl Lab {
         self.send_replay(&frames, replies).await;
     }
 
-    /// Publish `sequence` (the subscription reaches the publisher a
-    /// moment after the connect) until the relay asks the replay socket,
-    /// which it must do from `start`; the request's frames.
     async fn publish_until_replay_requested(
         &mut self,
         sequence: u64,
@@ -1008,7 +965,6 @@ impl Lab {
         panic!("the relay never asked the replay socket");
     }
 
-    /// The next replay request, which must ask from `start`; its frames.
     async fn replay_requested(&mut self, start: u64) -> Vec<Vec<u8>> {
         let router = self.router.as_mut().expect("a replay socket");
         let request = timeout(Duration::from_secs(5), router.recv())
@@ -1018,9 +974,6 @@ impl Lab {
         replay_request_frames(&request, start)
     }
 
-    /// Reply to the request `frames` with `replies` and no end marker, as
-    /// vLLM's ROUTER does once its send high-water mark drops the rest of
-    /// its burst.
     async fn send_truncated_replay(&mut self, frames: &[Vec<u8>], replies: &[(u64, Vec<u8>)]) {
         let router = self.router.as_mut().expect("a replay socket");
         for (sequence, payload) in replies {
@@ -1033,7 +986,6 @@ impl Lab {
         }
     }
 
-    /// Reply to the request `frames` with `replies` and the end marker.
     async fn send_replay(&mut self, frames: &[Vec<u8>], replies: &[(u64, Vec<u8>)]) {
         let router = self.router.as_mut().expect("a replay socket");
         for (sequence, payload) in replies {
@@ -1053,8 +1005,6 @@ impl Lab {
     }
 }
 
-/// A replay request's frames (`[identity, empty, start]`), checked to
-/// ask from `start`.
 fn replay_request_frames(request: &ZmqMessage, start: u64) -> Vec<Vec<u8>> {
     let frames: Vec<Vec<u8>> = request.iter().map(|frame| frame.to_vec()).collect();
     assert_eq!(frames.len(), 3, "[identity, empty, start]");
@@ -1070,8 +1020,7 @@ fn refused(result: Result<BoxStream<common::KvEventBatch>, Status>) -> Status {
     }
 }
 
-// The stream reads wait under the suite's standing deadline, not a shorter
-// one of their own: a loaded host holds a single read of a busy case for
+// Reads wait under the suite's standing deadline because a loaded host can hold a single read for
 // seconds.
 async fn read(stream: &mut BoxStream<common::KvEventBatch>) -> common::KvEventBatch {
     timeout(MOCK_DEADLINE, stream.next())
@@ -1113,7 +1062,6 @@ async fn history_serves_a_cursor_inside_the_window_then_live() {
     lab.publish(6, &batch2).await;
     assert_eq!(read(&mut stream).await.sequence_number, 6);
 
-    // The newest sequence as the cursor: nothing owed, live from here.
     let mut caught_up = lab.subscribe(6).expect("at the newest");
     lab.publish(7, &batch2).await;
     assert_eq!(read(&mut caught_up).await.sequence_number, 7);
@@ -1135,7 +1083,6 @@ async fn cursors_outside_the_window_are_out_of_range() {
         lab.publish(sequence, &batch2).await;
     }
     wait_relayed(&lab.relay, 10).await;
-    // The window is 7..=9: cursor 6 wants 7, served; cursor 5 wants 6, gone.
     let mut stream = lab.subscribe(6).expect("the oldest batch is wanted");
     for expected in 7..=9 {
         assert_eq!(read(&mut stream).await.sequence_number, expected);
@@ -1157,7 +1104,6 @@ async fn a_subscriber_without_a_cursor_gets_the_whole_history_or_a_snapshot() {
     lab.publish(1, &batch2).await;
     lab.publish(2, &batch2).await;
     wait_relayed(&lab.relay, 3).await;
-    // Everything since the publisher's first batch is here: hand it over.
     let mut stream = lab.subscribe(0).expect("live");
     for expected in 0..=2 {
         assert_eq!(read(&mut stream).await.sequence_number, expected);
@@ -1165,9 +1111,6 @@ async fn a_subscriber_without_a_cursor_gets_the_whole_history_or_a_snapshot() {
     lab.publish(3, &batch2).await;
     assert_eq!(read(&mut stream).await.sequence_number, 3);
 
-    // A relay that joined after the publisher's first batches has an
-    // incomplete window: what it knows of the state, as a snapshot cut
-    // at its newest sequence, then live.
     let mut late = start_lab(100, false).await;
     for _ in 0..250 {
         late.publish(5, &batch2).await;
@@ -1215,7 +1158,6 @@ async fn a_publisher_gap_is_filled_from_the_engines_replay() {
     wait_relayed(&lab.relay, 2).await;
     let mut stream = lab.subscribe(1).expect("caught up");
 
-    // 2 and 3 never reach the SUB; 4 reveals the gap.
     lab.publish(4, &batch2).await;
     lab.answer_replay(
         2,
@@ -1232,8 +1174,6 @@ async fn a_publisher_gap_is_filled_from_the_engines_replay() {
     lab.publish(5, &batch2).await;
     assert_eq!(read(&mut stream).await.sequence_number, 5);
     let counts = lab.relay.counts();
-    // The replay stops at the gap's end: the batch that revealed the gap
-    // comes live, not from the replay.
     assert_eq!(
         (
             counts.publisher_gaps,
@@ -1246,8 +1186,6 @@ async fn a_publisher_gap_is_filled_from_the_engines_replay() {
         counts.relayed, 6,
         "the replay gave 2 and 3, and 4 came live"
     );
-    // The window is complete: a cursor inside it is served across the
-    // recovered stretch.
     let mut resumed = lab.subscribe(1).expect("served");
     for expected in 2..=5 {
         assert_eq!(read(&mut resumed).await.sequence_number, expected);
@@ -1283,9 +1221,6 @@ async fn a_gap_the_engine_cannot_fill_leaves_a_hole_not_a_dead_end() {
     assert_eq!(read(&mut from_before).await.sequence_number, 4);
     let mut from_inside = lab.subscribe(2).expect("served");
     assert_eq!(read(&mut from_inside).await.sequence_number, 4);
-    // The window has a hole, so it is not the publisher's whole state: a
-    // subscriber without a cursor gets the snapshot (both copies of block
-    // 42, from sequences 1 and 4) cut at 4, then live.
     let mut no_cursor = lab.subscribe(0).expect("a snapshot");
     let chunk = read(&mut no_cursor).await;
     assert_eq!(chunk.sequence_number, 4);
@@ -1306,7 +1241,6 @@ async fn a_partial_replay_recovers_what_it_can_and_loses_the_rest() {
     let mut stream = lab.subscribe(0).expect("live");
     assert_eq!(read(&mut stream).await.sequence_number, 0);
     lab.publish(5, &batch2).await;
-    // The engine's buffer starts at 3: 1 and 2 are gone for good.
     lab.answer_replay(1, &[(3, batch2.clone()), (4, batch2.clone())])
         .await;
     for expected in [3, 4, 5] {
@@ -1354,7 +1288,6 @@ async fn a_sequence_regression_ends_live_streams_and_clears_the_history() {
         assert_eq!(read(&mut stream).await.sequence_number, expected);
     }
 
-    // The publisher restarts and counts from 0 again.
     lab.publish(0, &batch2).await;
     let status = read_error(&mut stream).await;
     assert_eq!(status.code(), tonic::Code::DataLoss);
@@ -1362,8 +1295,6 @@ async fn a_sequence_regression_ends_live_streams_and_clears_the_history() {
     read_end(&mut stream).await;
     assert_eq!(lab.relay.counts().publisher_restarts, 1);
 
-    // The old incarnation's cursor is refused; the new one's complete
-    // history is handed to a fresh subscriber.
     let stale = refused(lab.subscribe(3));
     assert_eq!(stale.code(), tonic::Code::OutOfRange);
     let mut fresh = lab
@@ -1417,7 +1348,6 @@ fn restart_rules_read_the_same_on_every_wire() {
         record.admit(1, true),
         restart(RestartReason::CounterRestarted)
     );
-    // Under a cursor of 1, a repeated 1 is a duplicate unless it clears.
     record.cursor = Some(1);
     assert_eq!(record.admit(1, false), Admission::Duplicate);
     assert_eq!(
@@ -1440,10 +1370,6 @@ fn restart_rules_read_the_same_on_every_wire() {
         Admission::Accept,
         "no cursor yet: anything goes"
     );
-    // A replay relayed 495..=500 past the last live batch (499 did not
-    // decode): a live batch with the payload its sequence was replayed with
-    // is that batch's copy; another payload is a publisher that restarted
-    // since.
     let payload = |seq: u64| format!("batch {seq} at {}", seq as f64 / 100.0).into_bytes();
     let garbage = |seq: u64| vec![0xc1, seq as u8];
     let digests = |seqs: RangeInclusive<u64>| ReplayedAhead {
@@ -1533,8 +1459,6 @@ fn restart_rules_read_the_same_on_every_wire() {
     );
 }
 
-/// SGLang's first batch after a start carries `AllBlocksCleared`; under a
-/// sequence the relay already passed it is a restart, not a duplicate.
 #[tokio::test]
 async fn the_engines_startup_clear_under_a_passed_cursor_is_a_restart() {
     let mut lab = start_lab(100, false).await;
@@ -1545,19 +1469,14 @@ async fn the_engines_startup_clear_under_a_passed_cursor_is_a_restart() {
     }
     wait_relayed(&lab.relay, 4).await;
     let mut stream = lab.subscribe(3).expect("caught up");
-    // A repeated sequence without a clear is a duplicate.
     lab.publish(3, &batch2).await;
     lab.publish(4, &batch2).await;
     assert_eq!(read(&mut stream).await.sequence_number, 4);
 
-    // The engine comes back and its startup clear lands on a sequence
-    // the relay already passed.
     lab.publish(2, &cleared_payload()).await;
     let status = read_error(&mut stream).await;
     assert_eq!(status.code(), tonic::Code::DataLoss);
     assert_eq!(lab.relay.counts().publisher_restarts, 1);
-    // The new incarnation began at 2 with the clear: nothing is live, and
-    // a fresh subscriber is told so by a snapshot of one clear, cut at 2.
     let mut fresh = lab.subscribe(0).expect("a snapshot");
     let chunk = read(&mut fresh).await;
     assert_eq!((chunk.sequence_number, chunk.events.len()), (2, 1));
@@ -1566,9 +1485,6 @@ async fn the_engines_startup_clear_under_a_passed_cursor_is_a_restart() {
     assert_eq!(read(&mut fresh).await.sequence_number, 3);
 }
 
-/// A counter back at 0 or 1 after a cursor above them is a restart even
-/// when nothing else says so (the mock engine's restart-publisher hook,
-/// a vLLM process restart: no clear on that wire).
 #[tokio::test]
 async fn a_counter_back_at_its_start_is_a_restart() {
     let mut lab = start_lab(100, false).await;
@@ -1583,10 +1499,6 @@ async fn a_counter_back_at_its_start_is_a_restart() {
     let status = read_error(&mut stream).await;
     assert_eq!(status.code(), tonic::Code::DataLoss);
     read_end(&mut stream).await;
-    // The new incarnation started at 1, not 0: its window is not complete
-    // from the publisher's first batch, so a fresh subscriber gets the
-    // new incarnation's state as a snapshot (the restart emptied the old
-    // one), then live.
     let mut fresh = lab.subscribe(0).expect("a snapshot");
     let chunk = read(&mut fresh).await;
     assert_eq!(chunk.sequence_number, 1);
@@ -1597,15 +1509,10 @@ async fn a_counter_back_at_its_start_is_a_restart() {
     assert_eq!(read(&mut resumed).await.sequence_number, 2);
 }
 
-/// A publisher already counting when the relay's subscription reaches
-/// it: the relay asks the engine's replay for everything from 0 before
-/// relaying what it saw, and the window is the publisher's whole life.
 #[tokio::test]
 async fn a_publisher_already_counting_when_the_relay_joins_is_replayed_from_its_start() {
     let mut lab = start_lab(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
-    // Sequences 0..=2 went out before the subscription landed; 3 is the
-    // first the relay sees, and it must ask for 0 before relaying it.
     let request = lab.publish_until_replay_requested(3, &batch2, 0).await;
     lab.send_replay(
         &request,
@@ -1619,8 +1526,6 @@ async fn a_publisher_already_counting_when_the_relay_joins_is_replayed_from_its_
     .await;
     wait_relayed(&lab.relay, 4).await;
     let counts = lab.relay.counts();
-    // The replay stops at the gap's end: the batch that revealed the gap
-    // comes live, not from the replay.
     assert_eq!(
         (
             counts.gap_batches_recovered,
@@ -1644,10 +1549,8 @@ async fn a_publisher_already_counting_when_the_relay_joins_is_replayed_from_its_
     );
 }
 
-/// vLLM's replay ROUTER sends its whole buffer in one burst and drops
-/// what its send high-water mark (1,000 messages) does not hold, end
-/// marker included: a page that goes quiet without an end marker is asked
-/// again from after its last batch, so a join replays the whole buffer.
+/// A replay-socket send high-water mark drops the rest of a burst, end marker included, so a page
+/// that goes quiet without one is asked again from after its last batch.
 #[tokio::test]
 async fn a_replay_cut_at_the_engines_send_mark_is_asked_again_from_where_it_stopped() {
     let mut lab = start_lab(100, true).await;
@@ -1663,8 +1566,6 @@ async fn a_replay_cut_at_the_engines_send_mark_is_asked_again_from_where_it_stop
         .await;
     wait_relayed(&lab.relay, 5).await;
     let counts = lab.relay.counts();
-    // The replay stops at the gap's end: the batch that revealed the gap
-    // comes live, not from the replay.
     assert_eq!(
         (
             counts.gap_batches_recovered,
@@ -1680,9 +1581,8 @@ async fn a_replay_cut_at_the_engines_send_mark_is_asked_again_from_where_it_stop
     }
 }
 
-/// An end marker on a page that reached the engine's send mark may have
-/// got in after the mark dropped the batches before it: the next page
-/// confirms it, and an end marker on a page under the mark is the end.
+/// An end marker on a page that reached the send mark may have got in after the mark dropped
+/// earlier batches, so the next page must confirm it.
 #[tokio::test]
 async fn an_end_marker_at_the_send_mark_is_confirmed_by_another_page() {
     let mut lab = start_lab(100, true).await;
@@ -1700,8 +1600,6 @@ async fn an_end_marker_at_the_send_mark_is_confirmed_by_another_page() {
     .await;
     wait_relayed(&lab.relay, 1_002).await;
     let counts = lab.relay.counts();
-    // The replay stops at the gap's end: the batch that revealed the gap
-    // comes live, not from the replay.
     assert_eq!(
         (
             counts.gap_batches_recovered,
@@ -1713,8 +1611,6 @@ async fn an_end_marker_at_the_send_mark_is_confirmed_by_another_page() {
     );
 }
 
-/// The engine's buffer rolled past a page's next sequence before it was
-/// asked: the next page starts later, and what lies between is lost.
 #[tokio::test]
 async fn a_buffer_that_rolls_between_pages_loses_what_it_dropped() {
     let mut lab = start_lab(100, true).await;
@@ -1727,8 +1623,6 @@ async fn a_buffer_that_rolls_between_pages_loses_what_it_dropped() {
         .await;
     wait_relayed(&lab.relay, 4).await;
     let counts = lab.relay.counts();
-    // The replay stops at the gap's end: the batch that revealed the gap
-    // comes live, not from the replay.
     assert_eq!(
         (counts.gap_batches_recovered, counts.gap_batches_lost),
         (3, 2),
@@ -1736,10 +1630,6 @@ async fn a_buffer_that_rolls_between_pages_loses_what_it_dropped() {
     );
 }
 
-/// A gap whose replay buffer already rolled past the gap's end (the
-/// publisher's send mark dropped more than the engine still buffers): the
-/// gap is lost, and nothing past its end is relayed ahead of the live
-/// socket, which would read every live batch after it as a regression.
 #[tokio::test]
 async fn a_gap_the_replay_buffer_rolled_past_is_lost_not_relayed_ahead() {
     let mut lab = start_lab(100, true).await;
@@ -1767,8 +1657,6 @@ async fn a_gap_the_replay_buffer_rolled_past_is_lost_not_relayed_ahead() {
     );
 }
 
-/// A page whose burst skips ahead lost the middle of it at the mark: the
-/// page ends before the skip, and the next asks from the first missing.
 #[tokio::test]
 async fn a_replay_page_that_skips_ahead_is_asked_again_from_the_skip() {
     let mut lab = start_lab(100, true).await;
@@ -1795,11 +1683,6 @@ async fn a_replay_page_that_skips_ahead_is_asked_again_from_the_skip() {
     );
 }
 
-/// The replay that answers a late join may itself start past 0 (the
-/// engine's buffer rolled): what it gives is relayed, the sequences
-/// before it are holes and counted as unknown, a subscriber from zero
-/// gets a snapshot that says so, and cursors inside the holes are served
-/// past them.
 #[tokio::test]
 async fn a_replay_that_starts_past_zero_leaves_the_earlier_sequences_unknown() {
     let mut lab = start_lab(100, true).await;
@@ -1816,8 +1699,6 @@ async fn a_replay_that_starts_past_zero_leaves_the_earlier_sequences_unknown() {
     .await;
     wait_relayed(&lab.relay, 3).await;
     let counts = lab.relay.counts();
-    // The replay stops at the gap's end: the batch that revealed the gap
-    // comes live, not from the replay.
     assert_eq!(
         (
             counts.gap_batches_recovered,
@@ -1839,8 +1720,6 @@ async fn a_replay_that_starts_past_zero_leaves_the_earlier_sequences_unknown() {
             unknown_before: 5,
         })
     );
-    // A cursor inside the unknown stretch resumes at the first batch
-    // after it; the gateway settles the jump as a gap of its own.
     let mut resumed = lab.subscribe(2).expect("served past the holes");
     for expected in [5, 6, 7] {
         assert_eq!(read(&mut resumed).await.sequence_number, expected);
@@ -1850,9 +1729,6 @@ async fn a_replay_that_starts_past_zero_leaves_the_earlier_sequences_unknown() {
     assert_eq!(read(&mut resumed).await.sequence_number, 8);
 }
 
-/// Without a replay socket a late join cannot be filled: the sequences
-/// before the first seen are holes, counted as unknown, and the snapshot
-/// a fresh subscriber gets carries the count instead of passing as whole.
 #[tokio::test]
 async fn a_relay_without_a_replay_socket_marks_the_batches_before_its_start_unknown() {
     let mut late = start_lab(100, false).await;
@@ -1883,7 +1759,6 @@ async fn a_relay_without_a_replay_socket_marks_the_batches_before_its_start_unkn
         Some(5)
     );
     assert_eq!(stored_hashes(&chunk), vec![(Some(41), vec![42])]);
-    // Cursors in the unknown stretch are served from the first batch.
     let mut resumed = late.subscribe(3).expect("served past the holes");
     assert_eq!(read(&mut resumed).await.sequence_number, 5);
     late.publish(6, &batch2).await;
@@ -1892,10 +1767,6 @@ async fn a_relay_without_a_replay_socket_marks_the_batches_before_its_start_unkn
     assert_eq!(late.relay.counts().out_of_range, 0);
 }
 
-/// The batches before a late join matter until the engine clears its
-/// cache: nothing from before a clear is live, so a snapshot taken after
-/// one is whole and says so, while the lifetime counter keeps the late
-/// start on record.
 #[tokio::test]
 async fn a_clear_after_a_late_join_ends_the_unknown_stretch() {
     let mut late = start_lab(100, false).await;
@@ -1908,7 +1779,6 @@ async fn a_clear_after_a_late_join_ends_the_unknown_stretch() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(late.relay.counts().unknown_before_start, 5);
-    // The engine resets its cache: BATCH1 ends with its clear.
     late.publish(6, &golden::bytes(golden::BATCH1)).await;
     wait_relayed(&late.relay, 2).await;
     let mut fresh = late.subscribe(0).expect("a snapshot");
@@ -1931,9 +1801,6 @@ async fn a_clear_after_a_late_join_ends_the_unknown_stretch() {
     assert_eq!(read(&mut fresh).await.sequence_number, 7);
 }
 
-/// The same when the clear comes back from the engine's replay: a replay
-/// that starts past 0 leaves the earlier sequences unknown, but a clear
-/// among the batches it gave makes them irrelevant to a snapshot.
 #[tokio::test]
 async fn a_clear_among_the_replayed_batches_ends_the_unknown_stretch_too() {
     let mut lab = start_lab(100, true).await;
@@ -1972,8 +1839,6 @@ async fn a_clear_among_the_replayed_batches_ends_the_unknown_stretch_too() {
     assert_eq!(stored_hashes(&chunk), vec![(Some(41), vec![42])]);
 }
 
-/// A publisher that counts from 1 (the mock engine) or whose first batch
-/// is its startup clear (SGLang) has nothing before it to ask for.
 #[test]
 fn a_first_batch_at_the_counters_start_or_with_a_clear_is_not_a_late_join() {
     assert!(!joined_late(0, false));
@@ -1983,22 +1848,15 @@ fn a_first_batch_at_the_counters_start_or_with_a_clear_is_not_a_late_join() {
     assert!(joined_late(500, false));
 }
 
-/// A publisher that published at registration and nothing since: the
-/// relay never gets a live batch to notice it by, so it takes the
-/// replay's buffer at start, before any live batch, and a subscriber
-/// from zero gets those blocks.
 #[tokio::test]
 async fn the_relay_takes_the_publishers_replay_at_start_before_any_live_batch() {
     let mut lab = start_lab_without_replay_socket_yet().await;
     let (lab, replay_endpoint) = (&mut lab.0, lab.1);
     let batch2 = golden::bytes(golden::BATCH2);
-    // The engine comes up a moment after the servicer: the first attempt
-    // found no replay socket, the retry finds it.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut router = RouterSocket::new();
     router.bind(&replay_endpoint).await.expect("replay binds");
     lab.router = Some(router);
-    // The mock counts from 1: sequences 1..=3 went out at registration.
     lab.answer_replay(
         0,
         &[
@@ -2020,8 +1878,6 @@ async fn the_relay_takes_the_publishers_replay_at_start_before_any_live_batch() 
         (3, 0, 0, 0),
         "{counts:?}"
     );
-    // Nothing live ever came; the state is served from zero as a snapshot
-    // cut at 3 (a window from 1 is not complete from 0).
     let mut fresh = lab.subscribe(0).expect("a snapshot");
     let chunk = read(&mut fresh).await;
     assert_eq!(chunk.sequence_number, 3);
@@ -2030,7 +1886,6 @@ async fn the_relay_takes_the_publishers_replay_at_start_before_any_live_batch() 
         chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
         Some(0)
     );
-    // Live continues from the publisher's next sequence.
     lab.publish(4, &batch2).await;
     assert_eq!(read(&mut fresh).await.sequence_number, 4);
     let mut resumed = lab.subscribe(2).expect("inside the window");
@@ -2039,10 +1894,6 @@ async fn the_relay_takes_the_publishers_replay_at_start_before_any_live_batch() 
     }
 }
 
-/// The start replay answered empty, then the publisher spoke (the mock's
-/// registration batches) without the subscription catching them, and
-/// never again: the first subscriber from zero finds the relay empty,
-/// which makes it ask the replay once more, and receives the batches.
 #[tokio::test]
 async fn a_first_subscriber_makes_an_empty_relay_ask_the_replay_again() {
     let mut lab = start_lab(100, true).await;
@@ -2072,15 +1923,11 @@ async fn a_first_subscriber_makes_an_empty_relay_ask_the_replay_again() {
     );
     lab.publish(4, &batch2).await;
     assert_eq!(read(&mut stream).await.sequence_number, 4);
-    // The next subscriber from zero gets the state the relay now holds
-    // (a snapshot: the window starts at 1), and asks nothing more.
     let mut next = lab.subscribe(0).expect("a snapshot");
     assert_eq!(read(&mut next).await.sequence_number, 4);
     assert_eq!(lab.relay.counts().served_snapshots, 1);
 }
 
-/// A replay whose buffer rolled before the relay started marks what it
-/// no longer holds as unknown, as the late-join path does.
 #[tokio::test]
 async fn a_start_replay_that_begins_past_the_publishers_start_marks_the_rest_unknown() {
     let mut lab = start_lab_without_replay_socket_yet().await;
@@ -2132,8 +1979,6 @@ async fn dropping_the_relay_closes_the_publisher_subscription() {
     .expect("the publisher notices in time");
     assert!(disconnected);
 }
-/// One publisher per rank, as a data-parallel engine runs them, each on
-/// its own port, with a started relay over all of them.
 struct RankLab {
     publishers: Vec<PubSocket>,
     relay: Arc<KvEventRelay>,
@@ -2152,6 +1997,17 @@ async fn start_rank_lab(ranks: i32, history_batches: usize) -> RankLab {
     .await;
     lab.relay.start();
     lab
+}
+
+fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
+    relay.preload([batch.clone()]);
+    let receivers = relay.live.receiver_count();
+    if receivers > 0 {
+        let _ = relay.live.send(Live::Batch(Arc::new(LiveBatch::new(
+            batch.clone(),
+            receivers,
+        ))));
+    }
 }
 
 /// The publishers of `ranks` ranks and a relay over them at the record
@@ -2200,9 +2056,6 @@ impl RankLab {
             .expect("publish");
     }
 
-    /// Each subscription reaches its publisher a moment after the
-    /// connect: publish sequence 0 (a store of block 1) on every rank
-    /// until the relay has them all.
     async fn prime(&mut self) {
         let payload = store_payload(0.0, &[1], None);
         let ranks = self.publishers.len();
@@ -2239,7 +2092,6 @@ impl RankLab {
     }
 }
 
-/// `(rank, sequence)` of the next `count` batches of `stream`.
 async fn tagged(
     stream: &mut BoxStream<common::KvEventBatch>,
     count: usize,
@@ -2252,12 +2104,6 @@ async fn tagged(
     seen
 }
 
-/// A worker with two attention-DP ranks publishes two streams, each under
-/// its own sequence counter: the relay subscribes to both endpoints,
-/// keeps each rank's own numbers, stamps every batch with its socket's
-/// rank (the payloads here all name rank 0) and records both ranks'
-/// blocks; a subscriber from zero gets both windows, rank by rank, then
-/// the live stream of each.
 #[tokio::test]
 async fn every_rank_of_a_data_parallel_publisher_is_relayed_under_its_own_sequence() {
     let mut lab = start_rank_lab(2, 100).await;
@@ -2288,8 +2134,6 @@ async fn every_rank_of_a_data_parallel_publisher_is_relayed_under_its_own_sequen
     assert_eq!(lab.relay.counts().served_from_history, 1);
 }
 
-/// A load source whose record names its rank: `running_requests` is the
-/// rank plus one.
 struct RankedLoads;
 
 impl LoadSource for RankedLoads {
@@ -2301,11 +2145,6 @@ impl LoadSource for RankedLoads {
     }
 }
 
-/// A quiet rank keeps reporting. On a relay over two ranks each rank's
-/// `load_only` batches come on the rank's own clock, repeat the rank's own
-/// last sequence and carry the rank's own record, whichever rank published
-/// last: a gateway that takes the pushed records counts a rank whose
-/// records stop as unreachable.
 #[tokio::test]
 async fn every_rank_of_a_quiet_publisher_keeps_its_own_heartbeat() {
     let mut lab = rank_lab(
@@ -2321,7 +2160,6 @@ async fn every_rank_of_a_quiet_publisher_keeps_its_own_heartbeat() {
     lab.relay.set_load_source(Arc::new(RankedLoads));
     lab.relay.start();
     lab.prime().await;
-    // Rank 1 publishes last, then nobody does.
     lab.publish(0, 1, &store_payload(1.0, &[2], Some(1))).await;
     wait_relayed(&lab.relay, 3).await;
     lab.publish(1, 1, &store_payload(1.0, &[12], Some(1))).await;
@@ -2353,10 +2191,6 @@ async fn every_rank_of_a_quiet_publisher_keeps_its_own_heartbeat() {
     }
 }
 
-/// A quiet rank keeps reporting while the other rank publishes faster than
-/// the tick: the tick is a deadline that stands across batches, so rank 1's
-/// `load_only` batches keep coming between rank 0's batches, with rank 1's
-/// own last sequence and record.
 #[tokio::test]
 async fn a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes() {
     let mut lab = rank_lab(
@@ -2377,8 +2211,9 @@ async fn a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes() {
         tagged(&mut stream, 2).await,
         vec![(Some(0), 0), (Some(1), 0)]
     );
-    // Rank 0 publishes about every 10 ms, under the 20 ms tick, for 0.8 s.
     let mut quiet_ranks_beats = Vec::new();
+    // Rank 0 publishes about every 10 ms, under the 20 ms tick, so a tick re-armed per batch
+    // would never fire.
     for sequence in 1..=80u64 {
         let block = i64::try_from(sequence).expect("a small sequence");
         lab.publish(0, sequence, &store_payload(1.0, &[block + 1], Some(block)))
@@ -2400,10 +2235,6 @@ async fn a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes() {
     );
 }
 
-/// A stream resumed at the publisher's newest sequence is owed nothing from
-/// the history, and while the publisher stays quiet its `load_only` batches
-/// repeat the cursor it came with: the rank's entry in `sent` starts at the
-/// cursor, before the stream's first batch.
 #[tokio::test]
 async fn a_resumed_quiet_stream_repeats_its_cursor_in_its_heartbeats() {
     let mut lab = start_lab_with_loads(
@@ -2428,10 +2259,6 @@ async fn a_resumed_quiet_stream_repeats_its_cursor_in_its_heartbeats() {
     }
 }
 
-/// The request carries one cursor and a relay over several ranks cannot
-/// tell what the gateway holds of the others (nothing below it may be
-/// resent on a fresh stream): the cursor is refused, and the
-/// resubscription from zero the gateway answers with gets every window.
 #[tokio::test]
 async fn a_cursor_on_a_relay_over_several_ranks_is_refused_for_a_resubscription_from_zero() {
     let mut lab = start_rank_lab(2, 100).await;
@@ -2463,9 +2290,6 @@ async fn a_cursor_on_a_relay_over_several_ranks_is_refused_for_a_resubscription_
     );
 }
 
-/// Once a window rolled, a subscriber from zero gets the state snapshot:
-/// one chunk per rank here, each stamped at its own rank's cursor, so
-/// each rank's live stream continues right after its chunk.
 #[tokio::test]
 async fn a_snapshot_stamps_each_rank_at_its_own_cursor() {
     let mut lab = start_rank_lab(2, 2).await;
@@ -2518,10 +2342,6 @@ async fn a_snapshot_stamps_each_rank_at_its_own_cursor() {
     assert_eq!(lab.relay.counts().served_snapshots, 1);
 }
 
-/// One rank's publisher starting over ends live streams as any restart
-/// does, but clears that rank's window and blocks only: a fresh
-/// subscriber gets the other rank's window as it was and the restarted
-/// rank's new incarnation from its start.
 #[tokio::test]
 async fn a_restart_on_one_rank_clears_that_ranks_window_only() {
     let mut lab = start_rank_lab(2, 100).await;
@@ -2549,8 +2369,6 @@ async fn a_restart_on_one_rank_clears_that_ranks_window_only() {
     assert_eq!(lab.relay.live_ranks(), 2);
 }
 
-/// A publisher batch on rank 0 with one `BlockStored`: `hashes` chained
-/// from `parent`, two tokens per block, stamped `ts`.
 fn store_payload(ts: f64, hashes: &[i64], parent: Option<i64>) -> Vec<u8> {
     let tokens: Vec<u32> = (0..hashes.len() as u32 * 2).collect();
     let batch = serde_json::json!([ts, [{
@@ -2578,7 +2396,6 @@ fn is_cleared(event: &common::KvCacheEvent) -> bool {
     matches!(event.data, Some(kv_cache_event::Data::Cleared(_)))
 }
 
-/// `(parent, hashes)` of every stored event of a batch, in order.
 fn stored_hashes(batch: &common::KvEventBatch) -> Vec<(Option<i64>, Vec<i64>)> {
     batch
         .events
@@ -2593,10 +2410,6 @@ fn stored_hashes(batch: &common::KvEventBatch) -> Vec<(Option<i64>, Vec<i64>)> {
         .collect()
 }
 
-/// Once the window has rolled, a subscriber without a cursor gets the
-/// live set as a snapshot cut at the newest sequence, then live events
-/// from the next one; a batch published between the subscription and
-/// the first poll follows the snapshot, once.
 #[tokio::test]
 async fn after_the_window_rolled_a_subscriber_without_a_cursor_gets_a_snapshot_then_live() {
     let mut lab = start_lab(3, false).await;
@@ -2608,7 +2421,6 @@ async fn after_the_window_rolled_a_subscriber_without_a_cursor_gets_a_snapshot_t
     lab.publish(5, &store_payload(5.0, &[21, 22], None)).await;
     wait_relayed(&lab.relay, 6).await;
     let mut stream = lab.subscribe(0).expect("a snapshot");
-    // Published before the first poll: must follow the snapshot.
     lab.publish(6, &store_payload(6.0, &[30], Some(22))).await;
     wait_relayed(&lab.relay, 7).await;
     let chunk = read(&mut stream).await;
@@ -2641,8 +2453,6 @@ async fn after_the_window_rolled_a_subscriber_without_a_cursor_gets_a_snapshot_t
     );
 }
 
-/// A cursor below the window is still refused, and the resubscription
-/// from zero the gateway answers with gets the snapshot.
 #[tokio::test]
 async fn a_stale_cursor_below_the_window_is_refused_and_zero_gets_the_snapshot() {
     let mut lab = start_lab(2, false).await;
@@ -2652,7 +2462,6 @@ async fn a_stale_cursor_below_the_window_is_refused_and_zero_gets_the_snapshot()
             .await;
     }
     wait_relayed(&lab.relay, 5).await;
-    // The window is 3..=4; cursor 1 wants 2, gone.
     let status = refused(lab.subscribe(1));
     assert_eq!(status.code(), tonic::Code::OutOfRange);
     assert!(
@@ -2681,7 +2490,6 @@ async fn a_stale_cursor_below_the_window_is_refused_and_zero_gets_the_snapshot()
     assert_eq!((counts.out_of_range, counts.served_snapshots), (1, 1));
 }
 
-/// A relayed batch of `blocks` chained device blocks of 16 tokens on rank 0.
 fn synthetic_batch(seq: u64, blocks: i64) -> common::KvEventBatch {
     let first = seq as i64 * blocks + 1;
     common::KvEventBatch {
@@ -2717,9 +2525,6 @@ fn unix_now() -> f64 {
         .as_secs_f64()
 }
 
-/// Publish `sequences` one at a time, each stamped with its publish time
-/// and read back on `live` before the next: the relay's latency per
-/// batch in milliseconds.
 async fn publish_timed(
     lab: &mut Lab,
     sequences: std::ops::Range<u64>,
@@ -2736,12 +2541,6 @@ async fn publish_timed(
     latencies
 }
 
-/// A large worker's pool (676k blocks) behind a rolled window: the
-/// snapshot is cut atomically at the relay's cursor while live batches
-/// stream through to another subscriber, which sees no stall beyond the
-/// one pass under the lock; the snapshot subscriber, not read until the
-/// cut is long past, gets every chunk and then the live stream from the
-/// cut, nothing twice and nothing missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
     clippy::print_stderr,
@@ -2756,7 +2555,6 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
     let preloaded = BATCHES * PER_BATCH as u64;
     let last = BATCHES - 1;
     let mut live = lab.subscribe(last).expect("at the newest sequence");
-    // The SUB connects asynchronously: publish the next sequence until it lands.
     let next = last + 1;
     for _ in 0..250 {
         lab.publish(next, &store_payload(unix_now(), &[-1], None))
@@ -2769,7 +2567,6 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
     assert_eq!(read(&mut live).await.sequence_number, next);
     let control = publish_timed(&mut lab, next + 1..next + 201, &mut live).await;
 
-    // The snapshot is taken while live batches keep flowing to `live`.
     let relay = Arc::clone(&lab.relay);
     let taking = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
@@ -2807,7 +2604,6 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
         max(&during)
     );
 
-    // Not read until now: the chunks come whole, then live from the cut.
     let mut chunks = Vec::new();
     let first_live = loop {
         let batch = read(&mut snapshot).await;
@@ -2835,8 +2631,6 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
         );
         let marker = chunk.snapshot.as_ref().unwrap();
         assert_eq!((marker.index, marker.count), (index as u32, count));
-        // Every live batch up to the cut stored one block: the state and
-        // the cut agree, so the collection and the cursor were one guard.
         assert_eq!(marker.blocks, blocks_at_cut);
     }
     assert!(is_cleared(&chunks[0].events[0]));
@@ -2862,8 +2656,6 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
     }
 }
 
-/// `batches` synthetic batches per rank (sequences `1..=batches`) of
-/// `per_batch` blocks each, for [`KvEventRelay::preload`].
 fn ranked_batches(
     ranks: i32,
     batches: u64,
@@ -2877,9 +2669,6 @@ fn ranked_batches(
     })
 }
 
-/// A snapshot subscription's chunks, then the next `live` batches as
-/// `(rank, sequence)`: the cut per rank (its last chunk's stamp), the
-/// blocks every chunk claims, and the batches after the chunks.
 async fn snapshot_then_live(
     stream: &mut BoxStream<common::KvEventBatch>,
     live: usize,
@@ -2909,13 +2698,6 @@ async fn snapshot_then_live(
     (cut, blocks.unwrap_or_default(), after)
 }
 
-/// A gateway fleet rolling out (four replicas, one subscription per rank
-/// worker: sixteen from zero at once) against a large DP4 state: one
-/// snapshot is cut and built for all of them, the subscribe calls return
-/// at once and the runtime's workers keep ticking while it builds (the
-/// copy runs on the blocking pool in short holds of the lock), every
-/// subscriber gets the same cut, and the live batches after it reach each
-/// exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
     clippy::print_stderr,
@@ -2931,7 +2713,6 @@ async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runti
         .await;
     let per_rank = 1 + BATCHES * PER_BATCH as u64;
 
-    // Another task's tick latency on the same runtime while the fleet subscribes.
     let stop = Arc::new(AtomicBool::new(false));
     let worst_tick = Arc::new(AtomicU64::new(0));
     #[expect(
@@ -2975,7 +2756,6 @@ async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runti
         slowest_call = slowest_call.max(took);
         streams.push(stream);
     }
-    // The first chunk of each is the build done.
     let mut firsts = Vec::new();
     for stream in &mut streams {
         firsts.push(read(stream).await);
@@ -3024,11 +2804,6 @@ async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runti
     }
 }
 
-/// A subscriber from zero that comes after the shared snapshot was cut
-/// joins it while another still holds it: the same chunks, then the
-/// batches each rank relayed since the cut from the windows, then live,
-/// each once. Once a window no longer reaches back to the cut, the next
-/// subscriber gets a snapshot of its own.
 #[tokio::test]
 async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut() {
     let mut lab = start_rank_lab(2, 50).await;
@@ -3042,7 +2817,6 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
         .await;
     wait_relayed(&lab.relay, 2 + 200 + 6).await;
     let mut late = lab.subscribe(0).expect("the same snapshot");
-    // Never read: it holds the build past the rollover below.
     let held = lab.subscribe(0).expect("the same snapshot");
     let counts = lab.relay.counts();
     assert_eq!((counts.served_snapshots, counts.snapshots_built), (3, 1));
@@ -3064,7 +2838,6 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
         assert_eq!(tagged(stream, 1).await, vec![(Some(0), 106)]);
     }
 
-    // Rank 0's window rolls past the cut: a third subscriber cannot join.
     for seq in 107..=170 {
         lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
             .await;
@@ -3123,8 +2896,6 @@ async fn a_snapshot_nobody_waits_for_any_more_is_dropped() {
     assert_eq!(lab.relay.counts().snapshots_built, 2);
 }
 
-/// A build whose every subscriber left before its first step stops there:
-/// nothing copied, nothing kept, and it counts as abandoned.
 #[tokio::test]
 async fn a_build_nobody_waits_for_stops_before_its_first_step() {
     let lab = start_rank_lab(2, 50).await;
@@ -3154,7 +2925,6 @@ async fn a_build_nobody_waits_for_stops_before_its_first_step() {
     assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
 }
 
-/// A build whose every subscriber left as its copy completed counts as abandoned too.
 #[tokio::test]
 async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandoned() {
     let lab = start_rank_lab(2, 50).await;
@@ -3188,9 +2958,6 @@ async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandon
     assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
 }
 
-/// A snapshot build that panics ends the subscriber waiting for it with
-/// INTERNAL naming the panic, keeps nothing in the state and counts as
-/// failed; it is not joined, so the next subscriber from zero gets its own.
 #[tokio::test]
 async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
     let lab = start_rank_lab(2, 50).await;
@@ -3222,7 +2989,6 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
         (build, pending)
     };
     let mut joined = lab.subscribe(0).expect("joins the build in flight");
-    // Never polled: it keeps the failed build alive, so the next subscriber finds it.
     let held = lab.subscribe(0).expect("joins the build in flight");
     assert_eq!(lab.relay.counts().snapshots_built, 0);
     drop(build);
@@ -3255,14 +3021,10 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
     drop(held);
 }
 
-/// A rank whose unknown count settled since the cut (a start replay was
-/// still relaying at it) leaves the build unjoinable: a joiner would be told
-/// the count of the cut.
 #[tokio::test]
 async fn a_rank_whose_unknown_count_settled_since_the_cut_starts_a_new_snapshot() {
     let mut lab = start_rank_lab(2, 50).await;
     lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
-    // Never read: it holds the build.
     let held = lab.subscribe(0).expect("a snapshot");
     {
         let mut shared = lock(&lab.relay.shared);
@@ -3274,9 +3036,6 @@ async fn a_rank_whose_unknown_count_settled_since_the_cut_starts_a_new_snapshot(
     drop(held);
 }
 
-/// A rank that restarted since the cut leaves the build in flight
-/// unjoinable even once its new incarnation passes the old cut: the next
-/// subscriber from zero gets a snapshot of its own, cut at the new cursor.
 #[tokio::test]
 async fn a_restart_since_the_cut_starts_a_new_snapshot() {
     let lab = start_rank_lab(2, 50).await;
@@ -3301,9 +3060,6 @@ async fn a_restart_since_the_cut_starts_a_new_snapshot() {
     assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 110)]));
 }
 
-/// A snapshot subscriber that falls behind the live channel is refilled
-/// from each rank's window after the cut its snapshot carried, each batch
-/// once.
 #[tokio::test]
 async fn a_snapshot_subscriber_that_falls_behind_is_refilled_from_its_cut() {
     LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
@@ -3312,12 +3068,7 @@ async fn a_snapshot_subscriber_that_falls_behind_is_refilled_from_its_cut() {
     lab.relay.preload(ranked_batches(2, 100, 4));
     let mut stream = lab.subscribe(0).expect("a snapshot");
     for batch in ranked_batches(2, 110, 1).skip(200) {
-        lab.relay.preload([batch.clone()]);
-        let receivers = lab.relay.live.receiver_count();
-        let _ = lab
-            .relay
-            .live
-            .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+        emit_batch(&lab.relay, &batch);
     }
     let mut expected: Vec<_> = (101..=110)
         .flat_map(|seq| [(Some(0), seq), (Some(1), seq)])
@@ -3398,10 +3149,6 @@ async fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
     assert!(worst[BUILDS / 2] < bound, "{worst:?} over {taken} takes");
 }
 
-/// The normalizer's counters ride on the relay: readable after every
-/// relayed batch and logged with the relay's own counts, so a live run
-/// shows what was forwarded, dropped by reason and, with the engine-hash
-/// check on, verified.
 #[tokio::test]
 async fn the_relays_wire_counts_follow_the_normalizer() {
     let mut lab = start_lab(8, false).await;
@@ -3421,12 +3168,6 @@ async fn the_relays_wire_counts_follow_the_normalizer() {
     assert_eq!(wire.window_only_stores, 0);
 }
 
-/// Before the stream has sent a batch there is no sequence a heartbeat
-/// could repeat, so a quiet publisher at the start gets none for a
-/// subscriber that did not ask for records before the first batch: a
-/// gateway that predates the load field would take the publisher's
-/// first batch for a duplicate of a heartbeat numbered 0. The first real
-/// batch opens the heartbeats.
 #[tokio::test]
 async fn no_heartbeat_goes_out_before_the_streams_first_batch() {
     let loads = StubLoads::new(2, 0);
@@ -3455,13 +3196,6 @@ async fn no_heartbeat_goes_out_before_the_streams_first_batch() {
     assert_eq!(beat.sequence_number, 0);
 }
 
-/// A subscriber that asks for records before the publisher's first batch
-/// (every gateway that knows `load_only`) hears from the relay from the
-/// subscription on: a `load_only` batch numbered 0 within a tick, one
-/// for each change of the record after it (a frozen engine's growing
-/// silence is such a change) and the heartbeats between; the publisher's
-/// first batch is then relayed as itself, not skipped as a repeat of
-/// their number, and the heartbeats repeat its sequence from there.
 #[tokio::test]
 async fn a_subscriber_that_asks_gets_records_before_the_publishers_first_batch() {
     let loads = StubLoads::new(0, 0);
@@ -3484,10 +3218,6 @@ async fn a_subscriber_that_asks_gets_records_before_the_publishers_first_batch()
     assert!(load_only_marker(&first), "{first:?}");
     assert_eq!((first.sequence_number, first.events.len()), (0, 0));
     assert_eq!(record_of(&first).running_requests, 0);
-    // The record moves: a batch numbered 0 still carries it (heartbeats of
-    // the unchanged record may come first). Every heartbeat carries the
-    // record of its moment, so a stale one fails at the deadline instead of
-    // leaving the case waiting.
     loads.set(1, 0);
     timeout(Duration::from_secs(5), async {
         loop {
@@ -3501,8 +3231,6 @@ async fn a_subscriber_that_asks_gets_records_before_the_publishers_first_batch()
     })
     .await
     .expect("the moved record within the deadline");
-    // The publisher's first batch is relayed as itself, and the
-    // heartbeats repeat its sequence.
     lab.prime().await;
     let live = loop {
         let batch = read(&mut stream).await;
@@ -3517,7 +3245,6 @@ async fn a_subscriber_that_asks_gets_records_before_the_publishers_first_batch()
     assert_eq!(beat.sequence_number, 0);
 }
 
-/// Input capacity appearance/expiry is immediate; small sample noise is not a push.
 #[test]
 fn prefill_capacity_changes_use_the_throughput_tolerance() {
     let mut last = common::EngineLoad::default();
@@ -3562,6 +3289,269 @@ fn request_and_resident_token_counts_alone_change_the_load_record() {
     }
 }
 
+#[test]
+fn a_rank_mask_change_alone_changes_the_load_record() {
+    let before = common::EngineLoad {
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b0011),
+        ..Default::default()
+    };
+    for mask in [Some(0b1100), Some(0b0111), None] {
+        let after = common::EngineLoad {
+            dp_rank_mask: mask,
+            ..before.clone()
+        };
+        assert!(load_changed(&before, &after));
+        assert!(load_changed(&after, &before));
+    }
+    assert!(!load_changed(&before, &before.clone()));
+}
+
+#[tokio::test]
+async fn install_handshake_relay_reconciles_offsets_and_rejects_ambiguous_fallbacks() {
+    use engine_zmq_adapter::EosTokenIds;
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig},
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+
+    use crate::{
+        metrics::{Identity, ServicerMetrics},
+        servicer::Shared as ServicerShared,
+    };
+
+    fn test_shared(boot: KvRelayState) -> ServicerShared {
+        let metrics = ServicerMetrics::new(
+            &Identity {
+                model: "m".to_string(),
+                wire: "test",
+                ranks: 1,
+                max_model_len: 8,
+                matches_string_stops: false,
+                processes_media: false,
+            },
+            false,
+        )
+        .expect("metrics");
+        ServicerShared::new(boot, metrics, None, None)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Outcome {
+        Ready(Vec<RankSource>),
+        Disabled,
+        Pending,
+    }
+
+    async fn run(
+        boot: KvRelayState,
+        locality: EndpointLocality,
+        boot_endpoint: &str,
+        boot_replay: &str,
+        peers: Vec<(EngineId, EngineCoreReadyResponse)>,
+    ) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let count = peers.len();
+        let connects = peers
+            .into_iter()
+            .map(|(id, ready)| connect_to_frontend(&hs, id, ready));
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                count,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all(connects),
+        );
+        let client = client.expect("connect");
+        let _engines: Vec<_> = engines.into_iter().map(Result::unwrap).collect();
+        let shared = test_shared(boot);
+        install_handshake_relay(&shared, &client, locality, boot_endpoint, boot_replay, "");
+        match shared.kv_relay_state() {
+            KvRelayState::Ready(r) => Outcome::Ready(r.sources().to_vec()),
+            KvRelayState::Disabled => Outcome::Disabled,
+            KvRelayState::Pending => Outcome::Pending,
+        }
+    }
+
+    let ready = |rank: u32, cfg: Option<KvEventsConfig>| EngineCoreReadyResponse {
+        data_parallel_rank: rank,
+        kv_events_config: cfg,
+        ..default_ready_response()
+    };
+
+    // Lone rank 1 over loopback TCP offsets both publish and replay ports by rank (1), not 0.
+    assert_eq!(
+        run(
+            KvRelayState::Pending,
+            EndpointLocality::LoopbackTcp,
+            "tcp://127.0.0.1:45557",
+            "tcp://127.0.0.1:45657",
+            vec![(EngineId::from_engine_index(1), ready(1, None))],
+        )
+        .await,
+        Outcome::Ready(vec![RankSource {
+            rank: 1,
+            endpoint: "tcp://127.0.0.1:45558".into(),
+            replay_endpoint: Some("tcp://127.0.0.1:45658".into()),
+            topic: None,
+        }])
+    );
+
+    // Same-host boot relay covering only [0] is replaced when engines [0, 1] connect on TCP.
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "tcp://127.0.0.1:45557", None, "", 1),
+            EndpointLocality::SameHost,
+            "tcp://127.0.0.1:45557",
+            "",
+            vec![
+                (EngineId::from_engine_index(0), ready(0, None)),
+                (EngineId::from_engine_index(1), ready(1, None)),
+            ],
+        )
+        .await,
+        Outcome::Ready(vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:45557".into(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:45558".into(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ])
+    );
+
+    // Same-host Ready arm keeps the engine's reported endpoint and topic.
+    let reported = KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".into(),
+        endpoint: "ipc:///tmp/rank1.sock".into(),
+        replay_endpoint: None,
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: "kv-r1".into(),
+    };
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "ipc:///tmp/kv.sock", None, "", 1),
+            EndpointLocality::SameHost,
+            "ipc:///tmp/kv.sock",
+            "",
+            vec![(EngineId::from_engine_index(1), ready(1, Some(reported)))],
+        )
+        .await,
+        Outcome::Ready(vec![RankSource {
+            rank: 1,
+            endpoint: "ipc:///tmp/rank1.sock".into(),
+            replay_endpoint: None,
+            topic: Some("kv-r1".into()),
+        }])
+    );
+
+    // Same-host Unroutable arm (ephemeral port 0) disables the mismatched boot relay.
+    let bad = KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".into(),
+        endpoint: "tcp://127.0.0.1:0".into(),
+        replay_endpoint: None,
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: String::new(),
+    };
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "ipc:///tmp/kv.sock", None, "", 1),
+            EndpointLocality::SameHost,
+            "ipc:///tmp/kv.sock",
+            "",
+            vec![(EngineId::from_engine_index(1), ready(1, Some(bad)))],
+        )
+        .await,
+        Outcome::Disabled
+    );
+
+    // Collapsed duplicate opaque ranks disable loopback TCP fallback instead of partial/pending.
+    assert_eq!(
+        run(
+            KvRelayState::Pending,
+            EndpointLocality::LoopbackTcp,
+            "tcp://127.0.0.1:45557",
+            "",
+            vec![
+                (EngineId::from(b"opaque-a"), ready(0, None)),
+                (EngineId::from(b"opaque-b"), ready(0, None)),
+            ],
+        )
+        .await,
+        Outcome::Disabled
+    );
+
+    // Collapsed ranks on same host replace even a boot relay covering [0] and disable it.
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "ipc:///tmp/kv.sock", None, "", 1),
+            EndpointLocality::SameHost,
+            "ipc:///tmp/kv.sock",
+            "",
+            vec![
+                (EngineId::from(b"opaque-a"), ready(0, None)),
+                (EngineId::from(b"opaque-b"), ready(0, None)),
+            ],
+        )
+        .await,
+        Outcome::Disabled
+    );
+
+    // Two ranks on one same-host ipc:// path collide after offsetting, so the relay is disabled.
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "ipc:///tmp/kv.sock", None, "", 1),
+            EndpointLocality::SameHost,
+            "ipc:///tmp/kv.sock",
+            "",
+            vec![
+                (EngineId::from_engine_index(0), ready(0, None)),
+                (EngineId::from_engine_index(1), ready(1, None)),
+            ],
+        )
+        .await,
+        Outcome::Disabled
+    );
+
+    // Distinct publish ports with one shared ipc:// replay endpoint disable the ambiguous relay.
+    assert_eq!(
+        run(
+            KvRelayState::Pending,
+            EndpointLocality::LoopbackTcp,
+            "tcp://127.0.0.1:45557",
+            "ipc:///tmp/replay.sock",
+            vec![
+                (EngineId::from_engine_index(0), ready(0, None)),
+                (EngineId::from_engine_index(1), ready(1, None)),
+            ],
+        )
+        .await,
+        Outcome::Disabled
+    );
+}
+
 /// A replay ROUTER bound on a free port, and its endpoint.
 async fn bare_replay_router() -> (RouterSocket, String) {
     let mut router = RouterSocket::new();
@@ -3573,7 +3563,6 @@ async fn bare_replay_router() -> (RouterSocket, String) {
     (router, endpoint)
 }
 
-/// One replay reply to the requester `identity`, as vLLM frames it.
 fn replay_reply(identity: &[u8], sequence: u64) -> ZmqMessage {
     let mut reply = ZmqMessage::from(identity.to_vec());
     reply.push_back(Vec::new().into());
@@ -3593,8 +3582,6 @@ async fn a_gap_fills_page_stops_at_the_gaps_end_and_asks_no_more() {
     let engine = async {
         let request = router.recv().await.expect("request");
         let frames = replay_request_frames(&request, 5);
-        // The buffer runs far past the gap, with no end marker in sight;
-        // sends after the pager hung up may fail.
         for sequence in 5..=900 {
             let _ = router.send(replay_reply(&frames[0], sequence)).await;
         }
@@ -3627,16 +3614,12 @@ async fn the_time_budget_bounds_a_page_that_never_goes_quiet() {
     let engine = async {
         let request = router.recv().await.expect("request");
         let frames = replay_request_frames(&request, 0);
-        // A batch every 20 ms, under the idle silence, for far longer than the
-        // budget.
         for sequence in 0..500u64 {
             if router
                 .send(replay_reply(&frames[0], sequence))
                 .await
                 .is_err()
             {
-                // The pager hung up (a stall ended its page): stay up, as
-                // the engine does, while it asks again.
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3644,7 +3627,6 @@ async fn the_time_budget_bounds_a_page_that_never_goes_quiet() {
         std::future::pending::<()>().await;
     };
     let started = Instant::now();
-    // A 100 ms timeout: a 400 ms budget over every page.
     let mut replay = Replay::new(
         &endpoint,
         0,
@@ -3669,21 +3651,15 @@ async fn the_time_budget_bounds_a_page_that_never_goes_quiet() {
     assert!(!replay.complete());
 }
 
-/// The start replay pages on to the engine's newest batch while the live
-/// socket is not read: the live copies of what it relayed, queued on the
-/// socket meanwhile, are duplicates, not a publisher restart, the counter's
-/// first batches 0 and 1 included.
 #[tokio::test]
 async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
     let mut lab = start_lab_unanswered(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
-    // The SUB joined before the start replay asked.
     let request = lab.replay_requested(0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
         .await;
     let request = lab.replay_requested(1).await;
-    // The engine publishes while page two is pending: the live copies queue.
     for sequence in 0..=4 {
         lab.publish(sequence, &batch2).await;
     }
@@ -3717,14 +3693,9 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
     );
 }
 
-/// The engine's buffer rolls between two start replay pages while the live
-/// socket queues what it publishes: page two starts past where page one
-/// stopped. The start replay stops before the roll rather than mark the
-/// skipped sequences lost, so their queued live batches carry on from page
-/// one's end instead of reading as a regression under a cursor past them.
 #[tokio::test]
 async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_before_the_roll() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let mut lab = start_lab_unanswered(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
@@ -3760,9 +3731,6 @@ async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_be
     assert_eq!(rolled.len(), 1, "the roll is warned once: {rolled:?}");
 }
 
-/// The same roll between start replay pages with nothing queued live: the
-/// next live batch fills what the start replay left as its gap, and loses
-/// what the engine's buffer no longer holds.
 #[tokio::test]
 async fn a_start_replay_ended_at_a_roll_is_filled_at_the_next_live_batch() {
     let mut lab = start_lab_unanswered(100, true).await;
@@ -3915,10 +3883,6 @@ async fn a_start_replay_cut_short_is_filled_at_the_next_live_batch() {
     );
 }
 
-/// The engine restarts between two start replay pages: page two is the new
-/// engine's. Its live batches 0 and 1, queued meanwhile, carry other payloads
-/// than the old engine's replayed 0 and 1, so they restart the rank rather
-/// than pass for their echo.
 #[tokio::test]
 async fn a_restart_between_start_replay_pages_is_a_restart() {
     let mut lab = start_lab_unanswered(100, true).await;
@@ -3937,9 +3901,6 @@ async fn a_restart_between_start_replay_pages_is_a_restart() {
         &[(1, new(1)), (2, new(2)), (3, new(3)), (4, new(4))],
     )
     .await;
-    // Page two's anchor at sequence 1 has a different payload digest from page
-    // one's tail, so the relay restarts the rank immediately without combining
-    // the two incarnations and then relays the five queued live batches.
     wait_relayed(&lab.relay, 7).await;
     let counts = lab.relay.counts();
     assert_eq!(
@@ -3954,10 +3915,6 @@ async fn a_restart_between_start_replay_pages_is_a_restart() {
     );
 }
 
-/// The engine restarts between two start replay pages and SUB misses the new
-/// publisher's batches 0 and 1: page two asks from the overlapping anchor (1),
-/// sees a different payload digest, discards the old prefix immediately without
-/// combining incarnations, and re-primes cleanly from 0.
 #[tokio::test]
 async fn a_restart_between_start_replay_pages_without_live_prefix_is_detected() {
     let mut lab = start_lab_unanswered(100, true).await;
@@ -3967,15 +3924,12 @@ async fn a_restart_between_start_replay_pages_without_live_prefix_is_detected() 
     tokio::time::sleep(Duration::from_millis(200)).await;
     lab.send_truncated_replay(&request, &[(0, old.clone()), (1, old.clone())])
         .await;
-    // Page two overlaps sequence 1; the restarted publisher returns new(1..=4)
-    // and SUB delivers nothing for 0..=1.
     let request = lab.replay_requested(1).await;
     lab.send_replay(
         &request,
         &[(1, new(1)), (2, new(2)), (3, new(3)), (4, new(4))],
     )
     .await;
-    // The digest mismatch restarts the rank and re-primes from 0.
     let retry = lab.replay_requested(0).await;
     lab.send_replay(
         &retry,
@@ -4000,8 +3954,6 @@ async fn a_restart_between_start_replay_pages_without_live_prefix_is_detected() 
         (7, 5, 1, 0),
         "{counts:?}"
     );
-    // History from 0 must contain only the new incarnation's five batches
-    // (none from old -1).
     let mut fresh = lab.subscribe(0).expect("resynced history");
     let mut hashes = Vec::new();
     for _ in 0..5 {
@@ -4057,10 +4009,6 @@ async fn a_restarted_vllm_batch_at_same_sequence_zero_is_a_restart() {
     assert_eq!(hashes, vec![-22], "stale 0=A must be replaced by 0=B");
 }
 
-/// A start replay ended at a roll whose last page closed on the engine's end
-/// marker: the page was not taken, so the start is not reported complete,
-/// whether the replay reached back to the publisher's start (the summary at
-/// INFO) or not (at WARN).
 #[tokio::test]
 async fn a_start_replay_ended_at_a_roll_is_not_reported_complete() {
     for (first, level) in [(0, "INFO"), (5, "WARN")] {
@@ -4070,10 +4018,7 @@ async fn a_start_replay_ended_at_a_roll_is_not_reported_complete() {
     }
 }
 
-/// [`testing::thread_logs`] keeps a line that another thread, with no
-/// subscriber, reached first. Runs in a process of its own: a parallel test's
-/// live dispatcher (the process-wide capture's included) would stand in for
-/// the helper's second one and hide its loss.
+/// Runs in a process of its own: a parallel test's live dispatcher would hide the loss.
 #[test]
 fn a_thread_logs_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
     const NAME: &str = "kv_events::tests::\
@@ -4108,10 +4053,6 @@ fn a_thread_logs_line_is_kept_though_another_thread_with_no_subscriber_met_it_fi
     assert_eq!(logs.lines_containing(LINE).len(), 1);
 }
 
-/// The start replay's primed summary when page one brings `first` and
-/// `first + 1`, and page two, under the end marker, starts two past where
-/// page one stopped. Read at INFO on this thread, so the summary's level does not
-/// decide whether the line is seen.
 async fn primed_line_after_a_roll(first: u64) -> String {
     let (logs, _subscribed) = testing::thread_logs(tracing::Level::INFO);
     let mut lab = start_lab_unanswered(100, true).await;
@@ -4145,8 +4086,6 @@ async fn primed_line_after_a_roll(first: u64) -> String {
     lines[0].clone()
 }
 
-/// A snapshot taken while the start replay waits for its next page reads
-/// the stretch the replay no longer reaches as unknown, already.
 #[tokio::test]
 async fn a_snapshot_between_start_replay_pages_knows_what_the_replay_lacks() {
     let mut lab = start_lab(100, true).await;
@@ -4155,7 +4094,6 @@ async fn a_snapshot_between_start_replay_pages_knows_what_the_replay_lacks() {
     lab.send_truncated_replay(&request, &[(5, batch2.clone()), (6, batch2.clone())])
         .await;
     let request = lab.replay_requested(7).await;
-    // Page one is relayed; page two is not answered yet.
     let mut fresh = lab.subscribe(0).expect("a snapshot");
     let chunk = read(&mut fresh).await;
     assert_eq!(
@@ -4169,13 +4107,8 @@ async fn a_snapshot_between_start_replay_pages_knows_what_the_replay_lacks() {
     assert_eq!(lab.relay.counts().unknown_before_start, 5);
 }
 
-/// A gap's page that skips past the gap's end mid-burst lost the rest of the
-/// gap at the mark, not to a buffer that rolled: the next page asks from the
-/// first missing sequence.
 #[tokio::test]
 async fn a_gap_page_that_skips_past_the_gaps_end_mid_burst_is_asked_again() {
-    // A skip within the gap, then past its end; and a skip straight past
-    // its end from the gap's first batch.
     assert_eq!(
         gap_pages_after_a_skip(2, 9, &[2, 3, 20], 4).await,
         vec![vec![2, 3], (4..=9).collect::<Vec<u64>>()]
@@ -4186,9 +4119,6 @@ async fn a_gap_page_that_skips_past_the_gaps_end_mid_burst_is_asked_again() {
     );
 }
 
-/// The pages of a gap `from..=until`'s replay whose first page answers
-/// `first` and whose second, which must ask from `again`, answers the rest
-/// of the gap.
 async fn gap_pages_after_a_skip(from: u64, until: u64, first: &[u64], again: u64) -> Vec<Vec<u64>> {
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
@@ -4230,12 +4160,9 @@ async fn gap_pages_after_a_skip(from: u64, until: u64, first: &[u64], again: u64
     }
 }
 
-/// A gap's replay whose buffer already rolled past the whole gap answers at
-/// once with a batch past the gap's end: the replay ends without a batch,
-/// but the engine answered, so no early-end warning blames its silence.
 #[tokio::test]
 async fn a_gap_the_buffer_rolled_past_ends_the_replay_without_a_silence_warning() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
         let request = router.recv().await.expect("request");
@@ -4274,7 +4201,7 @@ async fn a_gap_the_buffer_rolled_past_ends_the_replay_without_a_silence_warning(
 
 #[tokio::test]
 async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
         let request = router.recv().await.expect("request");
@@ -4285,8 +4212,7 @@ async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
                 .await
                 .expect("reply");
         }
-        // Silence: the page ends at the mark it never reached, so the pager
-        // asks again, and gets a reply it cannot read.
+        // Silence ends the page at the mark it never reached, so the pager asks again.
         let request = router.recv().await.expect("second request");
         let frames = replay_request_frames(&request, 2);
         let mut malformed = ZmqMessage::from(frames[0].clone());
@@ -4314,7 +4240,6 @@ async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
     };
     assert_eq!(pages, vec![vec![0, 1]]);
     assert!(!replay.complete());
-    // One warning, carrying both the stop and the page's error.
     let lines = logs.lines_containing(&endpoint);
     assert_eq!(lines.len(), 1, "one warning line: {lines:?}");
     assert!(
@@ -4324,10 +4249,6 @@ async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
     );
 }
 
-/// Handshake-reported per-rank `kv_events_config` entries preserve distinct
-/// remote host endpoints without re-offsetting ports, resolve local bind
-/// wildcards on same-host transports to loopback (IPv4 and IPv6), sort by
-/// rank, and skip disabled or non-ZMQ entries.
 #[test]
 fn sources_from_engines_resolves_per_rank_endpoints_across_hosts() {
     use engine_zmq_client::{
@@ -4356,8 +4277,6 @@ fn sources_from_engines_resolves_per_rank_endpoints_across_hosts() {
         topic: topic.to_string(),
     };
 
-    // Same-host transport: out-of-order engines with IPv4 and IPv6 wildcards
-    // and distinct per-rank topics preserve each rank's own topic.
     let engines = vec![
         engine(
             2,
@@ -4397,8 +4316,6 @@ fn sources_from_engines_resolves_per_rank_endpoints_across_hosts() {
         }
     );
 
-    // Cross-host transport with concrete node IPs (IPv4 and IPv6) and distinct
-    // per-rank topics succeeds and preserves each rank's topic.
     let cross_host = vec![
         engine(
             1,
@@ -4430,7 +4347,6 @@ fn sources_from_engines_resolves_per_rank_endpoints_across_hosts() {
         }
     );
 
-    // Engines without any enabled ZMQ publisher yield NoneReported.
     assert_eq!(
         sources_from_engines(
             &[
@@ -4455,8 +4371,6 @@ fn sources_from_engines_resolves_per_rank_endpoints_across_hosts() {
         HandshakeKvSources::NoneReported
     );
 
-    // Partial subset reporting (only some ranks enabled) returns Unroutable so
-    // a half-blind relay is never installed.
     for locality in [
         EndpointLocality::SameHost,
         EndpointLocality::LoopbackTcp,
@@ -4473,8 +4387,6 @@ fn sources_from_engines_resolves_per_rank_endpoints_across_hosts() {
         );
     }
 
-    // Duplicate resolved endpoints (or replay endpoints) across distinct DP
-    // ranks return Unroutable so one publisher is never subscribed twice.
     let dup_endpoint = vec![
         engine(0, Some(zmq("tcp://10.0.0.1:5557", None, ""))),
         engine(1, Some(zmq("tcp://10.0.0.1:5557", None, ""))),
@@ -4507,11 +4419,6 @@ fn sources_from_engines_resolves_per_rank_endpoints_across_hosts() {
     );
 }
 
-/// On cross-host `tcp://` transport, any wildcard, loopback, or node-local
-/// KV-event endpoint (or replay endpoint) returns `Unroutable` so the servicer
-/// never installs a partial or loopback-rewritten relay that skews cache-aware
-/// routing toward the leader node. Loopback `tcp://` still accepts explicit
-/// loopback ports while refusing multi-rank wildcards.
 #[test]
 fn sources_from_engines_refuses_unroutable_endpoints_on_tcp_transport() {
     use engine_zmq_client::{
@@ -4580,7 +4487,6 @@ fn sources_from_engines_refuses_unroutable_endpoints_on_tcp_transport() {
         "ipc:///tmp/kv.sock",
         "inproc://kv",
     ] {
-        // Rank 0 has a valid node IP; rank 1 reports an unroutable endpoint.
         let engines = vec![
             engine(0, "tcp://10.0.0.1:41001", None),
             engine(1, bad_endpoint, None),
@@ -4591,7 +4497,6 @@ fn sources_from_engines_refuses_unroutable_endpoints_on_tcp_transport() {
             "expected cross-host tcp to reject endpoint {bad_endpoint}"
         );
 
-        // Same check when the unroutable address sits in `replay_endpoint`.
         let replay_engines = vec![
             engine(0, "tcp://10.0.0.1:41001", None),
             engine(1, "tcp://10.0.0.2:41002", Some(bad_endpoint)),
@@ -4603,7 +4508,6 @@ fn sources_from_engines_refuses_unroutable_endpoints_on_tcp_transport() {
         );
     }
 
-    // LoopbackTcp with multiple ranks allows explicit loopback endpoints...
     let loopback_explicit = vec![
         engine(0, "tcp://127.0.0.1:41001", None),
         engine(1, "tcp://127.0.0.1:41002", None),
@@ -4613,7 +4517,6 @@ fn sources_from_engines_refuses_unroutable_endpoints_on_tcp_transport() {
         HandshakeKvSources::Ready { sources } if sources.len() == 2
     ));
 
-    // ...and refuses multi-rank wildcards.
     for wildcard in ["tcp://*:5557", "tcp://0.0.0.0:5557", "tcp://[::]:5557"] {
         let loopback_wildcard = vec![
             engine(0, "tcp://127.0.0.1:41001", None),
@@ -4626,7 +4529,6 @@ fn sources_from_engines_refuses_unroutable_endpoints_on_tcp_transport() {
         );
     }
 
-    // Single-rank LoopbackTcp still resolves a wildcard to loopback.
     assert_eq!(
         sources_from_engines(
             &[engine(0, "tcp://*:5557", None)],
@@ -4643,20 +4545,13 @@ fn sources_from_engines_refuses_unroutable_endpoints_on_tcp_transport() {
     );
 }
 
-/// When connected engines omit `kv_events_config` at handshake, falling back
-/// to `KvEventRelay::for_publisher` is refused for cross-host multi-rank
-/// launches, cross-host single-rank wildcard/loopback/node-local endpoints,
-/// and any ephemeral port `0` endpoint (such as `tcp://*:0`) on `endpoint` or
-/// `replay_endpoint`.
 #[test]
 fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints() {
-    // Cross-host multi-rank always refuses single-host port-offsetting.
     assert!(
         fallback_refusal_reason("tcp://10.0.0.5:5557", "", EndpointLocality::CrossHostTcp, 2,)
             .is_some()
     );
 
-    // Cross-host single-rank refuses wildcard, loopback, node-local, and port 0.
     for bad in [
         "tcp://*:5557",
         "tcp://*:0",
@@ -4683,7 +4578,6 @@ fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints()
         );
     }
 
-    // Cross-host single-rank with concrete reachable endpoint may fall back.
     assert!(fallback_refusal_reason(
         "tcp://10.0.0.5:5557",
         "tcp://10.0.0.5:6557",
@@ -4692,7 +4586,6 @@ fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints()
     )
     .is_none());
 
-    // Port 0 on endpoint or replay_endpoint is refused on every locality.
     for locality in [
         EndpointLocality::SameHost,
         EndpointLocality::LoopbackTcp,
@@ -4705,7 +4598,6 @@ fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints()
         );
     }
 
-    // LoopbackTcp with fixed loopback ports may still fall back.
     assert!(fallback_refusal_reason(
         "tcp://127.0.0.1:5557",
         "tcp://127.0.0.1:6557",
@@ -4713,8 +4605,541 @@ fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints()
         2,
     )
     .is_none());
-    // LoopbackTcp with multiple ranks refuses wildcard fallback.
     assert!(
         fallback_refusal_reason("tcp://*:5557", "", EndpointLocality::LoopbackTcp, 2).is_some()
+    );
+}
+
+#[tokio::test]
+async fn kvcr_all_blocks_cleared_does_not_skip_start_replay() {
+    let mut lab = start_lab(100, true).await;
+    let kvcr_clear = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared", "ownership": "kvcr"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [20],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+
+    let mut requested = None;
+    let router = lab.router.as_mut().expect("router");
+    for _ in 0..250 {
+        lab.publisher
+            .send(golden::frame(b"kv", 2, &kvcr_clear))
+            .await
+            .expect("publish");
+        if let Ok(Ok(request)) = timeout(Duration::from_millis(20), router.recv()).await {
+            requested = Some(replay_request_frames(&request, 0));
+            break;
+        }
+        if lab.relay.counts().relayed >= 1 {
+            break;
+        }
+    }
+    let frames = match requested {
+        Some(frames) => frames,
+        None if lab.relay.counts().relayed >= 1 => {
+            panic!("kvcr AllBlocksCleared must not skip recover_start replay")
+        }
+        None => panic!("the relay never saw sequence 2"),
+    };
+    lab.send_replay(
+        &frames,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, store_payload(1.0, &[11], Some(10))),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().unknown_before_start, 0);
+}
+
+#[tokio::test]
+async fn lag_refill_rejects_publisher_restart_when_new_incarnation_reaches_sent() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let mut lab = start_rank_lab(1, 100).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut live = lab.subscribe(0).expect("live");
+    assert_eq!(
+        tagged(&mut live, 3).await,
+        vec![(Some(0), 0), (Some(0), 1), (Some(0), 2)]
+    );
+
+    lab.publish(0, 0, &store_payload(3.0, &[30], None)).await;
+    lab.publish(0, 1, &store_payload(4.0, &[31], None)).await;
+    lab.publish(0, 2, &store_payload(5.0, &[32], None)).await;
+    lab.publish(0, 3, &store_payload(6.0, &[33], None)).await;
+    wait_relayed(&lab.relay, 7).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(
+        status.code(),
+        tonic::Code::DataLoss,
+        "lag refill across publisher restart must return DATA_LOSS"
+    );
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+}
+
+#[tokio::test]
+async fn kvcr_clear_before_unowned_clear_at_cursor_still_restarts() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+
+    let mixed_clear = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared", "ownership": "kvcr"},
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &mixed_clear).await;
+    lab.publish(1, &store_payload(3.0, &[31], Some(30))).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut fresh = lab.subscribe(0).expect("new incarnation");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert!(is_cleared(&first.events[0]));
+    assert_eq!(stored_hashes(&first), vec![(None, vec![30])]);
+    let second = read(&mut fresh).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+}
+
+#[tokio::test]
+async fn stale_restart_broadcast_does_not_end_newer_subscriber() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+    lab.publish(1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    lab.publish(0, &store_payload(2.0, &[20], None)).await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut stream = lab.subscribe(0).expect("new incarnation");
+    assert_eq!(read(&mut stream).await.sequence_number, 0);
+
+    let _ = lab.relay.live.send(Live::Restart { generation: 1 });
+    lab.publish(1, &store_payload(3.0, &[21], Some(20))).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 1);
+
+    let _ = lab.relay.live.send(Live::Restart { generation: 2 });
+    assert_eq!(read_error(&mut stream).await.code(), tonic::Code::DataLoss);
+}
+
+#[tokio::test]
+async fn owned_clear_after_kvcr_event_at_cursor_is_duplicate_not_restart() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    let primed = read(&mut live).await;
+    assert_eq!(primed.sequence_number, 0);
+    let duplicates_before = lab.relay.counts().live_duplicates;
+
+    let after_kvcr = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {
+            "type": "BlockRemoved",
+            "block_hashes": [99],
+            "medium": "GPU",
+            "ownership": "kvcr",
+        },
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let leading_owned = rmp_serde::to_vec_named(&serde_json::json!([2.5, [
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &after_kvcr).await;
+    lab.publish(0, &leading_owned).await;
+    lab.publish(1, &store_payload(3.0, &[31], None)).await;
+
+    let next = read(&mut live).await;
+    assert_eq!(next.sequence_number, 1);
+    assert_eq!(stored_hashes(&next), vec![(None, vec![31])]);
+    assert_eq!(lab.relay.counts().publisher_restarts, 0);
+    assert!(lab.relay.counts().live_duplicates >= duplicates_before + 2);
+
+    let mut fresh = lab.subscribe(0).expect("original window");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert_eq!(first.events, primed.events);
+    let second = read(&mut fresh).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(None, vec![31])]);
+}
+
+#[tokio::test]
+async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+
+    let mixed_clear = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &mixed_clear).await;
+    lab.publish(1, &store_payload(3.0, &[31], Some(30))).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut fresh = lab.subscribe(0).expect("new incarnation");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert!(is_cleared(&first.events[0]));
+    assert!(is_cleared(&first.events[1]));
+    assert_eq!(stored_hashes(&first), vec![(None, vec![30])]);
+    let second = read(&mut fresh).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+}
+
+#[tokio::test]
+async fn queued_due_records_include_queue_wait_in_age_ms() {
+    struct AgedRanks;
+    impl LoadSource for AgedRanks {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(dp_rank?).ok()? + 1,
+                age_ms: 25,
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(AgedRanks));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        (25..75).contains(&first_age),
+        "first due record age should stay near 25ms (got {first_age})"
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    assert!(
+        record_of(&second).age_ms >= 125,
+        "queued due record must include wait under backpressure: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
+    struct SlowRank0;
+    impl LoadSource for SlowRank0 {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            if rank == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowRank0));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        (10..50).contains(&first_age),
+        "rank 0 due age should stay near 10ms (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let age_ms = record_of(&second).age_ms;
+    assert!(
+        age_ms < 75,
+        "rank 1 due age_ms must not include rank 0's 100ms read delay (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instant() {
+    struct PrefillSource(Mutex<Instant>);
+    impl LoadSource for PrefillSource {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: 1,
+                estimated_running_prefill_tokens: Some(1_000.0),
+                estimated_prefill_token_rate: Some(2_000.0),
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let at = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: Some(at),
+                measured_at: Some(tokio::time::Instant::now()),
+            })
+        }
+    }
+
+    let source = Arc::new(PrefillSource(Mutex::new(Instant::now())));
+    let lab = rank_lab(
+        1,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ],
+    )
+    .await;
+    lab.relay
+        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("single-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(
+        record_of(&first).estimated_running_prefill_tokens,
+        Some(1_000.0)
+    );
+
+    assert!(
+        timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err(),
+        "same sample instant must stay deduplicated until heartbeat"
+    );
+
+    *source.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    let refreshed = timeout(Duration::from_millis(300), stream.next())
+        .await
+        .expect("new sample instant with identical positive work must emit on next tick")
+        .expect("stream open")
+        .expect("batch");
+    assert_eq!(
+        record_of(&refreshed).estimated_running_prefill_tokens,
+        Some(1_000.0)
+    );
+}
+
+#[tokio::test]
+async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
+    struct SlowRank1;
+    impl LoadSource for SlowRank1 {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            if rank == 1 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowRank1));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let age_ms = record_of(&first).age_ms;
+    assert!(
+        age_ms >= 110,
+        "rank 0 first due record must include delay after its measurement (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
+    struct SlowBuild;
+    impl LoadSource for SlowBuild {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let measured_at = tokio::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(80));
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: None,
+                measured_at: Some(measured_at),
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowBuild));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        first_age >= 150,
+        "rank 0 due record must include its own and rank 1's 80ms construction delay (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let second_age = record_of(&second).age_ms;
+    assert!(
+        second_age >= 95,
+        "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
     );
 }

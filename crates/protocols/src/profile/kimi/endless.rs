@@ -1,35 +1,5 @@
-//! A strict K3 tool whose parameters no finite arguments satisfy: every value
-//! needs another value of the same schema, with no way to stop. No call can
-//! follow such a schema, so `strict` cannot be honored: the tool is refused.
-//!
-//! The rule is ONE-SIDED. A tool is refused only where the check has proven
-//! that no finite value exists; every keyword it does not read counts as
-//! satisfiable, and the tool is served. Only the root schema of the
-//! parameters is judged: an optional property with an endless schema is
-//! served, as a call can leave it out.
-//!
-//! What a value of a schema needs, all of them:
-//! - with OpenAPI's `"nullable": true`, nothing: `null` is a value;
-//! - with `$ref`, its target and nothing else of the schema (drafts up to 7
-//!   ignore the keywords beside it). Only a string `#` or `#/...` without `%`
-//!   is read, from the root of the parameters; any other needs nothing;
-//! - with `"type": "object"`, the schema of each `required` name that
-//!   `properties` holds;
-//! - with `"type": "array"`, a `minItems` above zero, an object `items` and
-//!   no `prefixItems`, the `items` schema;
-//! - each `allOf` branch;
-//! - one branch of `anyOf`, and one of `oneOf`: each is a choice.
-//!
-//! A schema has a finite value once all its needs and one branch of each of
-//! its choices have one. The check grows that set from the schemas that need
-//! nothing, each schema read once, so its cost is linear in the schema. A
-//! tool with a string `$id` or `id` anywhere below the root, `examples`
-//! included, is served: an embedded `$id` can change what `#` means.
-//!
-//! Not read, on purpose: `if`/`then`/`else`, `not`, `dependentRequired`,
-//! `patternProperties`, `propertyNames`, `minProperties`, `contains`,
-//! `prefixItems`, `const`, `enum`, `$dynamicRef`, a list of types, and size
-//! bounds that conflict.
+//! A strict K3 tool whose root parameters schema has no finite value is refused; the check is
+//! one-sided, and keywords it does not read count as satisfiable.
 
 use std::collections::HashMap;
 
@@ -41,8 +11,6 @@ use crate::{
     ext::kimi::DeclaredTools,
 };
 
-/// Refuses the first strict tool, of the request or declared on a system or
-/// developer message, whose parameters no finite arguments satisfy.
 pub(super) fn validate_strict_tools(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
@@ -62,7 +30,6 @@ pub(super) fn validate_strict_tools(
     Ok(())
 }
 
-/// `place` names where the request holds `tool`.
 fn validate_tool(
     tool: &Tool,
     place: impl FnOnce() -> String,
@@ -85,18 +52,12 @@ fn validate_tool(
     Err(invalid_at(field, "invalid_function_parameters", message))
 }
 
-/// Whether the check finds a finite value of `root`. Each need is a group of
-/// one branch, each choice a group of its branches; a schema has a finite
-/// value once every group of it has one finite branch.
 fn has_finite_value(root: &Value) -> bool {
     // Each schema read once, by its place in the parameters; schema 0 is the root.
     let mut ids = HashMap::from([(std::ptr::from_ref(root), 0)]);
     let mut schemas = vec![root];
-    // Per schema: its groups with no finite branch yet.
     let mut open = Vec::new();
-    // Per schema: the groups it is a branch of, as (schema, group).
     let mut waiting: Vec<Vec<(usize, usize)>> = vec![Vec::new()];
-    // Per group: whether one of its branches has a finite value.
     let mut met = Vec::new();
     while let Some(&schema) = schemas.get(open.len()) {
         let groups = groups_of(root, schema);
@@ -128,8 +89,6 @@ fn has_finite_value(root: &Value) -> bool {
     open[0] == 0
 }
 
-/// The groups of `schema` (see the module doc): each need a group of one,
-/// each choice a group of its branches. A non-object schema has none.
 fn groups_of<'a>(root: &'a Value, schema: &'a Value) -> Vec<&'a [Value]> {
     let mut groups = Vec::new();
     let Some(schema) = schema.as_object() else {
@@ -139,6 +98,7 @@ fn groups_of<'a>(root: &'a Value, schema: &'a Value) -> Vec<&'a [Value]> {
         return groups;
     }
     if let Some(reference) = schema.get("$ref") {
+        // Drafts up to 7 ignore keywords beside `$ref`: reading them could refuse a servable tool.
         let pointer = reference.as_str().filter(|r| !r.contains('%'));
         let target = pointer
             .and_then(|r| r.strip_prefix('#'))
@@ -175,8 +135,7 @@ fn groups_of<'a>(root: &'a Value, schema: &'a Value) -> Vec<&'a [Value]> {
     groups
 }
 
-/// Whether a string `$id` or `id` stands anywhere below `root`: an embedded
-/// resource, inside which `#` may mean another schema than the root.
+/// An embedded resource, inside which `#` may mean another schema than the root.
 fn has_embedded_id(root: &Value) -> bool {
     let mut stack: Vec<&Value> = root
         .as_object()

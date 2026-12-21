@@ -26,7 +26,6 @@ fn test_manual_role_namespaces_sticky_entries() {
     let (p1, _) = policy.select_worker_impl(&workers, &prefill);
     let (d1, _) = policy.select_worker_impl(&workers, &decode);
 
-    // Same key under two roles -> two independent sticky entries.
     assert_eq!(policy.routing_map.len(), 2);
     for _ in 0..5 {
         assert_eq!(policy.select_worker_impl(&workers, &prefill).0, p1);
@@ -80,7 +79,6 @@ fn test_manual_rid_key_namespaces_per_role() {
     let (p1, _) = policy.select_worker_impl(&workers, &prefill);
     let (d1, _) = policy.select_worker_impl(&workers, &decode);
 
-    // Same rid under two roles -> two independent sticky entries.
     assert_eq!(policy.routing_map.len(), 2);
     for _ in 0..5 {
         assert_eq!(policy.select_worker_impl(&workers, &prefill).0, p1);
@@ -424,8 +422,6 @@ fn test_manual_config_default() {
     assert_eq!(config.max_idle_secs, 4 * 3600);
 }
 
-/// The pin of the kept count: a selection publishes the map's size only
-/// when it inserted a key; a hit records nothing about the size.
 #[test]
 fn a_selection_publishes_the_map_size_only_for_a_new_key() {
     let policy = ManualPolicy::new();
@@ -466,12 +462,8 @@ fn a_full_map_records_no_new_key_and_answers_the_keys_it_holds() {
     let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
     let held = headers_with_routing_key("held");
     let pinned = policy.select_worker(&workers, &with_headers(&held));
-    // One key under the 4,194,304 a map holds: the kept count stands for
-    // the keys no test inserts, and the next key takes the last room.
     policy.entries.store(4_194_303, Ordering::Relaxed);
     policy.pin_front("last", "http://w1:8000");
-    // The test under an entry's lock refuses at the most, and a refusal
-    // writes no count.
     assert!(!policy.admits_new_entry());
     assert_eq!(policy.entry_count(), MAX_ROUTING_KEYS);
     let fresh = headers_with_routing_key("fresh");
@@ -481,7 +473,6 @@ fn a_full_map_records_no_new_key_and_answers_the_keys_it_holds() {
     policy.pin_front("fresh", "http://w2:8000");
     assert_eq!(policy.routing_map.len(), 2, "a new key is not recorded");
     assert_eq!(policy.select_worker(&workers, &with_headers(&held)), pinned);
-    // The idle eviction gives the room back: the key is recorded.
     evict_idle(
         &policy.routing_map,
         &policy.entries,
@@ -490,7 +481,6 @@ fn a_full_map_records_no_new_key_and_answers_the_keys_it_holds() {
     );
     policy.select_worker(&workers, &with_headers(&fresh));
     assert_eq!(policy.routing_map.len(), 1);
-    // The count as the map stands: the drop takes it off the gauge.
     policy.entries.store(1, Ordering::Relaxed);
 }
 
@@ -520,9 +510,8 @@ fn the_idle_eviction_takes_the_count_and_the_gauge_down_by_what_it_removed() {
             "every new key moved the gauge up by one"
         );
 
-        // Two entries used an hour later: a pass at that instant with a
-        // minute's bound removes the other two, not everything (a reset
-        // to zero would read the same as a full pass).
+        // Two entries used an hour later: a pass then removes the other two, not everything; a
+        // reset to zero would read the same as a full pass.
         let later = Instant::now() + Duration::from_secs(3600);
         for key in ["conv-3", "conv-4"] {
             policy
@@ -579,7 +568,6 @@ fn test_manual_last_access_updates() {
     let info = with_headers(&headers);
     let routing_id = RoutingId::new("test-key");
 
-    // Vacant: first access
     let (result, branch) = policy.select_worker_impl(&workers, &info);
     assert_eq!(branch, ExecutionBranch::Vacant);
     let first_idx = result.unwrap();
@@ -588,7 +576,6 @@ fn test_manual_last_access_updates() {
 
     std::thread::sleep(Duration::from_millis(10));
 
-    // OccupiedHit: same worker still healthy
     let (_, branch) = policy.select_worker_impl(&workers, &info);
     assert_eq!(branch, ExecutionBranch::OccupiedHit);
     let access_after_hit = policy.routing_map.get(&routing_id).unwrap().last_access;
@@ -596,7 +583,6 @@ fn test_manual_last_access_updates() {
 
     std::thread::sleep(Duration::from_millis(10));
 
-    // OccupiedMiss: worker becomes unhealthy
     workers[first_idx].set_status(WorkerStatus::NotReady);
     let (_, branch) = policy.select_worker_impl(&workers, &info);
     assert_eq!(branch, ExecutionBranch::OccupiedMiss);
@@ -604,15 +590,8 @@ fn test_manual_last_access_updates() {
     assert!(access_after_miss > access_after_hit);
 }
 
-/// The eviction thread wakes once per interval (`PeriodicTask`: one timed
-/// wait per interval), so an entry idle for `max_idle` leaves the map at the
-/// first tick after that, up to one interval later. The test waits for that
-/// tick with a deadline instead of a fixed sleep: a sleep of exactly
-/// interval + max_idle ended in the same instant as the tick that evicts,
-/// and lost the race on a loaded host. Once the entry is gone the test
-/// also asserts that at least `max_idle` passed since the insert: an
-/// eviction thread that ignored `max_idle` would clear the map at its
-/// first tick, one interval early.
+/// The test waits for the eviction tick with a deadline, not a fixed sleep: a sleep of exactly
+/// interval + max_idle ended in the same instant as the tick and lost the race on a loaded host.
 #[test]
 fn test_manual_ttl_eviction_logic() {
     let config = ManualConfig {
@@ -630,8 +609,6 @@ fn test_manual_ttl_eviction_logic() {
 
     assert_eq!(policy.routing_map.len(), 1);
 
-    // Idle for max_idle (2 s), evicted by the tick that follows (at 3 s at
-    // the latest); the deadline leaves four more seconds for a loaded host.
     let deadline = Instant::now() + Duration::from_secs(7);
     while !policy.routing_map.is_empty() {
         assert!(
@@ -641,9 +618,8 @@ fn test_manual_ttl_eviction_logic() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    // The lower bound: an eviction thread that ignored `max_idle` would
-    // clear the map at its first tick, one second in. Time since the
-    // insert only grows, so this never reads red on a slow host.
+    // An eviction thread that ignored `max_idle` would clear the map at its first tick, one second
+    // in.
     assert!(
         inserted.elapsed() >= Duration::from_secs(2),
         "the entry was evicted before max_idle ({:?} after the insert)",
@@ -782,7 +758,6 @@ fn test_pin_front_promotes_and_bounds_candidates() {
     assert_eq!(node.candi_worker_urls, ["http://w2:8000", "http://w1:8000"]);
     drop(node);
 
-    // Re-pinning an existing candidate moves it to the front, deduped.
     policy.pin_front("k", "http://w1:8000");
     let node = policy.routing_map.get(&RoutingId::new("k")).unwrap();
     assert_eq!(node.candi_worker_urls, ["http://w1:8000", "http://w2:8000"]);
@@ -820,8 +795,6 @@ fn test_peek_pin_states() {
 
 #[test]
 fn test_delegate_mode_standalone_assigns_min_load() {
-    // With no underlying policy to delegate to, delegate degrades to
-    // min-load assignment.
     let policy = ManualPolicy::with_config(ManualConfig {
         assignment_mode: ManualAssignmentMode::Delegate,
         ..Default::default()
@@ -864,8 +837,6 @@ fn test_random_mode_does_not_consider_load() {
     );
 }
 
-/// A policy dropped with its map takes its entries out of the gauge: a
-/// replacement's keys count from zero, not from the old map's worth.
 #[test]
 fn a_dropped_policy_takes_its_entries_out_of_the_gauge() {
     let recorder = PrometheusBuilder::new().build_recorder();

@@ -232,8 +232,6 @@ fn urlenc(s: &str) -> String {
     out
 }
 
-/// A fan-out reaches the workers driven over their engine connection
-/// like any other, each once, with the same body.
 #[tokio::test]
 async fn a_fanout_reaches_workers_over_their_engine_connection() {
     use crate::testing::{zmq_worker, FakeCalls};

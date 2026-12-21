@@ -1,16 +1,143 @@
-//! What the stock controller's cases read of the follow.
-
 use std::sync::Arc;
 
-use smg_worker::{kv_events::KvEventCollector, registry::Generation};
+use kv_index::{
+    salt::{content_hash_with_seed, namespace_seed},
+    ContentHash,
+};
+use smg_worker::{
+    common_proto::{
+        kv_cache_event::Data, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared,
+        KvCacheEvent, KvEventBatch, KvSnapshotChunk,
+    },
+    kv_events::{port::KvCursor, KvEventCollector},
+    registry::Generation,
+};
 
 use super::KvFeed;
-use crate::worker_host::KvHost;
+use crate::{
+    engine::view::WorkerId,
+    worker_host::{kv_tables::KvSummary, KvHost, KvTables},
+};
+
+mod partitions;
+mod stream_recovery;
+
+pub(super) const BLOCK_SIZE: u32 = 4;
 
 impl<G: Generation> KvFeed<G> {
-    /// The collector, for the stock controller's cases of the follow:
-    /// shared, so a case reads it behind the serve that takes the follow.
     pub(crate) fn collector(&self) -> &Arc<KvEventCollector<KvHost<G>>> {
         &self.collector
     }
+}
+
+pub(super) fn block_tokens(id: u32) -> [u32; BLOCK_SIZE as usize] {
+    [id, id + 1_000, id + 2_000, id + 3_000]
+}
+
+pub(super) fn content_hash(id: u32) -> ContentHash {
+    content_hash_with_seed(&block_tokens(id), namespace_seed(None, None))
+}
+
+pub(super) fn kv_block(block_hash: i64, id: u32) -> KvBlock {
+    KvBlock {
+        block_hash,
+        block_size: BLOCK_SIZE as i32,
+        token_ids: block_tokens(id).to_vec(),
+        ..KvBlock::default()
+    }
+}
+
+pub(super) fn stored_event(parent: Option<i64>, blocks: Vec<KvBlock>) -> KvCacheEvent {
+    KvCacheEvent {
+        data: Some(Data::Stored(KvBlocksStored {
+            parent_block_hash: parent,
+            blocks,
+            ..KvBlocksStored::default()
+        })),
+        ..KvCacheEvent::default()
+    }
+}
+
+pub(super) fn removed_event(block_hashes: &[i64]) -> KvCacheEvent {
+    KvCacheEvent {
+        data: Some(Data::Removed(KvBlocksRemoved {
+            block_hashes: block_hashes.to_vec(),
+            ..KvBlocksRemoved::default()
+        })),
+        ..KvCacheEvent::default()
+    }
+}
+
+pub(super) fn live_batch(sequence_number: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
+    KvEventBatch {
+        sequence_number,
+        events,
+        ..KvEventBatch::default()
+    }
+}
+
+pub(super) fn snapshot_batch(
+    sequence_number: u64,
+    chunk: KvSnapshotChunk,
+    stored_events: Vec<KvCacheEvent>,
+) -> KvEventBatch {
+    let mut events = Vec::with_capacity(stored_events.len() + usize::from(chunk.index == 0));
+    if chunk.index == 0 {
+        events.push(KvCacheEvent {
+            event_id: 0,
+            data: Some(Data::Cleared(KvCacheCleared::default())),
+        });
+    }
+    events.extend(stored_events);
+    KvEventBatch {
+        sequence_number,
+        events,
+        snapshot: Some(chunk),
+        ..KvEventBatch::default()
+    }
+}
+
+pub(super) async fn wait_applied(tables: &KvTables, row: WorkerId, target_seq: u64) {
+    // After the active stream opens, in-process tonic items drain without timer waits.
+    for _ in 0..1_024 {
+        if tables.cursor(row, 0).map(|cursor| cursor.applied) == Some(target_seq) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        tables.cursor(row, 0).map(|cursor| cursor.applied),
+        Some(target_seq),
+        "cursor never reached sequence {target_seq}"
+    );
+}
+
+pub(super) fn assert_lane_state(
+    tables: &KvTables,
+    row: WorkerId,
+    applied: u64,
+    blocks: usize,
+    degraded: bool,
+) {
+    let (live, resyncing) = if degraded { (0, 1) } else { (1, 0) };
+    let expected_blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
+    assert_eq!(
+        tables.cursor(row, 0),
+        Some(KvCursor {
+            applied,
+            replay_pending: false,
+            degraded,
+        })
+    );
+    assert_eq!(tables.lane_metrics().get(&row), Some(&(blocks, degraded)));
+    assert_eq!(
+        tables.summary(&[]),
+        KvSummary {
+            blocks: expected_blocks,
+            lanes: 1,
+            live,
+            resyncing,
+            indexes: 1,
+        }
+    );
 }

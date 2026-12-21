@@ -6,7 +6,6 @@ use crate::{
     test_support::warned_decode_or_skip,
 };
 
-/// A 16x8 JPEG with a left-to-right ramp; the `image` encoder ends it with the end marker.
 fn ramp_jpeg() -> Vec<u8> {
     let mut img = image::RgbImage::new(16, 8);
     for (x, y, pixel) in img.enumerate_pixels_mut() {
@@ -20,15 +19,12 @@ fn ramp_jpeg() -> Vec<u8> {
     jpeg
 }
 
-/// The offset of the scan header (the SOS segment).
 fn scan_header(jpeg: &[u8]) -> usize {
     (2..jpeg.len() - 1)
         .find(|&at| jpeg[at] == 0xFF && jpeg[at + 1] == 0xDA)
         .expect("a scan header")
 }
 
-/// A JPEG cut before its end marker is refused on both decode paths, as the reference loader
-/// refuses it; a complete file and one with stray bytes before its scan header decode.
 #[test]
 fn a_jpeg_cut_before_its_end_marker_is_refused() {
     let jpeg = ramp_jpeg();
@@ -60,10 +56,6 @@ fn a_jpeg_cut_before_its_end_marker_is_refused() {
     assert_eq!((image.width(), image.height()), (16, 8));
 }
 
-/// Measured on Pillow 12.3 with its bundled libjpeg-turbo: a single-scan file with a comment
-/// segment in place of the end marker is served with the clean file's pixels. With a library
-/// that reads warnings (TurboJPEG 2.0 and later) the decoded frame is kept; otherwise the
-/// pure-Rust decoder reads to the end marker and refuses the file itself.
 #[test]
 fn a_single_scan_file_ending_in_a_comment_is_served_as_the_reference_serves_it() {
     let jpeg = ramp_jpeg();
@@ -97,12 +89,6 @@ fn a_single_scan_file_ending_in_a_comment_is_served_as_the_reference_serves_it()
     }
 }
 
-/// A progressive file is read to its end marker before its first row, so the reference loader
-/// and this path refuse it with a comment in place of the marker. The copy of the ramp stands
-/// in by its markers alone: its frame marker is rewritten to progressive over a baseline scan,
-/// which the library refuses as a bad progression (no frame, no warning), so the fallback arm's
-/// walk refuses it; a real progressive file ending in a comment is the warned case, refused too.
-/// The walk's refusal is told from the decoders' own by its message.
 #[test]
 fn a_progressive_file_ending_in_a_comment_is_refused() {
     let mut jpeg = ramp_jpeg();
@@ -131,11 +117,6 @@ fn a_progressive_file_ending_in_a_comment_is_refused() {
     );
 }
 
-/// A residual against the reference loader (`end_is_served` names them): it serves a
-/// single-scan file whose data is followed by zero bytes in place of the end marker when its
-/// decoder's read past the data is satisfied. Refused here on both paths: the walk cannot tell
-/// those bytes from the data, and whether the read was satisfied is the decoder's to know (the
-/// library reports its first warning only).
 #[test]
 fn a_single_scan_file_padded_behind_its_data_is_refused() {
     let jpeg = ramp_jpeg();
@@ -151,14 +132,6 @@ fn a_single_scan_file_padded_behind_its_data_is_refused() {
     );
 }
 
-/// Behind a single-scan frame's scan, libjpeg parses a second scan header and the table
-/// segments and steps over a comment or application segment; the reference loader refuses what
-/// libjpeg refuses there ("broken data stream"). Refused on both paths: a scan cut halfway and
-/// followed by a copy of the scan header, or by a Huffman table or restart interval with a bad
-/// length; a complete scan followed by a scan header copy with no end marker. A comment or
-/// application segment with a length under its own two bytes before the end marker is stepped
-/// over as libjpeg does, and a warned file with one is served through the library; the
-/// pure-Rust decoder's reading of such a length is its own.
 #[test]
 fn segments_libjpeg_parses_behind_a_single_scan_are_refused_as_the_reference_refuses_them() {
     let jpeg = ramp_jpeg();
@@ -208,17 +181,6 @@ fn segments_libjpeg_parses_behind_a_single_scan_are_refused_as_the_reference_ref
     }
 }
 
-/// Behind a single-scan frame's scan, libjpeg refuses a malformed table segment; the walk
-/// reads the segment's length alone, so a table there is refused before the fallback decoder,
-/// end marker or not. Pillow 12.3 (bundled libjpeg-turbo) refuses a Huffman table of length 3,
-/// one of length 4 with two zero bytes, one with index 5, and a quantization table of length 3
-/// with index 5, each behind a warned or cut scan, before the end marker; it loads the file's
-/// own Huffman table, an empty table of length 2 and a restart interval of length 4: the three
-/// are the documented residual, refused here. Behind the warned scan they get one answer that
-/// depends on the library: one that warns of the stray bytes sends the file to the reading,
-/// which refuses it; one that returns it clean (libjpeg-turbo 3.2.1, measured) serves the clean
-/// file's pixels. A clean scan followed by a valid table and the marker is served through the
-/// library without the reading; without it the reading refuses the file.
 #[test]
 fn a_table_behind_a_single_scan_frames_scan_is_refused_before_the_fallback_decoder() {
     let jpeg = ramp_jpeg();
@@ -275,7 +237,6 @@ fn a_table_behind_a_single_scan_frames_scan_is_refused_before_the_fallback_decod
         .map(|table| {
             refused(decode(half, table), table);
             match decode(warned, table) {
-                // The library returned the warned scan clean: the loader's answer.
                 Ok(served) if turbojpeg_available() => {
                     assert!(
                         served.to_rgb8() == clean,
@@ -290,8 +251,7 @@ fn a_table_behind_a_single_scan_frames_scan_is_refused_before_the_fallback_decod
             }
         })
         .collect();
-    // Whether the warned scan reads clean is the library's answer, not the
-    // table's: the three valid tables get one answer.
+    // Whether the warned scan reads clean is the library's answer, not the table's.
     assert!(
         answers.windows(2).all(|pair| pair[0] == pair[1]),
         "one answer for the three valid tables behind the warned scan: {answers:?}"

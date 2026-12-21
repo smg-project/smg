@@ -164,11 +164,11 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `secs` | 60 | A worker is young until this many seconds have passed since it joined or its index has grown by `blocks` blocks, whichever comes first; 0 turns the age rule off. |
 | `blocks` | 1024 | The index growth that ends a worker's youth, in blocks, and the median index size from which the thin-cache rule applies. |
 | `thin_ratio` | 0.5 | A cache is thin while its index is empty or under this share of the median index size; 0 turns the thin-cache rule off. |
-| `share` | 0.25 | The share of the misses that go to a warming worker: one in four at 0.25. |
+| `share` | 0.25 | The share of the misses a warming worker can take (below) that go to it: one in four at 0.25. |
 | `divert_every` | 8 | At most one hit in this many goes to a thin worker; 0 turns this off. |
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
-A warming worker gets a miss only while its load is under the spill bounds of the profile's `prefix-affinity`.
+A warming worker gets a miss only while no eligible peer has fewer requests in flight.
 While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
 A request of text, or one that states no prompt, warms nobody either.
 
@@ -213,7 +213,7 @@ Its `factor` defaults to 1.25 and its `abs_margin` to 10, once `bounded_load` is
 `least-requests` places a request that is left with no owner.
 The ring's next worker gets the key of an owner that is down or was already tried.
 
-In a standalone service's spec, `prefix_tokens` must cover at least one whole block, and at most `view.max_block_hashes` blocks, 256 by default.
+In a standalone service's spec, `prefix_tokens` must cover at least one whole block, and at most `view.max_block_hashes` blocks, 4,096 by default.
 An SMG gateway applies neither bound to the preset's `prefix_tokens`.
 [`consistent-hash`](stages.md#consistent-hash) has the bounds.
 
@@ -323,10 +323,10 @@ Under a `tree` index, that service keeps its own tree of the prompts it sent, on
 It bounds each tree at `max_size` divided by the spec's `block_size`, counted in blocks.
 A prompt shorter than one block is not recorded there.
 
-A gateway there hears no cache event, so it hashes a prompt's token ids by the spec's `view.block_size`, or by 16 tokens where the spec states none.
-Set that field to the size of your workers' cache blocks.
+A gateway there hears no cache event: with `view.block_size` unset it hashes a prompt's token ids by the size the service told it last, else by 16 tokens.
+The service tells each model's size at the gateway's connect and again when the size moves, and an explicit `view.block_size` wins.
 With another size no block of a prompt matches the service's index of cache events, for any stage.
-The service's leader writes one warning for each model whose recorded block size is another, with both sizes.
+When `view.block_size` is set explicitly, the service's leader writes one warning for each model whose recorded block size differs, with both sizes.
 
 A gateway that has no token ids for a request hashes its text instead, in windows of a fixed number of bytes.
 The service records such a request by its windows, and a window counts as a block.

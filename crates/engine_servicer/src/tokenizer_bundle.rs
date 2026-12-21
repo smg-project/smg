@@ -1,8 +1,5 @@
-//! `GetTokenizer`: the servicer's tokenizer directory as a zip bundle,
-//! streamed in chunks with the archive's sha256 on the last one. Selection,
-//! entry names, compression and chunk size follow the Python servicers'
-//! `tokenizer_bundle.build_tokenizer_zip` and `CHUNK_SIZE`, so the Router's
-//! bundle loader sees the same thing from either implementation.
+//! Selection, entry names, compression and chunk size follow the Python servicers'
+//! `build_tokenizer_zip` and `CHUNK_SIZE`, so the Router's bundle loader sees the same thing.
 
 use std::{
     fs::{self, File},
@@ -46,10 +43,8 @@ const TOKENIZER_FILES: [&str; 15] = [
 /// order (the Python `TOKENIZER_GLOBS`: `*.tiktoken`, `*.jinja`, `*.model`).
 const TOKENIZER_SUFFIXES: [&str; 3] = [".tiktoken", ".jinja", ".model"];
 
-/// What `build_tokenizer_zip` bundles from `dir`, as `(entry name, path)` in
-/// bundle order: the exact names, then each suffix family (sorted by name
-/// where Python takes directory order), top-level regular files only, no
-/// duplicates. A missing directory selects nothing, as `Path.glob` does.
+/// Suffix families are sorted by name where Python takes directory order; a missing directory
+/// selects nothing, as `Path.glob` does.
 pub(super) fn select_files(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut selected: Vec<(String, PathBuf)> = TOKENIZER_FILES
         .into_iter()
@@ -76,7 +71,6 @@ pub(super) fn select_files(dir: &Path) -> Vec<(String, PathBuf)> {
     selected
 }
 
-/// A built bundle: the zip bytes and their lowercase hex sha256.
 #[derive(Debug)]
 pub(super) struct TokenizerBundle {
     pub(super) zip: Vec<u8>,
@@ -84,8 +78,6 @@ pub(super) struct TokenizerBundle {
 }
 
 impl TokenizerBundle {
-    /// Zip the selection from `dir` in memory (Deflate, names relative to
-    /// `dir`, no directory entries) and fingerprint the archive.
     pub(super) fn build(dir: &Path) -> io::Result<Self> {
         let files = select_files(dir);
         if files.is_empty() {
@@ -109,8 +101,6 @@ impl TokenizerBundle {
         Ok(Self { zip, sha256 })
     }
 
-    /// The bundle as `GetTokenizerChunk` frames of `CHUNK_SIZE`, the sha256
-    /// only on the last.
     pub(super) fn into_chunks(self) -> impl Iterator<Item = GetTokenizerChunk> {
         let Self { zip, sha256 } = self;
         let total = zip.len();
@@ -141,8 +131,6 @@ fn hex_lower(bytes: &[u8]) -> String {
         })
 }
 
-/// `GetTokenizer`: refused without a tokenizer directory (the Python
-/// servicer's precondition); otherwise bundle it off the runtime and stream.
 pub(crate) async fn get_tokenizer(
     tokenizer_dir: Option<String>,
 ) -> Result<BoxStream<GetTokenizerChunk>, Status> {
@@ -151,9 +139,6 @@ pub(crate) async fn get_tokenizer(
             "Tokenizer path is not configured on this server.",
         ));
     };
-    // Reading and deflating the directory is file I/O and CPU measured in
-    // hundreds of milliseconds: off the runtime, as the Python servicer's
-    // `to_thread`, so token streams keep flowing meanwhile.
     let bundle = spawn_blocking(move || TokenizerBundle::build(Path::new(&dir)))
         .await
         .map_err(|error| Status::internal(format!("tokenizer bundle task failed: {error}")))?

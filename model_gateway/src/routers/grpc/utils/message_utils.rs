@@ -1,6 +1,4 @@
-//! Converts Anthropic Messages API types (`CreateMessageRequest`, `InputMessage`) into the
-//! internal chat template format. Parallel to `chat_utils.rs`, which does the same for
-//! `ChatCompletionRequest` / `ChatMessage`.
+//! Converts Anthropic Messages API requests into the internal chat template format.
 
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
@@ -33,27 +31,16 @@ use crate::routers::grpc::{
     ProcessedMessages,
 };
 
-/// The parts of a Messages request its prompt is rendered from, so that `/v1/messages` and
-/// `/v1/messages/count_tokens` render through one path.
 pub(crate) struct MessagesPrompt<'a> {
     pub messages: &'a [InputMessage],
     pub system: Option<&'a SystemContent>,
-    /// The thinking preference the prompt is rendered with
-    /// (`CreateMessageRequest::template_thinking`).
     pub thinking: Option<bool>,
-    /// Only the client's thinking block, without provider inference from effort.
     pub explicit_thinking: Option<bool>,
-    /// `output_config.effort` as the provider profile hands it to the template
-    /// (`CreateMessageRequest::template_reasoning_effort_for`); rendered as `reasoning_effort`.
     pub reasoning_effort: Option<&'a str>,
-    /// The request's tool choice, given to the template as the chat path gives it; a renderer that
-    /// declares the tools under `none` writes its instruction not to call them from it.
     pub tool_choice: Option<&'a messages::ToolChoice>,
 }
 
 impl<'a> MessagesPrompt<'a> {
-    /// The prompt parts of `request`, with the model's provider profile the caller already
-    /// derived; `From` derives it for a caller without one.
     pub(crate) fn for_request(
         request: &'a CreateMessageRequest,
         provider: ProviderProfile,
@@ -92,11 +79,8 @@ impl<'a> From<&'a CountMessageTokensRequest> for MessagesPrompt<'a> {
     }
 }
 
-/// Converts the request's messages to the JSON the chat template expects and applies the
-/// template, with `reasoning_effort` as the template kwarg of that name when set. Parallel to
-/// `process_chat_messages()` in chat_utils. The second element says how the tokenize step must
-/// encode the prompt. The caller holds no worker's cards, so what the template takes of a turn
-/// with calls and of a tool with no description is read from the table keyed by the model's name.
+/// The caller holds no worker's cards, so what the template takes of a turn with calls and of a
+/// tool with no description is read from the table keyed by the model's name.
 pub fn process_messages(
     request: &CreateMessageRequest,
     tokenizer: &dyn Tokenizer,
@@ -118,11 +102,6 @@ pub fn process_messages(
     .map(|(processed, encoding, _)| (processed, encoding))
 }
 
-/// [`process_messages`] that also returns what the prepared set of `chat_tools` keeps for its
-/// forced calls (`prepared_tools`). The constraint of a forced call reads that list instead of
-/// walking the tools. `call_turns` and `needs_tool_descriptions` are the askers of
-/// `chat_utils::process_chat_messages_with_kept_calls`, asked as there: at most once per request,
-/// and only where the turns or the tools need them.
 #[expect(
     clippy::too_many_arguments,
     reason = "the arguments of the render, and its two askers as the chat render takes them"
@@ -148,8 +127,8 @@ pub(crate) fn process_messages_with_kept_calls(
     )
 }
 
-/// `process_messages` for a request without media: the entry point for callers outside the
-/// pipeline (bindings, tests); the twin of `process_chat_messages_with_encoding`.
+/// `process_messages` for a Messages request without media, with the prompt's encoding; for
+/// callers outside the pipeline.
 pub fn process_messages_with_encoding(
     request: &CreateMessageRequest,
     tokenizer: &dyn Tokenizer,
@@ -166,7 +145,6 @@ pub fn process_messages_with_encoding(
     .map_err(String::from)
 }
 
-/// [`process_messages`] over the prompt parts alone.
 fn process_messages_prompt(
     request: MessagesPrompt<'_>,
     tokenizer: &dyn Tokenizer,
@@ -179,7 +157,6 @@ fn process_messages_prompt(
     let content_format = tokenizer.chat_template_content_format_for_request(chat_tools.is_some());
     let capabilities = tokenizer.renderer_capabilities();
 
-    // A tool use's input goes as an object, for a renderer that reads objects.
     let mut transformed_messages = process_message_content_format_keyed(
         request.messages,
         content_format,
@@ -205,20 +182,15 @@ fn process_messages_prompt(
     }
 
     // A renderer whose reference writes no turn for a system message past the leading run gets
-    // the ones inside `messages[]` after it as user turns at their positions. The leading run (the
-    // top-level system prompt and any system messages that open the array) stays.
+    // later system messages as user turns at their positions.
     if capabilities.leading_system_only {
         system_messages_after_the_first_as_user_turns(&mut transformed_messages);
     }
 
-    // Tool call arguments are parsed, unless the renderer parses them itself as written; the
-    // inputs of tool uses already arrive as objects and stay.
     if !capabilities.raw_tool_call_arguments {
         chat_utils::process_tool_call_arguments(&mut transformed_messages);
     }
 
-    // The tools as the template reads them: prepared once per distinct tool set and shared by
-    // requests with the same tools; an empty description where the template requires one.
     let described = chat_utils::described_tools(chat_tools, needs_tool_descriptions);
     let (prepared_tools, forced_calls) = described
         .as_deref()
@@ -227,11 +199,8 @@ fn process_messages_prompt(
         .transpose()?
         .unzip();
 
-    // The thinking preference the request states, or its provider profile reads from the effort.
     let thinking = request.thinking;
 
-    // The tool choice reaches the template as on the chat path (the chat value under the same
-    // kwarg), only if the template reads the key. The effort rides under `reasoning_effort`.
     let mut kwargs = messages_thinking_kwargs(request.explicit_thinking, tokenizer)
         .unwrap_or_else(|| HashMap::with_capacity(2));
     if let Some(tool_choice) = request
@@ -247,10 +216,8 @@ fn process_messages_prompt(
         );
     }
     let template_kwargs = (!kwargs.is_empty()).then_some(kwargs);
-    // A trailing assistant message with text is a prefill the response continues. As for chat
-    // `continue_final_message`, a renderer that continues it natively keeps it; any other gets it
-    // popped and its text appended after the generation prompt. Only the text survives that, so a
-    // message that also has thinking stays a closed turn there (a native renderer continues it).
+    // A renderer without native continuation gets a text-only trailing prefill popped and appended
+    // after the generation prompt; any other prefill stays a closed turn.
     let continues_final_assistant = messages::continues_final_assistant(request.messages);
     let native_continuation = continues_final_assistant
         && tokenizer
@@ -301,8 +268,6 @@ fn process_messages_prompt(
     ))
 }
 
-/// The explicit Messages toggle in the form an opted-in renderer reads before its effort
-/// setting. Rendering and parser initialization share it.
 pub(crate) fn messages_thinking_kwargs(
     thinking: Option<bool>,
     tokenizer: &dyn Tokenizer,
@@ -317,10 +282,8 @@ pub(crate) fn messages_thinking_kwargs(
     thinking.map(|enabled| HashMap::from([(key.to_string(), Value::Bool(enabled))]))
 }
 
-/// The tools `tool_choice` leaves a request: `chat_tools` narrowed by the choice (a forced tool
-/// alone; `none` keeps them all, the choice reaching the template as a kwarg, as the engine's own
-/// server hands it); borrowed when the choice does not narrow. The constraint and the reader read
-/// this list; the prompt lists [`listed_tools`] of it, in the preparation stage and count_tokens.
+/// `none` keeps all tools, the choice reaching the template as a kwarg, as the engine's own server
+/// hands it.
 pub fn template_tools<'a>(
     chat_tools: &'a [ChatTool],
     tool_choice: Option<&messages::ToolChoice>,
@@ -334,10 +297,8 @@ pub fn template_tools<'a>(
     }
 }
 
-/// The tools the prompt lists out of [`template_tools`]' list: those a model whose contract fixes
-/// its prompt's tools lists (`ProviderProfile::prompt_tools`: DeepSeek's API lists none under
-/// `tool_choice: none`), else the whole list. The constraint and the reader keep
-/// [`template_tools`]' list, so a call the model writes anyway is still read and withheld.
+/// The constraint and the reader keep [`template_tools`]' list, so a call the model writes anyway
+/// is still read and withheld.
 pub fn listed_tools<'t>(
     template_tools: &'t [ChatTool],
     tool_choice: Option<&ChatToolChoice>,
@@ -348,9 +309,6 @@ pub fn listed_tools<'t>(
         .map_or(Cow::Borrowed(template_tools), Cow::Owned)
 }
 
-/// Resolves what a Messages request's media needs before the template renders
-/// ([`resolve_media`]). The refusals are the preparation stage's, so count_tokens answers a
-/// request as `/v1/messages` would.
 pub(crate) async fn resolve_messages_media(
     components: &SharedComponents,
     model_id: &str,
@@ -371,21 +329,13 @@ pub(crate) async fn resolve_messages_media(
     .await
 }
 
-/// Why a count could not be produced: the request does not render (a client mistake, a 400 on
-/// `/v1/messages`, or the template's own failure, a 500; the [`PromptError`] says which) or the
-/// rendered prompt does not encode (a gateway fault, a 500).
 #[derive(Debug)]
 pub(crate) enum CountError {
     Render(PromptError),
     Encode(anyhow::Error),
 }
 
-/// The prompt tokens `/v1/messages` would send for `prompt`: the same tool set, media
-/// placeholders, reasoning effort, rendering and encoding as the preparation stage, without media
-/// processing (an image counts as the placeholder the template writes for it; it is not fetched).
-/// A text or content-source document counts as its rendered text; a source with no text is
-/// refused, as `/v1/messages` refuses it. `call_turns` and `needs_tool_descriptions` are the
-/// askers of that render ([`process_messages_with_kept_calls`]).
+/// An image counts as the placeholder the template writes for it; it is not fetched.
 pub(crate) async fn count_input_tokens(
     prompt: MessagesPrompt<'_>,
     tokenizer: Arc<dyn Tokenizer>,
@@ -415,21 +365,6 @@ pub(crate) async fn count_input_tokens(
     })
 }
 
-/// Converts the `InputMessage` array to the JSON values the chat template expects; mirrors
-/// `process_content_format()` in chat_utils.
-///
-/// - A user message with string content becomes `{"role": "user", "content": "text"}`.
-/// - A user message with blocks keeps text and image blocks as user content; each ToolResult
-///   block becomes a separate `{"role": "tool", ...}` message.
-/// - An assistant message becomes `{"role": "assistant", "content", "tool_calls",
-///   "reasoning_content"}`.
-///
-/// `call_turns` says what the model's template takes of an assistant turn with calls, as for Chat
-/// (`chat_utils::CallTurns`): the thought of a turn with calls and no content under the key the
-/// table names, and a turn of several calls as one message a call, each followed by its results.
-/// Asked at most once per walk, by the first turn that needs it. `arguments_as_objects` gives a
-/// tool use's input as its object, for a renderer that reads arguments as objects; else as JSON
-/// text.
 fn process_message_content_format_keyed(
     messages: &[InputMessage],
     content_format: ChatTemplateContentFormat,
@@ -483,24 +418,19 @@ fn process_message_content_format_keyed(
                         result.push(turn);
                     }
                     // A `system`-role message in `messages[]` (e.g. from Claude Code) is forwarded
-                    // in place, so inline-`system` chat templates render it where it was sent. A
-                    // renderer that writes no turn for it past the leading run gets a user turn
-                    // instead (`system_messages_after_the_first_as_user_turns`).
+                    // in place, so inline-`system` chat templates render it where it was sent.
                     messages::Role::System => {
                         result.push(convert_system_message(index, &message.content)?);
                     }
                 }
                 Ok::<_, PromptError>(result)
             })?;
-    // Only a walk that met a turn of several calls asks.
     if several_calls && table.get_or_init(call_turns).one_call_a_message {
         return Ok(chat_utils::one_call_a_message(values, content_format));
     }
     Ok(values)
 }
 
-/// [`process_message_content_format_keyed`] for a caller with no table's answer on a turn with
-/// calls.
 #[cfg(test)]
 fn process_message_content_format(
     messages: &[InputMessage],
@@ -518,9 +448,6 @@ fn process_message_content_format(
     )
 }
 
-/// Converts a `system`-role message's content to a chat-template JSON value. Text blocks are
-/// joined with newlines. An image, document, server tool result or container upload is refused
-/// by name; the other non-text blocks are dropped.
 fn convert_system_message(index: usize, content: &InputContent) -> Result<Value, PromptError> {
     let text = match content {
         InputContent::String(text) => text.clone(),
@@ -551,13 +478,9 @@ fn convert_system_message(index: usize, content: &InputContent) -> Result<Value,
     Ok(json!({"role": "system", "content": text}))
 }
 
-/// For a renderer whose reference writes no turn for a system message after the first
-/// ([`llm_tokenizer::traits::RendererCapabilities::leading_system_only`]): turns every `system`
-/// message past the leading run into a user turn at its position. A coding agent sends its
-/// environment block and notes as `system`-role messages inside `messages[]`, after tool results
-/// too; such a renderer would write one as bare text with no role marker, glued to the text before
-/// it. As a user turn it keeps its place and is set off as the user's words. The leading run
-/// stays: it is the system prompt, which every renderer writes.
+/// A renderer that writes only a leading system run would write a later system message as bare
+/// text with no role marker, glued to the text before it; the leading run is the system prompt and
+/// stays.
 fn system_messages_after_the_first_as_user_turns(messages: &mut [Value]) {
     let mut leading_run = true;
     for message in messages.iter_mut() {
@@ -569,12 +492,6 @@ fn system_messages_after_the_first_as_user_turns(messages: &mut [Value]) {
     }
 }
 
-/// Converts a user message's content to JSON values. Tool results become separate "tool" role
-/// messages, since the chat template expects them as their own messages.
-///
-/// The messages follow the order of the blocks: a run of blocks renders as one user message, then
-/// the tool messages of its results; a text, image or document block behind a tool result starts
-/// the next run, so it renders behind that result, as the request orders it.
 fn convert_user_message(
     index: usize,
     content: &InputContent,
@@ -590,9 +507,8 @@ fn convert_user_message(
         InputContent::Blocks(blocks) => {
             let mut user_parts = Vec::new();
             let mut tool_msgs = Vec::new();
-            // The runs that a block behind a tool result closed, in block order. They render
-            // once every block is read, so a refused block is named ahead of a missing image
-            // placeholder.
+            // Runs closed by a block behind a tool result render once every block is read, so a
+            // refused block is named ahead of a missing image placeholder.
             let mut closed = Vec::new();
             for (position, block) in blocks.iter().enumerate() {
                 if !tool_msgs.is_empty()
@@ -616,7 +532,6 @@ fn convert_user_message(
                         file_image_refusal(image, index, position)?;
                         user_parts.push(json!({"type": "image"}));
                     }
-                    // Prompt text for every template, not a media part a template may not know.
                     InputContentBlock::Document(document) => {
                         let text = render_document(
                             document,
@@ -630,24 +545,20 @@ fn convert_user_message(
                             "tool_call_id": tr.tool_use_id,
                             "content": extract_tool_result_text(tr)
                         }));
-                        // A tool result's images join the run's user content, in block order, so
-                        // the model sees them. `media_plan_messages` lists them at the same
-                        // position, which keeps the plan aligned with the rendered placeholders.
+                        // A tool result's images join the run's user content in block order;
+                        // `media_plan_messages` lists them at the same position, keeping the plan
+                        // aligned with the placeholders.
                         for image in tool_result_image_blocks(tr) {
                             file_image_refusal(image, index, position)?;
                             user_parts.push(json!({"type": "image"}));
                         }
                     }
-                    // An MCP exchange belongs to the MCP loop, which no engine route runs: it is
-                    // refused by name, never dropped.
                     InputContentBlock::McpToolUse(_) | InputContentBlock::McpToolResult(_) => {
                         return Err(mcp_block_refusal(block, index, position));
                     }
-                    // A server tool's result or a container upload belongs to the public API's
-                    // own server tools, which no engine route runs: refused by name. The older
-                    // server tool blocks (`server_tool_use`, `web_search_tool_result`,
-                    // `tool_search_tool_result`) are dropped: refusing them would turn requests
-                    // that are answered into 400s.
+                    // Server tool results and container uploads are refused by name; the older
+                    // server tool blocks are dropped, since refusing them would turn answered
+                    // requests into 400s.
                     InputContentBlock::WebFetchToolResult(_)
                     | InputContentBlock::CodeExecutionToolResult(_)
                     | InputContentBlock::BashCodeExecutionToolResult(_)
@@ -676,10 +587,6 @@ fn convert_user_message(
     Ok(())
 }
 
-/// A document block as prompt text, so that any template reads it: the title and context the
-/// request gave, then the document's text, in the tagged layout the public API documents. Only
-/// text renders: a text source, or a content source given as a string or made of text blocks.
-/// Any other source is refused, naming the block (`at`); this gateway has no document reader.
 fn render_document(document: &messages::DocumentBlock, at: &str) -> Result<String, PromptError> {
     let text = match &document.source {
         messages::DocumentSource::Text { data }
@@ -753,8 +660,6 @@ pub(crate) fn tool_result_image_blocks(
     })
 }
 
-/// Refuses, naming the block, an image whose source is a file of the public API's Files API,
-/// which no engine route can read; any other image passes.
 fn file_image_refusal(
     image: &messages::ImageBlock,
     index: usize,
@@ -769,8 +674,6 @@ fn file_image_refusal(
     }
 }
 
-/// The text of a ToolResult block: its string, or its text blocks joined with newlines; empty if
-/// it has no content.
 fn extract_tool_result_text(tool_result: &messages::ToolResultBlock) -> String {
     match &tool_result.content {
         Some(ToolResultContent::String(s)) => s.clone(),
@@ -786,9 +689,6 @@ fn extract_tool_result_text(tool_result: &messages::ToolResultBlock) -> String {
     }
 }
 
-/// The refusal of a replayed MCP block (`mcp_tool_use`, `mcp_tool_result`) on an engine route,
-/// naming the block and its place. The exchange belongs to the MCP loop, which no engine route
-/// runs: the prompt cannot carry it faithfully, and dropping it would answer without the call.
 fn mcp_block_refusal(block: &InputContentBlock, index: usize, position: usize) -> PromptError {
     let kind = match block {
         InputContentBlock::McpToolResult(_) => "mcp_tool_result",
@@ -800,11 +700,8 @@ fn mcp_block_refusal(block: &InputContentBlock, index: usize, position: usize) -
     ))
 }
 
-/// The tool call of a tool use, its input given as the template reads it: the object itself where
-/// the renderer reads objects (what `process_tool_call_arguments` would parse back from its JSON
-/// text, so the text is neither written nor read), else its JSON text. An input that is not an
-/// object goes as text in both cases, so the step that reads arguments still turns it into the
-/// empty object with its warning.
+/// An input that is not an object goes as text, so the step that reads arguments still turns it
+/// into the empty object with its warning.
 fn tool_use_call(tool_use: &messages::ToolUseBlock, arguments_as_objects: bool) -> Value {
     let arguments = if arguments_as_objects && tool_use.input.is_object() {
         tool_use.input.clone()
@@ -828,13 +725,6 @@ fn user_turn_only_refusal(kind: &str, index: usize, position: usize) -> PromptEr
     ))
 }
 
-/// The refusal of a block of the public API's server tools (a web fetch, code execution, bash or
-/// text editor result, a container upload) on an engine route, naming the block and its place. No
-/// engine route runs those tools, so the prompt cannot carry the block faithfully, and dropping it
-/// would answer a turn whose input was thrown away (an upload-only user turn would leave no user
-/// turn). The older server tool blocks (`server_tool_use`, `web_search_tool_result`,
-/// `tool_search_tool_result`) are still dropped, since refusing them would turn answered
-/// requests into 400s.
 fn server_tool_block_refusal(
     block: &InputContentBlock,
     index: usize,
@@ -855,9 +745,6 @@ fn server_tool_block_refusal(
     ))
 }
 
-/// Converts an assistant message's content to one JSON value with the text, tool calls and
-/// thinking in the fields the chat template expects. An image, a document or a replayed MCP block
-/// is refused by name rather than dropped.
 fn convert_assistant_message(
     index: usize,
     content: &InputContent,
@@ -884,11 +771,9 @@ fn convert_assistant_message(
             InputContentBlock::Document(_) => {
                 return Err(user_turn_only_refusal("document", index, position));
             }
-            // Refused by name, never dropped from the prompt.
             InputContentBlock::McpToolUse(_) | InputContentBlock::McpToolResult(_) => {
                 return Err(mcp_block_refusal(block, index, position));
             }
-            // As in the user turn; the older server tool blocks are still dropped.
             InputContentBlock::WebFetchToolResult(_)
             | InputContentBlock::CodeExecutionToolResult(_)
             | InputContentBlock::BashCodeExecutionToolResult(_)
@@ -903,9 +788,8 @@ fn convert_assistant_message(
     let mut obj = serde_json::Map::new();
     obj.insert("role".into(), Value::String("assistant".into()));
 
-    // With no text blocks (a tool-use-only turn) the content is the empty content of the
-    // template's format (`""` or `[]`), never null: a template that tests or concatenates every
-    // assistant message's content cannot take null.
+    // With no text blocks the content is the template format's empty content, never null: a
+    // template that tests or concatenates every assistant content cannot take null.
     let content = if text_parts.is_empty() {
         chat_utils::empty_content(content_format)
     } else {
@@ -925,12 +809,6 @@ fn convert_assistant_message(
     Ok(Value::Object(obj))
 }
 
-/// Formats content parts for the template's content format.
-///
-/// - `String`: the parts join into one string, media parts placed as `media_order` says (the
-///   template cannot place them itself).
-/// - `OpenAI`: an array of typed parts in the request's order; the template walks them and writes
-///   each anchor where its part sits, as the engine's own server hands them to such a template.
 fn format_content_parts(
     parts: Vec<Value>,
     content_format: ChatTemplateContentFormat,
@@ -940,10 +818,8 @@ fn format_content_parts(
     match content_format {
         ChatTemplateContentFormat::String => {
             let ordered = order_media_parts(parts, media_order);
-            // An image part becomes its placeholder. An image the placeholders hold no token for
-            // is refused, as the chat renderer refuses it: left out, the prompt would carry no
-            // anchor for media that still travels with the request. A caller without model
-            // metadata passes no placeholders, and its media parts are left out.
+            // An image with no placeholder token is refused, else the prompt would carry no anchor
+            // for media that still travels; with no placeholders at all, media parts are left out.
             let text: String = ordered
                 .iter()
                 .filter_map(|p| {
@@ -973,9 +849,8 @@ fn format_content_parts(
     }
 }
 
-/// For a template that takes one string per message: under `MediaFirst`, hoists media parts
-/// before text (the engine's own server's placement); `Authored` keeps the request's order. The
-/// partition is stable, so the order within each group is kept.
+/// `MediaFirst` hoists media parts before text, the engine's own server's placement; the partition
+/// is stable.
 fn order_media_parts(parts: Vec<Value>, media_order: MediaPartOrder) -> Vec<Value> {
     match media_order {
         MediaPartOrder::Authored => parts,
@@ -992,9 +867,6 @@ fn order_media_parts(parts: Vec<Value>, media_order: MediaPartOrder) -> Vec<Valu
     }
 }
 
-/// Empties the text of the thinking blocks in `content`, as a `thinking.display` of `omitted`
-/// returns them: the blocks and their signature stay, the reasoning does not leave the gateway
-/// (see `ThinkingDisplay::returns_text`).
 pub(crate) fn omit_thinking_text(content: &mut [messages::ContentBlock]) {
     for block in content {
         if let messages::ContentBlock::Thinking { thinking, .. } = block {

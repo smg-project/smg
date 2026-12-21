@@ -1,6 +1,3 @@
-//! Decisions receive indexed prefix holders in row order. Warming rows require a warm-up
-//! stage and use a separate random stream.
-
 use super::*;
 
 #[test]
@@ -56,7 +53,6 @@ fn the_cap_cuts_the_holders_of_one_depth_by_a_draw() {
     assert!((2..40).any(|seed| rows(seed) != first));
 }
 
-/// Capping before restricting the lookup would spend the only slot on a worker outside the list.
 #[test]
 fn a_holder_outside_the_list_takes_no_place_of_the_cap() {
     use crate::document::spec::{BestParams, PickStage};
@@ -77,7 +73,6 @@ fn a_holder_outside_the_list_takes_no_place_of_the_cap() {
     assert_eq!(bed.holders(&asked, NOW), [(2, 2, 0)]);
 }
 
-/// Against a warm fleet, an empty worker qualifies as thin regardless of age.
 #[test]
 fn a_worker_with_nothing_indexed_beside_a_warm_fleet_is_named_thin() {
     let (affinity, _, index) = hosted(true);
@@ -92,7 +87,6 @@ fn a_worker_with_nothing_indexed_beside_a_warm_fleet_is_named_thin() {
     assert_eq!((named.warming, named.thin), (vec![3], true));
 }
 
-/// Age alone selects no warming row when all workers are young and none has grown.
 #[test]
 fn a_young_worker_is_named_until_its_window_ends() {
     let (affinity, _, index) = hosted(true);
@@ -115,7 +109,6 @@ fn a_young_worker_is_named_until_its_window_ends() {
     }
     thread::sleep(Duration::from_millis(3));
     assert_eq!(warming(NOW + SECOND), (vec![3], false));
-    // By the table that stands, past the end of the row's own window.
     assert_eq!(warming(NOW + 2 * SECOND - 1), (vec![], false));
 }
 
@@ -155,7 +148,6 @@ fn warming_rows_past_the_sample_are_a_draw_each_row_as_likely() {
     );
 }
 
-/// The same two workers qualify for both draws. Reusing one random value would couple them.
 #[test]
 fn the_holders_and_the_warming_rows_are_drawn_apart() {
     let (affinity, _, index) = hosted(true);
@@ -183,7 +175,6 @@ fn the_holders_and_the_warming_rows_are_drawn_apart() {
     assert_eq!(pairs.len(), 4, "{pairs:?}");
 }
 
-/// A quarter of the median is thin at the default half, but exceeds a fifth.
 #[test]
 fn a_document_rules_the_warming_rows_by_its_own_stage() {
     let warming = |spec| {
@@ -211,7 +202,6 @@ fn a_document_rules_the_warming_rows_by_its_own_stage() {
     assert_eq!(warming(ruled_by(fifth, |_| {})), (vec![4], true));
 }
 
-/// Without groups, match the chain lookup exactly. For host scores, compare counts and depths.
 #[test]
 fn the_lookup_within_groups_is_the_plain_lookup_where_no_worker_keeps_groups() {
     let index = ChainIndex::new();

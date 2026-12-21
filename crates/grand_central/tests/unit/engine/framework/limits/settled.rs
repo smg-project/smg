@@ -1,32 +1,22 @@
-//! A limit by kind at the ends of a retry that states no size, and the
-//! spending of each kind that a successor keeps.
-
 use super::*;
 
-/// A limit by admission in `enforce` that fills one of each amount again
-/// in each microsecond, so the cases' refills are whole numbers.
 fn every_kind() -> [Limit; 1] {
     let a_micro = Some(60_000_000);
     let limit = Limit::new(RateLimitBy::Admission, a_micro, a_micro, 1.0);
     [limit.with_kinds([a_micro; 4], 1.0).enforcing(true)]
 }
 
-/// What the one counter of a limit by admission has spent of each amount,
-/// in the order of [`AMOUNTS`].
 fn spent(limit: &Limit) -> [f64; 6] {
     AMOUNTS.map(|amount| limit.spent_of(NOBODY, amount).expect("an amount it keeps"))
 }
 
-/// The first decision, at `now`, of a body of `tokens` tokens with
-/// `cached` of them estimated as held in a cache.
 fn estimated(limits: &[Limit], tokens: u32, cached: u32, now: u64) -> Charged {
     let held = Held::of(tokens, cached);
     let passed = judge_estimated(limits, NOBODY, held, now, |_| ()).expect("the limits have room");
     Charged::first(limits, 0, passed, NOBODY, tokens).holding(held.cached())
 }
 
-/// The good end at `now` of `word`, stating its prompt, the cached part
-/// of it and its output.
+/// The good end at `now` of `word`, stating its prompt, the cached part of it and its output.
 fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
     let (tokens_in, tokens_cached, tokens_out) = counts;
     let counts = EndCounts {

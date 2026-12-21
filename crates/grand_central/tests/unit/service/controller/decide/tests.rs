@@ -85,7 +85,6 @@ const HALF: u32 = WINDOW / 2;
 const MS: Duration = Duration::from_millis(1);
 
 impl Streams {
-    /// Borrows a stream place until drop for tests of the open-stream count.
     pub(crate) fn opened(self: &Arc<Self>, gateway: crate::store::GatewayId) -> impl Sized {
         self.place(gateway).expect("a place under the cap")
     }
@@ -95,11 +94,9 @@ type Frames = mpsc::Sender<Result<proto::DecideRequest, Status>>;
 
 type ByHand = Answers<ReceiverStream<Result<proto::DecideRequest, Status>>>;
 
-/// A loopback listener that takes gateway identities as told and uses the test clock.
 struct Bed {
     elector: Elector,
     standing: watch::Sender<ElectionObservation>,
-    /// The test owns the close sender so it can signal drain or drop it.
     stop: watch::Sender<bool>,
     shared: Arc<Shared>,
     store: Arc<MemoryStore>,
@@ -167,7 +164,6 @@ async fn bed_over(
             }
         })
     };
-    // Share the same followed worker objects between the store, service and deciders.
     let (store, log, feed, objects, loads) = followed((store, log, feed));
     let (stop, stopped) = watch::channel(false);
     let (looks, _unsaid, role, lag) = unserved(stood.clone());
@@ -192,7 +188,6 @@ async fn bed_over(
         objects,
         loads: frame_loads::tests::silent(),
         store: Arc::clone(&store),
-        // Use the store log for the deciders' leadership reads, as the service does.
         lead: Leadership::new(ID.to_owned(), ADDRESS.to_owned(), &elector, stood, log),
         clock,
         counts: Arc::default(),
@@ -396,7 +391,6 @@ fn hold() -> (Step, std_mpsc::Receiver<()>, std_mpsc::SyncSender<()>) {
     (Step::Hold { reached, go }, at_read, release)
 }
 
-/// Waits, off the runtime's thread, for a decider to reach its hold.
 async fn held(at_read: std_mpsc::Receiver<()>) {
     spawn_blocking(move || at_read.recv_timeout(PATIENCE))
         .await
@@ -406,7 +400,7 @@ async fn held(at_read: std_mpsc::Receiver<()>) {
 
 #[tokio::test]
 async fn a_present_gateways_requests_are_decided_in_their_order_under_the_leaders_term() {
-    let bed = bed_with((2, 16), None, []).await;
+    let bed = bed_with((1, 16), None, []).await;
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
     for (id, seed) in (1..=16).zip(100..) {
@@ -422,7 +416,6 @@ async fn a_present_gateways_requests_are_decided_in_their_order_under_the_leader
 #[tokio::test]
 async fn a_stream_is_refused_at_its_open_where_no_session_of_its_gateway_stands() {
     let bed = bed().await;
-    // The cap the controller starts with is the one its Welcome tells.
     assert_eq!(bed.shared.streams.cap, MAX_STREAMS);
     let _other = bed.welcomed(OTHER, 1);
     assert_eq!(
@@ -462,10 +455,8 @@ async fn no_stream_opens_past_the_grace_period_and_an_open_one_ends_at_the_sweep
     let mut stream = bed.opened(NAME).await;
     seat.end(bed.now());
     bed.at(GRACE_PERIOD);
-    // Opening checks grace against the clock, even before a sweep.
     let no_session = (Code::FailedPrecondition, NO_SESSION.to_owned());
     assert_eq!(bed.refused(NAME).await, no_session);
-    // Within the term, an open stream decides until the sweep removes its gateway.
     bed.decides(&mut stream, 1, 1).await;
     assert_eq!(bed.shared.gateways.sweep(bed.now()), 1);
     assert_eq!(stream.status().await, no_session);
@@ -474,7 +465,6 @@ async fn no_stream_opens_past_the_grace_period_and_an_open_one_ends_at_the_sweep
     bed.decides(&mut stream, 2, 1).await;
 }
 
-/// Listener close ends open streams so they cannot delay drain to its grace deadline.
 #[tokio::test]
 async fn an_open_stream_ends_at_the_listeners_close() {
     let closing = (Code::Unavailable, CLOSING.to_owned());
@@ -483,14 +473,12 @@ async fn an_open_stream_ends_at_the_listeners_close() {
     let mut asked = bed.opened(NAME).await;
     let mut idle = bed.opened(NAME).await;
     bed.decides(&mut asked, 1, 1).await;
-    // Cover both a stream waiting for its next frame and one that has read none.
     bed.stop.send_replace(true);
     assert_eq!(asked.status().await, closing);
     assert_eq!(idle.status().await, closing);
     assert_eq!(bed.refused(NAME).await, closing);
 }
 
-/// Listener close also wakes a stream without a gateway presence handle.
 #[tokio::test]
 async fn a_stream_under_no_lead_ends_at_the_listeners_close() {
     let mut bed = bed().await;
@@ -503,7 +491,6 @@ async fn a_stream_under_no_lead_ends_at_the_listeners_close() {
     assert_eq!(stream.status().await, closing);
 }
 
-/// Dropping the serve's close sender wakes both a used and an idle stream.
 #[tokio::test]
 async fn an_open_stream_ends_where_the_serve_is_gone_with_no_close_said() {
     let closing = (Code::Unavailable, CLOSING.to_owned());
@@ -517,7 +504,6 @@ async fn an_open_stream_ends_where_the_serve_is_gone_with_no_close_said() {
     assert_eq!(idle.status().await, closing);
 }
 
-/// A new term restarts grace for gone gateways, even if opening a stream first reads the table.
 #[tokio::test]
 async fn a_stream_opened_right_after_a_take_finds_its_gateway_present() {
     let mut bed = bed().await;
@@ -533,8 +519,6 @@ async fn a_stream_opened_right_after_a_take_finds_its_gateway_present() {
     let mut new = bed.opened(NAME).await;
     bed.decides(&mut open, 2, 2).await;
     bed.decides(&mut new, 3, 2).await;
-    // The first credit-spending request checks presence in the new term. Later requests
-    // in that term rely on the sweep.
     bed.at(GRACE_PERIOD * 2 + Duration::from_secs(2));
     assert_eq!(bed.refused(NAME).await.0, Code::FailedPrecondition);
     bed.decides(&mut open, 4, 2).await;
@@ -557,7 +541,6 @@ async fn a_credit_frame_gives_back_half_a_window_each_time_that_many_answers_lef
 
 #[tokio::test]
 async fn a_stream_flooded_past_its_credit_is_told_at_once_and_has_its_whole_window_after() {
-    // The held decider and its queue keep a full window in flight.
     let (step, at_read, release) = hold();
     let bed = bed_with((1, WINDOW as usize), None, [step]).await;
     let _seat = bed.welcomed(NAME, 1);
@@ -576,7 +559,6 @@ async fn a_stream_flooded_past_its_credit_is_told_at_once_and_has_its_whole_wind
     }
     assert_eq!(bed.busied(Reason::NoCredit), u64::from(WINDOW));
     release.send(()).expect("the decider waits for the case");
-    // Only the first window earned grants.
     for count in 0..WINDOW {
         let answer = stream.answer().await;
         assert_eq!(answer.request_id, [nth(count)]);
@@ -602,7 +584,6 @@ async fn a_stream_flooded_past_its_credit_is_told_at_once_and_has_its_whole_wind
     }
 }
 
-/// A follower opens streams without consulting the presence table.
 #[tokio::test]
 async fn a_stream_opened_where_the_replica_does_not_lead_takes_its_place_once_it_leads() {
     let mut bed = bed().await;
@@ -648,7 +629,6 @@ async fn a_place_taken_at_a_request_ends_its_stream_while_the_request_is_decided
     release.send(()).expect("the decider waits for the case");
 }
 
-/// Check presence on the term's first credit-spending request, even with zero budget.
 #[tokio::test]
 async fn an_unplaced_streams_first_request_under_a_term_asks_the_table_at_its_receipt() {
     let mut bed = bed().await;
@@ -671,7 +651,6 @@ async fn an_unplaced_streams_first_request_under_a_term_asks_the_table_at_its_re
     assert_eq!(past.status().await, no_session);
 }
 
-/// The caller keeps the inbound sender open while polling the stream by hand.
 fn by_hand(bed: &Bed) -> (Frames, impl Stream<Item = super::Out> + Unpin) {
     let (frames, inbound) = mpsc::channel(1);
     match serve(
@@ -684,7 +663,6 @@ fn by_hand(bed: &Bed) -> (Frames, impl Stream<Item = super::Out> + Unpin) {
     }
 }
 
-/// A single poll with a no-op waker must produce the arrival-budget Busy.
 fn told_at_once<S: Stream<Item = super::Out> + Unpin>(stream: &mut S, id: u8) {
     let mut cx = Context::from_waker(Waker::noop());
     match Pin::new(&mut *stream).poll_next(&mut cx) {
@@ -696,7 +674,6 @@ fn told_at_once<S: Stream<Item = super::Out> + Unpin>(stream: &mut S, id: u8) {
     }
 }
 
-/// NotLeader replies return spent credit.
 #[tokio::test]
 async fn a_stream_under_no_lead_is_told_past_its_window_and_keeps_its_credit() {
     let mut bed = bed().await;
@@ -740,14 +717,12 @@ async fn a_request_its_deciders_full_queue_refuses_is_answered_busy_at_once_and_
         assert_eq!(answer.request_id, [id]);
         assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
     }
-    // Queue-depth refusals count toward the half-window grant.
     for count in 4..=HALF {
         bed.decides(&mut stream, nth(count), 1).await;
     }
     assert_eq!(granted(&stream.answer().await), HALF);
 }
 
-/// The decider is held and its queue full, so a request handed to it would come back QueueDepth.
 #[tokio::test]
 async fn a_request_read_under_no_lead_is_told_by_the_stream_and_reaches_no_decider() {
     let (step, at_read, release) = hold();
@@ -756,7 +731,6 @@ async fn a_request_read_under_no_lead_is_told_by_the_stream_and_reaches_no_decid
     let mut stream = bed.opened(NAME).await;
     stream.send(frame(1, 1)).await;
     held(at_read).await;
-    // The zero-budget answer proves the second frame reached the decider queue.
     stream.send(frame(2, 2)).await;
     let mut none = frame(3, 3);
     none.facts
@@ -773,7 +747,6 @@ async fn a_request_read_under_no_lead_is_told_by_the_stream_and_reaches_no_decid
         (Reason::NotLeader, &[4][..], 1)
     );
     assert_eq!(bed.busied(Reason::QueueDepth), 0);
-    // Released, the decider finds the fence closed for the two it held.
     release.send(()).expect("the decider waits for the case");
     for id in [1, 2] {
         let answer = stream.answer().await;
@@ -788,7 +761,6 @@ async fn a_request_read_under_no_lead_is_told_by_the_stream_and_reaches_no_decid
 #[tokio::test]
 async fn a_budget_that_is_gone_and_a_replica_that_does_not_lead_are_told_on_the_stream_and_it_stands(
 ) {
-    // Advance a full budget between receipt of the first frame and its decider's first read.
     let mut bed = bed_with((2, 8), None, [Step::At(BUDGET)]).await;
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
@@ -822,12 +794,10 @@ async fn a_budget_that_is_gone_and_a_replica_that_does_not_lead_are_told_on_the_
     stream.send(frame(5, 5)).await;
     let answer = stream.answer().await;
     assert_eq!((busy(&answer), answer.term), (Reason::NotLeader, 4));
-    // Each was counted at its reason, by the decider or by the stream.
     assert_eq!(bed.busied(Reason::BudgetGoneOnArrival), 2);
     assert_eq!(bed.busied(Reason::NotLeader), 2);
 }
 
-/// A queued decision is older work than an answer made in the same poll.
 #[tokio::test]
 async fn a_decision_made_leaves_before_an_answer_of_the_streams_own() {
     let (step, at_read, release) = hold();
@@ -851,7 +821,6 @@ async fn a_decision_made_leaves_before_an_answer_of_the_streams_own() {
     assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
     held(at_read).await;
     release.send(()).expect("the decider waits for the case");
-    // An answer to this direct job proves the earlier decision reached the stream's queue.
     let (sender, mut answers) = mpsc::channel(1);
     let job = Job {
         request: Checked::new(frame(2, 2)).expect("a frame the record holds"),
@@ -862,7 +831,6 @@ async fn a_decision_made_leaves_before_an_answer_of_the_streams_own() {
     assert!(bed.shared.deciders.submit(job).is_none());
     let other = timeout(PATIENCE, answers.recv()).await;
     assert!(matches!(other, Ok(Some(_))), "{other:?}");
-    // The zero-budget request makes a stream-local answer ready in the poll that sees the decision.
     let mut none = frame(3, 3);
     none.facts
         .as_mut()
@@ -886,8 +854,6 @@ async fn a_decision_made_leaves_before_an_answer_of_the_streams_own() {
     );
 }
 
-/// Returns a hand-polled stream with two decisions queued and its inbound side still open.
-/// A direct job on the same decider proves both earlier decisions reached the stream's queue.
 async fn two_queued(
     bed: &Bed,
     at_read: std_mpsc::Receiver<()>,
@@ -935,7 +901,6 @@ async fn two_queued_of(
     (frames, stream)
 }
 
-/// Until the controller stops for a dead decider, the gateway must decide these requests itself.
 #[tokio::test]
 async fn a_request_whose_deciders_thread_ended_is_answered_busy_with_no_reason_and_counted() {
     let bed = bed_over(gone, 1, None, []).await;
@@ -967,7 +932,6 @@ async fn a_gateway_holds_its_cap_of_streams_and_a_stream_that_is_gone_gives_its_
     );
     assert_eq!(bed.refused(NAME).await, past_the_cap);
     let mut theirs = bed.opened(OTHER).await;
-    // Retry until the controller sees the close and gives the place back.
     drop(first);
     let mut again = None;
     for _try in 0..400 {
@@ -1049,7 +1013,6 @@ async fn a_request_told_its_budget_is_gone_gets_its_credit_back() {
     assert_eq!(bed.busied(Reason::BudgetGoneOnArrival), u64::from(3 * HALF));
 }
 
-/// In a new term, the first request can end the stream with the same status as a refused open.
 #[tokio::test]
 async fn a_placed_stream_asks_the_table_again_at_its_first_request_under_the_next_term() {
     let mut bed = bed().await;
@@ -1057,7 +1020,6 @@ async fn a_placed_stream_asks_the_table_again_at_its_first_request_under_the_nex
     let mut open = bed.opened(NAME).await;
     bed.decides(&mut open, 1, 1).await;
     seat.end(bed.now());
-    // The sweep is the first table read in term 2 and restarts the gone gateway's grace.
     assert!(bed.elector.release().expect("the release"));
     bed.at(GRACE_PERIOD + Duration::from_secs(1));
     bed.takes(2);
@@ -1088,7 +1050,6 @@ async fn a_request_out_of_its_range_ends_the_stream_by_its_fields_name_and_a_pro
             "facts.phase is out of its range in this protocol version".to_owned()
         )
     );
-    // Text prompts are in range and get a reasonless Busy on the open stream.
     let mut stream = bed.opened(NAME).await;
     let mut text = frame(2, 2);
     text.facts
@@ -1104,7 +1065,6 @@ async fn a_request_out_of_its_range_ends_the_stream_by_its_fields_name_and_a_pro
     bed.decides(&mut stream, 3, 1).await;
 }
 
-/// Ticket zero is invalid, and a request for a lease's decode side cannot carry a ticket.
 #[tokio::test]
 async fn a_ticket_out_of_its_range_ends_the_stream_by_its_fields_name() {
     for (ticket, decode_of) in [(0, None), (FIRST, Some(1 << 32 | 9))] {
@@ -1123,7 +1083,6 @@ async fn a_ticket_out_of_its_range_ends_the_stream_by_its_fields_name() {
     }
 }
 
-/// Items on any phase other than encode end the stream instead of being silently dropped.
 #[tokio::test]
 async fn an_encode_requests_frame_is_answered_its_items_encoders_on_the_stream() {
     let bed = bed().await;
@@ -1175,7 +1134,6 @@ async fn an_encode_requests_frame_is_answered_its_items_encoders_on_the_stream()
     );
 }
 
-/// Validate request IDs before the stream can echo one in a Busy, even with no credit left.
 #[tokio::test]
 async fn a_request_id_out_of_its_range_ends_the_stream_and_no_answer_carries_it() {
     let refused = (
@@ -1201,7 +1159,6 @@ async fn a_request_id_out_of_its_range_ends_the_stream_and_no_answer_carries_it(
     keyless.request_id = Vec::new();
     stream.send(keyless).await;
     assert_eq!(stream.status().await, refused);
-    // The held decider keeps all credit spent when the oversized ID arrives.
     let (step, at_read, release) = hold();
     let bed = bed_with((1, WINDOW as usize), None, [step]).await;
     let _seat = bed.welcomed(NAME, 1);
@@ -1216,7 +1173,6 @@ async fn a_request_id_out_of_its_range_ends_the_stream_and_no_answer_carries_it(
     release.send(()).expect("the decider waits for the case");
 }
 
-/// Windows and decider queues count frames, so the transport's cap on a frame bounds their bytes.
 #[tokio::test]
 async fn a_frame_past_the_calls_bound_ends_the_stream_and_one_at_the_bound_is_decided() {
     let bed = bed().await;
@@ -1238,7 +1194,6 @@ async fn a_frame_past_the_calls_bound_ends_the_stream_and_one_at_the_bound_is_de
     );
 }
 
-/// Unknown fields count toward the received size even when the decoded frame is small.
 #[tokio::test]
 async fn a_frame_padded_with_a_field_this_build_does_not_know_is_held_to_the_bound() {
     #[derive(Clone, PartialEq, prost::Message)]
@@ -1263,7 +1218,6 @@ async fn a_frame_padded_with_a_field_this_build_does_not_know_is_held_to_the_bou
         Ok(stream) => stream,
         Err(status) => panic!("a present gateway's stream opens: {status:?}"),
     };
-    // With no facts the frame states no budget, so the stream answers it at receipt.
     stream.send(padded(1, 65_536)).await;
     let answer = stream.answer().await;
     assert_eq!(
@@ -1280,7 +1234,6 @@ async fn a_frame_padded_with_a_field_this_build_does_not_know_is_held_to_the_bou
     );
 }
 
-/// A separate header cap limits decoded records because an empty header takes only two wire bytes.
 #[tokio::test]
 async fn a_frame_of_more_headers_than_a_view_names_ends_the_stream() {
     let bed = bed().await;
@@ -1309,14 +1262,11 @@ async fn a_frame_of_more_headers_than_a_view_names_ends_the_stream() {
     );
 }
 
-/// Prints RSS once a `NoCredit` shows a window of the largest frames is held behind the decider.
-/// Asserts only that the window is decided once the decider goes on.
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn rss_with_a_window_of_the_largest_frames_behind_a_held_decider() {
     use std::io::Write as _;
 
-    /// `VmRSS` of this process, in KiB; `0` where `/proc` has no answer.
     fn vm_rss_kib() -> u64 {
         std::fs::read_to_string("/proc/self/status")
             .ok()
@@ -1360,7 +1310,6 @@ async fn rss_with_a_window_of_the_largest_frames_behind_a_held_decider() {
 async fn a_frame_a_decide_stream_cannot_read_ends_it_with_a_status() {
     let bed = bed().await;
     let _seat = bed.welcomed(NAME, 1);
-    // Five MiB hits the transport's length check before decoding.
     let mut stream = bed.opened(NAME).await;
     let model = "m".repeat(5 * 1024 * 1024);
     stream.send(frame_for(&model, 1, 1)).await;
@@ -1371,7 +1320,6 @@ async fn a_frame_a_decide_stream_cannot_read_ends_it_with_a_status() {
             && message.contains("65536"),
         "{message}"
     );
-    // A codec error uses the transport's INTERNAL status.
     let mut stream = match bed.open_with::<Odd>(NAME).await {
         Ok(stream) => stream,
         Err(status) => panic!("a present gateway's stream opens: {status:?}"),
@@ -1396,7 +1344,6 @@ async fn a_stream_ends_cleanly_once_its_gateway_closed_its_side_and_every_reques
         stream.send(frame(id, 1)).await;
     }
     held(at_read).await;
-    // The pause gives a premature end time to surface while the decider is held.
     stream.close();
     sleep(Duration::from_millis(50)).await;
     release.send(()).expect("the decider waits for the case");
@@ -1426,11 +1373,9 @@ async fn a_stream_decides_for_the_gateway_its_principal_names() {
         theirs.send(frame(id, seed)).await;
         picks.push(picked(&theirs.answer().await));
     }
-    // The veto is the stating gateway's alone.
     assert!(picks.contains(&vetoed), "{picks:?}");
 }
 
-/// Each credit-spending request under the leader uses the current session's ticket capability.
 #[tokio::test]
 async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_version() {
     let bed = bed().await;
@@ -1449,7 +1394,6 @@ async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_versi
     };
     let seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
-    // One send a worker: the fleet's three singles take three requests.
     for id in 1..=3 {
         stream.send(held(id)).await;
         let answer = stream.answer().await;
@@ -1486,5 +1430,4 @@ async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_versi
     assert_eq!(shed_by(&older.answer().await), "admission", "an older one");
 }
 
-/// A ticket's number under term 1: the term over a count of one.
 const FIRST: u64 = 1 << LeaseId::MINTED_UNDER | 1;

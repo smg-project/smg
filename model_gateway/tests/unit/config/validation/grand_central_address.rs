@@ -1,16 +1,11 @@
-//! A controller's address in the configuration (`--grand-central-address`):
-//! the refusals of one that could not be followed as it was given, and its
-//! way in and out of the serialized form.
+//! A controller's address in the configuration (`--grand-central-address`): the refusals of one
+//! that could not be followed as it was given, and its way in and out of the serialized form.
 
 use super::*;
 
 const ADDRESS: &str = "controller:30100";
-/// A path of the dial's root (`--grand-central-ca-cert-path`). No case here
-/// reads a file.
 const ROOT: &str = "/etc/smg/controller/ca.crt";
 
-/// A configuration under `address`: Grand Central on, no worker URL and no
-/// discovery provider.
 fn under(address: &str) -> RouterConfig {
     RouterConfig {
         grand_central: true,
@@ -19,15 +14,12 @@ fn under(address: &str) -> RouterConfig {
     }
 }
 
-/// A regular mode that lists one worker URL.
 fn listed() -> RoutingMode {
     RoutingMode::Regular {
         worker_urls: vec!["http://worker:8000".to_owned()],
     }
 }
 
-/// The reason the address of `config` is refused for, under the address's
-/// own field and with the address as it was written.
 fn refusal(config: &RouterConfig) -> String {
     match ConfigValidator::validate_grand_central_address(config) {
         Err(ConfigError::InvalidValue {
@@ -43,8 +35,6 @@ fn refusal(config: &RouterConfig) -> String {
     }
 }
 
-/// A configuration with no address and no root of the dial meets none of their refusals: the switch
-/// off, a worker URL (with the switch off or on) and a discovery provider all stand.
 #[test]
 fn a_configuration_with_no_address_meets_none_of_its_refusals() {
     for config in [
@@ -74,8 +64,6 @@ fn a_configuration_with_no_address_meets_none_of_its_refusals() {
     .expect("a listed worker stands as before");
 }
 
-/// The gateway decides over the list it follows with its own engine: an address beside the switch
-/// off is refused, and the refusal names the switch. The validator's whole pass refuses it too.
 #[test]
 fn an_address_needs_grand_central_on() {
     let off = RouterConfig {
@@ -88,8 +76,6 @@ fn an_address_needs_grand_central_on() {
     assert!(whole.to_string().contains(&reason), "{whole}");
 }
 
-/// A gateway whose every router is one provider's places by no routing policy, so the switch moves
-/// nothing there and no engine starts: an address is refused by the mode's name.
 #[test]
 fn an_address_under_a_providers_mode_is_refused_by_the_modes_name() {
     let provider = RouterConfig {
@@ -102,8 +88,6 @@ fn an_address_under_a_providers_mode_is_refused_by_the_modes_name() {
     assert!(reason.contains("mode = openai"), "{reason}");
 }
 
-/// A root of the dial (`--grand-central-ca-cert-path`) given with no address is refused under its
-/// own field, path as written, naming the address's flag; the whole validator refuses it too.
 #[test]
 fn a_root_needs_a_controllers_address() {
     let alone = RouterConfig {
@@ -134,8 +118,6 @@ fn a_root_needs_a_controllers_address() {
 mod followed_here {
     use super::*;
 
-    /// The address is a host and a port, as a listener's is written: no scheme, path or user, port
-    /// 1 to 65535 (both ends taken), brackets around IPv6. The whole validator takes it.
     #[test]
     fn an_address_is_a_host_and_a_port() {
         for address in [
@@ -200,8 +182,6 @@ mod followed_here {
         }
     }
 
-    /// The controller supplies the workers: an address beside a worker URL
-    /// is refused, and the refusal names the flags that state one.
     #[test]
     fn an_address_stands_beside_no_worker_url() {
         let reason = refusal(&RouterConfig {
@@ -215,8 +195,6 @@ mod followed_here {
         );
     }
 
-    /// The controller supplies the workers: an address beside a discovery
-    /// provider is refused, and the refusal names the flags that state one.
     #[test]
     fn an_address_stands_beside_no_discovery_provider() {
         let reason = refusal(&RouterConfig {
@@ -230,8 +208,6 @@ mod followed_here {
         );
     }
 
-    /// The validator reads no file: under an address a root's path is taken as written, even one
-    /// that names no file. The gateway's start reads the file and refuses one it cannot use.
     #[test]
     fn a_root_under_an_address_is_taken_unread() {
         let rooted = RouterConfig {
@@ -239,6 +215,67 @@ mod followed_here {
             ..under(ADDRESS)
         };
         ConfigValidator::validate(&rooted).expect("the validator reads no file");
+    }
+
+    #[test]
+    fn controller_client_cert_and_key_require_each_other_and_ca_under_an_address() {
+        let cert = "/etc/smg/controller/client.crt";
+        let key = "/etc/smg/controller/client.key";
+        for (config, expected_field, expected_flag) in [
+            (
+                RouterConfig {
+                    grand_central_ca_cert_path: Some(ROOT.to_owned()),
+                    grand_central_client_cert_path: Some(cert.to_owned()),
+                    ..under(ADDRESS)
+                },
+                "grand_central_client_cert_path",
+                "--grand-central-client-key-path",
+            ),
+            (
+                RouterConfig {
+                    grand_central_ca_cert_path: Some(ROOT.to_owned()),
+                    grand_central_client_key_path: Some(key.to_owned()),
+                    ..under(ADDRESS)
+                },
+                "grand_central_client_key_path",
+                "--grand-central-client-cert-path",
+            ),
+            (
+                RouterConfig {
+                    grand_central_client_cert_path: Some(cert.to_owned()),
+                    grand_central_client_key_path: Some(key.to_owned()),
+                    ..under(ADDRESS)
+                },
+                "grand_central_client_cert_path",
+                "--grand-central-ca-cert-path",
+            ),
+        ] {
+            match ConfigValidator::validate_grand_central_address(&config) {
+                Err(ConfigError::InvalidValue { field, reason, .. }) => {
+                    assert_eq!(field, expected_field);
+                    assert!(reason.contains(expected_flag), "{reason}");
+                }
+                other => panic!("expected invalid_value for {expected_field}, got {other:?}"),
+            }
+        }
+
+        let full = RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(ADDRESS))
+            .maybe_grand_central_ca_cert_path(Some(ROOT))
+            .maybe_grand_central_client_cert_path(Some(cert))
+            .maybe_grand_central_client_key_path(Some(key))
+            .build()
+            .expect("complete mTLS config validates without reading files");
+        let form = serde_json::to_value(&full).expect("serializes");
+        assert_eq!(form["grand_central_client_cert_path"], cert);
+        assert_eq!(form["grand_central_client_key_path"], key);
+        let restored: RouterConfig = serde_json::from_value(form).expect("reads back");
+        assert_eq!(
+            restored.grand_central_client_cert_path.as_deref(),
+            Some(cert)
+        );
+        assert_eq!(restored.grand_central_client_key_path.as_deref(), Some(key));
     }
 }
 
@@ -288,8 +325,6 @@ fn a_controller_answer_wait_that_cannot_be_read_as_an_integer_names_the_range() 
     }
 }
 
-/// The root's path is written with the configuration where it is set and
-/// left out where it is not, and reads back as it was written.
 #[test]
 fn a_root_is_serialized_where_it_is_set_and_reads_back() {
     let plain = serde_json::to_value(under(ADDRESS)).expect("a configuration serializes");
@@ -307,8 +342,38 @@ fn a_root_is_serialized_where_it_is_set_and_reads_back() {
     assert_eq!(restored.grand_central_ca_cert_path.as_deref(), Some(ROOT));
 }
 
-/// The address is written with the configuration where it is set and left
-/// out where it is not, and reads back as it was written.
+#[test]
+fn controller_client_cert_and_key_require_address() {
+    let cert = "/etc/smg/controller/client.crt";
+    let key = "/etc/smg/controller/client.key";
+    for (config, expected_field, expected_flag) in [
+        (
+            RouterConfig {
+                grand_central_client_cert_path: Some(cert.to_owned()),
+                ..RouterConfig::default()
+            },
+            "grand_central_client_cert_path",
+            "--grand-central-address",
+        ),
+        (
+            RouterConfig {
+                grand_central_client_key_path: Some(key.to_owned()),
+                ..RouterConfig::default()
+            },
+            "grand_central_client_key_path",
+            "--grand-central-address",
+        ),
+    ] {
+        match ConfigValidator::validate_grand_central_address(&config) {
+            Err(ConfigError::InvalidValue { field, reason, .. }) => {
+                assert_eq!(field, expected_field);
+                assert!(reason.contains(expected_flag), "{reason}");
+            }
+            other => panic!("expected invalid_value for {expected_field}, got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn an_address_is_serialized_where_it_is_set_and_reads_back() {
     let plain = serde_json::to_value(RouterConfig::default()).expect("a configuration serializes");
@@ -323,11 +388,8 @@ fn an_address_is_serialized_where_it_is_set_and_reads_back() {
     assert!(restored.grand_central);
 }
 
-/// A change that takes one setting of the configuration off its default.
 type Change = fn(&mut RouterConfig);
 
-/// Each setting the address's warning watches, under the name the warning gives it (the field's own
-/// path), with a change that takes it off its default.
 fn watched() -> [(&'static str, Change); 19] {
     macro_rules! changes {
         ($($($field:ident).+ = $value:expr;)*) => {
@@ -360,7 +422,6 @@ fn watched() -> [(&'static str, Change); 19] {
     )
 }
 
-/// The settings the warning of `config` names, of the watched ones.
 fn named(config: &RouterConfig) -> Vec<&'static str> {
     let warning = ConfigValidator::grand_central_address_scope_warning(config).unwrap_or_default();
     watched()
@@ -370,8 +431,6 @@ fn named(config: &RouterConfig) -> Vec<&'static str> {
         .collect()
 }
 
-/// With no controller's address the warning says nothing, whatever the configuration states: every
-/// watched setting at once, with Grand Central off and with it on.
 #[test]
 fn a_configuration_with_no_address_is_warned_of_no_setting() {
     for grand_central in [false, true] {
@@ -389,8 +448,6 @@ fn a_configuration_with_no_address_is_warned_of_no_setting() {
     }
 }
 
-/// Under an address a configuration that states no watched setting is
-/// warned of nothing.
 #[test]
 fn an_address_beside_no_watched_setting_is_warned_of_nothing() {
     assert_eq!(
@@ -399,8 +456,6 @@ fn an_address_beside_no_watched_setting_is_warned_of_nothing() {
     );
 }
 
-/// Each watched setting, stated alone under an address, is named and no other, so each change does
-/// move its setting off the default. All of them stated at once are all named.
 #[test]
 fn each_setting_stated_under_an_address_is_named_and_no_other() {
     let mut all = under(ADDRESS);
@@ -413,16 +468,12 @@ fn each_setting_stated_under_an_address_is_named_and_no_other() {
     assert_eq!(named(&all), watched().map(|(name, _)| name));
 }
 
-/// Three settings outside the list are named by no warning, stated alone or beside a listed one. A
-/// gateway that states the key and no listed setting is warned of nothing.
 #[test]
 fn a_setting_outside_the_list_is_named_by_no_warning() {
     let mut config = under(ADDRESS);
     // Read at each request by a prefill and decode pair's stages: it reaches a followed worker.
     config.worker_wedge_secs = 30;
-    // Tunes the client that dials a worker.
     config.upstream_http2 = true;
-    // Guards the gateway's own routes only.
     config.api_key = Some("the-gateways-key".to_owned());
     assert_eq!(
         ConfigValidator::grand_central_address_scope_warning(&config),
@@ -437,8 +488,6 @@ fn a_setting_outside_the_list_is_named_by_no_warning() {
     );
 }
 
-/// The breaker's five settings reach a followed worker, off switch included: each alone under an
-/// address is named by no warning, and all five beside a listed setting leave only that one named.
 #[test]
 fn a_breaker_setting_stated_under_an_address_is_named_by_no_warning() {
     let breaker: [Change; 5] = [
@@ -470,8 +519,6 @@ fn a_breaker_setting_stated_under_an_address_is_named_by_no_warning() {
     assert!(!warning.contains("breaker"), "{warning}");
 }
 
-/// The warning names settings by path, in list order, says where they do not reach (not that one
-/// does nothing) and prints no value; the key is in its last sentence alone (no listed setting).
 #[test]
 fn the_warning_says_that_the_settings_reach_no_followed_worker() {
     let mut config = under(ADDRESS);

@@ -31,7 +31,6 @@ mod tests {
 
     #[test]
     fn matches_python_json_dumps() {
-        // json.dumps({...}, ensure_ascii=False): spaced separators, raw unicode.
         let v = json!({"name": "get_weather", "args": [1, 2, {"a": true}], "city": "广州"});
         assert_eq!(
             to_string(&v),
@@ -58,16 +57,12 @@ mod tests {
 
     #[test]
     fn separators_inside_content_are_left_untouched() {
-        // `,` / `:` inside keys and values must not be spaced — only the
-        // structural separators are. Each matches json.dumps(ensure_ascii=False).
         assert_eq!(to_string(&json!({"a": "x, y: z"})), r#"{"a": "x, y: z"}"#);
         assert_eq!(to_string(&json!({"k:1": "v,2"})), r#"{"k:1": "v,2"}"#);
-        // A value that *is* a separator string.
         assert_eq!(
             to_string(&json!({"sep": ", ", "kv": ": "})),
             r#"{"sep": ", ", "kv": ": "}"#
         );
-        // A value that is itself a JSON-looking string (stays escaped, unspaced).
         assert_eq!(
             to_string(&json!({"s": "{\"inner\": 1, \"b\": [2, 3]}"})),
             r#"{"s": "{\"inner\": 1, \"b\": [2, 3]}"}"#

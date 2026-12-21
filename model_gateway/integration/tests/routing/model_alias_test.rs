@@ -1,12 +1,3 @@
-//! Model alias integration tests for the regular (non-PD) HTTP router.
-//!
-//! A worker is registered under its canonical model ID and declares aliases
-//! alongside it. A client may address the model by either name, but the worker
-//! itself only knows the canonical one, so the gateway resolves the alias for
-//! its own routing decisions and forwards the canonical name downstream.
-//!
-//! The PD equivalent lives in `pd_routing_test::test_pd_model_alias`.
-
 use std::sync::Arc;
 
 use axum::{
@@ -32,9 +23,7 @@ mod model_alias_tests {
     const CANONICAL_MODEL: &str = "GLM-5.2";
     const MODEL_ALIAS: &str = "GLM-5.2-Coding";
 
-    /// Re-register the started worker under a canonical model ID plus an
-    /// alias. Mock workers advertise a generic model card, so the alias has to
-    /// be installed after startup.
+    /// Mock workers advertise a generic model card, so the alias has to be installed after startup.
     fn declare_alias(ctx: &AppTestContext, url: &str) {
         let registry = &ctx.app_context.worker_registry;
         let worker_id = registry.get_id_by_url(url).unwrap();
@@ -66,9 +55,6 @@ mod model_alias_tests {
             .unwrap()
     }
 
-    /// The worker must receive the canonical model ID, not the alias the
-    /// client sent. Forwarding the alias would hand the backend a model it
-    /// cannot serve.
     #[tokio::test]
     async fn test_regular_routing_forwards_canonical_model_for_alias() {
         let recorder = RequestRecorder::new();
@@ -95,7 +81,6 @@ mod model_alias_tests {
         ctx.shutdown().await;
     }
 
-    /// The canonical ID keeps working and is forwarded unchanged.
     #[tokio::test]
     async fn test_regular_routing_leaves_canonical_model_untouched() {
         let recorder = RequestRecorder::new();
@@ -116,12 +101,7 @@ mod model_alias_tests {
         ctx.shutdown().await;
     }
 
-    /// Rerank is the one HTTP route whose response the gateway builds itself
-    /// rather than passing the worker's through, so it needs its own check
-    /// that the reported model is the one that actually ran.
-    ///
-    /// Uses `/rerank`, whose body carries the required `model`; `/v1/rerank`
-    /// reads an optional one and is covered by the http tests.
+    /// Uses `/rerank`, whose body carries the required `model`; `/v1/rerank` reads an optional one.
     #[tokio::test]
     async fn test_rerank_forwards_and_reports_the_canonical_model() {
         let recorder = RequestRecorder::new();
@@ -164,9 +144,8 @@ mod model_alias_tests {
         ctx.shutdown().await;
     }
 
-    /// `/v1/audio/transcriptions` builds a multipart form instead of a JSON
-    /// body and never passes through `route_typed_request`, so it canonicalizes
-    /// on its own path.
+    /// `/v1/audio/transcriptions` builds a multipart form and never passes through
+    /// `route_typed_request`, so it canonicalizes on its own path.
     #[tokio::test]
     async fn test_transcription_form_carries_the_canonical_model() {
         let recorder = RequestRecorder::new();
@@ -254,8 +233,6 @@ mod model_alias_tests {
         ctx.shutdown().await;
     }
 
-    /// A name that is neither a canonical model ID nor an alias is still
-    /// rejected, and nothing reaches the worker.
     #[tokio::test]
     async fn test_regular_routing_rejects_an_unknown_model() {
         let recorder = RequestRecorder::new();

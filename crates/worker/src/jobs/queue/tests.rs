@@ -264,9 +264,6 @@ async fn a_claim_dropped_before_its_slot_leaves_no_pending_record() {
     drop(held);
 }
 
-/// A job kept behind a claimed submission was told it will run. When that
-/// submission's caller leaves before its slot, no job ends under the key, so
-/// the kept job starts from there.
 #[tokio::test(start_paused = true)]
 async fn a_job_kept_behind_a_claim_runs_when_the_claimant_leaves_before_its_slot() {
     let mut script = ScriptQueue::new(false);
@@ -288,8 +285,6 @@ async fn a_job_kept_behind_a_claim_runs_when_the_claimant_leaves_before_its_slot
     assert_eq!(name, "second");
 }
 
-/// A refused submission starts no turn: the queue that refuses it is closed,
-/// and the job kept behind its claim stays kept.
 #[tokio::test(start_paused = true)]
 async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     let mut script = ScriptQueue::new(false);
@@ -320,9 +315,6 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     assert!(queue.kept.contains_key("one-key"));
 }
 
-/// The queue calls of a worker's create and of its removal, with the worker
-/// jobs: the create waits with its claim for a slot, the removal is kept
-/// behind it and answered so, and the create's caller leaves.
 #[tokio::test(start_paused = true)]
 async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_slot() {
     let mut script = ScriptQueue::<WorkerJob>::new(false);
@@ -354,11 +346,6 @@ async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_s
     ));
 }
 
-/// A job that can run a hook while it is placed among the kept jobs:
-/// between its caller's refused claim and that caller's take of the next
-/// kept job, where only another thread could otherwise act. A job that is
-/// no removal is of another kind: its end leaves a removal's claim alone.
-/// Two removals of one name merge into one kept job.
 #[derive(Clone)]
 struct Hooked {
     name: &'static str,
@@ -400,10 +387,6 @@ impl QueueJob for Hooked {
     }
 }
 
-/// A holder of another kind in flight and the removal `x` kept behind it.
-/// Returns the removal `y`, whose placing removes the key's status entry as
-/// the holder's end write would: the caller that submits `y` then takes `x`,
-/// the first job kept.
 async fn kept_x_and_hooked_y(
     queue: &JobQueue<Script<Hooked>>,
     started: &mut mpsc::UnboundedReceiver<Hooked>,
@@ -457,15 +440,11 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
             .is_err(),
         "x ran beside the job that holds its key"
     );
-    // The holder ends: its end runs what is kept, x at the front.
     release.send(()).unwrap();
     assert_eq!(next(&mut started).await.name, "x", "x was answered kept");
     assert_eq!(next(&mut started).await.name, "y");
 }
 
-/// The caller took the only job kept, so none is kept while it waits for a
-/// slot. Put back before the submission's claim goes, the job is the one
-/// whose turn that claim starts.
 #[tokio::test(start_paused = true)]
 async fn a_kept_job_taken_alone_runs_when_its_taker_leaves_before_its_slot() {
     let ScriptQueue {
@@ -475,8 +454,6 @@ async fn a_kept_job_taken_alone_runs_when_its_taker_leaves_before_its_slot() {
         release: _release,
     } = ScriptQueue::<Hooked>::new(false);
     let y = kept_x_and_hooked_y(&queue, &mut started).await;
-    // Named as the removal kept, the two merge into the one job its caller
-    // takes.
     let x = Hooked { name: "x", ..y };
     let held = queue.tx.reserve().await.unwrap();
     let mut leaves = Box::pin(queue.submit_or_defer(x));
@@ -503,8 +480,6 @@ async fn a_kept_job_runs_when_the_job_in_flight_ended_before_its_taker_left() {
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
         .await
         .is_err());
-    // The holder ends while the caller waits for a slot: its end finds the
-    // key claimed and runs none of the kept jobs.
     release.send(()).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(1), started.recv())
@@ -513,7 +488,6 @@ async fn a_kept_job_runs_when_the_job_in_flight_ended_before_its_taker_left() {
         "the holder's end ran a kept job past the claim"
     );
     drop(leaves);
-    // No job is left to run what is kept: the put-back starts their turn.
     assert_eq!(next(&mut started).await.name, "x", "x was answered kept");
     assert_eq!(next(&mut started).await.name, "y");
     drop(held);
@@ -615,13 +589,11 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     let queue = ScriptQueue::<Work>::new(false).queue;
     let marks = &queue.cancelled_before_start;
     let id = WorkerId::new();
-    // A mark set before the job's end: no failure is kept.
     queue.set_cancel_mark(&id);
     Queue::keep_own_failure(&statuses, marks, &id, false, "Other", "one-key", "refused");
     assert!(statuses.is_empty());
-    // A mark set after the failure was kept, by a `DELETE` answered while
-    // the job ends: the job's end takes the failure with the mark. A second
-    // `DELETE` beside it that takes its own mark back leaves the first one's.
+    // A mark set after the failure was kept, by a `DELETE` answered while the job ends, makes the
+    // job's end take the failure with the mark.
     queue.clear_cancel_mark(&id);
     Queue::keep_own_failure(&statuses, marks, &id, false, "Other", "one-key", "refused");
     assert!(statuses.contains_key(id.as_str()));
@@ -630,7 +602,6 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     queue.clear_cancel_mark(&id);
     Queue::end_mark(&statuses, marks, &id);
     assert!(statuses.is_empty() && marks.is_empty());
-    // The count of a mark that is gone goes when the next mark is set.
     queue.set_cancel_mark(&WorkerId::new());
     assert_eq!(queue.mark_holders.len(), 1);
 }
@@ -759,8 +730,7 @@ fn a_merged_removal_pins_the_later_revision_of_a_worker_both_pin() {
         }
     }
 
-    // The held job's pins, the newer job's, the merged job's. A revision
-    // only grows, so the earlier pin of a replaced worker matches nothing.
+    // A revision only grows, so the earlier pin of a replaced worker matches nothing.
     let rows: [(Pins<'_>, Pins<'_>, Pins<'_>); 4] = [
         (
             &[("one", Some(7))],
@@ -798,7 +768,6 @@ async fn a_dropped_queue_ends_its_status_cleanup() {
     let ScriptQueue { queue, .. } = ScriptQueue::<Work>::new(false);
     let statuses = Arc::downgrade(&queue.status_map);
     drop(queue);
-    // The cleanup wakes once a minute: two of its rounds pass.
     tokio::time::sleep(Duration::from_secs(121)).await;
     assert_eq!(
         metrics.num_alive_tasks(),
@@ -808,5 +777,107 @@ async fn a_dropped_queue_ends_its_status_cleanup() {
     assert!(
         statuses.upgrade().is_none(),
         "the status cleanup of a dropped queue keeps its statuses"
+    );
+}
+
+#[tokio::test]
+async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation() {
+    use crate::test_support::WorkerRegistry;
+
+    struct ReservationHost {
+        registry: Arc<WorkerRegistry>,
+        retry_id: Mutex<Option<WorkerId>>,
+        seen: Mutex<Vec<Option<WorkerId>>>,
+    }
+
+    #[async_trait]
+    impl JobHost for ReservationHost {
+        type Job = Work;
+        const NAME: &'static str = "ReservationHost";
+
+        fn mark_id(&self, job: &Work) -> Option<WorkerId> {
+            self.registry.get_id_by_url_or_reservation(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            self.registry.release_reservation(job.key());
+            let retry = self.registry.reserve_id_for_url(job.key());
+            *self.retry_id.lock().unwrap() = Some(retry);
+            Err("create failed after removal".to_string())
+        }
+
+        fn failed_with_id(&self, job: &Work, own_id: Option<&WorkerId>) {
+            self.seen.lock().unwrap().push(own_id.cloned());
+            if let Some(id) = own_id {
+                self.registry.release_reservation_if_id(job.key(), id);
+            }
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(ReservationHost {
+        registry: Arc::clone(&registry),
+        retry_id: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    let url = Work::Other("first").key();
+    let old_id = registry.reserve_id_for_url(url);
+
+    let outcome = queue
+        .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "create failed after removal".to_string()
+        ))
+    );
+
+    let retry_id = host
+        .retry_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("execute reserved retry id");
+    assert_ne!(retry_id, old_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(retry_id.clone()),
+        "failed_with_id must pass the start mark_id so the retry reservation survives"
+    );
+
+    let kept = DashMap::new();
+    let mut slot = Kept::default();
+    slot.place(Work::Other("kept"), true);
+    kept.insert(url.to_string(), slot);
+    JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &kept,
+        &queue.cancelled_before_start,
+    )
+    .await;
+    let kept_retry = host
+        .retry_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("run_kept reserved next retry id");
+    assert_ne!(kept_retry, retry_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(kept_retry),
+        "run_kept must also pass the start mark_id to failed_with_id"
+    );
+    assert_eq!(
+        *host.seen.lock().unwrap(),
+        vec![Some(old_id), Some(retry_id)],
+        "both process_job and run_kept must forward the start mark_id to failed_with_id"
     );
 }

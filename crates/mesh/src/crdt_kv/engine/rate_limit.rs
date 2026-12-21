@@ -1,7 +1,3 @@
-//! EpochMaxWins keeps a frontier of live points with an optional tombstone boundary,
-//! or just a tombstone. Points at or below the boundary are suppressed.
-//! DashMap's shard lock serializes writes to the same entry.
-
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -25,7 +21,6 @@ use crate::crdt_kv::{
 
 struct ShardEntry {
     state: RateLimitState,
-    /// Local time when this tombstone version was first seen, or `None` while live.
     tombstoned_at: Option<Instant>,
 }
 
@@ -53,9 +48,6 @@ impl RateLimitEngine {
             .append(op, || self.entries.len(), Self::epoch_max_wins_fold);
     }
 
-    /// Operations sharing an ID belong to one key. The associative, idempotent
-    /// `RateLimitState::merge` folds duplicates and preserves the merged tombstone
-    /// boundary in the snapshot without a separate ID index.
     fn epoch_max_wins_fold(ops: &[Operation]) -> Option<Operation> {
         ratelimit::compact_operations(ops.iter())
     }
@@ -66,8 +58,7 @@ impl RateLimitEngine {
             .and_then(|entry| entry.state.encode_live())
     }
 
-    /// Decode under the entry lock so malformed puts serialize with valid writes
-    /// to the same key. Malformed and dominated inserts both report no change.
+    /// Decode under the entry lock so malformed puts serialize with valid writes to the same key.
     fn merge_insert(&self, key: &str, value: &[u8], version: RateLimitVersion) -> MergeOutcome {
         match self.entries.entry(key.to_string()) {
             MapEntry::Occupied(mut occupied) => {
@@ -130,7 +121,6 @@ impl RateLimitEngine {
             MapEntry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
                 let prior_live = entry.state.encode_live();
-                // The incoming tombstone rules out two empty states (see `merge_insert`).
                 let Some(merged) = entry.state.clone().merge(incoming) else {
                     return MergeOutcome {
                         changed: false,
@@ -164,11 +154,8 @@ impl RateLimitEngine {
     }
 }
 
-/// Capture the outcome under the entry lock so local writes can return the
-/// prior value without racing another write in a second lookup.
 struct MergeOutcome {
     changed: bool,
-    /// Prior live bytes, or `None` if the entry was vacant or tombstoned before the merge.
     prior_live: Option<Vec<u8>>,
     new_is_live: bool,
 }
@@ -214,11 +201,8 @@ impl NamespaceCrdtEngine for RateLimitEngine {
         }
 
         match (outcome.changed, outcome.new_is_live) {
-            // Dominated, idempotent or malformed puts leave the prior value current.
             (false, _) => outcome.prior_live,
-            // An incoming tombstone boundary can displace an entire live shard.
             (true, false) => outcome.prior_live,
-            // A frontier update or first insert has no single displaced value.
             (true, true) => None,
         }
     }
@@ -287,15 +271,12 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             return Vec::new();
         }
 
-        // Replay every operation. A compacted snapshot can carry a `tombstone_version`
-        // absent from a raw payload with the same ID. Only a change to the merged
-        // state advances the state generation during replay.
+        // Replay every operation: a compacted snapshot can carry a `tombstone_version` absent from
+        // a raw payload with the same ID.
         ops.sort_by_key(|op| (op.timestamp(), op.replica_id()));
 
         self.log.merge_batch(&ops, Self::epoch_max_wins_fold);
 
-        // A newer tombstone or a frontier change can advance generation without
-        // a subscriber event if the encoded live value stays the same.
         let before = values_before(&ops, |key| self.current_encoded(key));
 
         for op in ops {

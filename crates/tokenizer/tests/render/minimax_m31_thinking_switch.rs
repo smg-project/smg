@@ -1,10 +1,3 @@
-//! The thinking switch of the two MiniMax M3-family templates, from the
-//! fixtures: the M3 template branches on `thinking_mode` (the tri-state
-//! switch, off by default); the M3.1-Flash template has no branch and prints
-//! the word `thinking` from its system prose only ("When thinking is
-//! enabled, wrap your reasoning in ..."), so it has no switch, and a prompt
-//! it renders ends outside a thought.
-
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,

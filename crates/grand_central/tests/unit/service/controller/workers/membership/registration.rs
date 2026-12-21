@@ -1,9 +1,3 @@
-//! The cases of a registration of one row: the row an add writes and the
-//! adds that are refused, the life a replacement and an upsert make or keep,
-//! the status a replacement carries, the place an answer carries, the
-//! bootstrap port a row states, and a request or a row that is refused by
-//! name.
-
 use super::*;
 
 #[test]
@@ -35,7 +29,6 @@ fn a_registration_writes_the_row_its_caller_stated_and_answers_it_pending() {
         (stored.status, stored.revision, store.epoch()),
         (WorkerStatus::Pending, 1, 1)
     );
-    // No mode reads as an add.
     let other = "grpc://10.0.0.6:8000";
     let unset = proto::RegisterWorkerRequest {
         spec: Some(spec(other)),
@@ -68,18 +61,8 @@ fn a_second_add_is_refused_and_writes_nothing() {
     assert_eq!(store.epoch(), 1);
 }
 
-/// A call reads the row that stands off the worker objects, and no
-/// row of the table. An add over a row that a writer outside the
-/// holder left in the table is decided over no object. The store
-/// refuses it, the holder lays nothing, and the call is answered as a
-/// row that moved, the add again too. A cut laid whole lays the row,
-/// and the add is then refused as an add over any row that stands.
-/// None writes.
 #[test]
 fn an_add_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
-    // A row that names its engine, as every writer of the crate lays
-    // one, and a row that names none: its ranks are asked under its
-    // key, and it has none.
     for engine in [URL, ""] {
         let (store, door) = door();
         let facts = WorkerFacts {
@@ -103,8 +86,6 @@ fn an_add_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
             refused(Code::Aborted, "decided over no object");
             assert!(door.objects.is_empty(), "a refused add lays nothing");
         }
-        // The holder's pass over a cut's rows, run over the store's:
-        // this store leads a term and refuses a restore of its own cut.
         lay_standing(&door.objects, &store);
         refused(Code::AlreadyExists, "the URL stands");
         assert_eq!(door.objects.len(), 1, "the cut laid it");
@@ -118,9 +99,6 @@ fn a_replace_wants_a_standing_row_and_makes_its_next_incarnation() {
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Replace))
         .expect_err("nothing to replace");
     assert_eq!(absent.code(), Code::NotFound);
-    // What a new row names is no rule of a call that makes none: a
-    // REPLACE that leaves the wire and the role unsaid is not found
-    // either, and so is one that leaves the role alone unsaid.
     let bare = proto::WorkerSpec {
         url: URL.to_owned(),
         models: vec!["model-a".to_owned()],
@@ -139,10 +117,6 @@ fn a_replace_wants_a_standing_row_and_makes_its_next_incarnation() {
             (Code::NotFound, "no worker is registered under the URL")
         );
     }
-    // A field past its bounds is refused as itself, found or not, and
-    // whatever the call leaves unsaid: a field read ahead of the wire
-    // (the models) and one read after it (the labels), each with the
-    // wire and the role stated and with both left unsaid.
     let wide = |over: proto::WorkerSpec| proto::WorkerSpec {
         models: vec!["m".repeat(257)],
         ..over
@@ -169,7 +143,6 @@ fn a_replace_wants_a_standing_row_and_makes_its_next_incarnation() {
             (Code::InvalidArgument, field)
         );
     }
-    // An UPSERT of the same would make a row, and is held to its names.
     let unnamed = door
         .register(&operator(), under(TERM), &ask(bare, Mode::Upsert))
         .expect_err("a new row names its wire");
@@ -201,7 +174,6 @@ fn a_replace_wants_a_standing_row_and_makes_its_next_incarnation() {
         Some(Event::Replaced(proto::Replaced {
             old: Some(super::super::worker_wire::row(&old)),
             new: Some(super::super::worker_wire::row(&new)),
-            // The same role, wire and models: the status came over.
             state_carried: true,
         }))
     );
@@ -254,7 +226,6 @@ fn a_replacement_says_carried_only_where_the_status_came_over() {
     };
     door.register(&operator(), under(TERM), &waited(unchecked(URL), Mode::Add))
         .expect("registered");
-    // The same role, wire and models: the ready status came over.
     let told = door
         .register(
             &operator(),
@@ -266,8 +237,6 @@ fn a_replacement_says_carried_only_where_the_status_came_over() {
         panic!("a replacement: {told:?}");
     };
     assert!(same.state_carried);
-    // Another model: a fresh row, ready by its own connect signal, so
-    // nothing came over.
     let other = proto::WorkerSpec {
         models: vec!["model-b".to_owned()],
         ..unchecked(URL)
@@ -325,7 +294,6 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         .expect("registered");
     let first = numbered(URL, 0);
 
-    // A label: the same worker, its facts moved.
     let labelled = proto::WorkerSpec {
         labels: [("tier".to_owned(), "gold".to_owned())].into(),
         ..spec(URL)
@@ -346,7 +314,6 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
     assert_eq!(row.labels.get("tier").map(String::as_str), Some("gold"));
     assert_eq!(told.membership_epoch, 2);
 
-    // The role: another worker under the URL, so a new incarnation.
     let decode = proto::WorkerSpec {
         role: proto::Role::Decode as i32,
         ..labelled
@@ -366,8 +333,6 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
     assert_eq!(replaced.old.map(|old| old.id), Some(first.0));
     assert_eq!(door.objects.read_row(first), None);
 
-    // The models alone, then the wire alone: each is another worker
-    // under the URL too.
     let remodelled = proto::WorkerSpec {
         models: vec!["model-b".to_owned()],
         ..decode
@@ -388,11 +353,8 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         assert_eq!(door.objects.read_row(stood.id), None, "{what}");
     }
 
-    // What the worker states for a request's hard demands alone, then
-    // whether it takes images alone: the same worker, its facts moved.
-    // Each is made in place, under the id and the incarnation that stand.
-    // The row takes images since its first registration, which stated no
-    // word of them: the word that moves it is that the worker takes none.
+    // The row takes images since its first registration, which stated no word of them: the word
+    // that moves it is that the worker takes none.
     let stating = proto::WorkerSpec {
         demand_facts: Some(proto::DemandFacts {
             runtime: 7,
@@ -431,10 +393,8 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         );
     }
 
-    // The row holds the block and the bit, and the same registration
-    // again finds equal facts: it writes nothing. Neither does one that
-    // states the block and leaves the bit out, since a bit left out
-    // keeps the row's.
+    // A bit left out keeps the row's, so a registration that states the block and leaves the bit
+    // out writes nothing.
     let stood = door.objects.read_row_under(URL).expect("the row");
     assert_eq!(stood.facts.demand_facts.runtime, 7);
     assert!(!stood.facts.vision);
@@ -459,16 +419,12 @@ fn an_upsert_of_the_same_models_in_another_order_is_made_in_place() {
         .register(&operator(), under(TERM), &ask(two.clone(), Mode::Add))
         .expect("registered");
     let first = row_of(&told);
-    // Unchecked, the row is ready by its connect signal: a state to
-    // carry.
     assert_eq!(
         door.objects
             .told_row_under(&store, URL)
             .map(|row| row.status),
         Some(WorkerStatus::Ready)
     );
-    // The same two in the other order, then one of them named twice:
-    // the same worker each time, and the row tells the stated list.
     for stated in [
         &["model-b", "model-a"][..],
         &["model-a", "model-b", "model-a"][..],
@@ -487,7 +443,6 @@ fn an_upsert_of_the_same_models_in_another_order_is_made_in_place() {
         assert_eq!(row.models, stated);
         assert_eq!(row.status, proto::WorkerStatus::Ready as i32);
     }
-    // A replacement that names the same set carries the status too.
     let told = door
         .register(&operator(), under(TERM), &ask(two, Mode::Replace))
         .expect("replaced");
@@ -538,14 +493,11 @@ fn a_wait_for_a_checked_worker_and_a_request_out_of_order_are_refused_by_name() 
 #[test]
 fn an_answer_carries_the_place_of_its_calls_write_under_that_places_term() {
     let (store, door) = door();
-    // Not waited: the registration as its write left it. The connect
-    // signal's write is the next place.
     let told = door
         .register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
         .expect("registered");
     assert_eq!((told.seq, told.term, told.membership_epoch), (2, TERM, 1));
     assert_eq!(row_of(&told).status, proto::WorkerStatus::Pending as i32);
-    // Waited: the row after its connect signal, at that write's place.
     let other = "grpc://10.0.0.6:8000";
     let waited = proto::RegisterWorkerRequest {
         wait_ready: true,
@@ -556,8 +508,6 @@ fn an_answer_carries_the_place_of_its_calls_write_under_that_places_term() {
         .expect("registered");
     assert_eq!((told.seq, told.term, told.membership_epoch), (5, TERM, 4));
     assert_eq!(row_of(&told).status, proto::WorkerStatus::Ready as i32);
-    // A call that writes nothing answers the place the log stands at:
-    // here the start of the next term.
     MemoryStore::set_term(store.as_ref(), TERM + 1);
     let told = door
         .register(
@@ -570,7 +520,6 @@ fn an_answer_carries_the_place_of_its_calls_write_under_that_places_term() {
         (told.seq, told.term, told.membership_epoch),
         (6, TERM + 1, 4)
     );
-    // And the next write is made under that term.
     let drain = proto::DeregisterWorkerRequest {
         worker_id: row_of(&told).id,
         revision: row_of(&told).revision,
@@ -595,7 +544,6 @@ fn a_row_past_a_bound_is_refused_by_name_and_nothing_is_written() {
         }
     }
     let (store, door) = door();
-    // A registration: by its field, and by its spec for the row whole.
     let long = ask(spec(&"u".repeat(2_049)), Mode::Add);
     let heavy = ask(labelled(4), Mode::Add);
     for (request, path) in [(long, "spec.url: "), (heavy, "spec: ")] {
@@ -610,7 +558,6 @@ fn a_row_past_a_bound_is_refused_by_name_and_nothing_is_written() {
         );
     }
     assert_eq!(store.epoch(), 0);
-    // A patch: by its labels, for the row it would make. The row stands.
     let row = row_of(
         &door
             .register(&operator(), under(TERM), &ask(labelled(3), Mode::Add))
@@ -662,7 +609,6 @@ fn a_registration_states_its_bootstrap_port_and_a_change_of_it_is_made_in_place(
         Some(8_998)
     );
 
-    // Another port: the same worker, its facts moved.
     let told = door
         .register(&operator(), under(TERM), &ask(with(9_001), Mode::Upsert))
         .expect("relabelled");
@@ -671,16 +617,12 @@ fn a_registration_states_its_bootstrap_port_and_a_change_of_it_is_made_in_place(
     assert_eq!((moved.id, moved.revision), (first.id, first.revision + 1));
     assert_eq!(port(&told), Some(9_001));
 
-    // A registration that states no descriptor leaves the port: equal
-    // facts, nothing written.
     let told = door
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Upsert))
         .expect("answered");
     assert_eq!(port(&told), Some(9_001));
     assert_eq!((told.membership_epoch, store.epoch()), (2, 2));
 
-    // A REPLACE that states no descriptor is the worker's next
-    // incarnation and keeps the port that stands.
     let told = door
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Replace))
         .expect("replaced");
@@ -688,7 +630,6 @@ fn a_registration_states_its_bootstrap_port_and_a_change_of_it_is_made_in_place(
     assert_ne!(next.id, first.id, "a life of its own");
     assert_eq!(port(&told), Some(9_001));
 
-    // Removed and registered again, the worker tells no port.
     let removal = proto::DeregisterWorkerRequest {
         worker_id: next.id,
         revision: next.revision,
@@ -701,7 +642,6 @@ fn a_registration_states_its_bootstrap_port_and_a_change_of_it_is_made_in_place(
         .expect("registered again");
     assert_eq!(row_of(&told).pairing, None);
 
-    // A worker registered with no port tells no descriptor.
     let other = "grpc://10.0.0.6:8000";
     let told = door
         .register(&operator(), under(TERM), &ask(spec(other), Mode::Add))

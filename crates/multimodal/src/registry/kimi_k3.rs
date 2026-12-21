@@ -18,17 +18,11 @@ const MEDIA_BEGIN: &str = "<|media_begin|>";
 const MEDIA_CONTENT: &str = "<|media_content|>";
 const MEDIA_END: &str = "<|media_end|>";
 
-/// Kimi-K3: K2.5's MoonViT transport layout and `<|media_pad|>` fill token, but not its prompt
-/// shape. K3 wraps each image in a block carrying the pre-resize dimensions; K2.5's chat
-/// template emits a dimensionless wrapper.
-///
-/// The block cannot be built while rendering, because the chat template runs before any media
-/// is fetched. It is built here from the sizes the preprocessor reports, as the reference does
-/// in `kimi_k3.py::_get_prompt_updates`.
+/// The dimension block cannot be built while rendering, because the chat template runs before any
+/// media is fetched; it is built from the preprocessor's sizes.
 pub(super) struct KimiK3VisionSpec;
 
 impl KimiK3VisionSpec {
-    /// The repeated pad token (`<|media_pad|>`), `media_placeholder_token_id` in the config.
     fn pad_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
         metadata.config_token_id("media_placeholder_token_id")
     }
@@ -47,10 +41,8 @@ impl ModelProcessorSpec for KimiK3VisionSpec {
                 .is_some_and(|mt| mt == "kimi_k3" || mt == "kimi_k31")
     }
 
-    /// The reference renders content parts positionally, so a string template of the family
-    /// gets the media parts where the request put them. The family's own renderer places the
-    /// parts itself, whatever this says, and its profile wins over any template, so this is
-    /// read only for a model of the family served without it.
+    /// The family's own renderer places the parts itself and its profile wins over any template, so
+    /// this is read only for a model of the family served without it.
     fn media_part_order(&self) -> MediaPartOrder {
         MediaPartOrder::Authored
     }
@@ -63,11 +55,8 @@ impl ModelProcessorSpec for KimiK3VisionSpec {
         Self::pad_token_id(metadata)
     }
 
-    /// No per-request image count: neither the checkpoint nor its reference serving stack
-    /// bounds one, the context length does. Images stay declared (an undeclared modality is
-    /// refused as unsupported) with no bound of the spec's, so the limit is the engine's
-    /// advertised one, else the deployment's `--mm-per-request-image-limit` /
-    /// `SMG_IMAGE_MAX_COUNT`.
+    /// Images stay declared (an undeclared modality is refused as unsupported) with no bound, as
+    /// neither the checkpoint nor its reference serving stack bounds one.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -100,23 +89,20 @@ impl ModelProcessorSpec for KimiK3VisionSpec {
         let media_content = metadata.token_id(MEDIA_CONTENT)?;
         let media_end = metadata.token_id(MEDIA_END)?;
 
-        // `item_sizes` is the decoded `(width, height)` before any resize, the pair the
-        // reference prints. The caller checks both vectors against the media count, so a
-        // short zip cannot reach here.
+        // `item_sizes` is the decoded `(width, height)` before any resize; the caller checks both
+        // vectors against the media count, so a short zip cannot reach here.
         preprocessed
             .feature_token_counts
             .iter()
             .zip(&preprocessed.item_sizes)
             .map(|(&num_tokens, &(width, height))| {
-                // The dims sit between two special tokens, which are hard segment boundaries
-                // for the encoder, so encoding them alone gives the same ids as the
-                // reference's one-shot encoding of the block.
+                // The dims sit between two special tokens, hard segment boundaries for the encoder,
+                // so encoding them alone gives the same ids as the reference's one-shot encoding.
                 let dims = metadata.encode_plain("kimi_k3", &format!("image {width}x{height}"))?;
                 let mut tokens = Vec::with_capacity(dims.len() + num_tokens + 3);
                 tokens.push(media_begin);
                 tokens.extend(dims);
                 tokens.push(media_content);
-                // Only the pad run holds encoder features; the wrapper is text.
                 let feature_offset = tokens.len();
                 tokens.extend(std::iter::repeat_n(pad_token_id, num_tokens));
                 tokens.push(media_end);
@@ -130,9 +116,6 @@ impl ModelProcessorSpec for KimiK3VisionSpec {
     }
 
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        // MoonViT patchification, same layout as K2.5: `encoder_input` is
-        // [total_patches, patch_features], split by patches_per_image; `grid_thws` is
-        // [num_images, 3] as (temporal, height, width).
         grid_thws_patch_fields()
     }
 
@@ -151,12 +134,10 @@ mod tests {
         types::{Modality, PlaceholderRange, TokenId},
     };
 
-    /// Wrapper token ids as the K3 checkpoint assigns them.
     const MEDIA_BEGIN_ID: u32 = 163602;
     const MEDIA_CONTENT_ID: u32 = 163603;
     const MEDIA_END_ID: u32 = 163604;
     const MEDIA_PAD_ID: u32 = 163605;
-    /// Byte-encoder offset, chosen so text ids cannot collide with media ids.
     const TEXT_BASE: u32 = 1000;
 
     fn k3_tokenizer() -> TestTokenizer {
@@ -176,7 +157,6 @@ mod tests {
         })
     }
 
-    /// `(width, height)` per item, matching MoonViT's `item_sizes` contract.
     fn preprocessed(
         sizes: &[(u32, u32)],
         feature_token_counts: &[usize],
@@ -210,7 +190,6 @@ mod tests {
             "kimi_k3"
         );
 
-        // Also match by model_type alone (id without a k3 hint).
         let metadata_by_type = ModelMetadata {
             model_id: "internal/checkpoint-final",
             tokenizer: &tokenizer,
@@ -221,7 +200,6 @@ mod tests {
             "kimi_k3"
         );
 
-        // Kimi-K3.1 ships the K3 vision processor: by its id and by its model_type.
         let k31_config = json!({
             "model_type": "kimi_k31",
             "media_placeholder_token_id": MEDIA_PAD_ID,
@@ -268,8 +246,6 @@ mod tests {
         expected.push(MEDIA_END_ID as TokenId);
         assert_eq!(rep.tokens, expected);
 
-        // Only the pad run is an encoder-feature position; the wrapper is text.
-        // Pads start after `<|media_begin|>`, the dims, and `<|media_content|>`.
         assert_eq!(
             rep.feature_ranges,
             Some(vec![PlaceholderRange {
@@ -289,8 +265,6 @@ mod tests {
         );
     }
 
-    /// Images are bounded by context, not by count: the spec declares them with no limit, so
-    /// a deployment knob is the only router-side bound. Other modalities stay unsupported.
     #[test]
     fn kimi_k3_declares_images_without_a_count_of_its_own() {
         use std::collections::HashMap;
@@ -314,7 +288,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Image, count)])
                 .unwrap_or_else(|error| panic!("{count} images: {error}"));
         }
-        // A deployment's own cap (the flag, else the environment override) still binds.
         let capped = HashMap::from([(Modality::Image, 10)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Image, 11)], &capped),
@@ -335,9 +308,8 @@ mod tests {
     }
 
     #[test]
-    /// The engine's `kimi_k3` prompt updates target `<|kimi_image_placeholder|>` (id 163838),
-    /// not the gateway's `<|media_pad|>` anchor (id 163605), so a forwarded reference fails
-    /// the engine's prompt replacement: media stay router-side.
+    /// The engine's `kimi_k3` prompt updates target `<|kimi_image_placeholder|>` (id 163838), not
+    /// `<|media_pad|>`, so a forwarded reference fails: media stay router-side.
     fn media_are_processed_router_side() {
         use crate::registry::ModelProcessorSpec;
 
@@ -389,8 +361,6 @@ mod tests {
 
     #[test]
     fn kimi_k3_requires_the_media_tokens_in_the_vocabulary() {
-        // A checkpoint without the structural tokens must fail loudly rather
-        // than silently emit a bare pad run.
         let tokenizer = TestTokenizer::new(&[("<|media_pad|>", MEDIA_PAD_ID)]);
         let config = k3_config();
         let metadata = ModelMetadata {

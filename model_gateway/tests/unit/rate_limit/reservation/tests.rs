@@ -43,7 +43,6 @@ async fn settle_then_drop_does_not_also_abandon() {
 
     let attachment = ReservationAttachment::new(handle);
     drop(attachment);
-    // Give the spawned abandon task (if any) a chance to run.
     tokio::task::yield_now().await;
 
     assert_eq!(backend.settle_calls.load(AtomicOrdering::SeqCst), 1);

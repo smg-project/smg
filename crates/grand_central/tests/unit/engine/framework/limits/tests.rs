@@ -3,7 +3,7 @@ use std::{
     ptr, thread,
 };
 
-use super::{charged::Again, *};
+use super::{charged::Again, tenants::SHARDS, *};
 
 mod amounts;
 mod at_default;
@@ -19,23 +19,17 @@ mod settled;
 mod spending;
 mod trued;
 
-/// A second on the engine's clock.
 const SECOND: u64 = 1_000_000;
 
-/// A minute on the engine's clock.
 const MINUTE: u64 = 60 * SECOND;
 
-/// The fingerprint of a request that states no tenant.
 const NOBODY: u64 = 0;
 
-/// The fingerprint of the cases' tenant `number`: mixed over every bit, as
-/// a host's fingerprint is, so the tenants fall in every shard.
+/// Mixed over every bit, as a host's fingerprint is, so the tenants fall in every shard.
 fn tenant(number: u64) -> u64 {
     number.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// The slots of a standard table that takes `capacity` entries at the
-/// most: it fills seven slots of eight.
 fn slots_of(capacity: usize) -> usize {
     assert_eq!(
         capacity % 7,
@@ -46,32 +40,25 @@ fn slots_of(capacity: usize) -> usize {
 }
 
 impl Limit {
-    /// What the limit counted by the series' five results, and the
-    /// counters it holds.
     fn tally(&self) -> ([u64; 5], usize) {
         let counts = self.read();
         (counts.results, counts.counters)
     }
 
-    /// What the limit counted under the series' word `result`.
     fn counted(&self, result: &str) -> u64 {
         let at = RESULTS.iter().position(|word| *word == result);
         self.read().results[at.expect("a word the series names")]
     }
 
-    /// How many counters the limit holds.
     fn held(&self) -> usize {
         self.read().counters
     }
 
-    /// How many of `asks` requests of no token the limit charges at `now`,
-    /// asked one behind the other with no tenant stated.
     fn passes(&self, asks: usize, now: u64) -> usize {
         let passed = |_: &usize| self.charge(NOBODY, 0, now, |_| ()) == Answer::Passed;
         (0..asks).filter(passed).count()
     }
 
-    /// The slots of the limit's table, over all its shards.
     fn slots(&self) -> usize {
         match self.state.get().map(|state| &state.counters) {
             Some(Slot::Plain(counters)) => counters.slots(),
@@ -80,7 +67,6 @@ impl Limit {
         }
     }
 
-    /// The causes the limit hands the upkeep's pass now.
     fn says(&self) -> Vec<Answer> {
         let mut said = Vec::new();
         self.unsaid(|cause| said.push(cause));
@@ -89,14 +75,11 @@ impl Limit {
 }
 
 impl<const N: usize> Counters<N> {
-    /// The slots of a table by tenant, over all its shards: none for the
-    /// one counter of a limit by admission.
     fn slots(&self) -> usize {
         let Self::Tenants(tenants) = self else {
             return 0;
         };
-        let slots = |shard: &Shard<N>| slots_of(shard.0.lock().counters.capacity());
-        tenants.shards.iter().map(slots).sum()
+        tenants.capacities().map(slots_of).sum()
     }
 }
 
@@ -281,8 +264,6 @@ fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() 
         Answer::WouldRefuse,
         "a tenant it counts is still judged"
     );
-    // Two minutes on every counter has filled again: the pass drops them
-    // all, and the new tenant is counted.
     limit.sweep(3 * MINUTE);
     assert_eq!(limit.held(), 0);
     assert_eq!(limit.charge(new, 0, 3 * MINUTE, |_| ()), Answer::Passed);
@@ -337,22 +318,18 @@ fn a_slot_takes_thirty_two_bytes_and_a_full_limit_sixty_six_a_tenant() {
     for number in 0..TENANTS as u64 {
         limit.charge(tenant(number), 0, MINUTE, |_| ());
     }
-    // The standard table keeps one byte beside each slot, and sixteen more
-    // a table.
+    // A standard table keeps one byte beside each slot, and sixteen bytes more per table.
     let bytes = limit.slots() * (32 + 1) + SHARDS * 16;
     assert_eq!(bytes, 4_325_632, "sixteen tables of 8,192 slots each");
     assert_eq!(bytes / TENANTS, 66);
 }
 
-/// Where `part` begins inside `whole`, in bytes.
 fn begins_in<W, P>(whole: &W, part: &P) -> usize {
     ptr::from_ref(part) as usize - ptr::from_ref(whole) as usize
 }
 
 #[test]
 fn a_charged_request_writes_one_cache_line_of_its_lock() {
-    // The slot of a limit that states a kind lies in the state too: four
-    // lines, where a state of the plain slot alone took two.
     assert_eq!(
         (size_of::<State>(), align_of::<State>()),
         (256, 128),
@@ -378,9 +355,7 @@ fn a_charged_request_writes_one_cache_line_of_its_lock() {
         written.iter().all(|&end| end <= 64),
         "the lock's byte, the counter and the pass count lie on the first line: {written:?}"
     );
-    let shard = Shard::<2>::default();
-    let counted = shard.0.lock();
-    let passed = begins_in(&shard, &counted.judged.passed) + size_of_val(&counted.judged.passed);
+    let passed = Tenants::<2>::pass_count_ends();
     assert!(
         passed <= 64,
         "a shard's pass count lies on its first line: {passed}"
@@ -498,12 +473,6 @@ fn a_limit_takes_over_what_its_place_spent_under_the_same_key_and_the_new_amount
     );
 }
 
-/// A settle pays a counter the time it idled by the amounts it was spent
-/// under, so the limit that takes it over pays the time behind the settle
-/// alone. Sixty requests spent of sixty a minute, two idle minutes, then
-/// one a minute: the counter is full again at the push, and a tenant's is
-/// dropped. Settled half a minute behind its charges, thirty stay spent,
-/// and one a minute gives them back in thirty minutes.
 #[test]
 fn a_settled_limit_is_paid_its_idle_time_by_the_amounts_it_was_spent_under() {
     for by in [RateLimitBy::Admission, RateLimitBy::Tenant] {
@@ -566,12 +535,6 @@ fn an_answer_stands_at_the_place_of_its_word_among_the_results() {
     assert_eq!(RESULTS[1], "refused", "a refusal's word keeps its place");
 }
 
-/// A measurement for the Numbers table, not a check: run in release with
-/// `--ignored measure --nocapture`. What one charge costs where many
-/// threads charge at once. A limit by admission is one counter behind one
-/// lock. A limit by tenant keeps its counters in sixteen tables, and each
-/// thread here charges 256 tenants of its own. Each row is the middle of
-/// five rounds, in nanoseconds a charge on one thread.
 #[test]
 #[ignore = "a measurement for the Numbers table; run in release with --nocapture"]
 #[expect(
@@ -583,8 +546,6 @@ fn measure_a_charge_under_many_threads() {
 
     const CHARGES: u64 = 200_000;
     const ROUNDS: usize = 5;
-    // An amount that never runs out: every charge takes its counter's lock
-    // and takes from the counter.
     let amount = Some(u32::MAX);
     println!("threads\tby\tns_a_charge");
     for threads in [1_u64, 2, 8, 32, 64] {
@@ -622,11 +583,6 @@ fn measure_a_charge_under_many_threads() {
     }
 }
 
-/// A measurement for the Numbers table, not a check: run in release with
-/// `--ignored measure --nocapture`. What the upkeep's pass costs over one
-/// full limit by tenant: a pass that keeps every counter, as the middle
-/// of nine, and the pass that drops them all. Each row is in microseconds
-/// a pass and in nanoseconds a counter.
 #[test]
 #[ignore = "a measurement for the Numbers table; run in release with --nocapture"]
 #[expect(
@@ -637,8 +593,6 @@ fn measure_the_upkeeps_pass_over_a_full_limit() {
     use std::time::Instant;
 
     const PASSES: u64 = 9;
-    // One request a minute: a counter that spent it fills again a minute
-    // later, and not before.
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..TENANTS as u64 {
         limit.charge(tenant(number), 0, MINUTE, |_| ());

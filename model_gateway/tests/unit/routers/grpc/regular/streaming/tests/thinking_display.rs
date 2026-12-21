@@ -1,7 +1,3 @@
-//! `thinking.display` on the Messages path: `omitted` returns the thinking blocks without their
-//! text, `summarized`, `updates` and no display return it, under the reasoning parser and under
-//! Symphony alike, in the stream and in the message; the usage is the same under every value.
-
 use std::sync::Arc;
 
 use openai_protocol::messages::CreateMessageRequest;
@@ -20,7 +16,6 @@ use crate::routers::grpc::{
     spec::MessagesResponseSpec,
 };
 
-/// Every `display` a request can state, and none, with whether the thinking text is returned.
 const DISPLAYS: [(Option<&str>, bool); 4] = [
     (None, true),
     (Some("summarized"), true),
@@ -28,11 +23,9 @@ const DISPLAYS: [(Option<&str>, bool); 4] = [
     (Some("omitted"), false),
 ];
 
-/// The outputs: a thought then text, and text alone; with the thought the output has.
 const OUTPUTS: [(&str, Option<&str>); 2] =
     [("<think>plan</think>Hello", Some("plan")), ("Hello", None)];
 
-/// The Qwen3 response spec for adaptive thinking with this display option.
 fn spec(display: Option<&str>) -> MessagesResponseSpec {
     let mut thinking = json!({"type": "adaptive"});
     if let Some(display) = display {
@@ -58,7 +51,6 @@ fn spec(display: Option<&str>) -> MessagesResponseSpec {
     spec
 }
 
-/// The thinking text a display returns for `thought`: the thought, or nothing under `omitted`.
 fn returned_thought(thought: &str, returned: bool) -> &str {
     if returned {
         thought
@@ -67,7 +59,6 @@ fn returned_thought(thought: &str, returned: bool) -> &str {
     }
 }
 
-/// One usage under every display, the thinking tokens counted when the output had a thought.
 fn assert_usage_the_same(usages: &[Value], thought: Option<&str>) {
     assert!(
         usages.iter().all(|usage| *usage == usages[0]),
@@ -110,8 +101,6 @@ async fn the_thinking_text_leaves_the_stream_unless_the_display_is_omitted() {
                 Value::String("Hello".to_string()),
             ));
             assert_eq!(message_blocks(&events), expected, "{case}");
-            // The thinking block's deltas: its text when returned, else one empty delta;
-            // then the signature, just before the stop, either way.
             let thinking_deltas: Vec<&str> = events
                 .iter()
                 .filter(|event| event["delta"]["type"] == "thinking_delta")

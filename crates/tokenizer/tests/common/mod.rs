@@ -1,4 +1,3 @@
-//! Common test utilities for tokenizer tests
 #![allow(dead_code)] // each integration test binary uses a subset of these helpers
 
 pub mod counting_alloc;
@@ -21,10 +20,8 @@ use tokenizers::{
     AddedToken, Tokenizer,
 };
 
-/// The blocking HTTP client of the download helpers. The client takes the
-/// process-level TLS crypto provider (reqwest's `rustls-no-provider`
-/// feature) and panics at build time when there is none, so `ring` is
-/// installed first; a provider installed earlier in the process stays.
+/// The client takes the process-level TLS crypto provider (reqwest's `rustls-no-provider` feature)
+/// and panics at build time without one, so `ring` is installed first.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -34,8 +31,6 @@ pub fn http_client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::new()
 }
 
-/// A builder for a download client with settings of its own, the provider
-/// installed the same way.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -45,7 +40,6 @@ pub fn http_client_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
 }
 
-/// Common test prompts for consistency across tests
 pub const TEST_PROMPTS: [&str; 4] = [
     "deep learning is",
     "Deep learning is",
@@ -53,8 +47,6 @@ pub const TEST_PROMPTS: [&str; 4] = [
     "another prompt",
 ];
 
-/// The hashes of the ids [`word_mark_bpe`] with [`WORD_MARK_MERGES`] gives
-/// [`TEST_PROMPTS`].
 pub const EXPECTED_HASHES: [u64; 4] = [
     5768639699132919811,
     2514674412739152298,
@@ -187,18 +179,6 @@ fn download_tokenizer_file(
     true
 }
 
-/// A directory holding the DeepSeek-V4.1-Flash tokenizer files
-/// (`tokenizer.json`, `tokenizer_config.json`) plus a minimal `config.json`
-/// naming the architecture so renderer detection selects DeepSeek-V4.1.
-/// Without the checkpoint's `encoding/` directory the renderer uses the
-/// rescaled effort table the checkpoint carries today.
-///
-/// `DEEPSEEK_V41_MODEL_DIR` points at a full checkpoint directory and skips
-/// the download; otherwise the two tokenizer files are fetched once from the
-/// public repository into `.tokenizer_cache/deepseek_v41/`. Returns `None`
-/// only when offline (the repository is unreachable) and no override is set;
-/// a local failure (unwritable cache directory or file) panics so the parity
-/// gate cannot be skipped silently.
 #[expect(clippy::panic, reason = "test helper — panics are intentional")]
 pub fn ensure_deepseek_v41_cached() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("DEEPSEEK_V41_MODEL_DIR") {
@@ -232,9 +212,6 @@ pub fn ensure_deepseek_v41_cached() -> Option<PathBuf> {
         }
     }
 
-    // Renderer detection reads `config.json::architectures`; the tokenizer
-    // needs nothing else from the checkpoint, plus `image_token_id` for the
-    // V4.1 image placeholder.
     let config_path = cache_dir.join("config.json");
     if !config_path.exists() {
         fs::write(
@@ -251,18 +228,6 @@ const DEEPSEEK_V4_REPO: &str =
     "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731/resolve/main";
 const DEEPSEEK_V4_CACHE_DIR: &str = ".tokenizer_cache/deepseek_v4";
 
-/// A directory holding the DeepSeek-V4 tokenizer files (`tokenizer.json`,
-/// `tokenizer_config.json`; identical across the V4 checkpoints) plus a
-/// minimal `config.json` naming the architecture so renderer detection
-/// selects DeepSeek-V4. Without the checkpoint's `encoding/` directory the
-/// renderer uses the effort table the engine's own server renders.
-///
-/// `DEEPSEEK_V4_MODEL_DIR` points at a full checkpoint directory and skips
-/// the download; otherwise the two tokenizer files are fetched once from the
-/// public repository into `.tokenizer_cache/deepseek_v4/`. Returns `None`
-/// only when offline (the repository is unreachable) and no override is set;
-/// a local failure (unwritable cache directory or file) panics so the parity
-/// gate cannot be skipped silently.
 #[expect(clippy::panic, reason = "test helper — panics are intentional")]
 pub fn ensure_deepseek_v4_cached() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("DEEPSEEK_V4_MODEL_DIR") {
@@ -306,16 +271,6 @@ const MINIMAX_M3_REPO: &str =
     "https://huggingface.co/MiniMaxAI/MiniMax-M3/resolve/f0e1c1e04d40177e4673a22097036854f536e9c0";
 const MINIMAX_M3_CACHE_DIR: &str = ".tokenizer_cache/minimax_m3";
 
-/// A directory holding the MiniMax-M3 tokenizer files (`tokenizer.json`,
-/// `tokenizer_config.json`) at the revision the render fixtures were recorded
-/// from.
-///
-/// `MINIMAX_M3_MODEL_DIR` points at a full checkpoint directory and skips the
-/// download; otherwise the two files are fetched once from the public
-/// repository into `.tokenizer_cache/minimax_m3/`. Returns `None` only when
-/// offline (the repository is unreachable) and no override is set; a local
-/// failure (unwritable cache directory or file) panics so the parity gate
-/// cannot be skipped silently.
 #[expect(clippy::panic, reason = "test helper — panics are intentional")]
 pub fn ensure_minimax_m3_cached() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MINIMAX_M3_MODEL_DIR") {
@@ -346,8 +301,6 @@ pub fn ensure_minimax_m3_cached() -> Option<PathBuf> {
     Some(cache_dir)
 }
 
-/// The 256 characters a byte-level BPE spells its bytes with: the printable
-/// bytes as themselves, the others from U+0100 on.
 #[expect(
     clippy::expect_used,
     reason = "every byte maps to a scalar value; a helper of tests that stop on a broken setup"
@@ -370,8 +323,6 @@ pub fn byte_level_alphabet() -> Vec<char> {
         .collect()
 }
 
-/// Seven merges of a small byte-level BPE: `the` and ` the` (the space as
-/// the byte-level `Ġ`), and `llo`.
 pub const FEW_MERGES: [(&str, &str); 7] = [
     ("t", "h"),
     ("th", "e"),
@@ -382,11 +333,6 @@ pub const FEW_MERGES: [(&str, &str); 7] = [
     ("ll", "o"),
 ];
 
-/// A byte-level BPE of the common shape: the byte-level alphabet as the
-/// vocabulary, `merges` applied in order (each merged pair added to the
-/// vocabulary), the byte-level pre-tokenizer without a prefix space, the
-/// byte-level decoder and post-processor (which adds no token), and
-/// `special_tokens` in the added vocabulary.
 #[expect(
     clippy::expect_used,
     reason = "a helper of tests that stop on a broken setup"
@@ -422,8 +368,6 @@ pub fn byte_level_bpe(merges: &[(&str, &str)], special_tokens: &[&str]) -> Token
     tokenizer
 }
 
-/// Twelve merges of a small word-mark BPE, in rank order: `▁dee`, `ing`,
-/// `▁lea`, `▁is`, `an` and `▁an` with the pairs they are built from.
 pub const WORD_MARK_MERGES: [(&str, &str); 12] = [
     ("▁", "d"),
     ("e", "e"),
@@ -439,14 +383,6 @@ pub const WORD_MARK_MERGES: [(&str, &str); 12] = [
     ("▁", "an"),
 ];
 
-/// A small BPE in the style of the Llama family's `tokenizer.json`, section
-/// for section: the normalizer writes the word mark `▁` in front of the text
-/// and in place of every space, there is no pre-tokenizer, a character
-/// outside the vocabulary is spelled by its UTF-8 bytes (byte fallback), an
-/// encoding that asks for special tokens starts with `<s>`, and the decoder
-/// turns `▁` back into a space, joins the byte tokens into characters and
-/// strips the first space. The vocabulary is `<unk>`, `<s>`, `</s>`, the 256
-/// byte tokens, `▁`, the lower-case letters, and `merges` applied in order.
 #[expect(
     clippy::expect_used,
     reason = "a helper of tests that stop on a broken setup"
@@ -525,8 +461,6 @@ pub fn word_mark_bpe(merges: &[(&str, &str)]) -> Tokenizer {
     Tokenizer::from_str(&file.to_string()).expect("a word-mark BPE")
 }
 
-/// A minimal tokenizer.json that loads cleanly: a one-word BPE vocabulary. The only
-/// requirement is that it parses; the renderers under test do not call back into it.
 pub const MIN_TOKENIZER_JSON: &str = r#"{
     "version": "1.0",
     "truncation": null,
@@ -539,8 +473,6 @@ pub const MIN_TOKENIZER_JSON: &str = r#"{
     "model": { "type": "BPE", "vocab": { "hello": 0 }, "merges": [] }
 }"#;
 
-/// [`MIN_TOKENIZER_JSON`] with `<s>` and `</s>` in its vocabulary, for the renderers
-/// that look the sentinels up.
 pub const MIN_TOKENIZER_JSON_WITH_SENTINELS: &str = r#"{
     "version": "1.0",
     "truncation": null,

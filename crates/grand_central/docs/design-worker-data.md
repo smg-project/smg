@@ -36,6 +36,9 @@ The gateway's `G` holds the model's workers and its lists by role and protocol (
 The controller's `G` holds its lists by role alone, with the workers of every protocol in one list.
 
 The controller's holder lends each role's list with its cell (section 5.2) and with what its rows state of each worker (`Objects::lent`).
+It stages row facts on the writer thread so `Members::of` (and `Members::of_model` under `controller`) cuts each model generation before publication; `Objects::lent` is O(1), while stray writes and uncarried fleet generations fall back lazily.
+Each cell carries its role's routing summary, which the worker crate builds with the generation (`PoolRoutingSummary::by_worker_type`): no request builds one.
+A list that leaves a member out is lent with no summary, and the engine asks its workers.
 
 Beside a pair's two lists it hands their pair classes (`Objects::pair_classes`): each worker's class by its place in the list as lent, under the store's own pairing rule over what the rows state.
 On a wire that carries one runtime's request, a pair with a worker whose runtime is unknown goes behind every other pair: the rule states a prefill's partners in those other pairs as its first partners.
@@ -104,8 +107,11 @@ A decision reads a worker's routing state in one read: `Worker::routing_state()`
 ```rust
 // crates/worker/src/load/state.rs
 pub struct LoadSnapshot {
-    entries: HashMap<Arc<str>, LoadEntry>, // worker URL -> its last load report and when it was taken
-    kept: FxHashMap<Arc<str>, LoadEntry>,  // worker URL -> the last report of one whose load call fails
+    entries: PersistentMap<LoadEntry>, // worker URL -> live, retained or starting load reading
+    stream: u64,
+    sequence: u64,
+    delta_len: u8,
+    deltas: [ChangedKeys; DELTA_HISTORY],
 }
 pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>; // how a reader follows new snapshots
 ```
@@ -115,11 +121,13 @@ A worker whose pushed records are fresh is not polled.
 A new snapshot is published after each poll, and for pushed records at most once in 20 ms.
 A snapshot is never changed after it is published.
 
-After a failed load call, the next snapshot omits the worker's entry.
-The monitor keeps the last report separately if it shows running or waiting requests.
-It drops that report no later than the first poll that finds the sample 30 seconds old (decision 12).
-`LoadSnapshot::report_or_kept` reads the live or retained report by URL.
-Controller metrics use `LoadSnapshot::report_or_kept_for` to check that the registered worker produced it.
+After a failed load call, the worker's entry stays, but its report is no longer live: `LoadSnapshot::get` and `LoadSnapshot::report` skip it.
+A recent report that shows running or waiting requests stays eligible for scoring, and any other is kept for admission only.
+Scoring loses that report no later than the first poll that finds the sample 30 seconds old (decision 12).
+`LoadSnapshot::report_or_kept` reads the live report or the one kept for scoring, by URL.
+Controller metrics use `LoadSnapshot::report_or_kept_for`, and the engine's signal cells and every row but a decode worker's use `LoadSnapshot::report_or_kept_for_worker` with its sample instant.
+A decode worker's row uses `LoadSnapshot::decode_report`, which gives the same report and sample instant with the row's decode position.
+Each answers only for the worker object that produced the report, so a worker restarted at the same URL reads no report of its last life until the monitor publishes its own.
 
 **Who opens the stream.**
 A worker pushes on a stream that its host opens to it.
@@ -132,7 +140,7 @@ Otherwise it asks for the load records alone, and opens no stream where its load
 A controller asks a worker for its cache events where the worker's registration asks for them, or, for a worker its own discovery found, where the document in force reads cache events for the worker's first model: its record states that at the find, and again behind each document applied later.
 Otherwise it asks for the load records alone, on every replica: its load monitor wants the loads of every worker the replica dials.
 It asks for an engine's cache events on one stream: a data-parallel engine's rank 0 streams every rank's events.
-For each rank above 0 it opens a stream of load records alone, and takes that rank's records from it.
+For the ranks above 0 it opens one stream of load records alone, and each rank takes its own records from it.
 
 The collector hands the load records to the load monitor and the cache events to the index of cache events (section 4.5).
 Only a worker dialed over gRPC has such a stream; the monitor polls the others.
@@ -243,8 +251,8 @@ It reads record A through two small traits that the host implements over its own
 For what it sent itself it keeps a record of its own: a hash table behind one lock for each model (`tracking/prefix_predictor.rs`), not a tree.
 That record has three faults, each seen on a cluster (section 13.3):
 
-1. It holds at most the first 256 blocks of a prompt (4,096 tokens by default).
-   A match needs a 0.3 share of the prompt, so past 13,653 tokens a prompt stops matching.
+1. It holds at most the first `view.max_block_hashes` blocks of a prompt: 4,096 by default, 65,536 tokens at 16 tokens a block.
+   A match needs a 0.3 share of the prompt, so past 218,453 tokens a prompt stops matching (the cluster saw this at the earlier default of 256 blocks, past 13,653 tokens).
 
 2. Its write waits for no lock.
    On the cluster a write that met the lock held was lost, so writes were lost when many requests arrived at once.
@@ -283,9 +291,9 @@ That record has three faults, each seen on a cluster (section 13.3):
    Under a registered size of 16 and a page of 64, a prompt of 48 tokens sent again stays on its pair here and goes by load in classic.
    Under 64 and 16 it is the reverse.
 
-One more limit is in its reading of record A: it asks the index by at most the first 256 blocks of a prompt, where classic asks by every block.
-Two conversations alike in their first 4,096 tokens then tie.
-A local probe showed it (18 of 32 next turns kept, where classic kept every one); the cluster run did not.
+One more limit is in its reading of record A: it asks the index by at most the first 4,096 blocks of a prompt, where classic asks by every block.
+Two conversations alike in their first 65,536 tokens then tie.
+A local probe showed the cap at the earlier default of 256 blocks (18 of 32 next turns kept, where classic kept every one).
 
 **The engine as designed [partly].**
 It follows classic's rule above: one request reads one record.
@@ -436,16 +444,17 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A request given as text reads the hash table for every worker of each side's list.
   So does a side whose own profile reads the hash table alone, whichever profile a request of its phase asked alone resolves to.
   Behind its pick it writes the first target its caller sends to into the hash table, a side at a time, where the index does not speak for that side's worker: it speaks for none on a request given as text, and for none to a side whose profile reads the hash table alone.
-  An encode request's first decision does the same for its pair.
+  When the host returns `RequestMaker::prefill_token_key`, the prefill side hashes that key under `RequestMaker::event_seed` for its hash-table reads and writes (or skips the hash table when `page_tokens` is nonzero) while the event index and the decode side keep the request's original block hashes.
+  An encode request's first decision does the same for its pair, including `RequestMaker::prefill_token_key` on its prefill side.
   It writes neither side where its caller cannot send to an encoder the decision placed (`RequestMaker::sends_to_encoder`).
   Classic keeps trees for each side.
 
 - **[built]** The engine reads a token tree a side.
-  A side of a pair whose own profile reads the hash table is decided inside the token tree its host lends for the side's phase, for a request with token ids whose host names its entry (`RequestMaker::token_key`), where the model's index holds no block.
+  A side of a pair whose own profile reads the hash table is decided inside the token tree its host lends for the side's phase, for a request with token ids whose host names its entry (`RequestMaker::prefill_token_key` for prefill when returned, otherwise `RequestMaker::token_key`, which decode always keeps), where the model's index holds no block.
   The side's match fills its column, in whole blocks, and the same walk stores the request for the side's worker of the first target its caller sends to.
   The hash table is neither read nor written for that side.
-  The sides answer apart: one can walk its tree while the other reads the hash table.
-  The entry is asked for once a decision, by the page of the first side that holds a tree: of two trees of two pages the prefills' is walked, and the decode side reads the hash table.
+  The sides answer apart: one can walk its tree while the other reads the hash table, and when the prefill side falls back to the hash table it still hashes `RequestMaker::prefill_token_key` under `RequestMaker::event_seed` (or skips the hash table when `page_tokens` is nonzero) while the event index and decode keep the original block hashes.
+  When prefill uses `RequestMaker::prefill_token_key`, decode asks `RequestMaker::token_key` at its own page size; otherwise the shared entry is asked for once a decision, by the page of the first side that holds a tree: of two trees of two pages the prefills' is walked, and the decode side reads the hash table.
   The decode asked again walks the decodes' tree alone, and an encode request's pair walks as a pair does.
   A host lends a side its tree from the start.
   Where a list's table was read with none lent, the decision that reads the first table lent one still reads the hash table.
@@ -458,7 +467,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   At a side's phase the tree is the side's own: such a request asked alone and the pair's side read there what the other sent.
   Every other request of such a profile keeps its road: one that carries its list of hashes, a request given as text, one whose host names no entry, and each beside an index that holds a block.
   The road follows what the request carries: a host that hashed ahead reads the hash table by its hashes, and one that hashed nothing pays the tree's walk.
-  So a host that hashes ahead keeps two stores, and its hash table still knows a prompt by its first 256 blocks.
+  So a host that hashes ahead keeps two stores, and its hash table still knows a prompt by its first 4,096 blocks.
   The crate's controller is such a host: every frame carries its block hashes.
 
 A decision of the engine publishes no insert to other gateways.
@@ -531,7 +540,7 @@ A spec that changes a model's `index` entry changes what the tree that stands is
 A replica that stops leading keeps its trees, and one that leads again reads what it wrote before.
 
 What it does not do.
-A prompt is matched by its hashed head alone, 256 blocks by default: two prompts alike that far tie.
+A prompt is matched by its hashed head alone, 4,096 blocks by default: two prompts alike that far tie.
 A frame can state a block so long that its blocks' tokens together pass 4,294,967,295: its match and its size are each read as that most.
 A frame that states another block size than the spec's is counted at the spec's by the size's pass.
 A frame of text whose window is no whole number of four bytes names no entry, and is named no holder.

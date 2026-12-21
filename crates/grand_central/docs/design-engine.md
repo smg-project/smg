@@ -34,9 +34,8 @@ Where an apply builds that stage anew, the new stage of the plugin's name takes 
 A kept profile that names the plugin elsewhere forwards none.
 
 Stages read the headers and key the host supplies for each request.
-A validation's own stages read four values of the view: the block size, the boundaries, the bound of block hashes and the age limit of load reports (`check_profile`, `document/spec/validate/profile.rs`).
-A host's stage factory receives neither the header list nor the routing key.
-Of the view it is handed the age limit of load reports alone (`StageBuild::load_report_reader`, `stages/registry.rs`).
+A validation's own stages read three values of the view: the block size, the boundaries and the bound of block hashes (`check_profile`, `document/spec/validate/profile.rs`).
+A host's stage factory receives neither the header list nor the routing key, and no other value of the view (`StageBuild`, `stages/registry.rs`).
 The keep's own premise holds here too: a factory builds from what it is handed.
 
 A stage that reads a request's header reads it by its place in the list of the document its decision runs under.
@@ -68,6 +67,7 @@ Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 
 A word of a lease issued under an earlier document is told by one rule, in a gateway's own process and on a controller: the stages kept since the lease's document hear it where they name it (`Lifecycle::hears`), every count of sends in force takes a dispatch, the session table hears it, and a stage built since hears nothing.
+A part its request booked on an admission's load limits ends in the lease's own document, which the engine reaches by the lease's generation while that document lives or still holds a booking: a dispatch ends it there with no send, and the document in force counts no booking of an earlier one.
 A pair's decode was counted where its side was issued, by the counts then in force, and its dispatch enters none (section 6).
 Either host keeps one session table for its engine's life, so a lease's word reaches the table its claim was made in.
 On a controller the document in force at a word is the one its store's standing world holds, and a lease of a generation above it tells no stage (section 10.2).
@@ -257,7 +257,7 @@ Rows written ready stand as they are for the next decision that writes them read
 A draw, the one held prefill of a decode decided again and a decode its host counts the request on leave no rows standing.
 The load report comes from the load snapshot, a kept report included (decision 12), and is as old as its sample.
 A snapshot's reports are converted once for a list and cached.
-Until the list holds them, a record written alone takes its report by one read of the snapshot, which looks among the kept reports too where it holds no entry of the worker: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
+Until the list holds them, a record written alone takes its report by one read of the snapshot, which gives a kept report too: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
 A record's `report_age_ms` is its report's age at the decision: a plugin's view shows it, and a stage of a host's own reads its row whole.
 The stock stages read the sample's instant, so a decision of `InProcess` under the stock stage table stamps no age on a row it takes from the list's reported rows.
 A table that holds a stage of a host's own or a plugin keeps the stamp, and so do a caller's own write (`PoolRecords::write`) and a record looked up alone.
@@ -273,6 +273,8 @@ A `bucket` profile on an encode side is held to a read with it.
 A scorer on a side the decision does not run, or under another binding, costs it no read.
 A stage that reads a count of a session's requests holds every binding of its document.
 The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
+A list its host published with its routing summary (`PublishedList::with_summary` or `PublishedList::stating_with_summary`) asks no worker: that decision reads the summary once.
+The summary must be the one built over that list's workers: a build with debug assertions checks its length, and no build checks more.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
@@ -655,6 +657,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    A list with a worker that publishes a veto or no state keeps the read of each.
 
    A rule of that share asks the list whether it rests: one load where no published state moved, and one question of every worker behind a state that did.
+   Behind a state that moved, a list published with its routing summary reads the summary once and asks no worker.
    From that share on the question costs a request less than the reads it saves.
    A rule that takes fewer asks the list nothing and reads its own workers, as before.
    It takes no answer another decision left either: the look costs every such request, and it pays only where an answer stands.
@@ -684,7 +687,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    So the figure counts no worker the request cannot be sent to, as under classic, which narrows its candidates by the rule ahead of its policy.
    Such a request takes the full path.
 
-   The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` say so.
+   The built-in `prefix-affinity`, `warmup-slice`, `least-load`, `resident-work` and `session-affinity` say so.
    So does `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
    So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
    So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
@@ -893,10 +896,9 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    For a request held to places no worker is drawn first.
    Where its profile is one that draws and its filters are one test of a worker's record, over a list of 16 workers or more, and its places are a third of the list or fewer, the records of the workers at its places are written and no other worker is read: every stage of such a profile reads one record at a time, and the pass opens with the places.
    They are written over the records the thread wrote for its last decision that read the whole list, so the first such decision of a thread, and the first behind a new snapshot of load reports, writes every worker's record.
-   The decision's two looks at the list read the records at the places alone.
+   The decision's look at the list reads the records at the places alone.
    Where a hard filter refuses every place, its rule asks whether a worker at a place is over its thresholds or doubted.
-   Under a report age limit, a decision by rank asks whether every report at a place is current.
-   A worker at no place opens no pass of that rule and sends no request to the whole pass.
+   A worker at no place opens no pass of that rule.
    A host's own filter is handed the whole list, so a profile that holds one has every record written.
    A record written on its own costs about twice a record of the whole write, so a request held to more of its list is written whole.
    For every other request held to places every worker's record is written.

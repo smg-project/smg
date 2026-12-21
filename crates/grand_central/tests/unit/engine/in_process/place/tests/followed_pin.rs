@@ -1,8 +1,3 @@
-//! Under `manual`, a send confirms a leased claim. When only the session table listens,
-//! a first attempt may follow a settled pin to an eligible worker without building a
-//! request or issuing a lease. The caller still owes a send and then an end. Reporting
-//! the end alone reports the send first, as for a lease.
-
 use super::{
     binding_labels::{holding, six},
     overriding::went,
@@ -48,7 +43,6 @@ fn manual(edit: impl FnOnce(&mut SessionsSpec)) -> &'static InProcess {
 
 type Told = Arc<Mutex<Vec<(Session, SessionVerdict)>>>;
 
-/// This picker hears every lease even though no binding names its profile.
 #[derive(Debug)]
 struct Listens(Told);
 
@@ -139,13 +133,10 @@ fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
     assert_eq!(pins, Some([home, WorkerId(0)]));
 }
 
-/// The short path must expose the same cleartext routing key as the leased request.
 #[test]
 fn a_followed_pin_names_the_key_its_document_derived() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.rule_mut(0);
-    rule.expect("the stock rule").sticky_header = String::new();
     document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
@@ -168,8 +159,6 @@ fn a_followed_pin_names_the_key_its_document_derived() {
     assert_eq!(next.routing_key, Some(KEY), "the followed pin names it");
 }
 
-/// With expiry disabled, reads cannot move a deadline, so we can compare the whole entry.
-/// A retry takes the leased path even for the same settled pin.
 #[test]
 fn a_followed_pin_leaves_the_table_as_the_leased_road_leaves_it() {
     let engine = manual(|rule| (rule.ttl_s, rule.sweep_s) = (u32::MAX, u32::MAX));
@@ -201,7 +190,6 @@ fn a_followed_pin_leaves_the_table_as_the_leased_road_leaves_it() {
     assert_eq!(held(engine), stood, "its dispatch leaves the entry too");
 }
 
-/// A second request can confirm the first request's outstanding claim by sending.
 #[test]
 fn a_key_whose_claim_stands_is_made_and_leased() {
     let engine = manual(|_| {});
@@ -219,8 +207,6 @@ fn a_key_whose_claim_stands_is_made_and_leased() {
     );
 }
 
-/// An open breaker prevents sending. A worker vetoed here for overload is still ready,
-/// so the shortcut must check the pin's eligibility.
 #[test]
 fn a_pin_that_is_not_eligible_takes_the_whole_pass() {
     let left = |veto: fn(&Arc<dyn Worker>), what: &str| {
@@ -245,8 +231,6 @@ fn a_pin_that_is_not_eligible_takes_the_whole_pass() {
     left(overload, "the overload veto");
 }
 
-/// Under `Recovery::Original`, if a retry displaces the first pin before dispatch, the
-/// send restores the worker that served the key even if the retry's commit then fails.
 #[test]
 fn a_claim_between_a_follow_and_its_send_is_answered_by_the_send() {
     let words: [(&str, Word); 2] = [
@@ -310,8 +294,6 @@ fn a_claim_between_a_follow_and_its_send_is_answered_by_the_send() {
     }
 }
 
-/// A cap counts per key and a sample needs the full decision. The listener checks the
-/// session and verdict because even a shortcut could issue a lease here, without a session.
 #[test]
 fn a_place_or_a_document_that_asks_more_makes_every_keyed_request() {
     let capped = manual(|rule| rule.inflight_cap = 4);
@@ -350,8 +332,6 @@ fn a_place_or_a_document_that_asks_more_makes_every_keyed_request() {
     );
 }
 
-/// Here the labelled binding forces a decision before any early key lookup, disabling
-/// the shortcut even for the unlabelled binding.
 #[test]
 fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     let preset = PolicySpec::preset("manual").expect("a built-in preset");
@@ -397,8 +377,6 @@ fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     );
 }
 
-/// Here only the binding whose rule assigns unkeyed requests can follow a pin without a
-/// lease. The request's model determines the binding and session despite the list's fingerprint.
 #[test]
 fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
     let preset = PolicySpec::preset("manual").expect("a built-in preset");
@@ -426,7 +404,6 @@ fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
         headers: &HEADERS,
         ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
     };
-    // The picker's place, whose model's word the list keeps.
     let mut turn = engine.place(&of("turns-1")).expect("a placement");
     assert!(turn.owes_events(), "a claim's lease is owed its send");
     turn.sent(Side::Single);
@@ -448,7 +425,6 @@ fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
     }
 }
 
-/// Every lifecycle end of an unleased session-table send reports its pin once in order.
 #[test]
 fn a_followed_pin_reports_its_send_once_through_every_end() {
     #[derive(Clone, Copy)]

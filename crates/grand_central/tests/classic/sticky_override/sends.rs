@@ -27,8 +27,6 @@ use super::{Outcome, Row};
 
 const MODEL: &str = "m";
 
-/// The twin without the override gets no decision or dispatch for a pin hit.
-/// Both engines must agree on policy picks over shared workers, even after requests end.
 fn engine(policy: &str, overridden: bool) -> InProcess {
     let row = Row {
         name: policy.into(),
@@ -50,7 +48,6 @@ fn engine(policy: &str, overridden: bool) -> InProcess {
     InProcess::new(AppliedSpec::validate(&document).expect("the document validates"))
 }
 
-/// The host lends a tree of sent prompts without a cache-event index.
 struct Lends(Arc<TokenTree>);
 
 impl CacheIndexes for Lends {
@@ -67,8 +64,6 @@ impl CacheIndexes for Lends {
     }
 }
 
-/// Give each engine its own tree with 16-token pages to match the spec's block size.
-/// Here `cache_aware` reads no private record of holders and finds none without a lent tree.
 fn lending(policy: &str, overridden: bool) -> InProcess {
     let engine = engine(policy, overridden);
     let tree = Arc::new(TokenTree::with_config(16, Default::default()));
@@ -107,13 +102,10 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// The index is the first target's position. The host hasn't dispatched the request.
 type Decided<'e> = (DecisionGuard<&'e InProcess>, usize, PlacedBy);
 
-/// All guards for one in-flight request, its worker position and its key.
 type Sent<'e> = (Vec<DecisionGuard<&'e InProcess>>, usize, &'static str);
 
-/// Lend each list with its own cell and no extra worker facts. Engines read one value per spec.
 fn lent<'a>(list: &'a Arc<[Arc<dyn Worker>]>, cell: &'a ListCell) -> LentList<'a> {
     LentList::of(list, cell)
 }
@@ -121,14 +113,11 @@ fn lent<'a>(list: &'a Arc<[Arc<dyn Worker>]>, cell: &'a ListCell) -> LentList<'a
 struct Host<'e> {
     list: Arc<[Arc<dyn Worker>]>,
     loads: Arc<LoadSnapshot>,
-    /// All reports share this sample time. Decision and send `nth` follow by `nth + 1`
-    /// milliseconds, so no report reflects a test send.
     start: Instant,
     held: VecDeque<Sent<'e>>,
 }
 
 impl<'e> Host<'e> {
-    /// Worker `at` reports `queued[at]` waiting tokens and one running request held by the host.
     fn new(queued: &[i32]) -> Self {
         let list: Arc<[Arc<dyn Worker>]> = (0..queued.len())
             .map(|at| ready_worker(&format!("http://worker-{at}:8000"), MODEL))
@@ -158,7 +147,6 @@ impl<'e> Host<'e> {
         self.start + Duration::from_millis(1) * (nth + 1)
     }
 
-    /// `asked` is (key, prompt token count, request number). See [`Self::decide_stated`].
     fn decide(
         &self,
         engine: &'e InProcess,
@@ -199,8 +187,6 @@ impl<'e> Host<'e> {
         self.decide_stated(engine, members, asked, (None, Some(entry)), false)
     }
 
-    /// An empty key means no key. Keys come from headers or, with `by_id`, the request ID.
-    /// Supply block hashes for this spec, token IDs for the lent tree, or just a token count.
     fn decide_stated(
         &self,
         engine: &'e InProcess,
@@ -231,16 +217,12 @@ impl<'e> Host<'e> {
         };
         let decided = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &asks, self.at(nth));
         let guard = decided.expect("a decision");
-        // This host takes only the first target. If neither a stage nor a rule needs
-        // notification, the decision carries no lease.
         let pick = guard.decision().pick().expect("a pick");
         let first = pick.targets.first().expect("the first target");
         let (place, by) = (first.position as usize, pick.placed_by());
         (guard, place, by)
     }
 
-    /// Notify each deciding engine, but count the request only once on the shared worker
-    /// and once for its key, if any. It stays in flight until completion.
     fn sent(
         &mut self,
         mut guards: Vec<DecisionGuard<&'e InProcess>>,
@@ -285,7 +267,6 @@ impl<'e> Host<'e> {
 }
 
 /// Both policies charge a pin hit the mean prompt (1,024 tokens) only while in flight.
-/// Charging its full size would raise worker 0 from 3,048 to 12,024 tokens, above worker 1's 6,024.
 #[test]
 fn a_pinned_request_is_none_of_the_requests_its_policy_sent() {
     for policy in ["least_load", "power_of_two"] {
@@ -315,8 +296,6 @@ fn a_pinned_request_is_none_of_the_requests_its_policy_sent() {
     }
 }
 
-/// Independent check of the gateway's `select_sticky` under `delegate`, using host counts
-/// and placements. One leading pin per key suffices here because pinned workers stay routable.
 #[derive(Default)]
 struct Pins(HashMap<&'static str, usize>);
 
@@ -330,8 +309,6 @@ impl Pins {
         (pin, pin.is_some_and(|at| Self::at_cap(host, key, at)))
     }
 
-    /// Under `delegate` the policy handles keyless requests, unpinned keys and capped pins.
-    /// Following a pin bypasses the policy. Return whether the leading pin was at the cap.
     fn rule(&self, host: &Host<'_>, key: &str, (place, by): (usize, PlacedBy)) -> bool {
         let (pin, at_cap) = self.of(host, key);
         if by == PlacedBy::Rule {
@@ -350,9 +327,6 @@ impl Pins {
         at_cap
     }
 
-    /// Apply the gateway's pin update at selection, before counting the request.
-    /// An unpinned key takes the policy's pick. See `sticky_override` for the capped case.
-    /// For keyed requests the verdict differs from `None` exactly when `place` leads afterward.
     fn sent(&mut self, host: &Host<'_>, key: &'static str, place: usize, verdict: SessionVerdict) {
         if key.is_empty() {
             return;
@@ -373,7 +347,6 @@ fn verdict(guard: &DecisionGuard<&InProcess>) -> SessionVerdict {
     guard.decision().pick().expect("a pick").session_verdict
 }
 
-/// The key's first prompt number if extended, then the current prompt number.
 type Stated = (Option<u32>, u32);
 
 #[test]
@@ -420,9 +393,8 @@ fn least_load_places_under_the_override_as_the_policy_alone_places() {
     }
 }
 
-/// Each policy pick advances the full list's rotation. Landing on an unavailable worker
-/// also takes a turn in the ready set's rotation. The policy sets each start on first use,
-/// so retain every pair of starts consistent with the picks so far.
+/// Each policy pick advances the full list's rotation. Landing on an unavailable worker also takes
+/// a turn in the ready set's rotation.
 struct Turns(Vec<(usize, usize)>);
 
 impl Turns {
@@ -446,7 +418,6 @@ impl Turns {
     }
 }
 
-/// New keys, keys at the cap and keyless requests share a rotation. Following a pin takes no turn.
 #[test]
 fn round_robin_places_under_the_override_as_the_policy_alone_places() {
     for workers in [3, 16, 64] {
@@ -455,7 +426,6 @@ fn round_robin_places_under_the_override_as_the_policy_alone_places() {
         let (list, cell) = (Arc::clone(&host.list), ListCell::default());
         let members = lent(&list, &cell);
         let (mut pins, mut turns) = (Pins::default(), Turns::over(workers));
-        // Taking an unpinned worker down two rows ahead forces an early fallback.
         let (mut ready, mut refused) = (vec![true; workers], None);
         let (mut pinned, mut capped, mut ended) = (0, 0, 0);
         let mut passed = 0;
@@ -552,7 +522,6 @@ fn a_capped_keys_requests_follow_the_move_decided_ahead_of_its_dispatch() {
     pins.sent(&host, "k1", place, verdict(&fifth));
 }
 
-/// Only policy picks enter the trees. A pin hit's prompt should look new on its first repeat.
 #[test]
 fn cache_aware_places_under_the_override_as_the_policy_alone_places() {
     for workers in [3, 16] {
@@ -561,7 +530,6 @@ fn cache_aware_places_under_the_override_as_the_policy_alone_places() {
         let mut host = Host::new(&queued);
         let (list, cell) = (Arc::clone(&host.list), ListCell::default());
         let members = lent(&list, &cell);
-        // Disjoint token ranges let us extend a key's first prompt without matching unrelated ones.
         let prompt = |(first, of): Stated| -> Vec<u32> {
             let own = if first.is_some() { 256 } else { 1_024 };
             let head = first.map_or(0..0, |first| first * 100_000..first * 100_000 + 1_024);
@@ -569,11 +537,8 @@ fn cache_aware_places_under_the_override_as_the_policy_alone_places() {
         };
         let mut pins = Pins::default();
         let mut firsts: HashMap<&str, u32> = HashMap::new();
-        // `kept` holds pin hits and `told` holds original policy picks, each with its worker.
         let (mut kept, mut told) = (VecDeque::new(), VecDeque::new());
         let (mut pinned, mut capped, mut ended) = (0, 0, 0);
-        // Keyless repeats tend to move after a pin hit and should return after a policy pick.
-        // At the cap, compare return rates for extensions and fresh prompts to isolate affinity.
         let (mut elsewhere, mut back) = ((0, 0), (0, 0));
         let (mut grown, mut own) = ((0, 0), (0, 0));
         for nth in 0..96_u32 {
@@ -631,7 +596,6 @@ fn cache_aware_places_under_the_override_as_the_policy_alone_places() {
         }
         let floors = pinned >= 8 && capped >= 8 && ended >= 8;
         let readings = elsewhere.0 >= 4 && back.0 >= 4 && grown.0 >= 4;
-        // A prefix match can put the key over its cap on the pinned worker without moving the pin.
         let by_prefix = grown.0 * own.1 > own.0 * grown.1;
         assert!(
             floors && readings && by_prefix,
@@ -644,8 +608,6 @@ fn cache_aware_places_under_the_override_as_the_policy_alone_places() {
     }
 }
 
-/// Here `prefix_hash` hashes a header key and uses the prompt for an ID-derived or absent key.
-/// The 20 extra requests put worker 0 beyond the ring's load bound.
 #[test]
 fn prefix_hash_places_under_the_override_as_the_policy_alone_places() {
     for workers in [3, 16] {
@@ -656,7 +618,6 @@ fn prefix_hash_places_under_the_override_as_the_policy_alone_places() {
         }
         let (list, cell) = (Arc::clone(&host.list), ListCell::default());
         let members = lent(&list, &cell);
-        // Each request has a disjoint token range. Hash it under each engine's own spec.
         let prompt = |engine: &InProcess, of: u32| {
             let tokens: Vec<u32> = (of * 100_000..of * 100_000 + 1_024).collect();
             engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN)
@@ -716,8 +677,6 @@ fn prefix_hash_places_under_the_override_as_the_policy_alone_places() {
     }
 }
 
-/// A header key's two requests can push its pinned ring owner past the load bound.
-/// If the owner stays within the bound, the policy picks it again and the pin stays.
 #[test]
 fn the_rings_load_bound_moves_a_pin_at_its_cap() {
     const KEY: &str = "h0";
@@ -725,7 +684,6 @@ fn the_rings_load_bound_moves_a_pin_at_its_cap() {
         let tokens: Vec<u32> = (of * 100_000..of * 100_000 + 1_024).collect();
         engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN)
     };
-    // Equal loads reveal the header key's ring owner.
     let owner = {
         let alone = engine("prefix_hash", false);
         let host = Host::new(&[0; 4]);
@@ -789,8 +747,6 @@ fn the_rings_load_bound_moves_a_pin_at_its_cap() {
     );
 }
 
-/// Only the plain ring can lift the overload veto by routing on a session key. Here
-/// `prefix_hash` must skip the overloaded pin below the cap and keep the new pin after recovery.
 #[test]
 fn a_pinned_worker_over_its_thresholds_passes_its_key_on_under_the_prefix_ring() {
     let (keyed, alone) = (engine("prefix_hash", true), engine("prefix_hash", false));

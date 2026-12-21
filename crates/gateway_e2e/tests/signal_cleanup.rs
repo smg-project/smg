@@ -2,15 +2,18 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    os::unix::{
-        fs::PermissionsExt,
-        process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::PermissionsExt,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     sync::{mpsc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -219,22 +222,33 @@ fn serve_gateway(port: u16, workers_body: String, mid_cell: mpsc::Sender<()>) ->
     Ok(())
 }
 
-fn write_cells(root: &Path, names: &[&str]) -> Result<PathBuf> {
+fn write_cells(root: &Path, names: &[&str], mutant: Option<&str>) -> Result<PathBuf> {
     let cells = root.join("cells");
+    let mutant_block = mutant.map_or_else(String::new, |name| {
+        format!(
+            "mutants:\n\
+             \x20 - name: {name}\n\
+             \x20   spec:\n\
+             \x20     apiVersion: v2\n"
+        )
+    });
     for name in names {
         let cell = cells.join(name);
         fs::create_dir_all(&cell)?;
         fs::write(
             cell.join("cell.yaml"),
-            "shows: Interrupt a running cell.\n\
-             workers:\n\
-             \x20 - name: a\n\
-             \x20 - name: b\n\
-             script:\n\
-             \x20 - send: { as: probe }\n\
-             \x20 - wait: { ms: 60000 }\n\
-             expect:\n\
-             \x20 - answers: { of: probe, status: 200 }\n",
+            format!(
+                "shows: Interrupt a running cell.\n\
+                 workers:\n\
+                 \x20 - name: a\n\
+                 \x20 - name: b\n\
+                 script:\n\
+                 \x20 - send: {{ as: probe }}\n\
+                 \x20 - wait: {{ ms: 60000 }}\n\
+                 expect:\n\
+                 \x20 - answers: {{ of: probe, status: 200 }}\n\
+                 {mutant_block}"
+            ),
         )?;
         fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
     }
@@ -267,7 +281,16 @@ fn start_mid_cell(
     root: &Path,
     cell_names: &[&str],
 ) -> Result<(ChildGuard, PathBuf, BTreeMap<PathBuf, i32>)> {
-    let cells = write_cells(root, cell_names)?;
+    start_mid_command(root, "run", cell_names, None)
+}
+
+fn start_mid_command(
+    root: &Path,
+    subcommand: &str,
+    cell_names: &[&str],
+    mutant: Option<&str>,
+) -> Result<(ChildGuard, PathBuf, BTreeMap<PathBuf, i32>)> {
+    let cells = write_cells(root, cell_names, mutant)?;
     let out = root.join("out");
     let fifo = root.join("started");
     ensure!(Command::new("mkfifo").arg(&fifo).status()?.success());
@@ -290,7 +313,12 @@ fn start_mid_cell(
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
     command
-        .args(["run", "--jobs", &cell_names.len().to_string(), "--cells"])
+        .args([
+            subcommand,
+            "--jobs",
+            &cell_names.len().to_string(),
+            "--cells",
+        ])
         .arg(&cells)
         .arg("--out")
         .arg(&out)
@@ -348,7 +376,10 @@ fn start_mid_cell(
 
     let mut pid_files = BTreeMap::new();
     for name in cell_names {
-        let dir = out.join(name);
+        let dir = match mutant {
+            Some(mutant) => out.join(name).join(mutant),
+            None => out.join(name),
+        };
         for program in ["worker-a", "worker-b", "gateway"] {
             let path = dir.join(format!("{program}.pid"));
             let recorded = read_pid_file(&path)?;
@@ -376,11 +407,23 @@ fn assert_signal_ends_every_child(
     signal_name: &str,
     expected_code: i32,
 ) -> Result<()> {
+    assert_signal_ends_every_child_for("run", cell_names, None, signal, signal_name, expected_code)
+}
+
+fn assert_signal_ends_every_child_for(
+    subcommand: &str,
+    cell_names: &[&str],
+    mutant: Option<&str>,
+    signal: i32,
+    signal_name: &str,
+    expected_code: i32,
+) -> Result<()> {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = tempfile::tempdir()?;
-    let (mut guard, out, pid_files) = start_mid_cell(root.path(), cell_names)?;
+    let (mut guard, out, pid_files) =
+        start_mid_command(root.path(), subcommand, cell_names, mutant)?;
 
     send_signal(guard.pgid, signal)?;
     guard.wait_until_exited(Duration::from_secs(10))?;
@@ -569,19 +612,659 @@ fn sigint_with_closed_output_pipes_still_exits_130() -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "tests create a Unix pipe with FD_CLOEXEC to block stdout reporting after bed teardown"
+)]
+fn create_pipe() -> std::io::Result<(File, File)> {
+    let mut fds = [0_i32; 2];
+    // SAFETY: `fds` is a valid two-element array initialized by pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: pipe(2) succeeded and returned two newly opened owned file descriptors.
+    let pair = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+    for fd in [pair.0.as_raw_fd(), pair.1.as_raw_fd()] {
+        // SAFETY: fcntl(F_SETFD, FD_CLOEXEC) operates on a valid open file descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(pair)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests temporarily set O_NONBLOCK to fill the shared pipe buffer then restore blocking mode"
+)]
+fn fill_pipe_preserving_blocking(writer: &mut File) -> Result<()> {
+    let fd = writer.as_raw_fd();
+    // SAFETY: fcntl(F_GETFL/F_SETFL) operates on a valid open file descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    ensure!(
+        flags >= 0,
+        "fcntl(F_GETFL): {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `fd` is open and `flags | O_NONBLOCK` is a valid status mask.
+    ensure!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
+        "fcntl(F_SETFL, O_NONBLOCK): {}",
+        std::io::Error::last_os_error()
+    );
+    let fill = (|| -> std::io::Result<()> {
+        let chunk = [b'x'; 4096];
+        for buf in [chunk.as_slice(), b"x"] {
+            loop {
+                match writer.write(buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: restore the original file status flags so the child's stdout blocks on write.
+    let restore = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    fill?;
+    ensure!(
+        restore == 0,
+        "fcntl(F_SETFL, restore): {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests poll the banner pipe with a deadline so early harness exit cannot hang"
+)]
+fn read_line_with_timeout(
+    reader: &mut File,
+    harness_pid: u32,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "timed out waiting for banner line (partial: {:?})",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let wait_ms = i32::try_from(remaining.as_millis().clamp(1, 50)).unwrap_or(50);
+        let mut pollfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` points to one valid `libc::pollfd` for the open pipe reader.
+        let ready = unsafe { libc::poll(&raw mut pollfd, 1, wait_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if ready == 0 {
+            if has_exited(harness_pid)? {
+                bail!(
+                    "harness exited before printing banner (partial: {:?})",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+            continue;
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => bail!("EOF before newline: {:?}", String::from_utf8_lossy(&bytes)),
+            Ok(_) => {
+                bytes.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return Ok(String::from_utf8(bytes)?);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+struct BlockedStdoutHarness {
+    guard: ChildGuard,
+    stderr: ChildStderr,
+    pipe_read: File,
+    pipe_write: Option<File>,
+    out: PathBuf,
+    pid_file: PathBuf,
+    worker_pid: i32,
+}
+
+impl BlockedStdoutHarness {
+    fn fill_stdout(&mut self) -> Result<()> {
+        let mut pipe_write = self.pipe_write.take().context("stdout already filled")?;
+        fill_pipe_preserving_blocking(&mut pipe_write)
+    }
+
+    fn wait_for_teardown(&self, timeout: Duration, context: &str) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while self.guard.owns_alive(self.worker_pid) || self.pid_file.exists() {
+            ensure!(Instant::now() < deadline, "{context}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> Result<()> {
+        if let Err(error) = self.guard.wait_until_exited(timeout) {
+            let _ = self.guard.kill_group_and_reap();
+            let mut stderr = String::new();
+            let _ = self.stderr.read_to_string(&mut stderr);
+            bail!("{error} (stderr: {stderr:?})");
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(ExitStatus, String)> {
+        let status = self.guard.reap_clean()?;
+        drop(self.pipe_read);
+        let mut stderr = String::new();
+        self.stderr.read_to_string(&mut stderr)?;
+        Ok((status, stderr))
+    }
+}
+
+fn start_with_blocked_stdout(
+    root: &Path,
+    subcommand: &str,
+    mutant: Option<&str>,
+    explicit_out: bool,
+    stand_in_tail: &str,
+) -> Result<BlockedStdoutHarness> {
+    let cells = root.join("cells");
+    let cell = cells.join("signal/blocked");
+    fs::create_dir_all(&cell)?;
+    let mutant_block = mutant.map_or_else(String::new, |name| {
+        format!(
+            "mutants:\n\
+             \x20 - name: {name}\n\
+             \x20   spec:\n\
+             \x20     apiVersion: v2\n"
+        )
+    });
+    fs::write(
+        cell.join("cell.yaml"),
+        format!(
+            "shows: Interrupt a blocked report.\n\
+             workers:\n\
+             \x20 - name: a\n\
+             script:\n\
+             \x20 - send: {{ as: probe }}\n\
+             expect:\n\
+             \x20 - answers: {{ of: probe, status: 200 }}\n\
+             {mutant_block}"
+        ),
+    )?;
+    fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
+
+    let started_fifo = root.join("started");
+    ensure!(Command::new("mkfifo")
+        .arg(&started_fifo)
+        .status()?
+        .success());
+    let stand_in = root.join("stand-in");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\necho \"$$\" >> '{}'\n{stand_in_tail}\n",
+            started_fifo.display()
+        ),
+    )?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+
+    let started_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&started_fifo)?;
+    let (started_tx, started_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        if BufReader::new(started_file).read_line(&mut line).is_ok() {
+            let _ = started_tx.send(line);
+        }
+    });
+
+    let (mut pipe_read, pipe_write) = create_pipe()?;
+    let child_stdout = pipe_write.try_clone()?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
+    command
+        .args([subcommand, "--jobs", "1", "--cells"])
+        .arg(&cells)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::from(child_stdout))
+        .stderr(Stdio::piped());
+    if explicit_out {
+        command.arg("--out").arg(root.join("out"));
+    } else {
+        let tmp = root.join("tmp");
+        fs::create_dir(&tmp)?;
+        command.env("TMPDIR", &tmp);
+    }
+    let mut guard = ChildGuard::new(spawn_harness(&mut command)?)?;
+    let stderr = guard.harness.stderr.take().context("missing stderr")?;
+
+    let banner =
+        read_line_with_timeout(&mut pipe_read, guard.harness.id(), Duration::from_secs(15))?;
+    let (_, run_folder) = banner
+        .split_once("the run folder: ")
+        .with_context(|| format!("unexpected banner: {banner:?}"))?;
+    let out = PathBuf::from(run_folder.trim());
+
+    let worker_pid: i32 = started_rx
+        .recv_timeout(Duration::from_secs(15))
+        .context("stand-in worker never started")?
+        .trim()
+        .parse()?;
+    guard.pids.push(worker_pid);
+
+    let pid_file = match mutant {
+        Some(name) => out.join("signal/blocked").join(name).join("worker-a.pid"),
+        None => out.join("signal/blocked/worker-a.pid"),
+    };
+    let pid_deadline = Instant::now() + Duration::from_secs(15);
+    while !pid_file.is_file() {
+        ensure!(
+            Instant::now() < pid_deadline,
+            "pid file {} was never written",
+            pid_file.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    ensure!(read_pid_file(&pid_file)? == worker_pid);
+    ensure!(
+        guard.owns_alive(worker_pid),
+        "stand-in worker {worker_pid} died before the signal"
+    );
+
+    Ok(BlockedStdoutHarness {
+        guard,
+        stderr,
+        pipe_read,
+        pipe_write: Some(pipe_write),
+        out,
+        pid_file,
+        worker_pid,
+    })
+}
+
+fn assert_signal_interrupts_blocked_report(
+    subcommand: &str,
+    mutant: Option<&str>,
+    signal: i32,
+    expected_code: i32,
+) -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let release_fifo = root.path().join("release");
+    ensure!(Command::new("mkfifo")
+        .arg(&release_fifo)
+        .status()?
+        .success());
+    let mut release_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&release_fifo)?;
+    let stand_in_tail = format!("read _ < '{}'\nexit 1", release_fifo.display());
+    let mut harness =
+        start_with_blocked_stdout(root.path(), subcommand, mutant, true, &stand_in_tail)?;
+
+    harness.fill_stdout()?;
+    writeln!(release_file, "go")?;
+    release_file.flush()?;
+    harness.wait_for_teardown(
+        Duration::from_secs(10),
+        "bed did not finish tearing down before reporting",
+    )?;
+    thread::sleep(Duration::from_millis(100));
+    ensure!(
+        !has_exited(harness.guard.harness.id())?,
+        "harness exited instead of blocking on the full stdout pipe"
+    );
+
+    send_signal(harness.guard.pgid, signal)?;
+    harness.wait_for_exit(Duration::from_secs(5))?;
+    let (status, stderr) = harness.finish()?;
+    ensure!(
+        status.code() == Some(expected_code),
+        "unexpected exit status interrupting blocked {subcommand} report: {status} (stderr: {stderr:?})"
+    );
+    ensure!(
+        !stderr.contains("interrupted by"),
+        "signal stopped the suite before reporting started (stderr: {stderr:?})"
+    );
+    Ok(())
+}
+
+#[test]
+fn sigint_interrupts_blocked_run_report() -> Result<()> {
+    assert_signal_interrupts_blocked_report("run", None, libc::SIGINT, 130)
+}
+
+#[test]
+fn sigterm_interrupts_blocked_run_report() -> Result<()> {
+    assert_signal_interrupts_blocked_report("run", None, libc::SIGTERM, 143)
+}
+
+#[test]
+fn sigint_interrupts_blocked_mutant_report() -> Result<()> {
+    assert_signal_interrupts_blocked_report("mutants", Some("break-v"), libc::SIGINT, 130)
+}
+
+#[test]
+fn sigterm_interrupts_blocked_mutant_report() -> Result<()> {
+    assert_signal_interrupts_blocked_report("mutants", Some("break-v"), libc::SIGTERM, 143)
+}
+
+fn assert_single_signal_exits_with_full_stdout(
+    subcommand: &str,
+    mutant: Option<&str>,
+    signal: i32,
+    signal_name: &str,
+    expected_code: i32,
+) -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let mut harness =
+        start_with_blocked_stdout(root.path(), subcommand, mutant, false, "exec sleep 60")?;
+    let out = harness.out.clone();
+
+    harness.fill_stdout()?;
+    let signaled = Instant::now();
+    send_signal(harness.guard.pgid, signal)?;
+    harness.wait_for_teardown(
+        Duration::from_secs(10),
+        &format!(
+            "{signal_name} did not finish tearing down worker {} within 10 s",
+            harness.worker_pid
+        ),
+    )?;
+    harness.wait_for_exit(Duration::from_secs(10))?;
+    let elapsed = signaled.elapsed();
+    ensure!(
+        elapsed >= Duration::from_millis(1500),
+        "harness exited before the 2 s grace ({elapsed:?} after signal), so its final line never blocked"
+    );
+
+    let (status, stderr) = harness.finish()?;
+    ensure!(
+        status.code() == Some(expected_code),
+        "unexpected exit status for stopped {subcommand} with full stdout: {status} (stderr: {stderr:?})"
+    );
+    ensure!(
+        stderr.contains(&format!("interrupted by {signal_name}")),
+        "stderr did not name {signal_name}: {stderr:?}"
+    );
+    ensure!(out.is_dir(), "run folder was not kept: {}", out.display());
+    Ok(())
+}
+
+#[test]
+fn sigint_with_full_stdout_exits_after_grace_for_run() -> Result<()> {
+    assert_single_signal_exits_with_full_stdout("run", None, libc::SIGINT, "SIGINT", 130)
+}
+
+#[test]
+fn sigterm_with_full_stdout_exits_after_grace_for_run() -> Result<()> {
+    assert_single_signal_exits_with_full_stdout("run", None, libc::SIGTERM, "SIGTERM", 143)
+}
+
+#[test]
+fn sigint_with_full_stdout_exits_after_grace_for_mutants() -> Result<()> {
+    assert_single_signal_exits_with_full_stdout(
+        "mutants",
+        Some("break-v"),
+        libc::SIGINT,
+        "SIGINT",
+        130,
+    )
+}
+
+#[test]
+fn sigterm_with_full_stdout_exits_after_grace_for_mutants() -> Result<()> {
+    assert_single_signal_exits_with_full_stdout(
+        "mutants",
+        Some("break-v"),
+        libc::SIGTERM,
+        "SIGTERM",
+        143,
+    )
+}
+
+#[test]
+fn run_fails_when_stdout_is_full() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let cells = write_cells(root.path(), &["plans/full"], None)?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(&stand_in, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["run", "--cells"])
+        .arg(&cells)
+        .arg("--out")
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing run output to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        !stderr.trim().is_empty(),
+        "expected write error on stderr when stdout is /dev/full"
+    );
+    Ok(())
+}
+
+#[test]
+fn documents_report_write_error_names_kept_folder() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(
+        &stand_in,
+        "#!/bin/sh\necho 'profiles.main.filters: unknown field `filters`' >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["documents", "--out"])
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("syntax/unknown-key")
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing documents report to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.contains("the run folder is kept:") && stderr.contains(&out.display().to_string()),
+        "stderr did not name retained documents run folder:\n{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sigint_mid_mutant_ends_every_child() -> Result<()> {
+    assert_signal_ends_every_child_for(
+        "mutants",
+        &["signal/mid-mutant"],
+        Some("break-v"),
+        libc::SIGINT,
+        "SIGINT",
+        130,
+    )
+}
+
+#[test]
+fn sigterm_mid_mutant_ends_every_child() -> Result<()> {
+    assert_signal_ends_every_child_for(
+        "mutants",
+        &["signal/mid-mutant"],
+        Some("break-v"),
+        libc::SIGTERM,
+        "SIGTERM",
+        143,
+    )
+}
+
+#[test]
+fn mutants_empty_plan_fails_when_stdout_is_full() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let cells = write_cells(root.path(), &["plans/unmutated"], None)?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["mutants", "--cells"])
+        .arg(&cells)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing empty mutant report to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.contains("writing report"),
+        "expected report write error on stderr when stdout is /dev/full, got {stderr:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mutants_fails_when_stdout_is_full() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let cells = write_cells(root.path(), &["plans/full"], Some("break-v"))?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(&stand_in, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["mutants", "--cells"])
+        .arg(&cells)
+        .arg("--out")
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing mutant output to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.contains("writing run banner"),
+        "expected banner write error on stderr when stdout is /dev/full, got {stderr:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mutants_banner_ignores_broken_pipe() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cells = write_cells(root.path(), &["plans/closed"], Some("break-v"))?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(&stand_in, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let (pipe_read, pipe_write) = create_pipe()?;
+    drop(pipe_read);
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["mutants", "--cells"])
+        .arg(&cells)
+        .arg("--out")
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::from(pipe_write))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(1),
+        "expected exit 1 (no panic) with closed stdout pipe, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.trim().is_empty(),
+        "unexpected stderr on broken pipe: {stderr:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn child_guard_drop_does_not_kill_unrelated_process() -> Result<()> {
     let mut unrelated = Command::new("sleep").arg("60").spawn()?;
     let unrelated_pid = i32::try_from(unrelated.id())?;
     let outcome = (|| -> Result<()> {
-        // Clean teardown: reap_clean marks the guard finished so Drop sends no signal.
         let mut clean = ChildGuard::new(spawn_harness(&mut Command::new("true"))?)?;
         clean.pids.push(unrelated_pid);
         clean.wait_until_exited(Duration::from_secs(5))?;
         let _ = clean.reap_clean()?;
         drop(clean);
 
-        // Unclean drop: kills only the harness's process group, never unrelated pids.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 60 >/dev/null & echo $!; wait"])
             .stdout(Stdio::piped())

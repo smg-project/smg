@@ -1,17 +1,5 @@
-//! In-process calls over the policy document and the store it runs on.
-//!
-//! A host applies its start's document through [`DocumentManager::apply`]. It
-//! can read the running document and status and check another document with a
-//! dry run. Without a spec store, an enforce, an audit and a rollback are
-//! refused. A host that runs a document and keeps no store for it checks
-//! another against the one it runs with [`dry_run_against`]. The calls run on
-//! the caller's thread.
-//!
-//! A host that starts from a file names the file's form with [`Format::of`]
-//! and reads the file's bytes with [`Format::read`]: the read every source's
-//! document passes, an apply's too. A host that runs the engine in its own
-//! process can watch that file from then on (`SpecFileWatch`, under the
-//! feature `in-process`): the watch a controller keeps of its own file.
+//! In-process calls over the policy document and the store it runs on; without a spec store, an
+//! enforce, an audit and a rollback are refused.
 
 mod answers;
 pub(crate) mod audit;
@@ -40,7 +28,7 @@ pub use answers::{
 #[cfg(feature = "follower")]
 pub(crate) use document_manager::pushed_against;
 #[cfg(feature = "controller")]
-pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line};
+pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line, Preparing};
 pub use document_manager::{dry_run_against, DocumentManager};
 #[cfg(feature = "controller")]
 pub(crate) use reader::over_bound;

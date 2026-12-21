@@ -30,6 +30,7 @@ pub const HEADER_X_SMG_ERROR_CODE: &str = "X-SMG-Error-Code";
 pub const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
 pub const HOLD_FULL_CODE: &str = "policy_hold_full";
 pub const HOLD_TIMEOUT_CODE: &str = "policy_hold_timeout";
+pub const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str = "worker_overload_protection_shed";
 
 /// Policy admission codes stay the same when a refusal block changes the status.
 pub fn is_admission_refusal(code: &str) -> bool {
@@ -42,8 +43,8 @@ pub fn is_admission_refusal(code: &str) -> bool {
 #[derive(Clone)]
 struct GatewayErrorCode(String);
 
-/// For gateway responses of any shape, attach the gateway code as a local extension
-/// and, if it is a valid header value, as `X-SMG-Error-Code`.
+/// Attach the gateway error code to `response` as a local extension and, when it is a valid header
+/// value, as `X-SMG-Error-Code`.
 pub fn attach_gateway_error_code<B>(response: &mut Response<B>, code: impl Into<String>) {
     let code_str = code.into();
     if let Ok(val) = HeaderValue::from_str(&code_str) {
@@ -92,10 +93,8 @@ pub fn method_not_allowed(code: impl Into<String>, message: impl Into<String>) -
     create_error(StatusCode::METHOD_NOT_ALLOWED, code, message)
 }
 
-/// When [`StorageFailure::is_unavailable`] reports a history store outage or timeout,
-/// clients may retry the 503. Its `storage_unavailable` code identifies the dependency in
-/// metrics. Other failures, including store refusals, hook rejections, undecodable records
-/// and invalid chains, keep the endpoint's 500 `code`. Both messages start with `context`.
+/// Only history store outages or timeouts become a retryable 503 `storage_unavailable`; other
+/// failures keep the endpoint's 500 `code`.
 pub fn storage_failure(
     code: &str,
     context: impl Display,
@@ -132,10 +131,8 @@ pub fn create_error(
     response
 }
 
-/// Clients use OpenAI's `error.type` to decide whether to fix the request, authenticate again,
-/// back off or retry. All 4xx responses except 403 and 429 use `invalid_request_error`.
-/// For 401 and 404, `code` carries details like `invalid_api_key` and `model_not_found`.
-/// All 5xx responses use `server_error`.
+/// The OpenAI `error.type` for `status`: `permission_error` for 403, `rate_limit_error` for 429,
+/// `server_error` for 5xx, else `invalid_request_error`.
 pub fn error_type_for_status(status: StatusCode) -> &'static str {
     match status {
         StatusCode::FORBIDDEN => "permission_error",
@@ -153,9 +150,8 @@ pub fn model_not_found(model: &str) -> Response {
     )
 }
 
-/// The error-code metric label comes only from the process-local extension set by
-/// [`create_error`] or [`attach_gateway_error_code`]. If absent, use `""`.
-/// Never trust the client-visible `X-SMG-Error-Code` header for this label.
+/// Never trust the client-visible `X-SMG-Error-Code` header for the metric label; only the
+/// process-local extension counts, else `""`.
 pub fn extract_error_code_from_response<B>(response: &Response<B>) -> &str {
     response
         .extensions()
@@ -177,9 +173,7 @@ static ORG_ID_RE: Lazy<Regex> = Lazy::new(|| {
 static PROJ_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\s*\bproject proj_\S+").expect("static regex pattern is valid"));
 
-/// In upstream JSON errors, replace the message for `invalid_image_url`. Otherwise strip
-/// `organization org-…` and `project proj_…` matches from `error.message` to hide internal IDs.
-/// Return the original body if parsing or reserialization fails.
+/// Returns the original body if parsing or reserialization fails.
 pub fn sanitize_error_body(body: &str) -> String {
     let mut json: Value = match serde_json::from_str(body) {
         Ok(v) => v,

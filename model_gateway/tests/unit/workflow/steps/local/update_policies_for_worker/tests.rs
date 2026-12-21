@@ -17,6 +17,7 @@ use super::*;
 use crate::{
     app_context::{testing::app_context_for_tests, AppContext},
     config::{PolicyConfig, RouterConfig},
+    observability::logging::test_support::traced_lines_assert,
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
     workflow::steps::local::create_worker_update_workflow_data,
@@ -24,8 +25,6 @@ use crate::{
 
 const MODEL: &str = "llama-3";
 
-/// An app context whose policy for [`MODEL`] is cache-aware with an empty
-/// tree: the registry made the policy, nothing routed a worker through it.
 fn context_with_cache_aware_model() -> Arc<AppContext> {
     let config = RouterConfig::builder()
         .policy(PolicyConfig::RoundRobin)
@@ -37,7 +36,6 @@ fn context_with_cache_aware_model() -> Arc<AppContext> {
     app_context
 }
 
-/// The worker URLs the model's cache-aware tree routes to.
 fn tree(app_context: &AppContext) -> Vec<String> {
     let policy = app_context
         .policy_registry
@@ -48,8 +46,6 @@ fn tree(app_context: &AppContext) -> Vec<String> {
         .tree_tenants_for_test(MODEL)
 }
 
-/// The step routes the updated workers' model through its cache-aware
-/// tree: a tree that held nothing holds the model's workers after it.
 #[tokio::test]
 async fn the_step_routes_the_updated_workers_through_the_cache_aware_tree() {
     let app_context = context_with_cache_aware_model();
@@ -91,9 +87,6 @@ async fn the_step_routes_the_updated_workers_through_the_cache_aware_tree() {
     assert_eq!(tree(&app_context), ["http://w1:8000", "http://w2:8000"]);
 }
 
-/// A gRPC worker serving [`MODEL`] at a port that refuses connections at
-/// once: a stream it is given reconnects in the background with no
-/// engine involved.
 fn grpc_worker() -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:1")
@@ -109,14 +102,10 @@ fn grpc_worker() -> Arc<dyn Worker> {
     )
 }
 
-/// An app context under a cache-aware policy (its workers stream their
-/// KV events) with a KV event monitor and no worker monitor.
 fn context_under_cache_aware() -> (Arc<AppContext>, Arc<KvEventMonitor>) {
     context_under(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
 }
 
-/// An app context under `policy` with a KV event monitor and no worker
-/// monitor: a worker whose policy reads no index streams nothing here.
 fn context_under(policy: PolicyConfig) -> (Arc<AppContext>, Arc<KvEventMonitor>) {
     let config = RouterConfig::builder().policy(policy).build_unchecked();
     let mut context = AppContext::clone(&app_context_for_tests(
@@ -128,15 +117,10 @@ fn context_under(policy: PolicyConfig) -> (Arc<AppContext>, Arc<KvEventMonitor>)
         .policy_registry
         .set_kv_event_monitor(Some(Arc::clone(&monitor)));
     context.kv_event_monitor = Some(Arc::clone(&monitor));
-    // As the app wires the pair: the add reads the registry.
     monitor.set_worker_registry(&context.worker_registry);
     (Arc::new(context), monitor)
 }
 
-/// An update that rebuilt the worker (a label refresh, a `PATCH`) swapped
-/// a new object in under its URL. The stream its registration started
-/// must follow it: the step restarts the stream for the object the
-/// registry holds, and the old task releases the one it streamed for.
 #[traced_test]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rebuilt_worker_gets_the_stream_of_the_object_it_replaced() {
@@ -146,7 +130,6 @@ async fn a_rebuilt_worker_gets_the_stream_of_the_object_it_replaced() {
         .worker_registry
         .register(Arc::clone(&first))
         .expect("the worker registers");
-    // The registration's policy step started the stream for `first`.
     monitor
         .on_worker_added(&first, SubscriptionKind::Events)
         .await;
@@ -197,10 +180,6 @@ async fn a_rebuilt_worker_gets_the_stream_of_the_object_it_replaced() {
     monitor.stop().await;
 }
 
-/// The rebuilt worker streams nothing: its model's policy reads no index
-/// and no worker monitor wants its loads. The stream its registration
-/// started for the object it replaced, under the policy of that time,
-/// must not outlive the swap: the step ends it and starts none.
 #[traced_test]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rebuilt_worker_that_streams_nothing_ends_the_stream_of_the_object_it_replaced() {
@@ -257,7 +236,7 @@ async fn a_rebuilt_worker_that_streams_nothing_ends_the_stream_of_the_object_it_
         old.upgrade().is_none(),
         "the old stream's task has ended and released the object it streamed for"
     );
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         match lines
             .iter()
             .filter(|line| line.contains("Starting KV event subscription"))
@@ -270,10 +249,6 @@ async fn a_rebuilt_worker_that_streams_nothing_ends_the_stream_of_the_object_it_
     monitor.stop().await;
 }
 
-/// Between the swap and this step the worker left the registry (a
-/// removal workflow ran, or another registration replaced it again). The
-/// object in `updated_workers` is nobody's now: no stream starts for it,
-/// and the stream the URL had is left to whatever holds the URL.
 #[traced_test]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rebuilt_worker_the_registry_no_longer_holds_gets_no_stream() {
@@ -328,7 +303,7 @@ async fn a_rebuilt_worker_the_registry_no_longer_holds_gets_no_stream() {
         !logs_contain("Restarting KV event subscription"),
         "no restart for an object the registry no longer holds"
     );
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         match lines
             .iter()
             .filter(|line| line.contains("Starting KV event subscription"))
@@ -341,13 +316,9 @@ async fn a_rebuilt_worker_the_registry_no_longer_holds_gets_no_stream() {
     monitor.stop().await;
 }
 
-/// A removal that lands while the step's restart waits for the old
-/// task to end: the removal workflow takes the worker out of the
-/// registry and tells the monitor, which finds the URL's slot already in
-/// removal and does nothing. Once the old task is gone the add reads the
-/// registry again under the slot lock and starts nothing for an object
-/// the registry no longer holds: the model's index went with its last
-/// stream, and no stream is left for `stop` to end.
+/// A removal during the restart's wait finds the URL's slot already in removal and does nothing;
+/// the add must re-read the registry under the slot lock and start no stream for an object it no
+/// longer holds.
 #[tokio::test]
 async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
     use crate::observability::logging::test_support::every_line;
@@ -390,8 +361,6 @@ async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
     let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
     let mut step = UpdatePoliciesForWorkerStep.execute(&mut context);
     {
-        // One poll: the policy work runs, the add finds the stream
-        // started for the first object, stops it and waits for its end.
         let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
         assert!(
             std::future::Future::poll(step.as_mut(), &mut cx).is_pending(),
@@ -399,8 +368,6 @@ async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
         );
     }
     assert!(logs.contain("Restarting KV event subscription for a re-registered worker"));
-    // The removal workflow, inside that wait: its registry step, then
-    // its policy step's call on the monitor.
     assert!(
         app_context.worker_registry.remove_by_url(&url).is_some(),
         "the removal lands while the restart waits"
@@ -429,11 +396,8 @@ async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
     );
 }
 
-/// Between the swap and this step another registration replaced the
-/// worker again: the registry holds a third object under the URL, and
-/// the second is nobody's. The read compares objects, not URLs: no
-/// restart for the second, and the stream the URL has stays with the
-/// object it was started for.
+/// The read compares objects, not URLs, so the second object gets no restart and the URL's stream
+/// stays with the object it was started for.
 #[traced_test]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rebuilt_worker_replaced_again_before_the_step_keeps_the_urls_stream() {
@@ -490,7 +454,7 @@ async fn a_rebuilt_worker_replaced_again_before_the_step_keeps_the_urls_stream()
         !logs_contain("Restarting KV event subscription"),
         "no restart for an object the registry no longer holds"
     );
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         match lines
             .iter()
             .filter(|line| line.contains("Starting KV event subscription"))
@@ -500,5 +464,122 @@ async fn a_rebuilt_worker_replaced_again_before_the_step_keeps_the_urls_stream()
             n => Err(format!("{n} starts; only the first worker's expected")),
         }
     });
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn canceling_update_policies_for_worker_retires_unstarted_rank_stalls() {
+    use smg_worker::identity::basic::StallReason;
+
+    let (app_context, monitor) = context_under_cache_aware();
+    let make = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .dp_config(rank, 3)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let arm_engine_wedge = |worker: &Arc<dyn Worker>| {
+        assert!(worker.set_stall(Some(StallReason::Wedged)));
+        worker
+            .runtime_state()
+            .expect("runtime")
+            .note_engine_stall(true);
+    };
+
+    let rank0 = make(0);
+    let old1 = make(1);
+    let old2 = make(2);
+    app_context
+        .worker_registry
+        .register(Arc::clone(&rank0))
+        .expect("rank0 registers");
+    let id1 = app_context
+        .worker_registry
+        .register(Arc::clone(&old1))
+        .expect("rank1 registers");
+    let id2 = app_context
+        .worker_registry
+        .register(Arc::clone(&old2))
+        .expect("rank2 registers");
+    for w in [&rank0, &old1, &old2] {
+        monitor.on_worker_added(w, SubscriptionKind::Events).await;
+        arm_engine_wedge(w);
+    }
+
+    let new1 = make(1);
+    let new2 = make(2);
+    assert!(app_context.worker_registry.replace_claiming_local(
+        &id1,
+        Arc::clone(&new1),
+        old1.revision()
+    ));
+    assert!(app_context.worker_registry.replace_claiming_local(
+        &id2,
+        Arc::clone(&new2),
+        old2.revision()
+    ));
+    assert_eq!(new1.stall_reason(), Some(StallReason::Wedged));
+    assert_eq!(new2.stall_reason(), Some(StallReason::Wedged));
+
+    let data = WorkerUpdateWorkflowData {
+        asker: WorkerJobAsker::Api,
+        config: WorkerUpdateRequest {
+            priority: None,
+            cost: None,
+            labels: None,
+            api_key: None,
+            health: None,
+        },
+        worker_url: rank0.base_url().to_string(),
+        app_context: Some(Arc::clone(&app_context)),
+        workers_to_update: None,
+        updated_workers: Some(vec![
+            Arc::clone(&rank0),
+            Arc::clone(&new1),
+            Arc::clone(&new2),
+        ]),
+        refresh_discovered_labels: false,
+        fresh_engine_labels: None,
+        expanded_zmq_source: None,
+        snapshot: None,
+    };
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    let mut step = UpdatePoliciesForWorkerStep.execute(&mut context);
+    {
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            std::future::Future::poll(step.as_mut(), &mut cx).is_pending(),
+            "step suspends restarting rank1 before reaching rank2"
+        );
+    }
+    drop(step);
+
+    assert_eq!(
+        rank0.stall_reason(),
+        Some(StallReason::Wedged),
+        "already-joined rank0 keeps its live stream's Wedged veto"
+    );
+    assert!(rank0.runtime_state().unwrap().engine_stalled());
+    assert_eq!(
+        new1.stall_reason(),
+        None,
+        "in-flight cancelled rank1 must retire its inherited engine wedge"
+    );
+    assert!(!new1.runtime_state().unwrap().engine_stalled());
+    assert_eq!(
+        new2.stall_reason(),
+        None,
+        "unstarted later rank2 must retire its inherited engine wedge on step timeout"
+    );
+    assert!(!new2.runtime_state().unwrap().engine_stalled());
     monitor.stop().await;
 }

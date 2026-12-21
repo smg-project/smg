@@ -1,6 +1,3 @@
-//! Check each plugin kind in registration order, with counts that expose a name-only row.
-//! The gRPC row has no digest or traps. Loading and deciding on one thread use one instance.
-
 #[cfg(feature = "wasm")]
 use std::sync::Arc;
 use std::{net::SocketAddr, time::Duration};
@@ -26,8 +23,6 @@ use crate::{
     support::grpc_plugin::{Behaviour, TestPlugin, ALL},
 };
 
-/// The controller runs on a private runtime. Load the plugins and drop their last
-/// references outside it.
 fn told(catalog: StageRegistry) -> Vec<proto::PluginState> {
     let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
     let listener = Listener::of("served".to_owned(), loopback, Scope::ALL.to_vec(), None);
@@ -83,11 +78,9 @@ fn told(catalog: StageRegistry) -> Vec<proto::PluginState> {
     answer.plugins
 }
 
-/// Keep the returned guests alive past the controller. A decline leaves the instance
-/// warm. After a trap or fuel exhaustion, close tries to rebuild it, but a stalled
-/// runner can exhaust the wall-clock limit. Expect exactly what this thread holds.
-/// Fuel exhaustion adds a budget hit to the one on arrival. These failures leave
-/// the default breaker closed.
+/// Keep the returned guests alive past the controller. A decline leaves the instance warm. After a
+/// trap or fuel exhaustion, close tries to rebuild it, but a stalled runner can exhaust the
+/// wall-clock limit.
 #[cfg(feature = "wasm")]
 fn guests_handed(
     catalog: &mut StageRegistry,
@@ -141,7 +134,6 @@ fn guests_handed(
                 1.0,
             )];
             let engine = single_engine(profile);
-            // The gone budget first: nothing decides behind a fault.
             decide_with(&engine, &gone, &candidates);
             decide(&engine, &candidates, 1);
             let counted = guest.stats();
@@ -174,7 +166,6 @@ fn guests_handed(
         .collect()
 }
 
-/// Busy adds a decline per stage. A zero budget on arrival opens the gRPC breaker here.
 #[test]
 fn a_served_controller_tells_a_row_of_each_kind_of_plugin_it_was_handed() {
     let served = TestPlugin::serve();

@@ -1,21 +1,5 @@
-//! A single-threaded reference model of what [`ChainIndex`](crate::ChainIndex) promises, for
-//! the exactness guardrail. Nothing here is meant to be fast: every structure is the most literal
-//! one that states the contract.
-//!
-//! - a worker holds a set of blocks; each block is identified by the engine's sequence hash and
-//!   sits at a position with a content hash and a prefix hash (the router's chain hash over the
-//!   content hashes up to and including that position);
-//! - a store places its blocks after the parent block of the same worker (position 0 when there
-//!   is no parent) and fails exactly like the production indexer when the parent is unknown;
-//! - a removal forgets the named blocks of that worker; a clear or a worker removal forgets all
-//!   of them;
-//! - a lookup scores a worker with the length of the longest prefix of the request for which the
-//!   worker holds, at every position `i`, a block whose content hash and prefix hash equal the
-//!   request's at `i`; the first position without such a block ends the prefix; workers with an
-//!   empty prefix are not reported.
-//!
-//! The chain hash is the crate's own [`chain_prefix_hash`], not a copy, so the index and the
-//! reference agree on what a prefix hash is.
+//! A single-threaded, deliberately literal reference model of what
+//! [`ChainIndex`](crate::ChainIndex) promises, for the exactness guardrail.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,7 +67,6 @@ impl WorkerBlocks {
     }
 }
 
-/// The reference indexer. Workers are the `u32` ids the production indexer interns.
 #[derive(Default, Clone)]
 pub struct ReferenceIndexer {
     workers: BTreeMap<u32, WorkerBlocks>,

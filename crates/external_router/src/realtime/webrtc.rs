@@ -1,8 +1,3 @@
-//! WebRTC signaling handlers for `/v1/realtime/calls`.
-//!
-//! SMG terminates the client's peer connection, opens its own to upstream, and relays
-//! data-channel messages and audio RTP packets between the two.
-
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -27,9 +22,8 @@ use crate::{
     worker::{redacted_url, ExternalWorker},
 };
 
-/// The bind address when none is configured: the unspecified address of the host's family,
-/// so an IPv6 gateway gathers IPv6 candidates. A `::` socket is dual-stack on Linux and still
-/// answers IPv4 peers through their mapped addresses.
+/// A `::` socket is dual-stack on Linux and still answers IPv4 peers through their mapped
+/// addresses.
 pub fn default_bind_addr(serving_host: &str) -> IpAddr {
     let literal = serving_host
         .trim()
@@ -42,8 +36,6 @@ pub fn default_bind_addr(serving_host: &str) -> IpAddr {
     }
 }
 
-/// The STUN address a socket bound to `bind_addr` can reach: the first answer of its family;
-/// for a dual-stack `::` socket with no IPv6 answer, an IPv4 one through its mapped address.
 fn pick_stun_address(
     addrs: impl IntoIterator<Item = SocketAddr>,
     bind_addr: IpAddr,
@@ -63,9 +55,8 @@ fn pick_stun_address(
     }
 }
 
-/// Resolves a STUN hostname to a `SocketAddr` of the bind address's family (see
-/// [`pick_stun_address`]). Times out after 3 seconds so slow DNS does not block bridge setup.
-/// Returns `None` if disabled ("none"), resolution fails, or no answer fits the family.
+/// Returns `None` if disabled ("none"), resolution fails, or no answer fits the bind address's
+/// family.
 async fn resolve_stun_server(server: Option<&str>, bind_addr: IpAddr) -> Option<SocketAddr> {
     use std::time::Duration;
 
@@ -96,20 +87,15 @@ async fn resolve_stun_server(server: Option<&str>, bind_addr: IpAddr) -> Option<
     }
 }
 
-/// A signaling request parsed by [`parse_webrtc_request`], so the router can read the model
-/// to select a worker before bridge setup.
+/// A signaling request parsed by [`parse_webrtc_request`], so the router can read the model to
+/// select a worker before bridge setup.
 pub struct WebRtcParsedRequest {
     pub model: String,
     pub sdp: String,
     pub session_config: Option<serde_json::Value>,
 }
 
-/// Parse a WebRTC signaling request body.
-///
-/// Supports two content types:
-/// - `multipart/form-data`: Contains `sdp` (SDP offer) and `session` (JSON
-///   session config) fields. Model is extracted from `session.model`.
-/// - `application/sdp`: Raw SDP offer body. Model comes from `query_model`.
+/// Parse a WebRTC signaling request; an `Err` holds the error response to send the client.
 pub async fn parse_webrtc_request(
     parts: &Parts,
     body: &Bytes,
@@ -120,7 +106,6 @@ pub async fn parse_webrtc_request(
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    // The media type without its parameters (a multipart boundary, say).
     let media_type = content_type
         .split_once(';')
         .map_or(content_type, |(media_type, _parameters)| media_type)
@@ -142,7 +127,6 @@ pub async fn parse_webrtc_request(
     }
 }
 
-/// Parse a `multipart/form-data` body into SDP + session config.
 async fn parse_multipart(
     content_type: &str,
     body: &Bytes,
@@ -250,7 +234,6 @@ async fn parse_multipart(
     })
 }
 
-/// Parse an `application/sdp` body.
 fn parse_sdp(body: &Bytes, query_model: &str) -> Result<WebRtcParsedRequest, Response> {
     let query_model = query_model.trim();
     if query_model.is_empty() {
@@ -269,8 +252,6 @@ fn parse_sdp(body: &Bytes, query_model: &str) -> Result<WebRtcParsedRequest, Res
     })
 }
 
-/// Validates and decodes raw bytes as an SDP offer, handed on with its `sha-256` fingerprint
-/// lines alone.
 fn validate_sdp(bytes: &[u8]) -> Result<String, Response> {
     let sdp = std::str::from_utf8(bytes)
         .map_err(|_| error::bad_request("invalid_sdp", "SDP is not valid UTF-8"))?;
@@ -280,7 +261,6 @@ fn validate_sdp(bytes: &[u8]) -> Result<String, Response> {
             "SDP offer must start with 'v=0'",
         ));
     }
-    // Full parse rejects malformed offers before any upstream work.
     str0m::change::SdpOffer::from_sdp_string(sdp)
         .map_err(|e| error::bad_request("invalid_sdp", format!("Malformed SDP offer: {e}")))?;
     sha256_fingerprints_only(sdp)
@@ -288,9 +268,6 @@ fn validate_sdp(bytes: &[u8]) -> Result<String, Response> {
 }
 
 /// Handles a pre-parsed realtime WebRTC signaling request.
-///
-/// The caller (router) must parse the request with [`parse_webrtc_request`], select a worker
-/// for the parsed model, and extract the auth header.
 #[expect(
     clippy::too_many_arguments,
     reason = "bridge setup requires all params"
@@ -344,7 +321,6 @@ pub async fn handle_realtime_webrtc(
     .await
 }
 
-/// Resolves the auth string from the user's header, else the worker's API key.
 fn resolve_auth(
     labels: RealtimeLabels,
     model: &str,
@@ -352,7 +328,6 @@ fn resolve_auth(
     worker_api_key: Option<&String>,
 ) -> Result<String, Response> {
     let effective_auth = auth_header.or_else(|| extract_auth_header(None, worker_api_key));
-    // Either refusal is the request's: no credential, or one that is not text.
     let refused = |response: Response| {
         Metrics::record_router_error(
             labels.router,
@@ -380,8 +355,6 @@ fn resolve_auth(
     }
 }
 
-/// Creates the bridge, spawns the relay task, and returns the SDP answer. Shared by the
-/// multipart and direct SDP paths; the caller selects the worker.
 #[expect(
     clippy::too_many_arguments,
     reason = "bridge setup requires all params"
@@ -443,9 +416,7 @@ async fn setup_and_spawn_bridge(
                     let status = error.status;
                     worker.record_outcome(status.as_u16());
                     warn!(call_id, model, %status, "Upstream rejected WebRTC bridge setup ({label})");
-                    // The provider's refusal as the bridge read it: account identifiers
-                    // removed, body bounded, under its status. Nothing is awaited here: the
-                    // finished setup future would be held across it.
+                    // Nothing is awaited here: the finished setup future would be held across it.
                     upstream_body::error_response(error)
                 }
                 BridgeSetupError::Other(ref err) => {

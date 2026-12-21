@@ -1,8 +1,3 @@
-//! A replay served by a config built in process, which states no tokenizer
-//! path at all: on each wire its model info keeps the tokenizer path of the
-//! recording. A test binary of its own: the recorded answers stand in the
-//! store of the process.
-
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -17,11 +12,8 @@ use smg_grpc_client::{
 };
 use tokio::net::TcpListener;
 
-/// The tokenizer path the recorded engine states.
 const ENGINE: &str = "/engine/tokenizer";
-/// The tokenizer path a replay is started with as one of its own.
 const REPLAY: &str = "/replay/tokenizer";
-/// Each wire with the path of its model info call.
 const WIRES: [(SchedulerWire, &str); 3] = [
     (
         SchedulerWire::Vllm,
@@ -37,7 +29,6 @@ const WIRES: [(SchedulerWire, &str); 3] = [
     ),
 ];
 
-/// The model info answer of the recorded engine on `wire`.
 fn model_info(wire: SchedulerWire) -> Vec<u8> {
     let tokenizer_path = ENGINE.to_string();
     match wire {
@@ -56,13 +47,11 @@ fn model_info(wire: SchedulerWire) -> Vec<u8> {
             ..Default::default()
         }
         .encode_to_vec(),
-        // The model info of this wire states no tokenizer path: no case here
-        // records it.
+        // The model info of this wire states no tokenizer path.
         SchedulerWire::Trtllm => trtllm_proto::GetModelInfoResponse::default().encode_to_vec(),
     }
 }
 
-/// Serve `cfg` as a gRPC worker of `wire` on a free port: its address.
 async fn start(wire: SchedulerWire, cfg: Config) -> anyhow::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -80,7 +69,6 @@ async fn start(wire: SchedulerWire, cfg: Config) -> anyhow::Result<String> {
     Ok(format!("http://127.0.0.1:{port}"))
 }
 
-/// The tokenizer path of the model info of a client.
 macro_rules! stated {
     ($client:ty, $address:expr) => {{
         let client = <$client>::connect($address)
@@ -92,8 +80,6 @@ macro_rules! stated {
     }};
 }
 
-/// The tokenizer path the worker of `wire` at `address` states in its model
-/// info.
 async fn stated(wire: SchedulerWire, address: &str) -> anyhow::Result<String> {
     Ok(match wire {
         SchedulerWire::Vllm => stated!(VllmEngineClient, address),
@@ -131,8 +117,6 @@ async fn a_replay_with_no_tokenizer_path_keeps_the_recorded_one() -> anyhow::Res
         ..Config::default()
     };
 
-    // What each wire states for a tokenizer path a replay is started with,
-    // the wires in one list so that a failure names every wire.
     let mut states = Vec::new();
     for tokenizer in ["the-replay", "", REPLAY] {
         let mut on_wires = Vec::new();
@@ -146,9 +130,7 @@ async fn a_replay_with_no_tokenizer_path_keeps_the_recorded_one() -> anyhow::Res
     // Started the way the command line does with no `--tokenizer`: the model
     // id stands in the place of the tokenizer path.
     assert_eq!(states[0], on_every_wire(ENGINE), "no tokenizer of its own");
-    // Built in process with no tokenizer path at all: the same answer.
     assert_eq!(states[1], on_every_wire(ENGINE), "no tokenizer path at all");
-    // Started with a tokenizer path of its own: that path.
     assert_eq!(states[2], on_every_wire(REPLAY), "a tokenizer of its own");
     Ok(())
 }

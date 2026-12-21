@@ -1,14 +1,5 @@
-//! The one type the crate's own cases hand their makers through.
-//!
-//! The engine's decision is generic over the type that makes a request, and
-//! it hands that type on to every helper and closure behind an entry. A
-//! host's process holds a few such types. The cases write one for nearly
-//! every subject, and the crate's library test program holds them all: each
-//! of them compiled the whole decision once more.
-//!
-//! So in that program alone an entry of the engine takes its maker behind
-//! `dyn` and hands it on as [`Handed`]. The decision is compiled once for
-//! every maker of the cases, and a new case adds no copy of it.
+//! In the library test program an entry takes its maker behind `dyn` and hands it on as [`Handed`],
+//! so the decision compiles once for all makers.
 
 use std::sync::Arc;
 
@@ -25,8 +16,6 @@ use crate::{
     policies::consistent_hashing::LentRing,
 };
 
-/// A case's maker behind one type. Every method of the maker's two traits
-/// is handed on to it, the provided ones too.
 pub(super) struct Handed<'a>(pub(super) &'a dyn LendsLists);
 
 #[deny(
@@ -88,6 +77,14 @@ impl RequestMaker for Handed<'_> {
 
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.0.token_key(page)
+    }
+
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        self.0.prefill_token_key(page)
+    }
+
+    fn event_seed(&self) -> u64 {
+        self.0.event_seed()
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {

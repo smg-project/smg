@@ -1,19 +1,12 @@
-//! As for a pair, an encode placement reports overlap in blocks when the prefill profile
-//! reads prompt holders. Uncached credit subtracts the held share in tokens from the send.
-
 use super::{super::unleased::counted, *};
 use crate::{
     document::spec::{IndexKind, IndexSpec, ScoreSpec, ScoreStage},
     engine::decision::{Overlap, OverlapSource},
 };
 
-/// A prompt's tokens.
 const PROMPT: u32 = 4_096;
-/// The deepest boundary the prompt reaches.
 const HEAD: u32 = 256;
 
-/// Match the gateway's `cache_aware` flags for a hash index by omitting warm-up and
-/// setting the match threshold to zero.
 fn document(prefill: &str, credit: bool) -> PolicySpec {
     let side = "round_robin";
     let mut document = PolicySpec::epd_presets(side, prefill, side).expect("presets");
@@ -47,7 +40,6 @@ fn send(engine: &'static InProcess, three: &Three, tokens: &[u32]) -> (WorkerId,
     send_at(engine, three, tokens, 0)
 }
 
-/// Attempt 0 is the first ask. Retry 1 lists no tried worker.
 fn send_at(
     engine: &'static InProcess,
     three: &Three,
@@ -74,7 +66,6 @@ fn send_at(
     (worker_id(placement.worker.as_ref()), placement.overlap)
 }
 
-/// Without admission the pick reports overlap in every band, including on retry.
 #[test]
 fn an_encode_requests_placement_states_what_its_prefill_holds() {
     let engine = hosted(engine_of(&document("cache_aware", false)));
@@ -110,7 +101,6 @@ fn an_encode_request_whose_prefill_profile_reads_no_holder_states_none() {
     }
 }
 
-/// For these presets the prefill flags must agree with the per-model affinity lookup.
 #[test]
 fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     let words = |document: &PolicySpec, model: &str| {
@@ -127,7 +117,6 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     assert_eq!(words(&drawn, MODEL), (false, false), "none reads");
 }
 
-/// Here the sent-prefix record matches through `HEAD`. Each reported block covers 16 tokens.
 #[test]
 fn an_encode_requests_prefill_send_counts_what_is_left_under_the_uncached_credit() {
     let engine = hosted(engine_of(&document("cache_aware", true)));

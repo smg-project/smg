@@ -41,6 +41,13 @@ from smg_grpc_proto.generated import common_pb2
 
 from smg_grpc_servicer.engine_status import abort_for_constraint_failure
 from smg_grpc_servicer.health_probe import await_probe
+from smg_grpc_servicer.load_record import (
+    LoadSource,
+    SnapshotLoadSource,
+    dp_rank_mask,
+    stamp_dp_ranks,
+    stream_load_records,
+)
 from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.sglang.compat import (
     get_disaggregation_types,
@@ -55,11 +62,12 @@ from smg_grpc_servicer.sglang.hidden_states import (
     refuse_hidden_states_above_server_mode,
     refuse_hidden_states_on_this_servicer,
 )
-from smg_grpc_servicer.sglang.kv_events import subscribe_kv_events
+from smg_grpc_servicer.sglang.kv_events import dp_rank_count, subscribe_kv_events
 from smg_grpc_servicer.sglang.loads import (
     convert_loads_to_protobuf,
     effective_running_window,
     load_record,
+    load_record_lookup,
     ranks_with_a_window,
 )
 from smg_grpc_servicer.sglang.lora import PreloadedLoras
@@ -1102,7 +1110,22 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[common_pb2.KvEventBatch]:
         """Relay the scheduler's ZMQ KV cache events, every DP rank's publisher,
-        as one gRPC stream (see ``smg_grpc_servicer.kv_relay``)."""
+        as one gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
+        records alone when ``request.loads_only`` is set."""
+        if request.loads_only:
+            if getattr(self.request_manager, "load_snapshot_reader", None) is None:
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records unavailable: no load_snapshot_reader on request manager",
+                )
+                return
+            async for batch in stream_load_records(
+                self._load_source(),
+                context,
+                ranks=range(dp_rank_count(resolved_server_args(self.server_args))),
+            ):
+                yield batch
+            return
         if self._kv_events_config is None:
             await context.abort(
                 grpc.StatusCode.UNIMPLEMENTED,
@@ -1116,19 +1139,32 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             resolved_server_args(self.server_args),
             request.start_sequence_number,
             context,
-            load_source=self._load_record,
+            load_source=self._load_source(),
+            load_records_before_first_batch=request.load_records_before_first_batch,
         ):
             yield batch
+
+    def _load_snapshot(self) -> LoadSource:
+        """Read every published rank once and index by ``dp_rank`` for one tick."""
+        snapshots = list(self.request_manager.load_snapshot_reader.read_all())
+        if not snapshots:
+            return lambda _dp_rank: None
+        return load_record_lookup(snapshots, dp_rank_count=max(1, self._rank_count()))
 
     def _load_record(self, dp_rank: int | None) -> common_pb2.EngineLoad | None:
         """The load record the KV-event stream carries for ``dp_rank``: the
         scheduler's published snapshot as ``GetLoads`` reports it, read for
-        every batch and heartbeat; ``None`` while none is published. A read
+        stamped batches and single-rank callers (heartbeat sweeps use
+        :meth:`_load_snapshot`); ``None`` while none is published. A read
         that raises is the recorder's to report."""
         record = load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
-        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = max(1, self._rank_count())
+        if record is not None:
+            ranks = range(max(1, self._rank_count()))
+            stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
+
+    def _load_source(self) -> LoadSource:
+        return SnapshotLoadSource(self._load_record, self._load_snapshot)
 
     def _encode_dispatch_for(
         self,

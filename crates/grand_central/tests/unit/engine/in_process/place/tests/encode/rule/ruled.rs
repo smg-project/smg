@@ -1,21 +1,8 @@
-//! Encode requests with items, held to the workers the route's rule takes: behind the first
-//! decision that places nothing, the rule is asked of the pair's two lists, and the call's later
-//! decisions are made among the workers it takes, by the pair's own routine
-//! ([`pair::again`](super::super::super::pair::again)). The rule is asked of no encoder.
-//!
-//! The classic router selects the pair under the filter it makes for such a request, counts a
-//! worker only where the filter takes it, and judges availability and thresholds over those workers
-//! alone (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2599-2619`,
-//! `model_gateway/src/routers/common/placement.rs:2819-2839`, `:2860-2864`, main `bd55beae5`).
-//! It asks the filter of no encoder (`worker_selection.rs:2518-2533`, `:2620-2655`).
-
 use super::*;
 use crate::document::spec::ProfileNames;
 
-/// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// An encode request of one item over `lists` whose route states `admits`.
 fn ruled<'a>(lists: EncodeLists<'a>, admits: WorkerRule<'a>) -> PlaceRequest<'a> {
     let items = EncodeItems {
         keys: &KEYS,
@@ -27,8 +14,6 @@ fn ruled<'a>(lists: EncodeLists<'a>, admits: WorkerRule<'a>) -> PlaceRequest<'a>
     }
 }
 
-/// What the stages hear of a given-up encode decision: both sides of its pair issued, then
-/// released; nothing is said of an encoder.
 fn given_up(prefill: WorkerId, decode: WorkerId) -> [(String, WorkerId); 4] {
     let released = |worker| ("released CommitFailed".to_owned(), worker);
     [
@@ -39,8 +24,6 @@ fn given_up(prefill: WorkerId, decode: WorkerId) -> [(String, WorkerId); 4] {
     ]
 }
 
-/// The pair of the first given-up decision in `heard`: a side's pick among equally loaded
-/// workers is drawn, so cases name the pair by what the stages heard.
 fn first_given_up(heard: &[(String, WorkerId)]) -> (WorkerId, WorkerId) {
     assert!(heard.len() >= 4, "a decision given up: {heard:?}");
     let pair = (heard[0].1, heard[1].1);
@@ -48,10 +31,6 @@ fn first_given_up(heard: &[(String, WorkerId)]) -> (WorkerId, WorkerId) {
     pair
 }
 
-/// The second decision, held to the rule's workers, finds the one pair the rule takes in two long
-/// lists: each pair worker holds one request more, so no whole-list decision names it while another
-/// stands. Classic places it (`placement.rs:2907-2955`, `:3038-3039`, `:3069-3071`, `:3101-3102`,
-/// main `bd55beae5`).
 #[test]
 fn the_one_pair_a_rule_takes_in_two_long_lists_is_found_for_a_request_with_items() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -93,10 +72,6 @@ fn the_one_pair_a_rule_takes_in_two_long_lists_is_found_for_a_request_with_items
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A rule-taken prefill over its overload thresholds is placed beside a refused one under them:
-/// over the whole list every decision names the refused one; held to the rule's prefill the list is
-/// wholly over, so the binding's fallback takes it. Classic steers the same way
-/// (`placement.rs:2837-2839`, `:2913-2925`, `admitted_pool` `:1878-1900`, main `bd55beae5`).
 #[test]
 fn an_encode_request_is_placed_on_the_rules_prefill_though_it_is_overloaded() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -117,11 +92,6 @@ fn an_encode_request_is_placed_on_the_rules_prefill_though_it_is_overloaded() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A tried prefill the rule takes is handed again beside a refused one: held to the rule's prefill
-/// the tried filter would leave nobody, so it steps aside. The tried prefill holds one request
-/// more, so a decision over the whole list names the refused one by its count, never by a draw.
-/// Classic avoids tried prefills only while another open prefill the filter takes is left
-/// (`placement.rs:3010-3012`, `Narrowed::narrow_to` `:328-344`, main `bd55beae5`).
 #[test]
 fn an_encode_request_is_placed_on_the_rules_prefill_though_an_earlier_attempt_tried_it() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -149,11 +119,6 @@ fn an_encode_request_is_placed_on_the_rules_prefill_though_an_earlier_attempt_tr
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode request whose rule takes no worker of a list is shed with no endpoint under the rule's
-/// name, behind one decision that picked; the rule is asked of that decision's picks, then every
-/// prefill and decode, ready or not. A first decision that sheds as saturated keeps that shed in
-/// two cases ([`rows`](super::rows)). Classic answers no worker (`placement.rs:2956-2982`,
-/// `:2411-2425`, main `bd55beae5`).
 #[test]
 fn an_encode_request_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -195,10 +160,6 @@ fn an_encode_request_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A rule that takes a worker of each list but none that pair leaves the answer to the decision:
-/// held to them it finds no prefill with a partner, and its shed names what left nobody; the rule
-/// sheds nothing itself. Classic answers no worker: a prefill counts only while an open partner the
-/// filter takes exists (`placement.rs:2907-2912`, `:2941-2982`, main `bd55beae5`).
 #[test]
 fn an_encode_requests_rule_whose_workers_do_not_pair_is_answered_by_the_decision() {
     let (engine, _) = hearing(fewest(DecodePick::default()));
@@ -221,17 +182,12 @@ fn an_encode_requests_rule_whose_workers_do_not_pair_is_answered_by_the_decision
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The rule's one prefill hands to no encoder and the refused one does: held to the rule's prefill,
-/// the decision sheds under the places' name. Classic has no such request: its filter is the
-/// hand-off itself (`worker_selection.rs:2599-2613`, main `bd55beae5`); such a rule is a host's
-/// own.
 #[test]
 fn a_rules_prefill_that_hands_to_no_encoder_sheds_an_encode_request_by_its_decision() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
     let three = Three::of([2, 1, 1], |_, _| false);
     let (refused, decode) = (three.id(0, 0), three.id(1, 0));
     let admits = |worker: &dyn Worker| worker_id(worker) != refused;
-    // The second prefill names an encode class no encoder is of.
     let request = ruled(three.lists((&[PLAIN], &[1, 2])), &admits);
     let answer = engine.place(&request).err();
     let Some(Unplaced::Shed {
@@ -249,10 +205,6 @@ fn a_rules_prefill_that_hands_to_no_encoder_sheds_an_encode_request_by_its_decis
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Held to the rule's workers, a request answers the word its caller waits on where each prefill
-/// the rule takes stands but for the caller's admission limit beside an open partner; the first
-/// decision is given up, and the one that sheds issues nothing. Classic answers at capacity
-/// (`placement.rs:2988-2997`, main `bd55beae5`).
 #[test]
 fn a_held_encode_request_whose_prefills_are_at_their_limit_answers_the_word_its_caller_waits_on() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -278,10 +230,6 @@ fn a_held_encode_request_whose_prefills_are_at_their_limit_answers_the_word_its_
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A request asks its rule before waiting for a prefill's room: the one prefill is at the limit and
-/// refused, so it sheds with no endpoint at once, with or without items. Classic asks the filter
-/// ahead of the limit for either (`model_gateway/src/routers/common/placement.rs:3469-3472`,
-/// `:3522-3540`, `:3597-3607`, main `9db3fdac9`).
 #[test]
 fn an_encode_request_asks_its_rule_ahead_of_the_wait() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -328,15 +276,10 @@ fn an_encode_request_asks_its_rule_ahead_of_the_wait() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The rule is asked only among the places the caller states for a list; later decisions are held
-/// to those it takes: the first decision names a stated prefill it refuses, the second the one it
-/// takes.
 #[test]
 fn the_rule_is_asked_among_the_places_an_encode_requests_caller_states() {
     let (engine, _) = hearing(fewest(DecodePick::default()));
     let three = Three::of([5, 2, 1], |_, _| false);
-    // The caller holds the request to the first three prefills, and the
-    // third holds one request more: the first decision names another.
     three.workers[0][2].increment_load();
     let stated = [0, 1, 2];
     let whole = three.lists((&[PLAIN], &[1; 5]));
@@ -347,7 +290,6 @@ fn the_rule_is_asked_among_the_places_an_encode_requests_caller_states() {
         },
         ..whole
     };
-    // The rule takes the third prefill and the fifth, and every decode.
     let refused = [0, 1, 3].map(|at| three.id(0, at));
     let asked = RefCell::new(Vec::new());
     let admits = |worker: &dyn Worker| {
@@ -373,9 +315,6 @@ fn the_rule_is_asked_among_the_places_an_encode_requests_caller_states() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The rule is asked of the lists once a call, behind its first decision: its one prefill is not
-/// ready, three decisions leave no worker, and the rule was asked of that prefill once, with the
-/// list and at no pick (a not-ready worker is not asked at a pick).
 #[test]
 fn an_encode_requests_lists_are_asked_of_the_rule_once_a_call() {
     let (engine, _) = hearing(keeping());
@@ -394,9 +333,6 @@ fn an_encode_requests_lists_are_asked_of_the_rule_once_a_call() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The third decision is held to the rule's workers as the second was: the rule takes the last
-/// prefill at the list, refuses it at the second's pick, takes it at the third's. Over the whole
-/// lists the third would name a refused prefill and leave no worker.
 #[test]
 fn a_held_encode_requests_third_decision_is_held_to_the_rules_workers_too() {
     let (engine, _) = hearing(fewest(DecodePick::default()));
@@ -417,14 +353,11 @@ fn a_held_encode_requests_third_decision_is_held_to_the_rules_workers_too() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A rule that panics while the call holds no decision leaves no lease: the refused decision was
-/// given up already, both sides.
 #[test]
 fn an_encode_requests_rule_that_panics_at_a_list_leaves_no_lease_behind() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
     let three = Three::of([2, 1, 1], |_, _| false);
     let calls = Cell::new(0);
-    // The decision's prefill and decode are refused; the first prefill of the list panics.
     let admits = |_: &dyn Worker| {
         calls.set(calls.get() + 1);
         assert!(calls.get() <= 2, "this rule panics");
@@ -443,16 +376,10 @@ fn an_encode_requests_rule_that_panics_at_a_list_leaves_no_lease_behind() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encoder that cannot be sent to holds the pair to the rule's workers too: the rule is asked of
-/// the lists behind the first decision, and the next names the other encoder. The rule takes every
-/// worker, so a later ask's places are held by the cases above. Classic assigns an item among
-/// available encoders alone, its pair among filter-taken workers (`worker_selection.rs:2272-2282`,
-/// `:2518`, `:2642-2655`, main `bd55beae5`).
 #[test]
 fn an_encoder_that_cannot_be_sent_to_holds_the_pair_to_the_rules_workers_too() {
     let (engine, heard) = hearing(keeping());
     let three = Three::of([2, 2, 2], |_, _| false);
-    // The first encoder holds fewer requests, and its breaker is open.
     three.workers[2][1].increment_load();
     trip(&three.workers[2][0]);
     let asked = RefCell::new(Vec::new());
@@ -475,10 +402,6 @@ fn an_encoder_that_cannot_be_sent_to_holds_the_pair_to_the_rules_workers_too() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A first decision that sheds has the rule asked of the lists too: the rule's decode is over its
-/// thresholds beside an idle refused one no prefill pairs with, so the second decision, held to the
-/// rule's workers, falls back to it. Classic lifts the thresholds where no filter-taken worker is
-/// under them (`placement.rs:2837-2839`, `:2859`, `:3093-3096`, main `bd55beae5`).
 #[test]
 fn an_encode_request_shed_by_its_first_decision_is_decided_again_among_the_rules_workers() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -496,8 +419,6 @@ fn an_encode_request_shed_by_its_first_decision_is_decided_again_among_the_rules
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With no rule the first decision's shed stands: an idle decode no prefill pairs with keeps the
-/// decode list from being wholly over its thresholds, so the shed names `partnered`.
 #[test]
 fn an_encode_request_shed_under_no_rule_keeps_its_shed() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -521,12 +442,6 @@ fn an_encode_request_shed_under_no_rule_keeps_its_shed() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode request shed with no endpoint by its first decision, whose rule takes no worker of a
-/// list, keeps that shed, with no side: the rule narrowed the lists that decision judged. A
-/// saturated first shed stands where the rule's prefills let it ([`rows`](super::rows)). Classic
-/// answers such a request that it has no worker, judging that side with the filter left out, where
-/// a decode is under its thresholds (`placement.rs:2956-2982`, `admitted_pool` `:1878-1900`,
-/// `failure_from` `:1757-1771`, main `bd55beae5`).
 #[test]
 fn an_encode_request_shed_with_no_endpoint_whose_rule_takes_no_worker_of_a_list_keeps_its_shed() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -558,10 +473,6 @@ fn an_encode_request_shed_with_no_endpoint_whose_rule_takes_no_worker_of_a_list_
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A first decision that sheds as saturated over its ENCODERS stands and no rule is asked behind it
-/// (the rule is asked of no encoder): the call's answer is the one a request with no rule is given.
-/// Classic: no encoder available, so its overload shed (`worker_selection.rs:2518`, `:2535-2538`,
-/// `:1154-1159`, `:1699-1704`, main `bd55beae5`).
 #[test]
 fn an_encode_request_shed_as_saturated_over_its_encoders_keeps_its_shed() {
     let mut document = fewest(DecodePick::default());
@@ -603,9 +514,6 @@ fn an_encode_request_shed_as_saturated_over_its_encoders_keeps_its_shed() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encoders' shed stands whatever the rule takes of the pair's lists, also with the decode list
-/// over its thresholds: the decision judges the encoders ahead of the pair. Classic judges encoders
-/// first too (`worker_selection.rs:2518`, `:2535-2538`, `:1699-1704`, main `bd55beae5`).
 #[test]
 fn an_encode_request_shed_over_its_encoders_keeps_its_shed_whatever_its_rule_takes() {
     for decode_over in [false, true] {
@@ -652,10 +560,6 @@ fn an_encode_request_shed_over_its_encoders_keeps_its_shed_whatever_its_rule_tak
     }
 }
 
-/// The decision's word, not a profile's place, tells an encoders' shed from a pair's (one profile
-/// for both sides): the encoders' shed stands with no rule asked, under a binding that sheds a list
-/// wholly over its thresholds; the pair's has the rule asked of the lists and the next decision
-/// made among its workers.
 #[test]
 fn an_encoders_shed_is_told_from_a_pairs_under_one_profile_for_both_sides() {
     let mut document = fewest(DecodePick::default());
@@ -699,8 +603,6 @@ fn an_encoders_shed_is_told_from_a_pairs_under_one_profile_for_both_sides() {
     assert!(heard.lock().is_empty(), "no decision issued");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 
-    // The rule's decode is over its thresholds beside an idle refused one no prefill pairs with:
-    // the pair's shed has the rule asked, and the steering binding falls back to the rule's decode.
     let (engine, _) = hearing(document);
     let mut three = Three::of([1, 2, 1], |_, _| false);
     three.partners = PartnerClasses::number(2, [&[0_u32][..]]);
@@ -718,12 +620,6 @@ fn an_encoders_shed_is_told_from_a_pairs_under_one_profile_for_both_sides() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The decision more behind a rule that takes a prefill and no decode answers by a shed as
-/// saturated over the rule's prefills alone ([`pair::again`](super::super::super::pair::again)).
-/// Here the rule, asked of the one decode, puts the one encoder over its thresholds and refuses the
-/// decode, under a binding that sheds: the decision judges the encoders first and sheds over them,
-/// which is no word of the prefills (the prefill is under its thresholds), and the call keeps its
-/// shed with no endpoint under `admits`.
 #[test]
 fn a_shed_over_the_encoders_behind_the_rule_is_no_word_of_the_rules_prefills() {
     let mut document = fewest(DecodePick::default());

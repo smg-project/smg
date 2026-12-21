@@ -1,5 +1,3 @@
-//! Streaming response accumulator for persisting responses.
-
 use std::{borrow::Cow, collections::HashSet};
 
 use openai_protocol::event_types::{OutputItemEvent, ResponseEvent};
@@ -8,12 +6,9 @@ use tracing::warn;
 
 use super::common::{extract_output_index, get_event_type, parse_sse_block};
 
-/// Parses SSE frames of the upstream responses stream and keeps what is needed to persist
-/// the final response locally.
 pub(crate) struct StreamingResponseAccumulator {
     initial_response: Option<Value>,
     completed_response: Option<Value>,
-    /// Closed items by upstream output index for the fallback response.
     output_items: Vec<(usize, Value)>,
     taken_item_ids: HashSet<String>,
     taken_calls_without_id: Vec<(String, String)>,
@@ -53,12 +48,13 @@ impl StreamingResponseAccumulator {
         }
     }
 
-    /// Reuse the relay's parse for persistence.
+    /// Record an event whose data the relay has already parsed.
     pub fn ingest_parsed(&mut self, event_name: Option<&str>, parsed: &Value) {
         self.record_event(event_name, Cow::Borrowed(parsed));
     }
 
-    /// Consume the accumulator and produce the best-effort final response value.
+    /// The final response: the upstream's completed one, else one built from the events seen;
+    /// `None` when no response was created.
     pub fn into_final_response(mut self) -> Option<Value> {
         if let Some(mut response) = self.completed_response.take() {
             if !self.taken_item_ids.is_empty()
@@ -103,9 +99,7 @@ impl StreamingResponseAccumulator {
         }
     }
 
-    /// For `response.incomplete` or `response.failed`, preserve any `status`, `incomplete_details`
-    /// and `error` in the fallback response, as in the non-streaming loop. A supplied status
-    /// overrides the `completed` default.
+    /// A supplied status overrides the `completed` default.
     pub fn keep_unfinished_outcome(&mut self, event: &Value) {
         let Some(response) = event.get("response") else {
             return;
@@ -118,7 +112,7 @@ impl StreamingResponseAccumulator {
         }
     }
 
-    /// Restore the fallback's `completed` default and discard the saved outcome.
+    /// Drop the kept unfinished outcome, so a response built from the events reads `completed`.
     pub fn without_unfinished_outcome(mut self) -> Self {
         self.unfinished_outcome.clear();
         self
@@ -128,11 +122,9 @@ impl StreamingResponseAccumulator {
         self.completed_response.is_some()
     }
 
-    /// Remove all items closed so far at this upstream index and return the last.
-    /// The caller places it separately, so omit taken items from the fallback and from
-    /// `response.completed`. Match by `id` where present. Function calls may lack an `id`,
-    /// so use the type and `call_id` pair next. Without either key, match the optional type
-    /// and position. The upstream output index must agree with the final list position.
+    /// A taken item is left out of the final response, matched by `id`, else type and `call_id`
+    /// (function calls may lack an `id`), else type and position: the upstream output index must
+    /// agree with the final list position.
     pub fn take_output_item(&mut self, index: usize) -> Option<Value> {
         let mut taken = None;
         self.output_items.retain_mut(|(closed_at, item)| {
@@ -176,7 +168,6 @@ impl StreamingResponseAccumulator {
         self.ingest_event(event_name, &data);
     }
 
-    /// Only `response.error` needs a copy of the entire event when the payload is borrowed.
     fn record_event(&mut self, event_name: Option<&str>, parsed: Cow<'_, Value>) {
         match get_event_type(event_name, &parsed) {
             ResponseEvent::CREATED if self.initial_response.is_none() => {

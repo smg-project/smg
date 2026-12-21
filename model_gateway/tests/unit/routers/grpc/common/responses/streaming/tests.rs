@@ -81,10 +81,6 @@ use crate::routers::grpc::common::responses::utils::{
     assert_responses_api_usage, responses_api_test_usage,
 };
 
-/// The terminal's error for a stream the request timeout cut counts under
-/// `stream_error` in both shapes: with the event's type as its code (an
-/// event without a code) and with the timeout's own code. The label set
-/// does not grow with the code.
 #[test]
 fn a_stream_cut_by_the_request_timeout_counts_as_a_stream_error() {
     let without_a_code = json!({"code": "stream_error"});
@@ -100,9 +96,6 @@ fn a_stream_cut_by_the_request_timeout_counts_as_a_stream_error() {
     );
 }
 
-/// The events of one list-tools sequence for a server with no tools whose
-/// listing failed with `error` (or succeeded, `None`), read back from the
-/// stream in order.
 async fn list_tools_sequence_events(error: Option<&str>) -> Vec<serde_json::Value> {
     let (tx, mut rx) = sse_channel();
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
@@ -120,9 +113,6 @@ async fn list_tools_sequence_events(error: Option<&str>) -> Vec<serde_json::Valu
     events
 }
 
-/// The list item's `in_progress` and `completed` (or `failed`) events
-/// carry the item's id and output index, as the call events do: a
-/// client joins them to the item's `output_item.added` by `item_id`.
 #[tokio::test]
 async fn the_list_tools_events_carry_the_items_id() {
     for error in [None, Some("Mcp error: -32603: tools/list refused")] {
@@ -140,10 +130,6 @@ async fn the_list_tools_events_carry_the_items_id() {
     }
 }
 
-/// A server whose listing failed streams its list item as `added`,
-/// `mcp_list_tools.in_progress`, `mcp_list_tools.failed`, then
-/// `output_item.done` whose item carries the error and no tools; a
-/// listed server streams `completed` and an item without an error.
 #[tokio::test]
 async fn a_failed_listing_streams_the_failed_event_and_the_items_error() {
     let failed = list_tools_sequence_events(Some("Mcp error: -32603: tools/list refused")).await;
@@ -183,10 +169,6 @@ async fn a_failed_listing_streams_the_failed_event_and_the_items_error() {
     assert_eq!(listed[3]["item"].get("error"), None);
 }
 
-/// The streamed list item has the typed item's shape: the added and the
-/// done item carry `id`, `type`, `server_label`, `tools` (and `error`
-/// when the listing failed) and no `status`, as the non-streaming form
-/// does; both parse as the typed item.
 #[tokio::test]
 async fn the_streamed_list_item_has_the_typed_items_shape() {
     fn keys(item: &serde_json::Value) -> Vec<&str> {
@@ -221,11 +203,8 @@ async fn the_streamed_list_item_has_the_typed_items_shape() {
     }
 }
 
-/// The five typed lifecycle events write the frames the `json!` events
-/// wrote, byte for byte (the same keys in the same order, the same
-/// escaping, the same sequence numbers), the text part's text included,
-/// for a foreground response and for a background one (whose created
-/// frame says `queued`).
+/// The typed frames must match the `json!` frames byte for byte, with the same key order,
+/// escaping and sequence numbers.
 #[tokio::test]
 async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {
     let text = "h\u{e9}llo \"there\"\n\u{1F600}";
@@ -246,7 +225,6 @@ async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {
                 .await
                 .unwrap();
         } else {
-            // The events as the `json!` maps wrote them before the typed forms.
             let events = [
                 json!({
                     "type": ResponseEvent::CREATED,
@@ -313,7 +291,6 @@ async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {
     let typed_frames = frames(new(3), true, false).await;
     assert_eq!(typed_frames.len(), 5);
     assert_eq!(typed_frames, json_frames);
-    // A background response: the created frame says queued, in the same place.
     let json_queued = frames(new(3), false, true).await;
     let typed_queued = frames(new(3), true, true).await;
     assert_eq!(typed_queued, json_queued);
@@ -325,11 +302,6 @@ async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {
         .starts_with("event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_test\",\"object\":\"response\",\"created_at\":3,\"status\":\"in_progress\""));
 }
 
-/// The terminal event's keys stay in the order the `json!` maps wrote
-/// them with the moved-in values where the copies were: `output` last of
-/// the response object's base keys, before the usage and the request
-/// fields; `response` last of the event's keys. The kept item is the one
-/// the event carries.
 #[tokio::test]
 async fn the_terminal_event_keeps_its_key_order_with_the_moved_in_values() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
@@ -372,7 +344,6 @@ async fn the_terminal_event_keeps_its_key_order_with_the_moved_in_values() {
             "usage"
         ]
     );
-    // The request's fields follow, as the builder adds them.
     assert!(
         response_keys[8..].iter().any(|key| key == "store")
             && response_keys[8..].iter().any(|key| key == "tool_choice"),
@@ -383,10 +354,6 @@ async fn the_terminal_event_keeps_its_key_order_with_the_moved_in_values() {
     assert_eq!(event["type"], ResponseEvent::COMPLETED);
 }
 
-/// The two typed output item events write the frames the `json!` events
-/// wrote, byte for byte (the same keys in the same order, the same
-/// escaping, the same sequence numbers), and the item the done event
-/// keeps is the one the terminal event carries.
 #[tokio::test]
 async fn the_output_item_frames_are_the_json_event_frames_byte_for_byte() {
     let item = json!({
@@ -420,7 +387,6 @@ async fn the_output_item_frames_are_the_json_event_frames_byte_for_byte() {
     drop(tx);
     let typed_frames = frames_of(rx).await;
 
-    // The events as the `json!` maps wrote them before the typed forms.
     let (tx, rx) = sse_channel();
     let mut json_emitter = new(7);
     for kind in [OutputItemEvent::ADDED, OutputItemEvent::DONE] {
@@ -441,9 +407,6 @@ async fn the_output_item_frames_are_the_json_event_frames_byte_for_byte() {
     assert_eq!(terminal["response"]["output"][0], item);
 }
 
-/// The frame a text delta writes for itself is the frame the encoder
-/// writes for the same event serialized: both types, numbers of every
-/// width, strings that take every kind of escape.
 #[test]
 fn text_delta_frames_write_the_bytes_of_the_serialized_event() {
     let mut encoder = SseEncoder::new();
@@ -484,9 +447,6 @@ fn text_delta_frames_write_the_bytes_of_the_serialized_event() {
     }
 }
 
-/// A run that ends as failed before its terminal (the tool-call limit)
-/// stores what the stream carries: `failed`, the error, the items still
-/// held by the emitter, the usage; the terminal drains them afterwards.
 #[tokio::test]
 async fn the_failed_final_object_keeps_the_items_the_error_and_the_usage() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
@@ -518,14 +478,10 @@ async fn the_failed_final_object_keeps_the_items_the_error_and_the_usage() {
     let stored = serde_json::to_value(&response).unwrap();
     assert_eq!(stored["output"][0]["name"], "lookup", "{stored}");
     assert_eq!(stored["usage"]["total_tokens"], 5, "{stored}");
-    // The terminal built afterwards still carries the item.
     let terminal = emitter.emit_completed(None);
     assert_eq!(terminal["response"]["output"][0]["name"], "lookup");
 }
 
-/// The terminal event echoes the request's sampling numbers unwidened
-/// (`0.7`, not `0.699999988079071`) and in the spelling of a 64-bit JSON
-/// number: a `top_p` of 0.000001 reads `1e-6`, not `0.000001`.
 #[tokio::test]
 async fn the_terminal_event_echoes_the_request_numbers_as_written() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);

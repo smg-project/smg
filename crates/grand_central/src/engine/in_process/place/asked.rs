@@ -1,27 +1,5 @@
-//! Controller placement splits at the wait because `PlaceRequest` is not `Send`.
+//! Controller placement splits at the wait because `PlaceRequest` is not `Send`;
 //! [`InProcess::place_asked`] prepares any frame before returning a `Send` future.
-//! Restate the request with current lists for [`Asked::place`]. [`InProcess::place_by`]
-//! uses local placement when there is no `Asked` value.
-//!
-//! One call makes at most one ask. The route rule stays on the host, so an unusable
-//! pick falls back locally without a second wait. See the `holds` module for target checks and
-//! [`Asked::place_saying`] for the reason a pick was given up.
-//!
-//! Frames carry neither the ring nor a lent tree's prompt entry. Pair and encoder
-//! restrictions on positions, vetoes, pair classes, admission and encoder facts also
-//! stay local. A frame can carry one list of ring positions. The controller walks its
-//! own ring from the routing value's position or the head positions, deepest first.
-//! If the sides need different lists, neither crosses and the controller uses its own ring.
-//!
-//! A pair is asked at prefill. When the request and spec defer decode and the session
-//! supports it (protocol 2 or later), the controller can issue just prefill. See
-//! [`decode_named`] for a target that requires both sides together. With decode still
-//! chosen, the host can ask again after prefill or book decode by sending it.
-//! Other initial pair asks cover both sides. Encode asks include items when present.
-//!
-//! The host counts tickets it issues for unanswered first asks and their requests in the
-//! admission's series. The controller counts each new frame. Resuming a pending ask avoids
-//! charging its limits twice.
 
 use std::{
     fmt,
@@ -47,7 +25,7 @@ use self::{
 use super::{picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     engine::{
-        decision::{Decision, Target, ADMISSION_LIMIT},
+        decision::{Decision, ShedReason, Target, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         in_process::{
             document::InForce,
@@ -80,17 +58,10 @@ use crate::{
 mod holds;
 mod round_trip;
 
-/// Use a sequence number if the request id and `explain_id` (or its configured header)
-/// yield no id. Fingerprint an oversized id instead of truncating it.
 static MINTED: AtomicU64 = AtomicU64::new(0);
 
-/// The result of [`InProcess::place_asked`], including a skipped or unanswered ask.
-/// Consume it once with [`Self::place`]. Before any local wait check [`Self::refused`].
-/// Read [`Self::unavailable`] before placement if the cause matters.
-///
-/// Dropping it unplaced releases a pick's lease and lets go of a pending first ask.
-/// For a queue, drop abandons a controller ticket only if no request on this host
-/// already waits on it.
+/// Consume it once with [`Self::place`]; dropping it unplaced releases a pick's lease and lets go
+/// of a pending first ask.
 #[must_use = "an answer is placed by `Asked::place`: one dropped gives its lease up"]
 pub struct Asked<'k, G> {
     engine: &'static InProcess,
@@ -109,15 +80,11 @@ pub struct Asked<'k, G> {
 )]
 enum Ask<'k> {
     Frame(Frame),
-    /// Only a held band boxes a future to keep or resume an ask.
     Apart(Apart<'k>),
 }
 
 type Apart<'k> = Pin<Box<dyn Future<Output = (Answered, Option<bool>)> + Send + 'k>>;
 
-/// A queue has no lease. Guard its ticket until the ticket file takes responsibility.
-/// On abandonment, forget it on the link so a concurrent turn cannot be saved for it.
-/// Otherwise an empty place could remain in the controller's queue.
 struct Unfiled {
     link: Link,
     ticket: u64,
@@ -164,18 +131,8 @@ impl<G> fmt::Debug for Asked<'_, G> {
 }
 
 impl InProcess {
-    /// Restate the request with current lists for [`Asked::place`]. The future retains no
-    /// request. Frame preparation derives keys and hashes blocks under the current spec
-    /// before this call returns. `wait` sets the timeout and the controller budget in
-    /// microseconds (capped at `u32::MAX` on the wire). [`PlaceRequest::budget_micros`] is
-    /// local only. Zero `wait` disables asking. For a new frame a filed ticket extends a shorter
-    /// nonzero wait to its remaining time. A late answer could otherwise cost it a turn.
-    ///
-    /// For a first ask in a band the host holds under `enforce`, a longer band timeout
-    /// extends the frame budget alone. A host ticket may keep the pending ask beyond `wait`.
-    /// Resume it without another frame, up to both the ticket and frame deadlines. These can
-    /// differ after a spec change. Leaving releases the ask and the link returns a late answer.
-    /// See [`Asked::unavailable`] for skipped and unanswered asks.
+    /// `wait` sets the timeout and the controller budget in microseconds (capped at `u32::MAX` on
+    /// the wire), which a filed ticket's remaining time can extend; zero `wait` disables asking.
     pub fn place_asked<'k, G: Generation>(
         &'static self,
         link: &'k Link,
@@ -186,18 +143,8 @@ impl InProcess {
         self.place_asked_overriding(link, objects, request, &[], wait)
     }
 
-    /// [`Self::place_asked`] with a client-supplied profile name. Enable
-    /// [`StageRegistry::naming_profiles`](crate::stages::StageRegistry::naming_profiles)
-    /// for validation. Empty means no name and allocates nothing for it. Names over 256 bytes
-    /// skip the ask. Local fallback uses [`Self::place_overriding`] for nonempty names.
-    ///
-    /// Protocol 3 or later can carry the name. An `override: allowed` binding uses the named
-    /// profile or declines under `PROFILE_OVERRIDE` if it cannot take the name. Other bindings
-    /// ignore it. Older protocols omit the name and use the binding's own profile.
-    ///
-    /// A controller-placed pair keeps the number if the host binding permits the name at
-    /// placement. A decode frame on a supporting session uses the current name for that
-    /// number, omitting it if the number or its name is absent.
+    /// Empty means no name; names over 256 bytes skip the ask. Protocol 3 or later can carry the
+    /// name.
     pub fn place_asked_overriding<'k, G: Generation>(
         &'static self,
         link: &'k Link,
@@ -209,8 +156,8 @@ impl InProcess {
         self.place_asked_with_cancel(link, objects, request, profile, wait, None)
     }
 
-    /// Like [`Self::place_asked_overriding`]. If this wait is dropped after
-    /// queuing a new frame, the callback receives the supplied start time.
+    /// If this wait is dropped after queuing a new frame, the callback receives the supplied start
+    /// time.
     pub fn place_asked_with_cancel<'k, G: Generation>(
         &'static self,
         link: &'k Link,
@@ -264,8 +211,7 @@ impl InProcess {
         }
     }
 
-    /// For reports without an issued lease. The host's sequence sets `LeaseId::OWN`,
-    /// excludes zero and cannot name a controller lease.
+    /// The host's sequence sets `LeaseId::OWN`, excludes zero and cannot name a controller lease.
     pub(crate) fn own_id(&self) -> LeaseId {
         LeaseId(self.leases.0.fetch_add(1, Ordering::Relaxed) + 1)
     }
@@ -292,7 +238,6 @@ fn keeping<'k, G: Generation>(
     }))
 }
 
-/// Resuming a kept ask sends no frame and starts no new round trip.
 #[cold]
 #[inline(never)]
 fn waiting(link: &Link, kept: Box<KeptAsk>) -> Apart<'_> {
@@ -316,13 +261,10 @@ fn own<'a>(
     }
 }
 
-/// Pace retries without a named delay independently of the ask budget. Leave room for four
-/// more attempts before a turn expires. This also bounds the wait for link credit.
 const ASK_PAUSE: Duration = Duration::from_secs(1);
 
-/// A retained ticket may retry on a new session, on link credit or after a pause.
-/// Use a positive `Busy` delay in microseconds in preference to the default. The ticket's
-/// deadline still wins, including after a late answer that exhausted its wait.
+/// Use a positive `Busy` delay in microseconds in preference to the default; the ticket's deadline
+/// still wins.
 fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Again> {
     match cause? {
         // The session check precedes the budget check. Zero wait cannot retry on reconnect.
@@ -341,17 +283,10 @@ fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Again> 
 
 #[derive(Clone, Copy)]
 enum Names<'n> {
-    /// Empty means no profile.
     Stated(&'n [u8]),
-    /// Resolve a pair's saved number at decode time. The lease carries no name.
     Kept(Option<NonZeroU16>),
 }
 
-/// Local placement sends no controller dispatch. Report each non-encode side's outcome
-/// for its worker's breaker under a host-issued id, best effort. No outcome means no
-/// report. A session must stand at placement and have room at reporting or the report
-/// is dropped uncounted. Skipped asks check here. An `Ended` ask bypasses this function
-/// even after reconnect. See `Placement::tells`.
 #[inline(never)]
 fn decided_itself<'a, G: Generation>(
     engine: &'static InProcess,
@@ -379,9 +314,6 @@ fn decided_itself<'a, G: Generation>(
     answer
 }
 
-/// For a controller ticket following a host ticket, use a number from the host's mint
-/// for local judgment and booking. Under `enforce` the mint already counted `held`, so
-/// count no second answer.
 #[cold]
 #[inline(never)]
 fn decided_counted<'a, G: Generation>(
@@ -405,11 +337,6 @@ fn decided_counted<'a, G: Generation>(
     }
 }
 
-/// A discarded pick already passed admission. Unless this is an engine ticket, clear the
-/// ended ticket and skip local admission, holds and repeat charges, including token settlement.
-/// An engine ticket survives even a pick and keeps its original booking for its turn.
-/// A discarded shed or queue gives no such pass. Judge the request locally, using
-/// [`decided_counted`] when supplied a number for a successor ticket.
 #[inline(always)]
 fn decided_behind<'a, G: Generation>(
     engine: &'static InProcess,
@@ -439,10 +366,6 @@ fn decided_behind<'a, G: Generation>(
 }
 
 /// `Err(None)` means the host skipped the ask by rule, even if the link was unavailable.
-/// No list, items without the three encode lists, invalid keyed columns ([`columns_fit`])
-/// or an oversized stated name skip a first ask. See also [`side_named`] and [`read_by_all`].
-/// Hash the spec's blocks locally because the controller cannot read a borrowed tree.
-/// The frame carries the hashes that fit. `left_out` counts the rest.
 #[inline(always)]
 fn frame<G: Generation>(
     engine: &'static InProcess,
@@ -462,8 +385,7 @@ fn frame<G: Generation>(
         }
         WorkerLists::None => return Err(None),
     };
-    // A decode call ignores items and needs a pair and protocol 2 or later. Older
-    // controllers may predate the call. The link rechecks under the send lock.
+    // A decode call needs a pair and protocol 2 or later; the link rechecks under the send lock.
     let declined = match (decode_of, &request.lists) {
         (Some(_), _) => lists[1].is_none() || !reads_demands(link.welcome().protocol),
         (None, WorkerLists::Encode(three)) => !columns_fit(three, request.encode.as_ref()),
@@ -474,18 +396,12 @@ fn frame<G: Generation>(
         return Err(None);
     }
     let budget_micros = u32::try_from(wait.as_micros()).unwrap_or(u32::MAX);
-    // No open session, zero budget or an unsupported hard demand prevents sending.
-    // Check before making the request. A session opening just after the check misses
-    // this ask. One closing then may force local placement to remake the request.
     let refused = if link.stands() {
         let demands = request.demands;
         Held::sendable_stating(link, budget_micros, demands).err()
     } else {
         Some(DecisionUnavailable::Ended)
     };
-    // Use the local target source. Without a source or matching binding, read no target
-    // header. A lookup fault skips the ask. Send the number as supplied even when neither
-    // side reads it locally. The controller's spec may differ.
     let names = |own: Loaded<'static, '_>| {
         if !own.document.spec.names_target() {
             return Ok(None);
@@ -507,8 +423,6 @@ fn frame<G: Generation>(
         };
         return Err((!by_rule).then_some(cause));
     }
-    // For runtime translation, include encoders only for keyed items. A later decode
-    // needs only its decode list for this check.
     let read_by = match request.demands.runtime {
         0 => HeldRows::AsStated,
         held => {
@@ -535,9 +449,8 @@ fn frame<G: Generation>(
             kept.map_or(&[][..], str::as_bytes)
         }
     };
-    // The link rechecks the name under its send lock. A downgrade below protocol 3
-    // before send strips the name but leaves the computed positions. The controller
-    // interprets that list under its own rule.
+    // The link rechecks the name under its send lock; a downgrade below protocol 3 strips the name
+    // but leaves the computed positions.
     let names_profile = crosses(link, name);
     let named = names(own)?;
     if let (Some((_, taken)), Some(_)) = (named, items) {
@@ -549,16 +462,18 @@ fn frame<G: Generation>(
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {
         budget_micros,
+        asking: Some(link),
         ..Made::new(engine, request, &[])
     };
     let again;
     let mut stated = made.make(spec);
     stated.facts.tried = &rows;
-    // Use the request's binding for both sides when several rules share a model.
-    // If the name cannot cross at this check, compute positions as for an unnamed request.
     let places = &mut stated.facts.ring_positions;
     if names_profile {
-        again = Made::new(engine, request, &[]);
+        again = Made {
+            asking: Some(link),
+            ..Made::new(engine, request, &[])
+        };
         *places = named_places(engine, &document, request, name, &again, places);
     } else if !places.is_empty() {
         let engine = spec.engine();
@@ -594,9 +509,6 @@ fn frame<G: Generation>(
     }
     match decode_of {
         Some(lease) => asked.decode_of = Some(lease.0),
-        // If the binding found by request facts reads the target number for decode under
-        // the deciding profile, ask for both sides together as in local placement. A later
-        // request could select a different binding and lose the named worker.
         None => {
             let found = named.and_then(|(_, found)| found);
             let crossing = names_profile.then_some(name);
@@ -623,11 +535,6 @@ fn crosses(link: &Link, name: &[u8]) -> bool {
     !name.is_empty() && reads_names(link.welcome().protocol)
 }
 
-/// When either side reads the target number, keep an encode request with items local
-/// so the host can hold the pair to that worker. Use `taken` from `target::stated` and
-/// the profile the frame would carry. An override may add or remove a ring's target rule.
-/// Use the current spec for no name, a locked binding or its own profile. A name the
-/// binding cannot accept reads no number here because the controller declines it.
 #[cold]
 #[inline(never)]
 fn side_named(
@@ -645,9 +552,6 @@ fn side_named(
     target::a_side_reads(engine.under(deciding), request, taken)
 }
 
-/// For a binding found by request facts, test decode under the same profile rules as
-/// [`side_named`]. A name the binding cannot take does not suppress a later decode here.
-/// The controller declines such a frame.
 #[cold]
 #[inline(never)]
 fn decode_named(document: &InForce, at: u32, name: Option<&[u8]>) -> bool {
@@ -659,11 +563,6 @@ fn decode_named(document: &InForce, at: u32, name: Option<&[u8]>) -> bool {
     deciding.spec.engine().names_worker_at(at)[1]
 }
 
-/// If the current binding uses the routing value's own position, keep `made` even
-/// for a named request. Controllers across builds read that position by the same rule.
-/// Otherwise keep the current head positions for an ignored or redundant name, or
-/// use `again` for the overriding document's positions. In this path a rejected name
-/// supplies no positions because the controller declines the frame.
 #[cold]
 #[inline(never)]
 fn named_places<'m>(
@@ -683,7 +582,6 @@ fn named_places<'m>(
     if base.key_place_of(profiles) {
         return made;
     }
-    // No frame carries an estimate: the count beside the name is none here.
     match engine
         .named_under(document, request, name)
         .map(|(named, _)| named)
@@ -701,9 +599,8 @@ fn named_places<'m>(
     }
 }
 
-/// One runtime field covers all lists the controller reads. If all lack facts, use the
-/// stated demand. Otherwise every list must supply the same usable number or the ask
-/// could constrain the wrong set of workers.
+/// Every list must lack facts (the stated demand is used) or every list supply the same usable
+/// runtime number, else the ask could constrain the wrong set of workers.
 fn read_by_all<'l, G: Generation>(
     objects: &Objects<G>,
     lists: impl Iterator<Item = LentList<'l>>,
@@ -726,9 +623,6 @@ fn stated_ticket(link: &Link, ticket: Ticket) -> Option<u64> {
     (asked && link.welcome().protocol >= TAKES_TICKETS).then_some(ticket.id)
 }
 
-/// Translate tried workers from host address fingerprints to controller record ids.
-/// Include each such row once across the supplied lists. Omit workers that left the lists
-/// or lack a known record.
 #[inline(always)]
 fn tried_rows<'l, G: Generation>(
     objects: &Objects<G>,
@@ -755,9 +649,6 @@ fn tried_rows<'l, G: Generation>(
     rows
 }
 
-/// Enforce even a veto the local engine could lift. It can decide an initial request
-/// locally if no target holds. Check capacity and room at most once each per test.
-/// With `behind`, prefill was sent. Only class compatibility still concerns that side.
 fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
     let prefill_open =
         || taken(lists.prefill_places, prefill) && !among(lists.prefill_stalled, prefill);
@@ -770,75 +661,61 @@ fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> 
 }
 
 impl<G: Generation> Asked<'_, G> {
-    /// Read the cause before [`Self::place`] consumes the answer. `None` covers asks skipped
-    /// by placement rules and all decisions, including picks later given up. See
-    /// [`Self::place_saying`] for discarded picks and [`DecisionUnavailable`] for link causes.
-    /// A frame budget below one microsecond sends nothing. The session check can report
-    /// `Ended` before the budget check reports `Late`. A placement rule can still take
-    /// precedence over either cause.
+    /// `None` covers asks skipped by placement rules and all decisions, including picks later given
+    /// up.
     #[must_use]
     pub fn unavailable(&self) -> Option<&DecisionUnavailable> {
         let (cause, _) = self.answer.as_ref().err()?;
         cause.as_ref()
     }
 
-    /// Whether a new frame received a readable decision or [`DecisionUnavailable::Busy`]
-    /// within the wait. An unsent frame or a resumed wait gives `None`.
+    /// Whether a new frame received a readable decision or [`DecisionUnavailable::Busy`] within the
+    /// wait; `None` for an unsent frame or a resumed wait.
     #[must_use]
     pub fn heard(&self) -> Option<bool> {
         self.heard
     }
 
-    /// Why the host may place the request, including a skipped ask. An answer gives `None`.
+    /// Why the host may place the request, including a skipped ask; `None` when the controller
+    /// answered.
     #[must_use]
     pub fn by_host(&self) -> Option<ByHost> {
         let (cause, _) = self.answer.as_ref().err()?;
         Some(ByHost::of(cause.as_ref()))
     }
 
-    /// Only a controller shed or queue is a refusal. Check before waiting locally and place
-    /// refusals immediately. They have no dispatch deadline. Except for the keyed encode
-    /// mismatch in [`Self::place`], placement reads no list workers for them and returns
-    /// [`Unplaced::Shed`], [`Unplaced::Queued`] or [`Unplaced::Held`].
+    /// Only a controller shed or queue is a refusal; check before waiting locally and place
+    /// refusals immediately.
     #[must_use]
     pub fn refused(&self) -> bool {
         matches!(&self.answer, Ok((held, _)) if picked(held.decision()).is_err())
     }
 
-    /// Restate the request with current lists. Take the first usable target, best first.
-    /// Check the host's objects for readiness, runtime, route admission and pair constraints.
-    /// All named encoders must qualify for that prefill but bypass the route rule. A route
-    /// panic propagates and abandons the lease. See [`Link::say_breaker_vetoes`] for vetoes.
-    ///
-    /// With a controller lease, report the chosen target at dispatch and each side's end.
-    /// For that lease, placement reports encode dispatch if it names encoders. Keep
-    /// [`Placement::sides`] while [`Placement::owes_events`] holds, even for local completions.
-    /// Use the host's [`Placement::id`] for retries. Controller picks label each profile
-    /// `controller` and state no overlap. The host derives the key under its spec at placement.
-    /// See [`Self::place_saying`] for local fallback after a discarded pick.
-    ///
-    /// # Errors
-    /// [`Unplaced`] includes the following outcomes.
-    /// - The controller can shed or queue the request. If keyed encode facts or classes
-    ///   differ in length from their lists, the host declines regardless of the answer.
-    /// - For a retryable missing answer, the host can keep a controller ticket. Wait with
-    ///   [`InProcess::turn`] and ask again at its turn.
-    /// - A host that holds requests may issue its own ticket for a retryable unanswered
-    ///   first ask in a held band. A ticket that keeps the pending ask has no retry delay.
-    /// - Admission or band-entry caps and closure can cause a shed instead of a host ticket.
-    /// - Local decisions can return the errors of [`InProcess::place`], including when
-    ///   the ask was skipped or a later ask cannot help.
+    /// The non-zero controller session that answered this ask, or `None` when no controller answered.
+    #[must_use]
+    pub fn session(&self) -> Option<u64> {
+        self.answer
+            .as_ref()
+            .ok()
+            .and_then(|(held, _)| held.session())
+    }
+
+    /// Whether the controller shed the request for having no endpoints.
+    #[must_use]
+    pub fn shed_no_endpoints(&self) -> bool {
+        matches!(
+            &self.answer,
+            Ok((held, _))
+                if matches!(held.decision(), Decision::Shed(s) if s.reason == ShedReason::NoEndpoints)
+        )
+    }
+
+    /// Places `request` by the controller's answer, restated against the current lists.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         self.placed(request, &mut None)
     }
 
-    /// [`Self::place`] with a reason only for a discarded pick. The host decides locally
-    /// after giving up the pick, without repeating the controller's admission charges.
-    /// The client measures the lease span from frame creation, ahead of the controller.
-    /// At or past that deadline, abandon the lease (`PastDeadline`) before testing targets.
-    /// Otherwise failure to hold a target, including a keyed encode column mismatch, gives
-    /// `NoTargetHeld` and releases any owed lease as a failed commit. A local placement
-    /// carries the corresponding counter until sent or dropped.
+    /// [`Self::place`], also saying why the controller's pick was given up when it was.
     pub fn place_saying<'a>(
         self,
         request: &PlaceRequest<'a>,
@@ -866,9 +743,6 @@ impl<G: Generation> Asked<'_, G> {
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             Err((cause, first)) => {
-                // On local fallback judge and charge an unanswered request unless an engine
-                // ticket already booked its turn. An unjudged request bypasses holds requiring
-                // reports or signals. Independent send limits still use this host's counts.
                 let engines = |stated: Ticket| tickets::engines(stated.id);
                 // The host may ask a controller without ever reading its specs.
                 engine.asks_a_controller();
@@ -883,9 +757,6 @@ impl<G: Generation> Asked<'_, G> {
                     if let Some(kept) = kept {
                         return Err(Unplaced::Held(kept));
                     }
-                    // The controller may still hold its ticket. On local fallback, release a filed
-                    // controller ticket by name unless close did. Count a host ticket ending here
-                    // as a turn. See `decided_counted` for a successor.
                     if let Some(minted) = engine.asked_decided(stated) {
                         let tells = !matches!(cause, Some(DecisionUnavailable::Ended));
                         let answer =
@@ -907,14 +778,11 @@ impl<G: Generation> Asked<'_, G> {
                 return engine.marked(Some(ByHost::of(cause.as_ref())), answer);
             }
         };
-        // Preserve the controller's `count-only` amount in the supplied cell even for a
-        // discarded decision. A ticket retry incurs no new charge and states no amount.
         if let Some(amount) = held.would_refuse() {
             request.would_refuse(amount);
         }
-        // A non-queue answer can bypass the controller's ticket check, so release a
-        // filed controller ticket by name even then. A ticket already removed is harmless.
-        // Engine tickets belong to a separate file and survive this step.
+        // A non-queue answer can bypass the controller's ticket check, so release a filed
+        // controller ticket by name even then.
         let mut counted = None;
         if let Some(stated) = request.ticket {
             if !matches!(held.decision(), Decision::Queue(_)) {
@@ -967,8 +835,7 @@ impl<G: Generation> Asked<'_, G> {
                 let now = read.map_or_else(Instant::now, |(_, now)| now);
                 held.released(ReleaseReason::CommitFailed, now);
             }
-            // Nobody waits on either ticket. Let the file end both without a second
-            // release from `Unfiled`.
+            // Let the file end both tickets without a second release from `Unfiled`.
             if let Decision::Queue(queue) = held.decision() {
                 if let Some(guard) = &mut unfiled {
                     guard.taken();
@@ -987,9 +854,6 @@ impl<G: Generation> Asked<'_, G> {
         };
         request.note_lifted(lifted);
         placement.encoders = encoders;
-        // Items leave before the pair. Only an encode dispatch received in time keeps
-        // the pair's lease alive during encoding. A late encode frame leaves the pair
-        // subject to late dispatch accounting. Drop still releases an unsent lease.
         let sends_items = !placement.encoders.workers().is_empty();
         if let Some((_, now)) = read.filter(|_| sends_items) {
             placement.encode_out(now);
@@ -1010,10 +874,8 @@ impl<G: Generation> Asked<'_, G> {
     }
 }
 
-/// Consume a decode answer once with `decode_placed` on the placement or side that
-/// called `decode_asked`. A lease mismatch refuses the call and drops the answer.
-/// Dropping an unplaced pick releases the issued decode side by name. The original
-/// decode can then be sent without reporting it.
+/// Consume a decode answer once with `decode_placed` on the placement or side that called
+/// `decode_asked`.
 #[must_use = "a decode call's answer is placed by `decode_placed`: one dropped gives the side up"]
 pub struct DecodeAsked<'k, G> {
     objects: &'k Objects<G>,
@@ -1055,10 +917,8 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
         }
     }
 
-    /// Under the placement lock, check the turn and prepare any controller frame using
-    /// the pair's lease and any saved profile number. The frame omits encode items.
-    /// Local placements defer to their engine in the second half. An out-of-turn controller
-    /// call sends nothing and keeps the refusal.
+    /// Under the placement lock, check the turn and prepare any controller frame using the pair's
+    /// lease and any saved profile number.
     pub(crate) fn of(
         held: Option<&mut Held>,
         objects: &'k Objects<G>,
@@ -1073,7 +933,6 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
             Ok(call) => call,
             Err(refused) => return Self::refused(objects, Some(refused)),
         };
-        // If no frame can be made, the first decision's decode stands.
         let names = Names::Kept(named);
         let ask = frame(engine, &link, objects, request, wait, Some(lease), names).ok();
         let answer = ask.is_none().then_some(DecodeAnswer::NotSent);
@@ -1113,8 +972,6 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
     }
 }
 
-/// Pair the decode with the actual prefill object sent. With a link, [`sends`] can
-/// report a breaker veto just as on the first ask.
 fn decode_holds<G: Generation>(
     objects: &Objects<G>,
     link: Option<&Link>,
@@ -1141,10 +998,6 @@ fn decode_holds<G: Generation>(
 }
 
 impl<G: Generation> DecodeAsked<'_, G> {
-    /// Only the guard writes `gave_up`, for a pick returned in turn. Controller leases
-    /// count the request, so a controller decode returns no routing key. Local placement
-    /// passes `counted` to `Placement::decode_taken` and returns a cleartext key only
-    /// when the decode's session differs from the pair's first one.
     pub(crate) fn placed<'k>(
         mut self,
         placement: &mut Placement<'_>,
@@ -1157,7 +1010,6 @@ impl<G: Generation> DecodeAsked<'_, G> {
             return match self.refused {
                 Some(out_of_turn) => Err(refused(out_of_turn)),
                 None => {
-                    // Refresh the row for local reports. `Placement::decode_again` skips this.
                     let (decode, key) = placement.decode_taken(request, counted)?;
                     let decode = Arc::clone(decode);
                     placement.tells_decode(|| self.objects.row_standing(&decode));

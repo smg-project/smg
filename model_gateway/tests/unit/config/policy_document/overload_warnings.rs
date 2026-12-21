@@ -1,5 +1,3 @@
-//! The warnings a start gives of a supplied spec's overload blocks.
-
 use smg_grand_central::document::{BindingSpec, OverloadSpec, PolicySpec};
 
 use super::{PolicyConfig, RouterConfig};
@@ -17,7 +15,6 @@ fn warned(config: &RouterConfig, text: &str) -> Vec<String> {
     lines.filter(|line| line.contains(text)).collect()
 }
 
-/// A gateway that runs `document` alone.
 fn supplied(document: PolicySpec) -> RouterConfig {
     RouterConfig {
         grand_central: true,

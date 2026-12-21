@@ -1,8 +1,3 @@
-//! The gateway's cases over the worker crate's KV event collector: the
-//! monitor's subscriptions through the gateway's own client and the generated
-//! service to the rounds, and from them into the index. They read the
-//! gateway beside the collector, so they stay with the gateway.
-
 use std::{
     net::SocketAddr,
     pin::Pin,
@@ -24,14 +19,22 @@ use smg_grpc_client::{
         token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
     },
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 use tonic::{transport::Server, Request, Response, Status};
 
 use super::*;
 use crate::routers::grpc::{backend_client::BasicWorkerBuilder, test_engine::serve_on_loopback};
 
-/// The second subscribe call a scheduler noted, by which the first call's
-/// stream was drained to its end.
+impl KvEventMonitor {
+    pub(crate) async fn slot_ids_for_test(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
+        self.collector.slot_ids(worker_url).await
+    }
+
+    pub(crate) async fn hold_reservation(&self, worker_url: &str) -> watch::Sender<()> {
+        self.collector.hold_reservation(worker_url).await
+    }
+}
+
 async fn second_request(
     seen: &Mutex<Vec<common::SubscribeKvEventsRequest>>,
 ) -> common::SubscribeKvEventsRequest {
@@ -48,7 +51,6 @@ async fn second_request(
     }
 }
 
-/// The index the monitor keeps for `worker`'s model.
 fn index_of(monitor: &KvEventMonitor, worker: &Arc<dyn Worker>) -> Arc<KvIndex> {
     monitor
         .get_indexer(worker.model_id())
@@ -56,7 +58,6 @@ fn index_of(monitor: &KvEventMonitor, worker: &Arc<dyn Worker>) -> Arc<KvIndex> 
         .expect("the worker's model has its index")
 }
 
-/// One batch of stored events, one block per event, `(hash, block_size)` each.
 fn stored_batch(blocks: &[(i64, usize)]) -> KvEventBatch {
     KvEventBatch {
         sequence_number: 1,
@@ -86,13 +87,10 @@ fn learned(sizes: &DashMap<String, KvBlockSize>) -> Option<usize> {
 #[test]
 fn a_partial_entry_never_sets_the_block_size_below_the_full_block() {
     let sizes: DashMap<String, KvBlockSize> = DashMap::new();
-    // The engine's first batch names a partial entry before a full block.
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(1, 64), (2, 128)]));
     assert_eq!(learned(&sizes), Some(128));
-    // A partial entry on its own never lowers the size.
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(3, 64)]));
     assert_eq!(learned(&sizes), Some(128));
-    // A larger block raises it.
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(4, 256)]));
     assert_eq!(learned(&sizes), Some(256));
 }
@@ -115,26 +113,20 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
             from_events: true,
         })
     );
-    // Empty blocks and batches without stores change nothing.
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(2, 0)]));
     KvEventMonitor::learn_block_size(&sizes, "m", &KvEventBatch::default());
     assert_eq!(learned(&sizes), Some(128));
 }
 
-/// What the test scheduler's `SubscribeKvEvents` does.
 enum Subscribe {
-    /// Accepts the call and never answers it, as an engine still
-    /// starting behind an open port does.
     Hang,
-    /// Answers `UNIMPLEMENTED`, as a backend whose KV event publisher is
-    /// off does.
     Unimplemented,
-    /// Notes the request, then never answers it, like `Hang`.
     RecordRequest(Arc<Mutex<Option<common::SubscribeKvEventsRequest>>>),
-    /// Notes each request; answers the first at once with a stream that
-    /// yields the script's items, then ends, and never answers a later one,
-    /// like `Hang`.
     Once(
+        Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
+        Vec<Result<KvEventBatch, Status>>,
+    ),
+    StreamOpen(
         Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
         Vec<Result<KvEventBatch, Status>>,
     ),
@@ -217,6 +209,13 @@ impl TokenSpeedScheduler for TestScheduler {
                     std::future::pending().await
                 }
             }
+            Subscribe::StreamOpen(seen, script) => {
+                seen.lock().unwrap().push(request.into_inner());
+                use futures::StreamExt as _;
+                Ok(Response::new(Box::pin(
+                    futures::stream::iter(script.clone()).chain(futures::stream::pending()),
+                )))
+            }
         }
     }
 
@@ -263,7 +262,6 @@ fn grpc_worker(addr: SocketAddr) -> Arc<dyn Worker> {
     )
 }
 
-/// A rank worker of a data-parallel engine at `addr`: rank `rank` of `size`.
 fn rank_worker(addr: SocketAddr, rank: usize, size: usize) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(format!("grpc://{addr}"))
@@ -279,16 +277,12 @@ fn rank_worker(addr: SocketAddr, rank: usize, size: usize) -> Arc<dyn Worker> {
     )
 }
 
-/// The test scheduler served on a loopback port bound before it is
-/// handed out, as its address and its server task.
 async fn serve(behaviour: Subscribe) -> (SocketAddr, JoinHandle<()>) {
     let router =
         Server::builder().add_service(TokenSpeedSchedulerServer::new(TestScheduler(behaviour)));
     serve_on_loopback(router).await
 }
 
-/// A loads-only subscription asks the servicer for its records alone,
-/// from the subscription on, and creates no index for the model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_loads_only_subscription_asks_for_records_alone_and_keeps_no_index() {
     let seen = Arc::new(Mutex::new(None));
@@ -326,16 +320,8 @@ async fn a_loads_only_subscription_asks_for_records_alone_and_keeps_no_index() {
     server.abort();
 }
 
-/// A data-parallel engine's stream names every rank's batches; a
-/// rank worker indexes its rank's and the unranked ones, never another
-/// rank's, so its overlap is its own cache, while every rank's batch
-/// moves its cursor, so the resubscribe cursor is the unpinned worker's.
-/// An unexpanded worker indexes them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rank_worker_indexes_its_ranks_batches_only() {
-    // Three blocks of distinct content (the chain index is keyed by the
-    // tokens, not the engine's hash), numbered per admission cursor: a
-    // batch that names no rank runs on rank 0's cursor.
     let ranked = |hash: i64, first_token: u32, sequence_number: u64, dp_rank: Option<i32>| {
         let mut batch = stored_batch(&[(hash, 16)]);
         if let Some(kv_cache_event::Data::Stored(stored)) = batch.events[0].data.as_mut() {
@@ -363,8 +349,6 @@ async fn a_rank_worker_indexes_its_ranks_batches_only() {
         monitor
             .on_worker_added(&worker, SubscriptionKind::Events)
             .await;
-        // The subscription asks again once it has drained the stream to its
-        // end, from rank 0's cursor.
         let resumed = second_request(&seen).await;
         let indexer = index_of(&monitor, &worker);
         let worker_id = indexer.intern_worker(worker.url()).unwrap();
@@ -382,9 +366,6 @@ async fn a_rank_worker_indexes_its_ranks_batches_only() {
     }
 }
 
-/// A subscribe call that never answers, retried at every contact with
-/// the worker, must still see the worker's removal: with no shutdown arm
-/// on the call the task lived on and `on_worker_removed` never returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removal_ends_a_subscribe_call_that_never_answers() {
     let (addr, server) = serve(Subscribe::Hang).await;
@@ -394,10 +375,8 @@ async fn removal_ends_a_subscribe_call_that_never_answers() {
     monitor
         .on_worker_added(&worker, SubscriptionKind::Events)
         .await;
-    // Let the task connect and park in the subscribe call.
+    // Let the task park in the subscribe call; the pinger then restarts it inside its 2 s deadline.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // The worker keeps being heard from on other paths; every contact
-    // retries the parked call well inside its deadline.
     let pinger = {
         let worker = Arc::clone(&worker);
         #[expect(
@@ -423,10 +402,6 @@ async fn removal_ends_a_subscribe_call_that_never_answers() {
     server.abort();
 }
 
-/// The subscription asks the servicer for load records before the
-/// publisher's first batch: this gateway admits a `load_only` batch to
-/// no cursor, and the silence of an engine frozen on the first request
-/// it ever receives reaches the wedge rule through no other record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_subscription_asks_for_load_records_before_the_first_batch() {
     let seen = Arc::new(Mutex::new(None));
@@ -458,12 +433,6 @@ async fn the_subscription_asks_for_load_records_before_the_first_batch() {
     server.abort();
 }
 
-/// A backend that serves no KV events (an engine whose publisher is off)
-/// leaves one WARN line, which names the model, carries the servicer's
-/// own reason and says that the model reaches the approximate tree only
-/// when no worker of it publishes; the worker carries a gauge from the
-/// answer until it leaves. Its removal finds the task ended and frees the
-/// slot itself, with the index of the model's last events subscription.
 #[test]
 fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
     use crate::observability::logging::test_support::every_line;
@@ -519,10 +488,6 @@ fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
                 Some(1.0),
                 "the answer raises the gauge"
             );
-            // The WARN line itself names the model, carries the servicer's
-            // reason and says when the model reaches the tree; the
-            // subscription's start line names the model too, so the
-            // checks are scoped to the refusal's line.
             logs.assert(|lines: &[&str]| {
                 let line = lines
                     .iter()
@@ -551,9 +516,6 @@ fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
                 Some(0.0),
                 "the worker's removal lowers it"
             );
-            // The task had ended at the engine's answer, before the removal
-            // began: the removal itself frees the slot and drops the index
-            // of the model's last events subscription.
             assert_eq!(
                 monitor.slot_ids(worker.url()).await,
                 (None, None),
@@ -568,9 +530,6 @@ fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
     });
 }
 
-/// A worker whose connection is not the gateway's client carries no
-/// event stream: its subscription is refused as unimplemented, the
-/// worker's gauge rises, and no second connect is asked for.
 #[test]
 fn a_connection_that_is_not_the_gateways_client_carries_no_event_stream() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -619,8 +578,6 @@ fn a_connection_that_is_not_the_gateways_client_carries_no_event_stream() {
             }
             assert_eq!(gauge(), Some(1.0), "the refusal raises the gauge");
             assert_eq!(connector.connects(), 1, "no second connect");
-            // The connect count cannot tell a second subscription over the
-            // kept handle from an end: the loop's own task says it ended.
             let mut ended = false;
             for _ in 0..500 {
                 ended = monitor.task_ended(worker.url()).await;
@@ -654,3 +611,216 @@ async fn a_removed_workers_blocks_leave_the_index_off_the_runtime() {
     assert_eq!(indexer.current_size(), 0);
     server.abort();
 }
+
+type Requests = Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>;
+
+/// A worker of `model` behind a scheduler that answers every subscribe call
+/// with a stream that stays open, with the calls that scheduler noted.
+async fn served_worker(model: &str) -> (Arc<dyn Worker>, Requests, JoinHandle<()>) {
+    let seen = Requests::default();
+    let (addr, server) = serve(Subscribe::StreamOpen(Arc::clone(&seen), Vec::new())).await;
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(model))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    (Arc::new(worker), seen, server)
+}
+
+async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !holds() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A worker that a full index refused is interned once the row of another
+/// worker of its model frees, one refused worker for each freed row, and asks
+/// its engine for events from then on. The other keeps its loads-only stream
+/// until a row is its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_refused_by_a_full_index_is_interned_once_a_row_frees() {
+    const MODEL: &str = "crowded-model";
+    let monitor = KvEventMonitor::new();
+    let mut holders = Vec::new();
+    for _ in 0..2 {
+        let (worker, _, server) = served_worker(MODEL).await;
+        monitor
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        holders.push((worker, server));
+    }
+    until("both holders have their rows", || {
+        monitor.get_indexer(MODEL).is_some_and(|index| {
+            holders
+                .iter()
+                .all(|(worker, _)| index.worker_id(worker.url()).is_some())
+        })
+    })
+    .await;
+    let index = monitor.get_indexer(MODEL).expect("the model's index");
+    let mut filled = 0;
+    while index
+        .intern_worker(&format!("grpc://filler:{filled}"))
+        .is_ok()
+    {
+        filled += 1;
+    }
+    assert_eq!(filled, 1022, "the holders have the other two rows");
+
+    let mut refused = Vec::new();
+    for _ in 0..2 {
+        let (worker, seen, server) = served_worker(MODEL).await;
+        monitor
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        refused.push((worker, seen, server));
+    }
+    let asked = |nth: usize| -> Vec<bool> {
+        let seen = refused[nth].1.lock().unwrap();
+        seen.iter().map(|request| request.loads_only).collect()
+    };
+    let interned = |nth: usize| index.worker_id(refused[nth].0.url()).is_some();
+    until("each refused worker streams its loads alone", || {
+        asked(0) == [true] && asked(1) == [true]
+    })
+    .await;
+
+    monitor.on_worker_removed(holders[0].0.url()).await;
+    until("a refused worker takes the freed row", || {
+        interned(0) || interned(1)
+    })
+    .await;
+    let (first, second) = if interned(0) { (0, 1) } else { (1, 0) };
+    until("the interned worker asks its engine for events", || {
+        asked(first) == [true, false]
+    })
+    .await;
+    assert!(!interned(second), "one freed row takes one worker");
+
+    monitor.on_worker_removed(holders[1].0.url()).await;
+    until("the other worker takes the second freed row", || {
+        interned(second)
+    })
+    .await;
+    until("it asks its engine a second time", || {
+        asked(second).len() == 2
+    })
+    .await;
+    assert_eq!(
+        asked(second),
+        [true, false],
+        "it kept its loads stream through the first freed row"
+    );
+
+    for (worker, _, server) in &refused {
+        monitor.on_worker_removed(worker.url()).await;
+        server.abort();
+    }
+    for (_, server) in &holders {
+        server.abort();
+    }
+}
+
+/// When a model's chain KV index has exhausted its worker capacity, an added
+/// worker records `intern_failed` and still falls back to a `loads_only` stream
+/// so pushed load reports reach `WorkerMonitor`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exhausted_kv_index_falls_back_to_a_loads_only_stream() {
+    use smg_worker::test_support::{LoadReaders, WorkerMonitor, WorkerRegistry};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let load_batch = KvEventBatch {
+        dp_rank: Some(0),
+        load: Some(common::EngineLoad {
+            running_requests: 7,
+            load_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (addr, server) = serve(Subscribe::StreamOpen(
+        Arc::clone(&seen),
+        vec![Ok(load_batch)],
+    ))
+    .await;
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("full-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    let worker_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        60,
+        false,
+        false,
+    ));
+    let mut loads = worker_monitor.subscribe();
+
+    let monitor = KvEventMonitor::new();
+    monitor.set_load_sink(&worker_monitor);
+    monitor.set_worker_registry(&registry);
+
+    let full_index = Arc::new(KvIndex::chain());
+    for i in 0..1024 {
+        full_index
+            .intern_worker(&format!("grpc://filled:{i}"))
+            .expect("within chain index worker cap");
+    }
+    assert!(
+        full_index.intern_worker("grpc://probe:0").is_err(),
+        "index is at capacity"
+    );
+    monitor
+        .indexers
+        .insert("full-model".to_string(), Arc::clone(&full_index));
+
+    monitor
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+
+    let worker_url = worker.url().to_string();
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(2),
+        loads.wait_for(|snapshot| snapshot.get(&worker_url).is_some()),
+    )
+    .await
+    .expect("loads-only fallback pushes a load report when the index is full")
+    .expect("watch channel stays open")
+    .clone();
+    let report = snapshot.get(&worker_url).expect("worker report present");
+    assert_eq!(report.loads.len(), 1);
+    assert_eq!(report.loads[0].num_running_reqs, 7);
+    assert!(
+        full_index.worker_id(&worker_url).is_none(),
+        "overflow worker is not interned"
+    );
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "one loads-only stream opened");
+    assert!(requests[0].loads_only, "{requests:?}");
+
+    monitor.on_worker_removed(&worker_url).await;
+    server.abort();
+}
+
+#[path = "mixed_fleet_recovery.rs"]
+mod mixed_fleet_recovery;

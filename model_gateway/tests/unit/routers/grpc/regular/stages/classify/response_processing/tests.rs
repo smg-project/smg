@@ -5,11 +5,9 @@ fn test_softmax_basic() {
     let logits = vec![1.0, 2.0, 3.0];
     let probs = ClassifyResponseProcessingStage::softmax(&logits);
 
-    // Probabilities should sum to 1
     let sum: f32 = probs.iter().sum();
     assert!((sum - 1.0).abs() < 1e-6);
 
-    // Highest logit should have highest probability
     assert!(probs[2] > probs[1]);
     assert!(probs[1] > probs[0]);
 }
@@ -50,21 +48,17 @@ fn test_argmax() {
 
 #[test]
 fn test_argmax_tie_takes_the_first_class() {
-    // Equal logits give equal probabilities: the first tied class wins.
     let probs = ClassifyResponseProcessingStage::softmax(&[0.5, 3.0, 3.0]);
     assert_eq!(ClassifyResponseProcessingStage::argmax(&probs), 1);
 }
 
 #[test]
 fn test_argmax_uniform_takes_the_first_class() {
-    // The uniform answer `softmax` gives for a zero sum.
     assert_eq!(ClassifyResponseProcessingStage::argmax(&[0.25; 4]), 0);
 }
 
 #[test]
 fn test_argmax_nan_row_takes_the_first_class() {
-    // A NaN logit makes every probability NaN: no class is greater than
-    // another, so the row reads its first class.
     let probs = ClassifyResponseProcessingStage::softmax(&[1.0, f32::NAN, 0.5]);
     assert!(probs.iter().all(|p| p.is_nan()));
     assert_eq!(ClassifyResponseProcessingStage::argmax(&probs), 0);
@@ -101,7 +95,6 @@ fn test_get_label_without_mapping() {
         ClassifyResponseProcessingStage::get_label(Some(&id2label), 5),
         "LABEL_5"
     );
-    // No worker / no primary card
     assert_eq!(
         ClassifyResponseProcessingStage::get_label(None, 0),
         "LABEL_0"

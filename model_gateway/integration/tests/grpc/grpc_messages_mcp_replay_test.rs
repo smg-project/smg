@@ -1,8 +1,3 @@
-//! A Messages request that replays an MCP exchange (`mcp_tool_use`,
-//! `mcp_tool_result`) is refused on an engine route by name, before any
-//! engine call (`routers/grpc/utils/message_utils.rs`): the engine runs no
-//! MCP loop, and a silent drop would answer without the call.
-
 use std::sync::Arc;
 
 use axum::{body::to_bytes, http::StatusCode};
@@ -30,8 +25,6 @@ struct IdleEngine;
 #[tonic::async_trait]
 impl VllmAnswers for IdleEngine {}
 
-/// A gRPC router over one [`IdleEngine`] serving [`MODEL`] with the mock
-/// tokenizer.
 async fn router() -> Box<dyn RouterTrait> {
     let port = serve_engine(IdleEngine.into_server()).await;
     let worker = grpc_worker(
@@ -55,8 +48,6 @@ async fn router() -> Box<dyn RouterTrait> {
     grpc_router(&app_context, vec![Arc::new(worker)]).await
 }
 
-/// The exchange in the assistant turn, as the public API answers one under
-/// the MCP beta: refused as a 400 naming the block and its place.
 #[tokio::test]
 async fn a_replayed_mcp_exchange_is_refused_before_the_engine() {
     let router = router().await;

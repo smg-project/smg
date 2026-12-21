@@ -1,5 +1,3 @@
-//! Grand Central pair routing through the gateway's engine startup and HTTP dispatch.
-
 use std::sync::{atomic::AtomicBool, Mutex, PoisonError};
 
 use smg_grand_central::{
@@ -26,7 +24,6 @@ fn pair_router_under(stages: &StageRegistry, decode: DecodePick) -> (PDRouter, W
     pair_router_with(stages, decode, None)
 }
 
-/// For a canary, [`pair_document`] takes a profile name and JSON with `percent` or `tenants`.
 fn pair_router_with(
     stages: &StageRegistry,
     decode: DecodePick,
@@ -45,10 +42,6 @@ fn pair_router_beside(
     pair_router_started(&pair_config(document, false), stages)
 }
 
-/// [`STAGE`] is the sole scorer for the binding's decode profile unless a canary is supplied.
-/// Then only the canary uses it and the binding keeps its stock profile.
-/// `decode` controls whether to pick the decode with or after prefill.
-/// `beside_a_match` prepends a long-prompt binding that shares the canary, if any.
 fn pair_document(
     decode: DecodePick,
     canary: Option<(&str, Value)>,
@@ -95,7 +88,6 @@ fn pair_config(document: PolicySpec, scheduler: bool) -> RouterConfig {
     }
 }
 
-/// The engine reads load from the returned monitor.
 fn pair_router_started(config: &RouterConfig, stages: &StageRegistry) -> (PDRouter, WorkerMonitor) {
     let router = create_test_pd_router();
     let monitor = WorkerMonitor::new(
@@ -121,8 +113,6 @@ fn table_with(scorer: impl Fn() -> Box<dyn Scorer> + Send + Sync + 'static) -> S
     stages.scorer(STAGE, scorer).expect("a free name");
     stages
 }
-
-// ---- the rank on the wire ------------------------------------------------------------------
 
 const RANKS: usize = 4;
 
@@ -152,8 +142,6 @@ impl Scorer for WantsRank {
     }
 }
 
-/// Startup rejects the rank scheduler with a supplied spec. Consecutive repeats rule out
-/// round-robin selection across the ranks at one address.
 #[tokio::test]
 async fn the_decode_sides_rank_on_the_wire_is_the_picked_rows_own() {
     let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
@@ -197,10 +185,8 @@ async fn the_decode_sides_rank_on_the_wire_is_the_picked_rows_own() {
     }
 }
 
-/// Rank headers in request order, including absent headers.
 type Ranks = Arc<Mutex<Vec<Option<String>>>>;
 
-/// `then` runs after recording the rank and before returning the chat response.
 async fn spawn_noting_rank(then: impl Fn() + Clone + Send + Sync + 'static) -> (String, Ranks) {
     let ranks = Ranks::default();
     let log = Arc::clone(&ranks);
@@ -225,7 +211,6 @@ fn noted(ranks: &Ranks) -> Vec<Option<String>> {
     std::mem::take(&mut *ranks.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// For these vLLM rows the router sends prefill first, allowing a later `AfterPrefill` pick.
 fn sequential_row(
     url: &str,
     worker_type: WorkerType,
@@ -264,7 +249,6 @@ async fn one_chat(router: &PDRouter) {
     drop(body.expect("the decode's answer"));
 }
 
-/// Either decode engine may receive the request. The prefill rank belongs to its own engine.
 #[tokio::test]
 async fn a_pair_sent_prefill_first_names_the_picked_rows_rank() {
     let (prefill_url, to_prefill) = spawn_noting_rank(|| ()).await;
@@ -300,7 +284,6 @@ async fn a_pair_sent_prefill_first_names_the_picked_rows_rank() {
     }
 }
 
-/// Changing the preferred rank as prefill answers distinguishes the two picks.
 #[tokio::test]
 async fn a_decode_that_moved_is_sent_the_rank_of_the_row_it_moved_to() {
     let wanted = Arc::new(AtomicUsize::new(0));
@@ -328,10 +311,6 @@ async fn a_decode_that_moved_is_sent_the_rank_of_the_row_it_moved_to() {
     assert_eq!(noted(&to_prefill), [None]);
 }
 
-// ---- which attempt asks its decode again ---------------------------------------------------
-
-/// On the prefill-first path, classic policies never ask for a second decode pick.
-/// Even with Grand Central, MoRI-IO fixes the decode because the prefill already knows its peer.
 #[tokio::test]
 async fn an_attempt_asks_again_the_decode_the_engine_placed_and_no_other() {
     let rows = |router: &PDRouter| {
@@ -380,10 +359,6 @@ async fn an_attempt_asks_again_the_decode_the_engine_placed_and_no_other() {
     );
 }
 
-// ---- a decode decided behind its prefill ---------------------------------------------------
-
-/// Scorer and server events in order. One decision may call its scorer more than once.
-/// Read and drop the full response before checking for decode completion.
 type Said = Arc<Mutex<Vec<String>>>;
 
 fn say(said: &Said, word: impl Into<String>) {
@@ -391,8 +366,6 @@ fn say(said: &Said, word: impl Into<String>) {
     said.push(word.into());
 }
 
-/// Subscribing to lease events makes the engine lease each pick. The scorer prefers `first`
-/// until the prefill answers, then `later`.
 #[derive(Debug)]
 struct Hears {
     said: Said,
@@ -435,7 +408,6 @@ impl Scorer for Hears {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        // Collapse consecutive scores, keeping every lease event.
         let asked_last = {
             let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
             said.last().is_some_and(|word| word == "scored")
@@ -459,7 +431,6 @@ impl Scorer for Hears {
     }
 }
 
-/// When given `answered`, the prefill sets it as it replies so [`Hears`] can change its ranking.
 async fn spawn_saying(
     said: &Said,
     word: &'static str,
@@ -486,7 +457,6 @@ async fn said_of_one_chat(
     said_of_one_chat_as("test-tenant", started).await
 }
 
-/// [`Hears`] and all three servers share one log so their events can be checked in order.
 async fn said_of_one_chat_as(
     tenant: &str,
     started: impl FnOnce(StageRegistry) -> (PDRouter, WorkerMonitor),
@@ -560,8 +530,6 @@ async fn said_of_one_chat_as(
     heard.clone()
 }
 
-/// Here the same profile scores both picks. `AfterPrefill` leases only the prefill at first.
-/// Prefill completion falls between decode issue and dispatch. Neither side gets a release event.
 const DECIDED_TWICE: [&str; 10] = [
     "scored",
     "issued Prefill",
@@ -583,8 +551,6 @@ async fn a_decode_decided_behind_its_prefill_is_heard_behind_the_prefills_answer
 
 const NEXT: &str = "next-d";
 
-/// Startup rejects the pair canary at its path unless the host promises to pass the first
-/// decision to the later pick. Without it that pick would use the binding's own profile.
 #[test]
 fn a_pair_its_canary_takes_is_the_canarys_at_both_decisions() {
     let started = |stages: StageRegistry| {
@@ -614,7 +580,6 @@ fn a_pair_its_canary_takes_is_the_canarys_at_both_decisions() {
     );
 }
 
-/// `stage_table` declares tenant support. The route must pass the same tenant at both decisions.
 #[tokio::test]
 async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
     let started = |stages: StageRegistry| {
@@ -661,7 +626,6 @@ async fn a_pairs_canary_beside_two_decode_profiles_is_the_canarys_at_both_decisi
     assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
 }
 
-/// Only the chat binding's canary uses [`STAGE`], so the log distinguishes the two canaries.
 #[tokio::test]
 async fn a_canarys_pair_is_asked_again_by_the_canary_of_its_own_binding() {
     let started = |stages: StageRegistry| {
@@ -681,10 +645,6 @@ async fn a_canarys_pair_is_asked_again_by_the_canary_of_its_own_binding() {
     assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
 }
 
-// ---- the ask keeps the shape the two sides were built for ----------------------------------
-
-/// The prefill reports no transport, so the pair index allows both decodes. The second pick
-/// must exclude MoRI-IO because it would wait for a transfer the prefill never set up.
 #[tokio::test]
 async fn a_decode_asked_again_does_not_move_to_a_moriio_engine() {
     let said = Said::default();
@@ -763,8 +723,6 @@ async fn a_decode_asked_again_does_not_move_to_a_moriio_engine() {
     );
 }
 
-// ---- the request's output limit ------------------------------------------------------------
-
 #[derive(Debug)]
 struct NotesLimit(Said);
 
@@ -788,8 +746,6 @@ impl Scorer for NotesLimit {
     }
 }
 
-/// Each attempt reads the output limit from the leased body and retains it for the later pick.
-/// With prefill admission, selection reads it once per pass under the admission lock.
 #[tokio::test]
 async fn the_engine_reads_the_output_limit_a_pair_request_states() {
     for admission in [false, true] {
@@ -835,8 +791,6 @@ async fn the_engine_reads_the_output_limit_a_pair_request_states() {
     }
 }
 
-/// Servers sharing `refuses` return one 500 between them when the flag is set.
-/// Each attempt's log runs from the first decision through `a decode is asked`.
 async fn spawn_decode_refusing_once(said: &Said, refuses: &Arc<AtomicBool>) -> String {
     let (said, refuses) = (Arc::clone(said), Arc::clone(refuses));
     spawn_stub(axum::Router::new().fallback(axum::routing::any(move || {
@@ -903,9 +857,6 @@ async fn the_engine_reads_the_output_limit_a_retried_attempt_states() {
     }
 }
 
-// ---- a limit in `enforce` ------------------------------------------------------------------
-
-/// Count arrivals before waiting so the test can observe a prefill holding its slot.
 async fn spawn_prefill_behind(
     gate: &Arc<tokio::sync::Semaphore>,
     asked: &Arc<AtomicUsize>,
@@ -925,7 +876,6 @@ async fn spawn_prefill_behind(
     .await
 }
 
-/// The prefill has one active slot and one queue slot.
 fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
@@ -939,8 +889,6 @@ fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
     (router, monitor, admission)
 }
 
-/// The second chat spends the last unit on arrival. When its slot opens, `asked_again` keeps
-/// its own charge from causing a refusal.
 #[tokio::test]
 async fn a_chat_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let (router, _monitor, admission) = pair_router_limiting();
@@ -986,8 +934,6 @@ async fn a_chat_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     assert!(late.headers().contains_key(RETRY_AFTER));
 }
 
-// ---- the request's caller ------------------------------------------------------------------
-
 const PROFILES: [&str; 3] = ["own", "high", "rest"];
 
 #[derive(Debug)]
@@ -1007,9 +953,6 @@ impl Scorer for SaysProfile {
     }
 }
 
-/// With the priority scheduler on, each prefill scorer logs its profile name. [`OWN_TENANT`]
-/// gets `own` at any priority. Other tenants get `high` above `default` (`interactive` or higher)
-/// and `rest` otherwise. The wildcard lets every tenant request up to priority 200.
 async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
@@ -1089,7 +1032,6 @@ fn profiles_of(words: &[String]) -> Vec<&str> {
     profiles
 }
 
-/// Rerank still supplies the caller even though it charges no tenant.
 #[tokio::test]
 async fn a_pair_is_decided_by_the_binding_its_caller_names() {
     let said = Said::default();
@@ -1122,7 +1064,6 @@ async fn a_pair_is_decided_by_the_binding_its_caller_names() {
     assert_eq!(profiles_of(&said_since(&said)), ["own"]);
 }
 
-/// Each attempt must read the caller again.
 #[tokio::test]
 async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
     let said = Said::default();
@@ -1145,10 +1086,6 @@ async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-// ---- a pair refused ahead of its prefill's send --------------------------------------------
-
-/// Only the decode uses MoRI-IO, so the pair fails before either send. Release the prefill load
-/// taken at selection and all issued leases (prefill only with `AfterPrefill`, both by default).
 #[tokio::test]
 async fn a_pair_refused_ahead_of_its_prefills_send_is_heard_as_a_release() {
     for (decode_pick, told) in [
@@ -1230,10 +1167,6 @@ async fn a_pair_refused_ahead_of_its_prefills_send_is_heard_as_a_release() {
     }
 }
 
-// ---- a fan-out that sends no prefill -------------------------------------------------------
-
-/// One handoff serves one answer, so this prefill-first route drops prefill load for `n > 1`.
-/// The release event precedes decode dispatch by default and follows it with `AfterPrefill`.
 #[tokio::test]
 async fn a_fan_out_that_sends_no_prefill_is_heard_as_its_release_and_its_decode() {
     for (decode_pick, told) in [

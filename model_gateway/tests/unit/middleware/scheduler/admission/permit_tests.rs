@@ -1,5 +1,3 @@
-//! The scheduler's permit on the edge's one body wrapper: TTFT on the
-//! first data frame, the slot released with the body.
 use std::sync::Arc;
 
 use axum::{body::Body, http::StatusCode, response::Response};
@@ -15,8 +13,8 @@ use crate::middleware::{
 
 fn scheduler() -> Arc<PriorityScheduler> {
     let settings = SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, None).unwrap();
-    // Default reservations sum to 160 (Interactive 128 + System 32),
-    // so capacity must be >= 160 for new() to accept them.
+    // Default reservations (Interactive 128, System 32, Default a tenth of capacity)
+    // need a capacity of at least 178 for new() to accept them.
     PriorityScheduler::new(&settings, 256).unwrap()
 }
 
@@ -26,8 +24,6 @@ fn permit(sched: &Arc<PriorityScheduler>, id: &str) -> SchedulerPermit {
         .expect("slot available")
 }
 
-/// `body` with `permit` on it, as the admission layer leaves it, at the
-/// edge.
 fn guarded(body: Body, permit: SchedulerPermit) -> Body {
     let mut response = Response::new(body);
     BodyDuties::hand(&mut response, |duties| {
@@ -50,7 +46,6 @@ async fn the_first_data_frame_marks_ttft() {
         !handle.is_preemptible(),
         "first data frame must mark TTFT (no longer preemptible)"
     );
-    // A request that has emitted its first byte must reject preemption.
     assert!(!handle.try_mark_preempted());
 }
 
@@ -59,17 +54,13 @@ async fn a_request_preempted_before_its_first_byte_ends_the_stream_without_it() 
     let sched = scheduler();
     let p = permit(&sched, "req-preempt");
     let handle = Arc::clone(p.handle());
-    // Scheduler wins the preempt CAS before any byte is polled.
     assert!(handle.try_mark_preempted());
 
     let mut body = guarded(Body::from("should not surface"), p);
-    // The first poll must end the stream rather than yield the data.
     assert!(
         body.frame().await.is_none(),
         "preempted body must end the stream on first frame"
     );
-    // is_end_stream must agree with the forced None, and a re-poll must
-    // stay ended.
     assert!(
         HttpBody::is_end_stream(&body),
         "force-ended stream must report is_end_stream() == true"
@@ -90,7 +81,6 @@ async fn an_empty_body_never_marks_ttft() {
     let sched = scheduler();
     let p = permit(&sched, "req-empty");
     let handle = Arc::clone(p.handle());
-    // Empty body: no data frames at all.
     let body = guarded(Body::empty(), p);
     let _ = body.collect().await;
     assert!(
@@ -114,9 +104,6 @@ async fn dropping_the_body_releases_the_slot() {
     );
 }
 
-/// The preemption 503 the handler's guard wrote carries no permit: the
-/// request is over, the slot goes with the response head, and the body
-/// goes out whole, since no first-frame check rides on it.
 #[tokio::test]
 async fn a_preemption_503_carries_no_permit_and_goes_out_whole() {
     let sched = scheduler();
@@ -143,9 +130,8 @@ async fn a_preemption_503_carries_no_permit_and_goes_out_whole() {
     assert_eq!(&body[..], b"{\"error\":\"overloaded\"}");
 }
 
-/// The preemption header a worker's response carries through the relays
-/// is not this scheduler's word: an admitted stream keeps its permit,
-/// the slot stays held and the first frame marks TTFT.
+/// The preemption header a worker's response carries through the relays is not this scheduler's
+/// word: an admitted stream keeps its permit.
 #[tokio::test]
 async fn a_relayed_preemption_header_on_an_admitted_stream_keeps_the_permit() {
     let sched = scheduler();
@@ -166,6 +152,34 @@ async fn a_relayed_preemption_header_on_an_admitted_stream_keeps_the_permit() {
     let frame = body.frame().await.expect("a frame").expect("frame ok");
     assert!(frame.is_data());
     assert!(!handle.is_preemptible(), "the first frame marked TTFT");
+    drop(body);
+    assert_eq!(sched.inflight_for_test(Class::Default), 0);
+}
+
+/// A relayed preemption header on a 200 keeps the permit when this
+/// scheduler preempted the request first, so the edge ends the stream
+/// before its first frame.
+#[tokio::test]
+async fn a_relayed_preemption_header_on_a_locally_preempted_200_keeps_the_permit() {
+    let sched = scheduler();
+    let p = permit(&sched, "req-relayed-preempted");
+    assert!(p.handle().try_mark_preempted(), "the scheduler won the CAS");
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(HEADER_X_SMG_PREEMPTED, "true")
+        .body(Body::from("data: x\n\n"))
+        .expect("response");
+    carry_permit(&mut response, p);
+    assert_eq!(
+        sched.inflight_for_test(Class::Default),
+        1,
+        "the permit rides on the 200's body"
+    );
+    let mut body = at_the_edge(response).into_body();
+    assert!(
+        body.frame().await.is_none(),
+        "the edge ends the preempted stream without its frame"
+    );
     drop(body);
     assert_eq!(sched.inflight_for_test(Class::Default), 0);
 }

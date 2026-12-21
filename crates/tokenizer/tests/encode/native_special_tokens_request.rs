@@ -1,10 +1,3 @@
-//! A tokenizer the direct encode path accepts adds, on a request for special
-//! tokens, what its post-processor prescribes: nothing for none or the
-//! byte-level one (which only reshapes offsets), the frame of a
-//! `TemplateProcessing` otherwise. Both requests are served by the direct
-//! path, with the ids `tokenizers` gives for them, instead of sending every
-//! encode with the flag through `tokenizers`.
-
 use llm_tokenizer::{
     traits::{Encoder, Encoding},
     EncodePath, HuggingFaceTokenizer,
@@ -19,14 +12,10 @@ use tokenizers::{
 
 use crate::{common, common::FEW_MERGES};
 
-/// A byte-level BPE of the common shape with a few merges and one special
-/// token, with the byte-level post-processor, which adds no tokens.
 fn byte_level_bpe() -> Tokenizer {
     common::byte_level_bpe(&FEW_MERGES, &["<|endoftext|>"])
 }
 
-/// The template that puts the special token (`id` in the vocabulary) in
-/// front of the sequence and after it.
 #[expect(
     clippy::expect_used,
     reason = "a helper of tests that stop on a broken setup"
@@ -68,9 +57,6 @@ fn a_request_for_special_tokens_takes_the_direct_path_with_the_same_ids() {
     }
 }
 
-/// A tokenizer whose post-processor adds tokens (`add_bos` / `add_eos`
-/// style) takes the direct path too: the path frames the ids itself on
-/// request, so they are the ones `tokenizers` gives either way.
 #[test]
 fn a_tokenizer_whose_post_processor_adds_tokens_takes_the_direct_path_with_its_frame() {
     let mut reference = byte_level_bpe();
@@ -115,10 +101,6 @@ fn a_tokenizer_whose_post_processor_adds_tokens_takes_the_direct_path_with_its_f
     }
 }
 
-/// The form the Llama-3-class files carry, read from a `tokenizer.json`: a
-/// `Sequence` of the byte-level processor and a template. The loader puts
-/// the file on the direct path, and the ids with and without special tokens
-/// are those `tokenizers` reads from the same file.
 #[test]
 fn a_file_with_a_template_post_processor_loads_onto_the_direct_path() {
     let mut written = byte_level_bpe();
