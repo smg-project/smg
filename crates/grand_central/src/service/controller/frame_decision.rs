@@ -113,7 +113,7 @@ impl FrameBuffers {
         world: &'w StoreSnapshot,
         objects: &Objects<Members>,
         taken: &DecisionCall<'_, Checked>,
-        phase: Phase,
+        (phase, paired): (Phase, bool),
         known_held_tokens: Option<u32>,
     ) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec, Option<u32>)> {
         self.placement.index_models.clear();
@@ -121,7 +121,14 @@ impl FrameBuffers {
         if !taken.request.names_profile() {
             return Some((front, world.spec(), None));
         }
-        named_front(front, objects, taken, phase, known_held_tokens, &mut self.lists)
+        named_front(
+            front,
+            objects,
+            taken,
+            (phase, paired),
+            known_held_tokens,
+            &mut self.lists,
+        )
     }
 
     fn read<'a>(&'a mut self, frame: &'a Checked) -> (FrameLists<'a>, &'a mut PlacementBuffers) {
@@ -203,7 +210,7 @@ fn named_front<'w>(
     front: Loaded<'w, 'w>,
     objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
-    phase: Phase,
+    (phase, paired): (Phase, bool),
     known_held_tokens: Option<u32>,
     lists: &mut Lists,
 ) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec, Option<u32>)> {
@@ -211,14 +218,26 @@ fn named_front<'w>(
     let read = lists.of(frame);
     let mut maker = FrameRequest::new(frame, &read, taken.left, WorkerLists::None);
     let mut estimated = None;
-    if front.deciding_spec().engine().matches_by_estimate() {
+    let spec = front.deciding_spec();
+    if spec.engine().matches_by_estimate() {
+        let target_honored = || {
+            frame.named_worker().is_some()
+                && if paired {
+                    let find = || found_by(spec, frame, &read, Phase::Prefill);
+                    sides_named(spec, frame, find).0 != [false; 2]
+                } else {
+                    held_alone(spec, frame, &read, phase)
+                }
+        };
         let held_tokens = if let Some(known) = known_held_tokens {
             known
+        } else if target_honored() {
+            0
         } else if let Some(generation) = generation_of(objects, frame.model()) {
             let role = phase.role();
             let lent = objects.lent(&generation, role);
             let members = front.members_of(lent);
-            let depth = frame.hashes_read(front.deciding_spec());
+            let depth = frame.hashes_read(spec);
             let asker = taken.asker();
             estimate_held(front, members, (frame, &read, depth), &asker, taken.now)
         } else {
@@ -230,7 +249,7 @@ fn named_front<'w>(
     let named = front.naming(&maker, phase, frame.named_profile())?;
     if let Some(generation) = generation_of(objects, frame.model()) {
         for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
-            named.members_of(objects.lent(&generation, role));
+            front.members_of(objects.lent(&generation, role));
         }
     }
     Some((named, named.deciding_spec(), estimated))
@@ -305,7 +324,7 @@ fn decide_at(
         place,
         ..
     } = *taken;
-    let under = buffers.deciding(world, objects, taken, phase, None);
+    let under = buffers.deciding(world, objects, taken, (phase, false), None);
     let Some((front, spec, already_estimated)) = under else {
         let none = Booked {
             session: Session::NONE,
@@ -350,7 +369,14 @@ fn decide_at(
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
-                    let ring = lent_ring(world, (frame, &read), objects, generation, spec, phase);
+                    let ring = lent_ring(
+                        world,
+                        (frame, &read),
+                        objects,
+                        generation,
+                        spec,
+                        (phase, already_estimated.unwrap_or(0)),
+                    );
                     let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)
@@ -365,7 +391,15 @@ fn decide_at(
                             let maker = maker.naming_entry(depth, spec.block_size());
                             if spec.engine().decides_apart() {
                                 let asked = (frame, &read, depth);
-                                decide_apart(front, members, asked, maker, &asker, now, already_estimated)
+                                decide_apart(
+                                    front,
+                                    members,
+                                    asked,
+                                    maker,
+                                    &asker,
+                                    now,
+                                    already_estimated,
+                                )
                             } else {
                                 front.decide_without_lease_asked(&maker, &asker, now)
                             }
@@ -449,10 +483,8 @@ fn decide_apart(
     let engine = front.deciding_spec().engine();
     let decide = || {
         if engine.matches_by_estimate() {
-            let held = already_estimated.unwrap_or_else(|| estimate_held(front, members, asked, asker, now));
-            if already_estimated.is_some() {
-                HELD_TOKENS.set(held);
-            }
+            let estimate = || estimate_held(front, members, asked, asker, now);
+            let held = already_estimated.unwrap_or_else(estimate);
             front.decide_without_lease_asked(&maker.estimated(held), asker, now)
         } else {
             front.decide_without_lease_asked(&maker, asker, now)
@@ -515,16 +547,16 @@ fn lent_ring<'a>(
     objects: &Objects<Members>,
     generation: &'a Members,
     spec: &AppliedSpec,
-    phase: Phase,
+    at: (Phase, u32),
 ) -> Option<&'a dyn LentRing> {
     if frame.ring_places().is_empty() {
         return None;
     }
     let asked = (frame, read);
     if frame.names_profile() {
-        return named_ring(world, objects, generation, spec, asked, phase);
+        return named_ring(world, objects, generation, spec, asked, at);
     }
-    ring_under::<true>(objects, generation, spec, asked, (phase, 0))
+    ring_under::<true>(objects, generation, spec, asked, at)
 }
 
 #[cold]
@@ -535,15 +567,31 @@ fn named_ring<'a>(
     generation: &'a Members,
     spec: &AppliedSpec,
     asked: (&Checked, &FrameLists<'_>),
-    phase: Phase,
+    (phase, held_tokens): (Phase, u32),
 ) -> Option<&'a dyn LentRing> {
     let own = world.spec().engine();
     let (frame, read) = asked;
-    let profiles = own.ring_profiles_of(frame.model(), phase, || frame.facts(read, 0, 0));
+    let model = frame.model();
+    let profiles = own.ring_profiles_of(model, phase, || frame.facts(read, 0, 0));
     if own.key_place_of(profiles) {
-        return ring_under::<false>(objects, generation, spec, asked, (phase, 0));
+        return ring_under::<false>(objects, generation, spec, asked, (phase, held_tokens));
     }
-    ring_under::<true>(objects, generation, spec, asked, (phase, 0))
+    if own.matches_by_estimate()
+        && own.binding_position(model, phase).is_none()
+        && own.may_ignore_name(model, phase)
+    {
+        if let Some(own_rule) = own.head_rule_of(profiles) {
+            let engine = spec.engine();
+            let chosen = engine.ring_profiles_of(model, phase, || {
+                let mut facts = frame.facts(read, 0, 0);
+                facts.held_tokens = held_tokens;
+                facts
+            });
+            let ring: &dyn LentRing = objects.ring(generation, model);
+            return (engine.head_rule_of(chosen) == Some(own_rule)).then_some(ring);
+        }
+    }
+    ring_under::<true>(objects, generation, spec, asked, (phase, held_tokens))
 }
 
 fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
@@ -778,7 +826,7 @@ fn decide_sides(
         place,
         ..
     } = *taken;
-    let under = buffers.deciding(world, objects, taken, Phase::Prefill, None);
+    let under = buffers.deciding(world, objects, taken, (Phase::Prefill, true), None);
     let Some((front, spec, already_estimated)) = under else {
         let none = PairBooked {
             said: [None; 2],
@@ -889,7 +937,7 @@ fn decide_sides(
                             objects,
                             generation,
                             spec,
-                            Phase::Prefill,
+                            (Phase::Prefill, already_estimated.unwrap_or(0)),
                         );
                         let maker = maker.lending(ring);
                         let maker = if hands_reports(spec) {
@@ -1233,7 +1281,13 @@ pub(crate) fn names_decode(
     if frame.named_worker().is_none() {
         return false;
     }
-    let under = buffers.deciding(world, objects, taken, Phase::Prefill, Some(held_tokens));
+    let under = buffers.deciding(
+        world,
+        objects,
+        taken,
+        (Phase::Prefill, true),
+        Some(held_tokens),
+    );
     let Some((_, spec, _)) = under else {
         return false;
     };
@@ -1270,8 +1324,9 @@ pub(crate) fn decide_decode(
     } = *taken;
     // The binding is found at the pair's prefill, as at its first frame; a name it cannot take
     // declines the call, and the decode its first decision chose stands.
-    let under = buffers.deciding(world, objects, taken, Phase::Prefill, None);
-    let Some((front, spec, _already_estimated)) = under else {
+    let held_tokens = Some(held_pair.held_tokens);
+    let under = buffers.deciding(world, objects, taken, (Phase::Prefill, true), held_tokens);
+    let Some((front, spec, _)) = under else {
         return Ok((declined(frame, world), (Session::NONE, 0, [None; 2])));
     };
     let model = frame.model();
@@ -1367,7 +1422,7 @@ pub(crate) fn decide_decode(
                         objects,
                         generation,
                         spec,
-                        Phase::Prefill,
+                        (Phase::Prefill, est),
                     );
                     let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {

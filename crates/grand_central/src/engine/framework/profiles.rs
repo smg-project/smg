@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use super::{slot, Binding, Engine, Marks, Needs, Plan, Profile, PHASES};
+#[cfg(any(feature = "follower", feature = "controller"))]
+use crate::engine::view::Phase;
 
 impl Engine {
     /// Profiles in spec order.
@@ -57,6 +59,12 @@ impl Engine {
     pub(crate) fn lets_name(&self, at: u32) -> bool {
         let entry = self.bindings.get(at as usize);
         entry.is_some_and(|entry| entry.override_allowed)
+    }
+
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn may_ignore_name(&self, model: &str, phase: Phase) -> bool {
+        self.taker_places(model, phase)
+            .any(|at| u32::try_from(at).is_ok_and(|at| !self.lets_name(at)))
     }
 
     pub(super) fn every_profile(&self) -> (Needs, Marks) {

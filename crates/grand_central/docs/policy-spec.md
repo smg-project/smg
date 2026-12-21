@@ -1301,20 +1301,17 @@ In a host's own process the field stands on a binding of any plan: `single`, `pd
 There the field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
 
-Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings.
+Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings, beside `override: allowed` too.
 No frame carries an estimate, so the controller takes one where it decides the frame.
 It reads the frame's block hashes in its cache-event index over the model's workers (for pairs and `epd`, the prefill list).
 
 - A pair's decode that is decided after its prefill takes no new estimate: it reuses the estimate stored from the pair's first call.
 
 - A frame is made where no estimate is taken.
-  Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
+  Its key and its places on a hash ring are read off the binding that its whole prompt finds.
 
 - So two bindings that the estimate tells apart read the same key sources, and their profiles read a hash ring alike or not at all.
   The controller refuses a spec where they differ, by the later binding's `sessions` or `profile`.
-
-- Neither of two such bindings says `override: allowed`.
-  The controller refuses that word by its own path, on a binding that states the field and on a later one that can take the same request.
 
 - A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
   Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading for that binding.

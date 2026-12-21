@@ -582,6 +582,13 @@ fn named_places<'m>(
     if base.key_place_of(profiles) {
         return made;
     }
+    if base.matches_by_estimate()
+        && base.binding_position(model, phase).is_none()
+        && base.may_ignore_name(model, phase)
+        && base.head_rule_of(profiles).is_some()
+    {
+        return made;
+    }
     match engine
         .named_under(document, request, name)
         .map(|(named, _)| named)
@@ -865,10 +872,24 @@ impl<G: Generation> Asked<'_, G> {
         if !named.is_empty() && placement.decode.is_some() {
             // Keep even the binding's own profile number. The controller's binding may
             // name a different default at decode time.
-            let binding = engine.naming_binding(&document, request).ok();
-            let binding = binding.and_then(|(binding, _)| binding);
-            let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
-            placement.named = binding.and_then(numbered);
+            let engine_ref = spec.engine();
+            placement.named = match engine_ref.binding_position(request.model, request.phase()) {
+                Some(binding) => document
+                    .named(binding, &named)
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, number)| number),
+                None if engine_ref.matches_by_estimate() => document.number_for(
+                    engine_ref.taker_places(request.model, request.phase()),
+                    &named,
+                ),
+                None => {
+                    let binding = engine.naming_binding(&document, request).ok();
+                    let binding = binding.and_then(|(binding, _)| binding);
+                    let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
+                    binding.and_then(numbered)
+                }
+            };
         }
         Ok(placement)
     }
