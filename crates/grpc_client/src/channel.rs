@@ -4,7 +4,7 @@
 //! Each gRPC client of this crate (`vllm_engine`, `sglang_scheduler`,
 //! `tokenspeed_scheduler`, `trtllm_service`, `mlx_engine`, and the EPD
 //! encode client `tokenspeed_encoder`) connects to its backend the same
-//! way: accept either an `http://` or a `grpc://` endpoint, convert the
+//! way: accept `http://`/`grpc://` (or TLS `https://`/`grpcs://`), convert the
 //! gRPC scheme to its HTTP equivalent, dial under a connect timeout, and
 //! run every call over a [`Channel`] with the same keep-alive and window
 //! profile. This module centralises that pipeline so adding a new engine,
@@ -151,8 +151,8 @@ impl Service<Request<tonic::body::Body>> for Channel {
 /// The endpoint may use `http://` or `grpc://`; the gRPC scheme is
 /// normalised to its HTTP equivalent before the URI is parsed. A userinfo in
 /// the endpoint is not forwarded: every call's `:authority` is the host and
-/// port. TLS endpoints are refused (see [`normalize_grpc_endpoint`] for the
-/// scheme rewrite and the config validator for the refusal at start-up).
+/// port. TLS endpoints are refused here; use [`connect_channel_with_tls`]
+/// for `grpcs://` or `https://` endpoints.
 pub async fn connect_channel(
     endpoint: &str,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
@@ -185,13 +185,13 @@ impl GrpcTlsConfig {
     pub fn from_pem(ca_pems: &[Vec<u8>], client_identity: Option<&[u8]>) -> Result<Self, BoxError> {
         let mut roots = RootCertStore::empty();
         for (i, pem) in ca_pems.iter().enumerate() {
-            let mut empty = true;
-            for cert in CertificateDer::pem_slice_iter(pem) {
-                roots.add(cert.map_err(|_| format!("malformed CA cert #{i}"))?)?;
-                empty = false;
-            }
-            if empty {
+            validate_pem_framing(pem).map_err(|r| format!("CA bundle #{i}: {r}"))?;
+            let mut certs = CertificateDer::pem_slice_iter(pem).peekable();
+            if certs.peek().is_none() {
                 return Err(format!("CA bundle #{i} has no certificates").into());
+            }
+            for cert in certs {
+                roots.add(cert.map_err(|_| format!("malformed CA cert #{i}"))?)?;
             }
         }
         if roots.is_empty() {
@@ -203,25 +203,25 @@ impl GrpcTlsConfig {
         let builder = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13, &TLS12])?
             .with_root_certificates(roots);
-        let config = match client_identity {
-            Some(pem) => {
-                // Never echo PEM parser errors: they can quote private-key bytes.
-                let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| "malformed client certificate PEM")?;
-                let mut keys = PrivateKeyDer::pem_slice_iter(pem);
-                let key = keys
-                    .next()
-                    .ok_or("client identity has no private key")?
-                    .map_err(|_| "malformed client private key PEM")?;
-                if certs.is_empty() || keys.next().is_some() {
-                    return Err("client identity must hold cert(s) and one private key".into());
-                }
-                builder.with_client_auth_cert(certs, key)?
-            }
-            None => builder.with_no_client_auth(),
+        let Some(pem) = client_identity else {
+            return Ok(Self::from_client_config(builder.with_no_client_auth()));
         };
-        Ok(Self::from_client_config(config))
+        // Never echo PEM parser errors: they can quote private-key bytes.
+        validate_pem_framing(pem).map_err(|_| "malformed client identity PEM")?;
+        let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<_, _>>()
+            .map_err(|_| "malformed client certificate PEM")?;
+        let mut keys = PrivateKeyDer::pem_slice_iter(pem);
+        let key = keys
+            .next()
+            .transpose()
+            .map_err(|_| "malformed client key PEM")?;
+        let Some(key) = key.filter(|_| !certs.is_empty() && keys.next().is_none()) else {
+            return Err("client identity must hold cert(s) and one private key".into());
+        };
+        Ok(Self::from_client_config(
+            builder.with_client_auth_cert(certs, key)?,
+        ))
     }
 
     /// Wrap a prebuilt `rustls::ClientConfig`, enforcing HTTP/2 ALPN (`h2`).
@@ -241,6 +241,29 @@ impl GrpcTlsConfig {
         self.sni_override = Some(ServerName::DnsName(dns));
         Ok(self)
     }
+}
+
+fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
+    let text = std::str::from_utf8(pem).map_err(|_| "non-UTF-8 PEM")?;
+    let mut open = None;
+    for line in text.split(['\r', '\n']).map(str::trim_end) {
+        let t = line.trim_start();
+        if t.len() != line.len() && (t.starts_with("-----BEGIN ") || t.starts_with("-----END ")) {
+            return Err("indented PEM boundary");
+        }
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            let label = rest.strip_suffix("-----").ok_or("malformed PEM BEGIN")?;
+            if label.is_empty() || open.replace(label).is_some() {
+                return Err("unclosed or nested PEM BEGIN");
+            }
+        } else if let Some(rest) = line.strip_prefix("-----END ") {
+            let label = rest.strip_suffix("-----").ok_or("malformed PEM END")?;
+            if open.take() != Some(label) {
+                return Err("mismatched PEM END");
+            }
+        }
+    }
+    open.map_or(Ok(()), |_| Err("unclosed PEM block"))
 }
 
 /// An empty key clears the header; an invalid key fails before dialing without exposing the key.
@@ -357,7 +380,7 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 }
 
 pub(crate) struct Shared {
-    /// The `http://` origin: the scheme and authority of every call's URI.
+    /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
     /// The worker's API key as every call's `authorization` header, made
     /// once and marked sensitive (HPACK never indexes it, and its debug
@@ -411,7 +434,7 @@ impl Channel {
     }
 }
 
-/// `endpoint` as the origin of a channel's calls: a plain `http://` URI with
+/// `endpoint` as the origin of a channel's calls: an `http://` or `https://` URI with
 /// a host, the gRPC scheme normalised first, its authority the host and port
 /// alone.
 ///
@@ -462,12 +485,8 @@ fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
 }
 
 pub(super) fn port_of(origin: &Uri) -> u16 {
-    origin
-        .port_u16()
-        .unwrap_or_else(|| match origin.scheme_str() {
-            Some("https") => 443,
-            _ => 80,
-        })
+    let https = origin.scheme_str() == Some("https");
+    origin.port_u16().unwrap_or(if https { 443 } else { 80 })
 }
 
 /// What the diagnostics call `origin`'s peer: host and port, never the
@@ -493,17 +512,15 @@ impl Shared {
         tls: Option<GrpcTlsConfig>,
     ) -> Result<Arc<Self>, BoxError> {
         let origin = origin_of(endpoint, tls.is_some())?;
-        let tls = match (origin.scheme_str(), tls) {
-            (Some("https"), Some(cfg)) => {
-                let host = origin.host().unwrap_or_default().trim_matches(['[', ']']);
-                let sni = match cfg.sni_override {
-                    Some(sni) => sni,
-                    None => ServerName::try_from(host.to_owned())
-                        .map_err(|_| format!("{}: invalid TLS server name", peer_of(&origin)))?,
-                };
-                Some(TlsDial(cfg.connector, sni))
-            }
-            _ => None,
+        let tls = if let (Some("https"), Some(cfg)) = (origin.scheme_str(), tls) {
+            let host = origin.host().unwrap_or_default().trim_matches(['[', ']']);
+            let sni = cfg
+                .sni_override
+                .map_or_else(|| ServerName::try_from(host.to_owned()), Ok)
+                .map_err(|_| format!("{}: invalid TLS server name", peer_of(&origin)))?;
+            Some(TlsDial(cfg.connector, sni))
+        } else {
+            None
         };
         Ok(Arc::new(Self {
             origin,

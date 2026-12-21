@@ -120,11 +120,14 @@ pub async fn connect_with_tls(
         RuntimeType::Trtllm => |c, t| Arc::new(TrtllmServiceClient::from_channel(c, t)),
         RuntimeType::Mlx => |c, t| Arc::new(MlxEngineClient::from_channel(c, t)),
         RuntimeType::TokenSpeed => |c, t| Arc::new(TokenSpeedSchedulerClient::from_channel(c, t)),
-        _ => return Err(format!("Unknown runtime type: {runtime}")),
+        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
+            return Err(format!("Unknown runtime type: {runtime}"));
+        }
     };
     let ch = connect_channel_with_tls(url, DEFAULT_CONNECT_TIMEOUT, dial, tls)
         .await
         .map_err(|e| e.to_string())?;
+    tracing::debug!("Connected to {runtime} gRPC server at {}", ch.peer());
     Ok(build(ch, Arc::new(NoopTraceInjector)))
 }
 

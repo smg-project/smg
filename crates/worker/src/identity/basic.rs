@@ -1299,6 +1299,13 @@ impl BasicWorker {
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
+        let different_tls = match (&self.engine_connector, &other.engine_connector) {
+            (Some(a), Some(b)) if a.supports_tls() || b.supports_tls() => {
+                size_of_val(a.as_ref()) == 0 || !std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+            }
+            (Some(c), None) | (None, Some(c)) => c.supports_tls(),
+            _ => false,
+        };
         if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
@@ -1306,6 +1313,7 @@ impl BasicWorker {
             || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
                 && (self.api_key() != other.api_key()
                     || self.http_client_policy_guard().is_some()
+                    || different_tls
                     || other.http_client_policy_guard().is_some()))
             || self.engine_connection.load_full().get().is_some()
         {

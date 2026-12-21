@@ -160,6 +160,83 @@ fn grpc_tls_config_validates_pem_and_sni_without_leaking_key_material() {
     );
 }
 
+#[test]
+fn grpc_tls_config_rejects_mixed_valid_and_malformed_pem_bundles() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_pem = ca_cert.pem();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_cert = CertificateParams::default()
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf cert");
+    let valid_id = format!("{}{}", leaf_cert.pem(), leaf_key.serialize_pem());
+
+    let begin_cert = concat!("-----BEGIN ", "CERTIFICATE-----");
+    let end_cert = concat!("-----END ", "CERTIFICATE-----");
+    let cases = [
+        (
+            "indented begin",
+            format!("{ca_pem}  {begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        (
+            "indented end",
+            format!("{ca_pem}{begin_cert}\nAAAA\n  {end_cert}\n"),
+        ),
+        (
+            "nested begin",
+            format!("{ca_pem}{begin_cert}\n{begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        ("unclosed begin", format!("{ca_pem}{begin_cert}\nAAAA\n")),
+        (
+            "mismatched end",
+            format!("{ca_pem}{begin_cert}\nAAAA\n-----END OTHER-----\n"),
+        ),
+    ];
+    for (name, malformed_ca) in &cases {
+        assert!(
+            GrpcTlsConfig::from_pem(&[malformed_ca.as_bytes().to_vec()], None).is_err(),
+            "CA bundle with {name} must be rejected"
+        );
+    }
+    for (name, suffix) in [
+        (
+            "indented begin",
+            format!("  {begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        (
+            "nested begin",
+            format!("{begin_cert}\n{begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        ("unclosed begin", format!("{begin_cert}\nAAAA\n")),
+    ] {
+        let malformed_id = format!("{valid_id}{suffix}");
+        assert!(
+            GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(malformed_id.as_bytes()))
+                .is_err(),
+            "client identity with {name} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn connect_channel_handles_oversized_connect_timeout_without_panicking() {
+    let refused = testing::refused_endpoint();
+    for timeout in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+        let err = super::connect_channel_with_timeout(&refused.url, timeout)
+            .await
+            .err()
+            .expect("refused endpoint fails without panicking on oversized timeout");
+        assert!(!err.to_string().is_empty());
+    }
+}
+
 /// The origin's authority, the `:authority` of every call, is the host and
 /// port as the endpoint wrote them (an IPv6 literal's brackets, a port left
 /// to the default), never the userinfo in front of them.

@@ -3,7 +3,7 @@
 //! the TCP keep-alive flag set, the idle time the kernel's), the HTTP/2
 //! handshake with the channel's profile, and the one task that drives the
 //! socket and keeps the connection alive with pings. `connect_io` takes any
-//! socket, so a TLS connector would slot in under it without touching the
+//! socket, so TLS streams slot in under it without touching the
 //! calls.
 
 use std::{
@@ -157,6 +157,16 @@ impl DialFailure {
         )
     }
 
+    fn tls(peer: &str, kind: io::ErrorKind, detail: impl fmt::Display, public: &str) -> io::Error {
+        io::Error::new(
+            kind,
+            Self {
+                with_peer: format!("{peer}: TLS: {detail}"),
+                without_peer: public.into(),
+            },
+        )
+    }
+
     fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
@@ -226,7 +236,7 @@ pub(super) async fn connect(
         .trim_end_matches(']');
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
-    let deadline = Instant::now() + connect_timeout;
+    let deadline = crate::RequestDeadline::after(connect_timeout).at();
     let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
@@ -235,9 +245,7 @@ pub(super) async fn connect(
             let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
                 .await
                 .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))?
-                .map_err(|e| {
-                    DialFailure::at(&peer, &io::Error::new(e.kind(), format!("TLS: {e}")))
-                })?;
+                .map_err(|e| DialFailure::tls(&peer, e.kind(), e, "TLS handshake failed"))?;
             if stream.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
@@ -287,7 +295,7 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 
 /// `io` as a connection of the channel's profile: the handshake, then one
 /// task for the connection's socket and keep-alive pings, for as long as it
-/// lives. Generic over the socket: a TLS stream would enter here.
+/// lives. Generic over the socket: plaintext TCP and TLS streams enter here.
 pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
@@ -310,8 +318,8 @@ where
             },
         };
         if let Err(w) = res {
-            let err = io::Error::new(io::ErrorKind::ConnectionAborted, w);
-            return Err(DialFailure::at(&peer, &err).into());
+            let k = io::ErrorKind::ConnectionAborted;
+            return Err(DialFailure::tls(&peer, k, w, "TLS verification failed").into());
         }
     }
     let end = Arc::new(End::default());

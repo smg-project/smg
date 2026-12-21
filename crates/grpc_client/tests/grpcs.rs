@@ -26,7 +26,7 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
 };
 use smg_grpc_client::{
-    common_proto as common, connect_channel_with_tls,
+    common_proto as common, connect_channel_with_tls, dial_failure_without_peer,
     engine_port::{connect_with_tls, GrpcConnector, NO_HOST_LOCAL_WIRE},
     sglang_proto::{
         self,
@@ -40,8 +40,12 @@ use smg_grpc_client::{
 };
 use smg_worker::{
     connection::engine::{EngineConnector, ZmqLink},
-    identity::url_door::{worker_url_refusal_under, DoorSettings},
-    worker::{EngineDial, RuntimeType, WorkerType},
+    identity::{
+        basic::Worker,
+        builder::BasicWorkerBuilder,
+        url_door::{worker_url_refusal_under, DoorSettings},
+    },
+    worker::{ConnectionMode, EngineDial, RuntimeType, WorkerType},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -361,6 +365,7 @@ struct TlsServerHandle {
     addr: SocketAddr,
     seen_auth: Arc<Mutex<Vec<Option<String>>>>,
     seen_sni: Arc<Mutex<Vec<Option<String>>>>,
+    seen_client_certs: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
 }
 
 fn build_server_acceptor(
@@ -410,6 +415,8 @@ async fn spawn_tls_engine(
     let addr = listener.local_addr().expect("addr");
     let seen_sni = Arc::new(Mutex::new(Vec::new()));
     let sni_rec = Arc::clone(&seen_sni);
+    let seen_client_certs = Arc::new(Mutex::new(Vec::new()));
+    let cert_rec = Arc::clone(&seen_client_certs);
     let (tx, rx) = mpsc::channel::<std::io::Result<TlsIo>>(16);
     #[expect(
         clippy::disallowed_methods,
@@ -420,6 +427,7 @@ async fn spawn_tls_engine(
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             let sni_rec = Arc::clone(&sni_rec);
+            let cert_rec = Arc::clone(&cert_rec);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "per-connection test TLS handshake task"
@@ -428,6 +436,13 @@ async fn spawn_tls_engine(
                 if let Ok(tls) = acceptor.accept(stream).await {
                     let sni = tls.get_ref().1.server_name().map(str::to_owned);
                     sni_rec.lock().expect("sni lock").push(sni);
+                    let cert = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .map(|c| c.as_ref().to_vec());
+                    cert_rec.lock().expect("cert lock").push(cert);
                     let _ = tx.send(Ok(TlsIo(tls))).await;
                 }
             });
@@ -450,6 +465,7 @@ async fn spawn_tls_engine(
         addr,
         seen_auth,
         seen_sni,
+        seen_client_certs,
     }
 }
 
@@ -486,6 +502,10 @@ async fn grpcs_server_tls_loopback_channel_connector_and_door() {
         .dial_grpc(&url, Duration::from_secs(5))
         .await
         .expect("dial_grpc over grpcs");
+    connector
+        .dial_grpc(&url, Duration::MAX)
+        .await
+        .expect("dial_grpc over grpcs with Duration::MAX");
 
     let conn = connector
         .connect_grpc(&url, RuntimeType::Vllm)
@@ -649,6 +669,27 @@ async fn grpcs_from_client_config_connects_loopback() {
 async fn grpcs_rejects_non_h2_alpn_and_stalled_handshake_times_out() {
     let pki = TestPki::new("alpn-ca");
     let (cert, key) = pki.issue_server(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &[]);
+    let tls = GrpcTlsConfig::from_pem(&[pki.ca_pem], None).expect("tls");
+
+    let no_alpn = build_server_acceptor(&cert, &key, None, vec![]);
+    let no_alpn_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let no_alpn_addr = no_alpn_listener.local_addr().expect("addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test no-ALPN server lives for the duration of the test"
+    )]
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = no_alpn_listener.accept().await {
+            let _held = no_alpn.accept(stream).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let err = GrpcConnector::with_tls(tls.clone())
+        .dial_grpc(&format!("grpcs://{no_alpn_addr}"), Duration::from_secs(2))
+        .await
+        .expect_err("server with no ALPN rejected");
+    assert!(err.contains("ALPN h2"), "{err}");
+
     let acceptor = build_server_acceptor(&cert, &key, None, vec![b"http/1.1".to_vec()]);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let alpn_addr = listener.local_addr().expect("addr");
@@ -661,12 +702,11 @@ async fn grpcs_rejects_non_h2_alpn_and_stalled_handshake_times_out() {
             let _ = acceptor.accept(stream).await;
         }
     });
-    let tls = GrpcTlsConfig::from_pem(&[pki.ca_pem], None).expect("tls");
     let err = GrpcConnector::with_tls(tls.clone())
         .dial_grpc(&format!("grpcs://{alpn_addr}"), Duration::from_secs(2))
         .await
         .expect_err("http/1.1 ALPN rejected");
-    assert!(err.contains("ALPN h2") || err.contains("TLS"), "{err}");
+    assert!(err.contains("TLS"), "{err}");
 
     let stall = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
     let stall_addr = stall.local_addr().expect("stall addr");
@@ -790,4 +830,213 @@ async fn tls_connector_dials_plaintext_grpc_and_plain_connector_refuses_grpcs() 
         .await
         .expect("tls connector connects plain grpc://");
     assert!(conn.health_check().await.expect("plain health"));
+}
+
+#[tokio::test]
+async fn grpcs_redial_hostname_mismatch_omits_peer_and_san_from_client_message() {
+    let pki = TestPki::new("redial-san-ca");
+    let (good_cert, good_key) = pki.issue_server(&[], &["expected-engine.internal"]);
+    let (bad_cert, bad_key) = pki.issue_server(&[], &["secret-other-san.internal"]);
+    let first_acceptor = build_server_acceptor(&good_cert, &good_key, None, vec![b"h2".to_vec()]);
+    let second_acceptor = build_server_acceptor(&bad_cert, &bad_key, None, vec![b"h2".to_vec()]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test TLS peer swaps to mismatched SAN cert on second connection"
+    )]
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await {
+            if let Ok(tls) = first_acceptor.accept(tcp).await {
+                if let Ok(mut conn) = h2::server::handshake(tls).await {
+                    if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                        let mut res = http::Response::new(());
+                        res.headers_mut().insert(
+                            "content-type",
+                            http::HeaderValue::from_static("application/grpc"),
+                        );
+                        if let Ok(mut stream) = respond.send_response(res, false) {
+                            let _ = stream.send_data(bytes::Bytes::from_static(&[0; 5]), false);
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            let _ = stream.send_trailers(trailers);
+                        }
+                    }
+                    conn.graceful_shutdown();
+                    let _ = conn.accept().await;
+                }
+            }
+        }
+        if let Ok((tcp, _)) = listener.accept().await {
+            let _ = second_acceptor.accept(tcp).await;
+        }
+    });
+
+    let tls = GrpcTlsConfig::from_pem(&[pki.ca_pem], None)
+        .expect("tls")
+        .with_sni_hostname("expected-engine.internal")
+        .expect("sni");
+    let url = format!("grpcs://{addr}");
+    let ch = connect_channel_with_tls(
+        &url,
+        DEFAULT_CONNECT_TIMEOUT,
+        &EngineDial::default(),
+        Some(tls),
+    )
+    .await
+    .expect("initial tls channel");
+    let client = VllmEngineClient::from_channel(ch, Arc::new(NoopTraceInjector));
+    let _ = client.health_check().await.expect("first call over tls");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let status = client
+        .health_check()
+        .await
+        .expect_err("redial fails on SAN mismatch");
+    assert!(
+        status.message().contains("TLS:"),
+        "internal status keeps TLS detail: {status:?}"
+    );
+    let client_msg = dial_failure_without_peer(&status).expect("dial failure without peer");
+    for forbidden in [
+        "127.0.0.1",
+        &addr.port().to_string(),
+        "expected-engine.internal",
+        "secret-other-san.internal",
+    ] {
+        assert!(
+            !client_msg.contains(forbidden),
+            "peer-free message leaked {forbidden:?}: {client_msg:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replacing_grpcs_worker_with_rotated_tls_connector_does_not_reuse_old_credentials() {
+    let server_pki = TestPki::new("replace-server-ca");
+    let client_pki = TestPki::new("replace-client-ca");
+    let (cert, key) = server_pki.issue_server(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &[]);
+    let server = spawn_tls_engine(&cert, &key, Some(&client_pki.ca_pem)).await;
+    let url = format!("grpcs://{}", server.addr);
+
+    let id_v1 = client_pki.issue_client_identity("gateway-v1");
+    let id_v2 = client_pki.issue_client_identity("gateway-v2");
+    let der_v1 = CertificateDer::from_pem_slice(&id_v1)
+        .expect("v1 cert")
+        .as_ref()
+        .to_vec();
+    let der_v2 = CertificateDer::from_pem_slice(&id_v2)
+        .expect("v2 cert")
+        .as_ref()
+        .to_vec();
+    assert_ne!(der_v1, der_v2);
+
+    let conn_v1: Arc<dyn EngineConnector> = Arc::new(GrpcConnector::with_tls(
+        GrpcTlsConfig::from_pem(std::slice::from_ref(&server_pki.ca_pem), Some(&id_v1))
+            .expect("v1 tls"),
+    ));
+    let conn_v2: Arc<dyn EngineConnector> = Arc::new(GrpcConnector::with_tls(
+        GrpcTlsConfig::from_pem(&[server_pki.ca_pem], Some(&id_v2)).expect("v2 tls"),
+    ));
+
+    let w1: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .engine_connector(Arc::clone(&conn_v1))
+            .build(),
+    );
+    let c1 = w1
+        .engine_connection()
+        .await
+        .expect("w1 connect")
+        .expect("w1 conn");
+    assert!(c1.health_check().await.expect("w1 health"));
+
+    let w2: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .engine_connector(Arc::clone(&conn_v2))
+            .build(),
+    );
+    assert!(w2.inherit_shared_state_from(w1.as_ref()));
+    let c2 = w2
+        .engine_connection()
+        .await
+        .expect("w2 connect")
+        .expect("w2 conn");
+    assert!(c2.health_check().await.expect("w2 health"));
+
+    let seen = server.seen_client_certs.lock().expect("certs").clone();
+    assert_eq!(seen.len(), 2, "rotated connector must dial fresh");
+    assert_eq!(seen[0].as_deref(), Some(der_v1.as_slice()));
+    assert_eq!(seen[1].as_deref(), Some(der_v2.as_slice()));
+
+    let w3: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .engine_connector(Arc::clone(&conn_v2))
+            .build(),
+    );
+    assert!(w3.inherit_shared_state_from(w2.as_ref()));
+    let c3 = w3
+        .engine_connection()
+        .await
+        .expect("w3 connect")
+        .expect("w3 conn");
+    assert!(Arc::ptr_eq(&c2, &c3), "same Arc connector adopts cache");
+    assert_eq!(server.seen_client_certs.lock().expect("certs").len(), 2);
+}
+
+#[tokio::test]
+async fn connect_with_tls_logs_connected_peer() {
+    use tracing::subscriber::NoSubscriber;
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            let mut m = Msg(String::new());
+            event.record(&mut m);
+            self.0.lock().expect("logs").push(m.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let pki = TestPki::new("log-ca");
+    let (cert, key) = pki.issue_server(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &[]);
+    let server = spawn_tls_engine(&cert, &key, None).await;
+    let url = format!("grpcs://{}", server.addr);
+    let tls = GrpcTlsConfig::from_pem(&[pki.ca_pem], None).expect("tls");
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(Capture(Arc::clone(&logs)));
+    let _second = tracing::Dispatch::new(NoSubscriber::default());
+    let _conn = connect_with_tls(&url, RuntimeType::Vllm, &EngineDial::default(), Some(tls))
+        .await
+        .expect("connect_with_tls");
+    let expected = format!("gRPC server at {}", server.addr);
+    let captured = logs.lock().expect("logs").clone();
+    assert!(
+        captured.iter().any(|line| line.contains(&expected)),
+        "expected debug log containing {expected:?}, got {captured:?}"
+    );
 }
