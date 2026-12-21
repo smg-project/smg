@@ -40,7 +40,7 @@ use crate::{
         },
         elector::{ElectionSettings, Elector},
     },
-    store::{HttpVersion, MemoryStore, Registrant, WorkerFacts, WorkerStatus},
+    store::{HealthPolicy, HttpVersion, MemoryStore, Registrant, WorkerFacts, WorkerStatus},
 };
 
 const TERM: u64 = 3;
@@ -1375,4 +1375,27 @@ async fn a_registration_dials_through_the_connector_its_rows_object_dials_throug
     });
     let jobs = jobs_over(&objects, writer);
     assert!(Arc::ptr_eq(&jobs.engine_connector(), &handed));
+}
+
+#[tokio::test]
+async fn a_discovered_worker_row_takes_the_controllers_default_health_policy() {
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let (store, jobs, queue) = queue(true);
+
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("the discovered row");
+    assert_eq!(
+        row.facts.health,
+        HealthPolicy::default(),
+        "discovered worker row health policy must match HealthPolicy::default()"
+    );
+    assert_eq!(jobs.settings.health_check_timeout_secs, 5);
+    assert_eq!(jobs.settings.health.timeout_secs, 5);
 }
