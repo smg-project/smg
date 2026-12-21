@@ -1739,6 +1739,9 @@ async fn deliver(
     }
 }
 
+/// Scores each class of engines alike in block size, hit step and tier from its longest local
+/// hit alone: the tier only continues a hit, so a longer hit never ends earlier, and rounding
+/// down to the step keeps that order.
 fn arrival_oracle_tokens(
     shared: &EngineShared,
     params: &EngineParams,
@@ -5106,8 +5109,24 @@ mod tests {
                 let name = format!("step-l3-oracle-{}", l3_engines.len());
                 l3_engines.push(Engine::spawn_named(l3_params.clone(), name, true));
             }
+            if count == 1 {
+                run_one(&l3_engines[0], "step-l3-warm2", l3_ids[..8].to_vec()).await;
+                let mut l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
+                for k in &l3_keys[..2] {
+                    if let Some(t) = l3.tick_of.remove(k) {
+                        l3.lru.remove(&(t, *k));
+                    }
+                }
+                l3.insert(&l3_keys[2..4], l3_params.global_l3_blocks);
+                assert_eq!(l3.match_prefix(&l3_keys), 0);
+            }
+            let receiver = &l3_engines[count - 1].shared;
             L3_PREFIX_SCANS.set(0);
-            let _ = arrival_oracle_tokens(&l3_engines[0].shared, &l3_params, &l3_ids, &l3_keys, 32);
+            let oracle = arrival_oracle_tokens(receiver, &l3_params, &l3_ids, &l3_keys, 32);
+            assert_eq!(
+                oracle, 16,
+                "warm peer's 2 local blocks extend with L3 blocks 2..4 to 16 oracle tokens"
+            );
             scans.push(L3_PREFIX_SCANS.get());
         }
         assert!(
