@@ -1,9 +1,13 @@
-//! Runs in its own process so no concurrent `--lib` test can race the process-wide `F32_SHELF`.
+//! Runs in its own process so no concurrent `--lib` test can race the process-wide `F32_SHELF`,
+//! and declares the counting allocator for Nemotron shelf allocation pins.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
+use common::counting_alloc::{Counting, OWN};
 use llm_multimodal::{
     audio::{
         AudioPreProcessor, DecodedAudio, NemotronTranscribeAudioProcessor, ParakeetAudioProcessor,
@@ -14,6 +18,31 @@ use llm_multimodal::{
 };
 use ndarray::{ArrayD, IxDyn};
 use serde_json::json;
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+#[derive(Debug)]
+struct Count {
+    #[expect(dead_code, reason = "printed in failure Debug output")]
+    calls: usize,
+    bytes: usize,
+    large: usize,
+}
+
+fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
+    let [calls, bytes, large] = OWN.get();
+    let value = work();
+    let [calls_after, bytes_after, large_after] = OWN.get();
+    (
+        value,
+        Count {
+            calls: calls_after - calls,
+            bytes: bytes_after - bytes,
+            large: large_after - large,
+        },
+    )
+}
 
 static SHELF_GUARD: Mutex<()> = Mutex::new(());
 
@@ -330,5 +359,105 @@ fn nemotron_transcribe_non_native_single_clip_reuses_shelf_over_200_requests() {
             "rate={rate}: exactly one shelf buffer must remain after 200 wire-dropped requests"
         );
         clear_shelf();
+    }
+}
+
+#[test]
+fn nemotron_transcribe_single_resampled_clip_allocates_no_second_waveform_buffer() {
+    let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let cfg = json!({
+        "audio_config": {
+            "preprocessor": {"sample_rate": 16000, "hop_length": 160, "n_fft": 512},
+            "asr_encoder": {"subsampling_factor": 8}
+        }
+    });
+    let processor = NemotronTranscribeAudioProcessor::from_config(&cfg).expect("nemotron");
+    #[cfg(target_arch = "x86_64")]
+    let uses_convolve_rows =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let uses_convolve_rows = false;
+
+    for rate in [48_000_usize, 44_100] {
+        clear_shelf();
+        let clip = DecodedAudio {
+            samples: (0..rate * 30)
+                .map(|i| (i as f32 * 0.013).sin() * 0.4)
+                .collect(),
+            sample_rate: rate,
+        };
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let warm = processor
+                    .preprocess_decoded(std::slice::from_ref(&clip))
+                    .expect("warm");
+                drop(
+                    warm.encoder_input
+                        .into_wire_bytes_as(EncoderDtype::Float32)
+                        .expect("warm wire"),
+                );
+            })
+            .join()
+            .expect("warm thread");
+        });
+
+        let (out, count) = std::thread::scope(|s| {
+            s.spawn(|| {
+                counted(|| {
+                    processor
+                        .preprocess_decoded(std::slice::from_ref(&clip))
+                        .expect("single 30 s clip")
+                })
+            })
+            .join()
+            .expect("counted thread")
+        });
+        if uses_convolve_rows {
+            assert_eq!(
+                count.large, 0,
+                "rate={rate}: warm single clip must not allocate a second 1.92 MB waveform buffer: {count:?}"
+            );
+            assert!(
+                count.bytes < 192 * 1024,
+                "rate={rate}: warm single clip allocated {} B beyond tile scratch: {count:?}",
+                count.bytes
+            );
+        } else {
+            // Without AVX2+FMA `convolve_blocks` allocates one padded input buffer and no second output.
+            let padded_input_bytes = (rate * 30 + 600) * size_of::<f32>();
+            assert_eq!(
+                count.large, 1,
+                "rate={rate}: without AVX2+FMA only the padded input buffer should be large: {count:?}"
+            );
+            assert!(
+                count.bytes < padded_input_bytes + 64 * 1024,
+                "rate={rate}: without AVX2+FMA allocated {} B beyond padded input buffer: {count:?}",
+                count.bytes
+            );
+        }
+        assert_eq!(
+            out.encoder_input.as_f32().len(),
+            16_000 * 30,
+            "rate={rate}: output length"
+        );
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                drop(
+                    out.encoder_input
+                        .into_wire_bytes_as(EncoderDtype::Float32)
+                        .expect("wire"),
+                );
+            })
+            .join()
+            .expect("drop thread");
+        });
+        let _ = buffer_pool::trim_if_quiet();
+        assert_eq!(
+            buffer_pool::trim_if_quiet(),
+            16_000 * 30 * size_of::<f32>(),
+            "rate={rate}: exactly one shelf buffer must stay parked"
+        );
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "rate={rate}: shelf empty");
     }
 }
