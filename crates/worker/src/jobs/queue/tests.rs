@@ -362,6 +362,7 @@ async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_s
 struct Hooked {
     name: &'static str,
     removal: bool,
+    asker: Option<WorkerJobAsker>,
     at_merge: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -397,6 +398,10 @@ impl QueueJob for Hooked {
         }
         Err((held, newer))
     }
+
+    fn asker(&self) -> Option<&WorkerJobAsker> {
+        self.asker.as_ref()
+    }
 }
 
 async fn kept_x_and_hooked_y(
@@ -406,6 +411,7 @@ async fn kept_x_and_hooked_y(
     let plain = |name, removal| Hooked {
         name,
         removal,
+        asker: None,
         at_merge: None,
     };
     assert_eq!(
@@ -418,6 +424,7 @@ async fn kept_x_and_hooked_y(
     Hooked {
         name: "y",
         removal: true,
+        asker: None,
         at_merge: Some(Arc::new(move || {
             statuses.remove("one-key");
         })),
@@ -1859,6 +1866,7 @@ async fn cancelled_superseded_claim_wakes_kept_jobs_when_owner_already_failed() 
     let mut plain = Box::pin(queue.submit(Hooked {
         name: "plain",
         removal: false,
+        asker: None,
         at_merge: None,
     }));
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut plain)
@@ -2985,4 +2993,87 @@ async fn claimed_removal_reports_deferred_when_plain_removal_wins_slot_first() {
     ));
     wait_status_cleared(&queue, url).await;
     assert!(queue.status_claims.live_removals.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn claimed_removal_disposition_reflects_dispatched_kept_asker_when_blocker_clears() {
+    for (kept_name, kept_asker, expected_dispatched, expected_runs) in [
+        (
+            "health-kept",
+            WorkerJobAsker::Health,
+            false,
+            &["health-kept", "cleanup"][..],
+        ),
+        ("cleanup", WorkerJobAsker::Api, true, &["cleanup"][..]),
+    ] {
+        let ScriptQueue {
+            host: _host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::<Hooked>::new(false);
+
+        let statuses = queue.status_map.clone();
+        let claims = queue.status_claims.clone();
+        let merged = Arc::new(AtomicBool::new(false));
+        let merged_hook = Arc::clone(&merged);
+        let cleanup = Hooked {
+            name: "cleanup",
+            removal: true,
+            asker: Some(WorkerJobAsker::Api),
+            at_merge: Some(Arc::new(move || {
+                merged_hook.store(true, Ordering::SeqCst);
+                if let Entry::Occupied(entry) = statuses.entry("one-key".to_string()) {
+                    claims.slots.remove("one-key");
+                    claims.live_removals.remove("one-key");
+                    entry.remove();
+                }
+            })),
+        };
+        let claim = queue
+            .claim_status_if_idle(&cleanup)
+            .expect("cleanup claims before blocker removal starts");
+
+        let blocker = Hooked {
+            name: "blocker",
+            removal: true,
+            asker: Some(WorkerJobAsker::Health),
+            at_merge: None,
+        };
+        assert_eq!(queue.submit(blocker).await, Ok(()));
+        assert_eq!(next(&mut started).await.name, "blocker");
+
+        let kept = Hooked {
+            name: kept_name,
+            removal: true,
+            asker: Some(kept_asker.clone()),
+            at_merge: None,
+        };
+        assert_eq!(queue.submit_or_defer(kept).await, Ok(false));
+
+        assert_eq!(
+            queue.submit_with_claim(cleanup, claim).await,
+            Ok(expected_dispatched),
+            "kept={kept_name} asker={kept_asker:?}"
+        );
+        assert!(
+            merged.load(Ordering::SeqCst),
+            "merge hook must clear the blocker before take_next runs"
+        );
+        for expected in expected_runs {
+            assert_eq!(next(&mut started).await.name, *expected);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), started.recv())
+                .await
+                .is_err(),
+            "no extra removal should run for kept={kept_name}"
+        );
+        wait_status_cleared(&queue, "one-key").await;
+
+        release.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(queue.status_claims.live_removals.is_empty());
+        assert!(queue.kept.get("one-key").is_none());
+    }
 }
