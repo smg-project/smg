@@ -301,6 +301,7 @@ async fn subscribe_kv_events_uses_a_dedicated_lazy_tcp_connection() {
     );
 
     let client = VllmEngineClient::connect(&endpoint).await.unwrap();
+    let cloned_before_subscribe = client.clone();
     assert!(client.health_check().await.unwrap().healthy);
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
@@ -310,7 +311,10 @@ async fn subscribe_kv_events_uses_a_dedicated_lazy_tcp_connection() {
         .subscribe_kv_events_with_load_records(1)
         .await
         .unwrap();
-    let _s3 = client.clone().subscribe_load_records().await.unwrap();
+    let _s3 = cloned_before_subscribe
+        .subscribe_load_records()
+        .await
+        .unwrap();
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
 
     assert!(client.health_check().await.unwrap().healthy);

@@ -2456,42 +2456,54 @@ pub enum ResponseInputOutputItem {
 /// field, and the same for a `message` sent without an `id`, which fails
 /// its tagged variant and lands in the same fallback. Both are read field
 /// by field instead, so the refusal names the field (`content[1].detail:
-/// unknown variant ...`); every other item is read in place by the reader
-/// of the tagged shapes alone ([`TaggedItem`]) when its `type` names one,
-/// and by the derived reader otherwise or when that shape refuses it, its
-/// refusal traced to the part it is about when the item carries parts, or
-/// to the item's own field (see [`typed_item_refusal`]).
+/// unknown variant ...`); every other item is read in place when its `type` names
+/// a tagged shape — first by [`try_take_hot_tagged_item`] for the four hot kinds
+/// (`message`, `reasoning`, `function_call`, `function_call_output`) and directly
+/// by [`TaggedItem`] for every other tagged kind (or when declined) — and by the
+/// derived reader otherwise or on refusal (see [`typed_item_refusal`]).
 struct InputItem(ResponseInputOutputItem);
 
 impl<'de> Deserialize<'de> for InputItem {
+    #[inline(never)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let fields = ItemFields::deserialize(deserializer)?;
+        let mut fields = ItemFields::deserialize(deserializer)?;
         let has = |name: &str| fields.get(name).is_some();
-        let item_type = fields.get("type");
-        let kind = item_type.and_then(Value::as_str);
+        let type_idx = fields.0.iter().position(|(key, _)| key == "type");
+        let kind = type_idx.and_then(|idx| fields.0[idx].1.as_str());
         // A message without a `type` carries a role and a content, or one of them and no `id`; a
         // `message` with an `id` and string `content` is read field by field so its refusal names
         // the field.
-        let by_field = if has("type") {
+        let by_field = if type_idx.is_some() {
             kind == Some("message")
                 && (!has("id") || fields.get("content").is_some_and(Value::is_string))
         } else {
             (has("role") && has("content")) || (!has("id") && (has("role") || has("content")))
         };
         let tag = (kind == Some("message")).then_some(SimpleInputMessageTypeTag::Message);
+        let is_hot = matches!(
+            kind,
+            Some("message" | "reasoning" | "function_call" | "function_call_output")
+        );
         let item = if by_field {
             simple_input_message(fields, tag)
         } else {
             // An item reference carries a `type` and has no tagged shape.
-            let in_place = item_type
+            let in_place = type_idx
                 .filter(|_| kind.is_some_and(|kind| kind != "item_reference"))
-                .and_then(|item_type| {
-                    let entries = fields.0.iter().map(|(name, value)| (name.as_str(), value));
-                    tagged_item(
-                        item_type,
-                        MapDeserializer::<_, serde_json::Error>::new(entries),
-                    )
-                    .ok()
+                .and_then(|idx| {
+                    (if is_hot {
+                        try_take_hot_tagged_item(idx, &mut fields)
+                    } else {
+                        None
+                    })
+                    .or_else(|| {
+                        let entries = fields.0.iter().map(|(name, value)| (name.as_str(), value));
+                        tagged_item(
+                            &fields.0[idx].1,
+                            MapDeserializer::<_, serde_json::Error>::new(entries),
+                        )
+                        .ok()
+                    })
                 });
             match in_place {
                 Some(item) => Ok(item),
@@ -2568,10 +2580,16 @@ fn simple_input_message(
     mut fields: ItemFields,
     r#type: Option<SimpleInputMessageTypeTag>,
 ) -> Result<ResponseInputOutputItem, String> {
-    let role = required_field(&mut fields, "role")?;
+    let role = required_string(&mut fields, "role")?;
     let content = match fields.take("content") {
         Some(Value::String(text)) => StringOrContentParts::String(text),
-        Some(Value::Array(parts)) => StringOrContentParts::Array(content_parts("content", &parts)?),
+        Some(Value::Array(parts)) => StringOrContentParts::Array(if parts.is_empty() {
+            Vec::new()
+        } else if let Some(extras) = validate_parts(&parts) {
+            take_parts(parts, extras)
+        } else {
+            content_parts("content", &parts)?
+        }),
         Some(other) => {
             let expected: &dyn serde::de::Expected = &"a string or an array of content parts";
             let error =
@@ -2580,7 +2598,7 @@ fn simple_input_message(
         }
         None => return Err("missing field `content`".to_string()),
     };
-    let phase = optional_field(&mut fields, "phase")?;
+    let phase = optional_message_phase(&mut fields)?;
     Ok(ResponseInputOutputItem::SimpleInputMessage {
         content,
         role,
@@ -2673,7 +2691,7 @@ fn typed_item_refusal(item: &Value, derived: serde_json::Error) -> String {
     };
     if kind == Some("item_reference") {
         let mut fields = ItemFields(fields.clone().into_iter().collect());
-        return required_field::<String>(&mut fields, "id")
+        return required_string(&mut fields, "id")
             .err()
             .unwrap_or_else(|| derived.to_string());
     }
@@ -3136,30 +3154,369 @@ fn refused_field(
     None
 }
 
-/// `fields[name]` as a `T`, the refusal naming the field; serde's words for
-/// a missing one.
-fn required_field<T: serde::de::DeserializeOwned>(
-    fields: &mut ItemFields,
+#[cold]
+#[inline(never)]
+fn field_value_error<T: serde::de::DeserializeOwned>(
     name: &str,
+    value: Value,
 ) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|error| format!("{name}: {error}"))
+}
+
+fn required_string(fields: &mut ItemFields, name: &str) -> Result<String, String> {
     match fields.take(name) {
-        Some(value) => serde_json::from_value(value).map_err(|error| format!("{name}: {error}")),
+        Some(Value::String(text)) => Ok(text),
+        Some(other) => field_value_error(name, other),
         None => Err(format!("missing field `{name}`")),
     }
 }
 
-/// `fields[name]` as a `T` when present and not null, the refusal naming
-/// the field.
-fn optional_field<T: serde::de::DeserializeOwned>(
-    fields: &mut ItemFields,
-    name: &str,
-) -> Result<Option<T>, String> {
-    match fields.take(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| format!("{name}: {error}")),
+fn parse_message_phase(text: &str) -> Option<MessagePhase> {
+    match text {
+        "commentary" => Some(MessagePhase::Commentary),
+        "final_answer" => Some(MessagePhase::FinalAnswer),
+        _ => None,
     }
+}
+
+fn optional_message_phase(fields: &mut ItemFields) -> Result<Option<MessagePhase>, String> {
+    match fields.take("phase") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if parse_message_phase(&s).is_some() => Ok(parse_message_phase(&s)),
+        Some(other) => field_value_error("phase", other).map(Some),
+    }
+}
+
+fn obj_type(m: &serde_json::Map<String, Value>) -> Option<&str> {
+    m.iter()
+        .find(|(k, _)| k.as_str() == "type")
+        .and_then(|(_, v)| v.as_str())
+}
+
+fn has_str(m: &serde_json::Map<String, Value>, key: &str) -> bool {
+    m.iter().any(|(k, v)| k == key && v.is_string())
+}
+
+fn parse_details(v: &Value) -> Option<(Detail, Option<FileDetail>)> {
+    let s = match v {
+        Value::String(s) => s.as_str(),
+        Value::Object(m) if m.len() == 1 => m
+            .iter()
+            .next()
+            .filter(|(_, x)| x.is_null() || x.as_object().is_some_and(serde_json::Map::is_empty))?
+            .0
+            .as_str(),
+        _ => return None,
+    };
+    Some(match s {
+        "auto" => (Detail::Auto, Some(FileDetail::Auto)),
+        "low" => (Detail::Low, Some(FileDetail::Low)),
+        "high" => (Detail::High, Some(FileDetail::High)),
+        "original" => (Detail::Original, None),
+        _ => return None,
+    })
+}
+
+type PartExtras = Vec<(usize, Vec<Annotation>, Option<ChatLogProbs>)>;
+
+fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
+    let mut extras = Vec::new();
+    for (idx, value) in parts.iter().enumerate() {
+        let m = value.as_object()?;
+        if !match obj_type(m) {
+            Some("input_text") => has_str(m, "text"),
+            Some("refusal") => has_str(m, "refusal"),
+            Some("output_text") => {
+                let (mut has_text, mut ann, mut lp): (bool, Option<Vec<Annotation>>, _) =
+                    (false, None, None);
+                for (k, v) in m {
+                    match k.as_str() {
+                        "text" => has_text = v.is_string(),
+                        "annotations" if v.as_array().is_some_and(Vec::is_empty) => {}
+                        "annotations" if v.is_array() => ann = Some(Vec::deserialize(v).ok()?),
+                        "annotations" => return None,
+                        "logprobs" if !v.is_null() => lp = Some(ChatLogProbs::deserialize(v).ok()?),
+                        _ => {}
+                    }
+                }
+                if has_text && (ann.is_some() || lp.is_some()) {
+                    if extras.is_empty() {
+                        extras.reserve_exact(1);
+                    }
+                    extras.push((idx, ann.unwrap_or_default(), lp));
+                }
+                has_text
+            }
+            Some(k @ ("input_image" | "input_file")) => {
+                let img = k == "input_image";
+                m.iter().all(|(f, v)| match f.as_str() {
+                    "file_id" => v.is_null() || v.is_string(),
+                    "image_url" if img => v.is_null() || v.is_string(),
+                    "file_data" | "file_url" | "filename" if !img => v.is_null() || v.is_string(),
+                    "detail" => {
+                        v.is_null() || parse_details(v).is_some_and(|(_, fd)| img || fd.is_some())
+                    }
+                    _ => true,
+                })
+            }
+            _ => false,
+        } {
+            return None;
+        }
+    }
+    Some(extras)
+}
+
+fn take_parts(parts: Vec<Value>, extras: PartExtras) -> Vec<ResponseContentPart> {
+    use ResponseContentPart as P;
+    let mut ex = extras.into_iter().peekable();
+    let mut out = Vec::with_capacity(parts.len());
+    for (i, value) in parts.into_iter().enumerate() {
+        let Value::Object(m) = value else { continue };
+        let kind = match obj_type(&m) {
+            Some("input_text") => 1u8,
+            Some("refusal") => 2,
+            Some("output_text") => 3,
+            Some("input_image") => 4,
+            _ => 5,
+        };
+        let (mut text, mut refusal) = (String::new(), String::new());
+        let (mut d, mut fd, mut data, mut id, mut url, mut name) =
+            (None, None, None, None, None, None);
+        for (k, v) in m {
+            match (k.as_str(), v) {
+                ("text", Value::String(s)) => text = s,
+                ("refusal", Value::String(s)) => refusal = s,
+                ("detail", v) => {
+                    (d, fd) = parse_details(&v).map_or((None, None), |(a, b)| (Some(a), b));
+                }
+                ("file_id", Value::String(s)) => id = Some(s),
+                ("image_url", Value::String(s)) if kind == 4 => url = Some(s),
+                ("file_data", Value::String(s)) if kind == 5 => data = Some(s),
+                ("file_url", Value::String(s)) if kind == 5 => url = Some(s),
+                ("filename", Value::String(s)) if kind == 5 => name = Some(s),
+                _ => {}
+            }
+        }
+        out.push(match kind {
+            1 => P::InputText { text },
+            2 => P::Refusal { refusal },
+            3 => {
+                let (annotations, logprobs) = ex
+                    .next_if(|x| x.0 == i)
+                    .map_or_else(Default::default, |x| (x.1, x.2));
+                P::OutputText {
+                    text,
+                    annotations,
+                    logprobs,
+                }
+            }
+            4 => P::InputImage {
+                detail: d,
+                file_id: id,
+                image_url: url,
+            },
+            _ => P::InputFile {
+                detail: fd,
+                file_data: data,
+                file_id: id,
+                file_url: url,
+                filename: name,
+            },
+        });
+    }
+    out
+}
+
+fn take_map_str(m: serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    m.into_iter().find_map(|(k, v)| match v {
+        Value::String(s) if k == key => Some(s),
+        _ => None,
+    })
+}
+
+fn take_tagged_texts<T>(e: &mut [(String, Value)], i: Option<usize>, f: fn(String) -> T) -> Vec<T> {
+    match i.map(|i| std::mem::take(&mut e[i].1)) {
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::Object(m) => take_map_str(m, "text").map(f),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn str_idx(idx: usize, value: &Value, allow_null: bool) -> Option<Option<usize>> {
+    match value {
+        Value::String(_) => Some(Some(idx)),
+        Value::Null if allow_null => Some(None),
+        _ => None,
+    }
+}
+
+fn take_opt_str(entries: &mut [(String, Value)], idx: Option<usize>) -> Option<String> {
+    match std::mem::take(&mut entries[idx?].1) {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// Moves the four hot kinds out of `f`; returning `None` leaves `f` untouched
+/// because every check runs before the first `std::mem::take`.
+#[inline(never)]
+fn try_take_hot_tagged_item(i: usize, f: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+    match f.0[i].1.as_str()? {
+        "message" => try_take_message(f),
+        "reasoning" => try_take_reasoning(f),
+        "function_call" => try_take_function_item(f, false),
+        "function_call_output" => try_take_function_item(f, true),
+        _ => None,
+    }
+}
+
+fn try_take_message(fields: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+    let (mut id, mut role, mut content, mut status, mut phase) = (None, None, None, None, None);
+    for (idx, (key, val)) in fields.0.iter().enumerate() {
+        match key.as_str() {
+            "id" => id = str_idx(idx, val, false)?,
+            "role" => role = str_idx(idx, val, false)?,
+            "content" if val.is_array() => content = Some(idx),
+            "content" => return None,
+            "status" => status = str_idx(idx, val, true)?,
+            "phase" => match val {
+                Value::Null => phase = None,
+                Value::String(s) => phase = Some(parse_message_phase(s)?),
+                _ => return None,
+            },
+            _ => {}
+        }
+    }
+    let (id, role, content) = (id?, role?, content?);
+    let extras = validate_parts(fields.0[content].1.as_array()?)?;
+    let e = &mut fields.0;
+    let content = match std::mem::take(&mut e[content].1) {
+        Value::Array(p) => take_parts(p, extras),
+        _ => Vec::new(),
+    };
+    Some(ResponseInputOutputItem::Message {
+        id: take_opt_str(e, Some(id)).unwrap_or_default(),
+        role: take_opt_str(e, Some(role)).unwrap_or_default(),
+        content,
+        status: take_opt_str(e, status),
+        phase,
+    })
+}
+
+fn try_take_reasoning(fields: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+    let (mut id, mut summary, mut content, mut enc, mut status) = (None, None, None, None, None);
+    let tagged = |idx, val: &Value, tag| match val {
+        Value::Null => Some(None),
+        Value::Array(a) => a
+            .iter()
+            .all(|v| {
+                v.as_object()
+                    .is_some_and(|m| obj_type(m) == Some(tag) && has_str(m, "text"))
+            })
+            .then_some(Some(idx)),
+        _ => None,
+    };
+    for (idx, (key, val)) in fields.0.iter().enumerate() {
+        match key.as_str() {
+            "id" => id = str_idx(idx, val, true)?,
+            "summary" => summary = tagged(idx, val, "summary_text")?,
+            "content" => content = tagged(idx, val, "reasoning_text")?,
+            "encrypted_content" => enc = str_idx(idx, val, true)?,
+            "status" => status = str_idx(idx, val, true)?,
+            _ => {}
+        }
+    }
+    let e = &mut fields.0;
+    Some(ResponseInputOutputItem::Reasoning {
+        id: take_opt_str(e, id),
+        summary: take_tagged_texts(e, summary, |text| SummaryTextContent::SummaryText { text }),
+        content: take_tagged_texts(e, content, |text| ResponseReasoningContent::ReasoningText {
+            text,
+        }),
+        encrypted_content: take_opt_str(e, enc),
+        status: take_opt_str(e, status),
+    })
+}
+
+fn take_caller(e: &mut [(String, Value)], caller: Option<(usize, bool)>) -> Option<ToolCallCaller> {
+    match caller? {
+        (_, false) => Some(ToolCallCaller::Direct),
+        (i, true) => match std::mem::take(&mut e[i].1) {
+            Value::Object(m) => {
+                take_map_str(m, "caller_id").map(|caller_id| ToolCallCaller::Program { caller_id })
+            }
+            _ => None,
+        },
+    }
+}
+
+fn try_take_function_item(f: &mut ItemFields, is_output: bool) -> Option<ResponseInputOutputItem> {
+    use ResponseInputOutputItem as I;
+    let (mut id, mut call_id, mut caller, mut name, mut ns) = (None, None, None, None, None);
+    let (mut args, mut out, mut status) = (None, None, None);
+    for (idx, (key, val)) in f.0.iter().enumerate() {
+        match key.as_str() {
+            "id" => id = str_idx(idx, val, true)?,
+            "call_id" => call_id = str_idx(idx, val, is_output)?,
+            "caller" => match val {
+                Value::Null => caller = None,
+                Value::Object(m) => match obj_type(m) {
+                    Some("direct") => caller = Some((idx, false)),
+                    Some("program") if has_str(m, "caller_id") => caller = Some((idx, true)),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            "name" => name = str_idx(idx, val, is_output)?,
+            "namespace" => ns = str_idx(idx, val, true)?,
+            "arguments" if !is_output => args = str_idx(idx, val, false)?,
+            "output" if !is_output => out = str_idx(idx, val, true)?,
+            "output" if matches!(val, Value::String(_) | Value::Array(_)) => out = Some(idx),
+            "output" => return None,
+            "status" => status = str_idx(idx, val, true)?,
+            _ => {}
+        }
+    }
+    if is_output {
+        let oi = out?;
+        let ex = match &f.0[oi].1 {
+            Value::Array(p) => Some(validate_parts(p)?),
+            _ => None,
+        };
+        let e = &mut f.0;
+        let output = match (std::mem::take(&mut e[oi].1), ex) {
+            (Value::String(s), _) => StringOrContentParts::String(s),
+            (Value::Array(p), Some(ex)) => StringOrContentParts::Array(take_parts(p, ex)),
+            _ => StringOrContentParts::Array(Vec::new()),
+        };
+        return Some(I::FunctionCallOutput {
+            id: take_opt_str(e, id),
+            call_id: take_opt_str(e, call_id),
+            caller: take_caller(e, caller),
+            name: take_opt_str(e, name),
+            namespace: take_opt_str(e, ns),
+            output,
+            status: take_opt_str(e, status),
+        });
+    }
+    let (ci, ni, ai) = (call_id?, name?, args?);
+    let e = &mut f.0;
+    Some(I::FunctionToolCall {
+        id: take_opt_str(e, id),
+        call_id: take_opt_str(e, Some(ci)).unwrap_or_default(),
+        caller: take_caller(e, caller),
+        name: take_opt_str(e, Some(ni)).unwrap_or_default(),
+        namespace: take_opt_str(e, ns),
+        arguments: take_opt_str(e, Some(ai)).unwrap_or_default(),
+        output: take_opt_str(e, out),
+        status: take_opt_str(e, status),
+    })
 }
 
 /// The value as serde describes a refused one (`integer `7``, `map`, ...).
@@ -7879,6 +8236,76 @@ mod tests {
                 tool_choice_refusal(&request(&asked)),
                 not_found("first_missing"),
                 "a list of {length} with two names nothing declares"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_move_hot_tagged_items_and_simple_messages_match_derived_reader() {
+        let cases = [
+            r#"{"type":"message","id":"m1","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"ok","annotations":[],"logprobs":null},{"type":"refusal","refusal":"no","text":"ignored"}]}"#,
+            r#"{"content":[{"type":"input_text","text":"hi","file_id":"ignored"},{"type":"input_image","image_url":"https://e/a.png","detail":"original"}],"role":"user","id":"m2","type":"message"}"#,
+            r#"{"role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_file","filename":"f.pdf","detail":"high"}],"phase":"commentary"}"#,
+            r#"{"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"hi"}]}"#,
+            r#"{"type":"message","id":"m3","role":"assistant","phase":{"commentary":null},"content":[{"type":"output_text","text":"hi","annotations":[{"type":"url_citation","url":"https://e","title":"t","start_index":0,"end_index":1}]}]}"#,
+            r#"{"type":"reasoning","id":null,"summary":null,"content":null,"encrypted_content":"enc","status":"completed"}"#,
+            r#"{"summary":[{"text":"s","type":"summary_text"}],"content":[{"type":"reasoning_text","text":"r"}],"type":"reasoning"}"#,
+            r#"{"arguments":"{}","call_id":"c1","name":"f","type":"function_call","id":"fc1","namespace":"ns","output":null,"status":"completed","caller":null}"#,
+            r#"{"type":"function_call","call_id":"c2","name":"f","arguments":"{}","caller":{"type":"direct"}}"#,
+            r#"{"type":"function_call","call_id":"c2b","name":"f","arguments":"{}","caller":{"type":"direct","caller_id":"ignored"}}"#,
+            r#"{"type":"function_call","call_id":"c3","name":"f","arguments":"{}","caller":{"type":"program","caller_id":"p1"}}"#,
+            r#"{"type":"function_call_output","call_id":"c1","output":"ok","status":"completed","arguments":123}"#,
+            r#"{"output":[{"type":"input_text","text":"ok"},{"type":"input_image","file_id":"f1","detail":"auto"}],"type":"function_call_output","caller":{"type":"direct"}}"#,
+            r#"{"type":"item_reference","id":"item_1"}"#,
+            r#"{"type":"item_reference"}"#,
+            r#"{"role":"user","content":[{"type":"input_text","text":"ok"},{"type":"input_image","detail":"bad"}]}"#,
+            r#"{"role":"user","content":[{"type":"input_file","detail":"original"}]}"#,
+            r#"{"type":"message","id":"m4","role":"user","content":[{"type":"input_text","text":"ok"},{"type":"output_text","text":"x","annotations":null}]}"#,
+            r#"{"type":"message","id":"m5","role":"user","content":[{"type":"input_text","text":"ok"},{"type":"input_image","detail":"bad"}]}"#,
+            r#"{"type":"function_call","name":"f","arguments":"{}"}"#,
+            r#"{"type":"function_call_output","call_id":"c1"}"#,
+            r#"{"type":"reasoning","summary":[{"type":"summary_text"}]}"#,
+            r#"{"role":7,"content":"hi"}"#,
+            r#"{"role":"user","content":"hi","phase":"bad"}"#,
+            r#"{"role":"user","content":"hi","phase":{"commentary":null}}"#,
+            r#"{"type":"message","id":"m6","role":"user","content":[{"type":"input_image","detail":{"auto":null}}]}"#,
+            r#"{"type":"message","id":"m7","role":"assistant","content":[{"type":"output_text","text":"hi","logprobs":{"content":[]}}]}"#,
+            r#"{"role":"user","content":[{"type":"input_file","filename":"a.pdf","detail":{"low":null}}]}"#,
+            r#"{"type":"function_call","call_id":"c1","name":"f","caller":{"type":"program","caller_id":"p1"}}"#,
+            r#"{"type":"function_call_output","call_id":"c1","caller":{"type":"program","caller_id":"p1"}}"#,
+        ];
+        for raw in cases {
+            let value: Value = serde_json::from_str(raw).expect("valid JSON");
+            let from_derived = ResponseInputOutputItem::deserialize(&value)
+                .ok()
+                .map(|item| format!("{:?}", ResponseInput::Items(vec![item])));
+            let wrapped = format!(r#"{{"model":"m","input":[{raw}]}}"#);
+            let from_str = serde_json::from_str::<ResponsesRequest>(&wrapped)
+                .ok()
+                .map(|req| format!("{:?}", req.input));
+            let from_val = serde_json::from_value::<ResponsesRequest>(
+                serde_json::json!({"model": "m", "input": [value]}),
+            )
+            .ok()
+            .map(|req| format!("{:?}", req.input));
+            assert_eq!(from_str, from_derived, "from_str mismatch on {raw}");
+            assert_eq!(from_val, from_derived, "from_value mismatch on {raw}");
+        }
+
+        let err = serde_json::from_str::<ResponsesRequest>(
+            r#"{"model":"m","input":[{"type":"message","id":"m5","role":"user","content":[{"type":"input_text","text":"ok"},{"type":"input_image","detail":"bad"}]}]}"#,
+        )
+        .expect_err("bad detail at index 1");
+        assert!(err.to_string().contains("content[1].detail"), "{err}");
+
+        for bad in [
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}","extra":1e400}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}","extra":"\udc00"}]}"#,
+            r#"{"model":"m","input":[{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"a","text":"b"}]}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ResponsesRequest>(bad).is_err(),
+                "expected refusal on {bad}"
             );
         }
     }

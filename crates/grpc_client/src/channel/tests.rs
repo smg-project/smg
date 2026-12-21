@@ -5,6 +5,7 @@ mod policy;
 use std::{
     future::{poll_fn, Future},
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -19,6 +20,7 @@ use smg_worker::worker::EngineDial;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
+    sync::{oneshot, watch},
     task::coop::{consume_budget, has_budget_remaining},
 };
 use tonic::codegen::{http, Body as _, Bytes, Service};
@@ -27,7 +29,8 @@ use super::{
     bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
-        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, KV_EVENT_STREAM_WINDOW, STREAM_WINDOW,
+        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, KV_EVENT_STREAM_WINDOW, KV_MIN_FRAME_BYTES,
+        STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
@@ -199,8 +202,34 @@ where
         .shared
         .live
         .lock()
-        .expect("the test channel's connection lock") = Some(Connection { requests, end });
+        .expect("the test channel's connection lock") = Some(Connection {
+        requests,
+        end,
+        peer_addr: None,
+    });
     channel
+}
+
+impl Channel {
+    fn with_test_resolver(
+        endpoint: &str,
+        connect_timeout: Duration,
+        resolver: super::TestResolver,
+    ) -> Result<Self, BoxError> {
+        let shared = Arc::new(super::Shared {
+            origin: super::origin_of(endpoint)?,
+            authorization: None,
+            connect_timeout,
+            stream_window: STREAM_WINDOW,
+            primary: None,
+            peer: watch::Sender::new(None),
+            live: Mutex::new(None),
+            dial: Arc::new(tokio::sync::Mutex::new(())),
+            dialing: Mutex::new(None),
+            resolver: Some(resolver),
+        });
+        Ok(Self::from_shared(shared, &EngineDial::default()))
+    }
 }
 
 fn request(path: &str, body: tonic::body::Body) -> http::Request<tonic::body::Body> {
@@ -246,14 +275,18 @@ async fn serve_grpc_ok(io: TcpStream, on_request: impl Fn(&http::Request<h2::Rec
             .header("content-type", "application/grpc")
             .body(())
             .expect("response");
-        let mut send = respond
-            .send_response(response, false)
-            .expect("send headers");
-        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
-            .expect("send the message");
+        let Ok(mut send) = respond.send_response(response, false) else {
+            continue;
+        };
+        if send
+            .send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+            .is_err()
+        {
+            continue;
+        }
         let mut trailers = http::HeaderMap::new();
         trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-        send.send_trailers(trailers).expect("send trailers");
+        let _ = send.send_trailers(trailers);
         // The request's body, unread, outlives the answer: no reset
         // for a body that arrives after the answer went out.
         drop(request);
@@ -923,6 +956,7 @@ async fn blast_unread_data_frames(
     stream_window: u32,
     connection_window: u32,
     frames: usize,
+    frame: &'static [u8],
 ) -> BlastOutcome {
     // Keep the HTTP/2 exchange in memory: closing TCP with unread DATA can surface as a connection
     // reset on macOS instead of the GOAWAY.
@@ -946,10 +980,10 @@ async fn blast_unread_data_frames(
         let mut send = respond
             .send_response(response, false)
             .expect("send headers");
-        send.reserve_capacity(frames);
+        send.reserve_capacity(frames * frame.len());
         for sent in 0..frames {
             // Every frame must be queued; a short blast would let `StillOpen` below pass vacuously.
-            send.send_data(Bytes::from_static(b"x"), false)
+            send.send_data(Bytes::from_static(frame), false)
                 .unwrap_or_else(|err| panic!("send_data failed after {sent} frames: {err}"));
         }
         match tokio::time::timeout(Duration::from_secs(5), conn.accept()).await {
@@ -978,7 +1012,7 @@ async fn blast_unread_data_frames(
 #[tokio::test]
 async fn oversized_stream_window_goaways_on_unread_token_frames() {
     const MIB: u32 = 1024 * 1024;
-    let outcome = blast_unread_data_frames(16 * MIB, 32 * MIB, 70_000).await;
+    let outcome = blast_unread_data_frames(16 * MIB, 32 * MIB, 70_000, b"x").await;
     assert!(
         matches!(
             outcome,
@@ -994,12 +1028,478 @@ async fn the_profile_survives_unread_token_frames() {
         STREAM_WINDOW,
         CONNECTION_WINDOW,
         STREAM_WINDOW as usize + 1_024,
+        b"x",
     )
     .await;
     assert!(
         matches!(outcome, BlastOutcome::StillOpen),
         "expected the connection to survive, got {outcome:?}"
     );
+}
+
+#[tokio::test]
+async fn kv_event_profile_survives_unread_batch_frames() {
+    static MIN_BATCH_FRAME: [u8; KV_MIN_FRAME_BYTES] = [b'x'; KV_MIN_FRAME_BYTES];
+    let outcome = blast_unread_data_frames(
+        KV_EVENT_STREAM_WINDOW,
+        CONNECTION_WINDOW,
+        (KV_EVENT_STREAM_WINDOW as usize / KV_MIN_FRAME_BYTES) + 64,
+        &MIN_BATCH_FRAME,
+    )
+    .await;
+    assert!(
+        matches!(outcome, BlastOutcome::StillOpen),
+        "expected KV-event connection to survive unread 16-byte frames, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_caller_does_not_abort_in_flight_sibling_dial() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (sibling_accepted_tx, sibling_accepted_rx) = oneshot::channel();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only peer")]
+    tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            let (primary_io, _) = listener.accept().await.expect("accept primary");
+            accepted.fetch_add(1, Ordering::SeqCst);
+            #[expect(clippy::disallowed_methods, reason = "test-only connection")]
+            tokio::spawn(serve_grpc_ok(primary_io, |_| {}));
+
+            let (sibling_io, _) = listener.accept().await.expect("accept sibling");
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let _ = sibling_accepted_tx.send(());
+            #[expect(clippy::disallowed_methods, reason = "test-only connection")]
+            tokio::spawn(serve_grpc_ok(sibling_io, |_| {}));
+
+            while let Ok((extra_io, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                #[expect(clippy::disallowed_methods, reason = "test-only connection")]
+                tokio::spawn(serve_grpc_ok(extra_io, |_| {}));
+            }
+        }
+    });
+
+    let main = super::connect_channel(&url).await.expect("main channel");
+    let mut kv = main.kv_event_sibling();
+
+    let held = kv.shared.dial.lock().await;
+    let mut kv_first = kv.clone();
+    let mut first = Box::pin(call(
+        &mut kv_first,
+        request("/kv/Subscribe", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+    drop(first);
+    drop(kv_first);
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), sibling_accepted_rx)
+        .await
+        .expect("in-flight sibling dial completes after caller cancellation")
+        .expect("sibling tcp accepted");
+
+    let response = call(
+        &mut kv,
+        request("/kv/Subscribe", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("retry uses connection published by the surviving sibling dial");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn kv_event_sibling_skips_black_hole_and_retries_complete_multi_addr_dial() {
+    let black_hole = testing::black_hole_endpoint().await;
+    let black_hole_addr: SocketAddr = black_hole
+        .url
+        .trim_start_matches("grpc://")
+        .parse()
+        .expect("black hole addr");
+    let healthy = OkPeer::start("127.0.0.1:0").await;
+    let healthy_addr: SocketAddr = healthy
+        .url
+        .trim_start_matches("http://")
+        .parse()
+        .expect("healthy addr");
+
+    let resolutions = Arc::new(AtomicUsize::new(0));
+    let resolver: super::TestResolver = Arc::new({
+        let resolutions = Arc::clone(&resolutions);
+        move |_| {
+            resolutions.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![black_hole_addr, healthy_addr])
+        }
+    });
+    let main = Channel::with_test_resolver(
+        "http://engine.invalid:8080",
+        Duration::from_millis(600),
+        Arc::clone(&resolver),
+    )
+    .expect("channel");
+    main.shared
+        .ready()
+        .await
+        .expect("primary reaches healthy address");
+    assert_eq!(resolutions.load(Ordering::SeqCst), 1);
+
+    let mut kv = main.kv_event_sibling();
+    let response = tokio::time::timeout(
+        Duration::from_millis(150),
+        call(
+            &mut kv,
+            request("/kv/Subscribe", tonic::body::Body::empty()),
+        ),
+    )
+    .await
+    .expect("sibling dials primary peer directly under short deadline")
+    .expect("sibling request ok");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(resolutions.load(Ordering::SeqCst), 1);
+    assert_eq!(healthy.connections(), 2);
+
+    let retry_resolutions = Arc::new(AtomicUsize::new(0));
+    let retry_resolver: super::TestResolver = Arc::new({
+        let retry_resolutions = Arc::clone(&retry_resolutions);
+        move |_| {
+            retry_resolutions.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![black_hole_addr, healthy_addr])
+        }
+    });
+    let unconnected = Channel::with_test_resolver(
+        "http://engine.invalid:8080",
+        Duration::from_millis(600),
+        retry_resolver,
+    )
+    .expect("unconnected channel");
+    let mut kv_retry = unconnected.kv_event_sibling();
+
+    let mut timeouts = 0usize;
+    let mut succeeded = false;
+    for _ in 0..10 {
+        match tokio::time::timeout(
+            Duration::from_millis(120),
+            call(
+                &mut kv_retry,
+                request("/kv/Subscribe", tonic::body::Body::empty()),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                assert_eq!(resp.status(), http::StatusCode::OK);
+                succeeded = true;
+                break;
+            }
+            Ok(Err(err)) => panic!("unexpected dial failure: {err}"),
+            Err(_) => timeouts += 1,
+        }
+    }
+    assert!(succeeded, "bounded dial should complete across retries");
+    assert!(timeouts >= 1, "at least one short-deadline retry cancelled");
+    assert_eq!(retry_resolutions.load(Ordering::SeqCst), 1);
+    healthy.stop().await;
+}
+
+#[tokio::test]
+async fn kv_event_sibling_binds_to_primary_peer_and_closes_when_primary_moves() {
+    let listener_a = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind server a");
+    let addr_a = listener_a.local_addr().expect("addr a");
+    let (drop_primary_tx, drop_primary_rx) = oneshot::channel::<()>();
+    let (primary_dropped_tx, primary_dropped_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only server a")]
+    tokio::spawn(async move {
+        let (primary_io, _) = listener_a.accept().await.expect("accept primary on a");
+        #[expect(clippy::disallowed_methods, reason = "test-only primary task")]
+        let primary_task = tokio::spawn(serve_grpc_ok(primary_io, |_| {}));
+
+        let (kv_io, _) = listener_a.accept().await.expect("accept kv on a");
+        #[expect(clippy::disallowed_methods, reason = "test-only kv stream task")]
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(kv_io).await.expect("h2 handshake");
+            let (_req, mut respond) = conn
+                .accept()
+                .await
+                .expect("kv request")
+                .expect("valid request");
+            let head = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("response");
+            let mut send = respond.send_response(head, false).expect("send headers");
+            send.send_data(Bytes::from_static(b"from-a"), false)
+                .expect("send first chunk");
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+
+        let _ = drop_primary_rx.await;
+        primary_task.abort();
+        let _ = primary_task.await;
+        let _ = primary_dropped_tx.send(());
+    });
+
+    let server_b = OkPeer::start("127.0.0.1:0").await;
+    let addr_b: SocketAddr = server_b
+        .url
+        .trim_start_matches("http://")
+        .parse()
+        .expect("addr b");
+
+    let dns = Arc::new(Mutex::new(vec![addr_a]));
+    let resolver: super::TestResolver = Arc::new({
+        let dns = Arc::clone(&dns);
+        move |_| Ok(dns.lock().unwrap().clone())
+    });
+
+    let mut main = Channel::with_test_resolver(
+        "http://engine.invalid:8080",
+        DEFAULT_CONNECT_TIMEOUT,
+        resolver,
+    )
+    .expect("channel");
+    main.shared
+        .ready()
+        .await
+        .expect("primary connects to server a");
+    let mut kv = main.kv_event_sibling();
+
+    // Flip DNS to server_b while primary stays connected to server_a.
+    *dns.lock().unwrap() = vec![addr_b];
+
+    let mut kv_body = call(
+        &mut kv,
+        request("/kv/Subscribe", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("kv opens on server a")
+    .into_body();
+    let first = poll_fn(|cx| Pin::new(&mut kv_body).poll_frame(cx))
+        .await
+        .expect("first frame")
+        .expect("valid frame")
+        .into_data()
+        .expect("data frame");
+    assert_eq!(first, Bytes::from_static(b"from-a"));
+    assert_eq!(server_b.connections(), 0);
+
+    // Drop primary on server_a; primary reconnects to server_b.
+    drop_primary_tx.send(()).expect("drop primary");
+    primary_dropped_rx.await.expect("primary dropped");
+    for _ in 0..2 {
+        if call(&mut main, request("/health", tonic::body::Body::empty()))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+    }
+    assert_eq!(server_b.connections(), 1);
+
+    let ended = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut kv_body).poll_frame(cx)),
+    )
+    .await
+    .expect("open kv stream terminates when primary moves");
+    assert!(
+        matches!(ended, Some(Err(_)) | None),
+        "expected stream termination, got {ended:?}"
+    );
+
+    let reopened = call(
+        &mut kv,
+        request("/kv/Subscribe", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("kv reopens on server b");
+    assert_eq!(reopened.status(), http::StatusCode::OK);
+    assert_eq!(server_b.connections(), 2);
+    server_b.stop().await;
+}
+
+#[tokio::test]
+async fn kv_event_sibling_connects_with_duration_max_timeout() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let main = super::connect_channel_with_timeout(&peer.url, Duration::MAX)
+        .await
+        .expect("main channel with Duration::MAX");
+    let mut kv = main.kv_event_sibling();
+    let response = call(
+        &mut kv,
+        request("/kv/Subscribe", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("sibling connects without Instant overflow");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(peer.connections(), 2);
+    peer.stop().await;
+}
+
+#[tokio::test]
+async fn in_flight_sibling_dial_does_not_pin_primary_shared() {
+    let main = Channel::unconnected("http://127.0.0.1:1", Duration::from_secs(30))
+        .expect("unconnected channel");
+    let main_dial = Arc::clone(&main.shared.dial);
+    let _held = main_dial.lock().await;
+    let primary_weak = Arc::downgrade(&main.shared);
+    let kv = main.kv_event_sibling();
+    let mut kv_rx = kv.shared.start_dial().expect_err("starts sibling dial");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while main.shared.dialing.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sibling kicked off primary dial");
+
+    drop(main);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), kv_rx.wait_for(Option::is_some))
+        .await
+        .expect("dropping primary aborts its dial promptly")
+        .expect("watch channel remained open");
+    assert!(matches!(outcome.as_ref(), Some(Err(_))));
+    assert_eq!(
+        primary_weak.strong_count(),
+        0,
+        "in-flight sibling dial awaiting primary must not pin primary Shared"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let black_hole = testing::black_hole_endpoint().await;
+        let bh_addr: SocketAddr = black_hole
+            .url
+            .trim_start_matches("grpc://")
+            .parse()
+            .expect("black hole addr");
+        let peer = OkPeer::start("127.0.0.1:0").await;
+        let main = super::connect_channel_with_timeout(&peer.url, Duration::from_secs(30))
+            .await
+            .expect("main channel");
+        main.shared.peer.send_replace(Some(bh_addr));
+        let primary_weak = Arc::downgrade(&main.shared);
+        let kv = main.kv_event_sibling();
+        let _kv_rx = kv.shared.start_dial().expect_err("starts sibling connect");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while main.shared.peer.receiver_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sibling entered connect select loop");
+
+        drop(main);
+        assert_eq!(
+            primary_weak.strong_count(),
+            0,
+            "in-flight sibling connect must not pin primary Shared"
+        );
+        drop(kv);
+        peer.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn panicking_dial_clears_single_flight_slot_for_next_call() {
+    let healthy = OkPeer::start("127.0.0.1:0").await;
+    let healthy_addr: SocketAddr = healthy
+        .url
+        .trim_start_matches("http://")
+        .parse()
+        .expect("healthy addr");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let resolver: super::TestResolver = Arc::new({
+        let attempts = Arc::clone(&attempts);
+        move |_| {
+            assert!(
+                attempts.fetch_add(1, Ordering::SeqCst) != 0,
+                "simulated dial panic"
+            );
+            Ok(vec![healthy_addr])
+        }
+    });
+    let mut channel = Channel::with_test_resolver(
+        "http://engine.invalid:8080",
+        DEFAULT_CONNECT_TIMEOUT,
+        resolver,
+    )
+    .expect("channel");
+
+    let first = call(&mut channel, request("/health", tonic::body::Body::empty())).await;
+    assert!(first.is_err(), "panicking dial fails the first call");
+
+    let second = call(&mut channel, request("/health", tonic::body::Body::empty()))
+        .await
+        .expect("subsequent call recovers instead of wedging");
+    assert_eq!(second.status(), http::StatusCode::OK);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    healthy.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sibling_dial_retries_new_peer_when_primary_moves_during_connect() {
+    let black_hole = testing::black_hole_endpoint().await;
+    let bh_addr: SocketAddr = black_hole
+        .url
+        .trim_start_matches("grpc://")
+        .parse()
+        .expect("black hole addr");
+    let server_a = OkPeer::start("127.0.0.1:0").await;
+    let server_b = OkPeer::start("127.0.0.1:0").await;
+    let addr_b: SocketAddr = server_b
+        .url
+        .trim_start_matches("http://")
+        .parse()
+        .expect("addr b");
+
+    let main = super::connect_channel_with_timeout(&server_a.url, Duration::from_secs(30))
+        .await
+        .expect("primary connects to server a");
+    main.shared.peer.send_replace(Some(bh_addr));
+    let mut kv = main.kv_event_sibling();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only concurrent call")]
+    let kv_call = tokio::spawn(async move {
+        call(
+            &mut kv,
+            request("/kv/Subscribe", tonic::body::Body::empty()),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while main.shared.peer.receiver_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sibling started dialing black hole");
+
+    main.shared.peer.send_replace(Some(addr_b));
+
+    let response = tokio::time::timeout(Duration::from_secs(5), kv_call)
+        .await
+        .expect("sibling finishes on new peer")
+        .expect("kv task joined")
+        .expect("sibling retries onto server b");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(server_b.connections(), 1);
+    server_a.stop().await;
+    server_b.stop().await;
 }
 
 /// Serve `io` at the frame level: the server preface, SETTINGS and

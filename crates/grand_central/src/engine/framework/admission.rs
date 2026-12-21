@@ -776,7 +776,7 @@ impl LoadLimits {
         self.local_pools == 0
     }
 
-    fn enforced_queue_pools(&self) -> u8 {
+    pub(crate) fn enforced_queue_pools(&self) -> u8 {
         if self.hears_no_report() && !self.needs_reports_to_hold() {
             self.local_pools
         } else {

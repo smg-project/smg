@@ -10,6 +10,7 @@ use std::{
     fmt,
     future::{poll_fn, Future},
     io,
+    net::SocketAddr,
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -26,6 +27,7 @@ use h2::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
+    sync::watch,
     time::{sleep, Instant},
 };
 use tonic::codegen::{http::Uri, Bytes};
@@ -58,7 +60,11 @@ pub(super) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 
 /// Dedicated KV-event channels carry snapshot chunks isolated from `Generate` streams.
+/// At most three streams share one connection and gRPC `KvEventBatch` frames are >= 16 bytes
+/// (5-byte gRPC prefix plus header fields), keeping all three stalled streams inside h2's budget.
 pub(super) const KV_EVENT_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+
+pub(super) const KV_MIN_FRAME_BYTES: usize = 16;
 
 /// It sizes h2's small-DATA-frame budget, which is half of this window.
 pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
@@ -66,7 +72,10 @@ pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 // A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
 // keeps a few stalled streams from tearing down the connection.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
-const _: () = assert!(KV_EVENT_STREAM_WINDOW <= CONNECTION_WINDOW);
+const _: () = assert!(
+    (KV_EVENT_STREAM_WINDOW as usize / KV_MIN_FRAME_BYTES) * (256 - KV_MIN_FRAME_BYTES) * 3
+        <= (CONNECTION_WINDOW as usize) / 2
+);
 
 pub(super) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 
@@ -80,6 +89,7 @@ pub(super) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 pub(super) struct Connection {
     pub(super) requests: SendRequest<Bytes>,
     pub(super) end: Arc<End>,
+    pub(super) peer_addr: Option<SocketAddr>,
 }
 
 /// How a connection ended, as the calls on it read their failures. h2
@@ -156,7 +166,7 @@ impl DialFailure {
         )
     }
 
-    fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
+    pub(super) fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
             Self {
@@ -185,16 +195,6 @@ impl DialFailure {
         })
     }
 
-    pub(super) fn replay_of(error: &(dyn std::error::Error + 'static)) -> Self {
-        Self::of(error).cloned().unwrap_or_else(|| {
-            let text = error.to_string();
-            Self {
-                with_peer: text.clone(),
-                without_peer: text,
-            }
-        })
-    }
-
     pub(super) fn without_peer(&self) -> &str {
         &self.without_peer
     }
@@ -214,6 +214,8 @@ pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
     stream_window: u32,
+    addresses: Option<Vec<SocketAddr>>,
+    peer_watch: Option<PeerWatch>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -225,16 +227,24 @@ pub(super) async fn connect(
         .trim_end_matches(']');
     let port = origin.port_u16().unwrap_or(80);
     let peer = super::peer_of(origin);
-    let socket = tokio::time::timeout(connect_timeout, connect_tcp(host, port, connect_timeout))
-        .await
-        .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-    connect_io(socket, peer, stream_window).await
+    let (socket, address) = tokio::time::timeout(
+        connect_timeout,
+        connect_tcp(host, port, connect_timeout, addresses),
+    )
+    .await
+    .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
+    connect_io(socket, peer, stream_window, Some(address), peer_watch).await
 }
 
-async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
+async fn connect_tcp(
+    host: &str,
+    port: u16,
+    within: Duration,
+    addresses: Option<Vec<SocketAddr>>,
+) -> io::Result<(TcpStream, SocketAddr)> {
     // The keep-alive idle time stays the kernel's: setting it needs socket2, kept out of this
     // crate.
-    fn socket_for(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
+    fn socket_for(address: SocketAddr) -> io::Result<tokio::net::TcpSocket> {
         let socket = if address.is_ipv4() {
             tokio::net::TcpSocket::new_v4()?
         } else {
@@ -244,10 +254,13 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
         socket.set_nodelay(true)?;
         Ok(socket)
     }
-    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
-        .collect();
+    let addresses = match addresses {
+        Some(addresses) => addresses,
+        None => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
+            .collect(),
+    };
     let each = within / u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
     let mut last = DialFailure::no_address(host);
     for address in addresses {
@@ -259,12 +272,24 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
             }
         };
         match tokio::time::timeout(each, socket.connect(address)).await {
-            Ok(Ok(socket)) => return Ok(socket),
+            Ok(Ok(socket)) => return Ok((socket, address)),
             Ok(Err(e)) => last = DialFailure::at(&address, &e),
             Err(_) => last = DialFailure::timed_out(&address, each),
         }
     }
     Err(last)
+}
+
+pub(super) type PeerWatch = watch::Receiver<Option<SocketAddr>>;
+
+pub(super) async fn wait_peer_change(rx: &mut PeerWatch, bound: SocketAddr) {
+    let closed = rx
+        .wait_for(|p| p.is_some_and(|a| a != bound))
+        .await
+        .is_err();
+    if closed {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// `io` as a connection of the channel's profile: the handshake, then one
@@ -274,6 +299,8 @@ pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
     stream_window: u32,
+    peer_addr: Option<SocketAddr>,
+    peer_watch: Option<PeerWatch>,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -289,7 +316,19 @@ where
         reason = "the connection's task lives as long as the connection, not as long as a request"
     )]
     tokio::spawn(async move {
-        match drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await {
+        let driven = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended);
+        let outcome = match (peer_watch, peer_addr) {
+            (Some(mut rx), Some(bound)) => tokio::select! {
+                biased;
+                () = wait_peer_change(&mut rx, bound) => {
+                    info!("closing connection to {peer} ({bound}): primary peer changed");
+                    return;
+                }
+                outcome = driven => outcome,
+            },
+            _ => driven.await,
+        };
+        match outcome {
             Ok(()) => debug!("the connection to {peer} closed"),
             Err(e) if ended.keep_alive_timed_out.load(Ordering::Acquire) => {
                 warn!("the connection to {peer} was dropped: {e}");
@@ -297,7 +336,11 @@ where
             Err(e) => info!("the connection to {peer} ended: {e}"),
         }
     });
-    Ok(Connection { requests, end })
+    Ok(Connection {
+        requests,
+        end,
+        peer_addr,
+    })
 }
 
 /// The HTTP/2 handshake over `io` with the given receive windows and the
